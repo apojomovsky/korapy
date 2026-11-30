@@ -951,6 +951,31 @@ class ReposTest(TempStoreTest):
             raw.close()
         self.assertEqual(store.repos(), ["acme/api", "acme/app"])
 
+    def test_repos_skips_a_repo_holding_only_pull_request_rows(self):
+        store = self.open()
+        store.upsert_item(reading("acme/app", 1), operators=["alice"], now=1000.0)
+        store.upsert_item(
+            reading("acme/other", 9, kind="pr", from_fork=True),
+            operators=["alice"],
+            now=1000.0,
+        )
+        # The pull-request row stays stored for the poll snapshot, but
+        # the repo holds no ticket, so the sync fan-out skips it
+        # instead of spending a feed listing or an error line on it.
+        self.assertEqual(store.repos(), ["acme/app"])
+        snapshot = {(row.repo, row.number): row for row in store.poll_snapshot()}
+        self.assertEqual(snapshot[("acme/other", 9)].kind, "pr")
+
+    def test_repos_keeps_a_repo_with_issues_beside_pull_requests(self):
+        store = self.open()
+        store.upsert_item(reading("acme/app", 1), operators=["alice"], now=1000.0)
+        store.upsert_item(
+            reading("acme/app", 9, kind="pr", from_fork=True),
+            operators=["alice"],
+            now=1000.0,
+        )
+        self.assertEqual(store.repos(), ["acme/app"])
+
 
 class PullRequestRowTest(TempStoreTest):
     """A pull request is a snapshot row, never a ticket: readings are

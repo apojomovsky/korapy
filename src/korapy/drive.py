@@ -2279,15 +2279,19 @@ def pulls_check_needed(row, *, hold_label) -> bool:
 MERGED_SINCE_HORIZON_DAYS = 30
 
 
-def merged_since_for(repo, numbers, claims_by_key, *, now=None) -> float | None:
+def merged_since_for(repo, numbers, claims_by_key, *, now: float | None) -> float | None:
     """The oldest live claim start behind these tickets, else None. Pure.
 
     Only claimed tickets bound the closed-pull listing: a merge older
     than every live claim predates them all, so the merged-pull scope
     could never fire on it. A repo with no live claim lists no closed
-    pull requests and costs no extra call. With ``now`` given, the
-    cutoff never reaches past the horizon behind the pass: history
-    older than that costs pages every pass without changing a verdict.
+    pull requests and costs no extra call. The cutoff never reaches
+    past the horizon behind the pass: history older than that costs
+    pages every pass without changing a verdict. ``now`` has no
+    default: every caller passes the pass time, or an explicit None
+    when no ticket carries a live claim. A missing pass time behind
+    live claims raises ``TypeError`` instead of paging history without
+    a bound.
     """
     starts = []
     for number in numbers:
@@ -2298,9 +2302,9 @@ def merged_since_for(repo, numbers, claims_by_key, *, now=None) -> float | None:
             starts.append(claimed_at)
     if not starts:
         return None
-    oldest = min(starts)
     if now is None:
-        return oldest
+        raise TypeError("merged_since_for needs the pass time: no bound without now")
+    oldest = min(starts)
     return max(oldest, now - MERGED_SINCE_HORIZON_DAYS * 86400)
 
 
@@ -2321,7 +2325,10 @@ def linked_pulls_map(keys, index_for, *, max_calls, errors=None, claims_by_key=N
     unreadable ticket is recorded there, so the rows built from the
     map can name the cause. `max_calls` caps the listing calls for the
     pass: repos past the cap map to None with a "pulls lookup
-    limited" cause. Returns (found, calls, limited).
+    limited" cause. `now` may stay omitted only when no ticket
+    carries a live claim; with live claims the pass time is required,
+    and an omitted one fails instead of paging history unbounded.
+    Returns (found, calls, limited).
     """
     by_repo: dict = {}
     for key in dict.fromkeys(keys):
@@ -2342,12 +2349,12 @@ def linked_pulls_map(keys, index_for, *, max_calls, errors=None, claims_by_key=N
             limited = True
             refuse(f"pulls lookup limited at {max_calls} call(s)")
             continue
+        # The cutoff computes outside the listing's try: a missing pass
+        # time fails the map instead of dissolving into one repo's
+        # refusal with a confusing cause.
+        cutoff = merged_since_for(repo, by_repo[repo], claims_by_key, now=now)
         try:
-            by_issue, used, complete = index_for(
-                repo,
-                remaining,
-                merged_since=merged_since_for(repo, by_repo[repo], claims_by_key, now=now),
-            )
+            by_issue, used, complete = index_for(repo, remaining, merged_since=cutoff)
         except Exception as exc:
             refuse(str(exc) or type(exc).__name__)
             continue

@@ -537,10 +537,16 @@ class Store:
         Raw repo names only: ``items`` parses every row's JSON, so one
         corrupt row breaks the whole listing, while this query never
         touches row JSON and a corrupt row cannot hide the healthy
-        repos. The only resolver for the repo list the sync step fans
-        out over.
+        repos. Only repos holding issue rows are listed: pull-request
+        rows feed the board poll snapshot, never the feed sync, so a
+        repo with nothing but pull requests is not fanned out. The
+        filter reads the plain ``kind`` column, so the listing still
+        parses no row JSON. The only resolver for the repo list the
+        sync step fans out over.
         """
-        rows = self._conn.execute("SELECT DISTINCT repo FROM items ORDER BY repo").fetchall()
+        rows = self._conn.execute(
+            "SELECT DISTINCT repo FROM items WHERE kind='issue' ORDER BY repo"
+        ).fetchall()
         return [row[0] for row in rows]
 
     def poll_snapshot(self):

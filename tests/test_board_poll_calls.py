@@ -596,3 +596,61 @@ class SnapshotWiringTest(unittest.TestCase):
         self.assertEqual(reader.calls[0]["stored"], None)
         self.assertEqual(result.errors, ())
         self.assertEqual(len(result.store_errors), 1)
+
+    def test_stale_pr_on_cold_reader_costs_no_pulls_read(self):
+        other = "example/other"
+        self.store.upsert_item(
+            store.Item(
+                repo=other,
+                number=9,
+                kind="pr",
+                title="Title 9",
+                body="Body 9",
+                tracker_updated_at=T0,
+                from_fork=True,
+            ),
+            operators=["alice"],
+            now=T0,
+        )
+        run = BoardFakeRun()
+        run.script("BoardSchemaByNumber", [schema_payload(*full_schema_fields())])
+        run.script(
+            "BoardItems",
+            [
+                items_payload(
+                    [
+                        item_node(
+                            9,
+                            repo=other,
+                            updated=ISSUE_T,
+                            issue_updated=NEW_T,
+                            typename="PullRequest",
+                        )
+                    ],
+                    end="C0",
+                )
+            ],
+        )
+        # The stale card's issue facts are re-read live (necessary),
+        # but no pulls route is scripted: any fork re-read fails the
+        # run instead of reaching the network.
+        rest_issue(run, 9, repo=other, pull_request={}, updated_at=NEW_T)
+        reader = boardreader.BoardReader(config(), run, pacer=FakePacer())
+        result = sync.sync_board_repo(
+            self.store,
+            reader,
+            reader.schema(),
+            SYNC_REPO,
+            operators=["alice"],
+            now=T1,
+            max_pages=5,
+        )
+        self.assertEqual(result.errors, ())
+        self.assertEqual(result.items_seen, 1)
+        rest = [args for args, _ in run.calls if args[1] != "graphql"]
+        self.assertIn(f"repos/{other}/issues/9", [args[1] for args in rest])
+        self.assertEqual([args[1] for args in rest if "/pulls/" in args[1]], [])
+        snapshot = {(row.repo, row.number): row for row in self.store.poll_snapshot()}
+        self.assertEqual(
+            [(snapshot[(other, 9)].kind, snapshot[(other, 9)].from_fork)], [("pr", True)]
+        )

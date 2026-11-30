@@ -230,8 +230,9 @@ class BoardReader:
         """Prime the REST adapter's fork cache from the stored flags.
 
         The board poll reuses its own snapshot, while the change feed
-        still parses through the REST adapter: priming first means a
-        known pull request costs the feed no ``pulls/{n}`` read.
+        and a stale pull-request card re-read live still parse through
+        the REST adapter: priming first means a known pull request
+        costs those paths no ``pulls/{n}`` read.
         """
         self._issues.seed_forks(known)
 

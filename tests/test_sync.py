@@ -647,6 +647,22 @@ class SyncAllTest(StoreCase):
         self.assertEqual(refused, [])
         self.assertEqual(adopt_errors, [])
 
+    def test_pr_only_repo_is_skipped_with_no_line(self):
+        self.stored(9, repo=self.OTHER, kind="pr", from_fork=True, tracker_updated_at=T0 - 100)
+        seen, errors, store_errors, refused, adopt_errors, status_errors, adopted, written = (
+            drive.sync_all(self.store, self.factory({}), operators=["alice"], now=T0)
+        )
+        # A repo holding only a pull-request row (a board PR card from a
+        # repo with no tracked issues) holds no ticket, so the pass
+        # neither spends a feed listing on it nor logs a no-tracker
+        # line for it; the row stays for the poll snapshot.
+        self.assertEqual(
+            (seen, errors, store_errors, refused, adopt_errors, status_errors, adopted, written),
+            (0, [], [], [], [], [], (), ()),
+        )
+        snapshot = {(row.repo, row.number): row for row in self.store.poll_snapshot()}
+        self.assertEqual(snapshot[(self.OTHER, 9)].kind, "pr")
+
     def test_no_factory_syncs_nothing(self):
         self.assertEqual(
             drive.sync_all(self.store, None, operators=["alice"], now=T0),

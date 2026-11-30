@@ -537,14 +537,17 @@ def _stored_rows(store: board.Store):
     return {(row.repo, row.number): row for row in rows}
 
 
-def _seed_forks(store: board.Store, tracker, repo: str) -> None:
+def _seed_forks(store: board.Store, tracker, repo: str | None = None) -> None:
     """Prime the tracker's fork cache from the stored pull-request rows.
 
-    A fork origin never changes, so a known pull request costs the feed
-    no ``pulls/{n}`` read even on a cold tracker. A reader without the
-    seam keeps today's behavior, and an unreadable store seeds nothing:
-    the feed then reads live and the upserts report the corruption
-    exactly as they do today.
+    A fork origin never changes, so a known pull request costs no
+    ``pulls/{n}`` read even on a cold tracker. With ``repo`` only that
+    repository's rows seed the cache (the feed's own repo); with None
+    every repository's rows seed it (the board poll walks
+    cross-repository cards, and the reader's fork cache is shared).
+    A reader without the seam keeps today's behavior, and an
+    unreadable store seeds nothing: the read then goes live and the
+    upserts report the corruption exactly as they do today.
     """
     seed = getattr(tracker, "seed_forks", None)
     if seed is None:
@@ -557,7 +560,7 @@ def _seed_forks(store: board.Store, tracker, repo: str) -> None:
         {
             (row.repo, row.number): bool(row.from_fork)
             for row in rows
-            if row.repo == repo and getattr(row, "kind", "issue") == "pr"
+            if (repo is None or row.repo == repo) and getattr(row, "kind", "issue") == "pr"
         }
     )
 
@@ -577,6 +580,10 @@ def sync_board_repo(
     """Apply one board poll for ``repo``: page the board items oldest first
     (at most ``max_pages`` pages per call), upsert every returned reading,
     and advance the board cursor to the newest item applied.
+
+    The reader's fork cache is primed from every stored pull-request
+    row first, whatever repository it lives in: a stale pull-request
+    card re-read live costs the issue read but no ``pulls/{n}`` read.
 
     The board cursor is its own clock: it is stored under
     ``BOARD_CURSOR_NAME``, never compared with the feed cursor, and never
@@ -622,6 +629,7 @@ def sync_board_repo(
     """
     old = store.get_cursor(repo, BOARD_CURSOR_NAME)
     page_after = store.get_cursor(repo, BOARD_PAGE_NAME)
+    _seed_forks(store, reader)
     try:
         before = iface.parse_cursor(old) if old is not None else None
         found, resume = reader.poll(
