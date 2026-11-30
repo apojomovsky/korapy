@@ -7,6 +7,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import tomllib
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from types import SimpleNamespace
@@ -1735,6 +1736,29 @@ class BoardTableConvergence(unittest.TestCase):
             extra=(),
         )
 
+    def other_inputs(self, extra=(("board.ready", "ready"),)):
+        # A second project as `collect` builds it: fresh projects carry
+        # the opt-in unless `--set board.ready=` emptied it (in which
+        # case collect drops it as default-equal and `extra` is empty).
+        return init.PlanInputs(
+            name="other",
+            path=".",
+            default_branch="main",
+            test_command="make test",
+            extra=extra,
+        )
+
+    def demo_ready_inputs(self):
+        # This project as `collect` builds it: the entry converges
+        # against a stored render, and the inputs carry the opt-in.
+        return init.PlanInputs(
+            name="demo",
+            path=".",
+            default_branch="main",
+            test_command="make test",
+            extra=(("board.ready", "ready"),),
+        )
+
     def test_inline_render_plus_mapping_table_converges(self):
         rendered = init.render(self.inputs())
         current = rendered.rstrip("\n") + "\n\n" + MAPPING_TABLE
@@ -1779,24 +1803,6 @@ class BoardTableConvergence(unittest.TestCase):
         with self.assertRaises(init.InitError):
             init._split_toml_change(target, self.inputs())
 
-    def test_split_change_ignores_the_top_level_owned_ready(self):
-        # The opt-in lives top-level, so a stored entry without a
-        # per-entry value converges against inputs carrying it.
-        stored = init.render(self.inputs())
-        target = os.path.join(tempfile.mkdtemp(prefix="korapy-init-"), "korapy.toml")
-        self.addCleanup(shutil.rmtree, os.path.dirname(target), True)
-        with open(target, "w", encoding="utf-8") as handle:
-            handle.write(stored)
-        ready_inputs = init.PlanInputs(
-            name="demo",
-            path=".",
-            default_branch="main",
-            test_command="make test",
-            extra=(("board.ready", "ready"),),
-        )
-        text, noop = init._split_toml_change(target, ready_inputs)
-        self.assertEqual((text, noop), (None, True))
-
     def test_split_change_refuses_a_per_entry_ready_with_a_move_hint(self):
         # A stored per-entry value (hand-added, or `--set` before the
         # cutover) never converges: dispatch reads the project-wide
@@ -1811,6 +1817,86 @@ class BoardTableConvergence(unittest.TestCase):
         with self.assertRaises(init.InitError) as ctx:
             init._split_toml_change(target, self.inputs())
         self.assertIn("top-level [board]", str(ctx.exception))
+
+    def test_split_append_into_file_without_board_writes_the_opt_in(self):
+        # A file from before the opt-in holds project A with no
+        # `[board]` table (a plain render writes none); appending
+        # project B writes B's entry plus the top-level table,
+        # preserving every existing byte, or B would dispatch
+        # everything.
+        stored = init.render(self.inputs())
+        self.assertNotIn("board", tomllib.loads(stored))
+        target = os.path.join(tempfile.mkdtemp(prefix="korapy-init-"), "korapy.toml")
+        self.addCleanup(shutil.rmtree, os.path.dirname(target), True)
+        with open(target, "w", encoding="utf-8") as handle:
+            handle.write(stored)
+        text, noop = init._split_toml_change(target, self.other_inputs())
+        self.assertFalse(noop)
+        self.assertTrue(text.startswith(stored))
+        data = tomllib.loads(text)
+        self.assertEqual(data["board"]["ready"], "ready")
+        self.assertEqual([entry["name"] for entry in data["repo"]], ["demo", "other"])
+
+    def test_split_append_into_file_with_board_but_no_ready_inserts_the_key(self):
+        # A hand-owned `[board]` table without the key keeps its keys
+        # and gains the opt-in after its header.
+        stored = init.render(self.demo_ready_inputs()).replace(
+            '[board]\nready = "ready"\n', '[board]\nhold_label = "quiet"\n', 1
+        )
+        target = os.path.join(tempfile.mkdtemp(prefix="korapy-init-"), "korapy.toml")
+        self.addCleanup(shutil.rmtree, os.path.dirname(target), True)
+        with open(target, "w", encoding="utf-8") as handle:
+            handle.write(stored)
+        text, noop = init._split_toml_change(target, self.other_inputs())
+        self.assertFalse(noop)
+        self.assertTrue(text.startswith(stored.split("[board]\n")[0]))
+        data = tomllib.loads(text)
+        self.assertEqual(data["board"], {"hold_label": "quiet", "ready": "ready"})
+        self.assertEqual([entry["name"] for entry in data["repo"]], ["demo", "other"])
+
+    def test_split_noop_without_board_adds_the_opt_in(self):
+        # Re-running init for the same project converges the entry but
+        # still owes the file the opt-in table (this supersedes the old
+        # bare-noop expectation for the same stored file).
+        stored = init.render(self.inputs())
+        target = os.path.join(tempfile.mkdtemp(prefix="korapy-init-"), "korapy.toml")
+        self.addCleanup(shutil.rmtree, os.path.dirname(target), True)
+        with open(target, "w", encoding="utf-8") as handle:
+            handle.write(stored)
+        text, noop = init._split_toml_change(target, self.demo_ready_inputs())
+        self.assertFalse(noop)
+        self.assertTrue(text.startswith(stored))
+        data = tomllib.loads(text)
+        self.assertEqual(data["board"]["ready"], "ready")
+        self.assertEqual([entry["name"] for entry in data["repo"]], ["demo"])
+
+    def test_split_append_with_explicit_empty_ready_writes_no_table(self):
+        # `--set board.ready=` opts out: the appended entry lands with
+        # no top-level table, as before (collect drops the empty
+        # override as default-equal, so the entry carries no opt-in).
+        stored = init.render(self.inputs())
+        target = os.path.join(tempfile.mkdtemp(prefix="korapy-init-"), "korapy.toml")
+        self.addCleanup(shutil.rmtree, os.path.dirname(target), True)
+        with open(target, "w", encoding="utf-8") as handle:
+            handle.write(stored)
+        text, noop = init._split_toml_change(target, self.other_inputs(extra=()))
+        self.assertFalse(noop)
+        data = tomllib.loads(text)
+        self.assertNotIn("board", data)
+        self.assertEqual([entry["name"] for entry in data["repo"]], ["demo", "other"])
+
+    def test_split_append_with_non_table_board_refuses_with_a_hand_edit_hint(self):
+        # Top-level `board` settings with no `[board]` header cannot
+        # take the opt-in safely, so the append refuses instead of
+        # writing TOML that no longer parses.
+        stored = 'board = "x"\n' + init.render(self.inputs())
+        target = os.path.join(tempfile.mkdtemp(prefix="korapy-init-"), "korapy.toml")
+        self.addCleanup(shutil.rmtree, os.path.dirname(target), True)
+        with open(target, "w", encoding="utf-8") as handle:
+            handle.write(stored)
+        with self.assertRaises(init.InitError) as ctx:
+            init._split_toml_change(target, self.other_inputs())
+        self.assertIn("[board]", str(ctx.exception))
 
 
 if __name__ == "__main__":

@@ -16,6 +16,7 @@ import unittest
 from korapy import admission, drive, settings
 from korapy import projects as projects_mod
 from tests.test_area_locks import board_item
+from tests.test_tracker import FakeTracker
 
 
 def ready_project(tmp, name="blue", ready="ready"):
@@ -80,9 +81,11 @@ class ReadySettingTest(unittest.TestCase):
         project = plain_project(tmp)
         self.assertEqual(drive.ready_labels_for([project]), {"blue": ""})
 
-    def test_broken_project_file_opts_out(self):
+    def test_broken_project_file_is_left_out(self):
         # Like the area configs: a project whose settings fail to load
-        # is left out of the map, and the pass reads it as opted out.
+        # is left out of the map, and the pass skips it (the pre-pass
+        # spends no pulls lookups on it; the main loop reports the
+        # quota problem for the same file).
         tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="korapy-ready-"))
         root = os.path.join(tmp, "ops", "blue")
         os.makedirs(root)
@@ -148,6 +151,48 @@ class ReadyGateTest(unittest.TestCase):
         self.assertIn(("green", "app", 7), by_project)
         self.assertIn(("green", "app", 9), by_project)
         self.assertEqual(requested, {("app", 7), ("app", 9)})
+
+    def test_broken_settings_project_spends_no_pulls_lookups(self):
+        # The pre-pass skips a project absent from the ready map instead
+        # of reading it as opted out: its unlabelled tickets join no
+        # fetch keys, so the pass spends no tracker calls on rows the
+        # main loop skips anyway (one quota problem names the file).
+        tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="korapy-ready-broken-"))
+        root = os.path.join(tmp, "ops", "blue")
+        os.makedirs(root)
+        with open(os.path.join(root, "korapy.toml"), "w", encoding="utf-8") as handle:
+            handle.write("not = [valid toml\n")
+        project = projects_mod.Project(
+            name="blue",
+            unit_prefix="blue-agent-",
+            root=root,
+            eligibility="korapy.policies:basic",
+        )
+        fake = FakeTracker()
+        out = io.StringIO()
+        gated, problems, requested, pulls_calls, pulls_limited, _, _ = drive._gate_all(
+            [board_item("app", 7, labels=[])],
+            [project],
+            out,
+            now=2000.0,
+            live_set=frozenset(),
+            limits=admission.Limits(total=4),
+            quota_for={},
+            pool=None,
+            ledger_data={},
+            read_labels=lambda kind, repo, number: [],
+            hold_label="hold",
+            driven={"blue": frozenset({"app"})},
+            index_for=drive.pulls_index_for(lambda repo: fake),
+            pulls_max_calls=10,
+        )
+        self.assertEqual(gated, [])
+        self.assertEqual(requested, set())
+        self.assertEqual(pulls_calls, 0)
+        self.assertFalse(pulls_limited)
+        self.assertEqual([call for call in fake.calls if call[0] == "pulls_index"], [])
+        self.assertEqual(len(problems), 1)
+        self.assertIn("korapy.toml", problems[0])
 
 
 if __name__ == "__main__":

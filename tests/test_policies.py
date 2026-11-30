@@ -194,7 +194,6 @@ class ReadyLabelTest(unittest.TestCase):
     def test_empty_ready_selects_as_before(self):
         rows = [row(1), row(2, labels=("ready",))]
         self.assertEqual(self.selected_with(rows, ""), [("app", 1), ("app", 2)])
-        self.assertEqual(self.selected_with(rows, None), [("app", 1), ("app", 2)])
 
     def test_labelled_ticket_is_selected(self):
         self.assertEqual(self.selected_with([row(7, labels=("ready",))], "ready"), [("app", 7)])

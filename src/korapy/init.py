@@ -495,8 +495,10 @@ def _entry_block(name, active):
 
     `board.ready` never lands here: `render` owns it at the top level
     (a per-entry `[repo.board]` table would collide with the mapping
-    table setup appends), so split appends strip it and entries carrying
-    it stay the operator's to move by hand (see `_entry_values_equal`).
+    table setup appends), so split appends strip it here and write it to
+    the top-level `[board]` table instead (see `_split_toml_change`); a
+    stored per-entry value stays the operator's to move by hand (see
+    `_entry_values_equal`).
     """
     stripped = {key: value for key, value in active.items() if key != "board.ready"}
     return "\n".join(_entry_lines(name, stripped)) + "\n"
@@ -922,6 +924,21 @@ def _split_profiles_converged(data, inputs):
     return _split_profile_refusal(data, inputs.runtime) is None
 
 
+def _missing_top_level_ready(data, active):
+    """Whether the parsed file needs the opt-in `active` carries.
+
+    `board.ready` lives in the top-level `[board]` table (see `render`):
+    a file predating the opt-in sets no such key, so converging or
+    appending an entry that carries a non-empty one must also write the
+    table, or the new project dispatches everything. A file that already
+    sets the key (even to empty, an explicit opt-out) converges as is.
+    """
+    if not active.get("board.ready"):
+        return False
+    board = data.get("board")
+    return not (isinstance(board, dict) and "ready" in board)
+
+
 def _split_toml_change(toml_target, inputs):
     """`(new_text, is_noop)` for the split layout's append-only `korapy.toml`.
 
@@ -930,7 +947,11 @@ def _split_toml_change(toml_target, inputs):
     entry with the same name but different values prints its diff and is
     exit 4, even with `--force`: edit it by hand. A `--runtime` the
     existing file's `[profiles.default]` table does not already carry is
-    exit 4 the same way: the shared tables are never rewritten here.
+    exit 4 the same way: the shared tables are never rewritten here. An
+    entry carrying a non-empty `board.ready` also writes the top-level
+    `[board]` table when the file sets no such key, so a project added
+    to a file from before the opt-in still dispatches only labelled
+    tickets; a `--set board.ready=` (empty, opted out) writes nothing.
     """
     active = _active(inputs)
     current = _read_text(toml_target)
@@ -951,7 +972,11 @@ def _split_toml_change(toml_target, inputs):
     if not isinstance(entries, list):
         raise InitError(f"{toml_target}: the file must hold a [[repo]] list to append to")
     matches = [e for e in entries if isinstance(e, dict) and e.get("name") == inputs.name]
+    missing_ready = _missing_top_level_ready(data, active)
     if matches and all(_entry_values_equal(m, inputs.name, active) for m in matches):
+        if missing_ready:
+            ready = active["board.ready"]
+            return _insert_top_level_ready(toml_target, current, data, ready), False
         return None, True
     for match in matches:
         board = match.get("board")
@@ -978,13 +1003,54 @@ def _split_toml_change(toml_target, inputs):
         sep = "\n"
     else:
         sep = "\n\n"
-    return current + sep + block, False
+    new_text = current + sep + block
+    if missing_ready:
+        # The appended entry would otherwise dispatch everything: the
+        # entry block never carries `board.ready` (see `_entry_block`),
+        # so the table goes here, at the end where a top-level table
+        # still parses as top-level.
+        ready = active["board.ready"]
+        new_text = _insert_top_level_ready(toml_target, new_text, data, ready)
+    return new_text, False
+
+
+def _insert_top_level_ready(toml_target, text, data, ready):
+    """`text` with top-level `board.ready` set to `ready`.
+
+    Appends a `[board]` table when the file has none, else inserts the
+    key after the existing header; every other byte is preserved. A
+    top-level `board` with no `[board]` header (dotted keys, a subtable
+    alone, or a non-table value) refuses with a hand-edit hint instead
+    of writing TOML that no longer parses.
+    """
+    key = f"ready = {_toml(ready)}\n"
+    found = _TOP_BOARD_HEADER.search(text)
+    if found is None:
+        if "board" in data:
+            raise InitError(
+                f"{toml_target} holds top-level `board` settings but no `[board]` table: "
+                "move them under a `[board]` header by hand, adding a `ready` key"
+            )
+        if text.endswith("\n\n"):
+            sep = ""
+        elif text.endswith("\n"):
+            sep = "\n"
+        else:
+            sep = "\n\n"
+        return text + sep + "[board]\n" + key
+    head = text[: found.end()] + "\n"
+    rest = text[found.end() :]
+    return head + key + (rest[1:] if rest.startswith("\n") else rest)
 
 
 #: A `[[repo]]` header line, however spaced: the entry-block scanner's
 #: only anchor. Anything else (an inline `repo = [{...}]` table, a
 #: quoted variant) is unscannable and reported as exit 4.
 _REPO_HEADER = re.compile(r"^\s*\[\[\s*repo\s*\]\]\s*(?:#.*)?$")
+
+#: A top-level `[board]` header line, however spaced: never `[repo.board]`
+#: (whose `board]` tail cannot match this) and never a `[board.*]` subtable.
+_TOP_BOARD_HEADER = re.compile(r"^\s*\[board\]\s*(?:#.*)?$", re.MULTILINE)
 
 #: The board table header exactly: never the `priority_map` subtable.
 _BOARD_HEADER = re.compile(r"^\s*\[repo\.board\]\s*(?:#.*)?$")
