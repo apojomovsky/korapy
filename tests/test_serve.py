@@ -452,6 +452,17 @@ class CollectDivergence(unittest.TestCase):
             mock.patch("korapy.snapshot.default_measured", return_value=None),
             mock.patch("korapy.snapshot.default_board_titles", return_value={}),
             mock.patch("korapy.snapshot.default_repo_maps", return_value={}),
+            mock.patch(
+                "korapy.snapshot.collect_holds_view",
+                return_value={
+                    "freeze_created": None,
+                    "pause_since": None,
+                    "hold_label": "hold",
+                    "rows": [],
+                    "repo_maps": {},
+                    "project_prefix": {},
+                },
+            ),
             mock.patch("shutil.disk_usage", return_value=(1000, 400, 600)),
             mock.patch("time.time", return_value=T0),
             mock.patch("socket.gethostname", return_value=HOST),

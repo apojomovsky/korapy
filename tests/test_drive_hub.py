@@ -1429,6 +1429,53 @@ class CmdDriveHubBuildTest(unittest.TestCase):
             [("write", "acme/app", 7, "agent", agent)],
         )
 
+    def test_claiming_pass_shares_one_transport_and_closes_it(self):
+        from korapy.github import transport as ghtransport
+
+        built = []
+        real = ghtransport.HttpTransport
+
+        def spy(*args, **kwargs):
+            inst = real(*args, **kwargs)
+            inst.close = mock.MagicMock(wraps=inst.close)
+            built.append(inst)
+            return inst
+
+        fake_tracker = FakeTracker(
+            [reading(repo="acme/app", number=7, author="operator", updated_at=1900.0)]
+        )
+        launcher = FakeLauncher()
+        entry = trackers.RepoTracker(
+            name="app",
+            tracker_repo="acme/app",
+            operators=["operator"],
+            variant="labels",
+            tracker=fake_tracker,
+        )
+        seen = {}
+
+        def recording_trackers(*args, **kwargs):
+            seen.update(kwargs)
+            return ({"acme/app": entry}, None)
+
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.object(ghtransport, "HttpTransport", side_effect=spy),
+            mock.patch.object(trackers, "production_trackers", side_effect=recording_trackers),
+            mock.patch.object(drive, "production_launcher", return_value=launcher),
+            mock.patch.object(drive, "production_stopper", return_value=FakeStop()),
+            mock.patch.object(drive.sys, "stdout", out),
+            mock.patch.object(drive.sys, "stderr", err),
+        ):
+            code = drivehub.cmd_drive(argparse.Namespace(plan=False, drive_verb=None))
+        self.assertEqual(code, 0)
+        # One transport for the whole pass: the entries and the pass
+        # forge share it, so one token subprocess and one keep-alive
+        # set cover every read, and the pass closes it at the end.
+        self.assertEqual(len(built), 1)
+        self.assertIs(seen.get("carried"), built[0])
+        built[0].close.assert_called_once_with()
+
     def test_non_plan_with_hub_url_but_no_host_id_is_a_usage_error(self):
         with open(os.path.join(self.config, "config.toml"), "w", encoding="utf-8") as handle:
             handle.write('[hub]\nurl = "http://host-1:8000"\n')
