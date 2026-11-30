@@ -1,0 +1,338 @@
+# 28: never blocked by a merge conflict
+
+Status: design, awaiting maintainer approval. No code ships with this doc.
+
+All contributions come from one host, so everything needed to predict
+a conflict is local: every active branch is in the same git object
+store, the worktrees are known, and `git merge-tree` computes a merge
+without touching any tree. Today a conflict is discovered at the end
+(when a branch ships), costs a worker round and a re-review, and the
+pipeline spends hours of wall time on it. The goal: a conflict never
+blocks a ticket; at most a ticket waits for one more CI round on an
+updated branch.
+
+Conventions: module, function and file names quoted below were read
+from the tree at design time (`mergeup.py`, `merge.py`, `diffscope.py`,
+`worktrees.py`, `launch.py`, `drive.py`, `snapshot.py`, `settings.py`,
+`runtimes/`). Behavior not yet implemented is marked PROPOSED;
+everything else describes the tree as it stands.
+
+## 0. Scope and non-goals
+
+PROPOSED: a conflict radar (section 1), a proactive integrator
+(section 2) and file-aware scheduling (section 3) as loop stages and
+rules, the merge-time ship step (section 4), the irreducible remainder
+(section 5), the rejected alternatives (section 6), and the
+implementing tickets in section 7.
+
+Relation to doc 22 (the loop owns the pipeline): the radar and the
+integrator become stages and rules there. The radar enriches the
+per-pass derivation the loop already runs; the integrator's merge-up,
+its agent message and its real-conflict task are actions beside
+`request_fix_round` and `request_merge`; the declared-paths check joins
+the gate beside `area_hold`; the ship auto-update extends the merging
+rules. No new stage in version one; the pipeline stages in doc 22
+section 1 are unchanged.
+
+Non-goals: changing what a review record means or who writes it
+(doc 17 stands); a second merge path (the loop reuses
+`merge.run_merge` under the per-repo lock); a second reviewer path;
+changing rebase policy (`merge.py` refuses rebase and keeps refusing
+it); cross-project branches (section 5 of doc 22 stands: an agent
+never branches outside its ticket's repository); a hosted merge queue
+(decided in section 4).
+
+## 1. A conflict radar
+
+PROPOSED: every pass, for each active branch, compute (a) branch
+against the default branch and (b) branch against every other active
+branch, classify each as clean, auto-resolvable or real, keep the live
+touch set, and publish the graph.
+
+An active branch is a driven row with a branch: an open linked pull
+head, else the worktree branch (`worktrees.py` names it
+`<type>/<n>-<slug>`). The default tip is `origin/master`
+(`diffscope.DEFAULT_BASE`), resolved once per pass. The pairwise
+computation is bounded by the admission caps the pass already
+enforces: a few dozen `merge-tree` calls at most, each local and far
+below a second.
+
+Pure core, thin git seam. One pure function over plain data, beside
+the existing pure cores (`classify_stuck`, `clean_mergeup_parent`):
+
+```python
+def classify(tree_exit: int, tree_out: str, attrs: Mapping[str, str]) -> str: ...
+```
+
+`clean` when the merge-tree exits 0. Otherwise the conflicts are
+parsed from its output: `auto-resolvable` when every conflicting path
+carries a trusted `merge=` attribute (mergiraf for the languages it
+supports, `union` for append-only files), else `real`, meaning hunks
+overlap and no driver resolves them. One seam runs git, shaped like
+`mergeup._git` (subprocess with `gitenv.clean_env()`, a short
+timeout, None or nonzero reads as its own outcome, never an
+exception): `git merge-tree --write-tree --no-messages <first>
+<second>`. Like `clean_mergeup_parent`, every git failure reads as
+one of the classified outcomes (here: `real`, so the loop looks
+instead of assuming clean), and the gate fails closed.
+
+The live touch set is the files and hunks a branch changed relative
+to the default branch: `git diff --unified=0 <merge-base> <branch>`
+parsed to (path, changed line ranges), rename-aware through the same
+shape `diffscope.py` already owns. Overlap is intersecting ranges in
+one path. The reads resolve through the branch refs in the shared
+object store; worktree checkouts are never entered for reads, so the
+radar never disturbs a live agent's tree, not even by reading it.
+
+Publish in three places. A snapshot row per ticket (beside the drive
+section `snapshot.py` builds): the classification against the default
+branch and the list of real edges. PROPOSED: `korapy why <ticket>`
+prints one ticket's edges with the overlapping paths and hunks, for
+the agent and the operator. The needs-you list names only real
+conflicts that have outlived a grace period, PROPOSED
+`drive.conflict_grace_s` (default 3600 seconds, resolved through
+`settings` like every other drive tunable, default in
+[`configuration.md`](configuration.md)): fresh overlap is the
+integrator's job and pages nobody; a conflict still real after the
+grace period is a task, not news.
+
+Cost per pass: n active branches cost n merge-trees against the
+default branch plus n(n-1)/2 pairwise, plus n local diffs. All local,
+zero GitHub calls, zero network. The pairwise term is the only
+quadratic piece and n is capped by admission; at the caps it stays a
+few dozen calls.
+
+## 2. A proactive integrator
+
+PROPOSED: keep branches fresh instead of integrating at the end. The
+loop records the default tip it saw (one state file resolved through
+`paths`, one fact one place). When the tip moves, every active branch
+merges it in, each by the rule for its liveness.
+
+No live agent (the registry shows no live unit for the ticket): merge
+the new default tip into the branch in its worktree, with the merge
+drivers from `.gitattributes` (mergiraf for the languages it
+supports, `union` for append-only files) and rerere enabled, then run
+the fast check: the same gate a push runs (the type check plus the
+affected tests, planned through `affected.py`, never the whole
+suite). Only a merge that completes cleanly is kept: merge exit 0
+and a green fast check commits the merge-up in the branch; anything
+else is aborted (`git merge --abort`), the branch left byte-identical,
+and the abort recorded in the journal and the snapshot row. A kept
+merge-up stays local until ship: pushing it now would spend a CI run
+per master move on every branch, and section 4 pushes the merged head
+anyway.
+
+A live agent owns its worktree, so the loop never touches it: no
+merge, no checkout, no read beyond the shared object store. The agent
+gets a message at its next safe point asking it to merge now. Where
+the runtime supports a cross-session message the loop sends one
+through that runtime's seam (`runtimes/` owns the per-runtime shape);
+otherwise the order rides the next resume through `launch.resume`,
+the same path as the doc 22 send-back resumes. Either way the message
+carries the touch-set overlap that motivated it: the paths and hunks
+the default branch changed under the agent, so the agent merges with
+its eyes open instead of diffing blind.
+
+The exit: a conflict no driver resolves is a real conflict and goes
+to the owning agent as a precise task, early, while the delta is
+small. The task names the conflicting hunks on both sides and the
+other ticket's intent (its title and declared touches, section 3),
+delivered through the resume or outbox path above and recorded in the
+journal. Small deltas are the whole point: a one-hunk overlap on day
+one is a two-minute merge; the same overlap found at ship time is a
+worker round plus a re-review.
+
+## 3. File-aware scheduling
+
+PROPOSED: two kinds of locking, both advisory and both local. Neither
+is a person: both resolve inside the pass from state the host already
+holds.
+
+Declared paths. A ticket may declare the paths it will edit: a
+`touches:` line the triage agent (beside the doc 22 triage record) or
+the worker writes in its first checkpoint. The loop reads declared
+paths like it reads labels and avoids starting, or queues behind, a
+ticket whose declared paths overlap a live touch set (section 1). It
+joins the gate beside `area_hold` from doc 18 (after the linked-pull
+fresh-start check, before `hold`), refuses kind `start` only, and is
+bypassed by `resume`, `fix` and `review` on a claimed row, for the
+same reason area locks bypass them: same-ticket rounds always
+proceed. It clears when the claim releases. Labels stay the
+project-declared coarse areas (doc 18); touches are the
+agent-declared fine paths. Both are advisory: a refusal costs exit 1
+(nothing to do), never a flag, and the queued ticket starts when the
+overlap clears.
+
+Observed overlap. When two live branches begin to edit the same
+hunks, the later one is told to integrate the earlier one's branch
+now. Because worktrees share one object store the later agent merges
+the other local branch directly (`git merge <earlier-branch>`), with
+no fetch and no remote round trip. The ship order is made explicit at
+the same time through a `Depends on`-style edge (the stored
+`blocked_by` ref the gate already skips, doc 04 section 3 step 1 and
+doc 22): earlier ships first, so the later branch never merges before
+the branch it contains.
+
+When the earlier branch is rejected or reworked, the edge dissolves
+by rule, not by judgment. Rejected (closed unmerged): the edge
+clears, and the later branch drops the stacked merge by resetting to
+the pre-stack head the integrator recorded before stacking (section 7
+ticket 6 makes that recording mandatory, so unwind is one command and
+never a reconstruction). Reworked (a new head): the later branch
+merges the new head; any new conflict is a precise task under section
+2. Squash merges compose with stacking without history rewriting.
+When the earlier branch lands via squash, the default branch holds
+equivalent content under a new commit; the later branch merges the
+default branch, identical hunks resolve cleanly (same content on both
+sides is never a real conflict), and the later pull's diff then shows
+only its own commits. Rebase stays refused: nothing here needs it.
+
+## 4. Merge-time
+
+The only remaining wait is a CI round on a branch updated at the last
+moment. The ship step keeps that wait minimal: merge the default
+branch immediately before the push (the worktree-side half,
+`korapy push`), push, then merge the pull through `merge.run_merge`
+with the pushed head pinned (the forge-side half). The push and the
+merge are as close as the CI duration allows: CI must run on the
+pushed head, so one CI round is the floor and this design reaches it.
+
+A default-branch move during CI triggers an automatic update and a
+rerun, not a human or agent step. The loop already reads the linked
+pull's checks state every pass (doc 22 section 7 prices it); when the
+head it waits on falls behind the default tip, the pass orders a
+merge-up and a push through the section 2 machinery, and CI reruns on
+the new head. Pending checks still derive no event and the pass still
+never holds the per-repo lock while polling.
+
+One integration at a time needs no new component. The local queue is
+the per-repo lock `merge.py` already takes (a lost race is exit 2,
+recorded, never retried in the same pass) plus the loop's ordering:
+stacked edges first (section 3), then the auto-update above. A hosted
+merge queue service is evaluated and refused: it needs per-repository
+hosted configuration outside the tree, a second merge path beside
+`run_merge` (one fact one place: the loop merges through exactly one
+verb), and projects own their forge settings while korapy owns the
+mechanics. The lock plus the loop rules already serialize
+integration; the hosted service would add a service, not a property.
+
+## 5. What can never be removed
+
+Two overlaps survive every rule above, and both resolve without a
+person.
+
+Semantic overlaps: two agents change the same behavior differently in
+different hunks. The radar reports clean (no hunk intersects), so the
+radar cannot see it. Detection is CI on the merged head (behavioral
+tests break) and the reviewer (the record verdict). Resolution is the
+owning agent with the other change in view: the send-back carries the
+other branch's diff and intent beside the failing checks, through the
+same resume path as section 2. Cost: one agent round with full
+context, ordered early by the integrator, never a human triage step.
+
+Merges that apply cleanly but break the build: detected the same way
+(CI on the merged head, or the fast check on a merge-up), resolved by
+the owning agent with the failing check names, which the red-CI
+send-back already carries (doc 22 section 2). The loop never merges
+past red and never asks a person to read a log first.
+
+So "never blocked" means exactly this: never waiting for a person,
+and rarely for an agent round. The remaining waits are a CI round
+(section 4) and, for semantic overlaps only, one agent round that
+arrives with both changes in view.
+
+## 6. Alternatives considered
+
+A version control system with first-class conflicts (conflicts
+recorded in commits, descendants rebased automatically) is the
+radical option. The gains are real: stacking and unwind would be
+primitive operations and part of the radar would come built in. The
+cost is a cutover, not an adoption: every git call site assumes the
+git CLI and git SHAs (`mergeup`, `worktrees`, `merge`, the hooks),
+the forge interface speaks git, both runtimes' agents know git, and
+the hooks that gate every push would be rewritten. During migration
+two dialects would coexist, against the one-version rule, and every
+project would relearn landing at once. Refused: the loop rules above
+capture most of the value (early detection, stacking, automatic
+unwind) with none of the cutover. Revisit only if git itself gains
+conflict commits; no ticket watches for that because the cost is
+structural, not a version number.
+
+Stacked-change tools are refused for a smaller version of the same
+reason: a second branch-layout owner beside `worktrees.py` (one fact
+one place), interactive assumptions a headless loop cannot keep, and
+one more dialect per tool. The section 3 edge plus a local merge is
+the stacker the loop already owns.
+
+Making files smaller so edits do not overlap (the `drive.py` split
+precedent, per-section modules for the snapshot document) lowers the
+overlap probability and stays good practice, but it is a supporting
+practice, not a substitute: semantic overlaps are behavior-level and
+survive any file layout. No ticket here; file splits stay per-project
+decisions.
+
+## 7. Implementation tickets, in order
+
+Each ticket tests against real git repositories in temp dirs (the
+`test_mergeup.py` pattern: `origin/master` is a local ref, no network,
+no state dir), and states its per-pass GitHub cost (zero new calls in
+every ticket below: the radar and the integrator are all local git).
+
+1. Touch set and classify. The diff parser (`git diff --unified=0`
+   to path plus changed ranges, renames paired) and the pure
+   `classify` over merge-tree output plus the attribute map. Tests in
+   temp repos: disjoint files clean, disjoint hunks in one file
+   clean, same-hunk edits real, driver-attributed paths
+   auto-resolvable, rename pairs as one path. No GitHub calls.
+2. Radar pass. Per-pass derivation over the driven rows (branch
+   against default, pairwise), the live touch sets, the snapshot
+   rows, the journal wording, and `drive.conflict_grace_s` (default
+   3600 seconds) keeping fresh overlap off the needs-you list. Tests
+   in temp repos with three branches: clean, driver and real edges
+   each reported; fresh real overlap absent from needs-you, aged
+   overlap present. Cost: n plus n(n-1)/2 local merge-trees, zero
+   GitHub calls.
+3. Idle-branch integrator. Merge-up with drivers and rerere, the fast
+   check (type check plus affected tests), keep-or-abort with the
+   branch byte-identical on abort, and the journal plus snapshot
+   record. Tests in temp repos: clean merge kept, conflicting merge
+   aborted with the record, failing fast check aborts. Cost: one
+   local merge per idle branch per default-tip move, zero GitHub
+   calls.
+4. Live-agent message. The next-safe-point order through the
+   cross-session seam where the runtime supports it else the next
+   resume, carrying the motivating overlap; proof the worktree is
+   untouched while the agent is live. Tests with a fake
+   `launch.resume`: the message carries hunks and branch; heads and
+   mtimes unchanged. Zero GitHub calls.
+5. Declared touches and scheduling. The `touches:` parse (triage
+   record and first checkpoint), the gate check beside `area_hold`
+   refusing kind `start` on overlap with a live touch set, the
+   bypass for same-ticket rounds, release on claim release. Tests
+   over plain rows: overlap refuses, disjoint proceeds, resume
+   bypasses, release clears. Zero GitHub calls.
+6. Stacking and ship order. Merge-earlier-now order, the `blocked_by`
+   edge, mandatory pre-stack head recording, unwind to the recorded
+   head on rejection, re-merge on rework, squash composition through
+   the default branch. Tests in temp repos for each case. Zero
+   GitHub calls.
+7. Ship step and CI auto-update. Merge-before-push ordering, the
+   behind-tip derivation from the checks read, automatic merge-up
+   plus push plus rerun with no human or agent step. Tests with a
+   fake forge: a move during CI derives the update, pending checks
+   still derive nothing, refused merges keep the doc 22 `merging`
+   behavior. Per-merge price unchanged from doc 19.
+8. Surfaces. The snapshot conflicts rows, PROPOSED `korapy why
+   <ticket>`, and the grace-gated needs-you list. Tests render pure
+   data. The new verb updates `docs/commands.md` in the same PR (the
+   reference owns every verb). Zero GitHub calls.
+
+## Options:
+
+1. Radar plus integrator plus scheduling as loop stages and rules (recommended)
+2. Radar only; integration stays a ship-time step
+3. Integrator only; no radar and no scheduling
+4. A hosted merge queue instead of the loop rules
+5. A cutover to first-class-conflict version control
+6. Do nothing: conflicts stay a ship-time surprise
