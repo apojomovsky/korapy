@@ -1,0 +1,18 @@
+# Syntax-aware merges through mergiraf. A contributor without the driver
+# installed still merges: git falls back to its line merge for a
+# merge=mergiraf path whose driver is not configured.
+*.py merge=mergiraf
+*.toml merge=mergiraf
+*.yaml merge=mergiraf
+*.yml merge=mergiraf
+*.json merge=mergiraf
+*.md merge=mergiraf
+*.sh merge=mergiraf
+*.bash merge=mergiraf
+
+# Append-only indexes: two branches adding rows at the same place keep
+# both sides. These lines come last, so they win over the *.md routing
+# above for these paths.
+docs/README.md merge=union
+docs/commands.md merge=union
+docs/configuration.md merge=union
