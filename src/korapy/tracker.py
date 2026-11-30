@@ -96,8 +96,9 @@ RESEARCH = "research"
 RESEARCHED = "researched"
 
 #: The fixed board label set `github setup` bootstraps: exactly the
-#: labels the rest of korapy reads, no more. `ready` is what
-#: `board.ready` defaults to; `needs-triage` and `needs-decision` are
+#: labels the rest of korapy reads, no more. `ready` is the dispatch
+#: label `korapy init` writes for new projects (`board.ready`);
+#: `needs-triage` and `needs-decision` are
 #: the triage and decision flow; `hold` blocks `resume`;
 #: `research` marks a research question and `researched` marks one
 #: answered; the `priority:*` names follow `PRIORITIES` in rank order.

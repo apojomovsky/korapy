@@ -527,13 +527,22 @@ class PullsLookupPassTest(unittest.TestCase):
         )
         fake = FakeTracker()
         out = io.StringIO()
+        real_load = drive.settings.load
+
+        def bad_host_budget(*args, **kwargs):
+            # Only the host load fails: the project loads succeed, so
+            # the pre-pass selects (no broken-settings skip) and the
+            # pass records the bad pulls budget and caps at the
+            # default. A global failure would skip the pre-pass first
+            # and leave nothing to cap.
+            root = kwargs.get("root", args[0] if args else None)
+            if root is None:
+                raise settings.SettingsError("bad pulls budget")
+            return real_load(*args, **kwargs)
+
         with (
             mock.patch.object(eligibility, "load_policy", return_value=policy),
-            mock.patch.object(
-                drive.settings,
-                "load",
-                side_effect=settings.SettingsError("bad pulls budget"),
-            ),
+            mock.patch.object(drive.settings, "load", side_effect=bad_host_budget),
         ):
             gated, problems, _, pulls_calls, pulls_limited, _, _ = drive._gate_all(
                 items,

@@ -2449,6 +2449,28 @@ def area_configs_for(registered):
     return configs
 
 
+def ready_labels_for(registered):
+    """Per-project `board.ready` label: `{name: label}`. Pure lookup.
+
+    The one resolver for a pass: `_gate_all` resolves once and passes
+    each project's value to its policy, so the setting never resolves
+    twice two ways in one pass. An empty label reads as opted out: the
+    policy selects as before. A project whose settings fail to load is
+    left out of the map, like the area configs: the pre-pass skips it
+    instead of reading it as opted out and spending pulls lookups its
+    rows never use, and the main loop reports the quota problem for the
+    same file, so this reader adds no second problem for it.
+    """
+    labels = {}
+    for project in registered:
+        try:
+            resolved = settings.load(root=project.root)
+        except settings.SettingsError:
+            continue
+        labels[project.name] = resolved["board.ready"]
+    return labels
+
+
 def _gate_all(
     items,
     registered,
@@ -2475,6 +2497,7 @@ def _gate_all(
     review_by_key=None,
     driven,
     area_configs=None,
+    ready_labels=None,
 ):
     """Eligibility plus the section 3 gate order over every candidate.
 
@@ -2584,6 +2607,8 @@ def _gate_all(
             policy_errors[project.name] = problem
     if area_configs is None:
         area_configs = area_configs_for(registered)
+    if ready_labels is None:
+        ready_labels = ready_labels_for(registered)
     milestone_projects = {name for name, on in milestone_first_for(registered).items() if on}
     if index_for is not None:
         wanted: set = set()
@@ -2591,9 +2616,17 @@ def _gate_all(
             policy = policies.get(project.name)
             if policy is None:
                 continue
+            if project.name not in ready_labels:
+                # Settings failed to load: the main loop reports the
+                # quota problem and skips the project, so the pre-pass
+                # skips it too instead of reading it as opted out and
+                # spending pulls lookups its rows never use.
+                continue
             try:
                 requests = policy.eligible(
-                    eligibility.rows_from_items(items, review_by_key=review_by_key), now=now
+                    eligibility.rows_from_items(items, review_by_key=review_by_key),
+                    now=now,
+                    ready=ready_labels[project.name],
                 )
             except eligibility.EligibilityError:
                 continue
@@ -2688,6 +2721,7 @@ def _gate_all(
             requests = policy.eligible(
                 project_rows,
                 now=now,
+                ready=ready_labels.get(project.name, ""),
             )
         except eligibility.EligibilityError as problem:
             problems.append(f"korapy drive: {problem}")

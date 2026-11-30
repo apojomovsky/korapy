@@ -122,7 +122,10 @@ project.
 The function is pure by contract: no tracker, forge, `gh`, network,
 clock or settings access inside. Korapy supplies everything as
 arguments, including `now`. That keeps project policy testable with
-plain rows and keeps every side effect behind korapy's seams.
+plain rows and keeps every side effect behind korapy's seams. A policy
+that declares a `ready` keyword additionally receives the project's
+resolved `board.ready` label; one that does not keeps the
+`(rows, *, now)` contract and never sees it.
 
 Keep requesting the in-flight tickets the project still wants,
 claimed or not. The stuck sweep restarts only tickets some project
@@ -155,7 +158,7 @@ pass exits 4. `korapy doctor` reports the import failures in its
 `drive-projects` row.
 
 Ready-made policy: most projects need no policy code. The
-`korapy.policies` module ships `basic(rows, *, now)`, which a
+`korapy.policies` module ships `basic(rows, *, now, ready="")`, which a
 registration names as `eligibility = "korapy.policies:basic"`. It
 returns one `start` request per ticket that is open, not external,
 unheld (no `hold`, `needs-decision`, `needs-hardware`, or
@@ -166,7 +169,10 @@ start (by merge time, falling back to the last-update time when the
 listing carries no merge time), claimed or not: in-flight rows stay
 requested so the loop never withdraws them by omission, while a
 ticket whose work landed during its claim stays withdrawn so no new
-round starts on landed work. An open linked pull never withdraws a
+round starts on landed work. When `ready` is non-empty (the drive
+passes the project's resolved `board.ready`), only rows carrying that
+label select, so a project that opts into `board.ready` dispatches
+only labelled tickets; an empty `ready` selects as before. An open linked pull never withdraws a
 row here: the gate already refuses the fresh start while the pull is
 open, routes a finished worker's claim to a reviewer takeover, and
 grades an approving record as merge-ready, so selecting keeps the row
