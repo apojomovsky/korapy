@@ -184,7 +184,9 @@ def cmd_mirror(args: argparse.Namespace) -> int:
     except settings.SettingsError as problem:
         _err(str(problem), sys.stderr)
         return USAGE
-    mapping, problem = trackers.production_trackers(root, args.repo or wanted, git=syncli._git)
+    mapping, problem = trackers.production_trackers(
+        root, args.repo or wanted, git=syncli._git, etags=store
+    )
     if problem is not None:
         _err(problem, sys.stderr)
         return USAGE

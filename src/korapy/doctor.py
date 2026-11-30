@@ -250,6 +250,10 @@ class Env(NamedTuple):
     #: caller has no reading, and then the report carries no
     #: `drive-pass` row.
     pass_view: Mapping[str, object] | None = None
+    #: The selected GitHub transport (`"http"` or `"gh"`), resolved
+    #: once by production. None means the caller has no reading, and
+    #: then the report carries no `github-transport` row.
+    github_transport: str | None = None
 
 
 def _check_deps(results: Sequence[deps.Result], error: str | None = None) -> list[Check]:
@@ -878,6 +882,36 @@ def check_drive_pass(
     ]
 
 
+def _check_github_transport(value: str | None) -> list[Check]:
+    """The GitHub transport row: which runner the loop's reads use.
+
+    No row without a reading. Any other value reads as the stdlib
+    transport (the setting only allows the two spellings, so an
+    unexpected one is a caller bug, never a second fallback): the row
+    names what the loop runs, the way the profile rows name what the
+    launcher runs.
+    """
+    if value is None:
+        return []
+    if value == "gh":
+        return [
+            Check(
+                "github-transport",
+                "ok",
+                "GitHub reads run through the gh subprocess (github.transport=gh)",
+                "",
+            )
+        ]
+    return [
+        Check(
+            "github-transport",
+            "ok",
+            "GitHub reads run through the stdlib HTTPS transport (keep-alive, conditional)",
+            "",
+        )
+    ]
+
+
 def _check_repos(sites: Sequence[repodoctor.RepoSite]) -> list[Check]:
     """The remote-dependent rows: warn without a remote, strict with one.
 
@@ -1244,6 +1278,7 @@ def run_checks(env: Env, *, now: float | None = None) -> list[Check]:
         *check_max_time(env.max_time_s, env.registry_rows, env.reviewer_max_time_s),
         _check_prompts(env.prompts_invalid, env.prompts_stale, env.prompts_error),
         *_check_boards(env),
+        *_check_github_transport(env.github_transport),
         *_check_repos(env.repo_sites),
         *_check_disk(env.disk),
         *_check_resources(env),
@@ -2473,6 +2508,12 @@ def production_env() -> Env:
     hub_auth = load_hub_auth(hub_url)
     hub_probe = load_hub_probe(hub_url, hub_token)
     profile_state = load_profile_state(resolved, settings_error)
+    try:
+        from korapy.github import transport as ghtransport
+
+        github_transport = ghtransport.transport_name(resolved) if resolved is not None else None
+    except (KeyError, settings.SettingsError, ValueError):
+        github_transport = None
     return Env(
         dep_results=dep_results,
         deps_error=deps_error,
@@ -2512,6 +2553,7 @@ def production_env() -> Env:
         hub_probe=hub_probe,
         profile_state=profile_state,
         quota_view=load_quota_view(resolved),
+        github_transport=github_transport,
     )
 
 
