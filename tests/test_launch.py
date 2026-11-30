@@ -1352,12 +1352,24 @@ class PushEnvTest(OpsCase):
         self.assertEqual(env["GIT_CONFIG_VALUE_0"], "git@github.com:")
         self.assertEqual(env["GIT_TERMINAL_PROMPT"], "0")
 
-    def test_the_reviewer_launch_gets_the_same_env(self):
-        with mock.patch.object(runtimes, "get", return_value=FakeAdapter()):
-            _, _ = self.start(number=6, role="reviewer")
+    def test_the_unit_env_names_the_session_for_the_shim(self):
+        unit, _ = self.start()
         env = self.setenv(self.system.started[-1])
-        self.assertEqual(env["GIT_CONFIG_COUNT"], "4")
-        self.assertEqual(env["GIT_TERMINAL_PROMPT"], "0")
+        self.assertEqual(env["KORAPY_AGENT_ID"], unit)
+        self.assertEqual(env["KORAPY_AGENT_SESSION"], self.leaf("lib", 5))
+
+    def test_the_reviewer_launch_gets_no_push_env(self):
+        # The maintainer decision on the gh-power ticket: reviewers lose
+        # push rights to the branch under review; their findings go back
+        # through the resumed worker session, never through the reviewer
+        # pushing. The unit keeps its identity and session entries.
+        with mock.patch.object(runtimes, "get", return_value=FakeAdapter()):
+            unit, _ = self.start(number=6, role="reviewer")
+        env = self.setenv(self.system.started[-1])
+        self.assertEqual(env["KORAPY_AGENT_ID"], unit)
+        self.assertIn("KORAPY_AGENT_SESSION", env)
+        self.assertNotIn("GIT_CONFIG_COUNT", env)
+        self.assertNotIn("GIT_TERMINAL_PROMPT", env)
 
     def test_a_healthy_agent_gets_no_push_env(self):
         self.start(ssh_probe=lambda: True)

@@ -1199,5 +1199,289 @@ class GhCallsCommandTest(unittest.TestCase):
         self.assertIn("bad --since", err.getvalue())
 
 
+class RoleOfTest(unittest.TestCase):
+    """The shim reads the agent role from the session's role file.
+
+    No session pointer (an operator shell) reads as None and keeps
+    today's behaviour; a session without a readable known role reads
+    as the worker role, so every agent lands under the deny list.
+    """
+
+    def _env(self, root, role="worker", write=True):
+        session = os.path.join(root, "lib-5", "worker-0")
+        os.makedirs(session, exist_ok=True)
+        if write:
+            with open(os.path.join(session, "role"), "w", encoding="utf-8") as handle:
+                handle.write(role + "\n")
+        return {"KORAPY_AGENT_SESSION": session}
+
+    def test_no_session_pointer_is_no_role(self):
+        self.assertIsNone(ghshim.role_of({}))
+        self.assertIsNone(ghshim.role_of({"KORAPY_AGENT_SESSION": "  "}))
+
+    def test_session_without_a_role_file_is_the_worker_role(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(ghshim.role_of(self._env(tmp, write=False)), "worker")
+
+    def test_recorded_role_is_returned(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for role in ("worker", "reviewer", "triage", "research"):
+                with self.subTest(role=role):
+                    self.assertEqual(ghshim.role_of(self._env(tmp, role)), role)
+
+    def test_blank_or_unknown_or_unreadable_role_is_the_worker_role(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(ghshim.role_of(self._env(tmp, "")), "worker")
+            self.assertEqual(ghshim.role_of(self._env(tmp, "auditor")), "worker")
+            session = os.path.join(tmp, "unreadable", "worker-0")
+            os.makedirs(session)
+            os.makedirs(os.path.join(session, "role"))
+            env = {"KORAPY_AGENT_SESSION": session}
+            self.assertEqual(ghshim.role_of(env), "worker")
+
+    def test_role_file_constant_matches_the_launch_writer(self):
+        from korapy import launch
+
+        self.assertEqual(ghshim.ROLE_FILE, launch.ROLE_FILE)
+        self.assertEqual(ghshim.SESSION_ENV, launch.SESSION_ENV)
+
+
+class RefusalTest(unittest.TestCase):
+    """The shared deny list: one test per refused verb, for every agent role."""
+
+    ROLES = ("worker", "reviewer", "triage", "research")
+
+    DENIED = [
+        ["pr", "merge"],
+        ["pr", "merge", "--repo", "o/r", "12"],
+        ["repo", "delete", "o/r"],
+        ["repo", "archive", "o/r"],
+        ["repo", "rename", "o/r", "new"],
+        ["repo", "transfer", "o/r", "new-owner"],
+        ["repo", "edit", "o/r", "--enable-issues=false"],
+        ["issue", "delete", "12"],
+        ["issue", "transfer", "12", "o/r"],
+        ["release", "delete", "v1"],
+        ["label", "delete", "hold"],
+        ["secret", "set", "TOKEN"],
+        ["secret", "delete", "TOKEN"],
+        ["workflow", "run", "ci.yml"],
+        ["run", "rerun", "123"],
+        ["pr", "review", "12", "--approve"],
+        ["pr", "review", "12", "--request-changes", "--approve"],
+        ["issue", "edit", "12", "--add-label", "hold"],
+        ["issue", "edit", "12", "--remove-label", "Needs-Decision"],
+        ["pr", "edit", "12", "--add-label=ready,bug"],
+        ["pr", "edit", "12", "--remove-label", "hold,ready"],
+        ["api", "repos/o/r/pulls/12/merge", "-X", "PUT"],
+        ["api", "repos/o/r/issues/12", "-X", "DELETE"],
+        ["api", "repos/o/r", "--method", "PATCH", "-f", "x=1"],
+        ["api", "repos/o/r", "-f", "x=1"],
+        ["api", "graphql", "-f", "query=mutation { x }"],
+        ["api", "graphql", "-F", "query=@q.graphql"],
+    ]
+
+    ALLOWED = [
+        ["pr", "create", "--title", "t"],
+        ["pr", "view", "12"],
+        ["pr", "list"],
+        ["pr", "comment", "12", "--body", "lgtm"],
+        ["pr", "review", "12", "--comment", "--body", "lgtm"],
+        ["pr", "review", "12", "--request-changes", "--body", "fix"],
+        ["issue", "list"],
+        ["issue", "view", "12"],
+        ["issue", "create", "--title", "t"],
+        ["issue", "comment", "12", "--body", "noted"],
+        ["issue", "close", "12"],
+        ["issue", "edit", "12", "--add-label", "bug"],
+        ["pr", "edit", "12", "--add-label", "bug"],
+        ["repo", "view", "o/r"],
+        ["repo", "clone", "o/r"],
+        ["release", "view", "v1"],
+        ["label", "list"],
+        ["secret", "list"],
+        ["workflow", "view", "ci.yml"],
+        ["run", "list"],
+        ["auth", "status"],
+        ["api", "repos/o/r/pulls/12"],
+        ["api", "repos/o/r/pulls/12", "-X", "GET"],
+        ["api", "graphql", "-f", "query={ viewer { login } }"],
+    ]
+
+    def test_every_refused_verb_is_refused_for_every_agent_role(self):
+        for argv in self.DENIED:
+            with self.subTest(argv=argv):
+                for role in self.ROLES:
+                    message = ghshim.refusal_for(argv, role)
+                    self.assertIsNotNone(message, f"{argv} allowed for {role}")
+                    self.assertIn("gh shim: refusing", message)
+                    self.assertTrue(
+                        "korapy" in message or "operator" in message,
+                        f"no pointer in {message!r}",
+                    )
+
+    def test_pr_merge_names_korapy_merge(self):
+        for role in self.ROLES:
+            self.assertIn("korapy merge", ghshim.refusal_for(["pr", "merge"], role))
+
+    def test_approving_reviews_name_the_review_record(self):
+        for role in self.ROLES:
+            self.assertIn(
+                "korapy review record",
+                ghshim.refusal_for(["pr", "review", "12", "--approve"], role),
+            )
+
+    def test_allowed_verbs_pass_for_workers(self):
+        for argv in self.ALLOWED:
+            with self.subTest(argv=argv):
+                self.assertIsNone(ghshim.refusal_for(argv, "worker"))
+
+    def test_no_role_file_is_no_refusal(self):
+        for argv in self.DENIED + self.ALLOWED:
+            with self.subTest(argv=argv):
+                self.assertIsNone(ghshim.refusal_for(argv, None))
+
+
+class ReviewerScopeTest(unittest.TestCase):
+    """Reviewers may only comment and review; reads stay open."""
+
+    def test_reviewer_writes_beyond_comment_and_review_are_refused(self):
+        for argv in (
+            ["pr", "create", "--title", "t"],
+            ["issue", "create", "--title", "t"],
+            ["issue", "close", "12"],
+            ["issue", "edit", "12", "--add-label", "bug"],
+            ["pr", "edit", "12", "--title", "t"],
+            ["repo", "delete", "o/r"],
+        ):
+            with self.subTest(argv=argv):
+                message = ghshim.refusal_for(argv, "reviewer")
+                self.assertIsNotNone(message, f"{argv} allowed for reviewer")
+                self.assertIn("gh shim: refusing", message)
+                self.assertTrue(
+                    "korapy" in message or "operator" in message,
+                    f"no pointer in {message!r}",
+                )
+
+    def test_reviewer_reads_comments_and_reviews_pass(self):
+        for argv in (
+            ["pr", "view", "12"],
+            ["pr", "list"],
+            ["issue", "view", "12"],
+            ["issue", "list"],
+            ["auth", "status"],
+            ["api", "repos/o/r/pulls/12"],
+            ["api", "graphql", "-f", "query={ viewer { login } }"],
+            ["pr", "comment", "12", "--body", "lgtm"],
+            ["issue", "comment", "12", "--body", "noted"],
+            ["pr", "review", "12", "--comment", "--body", "lgtm"],
+        ):
+            with self.subTest(argv=argv):
+                self.assertIsNone(ghshim.refusal_for(argv, "reviewer"))
+
+    def test_reviewer_only_refusal_points_at_comment_and_review(self):
+        message = ghshim.refusal_for(["pr", "create", "--title", "t"], "reviewer")
+        self.assertIn("comment", message)
+        self.assertIn("review", message)
+
+
+class RoleConstantsAgreeTest(unittest.TestCase):
+    """Facts the shim repeats have one owner; the copies agree by test."""
+
+    def test_role_names_match_prompts(self):
+        from korapy import prompts
+
+        self.assertEqual(ghshim.REVIEWER_ROLE, "reviewer")
+        self.assertIn(ghshim.REVIEWER_ROLE, prompts.ROLES)
+        self.assertEqual(ghshim.DEFAULT_ROLE, prompts.DEFAULT_ROLE)
+        self.assertEqual(set(ghshim.AGENT_ROLES), set(prompts.ROLES))
+
+    def test_protected_labels_match_their_owners(self):
+        from korapy import policies, tracker
+
+        self.assertIn("hold", policies.HOLD_LABELS)
+        self.assertIn(tracker.NEEDS_DECISION, ghshim.PROTECTED_LABELS)
+        # `board.ready` defaults to "ready" (settings registry); the loop
+        # manages exactly these three labels, so the shim refuses exactly them.
+        self.assertEqual(ghshim.PROTECTED_LABELS, frozenset({"hold", "needs-decision", "ready"}))
+
+
+class RefusalEndToEndTest(unittest.TestCase):
+    """Refused agent calls exit 4 before the real gh runs; korapy's own pass."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.shimdir = os.path.join(self.tmp.name, "shim")
+        self.bindir = os.path.join(self.tmp.name, "bin")
+        os.makedirs(self.bindir)
+        self.wrapper = ghshim.install_shim(self.shimdir, state=self.tmp.name)
+        self.env = dict(
+            os.environ,
+            PATH=os.pathsep.join([self.shimdir, self.bindir]),
+            PYTHONPATH=SRC_DIR,
+            KORAPY_STATE=self.tmp.name,
+            KORAPY_AGENT_ID="shim-test@h",
+        )
+        self.env.pop(gh.PACED_MARKER, None)
+        self.env.pop(ghshim.DEPTH_ENV, None)
+        self.env.pop(ghshim.SESSION_ENV, None)
+
+    def _stub(self, body):
+        path = os.path.join(self.bindir, "gh")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(body)
+        os.chmod(path, os.stat(path).st_mode | stat.S_IXUSR)
+
+    def _shim(self, *argv, env=None):
+        return subprocess.run(
+            [self.wrapper] + list(argv),
+            capture_output=True,
+            env=self.env if env is None else env,
+            timeout=120,
+        )
+
+    def _log(self):
+        with open(os.path.join(self.tmp.name, "gh-calls.jsonl"), encoding="utf-8") as handle:
+            return [json.loads(line) for line in handle if line.strip()]
+
+    def _agent_env(self, role="worker"):
+        session = os.path.join(self.tmp.name, "sessions", "lib-5", f"{role}-0")
+        os.makedirs(session, exist_ok=True)
+        with open(os.path.join(session, "role"), "w", encoding="utf-8") as handle:
+            handle.write(role + "\n")
+        return dict(self.env, KORAPY_AGENT_SESSION=session)
+
+    def test_worker_pr_merge_is_refused_before_gh_runs(self):
+        self._stub("#!/bin/sh\necho ran\nexit 0\n")
+        proc = self._shim("pr", "merge", "12", env=self._agent_env("worker"))
+        self.assertEqual(proc.returncode, 4)
+        self.assertEqual(proc.stdout, b"")
+        self.assertIn(b"korapy merge", proc.stderr)
+        (rec,) = self._log()
+        self.assertEqual(rec["exit"], 4)
+        self.assertEqual(rec["argv"], ["pr", "merge"])
+
+    def test_reviewer_pr_create_is_refused(self):
+        self._stub("#!/bin/sh\necho ran\nexit 0\n")
+        proc = self._shim("pr", "create", "--title", "t", env=self._agent_env("reviewer"))
+        self.assertEqual(proc.returncode, 4)
+        self.assertNotIn(b"ran", proc.stdout)
+        self.assertIn(b"comment", proc.stderr)
+
+    def test_operator_shell_without_a_session_passes_through(self):
+        self._stub("#!/bin/sh\necho ok\nexit 0\n")
+        proc = self._shim("pr", "merge", "12")
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(proc.stdout, b"ok\n")
+
+    def test_library_paced_call_is_exempt_from_refusal(self):
+        self._stub("#!/bin/sh\necho ok\nexit 0\n")
+        env = dict(self._agent_env("worker"), **{gh.PACED_MARKER: "1"})
+        proc = self._shim("pr", "merge", "12", env=env)
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(proc.stdout, b"ok\n")
+
+
 if __name__ == "__main__":
     unittest.main()

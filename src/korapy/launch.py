@@ -44,6 +44,11 @@ REGISTERED_NOTE = "(registered agent, counts until its heartbeat goes stale)"
 #: The unit's environment entry that names the agent, read by the agent's hooks.
 AGENT_ID_VAR = "KORAPY_AGENT_ID"
 
+#: The unit's environment entry naming the agent's session dir, read by the
+#: gh shim to find the session's role file. `github.ghshim.SESSION_ENV`
+#: is the reader; the copies agree by test.
+SESSION_ENV = "KORAPY_AGENT_SESSION"
+
 #: The session file holding the prompt role the launch ran with, so a
 #: resume runs the same reviewer mode. Absent for prompt-file launches
 #: and for sessions launched before roles were recorded.
@@ -554,19 +559,24 @@ def unproven(tgt, number, *, list_fn):
 def _env(adapter, session, unit, extra=None):
     env = dict(adapter.env(session))
     env[AGENT_ID_VAR] = unit
+    env[SESSION_ENV] = session
     if extra:
         env.update(extra)
     return env
 
 
-def _push_extra(tgt, *, git, ssh_probe=None, gh_login=None):
+def _push_extra(tgt, *, git, ssh_probe=None, gh_login=None, role=None):
     """The unit's extra push environment for the target's clone.
 
     The one resolver (`pushenv.launch_env`) decides from the clone's
     origin URL: the HTTPS fallback entries when SSH cannot work, {}
     otherwise. A clone nothing can push raises LaunchError (exit 4)
-    naming both fixes, before the launch makes anything.
+    naming both fixes, before the launch makes anything. Reviewers get
+    no push environment: their findings go back through the resumed
+    worker session, never through the reviewer pushing to the branch.
     """
+    if role == "reviewer":
+        return {}
     try:
         return pushenv.launch_env(tgt.clone, git=git, ssh_probe=ssh_probe, gh_login=gh_login)
     except pushenv.PushRefused as err:
@@ -957,7 +967,7 @@ def launch(
     # How this launch pushes is decided before the first lock: a clone
     # nothing can push refuses here (exit 4), before any worktree, unit
     # or registry entry exists for it.
-    push_extra = _push_extra(tgt, git=git, ssh_probe=ssh_probe, gh_login=gh_login)
+    push_extra = _push_extra(tgt, git=git, ssh_probe=ssh_probe, gh_login=gh_login, role=role)
     _close_previous(tgt, number, list_fn, now_fn=now_fn)
 
     with units.spawn_lock():
@@ -1324,7 +1334,7 @@ def resume(
     _close_previous(tgt, number, list_fn, now_fn=now_fn)
     # Decided like at launch, before the first lock: a clone nothing
     # can push refuses here (exit 4), before any worktree or unit exists.
-    push_extra = _push_extra(tgt, git=git, ssh_probe=ssh_probe, gh_login=gh_login)
+    push_extra = _push_extra(tgt, git=git, ssh_probe=ssh_probe, gh_login=gh_login, role=role)
 
     with units.spawn_lock():
         admit(

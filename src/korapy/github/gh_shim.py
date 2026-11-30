@@ -181,14 +181,30 @@ def main(argv=None):
         # Without the directory the shim cannot tell itself from the real gh.
         sys.stderr.write(f"gh shim: {ghshim.SHIM_DIR_ENV} is not set\n")
         return USAGE
+    # Library-paced callers (`gh.run(paced=True)`) already charged the bucket
+    # and cooled it down on errors, and korapy's own verbs run this way from
+    # inside agent sessions. They are exempt from the role deny list below;
+    # a direct agent `gh` call never carries the marker.
+    library_paced = ghshim.paced_marker_set()
+    if not library_paced:
+        refusal = ghshim.refusal_for(args, ghshim.role_of())
+        if refusal is not None:
+            sys.stderr.write(refusal + "\n")
+            try:
+                ghshim.append_call(
+                    caller=ghshim.caller_name(),
+                    argv=args,
+                    exit_code=ghshim.REFUSED_EXIT,
+                    duration_s=0.0,
+                    throttled=False,
+                )
+            except Exception:
+                pass
+            return ghshim.REFUSED_EXIT
     real_gh = find_on_path("gh", shim_dir)
     if real_gh is None:
         sys.stderr.write("gh shim: no real gh on PATH\n")
         return NOT_FOUND
-    # Library-paced callers (`gh.run(paced=True)`) already charged the bucket
-    # and cooled it down on errors. Pacing here would charge twice, so those
-    # calls are logged but not paced again.
-    library_paced = ghshim.paced_marker_set()
     cost = None if library_paced else ghshim.cost_for(args)
     capped = False
     if cost is not None:

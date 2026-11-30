@@ -22,7 +22,15 @@ the wrong file, and the pacer state is never touched by rotation.
 `KORAPY_GH_PACED=1` (gh.PACED_MARKER) is a trusted-environment marker. Korapy's
 own paced runner sets it on its children, which already paid the bucket. An
 agent that sets it by hand only skips its own accounting; it gains no
-other access.
+other access. The same marker exempts Korapy's own verbs from the role
+deny list below, so `korapy merge` keeps working from inside an agent
+session while a direct `gh pr merge` from the same session is refused.
+
+Besides pacing, the shim enforces a per-role deny list. The agent's role
+comes from the session's role file (`launch.ROLE_FILE`), found through the
+session dir the launch exports (`launch.SESSION_ENV`). An operator shell
+has no session pointer, so it behaves as today. Every refusal names the
+korapy verb to use, or the operator when no verb performs it.
 
 The stderr scan runs on every exit code, so a stderr warning that mentions a
 rate limit can still start a cooldown. That false positive is accepted.
@@ -64,6 +72,39 @@ TIMEOUT_S = 3600.0
 TIMED_OUT_EXIT = 124
 #: Bytes of stdout and stderr kept (the last ones) for the rate-limit check.
 TAIL_BYTES = 64 * 1024
+
+#: Environment entry naming the agent's session dir, exported by the launch.
+#: `launch.SESSION_ENV` is the writer; this module only reads. The copies
+#: agree by test. An operator shell has none, so the shim cannot tell an
+#: agent from today.
+SESSION_ENV = "KORAPY_AGENT_SESSION"
+#: The session file holding the launch's prompt role. `launch.ROLE_FILE`
+#: is the writer; this module only reads. The copies agree by test.
+ROLE_FILE = "role"
+#: Every prompt role the shim knows (`prompts.ROLES` by test).
+AGENT_ROLES = ("worker", "reviewer", "triage", "research")
+#: The role limited to commenting and reviewing (`prompts.ROLES` by test).
+REVIEWER_ROLE = "reviewer"
+#: The role a session without a readable known role runs as
+#: (`prompts.DEFAULT_ROLE` by test).
+DEFAULT_ROLE = "worker"
+#: Exit code of a refused call: a usage error, like the depth refusal.
+REFUSED_EXIT = 4
+
+#: Labels the loop manages and agents never change: the hold label
+#: (`policies.HOLD_LABELS`), the decision label (`tracker.NEEDS_DECISION`)
+#: and the eligibility default (`board.ready`). The copies agree by test.
+PROTECTED_LABELS = frozenset({"hold", "needs-decision", "ready"})
+_PROTECTED_FOLDED = frozenset(name.casefold() for name in PROTECTED_LABELS)
+
+#: `repo` subcommands agents never run: destructive repository changes.
+_REPO_DENIED = frozenset({"delete", "archive", "rename", "transfer", "edit"})
+
+#: Non-GET `gh api` endpoint shapes agents may still write, as
+#: `(method, path-substring)` pairs matched case-sensitively. Empty: agent
+#: api writes go through korapy verbs, which are exempt through the paced
+#: marker, so no direct write is allowlisted today.
+ALLOWED_API_WRITES: tuple = ()
 
 #: `gh` entry points that never reach the API, so the shim logs them but
 #: charges nothing (auth status reads the local keyring, config/alias are
@@ -352,6 +393,19 @@ def _preceded_by_spread(text, index):
     return text[max(0, j - 2) : j + 1] == "..."
 
 
+def _is_mutation(query):
+    """Whether GraphQL text opens with the `mutation` keyword.
+
+    The word rule is shared with `shape_for`: `mutationx` is not a
+    mutation, only the keyword followed by a non-name character.
+    """
+    head = _stripped(query).lstrip()
+    return head.startswith("mutation") and (
+        len(head) == len("mutation")
+        or not (head[len("mutation")].isalnum() or head[len("mutation")] == "_")
+    )
+
+
 def _root_fields(query):
     """Sorted root selection names of one GraphQL operation.
 
@@ -423,11 +477,7 @@ def shape_for(argv):
     query = _query_text(words)
     if not query:
         return None
-    head = _stripped(query).lstrip()
-    mutation = head.startswith("mutation") and (
-        len(head) == len("mutation")
-        or not (head[len("mutation")].isalnum() or head[len("mutation")] == "_")
-    )
+    mutation = _is_mutation(query)
     roots = _root_fields(query)
     if not roots:
         return None
@@ -445,6 +495,219 @@ def _is_local(first, rest):
     if first in ("config", "alias"):
         return True
     return bool(rest) and rest[0] in allowed
+
+
+def role_of(env=None):
+    """The agent role for this process, from the session's role file.
+
+    None for an operator shell (no `SESSION_ENV`), which keeps today's
+    behaviour. A session without a readable known role reads as the
+    worker role, so every agent lands under the deny list below.
+    """
+    source = os.environ if env is None else env
+    session = (source.get(SESSION_ENV) or "").strip()
+    if not session:
+        return None
+    try:
+        with open(os.path.join(session, ROLE_FILE), encoding="utf-8") as handle:
+            role = handle.read().strip()
+    except OSError:
+        return DEFAULT_ROLE
+    if not role or role not in AGENT_ROLES:
+        return DEFAULT_ROLE
+    return role
+
+
+def refusal_for(argv, role):
+    """Why `role` must not run `argv`, else None.
+
+    None for an operator shell (role None) and for anything the lists
+    allow. Every other refusal names the korapy verb to use, or the
+    operator when no verb performs it. Pure: no bucket, no clock, no log.
+    """
+    words = [str(word) for word in (argv or [])]
+    if role is None:
+        return None
+    hit = _agent_refusal(words, role)
+    if hit is not None:
+        return hit
+    if role == REVIEWER_ROLE and not _reviewer_allowed(words):
+        head = " ".join(words[:2]) if words else ""
+        return (
+            f"gh shim: refusing `gh {head}` for role reviewer: reviewers may only "
+            "comment and review (reads plus `gh issue comment`, `gh pr comment` and "
+            "`gh pr review` without --approve); use the korapy verb for anything "
+            "else, or ask the operator instead"
+        )
+    return None
+
+
+def _agent_refusal(words, role):
+    """The shared deny list every agent role runs under, or None.
+
+    Merges, approving reviews, destructive repository, issue, release,
+    label and secret changes, workflow runs, protected-label edits and
+    direct api writes are refused. Reads and the remaining writes pass;
+    the reviewer allowlist narrows further in `refusal_for`.
+    """
+    if len(words) >= 2:
+        first, second = words[0], words[1]
+        if first == "pr" and second == "merge":
+            return (
+                f"gh shim: refusing `gh pr merge` for role {role}: merge through "
+                "`korapy merge` instead of merging with gh directly"
+            )
+        if first == "pr" and second == "review" and _has_approve(words):
+            return (
+                f"gh shim: refusing `gh pr review --approve` for role {role}: approvals "
+                "are recorded with `korapy review record` by a separate reviewer, never "
+                "posted with gh"
+            )
+        if first == "repo" and second in _REPO_DENIED:
+            return (
+                f"gh shim: refusing `gh repo {second}` for role {role}: no korapy verb "
+                "changes repositories; ask the operator instead of using gh directly"
+            )
+        if first == "issue" and second in ("delete", "transfer"):
+            return (
+                f"gh shim: refusing `gh issue {second}` for role {role}: no korapy verb "
+                "deletes or transfers issues; ask the operator instead of using gh directly"
+            )
+        if first == "release" and second == "delete":
+            return (
+                f"gh shim: refusing `gh release delete` for role {role}: no korapy verb "
+                "deletes releases; ask the operator instead of using gh directly"
+            )
+        if first == "label" and second == "delete":
+            return (
+                f"gh shim: refusing `gh label delete` for role {role}: no korapy verb "
+                "deletes labels; ask the operator instead of using gh directly"
+            )
+        if first == "secret" and second in ("set", "delete"):
+            return (
+                f"gh shim: refusing `gh secret {second}` for role {role}: repository "
+                "secrets are the operator's; ask the operator instead of using gh directly"
+            )
+        if first == "workflow" and second == "run":
+            return (
+                f"gh shim: refusing `gh workflow run` for role {role}: agents do not run "
+                "workflows; ask the operator instead of using gh directly"
+            )
+        if first == "run" and second == "rerun":
+            return (
+                f"gh shim: refusing `gh run rerun` for role {role}: agents do not rerun "
+                "workflows; ask the operator instead of using gh directly"
+            )
+        touched = {name.casefold() for name in _edit_labels(words)} & _PROTECTED_FOLDED
+        if touched:
+            names = "/".join(
+                sorted(name for name in PROTECTED_LABELS if name.casefold() in touched)
+            )
+            return (
+                f"gh shim: refusing `gh {first} edit` for role {role}: the {names} "
+                "label(s) are managed by the loop; no korapy verb changes them, so ask "
+                "the operator instead"
+            )
+    write = _api_write(words)
+    if write is not None and not _api_allowlisted(words, write[0]):
+        if any("merge" in word for word in words):
+            return (
+                f"gh shim: refusing `gh api` for role {role}: merge through "
+                "`korapy merge` instead of merging with gh directly"
+            )
+        return (
+            f"gh shim: refusing `gh api` for role {role}: direct api writes are not "
+            "allowlisted for agents; use the korapy verb for the task or ask the "
+            "operator instead"
+        )
+    return None
+
+
+def _has_approve(words):
+    """Whether argv posts an approving review (`--approve`, or `--approve=`)."""
+    return any(word == "--approve" or word.startswith("--approve=") for word in words)
+
+
+def _edit_labels(words):
+    """Label names an `issue edit` or `pr edit` assigns or removes, else [].
+
+    Both flag forms (`--add-label a,b` and `--add-label=a,b`), repeatable
+    and comma-separated; anything else is not a label edit.
+    """
+    if len(words) < 2 or words[0] not in ("issue", "pr") or words[1] != "edit":
+        return []
+    found = []
+    index = 2
+    while index < len(words):
+        word = words[index]
+        if word in ("--add-label", "--remove-label") and index + 1 < len(words):
+            found.extend(words[index + 1].split(","))
+            index += 2
+        elif word.startswith("--add-label="):
+            found.extend(word.split("=", 1)[1].split(","))
+            index += 1
+        elif word.startswith("--remove-label="):
+            found.extend(word.split("=", 1)[1].split(","))
+            index += 1
+        else:
+            index += 1
+    return [name.strip() for name in found if name.strip()]
+
+
+def _api_write(words):
+    """`(method, reason)` when this `gh api` call writes, else None.
+
+    Reads are a bare endpoint, an explicit GET or HEAD, or a GraphQL
+    query; anything else (an explicit mutating method, a body without an
+    explicit GET, a mutation, or a query the shim cannot read) writes.
+    """
+    if not words or words[0] != "api":
+        return None
+    if _is_graphql(words):
+        query = _query_text(words)
+        if query is None or query.lstrip().startswith("@"):
+            # A query read from a file or stdin is unknown, so it reads as
+            # a write, the way the cost split charges it at mutation cost.
+            return ("UNKNOWN", "a query the shim cannot read (from a file or stdin)")
+        if _is_mutation(query):
+            return ("MUTATION", "a GraphQL mutation")
+        return None
+    rest = words[1:]
+    method = _api_method(rest)
+    if method is None:
+        if _has_body_flag(rest):
+            return ("POST", "a request body without an explicit GET")
+        return None
+    if method in ("GET", "HEAD"):
+        return None
+    return (method, f"{method} with a request body")
+
+
+def _api_allowlisted(words, method):
+    """Whether a non-GET `gh api` call is allowlisted, by method and path."""
+    for want_method, fragment in ALLOWED_API_WRITES:
+        if method == want_method and any(fragment in word for word in words):
+            return True
+    return False
+
+
+def _reviewer_allowed(words):
+    """Whether a reviewer may run argv: reads, comments and reviews only.
+
+    Local-only commands and reads pass on cost; comment and review writes
+    pass by shape. Anything else costed as a write is refused (a missed
+    word undercharges one call, and the bucket absorbs it for pacing, but
+    the reviewer list fails closed).
+    """
+    cost = cost_for(words)
+    if cost is None:
+        return True
+    if cost == gh.REST_READ_COST:
+        return True
+    if resource_for(words) == "graphql" and cost == gh.GRAPHQL_CALL_COST:
+        return True
+    head = words[:2]
+    return head == ["issue", "comment"] or head == ["pr", "comment"] or head == ["pr", "review"]
 
 
 def pace_before(cost, resource="graphql"):
