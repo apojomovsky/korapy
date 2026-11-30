@@ -90,9 +90,10 @@ AUTO_SETTING = "merge.auto"
 settings.register(
     AUTO_SETTING,
     bool,
-    True,
+    False,
     "the drive pass merges a pull request that meets every readiness criterion; "
-    "false only reports readiness, never merges",
+    "false only reports readiness, never merges (opt in per project by setting "
+    "merge.auto = true)",
 )
 
 
@@ -361,6 +362,15 @@ def _check_review(ticket_repo: str, ticket_number: int, record, found, head: str
             FAIL,
             f"no approving review record for {ticket_repo} {ticket_number} commit {short}",
         )
+    if reviewrecord.proving_leaf(record, ticket_repo, ticket_number) is None:
+        return Check(
+            "review",
+            FAIL,
+            f"the review record for commit {short} is unproven: "
+            f"`{record.get('reviewer') or 'a reviewer'}` was not started by the drive "
+            "as a reviewer for this ticket, or the record names no session under "
+            "its leaf; a reviewer the drive started records again with its own session",
+        )
     if reviewrecord.is_self_review(record):
         return Check(
             "review",
@@ -426,10 +436,11 @@ def _check_comments(threads, error: str) -> Check:
     return Check("comments", OK_S, "no unresolved threads and no unanswered change request")
 
 
-def _check_objectives(body, ticket_number: int, record) -> Check:
+def _check_objectives(body, ticket_number: int, record, ticket_repo: str) -> Check:
     """The body links the ticket and the record's findings are settled.
 
-    Pure over the PR body and the approving review record. A missing
+    Pure over the PR body and the approving review record, plus the
+    ticket's short repo for the provenance read. A missing, unproven
     or blocking record fails; so does any finding still wanting a fix
     round (graded against the shared fix-round default, so ungradable
     findings fail closed), and a body that never links the ticket.
@@ -442,6 +453,14 @@ def _check_objectives(body, ticket_number: int, record) -> Check:
             FAIL,
             "no approving review record: objectives need an approve or "
             "approve-with-findings record with every finding filed or fixed",
+        )
+    if reviewrecord.proving_leaf(record, ticket_repo, ticket_number) is None:
+        return Check(
+            "objectives",
+            FAIL,
+            "the review record is unproven: objectives need an approve or "
+            "approve-with-findings record from a reviewer the drive started "
+            "for this ticket",
         )
     if reviewrecord.is_self_review(record):
         return Check(
@@ -561,7 +580,7 @@ def _evaluate(
     checks.append(_check_review(ticket_repo, ticket_number, record, found, head))
     if full:
         checks.append(_check_comments(threads, threads_error))
-        checks.append(_check_objectives(pr.body, ticket_number, record))
+        checks.append(_check_objectives(pr.body, ticket_number, record, ticket_repo))
         checks.append(_check_tests(files, files_error, pr.labels))
     if "checks" in skip_set:
         checks.append(Check("checks", SKIPPED, "skipped by --skip checks"))

@@ -28,10 +28,15 @@ import os
 import tempfile
 import time
 
-from korapy import paths
+from korapy import paths, units
 
 #: Where review records live under a ticket's session dir.
 REVIEWS_DIRNAME = "reviews"
+
+#: The reviewer role: only a session the drive launched under this
+#: role can back a record. The spelling matches `prompts.ROLES`;
+#: the literal here matches `drive`, which spells roles inline too.
+REVIEWER_ROLE = "reviewer"
 
 
 def _pairs(short_to_tracker):
@@ -252,12 +257,68 @@ def is_self_review(record) -> bool:
     return bool(reviewer) and reviewer == author
 
 
+def _under(candidate, leaf):
+    """Whether `candidate` is the leaf dir or lies under it. Pure.
+
+    Only an absolute path can sit under a leaf: a blank or relative
+    session never proves anything. Symlinks resolve on both sides so
+    a symlinked sessions root still matches the leaf it holds.
+    """
+    if not isinstance(candidate, str) or not os.path.isabs(candidate):
+        return False
+    try:
+        leaf_real = os.path.realpath(leaf)
+        return os.path.commonpath([os.path.realpath(candidate), leaf_real]) == leaf_real
+    except (OSError, ValueError):
+        return False
+
+
+def proving_leaf(record, repo, number, sessions_root=None):
+    """The drive-started reviewer session backing `record`, or None.
+
+    A record counts only when its `reviewer` names a unit the drive
+    started in one of the ticket's reviewer-role sessions (that
+    session's `units.log` proves the start, never the record's own
+    words) and its `session` lies under that same session's leaf.
+    The ticket identity is the caller's `(repo, number)`, never the
+    record's free-text fields. Anything else (a blank reviewer or
+    session, a reviewer the drive never started for this ticket, a
+    session outside every started reviewer leaf, an unreadable
+    session tree) reads as no proof: the merge and takeoff gates
+    fail the review row instead of merging on it.
+    """
+    if not isinstance(record, dict):
+        return None
+    reviewer = str(record.get("reviewer") or "").strip()
+    session = str(record.get("session") or "").strip()
+    if not reviewer or not session:
+        return None
+    try:
+        leaves = paths.ticket_sessions(repo, number, root=sessions_root)
+    except (paths.PathError, OSError, ValueError):
+        return None
+    for leaf in leaves:
+        if leaf.role != REVIEWER_ROLE:
+            continue
+        try:
+            started = units.started_units(leaf.path)
+        except units.UnitsError:
+            continue
+        if reviewer not in started:
+            continue
+        if _under(session, leaf.path):
+            return leaf.path
+    return None
+
+
 def approves(record):
     """Whether a record lets a change through: approve, with or without findings.
 
     Only from a reviewer other than the author: a self-review, or a
     record naming no reviewer or author to tell them apart, never
-    approves, so no gate can merge on it.
+    approves, so no gate can merge on it. The verdict level only:
+    the merge and takeoff gates additionally require `proving_leaf`
+    to name the drive-started reviewer session behind the record.
     """
     if not isinstance(record, dict):
         return False

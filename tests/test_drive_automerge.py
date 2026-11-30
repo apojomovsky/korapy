@@ -4,8 +4,9 @@ A pass whose rows carry an open linked pull and an approving review
 record attempts one serialized merge through the same path as
 `korapy merge`, then logs the merge or the blocking criteria. The
 step reads no forge data to select its candidate, so a pass with no
-candidate costs zero GitHub calls; `merge.auto = false` (or no
-forge seam) disables the step the same way. Fakes only: a temporary
+candidate costs zero GitHub calls; auto-merge is opt-in per project
+(`merge.auto = true`), and without it (or with no forge seam) the
+step only reports readiness. Fakes only: a temporary
 board store, stub policies, an in-memory forge, review records on
 disk under a temporary sessions root. No `gh`, no systemd, no
 network, no real state dir.
@@ -22,6 +23,7 @@ from korapy.eligibility import LinkedPull, TicketRow
 from tests.test_drive import stored
 from tests.test_drive_claims import FakeLauncher, drive_pass
 from tests.test_forge import MERGE_SHA, FakeForge, make_pr
+from tests.test_reviewrecord import prove_reviewer
 from tests.test_tracker import FakeTracker, reading
 
 NOW = 2000.0
@@ -138,6 +140,7 @@ class AutoMergePassTest(unittest.TestCase):
         os.makedirs(self.policies)
 
     def write_record(self, number=7, head=HEAD, verdict="approve", findings=()):
+        leaf = prove_reviewer(SHORT, number, "reviewer-1", self.sessions)
         reviewrecord.write_record(
             SHORT,
             number,
@@ -146,6 +149,7 @@ class AutoMergePassTest(unittest.TestCase):
             author="worker-1",
             verdict=verdict,
             findings=list(findings),
+            session=leaf,
             sessions_root=self.sessions,
         )
         return record(number, head, verdict, findings)
@@ -346,10 +350,29 @@ class AutoMergePassTest(unittest.TestCase):
         self.assertEqual(fake.calls, [])
         self.assertNotIn("merged", err)
 
-    def test_missing_project_file_merges_by_default(self):
+    def test_missing_project_file_reports_readiness_only(self):
         store = stored(self.db, [(REPO, 7, "open")])
         self.addCleanup(store.close)
         canned = self.write_record()
+        fake = FakeForge(
+            pulls=[
+                make_pr(repo=REPO, number=9, base_sha="a" * 40, head_sha=HEAD, body="Closes #7")
+            ],
+            files={(REPO, 9): ("tests/test_x.py",)},
+        )
+        code, _, err, _ = self.run_auto(store, fake, {(REPO, 7): canned}, merge_auto=None)
+        self.assertEqual(code, 0)
+        self.assertEqual(fake.calls, [])
+        self.assertNotIn("merged", err)
+
+    def test_project_file_opts_into_auto_merge(self):
+        store = stored(self.db, [(REPO, 7, "open")])
+        self.addCleanup(store.close)
+        canned = self.write_record()
+        root = os.path.join(self.policies, "ops", "blue")
+        os.makedirs(root, exist_ok=True)
+        with open(os.path.join(root, "korapy.toml"), "w", encoding="utf-8") as handle:
+            handle.write("[merge]\nauto = true\n")
         fake = FakeForge(
             pulls=[
                 make_pr(repo=REPO, number=9, base_sha="a" * 40, head_sha=HEAD, body="Closes #7")

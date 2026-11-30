@@ -85,6 +85,17 @@ class AreaSite(NamedTuple):
     unreadable: int
 
 
+class MergeAutoSite(NamedTuple):
+    """One project's auto-merge reading for the doctor rows.
+
+    `auto` is the resolved `merge.auto` for the project: true means
+    the drive pass merges a ready pull request without a human.
+    """
+
+    project: str
+    auto: bool
+
+
 class HubProbe(NamedTuple):
     """The hub version probe, gathered once by production, carried as data.
 
@@ -221,6 +232,10 @@ class Env(NamedTuple):
     #: None means the caller has no reading, and then the report
     #: carries no `area:*` rows.
     area_sites: Sequence[AreaSite] | None = None
+    #: Per-project auto-merge readings, gathered once by production.
+    #: None means the caller has no reading, and then the report
+    #: carries no `merge-auto:*` rows.
+    merge_auto_sites: Sequence[MergeAutoSite] | None = None
     #: The freeze reading: the dict `freeze.freeze_view` returns, the
     #: exception reading it raised, or None. None means the caller has
     #: no reading, and then the report carries no freeze row.
@@ -444,6 +459,33 @@ def _check_area_sites(sites: Sequence[AreaSite] | None) -> list[Check]:
                     "with (pulls unreadable): the lock is serializing on an outage",
                     "set drive.area_fail_open during a known outage, then run "
                     "`korapy doctor` again",
+                )
+            )
+    return found
+
+
+def _check_merge_auto(sites: Sequence[MergeAutoSite] | None) -> list[Check]:
+    """Auto-merge warnings, one per opted-in project.
+
+    None means the caller has no reading: no rows. A project with
+    `merge.auto` on warns: the drive pass merges a ready pull
+    request there without a human, so the opt-in stays visible
+    after the default flip. A project with it off (the default)
+    reports nothing.
+    """
+    if sites is None:
+        return []
+    found = []
+    for site in sites:
+        if site.auto:
+            found.append(
+                Check(
+                    f"merge-auto:{site.project}",
+                    "warn",
+                    f"project {site.project} sets merge.auto = true: the drive pass "
+                    "merges a ready pull request without a human",
+                    "set merge.auto = false in korapy.toml to report readiness only, "
+                    "then run `korapy doctor` again",
                 )
             )
     return found
@@ -1146,6 +1188,7 @@ def run_checks(env: Env) -> list[Check]:
         *_check_drive_timer(env.timer_state),
         *_check_drive_projects(env.project_problems, env.project_policies),
         *_check_area_sites(env.area_sites),
+        *_check_merge_auto(env.merge_auto_sites),
         *check_freeze(env.freeze_view, env.freeze_max_age_s),
         *_check_readers(env.reader_errors),
         *check_quota(env.quota_view),
@@ -1979,6 +2022,32 @@ def load_area_report() -> list[AreaSite] | None:
     return sites
 
 
+def load_merge_auto_report() -> list[MergeAutoSite] | None:
+    """Per-project auto-merge readings for the live report, or None.
+
+    A project whose resolved `merge.auto` is on reports it, so the
+    opt-in stays visible; the off default reports nothing. Every
+    fallible gathering degrades to report data, never a traceback:
+    an unreadable registry reads as no reading (the projects row
+    already fails), and a project whose config does not resolve is
+    skipped (its settings error already reads through that row).
+    Only the CLI calls this; tests inject MergeAutoSite data
+    instead.
+    """
+    try:
+        registered = projects.load_all()
+    except (projects.ProjectsError, paths.PathError, settings.SettingsError, OSError):
+        return None
+    sites = []
+    for project in registered:
+        try:
+            auto = settings.load(root=project.root)[drive.MERGE_AUTO_SETTING]
+        except settings.SettingsError:
+            continue
+        sites.append(MergeAutoSite(project.name, bool(auto)))
+    return sites
+
+
 def load_project_problems() -> list[str]:
     """The registry problems for the live report: bad files and policy
     entries that do not resolve. A gathering failure is one problem
@@ -2304,6 +2373,7 @@ def production_env() -> Env:
     )
     project_problems, project_policies = load_project_report()
     area_sites = load_area_report()
+    merge_auto_sites = load_merge_auto_report()
     timer_state = load_timer_state()
     try:
         freeze_max_age_s = (
@@ -2345,6 +2415,7 @@ def production_env() -> Env:
         project_problems=project_problems,
         project_policies=project_policies,
         area_sites=area_sites,
+        merge_auto_sites=merge_auto_sites,
         timer_state=timer_state,
         freeze_view=load_freeze_view(resolved),
         freeze_max_age_s=freeze_max_age_s,

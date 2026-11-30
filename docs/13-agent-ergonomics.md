@@ -408,10 +408,11 @@ outcome; it owns the merge verb and its errors, so the drive
 never imports the forge and host read paths stay forge-free
 (section 8). Candidate selection reads no forge data, so a pass
 with no candidate costs zero GitHub calls; the attempt itself
-costs the merge path's reads. `merge.auto` (default true) is the
-kill switch: false keeps today's report-ready behavior and
-merges nothing. A merge never changes the pass exit code.
-`--plan` never attempts a merge and contacts no forge.
+costs the merge path's reads. `merge.auto` (default false) is the
+opt-in: true merges a ready pull request, false keeps today's
+report-ready behavior and merges nothing. A merge never changes
+the pass exit code. `--plan` never attempts a merge and contacts
+no forge.
 
 ## 6. The gate: config, skips, reporting
 

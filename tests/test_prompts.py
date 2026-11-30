@@ -293,6 +293,8 @@ class BuiltinsTest(PromptsCase):
             "--verdict",
             "--finding",
             "--author",
+            "--session",
+            "$KORAPY_SESSION",
             "a prose verdict alone is not a review",
         ):
             self.assertIn(snippet, text)

@@ -543,6 +543,16 @@ def _check_review(required, repo, number, toplevel, base):
     fix = f"ask a reviewer for a verdict on {short}, then record it: `{command} --reviewer <reviewer-id>`"
     if record is None:
         return Check("review", FAIL, f"no approving review record for commit {short}", fix)
+    if reviewrecord.proving_leaf(record, repo, number) is None:
+        return Check(
+            "review",
+            FAIL,
+            f"the review record for commit {short} is unproven: "
+            f"`{record.get('reviewer') or 'a reviewer'}` was not started by the drive "
+            "as a reviewer for this ticket, or the record names no session under "
+            "its leaf",
+            fix,
+        )
     if reviewrecord.is_self_review(record):
         return Check(
             "review",

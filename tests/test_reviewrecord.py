@@ -14,10 +14,35 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
-from korapy import cli, drive, mergeup, paths, reviewcli, reviewrecord, settings
+from korapy import cli, drive, mergeup, paths, reviewcli, reviewrecord, settings, units
 from tests.test_forge import FakeForge, make_pr
 
 REPO = "lib"
+
+
+def prove_reviewer(repo, number, reviewer, sessions_root, gen=0):
+    """A drive-started reviewer session naming `reviewer`; returns the leaf.
+
+    Writes the `reviewer-<gen>` leaf (with a prompt, so the session
+    listing sees it) and its `units.log` entry, the way `launch`
+    records a reviewer start. Other test modules import this helper
+    instead of hand-rolling the layout, so every provenance setup
+    agrees on what a started reviewer session looks like.
+    """
+    leaf = paths.role_session_dir(repo, number, "reviewer", gen, root=sessions_root)
+    os.makedirs(leaf, exist_ok=True)
+    with open(os.path.join(leaf, "prompt.md"), "w", encoding="utf-8") as handle:
+        handle.write("# Reviewer\n")
+    log = os.path.join(leaf, units.UNITS_LOG)
+    try:
+        with open(log, encoding="utf-8") as handle:
+            logged = [line.strip() for line in handle if line.strip()]
+    except OSError:
+        logged = []
+    if reviewer not in logged:
+        with open(log, "a", encoding="utf-8") as handle:
+            handle.write(reviewer + "\n")
+    return leaf
 
 
 def git_in(cwd, *cmd):
@@ -188,6 +213,141 @@ class RecordTest(unittest.TestCase):
         self.assertEqual(reviewrecord.commit_id(""), "")
 
 
+class ProvingLeafTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = os.path.realpath(tmp.name)
+
+    def record(self, reviewer="reviewer-1", session=None, **kw):
+        entry = {"verdict": "approve", "reviewer": reviewer, "author": "worker-1"}
+        entry.update(kw)
+        if session is not None:
+            entry["session"] = session
+        return entry
+
+    def test_a_drive_started_reviewer_session_proves(self):
+        leaf = prove_reviewer(REPO, 1, "reviewer-1", self.root)
+        self.assertEqual(
+            reviewrecord.proving_leaf(self.record(session=leaf), REPO, 1, sessions_root=self.root),
+            leaf,
+        )
+
+    def test_a_record_without_a_session_is_unproven(self):
+        prove_reviewer(REPO, 1, "reviewer-1", self.root)
+        self.assertIsNone(
+            reviewrecord.proving_leaf(self.record(), REPO, 1, sessions_root=self.root)
+        )
+
+    def test_a_reviewer_the_drive_never_started_is_unproven(self):
+        leaf = prove_reviewer(REPO, 1, "reviewer-1", self.root)
+        self.assertIsNone(
+            reviewrecord.proving_leaf(
+                self.record(reviewer="reviewer-9", session=leaf),
+                REPO,
+                1,
+                sessions_root=self.root,
+            )
+        )
+
+    def test_a_worker_session_is_unproven_even_for_a_started_reviewer(self):
+        worker = paths.role_session_dir(REPO, 1, "worker", 0, root=self.root)
+        os.makedirs(worker, exist_ok=True)
+        with open(os.path.join(worker, "prompt.md"), "w", encoding="utf-8") as handle:
+            handle.write("# Worker\n")
+        with open(os.path.join(worker, units.UNITS_LOG), "w", encoding="utf-8") as handle:
+            handle.write("reviewer-1\n")
+        self.assertIsNone(
+            reviewrecord.proving_leaf(self.record(session=worker), REPO, 1, sessions_root=self.root)
+        )
+
+    def test_a_worker_unit_claiming_a_reviewer_leaf_is_unproven(self):
+        leaf = prove_reviewer(REPO, 1, "reviewer-1", self.root)
+        self.assertIsNone(
+            reviewrecord.proving_leaf(
+                self.record(reviewer="worker-1", session=leaf),
+                REPO,
+                1,
+                sessions_root=self.root,
+            )
+        )
+
+    def test_a_reviewer_started_for_another_ticket_is_unproven(self):
+        leaf = prove_reviewer(REPO, 2, "reviewer-1", self.root)
+        self.assertIsNone(
+            reviewrecord.proving_leaf(self.record(session=leaf), REPO, 1, sessions_root=self.root)
+        )
+
+    def test_a_second_generation_reviewer_leaf_proves(self):
+        prove_reviewer(REPO, 1, "reviewer-1", self.root, gen=0)
+        leaf = prove_reviewer(REPO, 1, "reviewer-9", self.root, gen=1)
+        self.assertEqual(
+            reviewrecord.proving_leaf(
+                self.record(reviewer="reviewer-9", session=leaf),
+                REPO,
+                1,
+                sessions_root=self.root,
+            ),
+            leaf,
+        )
+
+    def test_provenance_ignores_the_author(self):
+        leaf = prove_reviewer(REPO, 1, "reviewer-1", self.root)
+        self.assertEqual(
+            reviewrecord.proving_leaf(
+                self.record(author="reviewer-1", session=leaf),
+                REPO,
+                1,
+                sessions_root=self.root,
+            ),
+            leaf,
+        )
+
+    def test_a_session_outside_the_leaf_is_unproven(self):
+        leaf = prove_reviewer(REPO, 1, "reviewer-1", self.root)
+        outside = leaf + "-evil"
+        os.makedirs(outside, exist_ok=True)
+        self.assertIsNone(
+            reviewrecord.proving_leaf(
+                self.record(session=outside), REPO, 1, sessions_root=self.root
+            )
+        )
+        self.assertIsNone(
+            reviewrecord.proving_leaf(
+                self.record(session="relative/path"), REPO, 1, sessions_root=self.root
+            )
+        )
+
+    def test_ids_with_surrounding_whitespace_still_prove(self):
+        leaf = prove_reviewer(REPO, 1, "reviewer-1", self.root)
+        self.assertEqual(
+            reviewrecord.proving_leaf(
+                self.record(reviewer="  reviewer-1 ", session=leaf + os.sep),
+                REPO,
+                1,
+                sessions_root=self.root,
+            ),
+            leaf,
+        )
+
+    def test_blank_and_missing_inputs_are_unproven(self):
+        leaf = prove_reviewer(REPO, 1, "reviewer-1", self.root)
+        for record in (
+            None,
+            "approve",
+            {},
+            self.record(reviewer="", session=leaf),
+            self.record(reviewer="reviewer-1", session="  "),
+        ):
+            with self.subTest(record=record):
+                self.assertIsNone(
+                    reviewrecord.proving_leaf(record, REPO, 1, sessions_root=self.root)
+                )
+        self.assertIsNone(
+            reviewrecord.proving_leaf(self.record(session=leaf), "../x", 1, sessions_root=self.root)
+        )
+
+
 class ResolveCommitTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -317,6 +477,21 @@ class VerbTest(unittest.TestCase):
             self.assertEqual(self.record("HEAD")[0], 0)
         record = reviewrecord.read_record(REPO, 7, self.head)
         self.assertEqual(record["reviewer"], "agent-9")
+
+    def test_the_session_defaults_to_the_session_env(self):
+        leaf = os.path.join(self.sessions, f"{REPO}-7", "reviewer-0")
+        with mock.patch.dict(os.environ, {"KORAPY_SESSION": leaf}):
+            self.assertEqual(self.record("HEAD", "--reviewer", "reviewer-1")[0], 0)
+        record = reviewrecord.read_record(REPO, 7, self.head)
+        self.assertEqual(record["session"], leaf)
+
+    def test_an_explicit_session_wins_over_the_session_env(self):
+        leaf = os.path.join(self.sessions, f"{REPO}-7", "reviewer-0")
+        with mock.patch.dict(os.environ, {"KORAPY_SESSION": "/sessions/elsewhere"}):
+            code, _, _ = self.record("HEAD", "--reviewer", "reviewer-1", "--session", leaf)
+            self.assertEqual(code, 0)
+        record = reviewrecord.read_record(REPO, 7, self.head)
+        self.assertEqual(record["session"], leaf)
 
     def test_no_reviewer_at_all_is_refused(self):
         code, _, err = self.record("HEAD")
