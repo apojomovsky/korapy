@@ -1422,6 +1422,12 @@ class PushEnvTest(OpsCase):
                 found[key] = value
         return found
 
+    def test_the_unit_env_names_the_agent_and_its_session(self):
+        unit, _ = self.start()
+        env = self.setenv(self.system.started[-1])
+        self.assertEqual(env["KORAPY_AGENT_ID"], unit)
+        self.assertEqual(env["KORAPY_SESSION"], self.leaf("lib", 5))
+
     def test_the_fallback_env_reaches_the_unit(self):
         unit, _ = self.start()
         env = self.setenv(self.system.started[-1])
@@ -1435,6 +1441,7 @@ class PushEnvTest(OpsCase):
         with mock.patch.object(runtimes, "get", return_value=FakeAdapter()):
             _, _ = self.start(number=6, role="reviewer")
         env = self.setenv(self.system.started[-1])
+        self.assertEqual(env["KORAPY_SESSION"], self.leaf("lib", 6, role="reviewer"))
         self.assertEqual(env["GIT_CONFIG_COUNT"], "4")
         self.assertEqual(env["GIT_TERMINAL_PROMPT"], "0")
 

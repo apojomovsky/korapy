@@ -44,6 +44,12 @@ REGISTERED_NOTE = "(registered agent, counts until its heartbeat goes stale)"
 #: The unit's environment entry that names the agent, read by the agent's hooks.
 AGENT_ID_VAR = "KORAPY_AGENT_ID"
 
+#: The unit's environment entry naming its own session leaf, read by
+#: `korapy review record` as the default `--session`: the gate binds
+#: a record to the session that wrote it, so the reviewer passes its
+#: own leaf without spelling a host path.
+SESSION_VAR = "KORAPY_SESSION"
+
 #: The session file holding the prompt role the launch ran with, so a
 #: resume runs the same reviewer mode. Absent for prompt-file launches
 #: and for sessions launched before roles were recorded.
@@ -554,6 +560,7 @@ def unproven(tgt, number, *, list_fn):
 def _env(adapter, session, unit, extra=None):
     env = dict(adapter.env(session))
     env[AGENT_ID_VAR] = unit
+    env[SESSION_VAR] = session
     if extra:
         env.update(extra)
     return env

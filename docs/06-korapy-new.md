@@ -226,7 +226,7 @@ Rules, with reasons:
 The board needs a fixed label set before the first agent runs. `new` does not
 invent its own set: it bootstraps exactly the labels the rest of korapy reads:
 
-- `ready` (what `board.ready` defaults to; the eligibility label);
+- `ready` (the dispatch label new projects opt into through `board.ready`);
 - `needs-triage`, `needs-decision` (the triage and decision flow);
 - `hold` (blocks `resume` until a human removes it);
 - `priority:urgent`, `priority:high`, `priority:normal`, `priority:low`,

@@ -323,7 +323,11 @@ eligibility = "korapy.policies:basic"
 It selects open, unheld, unblocked tickets with no linked pull
 merged since the claim start (a ticket whose
 work landed during its claim stays withdrawn, so no new
-round starts on landed work), weighted by board priority. A ticket
+round starts on landed work), weighted by board priority. When
+`board.ready` names a label in the top-level `[board]` table, only
+tickets carrying that label select: `korapy init` writes
+`ready = "ready"` for new projects, while existing projects keep
+dispatching everything until they set it. A ticket
 with an open linked pull stays selected: the gate refuses the fresh
 start on it, routes a finished worker to a reviewer takeover, and
 grades an approving record as merge-ready, so the row stays visible
@@ -652,7 +656,12 @@ clean merge-up of the PR base, with every finding. The commit must be
 the PR head. Exit 0 only for `approve` or `approve-with-findings`.
 `review record` states one verdict on one commit of a ticket, once; a
 self-review (reviewer naming the change's author as its own reviewer)
-is refused. Findings attach as repeatable `--finding severity:text`
+is refused. A record counts only when its reviewer is a unit the
+drive started in a reviewer-role session for that ticket and its
+session lies under that leaf (`--session` defaults to
+`$KORAPY_SESSION`, which every unit carries): anything else fails
+the review rows, so a coordinator shell cannot approve a change by
+hand. Findings attach as repeatable `--finding severity:text`
 with severities `high`, `normal` and `low`.
 
 `takeoff` is the project-level gate before a PR: the remote base (read
