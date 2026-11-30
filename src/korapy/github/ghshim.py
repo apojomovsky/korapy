@@ -25,6 +25,10 @@ agent that sets it by hand only skips its own accounting; it gains no
 other access. The same marker exempts Korapy's own verbs from the role
 deny list below, so `korapy merge` keeps working from inside an agent
 session while a direct `gh pr merge` from the same session is refused.
+The marker is forgeable by the same-uid agent (one export bypasses the
+whole list), so it tells korapy's verbs from direct calls only against a
+confused deputy, never against deliberate evasion. A separate uid with
+its own login is the real boundary and needs its own design.
 
 Besides pacing, the shim enforces a per-role deny list. The agent's role
 comes from the session's role file (`launch.ROLE_FILE`), found through the
@@ -99,6 +103,12 @@ _PROTECTED_FOLDED = frozenset(name.casefold() for name in PROTECTED_LABELS)
 
 #: `repo` subcommands agents never run: destructive repository changes.
 _REPO_DENIED = frozenset({"delete", "archive", "rename", "transfer", "edit"})
+
+#: (`first`, `second`) shapes that mutate despite costing as reads, denied
+#: for reviewers on top of the shared list. The pacing heuristic costs them
+#: as reads (checking out, branching, copying label definitions), but none
+#: is commenting or reviewing.
+_REVIEWER_DENIED = frozenset({("pr", "checkout"), ("issue", "develop"), ("label", "clone")})
 
 #: Non-GET `gh api` endpoint shapes agents may still write, as
 #: `(method, path-substring)` pairs matched case-sensitively. Empty: agent
@@ -604,7 +614,7 @@ def _agent_refusal(words, role):
                 sorted(name for name in PROTECTED_LABELS if name.casefold() in touched)
             )
             return (
-                f"gh shim: refusing `gh {first} edit` for role {role}: the {names} "
+                f"gh shim: refusing `gh {first} {second}` for role {role}: the {names} "
                 "label(s) are managed by the loop; no korapy verb changes them, so ask "
                 "the operator instead"
             )
@@ -629,24 +639,22 @@ def _has_approve(words):
 
 
 def _edit_labels(words):
-    """Label names an `issue edit` or `pr edit` assigns or removes, else [].
+    """Label names an `issue`/`pr` `create` or `edit` assigns or removes, else [].
 
-    Both flag forms (`--add-label a,b` and `--add-label=a,b`), repeatable
-    and comma-separated; anything else is not a label edit.
+    `--label`, `--add-label` and `--remove-label`, both flag forms
+    (`--add-label a,b` and `--add-label=a,b`), repeatable and
+    comma-separated; anything else sets no label.
     """
-    if len(words) < 2 or words[0] not in ("issue", "pr") or words[1] != "edit":
+    if len(words) < 2 or words[0] not in ("issue", "pr") or words[1] not in ("create", "edit"):
         return []
     found = []
     index = 2
     while index < len(words):
         word = words[index]
-        if word in ("--add-label", "--remove-label") and index + 1 < len(words):
+        if word in ("--label", "--add-label", "--remove-label") and index + 1 < len(words):
             found.extend(words[index + 1].split(","))
             index += 2
-        elif word.startswith("--add-label="):
-            found.extend(word.split("=", 1)[1].split(","))
-            index += 1
-        elif word.startswith("--remove-label="):
+        elif word.startswith(("--label=", "--add-label=", "--remove-label=")):
             found.extend(word.split("=", 1)[1].split(","))
             index += 1
         else:
@@ -695,10 +703,15 @@ def _reviewer_allowed(words):
     """Whether a reviewer may run argv: reads, comments and reviews only.
 
     Local-only commands and reads pass on cost; comment and review writes
-    pass by shape. Anything else costed as a write is refused (a missed
-    word undercharges one call, and the bucket absorbs it for pacing, but
-    the reviewer list fails closed).
+    pass by shape. Shapes in `_REVIEWER_DENIED` mutate despite costing as
+    reads (checkout, branching, copying labels), so they are refused
+    explicitly; anything else costed as a write is refused too. The cost
+    split stays a pacing heuristic, not a security proof: a mutative verb
+    it misses would pass here, so the residual is tracked, not claimed.
     """
+    head = tuple(words[:2])
+    if head in _REVIEWER_DENIED:
+        return False
     cost = cost_for(words)
     if cost is None:
         return True
@@ -706,8 +719,11 @@ def _reviewer_allowed(words):
         return True
     if resource_for(words) == "graphql" and cost == gh.GRAPHQL_CALL_COST:
         return True
-    head = words[:2]
-    return head == ["issue", "comment"] or head == ["pr", "comment"] or head == ["pr", "review"]
+    return (
+        list(head) == ["issue", "comment"]
+        or list(head) == ["pr", "comment"]
+        or list(head) == ["pr", "review"]
+    )
 
 
 def pace_before(cost, resource="graphql"):

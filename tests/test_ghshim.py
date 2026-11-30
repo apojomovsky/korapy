@@ -1271,8 +1271,11 @@ class RefusalTest(unittest.TestCase):
         ["pr", "review", "12", "--request-changes", "--approve"],
         ["issue", "edit", "12", "--add-label", "hold"],
         ["issue", "edit", "12", "--remove-label", "Needs-Decision"],
+        ["issue", "edit", "12", "--add-label", "bug", "--add-label", "hold"],
         ["pr", "edit", "12", "--add-label=ready,bug"],
         ["pr", "edit", "12", "--remove-label", "hold,ready"],
+        ["issue", "create", "--title", "t", "--label", "hold"],
+        ["pr", "create", "--title", "t", "--label", "ready"],
         ["api", "repos/o/r/pulls/12/merge", "-X", "PUT"],
         ["api", "repos/o/r/issues/12", "-X", "DELETE"],
         ["api", "repos/o/r", "--method", "PATCH", "-f", "x=1"],
@@ -1294,6 +1297,9 @@ class RefusalTest(unittest.TestCase):
         ["issue", "comment", "12", "--body", "noted"],
         ["issue", "close", "12"],
         ["issue", "edit", "12", "--add-label", "bug"],
+        ["issue", "create", "--title", "t", "--label", "bug"],
+        ["pr", "checkout", "12"],
+        ["issue", "develop", "12"],
         ["pr", "edit", "12", "--add-label", "bug"],
         ["repo", "view", "o/r"],
         ["repo", "clone", "o/r"],
@@ -1353,6 +1359,10 @@ class ReviewerScopeTest(unittest.TestCase):
             ["issue", "edit", "12", "--add-label", "bug"],
             ["pr", "edit", "12", "--title", "t"],
             ["repo", "delete", "o/r"],
+            # Mutative shapes the pacing heuristic costs as reads.
+            ["pr", "checkout", "12"],
+            ["issue", "develop", "12"],
+            ["label", "clone", "--source", "o/r"],
         ):
             with self.subTest(argv=argv):
                 message = ghshim.refusal_for(argv, "reviewer")
@@ -1397,12 +1407,15 @@ class RoleConstantsAgreeTest(unittest.TestCase):
         self.assertEqual(set(ghshim.AGENT_ROLES), set(prompts.ROLES))
 
     def test_protected_labels_match_their_owners(self):
-        from korapy import policies, tracker
+        from korapy import policies, settings, tracker
 
         self.assertIn("hold", policies.HOLD_LABELS)
         self.assertIn(tracker.NEEDS_DECISION, ghshim.PROTECTED_LABELS)
-        # `board.ready` defaults to "ready" (settings registry); the loop
-        # manages exactly these three labels, so the shim refuses exactly them.
+        # The eligibility default comes from the settings registry, so a
+        # changed default fails here instead of diverging silently.
+        self.assertIn(settings.REGISTRY["board.ready"].default, ghshim.PROTECTED_LABELS)
+        # The loop manages exactly these three labels, so the shim refuses
+        # exactly them.
         self.assertEqual(ghshim.PROTECTED_LABELS, frozenset({"hold", "needs-decision", "ready"}))
 
 
