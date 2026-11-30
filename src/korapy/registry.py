@@ -298,6 +298,9 @@ def register(
     source, so a hook retry never drops an inferred ticket. ``role`` is
     the prompt role the agent was launched with (worker, reviewer,
     triage or research), or None; a re-register without one keeps the previous role.
+    ``model`` is the model the agent runs (the launch's `--model`
+    refinement), or None for the runtime default; a re-register without
+    one keeps the previous model, so a retry never drops it.
     ``profile`` is the agent profile the launch resolved, or None; like
     the role, a re-register without one keeps the previous profile, so
     snapshot shows the recorded profile while the agent runs.
@@ -338,6 +341,8 @@ def register(
             source = EXPLICIT if ticket else None
         if role is None and running:
             role = old.get("role")
+        if model is None and running:
+            model = old.get("model")
         if profile is None and running:
             profile = old.get("profile")
         if max_time_s is None and running:

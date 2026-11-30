@@ -11,6 +11,7 @@ no network beyond loopback, no real state dirs.
 import copy
 import json
 import unittest
+from pathlib import Path
 
 from korapy import snapshot
 from tests.test_serve import DRIVE, ServeCase, healthy_doc
@@ -35,6 +36,7 @@ AGENT_KEYS = {
     "role",
     "profile",
     "model",
+    "title",
     "state",
     "derived",
     "idle_s",
@@ -134,6 +136,16 @@ class SnapshotContract(ServeCase):
                 self.assertTrue(row[field] is None or isinstance(row[field], (int, float)), field)
             for field in ("repo", "number"):
                 self.assertTrue(row[field] is None or isinstance(row[field], (str, int)), field)
+            self.assertTrue(row["title"] is None or isinstance(row["title"], str), row.get("id"))
+
+    def test_fixture_agent_rows_carry_title(self):
+        root = Path(__file__).resolve().parent.parent
+        with open(root / "docs" / "assets" / "dashboard-fixture.json", encoding="utf-8") as handle:
+            doc = json.load(handle)
+        self.assertTrue(doc["agents"])
+        for row in doc["agents"]:
+            self.assertIn("title", row, row.get("id"))
+            self.assertTrue(row["title"] is None or isinstance(row["title"], str), row.get("id"))
 
     def test_ticketless_agents_read_null_repo_and_number(self):
         rows = view((entry("a9", repo=None), "live"))
