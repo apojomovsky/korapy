@@ -30,7 +30,7 @@ from korapy import (
     admission,
     boarddoctor,
     deps,
-    drive,
+    drivestate,
     freeze,
     heavy,
     host_ledger,
@@ -332,7 +332,7 @@ def _check_drive_timer(state: str | None) -> list[Check]:
             Check(
                 "drive-timer",
                 "ok",
-                f"the user timer {drive.TIMER_NAME} is enabled",
+                f"the user timer {drivestate.TIMER_NAME} is enabled",
                 "",
             )
         ]
@@ -341,7 +341,7 @@ def _check_drive_timer(state: str | None) -> list[Check]:
             Check(
                 "drive-timer",
                 "warn",
-                f"the user timer {drive.TIMER_NAME} is installed but not enabled",
+                f"the user timer {drivestate.TIMER_NAME} is installed but not enabled",
                 "run `korapy drive install-timer`",
             )
         ]
@@ -350,8 +350,8 @@ def _check_drive_timer(state: str | None) -> list[Check]:
             Check(
                 "drive-timer",
                 "warn",
-                f"the user timer {drive.TIMER_NAME} is masked and cannot start",
-                f"run `systemctl --user unmask {drive.TIMER_NAME}`, "
+                f"the user timer {drivestate.TIMER_NAME} is masked and cannot start",
+                f"run `systemctl --user unmask {drivestate.TIMER_NAME}`, "
                 "then `korapy drive install-timer`",
             )
         ]
@@ -361,7 +361,7 @@ def _check_drive_timer(state: str | None) -> list[Check]:
         Check(
             "drive-timer",
             "warn",
-            f"the user timer {drive.TIMER_NAME} is not installed ({state})",
+            f"the user timer {drivestate.TIMER_NAME} is not installed ({state})",
             "run `korapy drive install-timer`",
         )
     ]
@@ -1942,7 +1942,7 @@ def load_area_report() -> list[AreaSite] | None:
     except (projects.ProjectsError, paths.PathError, settings.SettingsError, OSError):
         return None
     try:
-        with open(drive.journal_path(), encoding="utf-8") as handle:
+        with open(drivestate.journal_path(), encoding="utf-8") as handle:
             raw = handle.read().splitlines()
     except OSError:
         raw = []
@@ -2067,7 +2067,7 @@ def load_timer_state() -> str:
     timer row reads, or `unreachable: ...` when the manager cannot
     be asked. Only the CLI calls this; tests never call this."""
     try:
-        return drive.timer_state()
+        return drivestate.timer_state()
     except units.Unreachable as err:
         return f"unreachable: {err}"
 

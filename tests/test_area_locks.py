@@ -931,7 +931,9 @@ class AreaDoctorTest(unittest.TestCase):
         project.name = "blue"
         project.root = tmp
         self.enterContext(mock.patch.object(doctor.projects, "load_all", return_value=[project]))
-        self.enterContext(mock.patch.object(doctor.drive, "journal_path", return_value=journal))
+        self.enterContext(
+            mock.patch.object(doctor.drivestate, "journal_path", return_value=journal)
+        )
         self.enterContext(
             mock.patch.object(doctor.settings, "load", return_value={"drive.area_prefix": "area:"})
         )

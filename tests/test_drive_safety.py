@@ -15,7 +15,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from korapy import admission, drive, snapshot
+from korapy import admission, drive, drivestate, snapshot
 from korapy import projects as projects_mod
 from tests.test_drive import policy_source, stored
 from tests.test_drive_claims import FakeLauncher, drive_pass
@@ -597,7 +597,7 @@ class CheckLockTest(unittest.TestCase):
             raise RuntimeError("flock exploded")
 
         with (
-            mock.patch.object(drive, "_flock", side_effect=broken),
+            mock.patch.object(drivestate, "_flock", side_effect=broken),
             mock.patch("os.close", side_effect=real_close, autospec=True) as closed,
         ):
             with self.assertRaises(RuntimeError):
@@ -611,7 +611,7 @@ class CheckLockTest(unittest.TestCase):
             raise OSError(errno.EINTR, "interrupted")
 
         with (
-            mock.patch.object(drive, "_flock", side_effect=broken),
+            mock.patch.object(drivestate, "_flock", side_effect=broken),
             mock.patch("os.close", side_effect=real_close, autospec=True) as closed,
         ):
             with self.assertRaises(OSError):

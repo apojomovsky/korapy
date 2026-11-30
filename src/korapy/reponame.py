@@ -10,8 +10,9 @@ only the CLI touches the registry, the units, the settings and git.
 import datetime
 import os
 
-from korapy import drive, registry
+from korapy import registry
 from korapy.github import forge as ghforge
+from korapy.repomaps import is_project_maps, project_tracker_key
 
 #: Backup files the rename verb leaves beside the store.
 BACKUP_PREFIX = "board-backup-"
@@ -99,7 +100,7 @@ def _short_mapped(project, short, mapping):
     map resolves by name. An ambiguous shared short with no project
     reads as unmapped, so the fail-closed rule decides.
     """
-    if drive._is_project_maps(mapping):
+    if is_project_maps(mapping):
         if project and project in mapping:
             return short in mapping[project]
         trackers = {shorts[short] for shorts in mapping.values() if short in shorts}
@@ -122,7 +123,7 @@ def project_owners(project_shorts, mapping, wanted):
         project
         for project, shorts in (project_shorts or {}).items()
         for short in shorts
-        if drive._project_tracker_key(project, (short, 0), mapping)[0] in wanted
+        if project_tracker_key(project, (short, 0), mapping)[0] in wanted
     }
 
 
@@ -188,7 +189,7 @@ def live_blockers(old, new, *, claims, entries, live_units, mapping, owners=None
             if live_number != number:
                 continue
             if _short_mapped(project, short, mapping):
-                tracker_repo, _ = drive._project_tracker_key(project, (short, live_number), mapping)
+                tracker_repo, _ = project_tracker_key(project, (short, live_number), mapping)
                 if tracker_repo == claim_repo:
                     found.append(f"claim {claim_repo}#{number} by {agent} is held by a live unit")
                     break
@@ -204,7 +205,7 @@ def live_blockers(old, new, *, claims, entries, live_units, mapping, owners=None
         short, number = ticket
         project = (item_entry.get("ticket") or {}).get("project") or None
         if _short_mapped(project, short, mapping):
-            tracker_repo, _ = drive._project_tracker_key(project, ticket, mapping)
+            tracker_repo, _ = project_tracker_key(project, ticket, mapping)
             if tracker_repo in wanted:
                 found.append(f"agent {item_entry['id']} is {state} for {tracker_repo}#{number}")
             continue
