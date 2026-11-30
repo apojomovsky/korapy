@@ -619,14 +619,13 @@ helper.
 ## Appendix A. Second tool: public documented surface
 
 Dated 2026-11-30. Every statement below is DOCUMENTED in the
-provider's public API docs for its cloud service ("Ollama
-Cloud" in that provider's own naming); no account, quota
-number or deployment fact appears. Normative sections of
-this doc still say "provider-b": the appendix binds that
-name to a concrete surface.
+second provider's public API docs for its cloud service;
+no brand, account, quota number or deployment fact appears.
+Normative sections of this doc still say "provider-b": the
+appendix binds that name to a concrete surface.
 
-- Allowance: `GET https://ollama.com/api/balance` with a
-  bearer token (`Authorization: Bearer <token>`). Credit
+- Allowance: `GET /api/balance` on the provider's cloud host
+  with a bearer token (`Authorization: Bearer <token>`). Credit
   plans return `included` with `balance_usd`,
   `allowance_usd` and a `period` (`from`/`until`), plus
   `purchased` with `balance_usd`. Legacy plans return
@@ -635,8 +634,8 @@ name to a concrete surface.
   `resets_at` in UTC. Used percent is `100` minus
   `remaining_percent`, or `1` minus
   `balance_usd / allowance_usd` for credit plans.
-- Spend history: `GET https://ollama.com/api/usage` with
-  `range` of `24h`, `7d` or `30d` and optional
+- Spend history: `GET /api/usage` on the provider's cloud host
+  with `range` of `24h`, `7d` or `30d` and optional
   `group_by=model`. Totals carry `request_count`,
   `usage_usd`, `input_tokens`, `cached_input_tokens` and
   `output_tokens`; per-model `groups` carry `model`,
