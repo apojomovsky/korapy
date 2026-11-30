@@ -324,6 +324,49 @@ class MatrixProof(PrePush):
         self.assertNotIn("green matrix", r.stdout + r.stderr)
 
 
+class SubsetPush(PrePush):
+    """A push touching one module runs the type check plus its own tests.
+
+    The pure `plan`/`report` units cover the decision; this covers the
+    shell dispatch the hook adds around it: the `subset` word split, the
+    `uv check` run, and the `unittest` run over the named modules.
+    """
+
+    def setUp(self):
+        super().setUp()
+        # The plan step resolves korapy the way `uv run` does in the real
+        # checkout; the scratch repo has no project, so put the real
+        # sources on the path instead. The proof step reads the takeoff
+        # cache, which points at a scratch dir like everywhere else.
+        src = Path(__file__).resolve().parent.parent / "src"
+        cache = Path(self.tmp.name) / "cache"
+        cache.mkdir(exist_ok=True)
+        self.env = dict(self.env, PYTHONPATH=str(src), KORAPY_CACHE=str(cache))
+
+    def push_change(self, test_body):
+        target = self.repo / "tests" / "test_ok.py"
+        target.write_text(
+            "import unittest\n\n\nclass Ok(unittest.TestCase):\n"
+            f"    def test_ok(self):\n        {test_body}\n"
+        )
+        git(self.repo, "add", "tests/test_ok.py", env=self.env)
+        git(self.repo, "commit", "-q", "-m", "chore: three", env=self.env)
+        return git(self.repo, "push", "origin", "master", env=self.env)
+
+    def test_a_python_change_runs_the_type_check_and_its_tests(self):
+        r = self.push_change("self.assertTrue(True)")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = r.stdout + r.stderr
+        self.assertIn("affected test module(s)", out)
+        self.assertIn("tests.test_ok", out)
+        self.assertNotIn("whole suite", out)
+
+    def test_a_broken_test_module_fails_the_push(self):
+        r = self.push_change("self.fail('broken')")
+        self.assertNotEqual(r.returncode, 0, r.stderr)
+        self.assertIn("affected tests failed", r.stdout + r.stderr)
+
+
 class PackagedHooks(unittest.TestCase):
     """`korapy init` ships copies of the repo hooks: drift must fail loudly."""
 

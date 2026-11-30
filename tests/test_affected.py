@@ -135,6 +135,12 @@ class Dependents(unittest.TestCase):
     def test_unrelated_modules_do_not_count(self):
         self.assertEqual(affected.dependents(self.graph, "korapy.launch"), {"tests.test_launch"})
 
+    def test_non_test_helpers_under_tests_do_not_count(self):
+        files = dict(FILES)
+        files["tests/helper.py"] = "from korapy import checkstamp\n"
+        graph = affected.build_graph([*MODULES, "tests/helper.py"], reader(files))
+        self.assertNotIn("tests.helper", affected.dependents(graph, "korapy.checkstamp"))
+
 
 class Plan(unittest.TestCase):
     def test_docs_only_runs_nothing(self):

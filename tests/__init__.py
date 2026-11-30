@@ -24,24 +24,33 @@ MIN_TMPFS_FREE_BYTES = 1 << 30
 
 
 def _parse_mounts(text):
-    """{mount point: fstype} for /proc/mounts-style text: one pure parse."""
+    """{mount point: (fstype, options)} for /proc/mounts-style text.
+
+    One pure parse: every mount fact (type and options) comes from this
+    one helper, so `noexec` and fstype can never disagree about a mount.
+    """
     mounts = {}
     for line in (text or "").splitlines():
         fields = line.split()
-        if len(fields) >= 3:
-            mounts[fields[1].replace("\\040", " ")] = fields[2]
+        if len(fields) >= 4:
+            mounts[fields[1].replace("\\040", " ")] = (fields[2], tuple(fields[3].split(",")))
     return mounts
+
+
+def _mount_attrs(path, mounts):
+    """(fstype, options) of the deepest mount point at or above `path`."""
+    best, found = "", ("", ())
+    for mount, attrs in mounts.items():
+        candidate = mount.rstrip("/") or "/"
+        if path == candidate or path.startswith(candidate.rstrip("/") + "/") or candidate == "/":
+            if len(candidate) > len(best):
+                best, found = candidate, attrs
+    return found
 
 
 def _fstype(path, mounts):
     """The fstype of the deepest mount point at or above `path`."""
-    best, found = "", ""
-    for mount, fstype in mounts.items():
-        candidate = mount.rstrip("/") or "/"
-        if path == candidate or path.startswith(candidate.rstrip("/") + "/") or candidate == "/":
-            if len(candidate) > len(best):
-                best, found = candidate, fstype
-    return found
+    return _mount_attrs(path, mounts)[0]
 
 
 def _tmpfs_candidates(env=None):
@@ -55,13 +64,20 @@ def _tmpfs_candidates(env=None):
 
 
 def choose_tmp_base(entries):
-    """The first tmpfs entry with room, else None. Pure.
+    """The first executable tmpfs entry with room, else None. Pure.
 
-    `entries` are `(path, fstype, free_bytes)` in preference order;
-    `free_bytes` None means unmeasurable, which never wins.
+    `entries` are `(path, fstype, free_bytes, options)` in preference
+    order; `free_bytes` None means unmeasurable, which never wins, and
+    a `noexec` mount never wins either: fixtures execute from the temp
+    root, so a non-executing tmpfs fails far from its cause.
     """
-    for path, fstype, free in entries:
-        if fstype == "tmpfs" and free is not None and free >= MIN_TMPFS_FREE_BYTES:
+    for path, fstype, free, options in entries:
+        if (
+            fstype == "tmpfs"
+            and free is not None
+            and free >= MIN_TMPFS_FREE_BYTES
+            and "noexec" not in (options or ())
+        ):
             return path
     return None
 
@@ -88,7 +104,8 @@ def _suite_tmp_root():
             free = shutil.disk_usage(base).free
         except OSError:
             free = None
-        entries.append((base, _fstype(base, mounts), free))
+        fstype, options = _mount_attrs(base, mounts)
+        entries.append((base, fstype, free, options))
     base = choose_tmp_base(entries)
     if base is None:
         return tempfile.mkdtemp(prefix="korapy-suite-tmp-")

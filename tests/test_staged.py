@@ -52,6 +52,16 @@ class ScanLine(unittest.TestCase):
         ):
             self.assertEqual(staged.scan_line(text), [], text)
 
+    def test_service_ssh_identity_passes(self):
+        # Built by substitution, like the hits below: no source line
+        # carries a scannable address either way.
+        line = "Accepts `git@" + "github.com:owner/name`"
+        self.assertEqual(staged.scan_line(line), [])
+
+    def test_other_identities_at_the_service_domain_hit(self):
+        hits = staged.scan_line("contact jane@" + "github.com for access")
+        self.assertEqual([rule for rule, _ in hits], [staged.RULE_PERSONAL])
+
     def test_foreign_ip_hits(self):
         hits = staged.scan_line("the host is 10.20.30." + "40 today")
         self.assertEqual([rule for rule, _ in hits], [staged.RULE_PERSONAL])
@@ -128,9 +138,26 @@ index 111..222 100644
         )
         self.assertEqual(staged.scan_diff(diff), [])
 
-    def test_unparsable_nonempty_diff_fails_closed(self):
-        found = staged.scan_diff("not a diff at all\n")
+    def test_text_without_added_lines_is_clean(self):
+        self.assertEqual(staged.scan_diff("not a diff at all\n"), [])
+
+    def test_pure_rename_has_no_added_lines(self):
+        diff = (
+            "diff --git a/old.py b/new.py\n"
+            "similarity index 100%\n"
+            "rename from old.py\n"
+            "rename to new.py\n"
+        )
+        self.assertEqual(staged.scan_diff(diff), [])
+
+    def test_mode_only_change_has_no_added_lines(self):
+        diff = "diff --git a/f.sh b/f.sh\nold mode 100644\nnew mode 100755\n"
+        self.assertEqual(staged.scan_diff(diff), [])
+
+    def test_added_line_without_a_file_header_fails_closed(self):
+        found = staged.scan_diff("@@ -1 +1 @@\n+orphan added line\n")
         self.assertEqual(len(found), 1)
+        self.assertEqual(found[0].rule, staged.RULE_CONFLICT)
 
 
 class FormatReport(unittest.TestCase):
@@ -156,6 +183,16 @@ class FormatArgv(unittest.TestCase):
         start = hook.index("uv format")
         words = hook[start:].split()
         self.assertEqual(tuple(words[: len(staged.FORMAT_ARGV)]), staged.FORMAT_ARGV)
+
+    def test_format_argv_matches_makefile_lint(self):
+        from pathlib import Path
+
+        lines = (Path(__file__).resolve().parent.parent / "Makefile").read_text().splitlines()
+        lint = [line for line in lines if line.strip().startswith("uv format --check")]
+        self.assertEqual(len(lint), 1)
+        # The Makefile formats the whole tree, so it carries no `--`
+        # separator; every other word must match the hook's check.
+        self.assertEqual(tuple(lint[0].split()), tuple(w for w in staged.FORMAT_ARGV if w != "--"))
 
 
 if __name__ == "__main__":

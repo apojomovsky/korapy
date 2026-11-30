@@ -24,9 +24,9 @@
 set -uo pipefail
 unset "${!GIT_@}" 2>/dev/null || true
 
-# Every pushed ref line, saved for the gates below: stdin arrives once
-# and the guard loop consumes it, so the changed-path collection after
-# the loop re-reads this copy.
+# Every pushed ref line, saved to a file: stdin arrives once and the
+# guard loop consumes it, so installed copies and later gates re-read
+# this copy instead of the consumed stdin.
 pushed_refs="$(mktemp)" || exit 1
 trap 'rm -f "$pushed_refs"' EXIT
 

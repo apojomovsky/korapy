@@ -70,6 +70,16 @@ def is_test(path):
     return name.startswith(TEST_PREFIX) and name.endswith(PYTHON_SUFFIX)
 
 
+def _is_test_module(name):
+    """True when dotted `name` is a test module discovery loads.
+
+    The graph keys are dotted names and `is_test` decides over paths;
+    this adapter is its only other reader, so one helper still defines
+    what a test module is.
+    """
+    return is_test((name or "").replace(".", "/") + PYTHON_SUFFIX)
+
+
 def is_python(path):
     """True when `path` is a Python file the type check covers."""
     return (path or "").endswith(PYTHON_SUFFIX)
@@ -192,10 +202,10 @@ def dependents(graph, changed):
     found = {
         name
         for name, deps in graph.items()
-        if name.startswith("tests.")
+        if _is_test_module(name)
         and any(_matches(dep, changed) or _matches(changed, dep) for dep in deps)
     }
-    if changed in graph and changed.startswith("tests."):
+    if changed in graph and _is_test_module(changed):
         found.add(changed)
     return found
 

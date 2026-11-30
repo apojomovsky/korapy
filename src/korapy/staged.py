@@ -48,6 +48,11 @@ EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 #: project's own invalid domain for example addresses.
 ALLOWED_DOMAINS = ("example.com", "example.net", "example.org", "korapy.invalid")
 
+#: Exact service identities an added line may carry: the SSH user every
+#: GitHub remote URL uses (`git@github.com:owner/name`). A public service
+#: host, not personal data; anything else at the domain still hits.
+ALLOWED_IDENTITIES = frozenset({"git@github.com"})
+
 #: An IPv4 address with every octet in range. The allowlist below names
 #: the ranges documentation may carry.
 IPV4_RE = re.compile(r"\b(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\b")
@@ -98,6 +103,8 @@ def python_files(paths):
 
 
 def _email_allowed(address):
+    if address.lower() in ALLOWED_IDENTITIES:
+        return True
     domain = address.rsplit("@", 1)[-1].lower()
     return any(domain == allowed or domain.endswith("." + allowed) for allowed in ALLOWED_DOMAINS)
 
@@ -153,11 +160,14 @@ def scan_diff(diff):
     """The findings in a unified diff's added lines.
 
     Parses `+++ b/<path>` headers and `@@ ... +<start> @@` hunks with no
-    context (`git diff -U0`); every `+` line but the header counts. An
-    unparsable diff is not empty evidence: it yields one finding that
-    fails the gate closed instead of waving the commit through.
+    context (`git diff -U0`); every `+` line under a header counts. A `+`
+    line with no header above it could hide an added line the parser
+    cannot place, so that fails the gate closed. Anything else with no
+    added lines (a pure rename, a mode change, a deletion) is clean:
+    there is nothing to scan.
     """
     added = []
+    stray = False
     path = None
     lineno = 0
     for line in (diff or "").splitlines():
@@ -171,13 +181,15 @@ def scan_diff(diff):
         elif line.startswith("@@ "):
             match = re.search(r"\+(\d+)", line)
             lineno = int(match.group(1)) if match else 0
-        elif path is not None and line.startswith("+") and not line.startswith("+++"):
-            added.append((path, lineno, line[1:]))
-            lineno += 1
+        elif line.startswith("+") and not line.startswith("+++"):
+            if path is None:
+                stray = True
+            else:
+                added.append((path, lineno, line[1:]))
+                lineno += 1
         elif path is not None and line.startswith(" "):
             lineno += 1
-    text = diff or ""
-    if text.strip() and "+++" not in text and "Binary files" not in text:
+    if stray:
         return [Finding("", 0, RULE_CONFLICT, "unparsable diff: inspect the staged change")]
     return scan_lines(added)
 
