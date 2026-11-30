@@ -302,63 +302,263 @@ of the time).
 
 ## 4. Visual system
 
-- **Type.** The system UI stack, one monospace stack for peek and
-  timestamps. Five sizes: 12, 14, 16, 20, 28 px (as rem). Body 16 px
-  on phones, table text 14 px. Weight 600 for headings and status
-  words, 700 only for big numbers.
-- **Spacing.** A 4 px base: 4, 8, 12, 16, 24, 32. Cards use 16 px
-  padding and 24 px gaps. One radius (6 px).
-- **Colour.** Neutrals for almost everything; colour carries meaning
-  only. Five meaning colours, each with a light and a dark value and a
-  tinted background: ok (green), waiting or warning (amber), problem
-  (red), needs you (violet, used nowhere else), link and focus
-  (blue). The values are the custom properties in
-  `docs/assets/ui-redesign/mockup.css`. Text colours meet WCAG AA
-  (4.5:1) on their surface in both themes.
-- **Never colour alone.** Every status is a glyph plus a word:
-  `● running`, `◐ quiet`, `✕ lost` / `✕ failed`, `○ ended`,
-  `‖ held`, `◆ needs you`, `✓ ok`, `▲ warning`. Glyphs are plain
-  Unicode in CSS `content`, so there is no icon font and no image.
-- **Dark and light.** `prefers-color-scheme` only, no toggle in the
-  first version; both themes are designed, not inverted.
-- **Density.** Comfortable on phones (44 px targets, one column),
-  compact on desktop (tables at 14 px, two columns: content and the
-  pane). One breakpoint at 760 px.
-- **Meters.** Thin inline SVG bars with widths as SVG attributes
-  (CSP-safe, as doc 12 decided), a tick for a reserved share or a stop
-  line, and the number in words beside it: a bar never stands alone.
-- **Accessibility.** Landmarks per view, one `h1` per view, the
-  verdict as a `role="status"` region, the Needs you list as an
-  ordered list, focus rings always visible, the selected row marked
-  with `aria-selected` and a bar, not colour alone, polling updates
-  never steal focus, `prefers-reduced-motion` respected (there is no
-  animation to reduce), every glyph paired with a word so screen
-  readers hear the word.
-- **CSP.** The mockups use no inline style, no style attribute and no
-  script, so they would pass the shipped policy
-  (`default-src 'self'; style-src 'self'; script-src 'self'`)
-  unchanged; the build keeps the same rule, and data still reaches
-  the DOM as text nodes only.
+The first mockups fixed the structure but looked unfinished: flat
+white boxes on grey, a default font with no scale, tinted cells that
+read as table shading, no focal point, the verdict, Needs you and the
+rest all at one weight, status as small coloured text, and no depth.
+This section is the visual pass over the approved structure. Nothing
+in sections 2 and 3 changed except the presentation.
+
+The system ships as three production files under
+`docs/assets/ui-redesign/`, which ticket T1 copies into
+`src/korapy/web/` unchanged:
+
+| File | What it holds |
+| --- | --- |
+| `tokens.css` | Every colour, size, space, radius, shadow and duration, as custom properties, once per theme, with a comment per group. |
+| `components.css` | Every component, reading only the tokens. State comes from attributes set as data (`data-status`, `data-tone`, `aria-selected`, `aria-pressed`, `aria-current`, `aria-busy`), never from style attributes. |
+| `theme.js` | The three-state theme toggle and the early, flash-free application of the stored theme. |
+
+`contrast.py` (standard library) checks the colour pairs of
+`tokens.css` against WCAG AA; `sheet.css` lays out the component
+sheet only and is not shipped.
+
+### Direction
+
+Calm paper and ink. The light theme is a warm off-white canvas with
+white cards separated by hairlines and a whisper of shadow; the dark
+theme is a warm charcoal with lifted, slightly desaturated hues and
+deep tinted washes instead of pastel fills. One brand accent, cobalt,
+marks links, focus, selection, the current view and running work;
+everything else is neutral until it means something. The verdict is
+a large sentence, Needs you is the only tinted block on the page
+(violet, a colour used for nothing else), and the rest sits quietly
+in cards. Identifiers and logs are monospace; every number and time
+uses tabular figures so columns line up.
+
+### Themes and the toggle
+
+- **Light is the default.** The plain `:root` block of `tokens.css`
+  is the light theme, so a page without the script, or before it
+  runs, is light. With no stored preference the page is light even
+  when the operating system prefers dark.
+- **Dark is optional**, chosen with a segmented control in the top
+  bar with three states: Light (sun), Dark (moon), System (monitor).
+  Each button has a visually hidden label and `aria-pressed`.
+- **Remembered.** The choice is stored in `localStorage` under
+  `korapy.theme` (`light`, `dark` or `system`); any other value counts
+  as unset. Storage that is disabled degrades to "this page view
+  only". A change in another tab is followed through the `storage`
+  event.
+- **System** follows `prefers-color-scheme` live, and only when
+  chosen.
+- **No flash.** `theme.js` is a classic blocking script in `<head>`
+  after the stylesheets (`<script src="theme.js"></script>`, allowed
+  by `script-src 'self'`); it sets `data-theme` and
+  `data-theme-pref` on `<html>` before the body paints.
+- **Preview parameter.** `?theme=light|dark|system` applies a theme
+  for one page view without storing it. The visual QA screenshots
+  use it; nothing in the UI links to it.
+- Any element may carry `data-theme` to render a subtree in the
+  other theme (the component sheet does this).
+
+### Type
+
+System stacks only, no download: `--font-sans` prefers Inter or the
+platform UI face (San Francisco, Segoe UI Variable, Ubuntu Sans,
+Noto Sans, Roboto); `--font-mono` prefers SF Mono, Cascadia Mono,
+JetBrains Mono, Ubuntu Sans Mono or Noto Sans Mono. No font file is
+bundled: the scale, weights and tracking carry the look, and the
+mockups were judged on a stock Linux host where the stack resolves
+to Noto Sans and DejaVu Sans Mono.
+
+| Token | Size / line | Use |
+| --- | --- | --- |
+| `--fs-2xs` | 11 / 16 px, uppercase, +0.07em | eyebrow labels, column heads, "Do", "So what" |
+| `--fs-xs` | 12 / 16 | meta, chips, log lines, captions |
+| `--fs-sm` | 13 / 20 | secondary lines, buttons |
+| `--fs-md` | 14 / 20 | body on desktop, rows |
+| `--fs-base` | 16 / 24 | body on phones, card titles, Needs you titles |
+| `--fs-lg` | 20 / 28 | view and pane titles, stage counts |
+| `--fs-xl` | 26 / 32, -0.02em | the verdict sentence |
+| `--fs-num` | 28 / 32, -0.02em | big numbers (budget left) |
+
+Weights: 400 reads, 500 labels, 600 titles and status words, 700
+only for big numbers. Tabular numerals on every count, age, clock and
+percentage (`.num`, `time`, facts, tiles, meters).
+
+### Space, radius, depth
+
+- **Spacing** on a 4 px grid: `--sp-1` 4 to `--sp-16` 64 (4, 8, 12,
+  16, 20, 24, 32, 40, 48, 64). Cards pad 16 to 20, sections gap 24.
+- **Radius** by size: 4 (chips, kbd), 6 (buttons, tiles), 10 (inner
+  cards, log well), 14 (cards, panes), 18 (palette), full (pills).
+- **Depth** by surfaces, not shadows: `--bg` canvas, `--surface`
+  cards, `--surface-2` wells (log, table heads), `--surface-3` hover,
+  `--surface-pop` for floating things. Cards get a hairline and a
+  1 px soft drop (`--shadow-card`); only the palette, tooltips and
+  the phone sheet get a real shadow (`--shadow-pop`).
+- **Layout**: content max 1344 px, right pane 400 px, top bar 56 px,
+  touch targets 44 px on phones, one breakpoint at 760 px.
+
+### Colour
+
+Each meaning colour has a text or glyph value, a `-soft` tint and a
+`-line` border, in both themes. Values are in `tokens.css`; ratios
+below are computed by `contrast.py` (run it after any change).
+
+| Pair | What | Light | Dark | Needs |
+| --- | --- | --- | --- | --- |
+| `text` on `bg` | body text | 15.97 | 15.83 | 4.5 |
+| `text-2` on `surface` | secondary text | 8.84 | 8.56 | 4.5 |
+| `text-3` on `bg` | muted text | 5.37 | 5.76 | 4.5 |
+| `text-3` on `surface-2` | log times in the well | 5.23 | 5.62 | 4.5 |
+| `accent` on `surface` | links | 6.56 | 7.56 | 4.5 |
+| `accent` on `accent-soft` | current view, selected row | 5.81 | 6.76 | 4.5 |
+| `surface`/`bg` on `accent` | primary button label | 6.56 | 8.13 | 4.5 |
+| `run` on `surface` | running | 6.56 | 7.56 | 4.5 |
+| `ok` on `surface` | ok, merged | 5.71 | 8.47 | 4.5 |
+| `ok` on `ok-soft` | the all-clear line | 5.04 | 7.75 | 4.5 |
+| `you` on `surface` | needs you | 6.92 | 8.12 | 4.5 |
+| `you` on `you-soft` | Needs you title on its tint | 6.13 | 7.86 | 4.5 |
+| `text-on-strong` on `you-strong` | the filled count | 6.92 | 8.55 | 4.5 |
+| `warn` on `surface` | quiet, stuck, too old | 5.93 | 9.22 | 4.5 |
+| `warn` on `warn-soft` | why-it-waits answer | 5.37 | 8.44 | 4.5 |
+| `err` on `surface` | lost, failed | 5.83 | 7.73 | 4.5 |
+| `err` on `err-soft` | server unreachable banner | 5.12 | 7.40 | 4.5 |
+| `idle` on `surface-2` | zero counts | 4.76 | 5.62 | 4.5 |
+| `focus` on `bg` | focus ring | 5.96 | 8.13 | 3 |
+| `meter-fill` on `meter-track` | meter within bounds | 4.22 | 5.21 | 3 |
+| `warn` / `err` on `meter-track` | meter near / over a limit | 4.75 / 4.67 | 7.51 / 6.29 | 3 |
+
+The full list (36 pairs) is in `contrast.py`; all pass.
+
+Rules: neutrals carry almost everything; a meter within bounds is a
+calm slate, and turns amber or red only near or over its limit;
+violet appears only for needs you; cobalt only for the accent and
+running work; green for done and fine; tints are backgrounds for one
+block each, never table shading.
+
+### Status is never colour alone
+
+Every `[data-status]` draws a glyph and the element carries the word
+as text; the glyph is CSS generated content with empty alternative
+text (`content: "x" / ""`), so screen readers hear the word once.
+
+| Status | Glyph | Colour |
+| --- | --- | --- |
+| running | solid dot with a slow halo pulse | run (cobalt) |
+| quiet | half-filled dot | warn |
+| lost, failed, error | ✕ | err |
+| ended | hollow ring | idle |
+| held | ‖ | text-2 |
+| needs you | ◆ | you (violet) |
+| ok | ✓ | ok |
+| warning | ▲ | warn |
+
+### Component inventory
+
+All in `components.css`, all shown in both themes in
+`components.html`:
+
+- **Shell**: top bar (brand mark, view tabs with the current view in
+  the accent tint, freshness line with a dot that turns amber when
+  old and red when unreachable, Go to button with `:`, keys button,
+  theme toggle), page, content plus sticky right pane, phone bottom
+  navigation with icons.
+- **Verdict**: the server's sentence at `--fs-xl` (the needs-you
+  part in violet, the rest muted) and pills with glyphs linking to
+  their sections.
+- **Needs you**: a violet-tinted container holding white cards; each
+  card has a kind tile (◆ decision, ✕ lost or failed, ▲ stuck), a
+  title with the kind in a lighter weight, the why, a "Do" line, the
+  age and one button. Its empty state is one green all-clear line.
+- **Agent rows**: a grid list (status, ticket and role, activity
+  with a quiet second line, running for, model); the selected row
+  has the accent tint and a 3 px bar; on phones each row becomes a
+  two-line card. A compact variant sits beside a wide pane.
+- **Pipeline tiles**: per project and stage, a big count and a short
+  note; zero is a dashed outline, needs you is violet, stuck is
+  amber; on phones four tiles per row with the stage name inside.
+- **Meters and limit rows**: thin SVG bars with widths as SVG
+  attributes, a stop-line tick, the value in words beside the bar,
+  and a "So what" footer strip on every limits card; big numbers for
+  budgets.
+- **Pane**: mono ticket ref, role chip, status pill, title, a facts
+  list, small buttons with kbd hints, the log well (bar with live
+  status and polling rate, mono 12/20 lines with times in the muted
+  tone, tool runs in cobalt, passes in green, findings in amber,
+  errors in red), shipped recently. On phones the pane is a
+  full-screen sheet with Back.
+- **Tickets**: focus chain (green checks for merged links, a pulsing
+  node for the current link, hollow for the rest), stage columns with
+  ticket cards (mono number, two-line title, status meta, a 3 px edge
+  in the tone that needs attention), the why-it-waits answer callout,
+  a timeline with coloured dots and a continuous connector.
+- **Feedback**: empty state with a green check mark, loading
+  skeletons (shimmer), the grey dashed "data problem" notice (never
+  in Needs you), the server-unreachable banner (the page below greys
+  out under `[data-offline="true"]`), tooltips from `data-tip`.
+- **Controls**: primary, secondary, ghost, small and icon buttons,
+  segmented control, chips with tones, count badges, kbd.
+- **Go-to palette and keys help**: a floating dialog with a search
+  field, grouped results with status glyphs and stage, a selected
+  item in the accent tint, and a key legend.
+
+Icons are an inline SVG sprite of stroke icons (`currentColor`);
+glyphs are Unicode in CSS. No icon font, no image, no request.
+
+### Motion
+
+One duration for state changes (`--dur-fast` 150 ms), one easing.
+The running dot and the current focus link pulse a soft halo every
+2 s; skeletons shimmer. Under `prefers-reduced-motion: reduce` the
+tokens collapse to 0 ms and `components.css` sets `animation: none`
+and `transition: none` on everything, so nothing moves.
+
+### Accessibility
+
+Landmarks per view, one `h1` per view (visually hidden on Home), the
+verdict and freshness as `role="status"`, Needs you as an ordered
+list, focus rings always visible (`:focus-visible`, 2 px accent,
+offset 2), the selected row marked by `aria-selected` plus a bar and
+a tint, never colour alone; every glyph paired with a word; 44 px
+targets on phones; selection colour and thin themed scrollbars in
+both themes; polling never steals focus.
+
+### CSP
+
+No inline style, no style attribute, no inline script, no external
+request in any mockup: the only script is `theme.js` from the same
+origin, so the pages pass the shipped policy
+(`default-src 'self'; style-src 'self'; script-src 'self'`)
+unchanged, and data still reaches the DOM as text nodes only.
 
 ## 5. The mockups
 
-Three static pages under `docs/assets/ui-redesign/`, sharing
-`mockup.css`, with generic illustrative data (richer than the fixture,
-because the fixture lacks the stage, needs-you and budget data the
-redesign proposes; section 6):
+Static pages under `docs/assets/ui-redesign/`, each loading only
+`tokens.css`, `components.css` and `theme.js` (the sheet adds
+`sheet.css`), with generic illustrative data (richer than the
+fixture, because the fixture lacks the stage, needs-you and budget
+data the redesign proposes; section 6):
 
-| Page | Shows | Screenshots |
+| Page | Shows | Screenshots (`-light` and `-dark` of each) |
 | --- | --- | --- |
-| `home.html` | verdict, Needs you, Running now, pipeline summary, limits, peek pane, shipped recently | `home-desktop.png`, `home-phone.png`, `home-desktop-dark.png`, `home-phone-dark.png` |
-| `tickets.html` | focus chain, two projects (issue mode and board mode) by stage, ticket detail answering "why is it stuck" | `tickets-desktop.png`, `tickets-phone.png` |
-| `limits.html` | provider allowance, GitHub budget, slots and host, disk, held and paused, waiting on a limit | `limits-desktop.png`, `limits-phone.png` |
+| `home.html` | verdict, Needs you, Running now, pipeline, limits, peek pane, shipped recently | `home-desktop-*.png`, `home-phone-*.png` |
+| `tickets.html` | focus chain, two projects by stage (issue and board mode), ticket detail answering "why is it stuck" | `tickets-desktop-*.png`, `tickets-phone-*.png` |
+| `limits.html` | provider allowance, GitHub budget, slots and host, disk, held and paused, waiting on a limit (empty state) | `limits-desktop-*.png`, `limits-phone-*.png` |
+| `agent.html` | the agent pane at full width with the running list beside it; on phones the full-screen sheet | `agent-desktop-*.png`, `agent-phone-*.png` |
+| `components.html` | every component, light and dark side by side | `components-desktop.png` |
 
-To open them: open `docs/assets/ui-redesign/home.html` in a browser
-from a checkout (they work from `file://`; no server, no script). To
-see the dark theme, switch the system or browser to dark. To redo a
-screenshot: `chromium --headless=new --window-size=1440,1300
---screenshot=home-desktop.png home.html` (390x844 for the phone,
-`--force-dark-mode --blink-settings=preferredColorScheme=0` for dark).
+To open them, serve the folder (some browsers restrict `file://`
+pages under hidden directories):
+`uv run python -m http.server 8000 --bind 127.0.0.1 --directory docs/assets/ui-redesign`,
+then open `http://127.0.0.1:8000/home.html`. Use the toggle, or add
+`?theme=dark`. To redo a screenshot:
+`chromium --headless=new --hide-scrollbars --window-size=1440,1800
+--screenshot=home-desktop-dark.png "http://127.0.0.1:8000/home.html?theme=dark"`
+(390x844 for the phone). Check colours with
+`uv run python docs/assets/ui-redesign/contrast.py`.
 
 ## 6. Data gaps
 
@@ -458,7 +658,8 @@ and are useful to the TUI and the CLI as well.
 | T11 (#853) | `feat(web): limits view with so-what sentences` | T1, T4, T6 | 3 Limits |
 | T12 (#854) | `feat(web): log view across projects` | T1, T7 | 3 Log |
 | T13 (#855) | `feat(web): keys, go-to palette and phone polish` | T8, T9, T10, T11 | 3 Interaction, 4 |
-| T14 (#856) | `feat(web): switch to the new UI and delete the old one` | T8 to T13 | 8 |
+| T15 (#861) | `feat(web): visual QA pass against the mockups` | T8 to T12 | 4, 5 |
+| T14 (#856) | `feat(web): switch to the new UI and delete the old one` | T8 to T13, T15 | 8 |
 
 The focus band (G5) has no ticket here: it waits for the focus
 feature's own design, and T10 leaves the band hidden until a `focus`
