@@ -2,9 +2,10 @@
 
 The prompt travels by `--prompt-file` only: the worker run reads the
 `prompt.md` the launch already wrote, and a resume reads the message
-file. The `--model` is the configured model or the `model=` override
-with the provider prefix stripped; a resume passes `--model` only when
-the caller overrides it. Every other per-launch config entry travels as
+file. The `--model` is the `model=` override when one is given, else the
+model the session recorded, with the provider prefix stripped; a run
+with no recorded model passes no `--model` and the runtime runs its
+own default. Every other per-launch config entry travels as
 a repeatable `-c KEY=VALUE` pair with a JSON value. A reviewer runs the
 worker form plus `--disable-write`. `max_time` is accepted for the
 protocol and ignored: muse has no run limit flag, and the unit still
@@ -140,7 +141,8 @@ def argv(
     A fresh run takes its id from `session_id`: the launch generates it,
     records it and passes it, so the recorded id and the run's id cannot
     differ. A fresh run without one is refused; a resume uses `resume`
-    and ignores `session_id`.
+    and ignores `session_id`. `model` overrides the recorded model for
+    this run only; without one the run passes the recorded model.
     """
     from korapy import models
 
@@ -151,7 +153,7 @@ def argv(
     if resume:
         run_id = resume
         prompt_file = os.path.join(session_dir, MESSAGE_NAME)
-        chosen = model if model else None
+        chosen = model if model else _model_of(config, session_dir)
     else:
         if not session_id:
             raise ValueError(f"a fresh muse run needs a session id recorded in {SESSION_ID_FILE}")

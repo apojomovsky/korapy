@@ -74,8 +74,10 @@ muse exec --json --prompt-file <session>/prompt.md
 Reviewer: the worker argv plus `--disable-write`.
 
 Resume: the worker argv with `--session-id <existing uuid>`, a new
-`--prompt-file` carrying the message, and `--model` only when the
-caller overrides the model.
+`--prompt-file` carrying the message, and `--model` carrying the
+session's recorded model unless the caller overrides it with a new
+one. A resume of a session that recorded no model passes no `--model`,
+exactly like a fresh run with no configured model.
 
 What each flag is, and the evidence:
 
@@ -140,6 +142,14 @@ Settings versus fixed, in one line: the models declaration picks the
 model; the effort tier and the tool-call shape are profile options
 defaulting to today's values (`high` and on); every other flag is
 fixed. No other `korapy.toml` setting.
+
+A profile with no `[models.default]` chain declares no model, so the
+run passes no `--model` and muse runs its own default model. That
+default is a property of the runtime, not of korapy: it can be the
+most expensive model on the account while a cheaper one still has
+allowance left, and nothing in the run's output names the mistake
+after the fact. Declare the chain to pin the model; `korapy doctor`
+warns while the default profile has none.
 
 ## 2. Per-launch overlay and the home config it never touches
 

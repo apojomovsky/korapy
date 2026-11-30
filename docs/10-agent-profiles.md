@@ -75,7 +75,14 @@ Fields:
 - `models`: role to chain lists, the same shape `[models.<role>]`
   carries today. Every chain entry is validated against the accounts
   pool exactly as now (`models.validate`: non-empty id, provider prefix
-  known), so an unknown provider stays exit 4.
+  known), so an unknown provider stays exit 4. A profile with no
+  `[models.default]` chain declares no model: on a runtime with its
+  own default (muse today) every launch and resume then runs the
+  runtime's default model, which can be the most expensive one on the
+  account while a cheaper chained model still has allowance left.
+  `korapy doctor` warns while the default profile is in that state,
+  and `korapy init` writes a commented chain into fresh tables; the
+  one helper deciding both is `models.missing_default_chain`.
 - `options`: the runtime's own options as a flat string-to-scalar table
   (strings, numbers, booleans only; no nesting, so it renders into `-c
   KEY=VALUE` style overlays and JSON configs without a second encoding
@@ -313,7 +320,11 @@ are notes):
   `[profiles.default]` and the two default selections, the same refusal
   the launch would print;
 - a shadowed `[profiles.<name>]` (local over committed) is listed as a
-  note with both sources.
+  note with both sources;
+- a default profile on a default-model runtime with no
+  `[models.default]` chain warns (never fails) naming the chain to
+  declare: every launch and resume would otherwise run the runtime's
+  default model.
 
 Snapshot visibility: each agent row gains `profile`, the name recorded
 at launch. This is a small additive schema change to the stable
