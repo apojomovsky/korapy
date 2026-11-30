@@ -226,6 +226,16 @@ class BoardReader:
         self._pacer = pacer
         self._issues = GithubTracker(run)
 
+    def seed_forks(self, known):
+        """Prime the REST adapter's fork cache from the stored flags.
+
+        The board poll reuses its own snapshot, while the change feed
+        and a stale pull-request card re-read live still parse through
+        the REST adapter: priming first means a known pull request
+        costs those paths no ``pulls/{n}`` read.
+        """
+        self._issues.seed_forks(known)
+
     def _graphql_body(self, query, **variables):
         """One paced two-alias read as its tolerant ``data`` payload.
 
@@ -572,21 +582,23 @@ class BoardReader:
         """``(TrackerItem, milestone)`` from the stored snapshot, or None.
 
         The poll's cheap path: when the snapshot already holds this
-        issue at least as fresh as the node's own issue time, the stored
-        facts are current, so the reading reuses them and the poll
-        spends no per-item REST call. Anything the snapshot cannot prove
-        current reads live instead: a missing row (first sync), a stale
-        row (the issue changed, or changed between the feed and this
-        poll), a pull-request node (the store never keeps pull-request
-        rows, so the snapshot cannot cover one), a node whose issue time
-        is unreadable, or a row whose milestone triple is partial. A
-        corrupt snapshot row never reaches here: the sync step falls
-        back to live reads before the poll runs.
+        card's row at least as fresh as the node's own issue time, the
+        stored facts are current, so the reading reuses them and the
+        poll spends no per-item REST call. Anything the snapshot cannot
+        prove current reads live instead: a missing row (first sync), a
+        stale row (the issue changed, or changed between the feed and
+        this poll), a node whose kind the stored row does not match (an
+        issue node never reuses a pull-request row and vice versa), a
+        node whose issue time is unreadable, or a row whose milestone
+        triple is partial. A corrupt snapshot row never reaches here:
+        the sync step falls back to live reads before the poll runs.
         """
         if not stored:
             return None
+        typename = content.get("__typename") if isinstance(content, dict) else None
+        want_kind = "pr" if typename == "PullRequest" else "issue"
         row = stored.get((repo, number))
-        if row is None or getattr(row, "kind", "issue") != "issue":
+        if row is None or getattr(row, "kind", "issue") != want_kind:
             return None
         if row.tracker_updated_at < self._content_time(content):
             return None
@@ -606,10 +618,15 @@ class BoardReader:
         if any(have) and not all(have):
             return None
         labels = tuple(row.labels or [])
+        # The stored fork flag rides only on pull-request rows, whose
+        # fork origin never changes; issues carry no fork facts on the
+        # endpoint the live read uses, so the stored copy stays complete
+        # with a plain False. Neither kind carries merge facts on the
+        # board poll's endpoint, so the stored copy is complete with 0.0.
         item = iface.TrackerItem(
             repo=row.repo,
             number=row.number,
-            kind="issue",
+            kind=want_kind,
             title=row.title or "",
             body=row.body or "",
             state=row.state or "",
@@ -619,11 +636,8 @@ class BoardReader:
             assignees=tuple(row.assignees or []),
             url=row.url or "",
             updated_at=row.tracker_updated_at,
-            # Issues carry neither fork nor merge facts on the endpoint
-            # the live read uses (pull requests do, and the store holds
-            # no pull-request rows), so the stored copy is complete.
             merged_at=0.0,
-            from_fork=False,
+            from_fork=bool(getattr(row, "from_fork", False)) if want_kind == "pr" else False,
             agent=field_value_of(labels, "agent"),
             status=field_value_of(labels, "status"),
             extra=None,
@@ -999,18 +1013,26 @@ class BoardTracker(BoardReader):
 
         Pull requests are never board items this tracker creates, and
         closed issues older than ``ADOPT_RECENT_DAYS`` stay history for
-        people to add by hand. The page-walk is the shared listing
-        helper below; an unexpected state fails the whole adopt, since
-        the pass must prove membership before it adds.
+        people to add by hand. Two listings keep the cost to change, not
+        history: open issues list unfiltered, while closed issues list
+        with ``since`` at the adopt window. The page-walk is the shared
+        listing helper below; an unexpected state fails the whole adopt,
+        since the pass must prove membership before it adds.
         """
-        for entry in _list_issue_entries(self._run, self._pacer, repo, "all"):
+        for entry in _list_issue_entries(self._run, self._pacer, repo, "open"):
             if "pull_request" in entry:
                 continue
-            state = entry.get("state")
-            if state not in ("open", "closed"):
-                raise _fail(f"bad issue state {state!r} on {repo}")
+            if entry.get("state") != "open":
+                raise _fail(f"bad issue state {entry.get('state')!r} on {repo}")
+            yield _issue_ref(entry, repo)
+        since = iface.format_cursor(now - ADOPT_RECENT_DAYS * 86400)
+        for entry in _list_issue_entries(self._run, self._pacer, repo, "closed", since=since):
+            if "pull_request" in entry:
+                continue
+            if entry.get("state") != "closed":
+                raise _fail(f"bad issue state {entry.get('state')!r} on {repo}")
             node_id, number = _issue_ref(entry, repo)
-            if state == "closed" and not _recently_closed(entry.get("closed_at"), now):
+            if not _recently_closed(entry.get("closed_at"), now):
                 continue
             yield node_id, number
 
@@ -1020,20 +1042,23 @@ class BoardTracker(BoardReader):
 ADOPT_RECENT_DAYS = 3
 
 
-def _list_issue_entries(run, pacer, repo, state):
+def _list_issue_entries(run, pacer, repo, state, *, since=None):
     """Each raw entry of the tracker's paged issue listing, in order.
 
     The one page-walk every issue-listing reader shares: ``state`` is
-    the listing's own ``state`` parameter. A listing that falls over
-    raises ``TrackerError`` instead of yielding partial knowledge, and
-    a rate-limit answer raises ``TrackerRateLimited``; a malformed
-    page fails closed, never as a partial entry set. Callers classify
-    each entry's own state themselves: the pass adopt fails a page
-    carrying an unexpected state (it must prove membership before it
-    adds), while the open-only listing skips anything but open (it
-    asked for open only).
+    the listing's own ``state`` parameter, and ``since`` (an opaque
+    cursor) bounds the listing to recently updated entries when given.
+    A listing that falls over raises ``TrackerError`` instead of
+    yielding partial knowledge, and a rate-limit answer raises
+    ``TrackerRateLimited``; a malformed page fails closed, never as a
+    partial entry set. Callers classify each entry's own state
+    themselves: the pass adopt fails a page carrying an unexpected
+    state (it must prove membership before it adds), while the
+    open-only listing skips anything but open (it asked for open only).
     """
     base = f"repos/{repo}/issues?state={state}&per_page=100"
+    if since is not None:
+        base += f"&since={since}"
     page = 1
     while True:
         path = base if page == 1 else f"{base}&page={page}"

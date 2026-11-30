@@ -167,6 +167,7 @@ def sync_repo(
     still advances past the consumed feed, and only applied items count
     as seen.
     """
+    _seed_forks(store, tracker, repo)
     try:
         found, nxt = tracker.changes(repo, cursor)
     except iface.TrackerRejected as err:
@@ -517,21 +518,51 @@ def _record_board_drift(store, reader, schema, repo, found, *, pulls, pulls_erro
     )
 
 
-def _stored_rows(store: board.Store, repo: str):
+def _stored_rows(store: board.Store):
     """``{(repo, number): stored row}`` for the board poll's snapshot, or None.
 
-    One bulk store read per pass: the poll reuses a row's issue facts
-    when they already cover the board node's own issue time, so an
-    unchanged issue costs no per-item REST call. A store that cannot be
-    listed (one corrupt row breaks the listing) reads as no snapshot at
-    all: the poll falls back to live reads, and the per-item upserts
-    report the corruption exactly as they do today.
+    One bulk store read per pass across every repository the board
+    holds: the poll reuses a row's issue facts when they already cover
+    the board node's own issue time, so an unchanged card costs no
+    per-item REST call whatever repository it lives in, and pull-request
+    cards hit their stored rows too. A store that cannot be listed (one
+    corrupt row breaks the listing) reads as no snapshot at all: the
+    poll falls back to live reads, and the per-item upserts report the
+    corruption exactly as they do today.
     """
     try:
-        rows = store.items(repo=repo)
+        rows = store.poll_snapshot()
     except board.StoreError:
         return None
     return {(row.repo, row.number): row for row in rows}
+
+
+def _seed_forks(store: board.Store, tracker, repo: str | None = None) -> None:
+    """Prime the tracker's fork cache from the stored pull-request rows.
+
+    A fork origin never changes, so a known pull request costs no
+    ``pulls/{n}`` read even on a cold tracker. With ``repo`` only that
+    repository's rows seed the cache (the feed's own repo); with None
+    every repository's rows seed it (the board poll walks
+    cross-repository cards, and the reader's fork cache is shared).
+    A reader without the seam keeps today's behavior, and an
+    unreadable store seeds nothing: the read then goes live and the
+    upserts report the corruption exactly as they do today.
+    """
+    seed = getattr(tracker, "seed_forks", None)
+    if seed is None:
+        return
+    try:
+        rows = store.poll_snapshot()
+    except board.StoreError:
+        return
+    seed(
+        {
+            (row.repo, row.number): bool(row.from_fork)
+            for row in rows
+            if (repo is None or row.repo == repo) and getattr(row, "kind", "issue") == "pr"
+        }
+    )
 
 
 def sync_board_repo(
@@ -549,6 +580,10 @@ def sync_board_repo(
     """Apply one board poll for ``repo``: page the board items oldest first
     (at most ``max_pages`` pages per call), upsert every returned reading,
     and advance the board cursor to the newest item applied.
+
+    The reader's fork cache is primed from every stored pull-request
+    row first, whatever repository it lives in: a stale pull-request
+    card re-read live costs the issue read but no ``pulls/{n}`` read.
 
     The board cursor is its own clock: it is stored under
     ``BOARD_CURSOR_NAME``, never compared with the feed cursor, and never
@@ -594,10 +629,11 @@ def sync_board_repo(
     """
     old = store.get_cursor(repo, BOARD_CURSOR_NAME)
     page_after = store.get_cursor(repo, BOARD_PAGE_NAME)
+    _seed_forks(store, reader)
     try:
         before = iface.parse_cursor(old) if old is not None else None
         found, resume = reader.poll(
-            schema, after=page_after, max_pages=max_pages, stored=_stored_rows(store, repo)
+            schema, after=page_after, max_pages=max_pages, stored=_stored_rows(store)
         )
     except iface.TrackerRejected as err:
         return SyncResult(0, old, (), refused=(f"{repo}: {err}",))
@@ -722,6 +758,7 @@ def resync_repo(
     store_errors: list[str] = []
     conflicts: list[str] = []
     shown: list[tuple[str, int, str]] = []  # tracker-reported claims, decided below
+    _seed_forks(store, tracker, repo)
     try:
         walked: Iterator[iface.TrackerItem] = tracker.items(repo)
         for item in walked:

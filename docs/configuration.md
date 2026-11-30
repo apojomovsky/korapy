@@ -168,7 +168,7 @@ what it means. Do not edit this table by hand.
 | `drive.area_prefix` | `''` | label prefix naming ticket areas for the area lock (empty means off; for example "area:") |
 | `drive.fix_round_threshold` | `'normal'` | lowest review finding severity that still opens a fix round (high, normal or low): an approving review below it is merge-ready |
 | `drive.max_starts_per_day` | `50` | real starts one dispatch pass may launch per calendar day (plans never count) |
-| `drive.period` | `'*:0/5'` | systemd OnCalendar cadence at which the installed timer wakes a pass |
+| `drive.period` | `'5min'` | systemd timespan the installed timer waits after one pass ends before it starts the next |
 | `drive.pulls_max_calls` | `20` | max GitHub calls one pass spends listing open pulls plus recently updated closed pulls (tickets past the cap fail closed) |
 | `eligibility.milestone_first` | `False` | order one project's start requests by milestone first (earliest due date, then version title, unmilestoned and closed-milestone last) instead of by priority alone |
 | `freeze.max_age_s` | `86400` | age in seconds after which a standing freeze warns in doctor instead of silently blocking starts |
