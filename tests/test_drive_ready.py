@@ -37,7 +37,7 @@ def plain_project(tmp, name="blue"):
     root = os.path.join(tmp, "ops", name)
     os.makedirs(root, exist_ok=True)
     with open(os.path.join(root, "korapy.toml"), "w", encoding="utf-8") as handle:
-        handle.write('[drive]\nperiod = "*:0/5"\n')
+        handle.write("[drive]\nperiod = '5min'\n")
     return projects_mod.Project(
         name=name,
         unit_prefix=name + "-agent-",
