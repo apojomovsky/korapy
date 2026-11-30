@@ -43,13 +43,23 @@ def in_pass_gh_run(args, *, run=None, pacer=None, now=None, sleep=None, stop=Non
     )
 
 
-def in_pass_forge():
+def in_pass_forge(resolved=None):
     """The pass's own forge: merges through `in_pass_gh_run`.
 
     The one forge the dispatch pass merges with, so a rate-limited
     merge defers to the next pass instead of sleeping out the reset
-    while holding the drive lock.
+    while holding the drive lock. `resolved` is the pass's already
+    resolved host settings (None resolves live): the transport choice
+    never costs the pass a second settings load.
     """
+    from korapy.github import transport as ghtransport
+
+    if ghtransport.http_selected(resolved):
+        carried = ghtransport.HttpTransport()
+        return ghforge.GithubForge(
+            lambda args: in_pass_gh_run(args, run=carried),
+            graphql_run=carried,
+        )
     return ghforge.GithubForge(in_pass_gh_run)
 
 
@@ -432,7 +442,11 @@ def cmd_drive(args: argparse.Namespace) -> int:
         for project in registered:
             root_entries = resolved[project.root]
             mapping, problem = trackers.production_trackers(
-                project.root, list(root_entries), git=syncli._git, entries=root_entries
+                project.root,
+                list(root_entries),
+                git=syncli._git,
+                entries=root_entries,
+                etags=store,
             )
             if problem is not None:
                 print(f"korapy drive: {problem}", file=sys.stderr)
@@ -470,7 +484,7 @@ def cmd_drive(args: argparse.Namespace) -> int:
             quota_pool,
             override=quota_refresh_override,
         )
-        forge = in_pass_forge()
+        forge = in_pass_forge(resolved=host_settings)
 
         def record_research_event(project, repo, number, findings_body):
             from korapy import coordevents

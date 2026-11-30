@@ -474,10 +474,18 @@ class InPassForgeTest(unittest.TestCase):
 
     def test_the_pass_forge_runs_through_the_zero_budget_wait(self):
         from korapy.github import forge as ghforge
+        from korapy.github import transport as ghtransport
 
         forge = drivehub.in_pass_forge()
         self.assertIsInstance(forge, ghforge.GithubForge)
-        self.assertIs(forge._run, drivehub.in_pass_gh_run)
+        if ghtransport.http_selected():
+            # The transport is default: the REST seam still defers to
+            # `in_pass_gh_run` (the zero bound pinned below), and the
+            # review-threads read rides the transport directly.
+            self.assertIsInstance(forge._graphql_run, ghtransport.HttpTransport)
+            self.assertIsNot(forge._run, drivehub.in_pass_gh_run)
+        else:
+            self.assertIs(forge._run, drivehub.in_pass_gh_run)
 
     def test_a_rate_limited_merge_gives_up_without_sleeping(self):
         clock = Clock()

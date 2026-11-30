@@ -469,6 +469,36 @@ def production_board_provisioner(*, run=None, pacer=None) -> GithubBoardProvisio
     return GithubBoardProvisioner(gh.run if run is None else run, pacer=pacer)
 
 
+def _paced_over(transport):
+    """The labels-mode paced runner over one transport (one pass's sharing)."""
+
+    def run(args):
+        return paced_run_with_reset_wait(args, run=transport)
+
+    return run
+
+
+def _selected_run(variant, resolved, *, etags=None):
+    """The tracker's `run` seam for one entry: the transport, or None.
+
+    None keeps the caller default (the `gh` subprocess runner): the
+    fallback setting selects it, and every existing fake keeps
+    working. Labels mode wraps the transport in the paced runner; board
+    mode passes it raw, the way the raw `gh` runner is passed today
+    (the board reader paces each call at its own site). The import
+    stays local: this module loads under `settings`, so a top-level
+    transport import would cycle.
+    """
+    from korapy.github import transport as ghtransport
+
+    if not ghtransport.http_selected(resolved):
+        return None
+    carried = ghtransport.HttpTransport(etags=etags)
+    if variant == "board":
+        return carried
+    return _paced_over(carried)
+
+
 def production_forge(*, run=None):
     """One forge over the production paced runner, for the `korapy github` verbs.
 
@@ -477,6 +507,11 @@ def production_forge(*, run=None):
     with the reset-wait retry, the way an in-process caller waits. Tests
     pass a fake forge to the verbs instead.
     """
+    from korapy.github import transport as ghtransport
+
+    if run is None and ghtransport.http_selected():
+        carried = ghtransport.HttpTransport()
+        return github_forge.GithubForge(_paced_over(carried), graphql_run=carried)
     return github_forge.GithubForge(paced_run_with_reset_wait if run is None else run)
 
 
@@ -487,6 +522,10 @@ def production_tracker(*, run=None) -> iface.Tracker:
     a board mapping, so one labels tracker serves every verb. Tests pass a
     fake tracker to the verbs instead.
     """
+    from korapy.github import transport as ghtransport
+
+    if run is None and ghtransport.http_selected():
+        return GithubTracker(_paced_over(ghtransport.HttpTransport()))
     return GithubTracker(paced_run_with_reset_wait if run is None else run)
 
 
@@ -502,7 +541,7 @@ def production_rate_limit(*, run=None) -> dict:
 
 
 def production_trackers(
-    root, names, *, git, entries=None
+    root, names, *, git, entries=None, etags=None
 ) -> tuple[dict[str, RepoTracker], str | None]:
     """``({entry name: RepoTracker}, None)`` for one ops root, or ``({}, problem)``.
 
@@ -512,7 +551,10 @@ def production_trackers(
     ``entries`` is the root's already-resolved ``{name: (tracker repo,
     operators)}`` entries: with it the pass shares its one resolution
     instead of resolving again; with none, the builder resolves its
-    own.
+    own. ``etags`` is the store-backed etag mapping the transport
+    revalidates against (None keeps one pass-local memory map): the
+    drive pass threads its store, so conditional reads survive across
+    passes.
     """
     from korapy import settings, syncli
 
@@ -537,6 +579,7 @@ def production_trackers(
                 max_pages=resolved["board.poll_pages"],
                 adopt_limit=resolved["board.add_per_pass"],
                 status_limit=resolved["board.status_per_pass"],
+                run=_selected_run(variant, resolved, etags=etags),
             )
         except (ValueError, settings.SettingsError) as err:
             return {}, f"[[repo]] {name}: {err}"

@@ -89,6 +89,7 @@ PROVIDERS = (
     "korapy.drive",
     "korapy.freeze",
     "korapy.github.retry",
+    "korapy.github.transport",
     "korapy.hold",
     "korapy.hub",
     "korapy.launch",

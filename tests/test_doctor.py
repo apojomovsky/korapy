@@ -1219,5 +1219,22 @@ class LoadPassViewTest(unittest.TestCase):
         )
 
 
+class TransportRow(unittest.TestCase):
+    def test_no_reading_carries_no_row(self):
+        self.assertNotIn("github-transport", names(doctor.run_checks(env())))
+
+    def test_http_names_the_stdlib_transport(self):
+        checks = doctor.run_checks(env(github_transport="http"))
+        rows = {check.name: check for check in checks}
+        self.assertEqual(rows["github-transport"].status, "ok")
+        self.assertIn("stdlib", rows["github-transport"].detail)
+
+    def test_gh_names_the_fallback(self):
+        checks = doctor.run_checks(env(github_transport="gh"))
+        rows = {check.name: check for check in checks}
+        self.assertEqual(rows["github-transport"].status, "ok")
+        self.assertIn("gh subprocess", rows["github-transport"].detail)
+
+
 if __name__ == "__main__":
     unittest.main()

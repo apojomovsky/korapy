@@ -330,6 +330,7 @@ TAIL = """# Defaults: uncomment to override.
 #
 # [github]
 # github.retry_max_wait_s = 1800  # seconds a GitHub call may wait out a rate limit for its reset before giving up (exit 3)
+# github.transport = "http"  # GitHub API transport for the loop's read paths: stdlib HTTPS or the gh subprocess
 #
 # [hub]
 # hub.heartbeat_s = 30  # seconds between hub heartbeats
@@ -509,6 +510,7 @@ commits.conventional = false
 #
 # [github]
 # github.retry_max_wait_s = 1800  # seconds a GitHub call may wait out a rate limit for its reset before giving up (exit 3)
+# github.transport = "http"  # GitHub API transport for the loop's read paths: stdlib HTTPS or the gh subprocess
 #
 # [hub]
 # hub.heartbeat_s = 30  # seconds between hub heartbeats

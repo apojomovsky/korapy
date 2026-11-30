@@ -38,6 +38,7 @@ import contextlib
 import json
 import os
 import sqlite3
+import time
 from dataclasses import dataclass, field
 
 from korapy import boardstatus
@@ -46,7 +47,7 @@ from korapy import paths
 
 #: Schema version stamped as ``PRAGMA user_version``. A database with a
 #: newer or unknown version fails closed instead of migrating.
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 #: The store file inside the state dir.
 DB_NAME = "board.sqlite"
@@ -91,7 +92,7 @@ class RenameRefused(Exception):
 
 
 #: Every table keyed by tracker repo: the rename verb moves all of them.
-RENAME_TABLES = ("items", "claims", "outbox", "cursors", "status_sets", "drift")
+RENAME_TABLES = ("items", "claims", "outbox", "cursors", "status_sets", "drift", "etags")
 
 
 @dataclass
@@ -212,6 +213,23 @@ _DRIFT_DDL = """
         PRIMARY KEY(repo, number))
 """
 
+#: The GitHub ETags behind the transport's conditional reads: one row
+#: per repository and request path, holding the validator, the exact
+#: request URL the validator was stored from, and the last small body
+#: served with it (None when the body was declined for size). The
+#: exact URL guards the serve path: a 304 only serves the body when
+#: the request repeats the stored URL, so a resync (no `since`) never
+#: serves a feed page stored from a `since`-filtered fetch and marks
+#: nothing absent. Created by a fresh database and by the v4 to v5
+#: migration alike: one definition.
+_ETAGS_DDL = """
+    CREATE TABLE IF NOT EXISTS etags(
+        repo TEXT NOT NULL, path TEXT NOT NULL,
+        url TEXT NOT NULL DEFAULT '',
+        etag TEXT NOT NULL, body TEXT,
+        PRIMARY KEY(repo, path))
+"""
+
 
 def _migrate(conn):
     """Create the schema forward from an empty database, in one place."""
@@ -252,6 +270,7 @@ def _migrate(conn):
     conn.execute(_CURSORS_DDL)
     conn.execute(_STATUS_SETS_DDL)
     conn.execute(_DRIFT_DDL)
+    conn.execute(_ETAGS_DDL)
     conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
 
@@ -270,6 +289,12 @@ def _migrate_2_to_3(conn):
 def _migrate_3_to_4(conn):
     """Forward a version-3 database: add the board-drift verdicts table."""
     conn.execute(_DRIFT_DDL)
+    conn.execute("PRAGMA user_version=4")
+
+
+def _migrate_4_to_5(conn):
+    """Forward a version-4 database: add the GitHub ETags table."""
+    conn.execute(_ETAGS_DDL)
     conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
 
@@ -541,6 +566,36 @@ class Store:
     def clear_cursor(self, repo, name):
         """Drop the stored cursor for ``repo`` and ``name``, if any."""
         self._conn.execute("DELETE FROM cursors WHERE repo=? AND name=?", (repo, name))
+
+    def get_etag(self, repo, path):
+        """``(etag, body, url)`` behind the transport's conditional read.
+
+        ``(None, None, "")`` when unknown. `url` is the exact request
+        URL the validator was stored from: the transport serves the
+        body on a 304 only when the request repeats it.
+        """
+        row = self._conn.execute(
+            "SELECT etag, body, url FROM etags WHERE repo=? AND path=?", (repo, path)
+        ).fetchone()
+        if row is None:
+            return None, None, ""
+        return row[0], row[1], row[2] or ""
+
+    def set_etag(self, repo, path, etag, body, url):
+        """Remember ``(etag, body, url)`` for ``(repo, path)`` (`body` may be None).
+
+        Overwrites any earlier row: only the latest validator proves
+        the next read unchanged. An empty validator is refused: it
+        could never revalidate.
+        """
+        if not isinstance(etag, str) or not etag:
+            raise ValueError(f"refusing to store an empty etag for {repo} {path}")
+        self._conn.execute(
+            "INSERT INTO etags(repo, path, etag, body, url) VALUES(?, ?, ?, ?, ?)"
+            " ON CONFLICT(repo, path) DO UPDATE SET"
+            " etag=excluded.etag, body=excluded.body, url=excluded.url",
+            (repo, path, etag, body, url),
+        )
 
     def status_set_of(self, repo, number):
         """The Status korapy last set on (``repo``, ``number``), or None.
@@ -1073,6 +1128,29 @@ class Store:
             )
 
 
+def _backup_before_migrate(store, target):
+    """Snapshot the store beside itself before migrating, and prune old backups.
+
+    Proof before removal: a migration rewrites the database file, so
+    the pre-migration image is kept first and a failed backup fails
+    closed instead of migrating. The backup name is the rename verb's
+    backup name (one fact, one place), uniquified when the second does
+    not clash; the import stays local so this module never cycles
+    through the rename verb's own imports at load time.
+    """
+    from korapy import reponame
+
+    candidate = reponame.backup_path(target, time.time())
+    stem, suffix = os.path.splitext(candidate)
+    extra = 1
+    while os.path.exists(candidate):
+        extra += 1
+        candidate = f"{stem}-{extra}{suffix}"
+    store.backup_into(candidate)
+    reponame.prune_backups(os.path.dirname(target) or ".")
+    return candidate
+
+
 def open_store(path=None):
     """Open the board store, creating it owner-only when missing, and
     tightening a pre-existing file to owner-only on every open. A newer
@@ -1101,18 +1179,16 @@ def open_store(path=None):
         if version == 0:
             with _txn(conn):
                 _migrate(conn)
-        elif version == 1:
+        elif version in (1, 2, 3, 4):
+            _backup_before_migrate(store, target)
             with _txn(conn):
-                _migrate_1_to_2(conn)
-                _migrate_2_to_3(conn)
-                _migrate_3_to_4(conn)
-        elif version == 2:
-            with _txn(conn):
-                _migrate_2_to_3(conn)
-                _migrate_3_to_4(conn)
-        elif version == 3:
-            with _txn(conn):
-                _migrate_3_to_4(conn)
+                if version <= 1:
+                    _migrate_1_to_2(conn)
+                if version <= 2:
+                    _migrate_2_to_3(conn)
+                if version <= 3:
+                    _migrate_3_to_4(conn)
+                _migrate_4_to_5(conn)
         elif version != SCHEMA_VERSION:
             raise StoreError(
                 f"board store {target} has schema version {version},"

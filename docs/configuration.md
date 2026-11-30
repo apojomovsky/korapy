@@ -131,6 +131,20 @@ sit strictly below their base and never touch protected ground
 (home, clones, worktree roots, state, sessions, cache, ledgers).
 Details: [`15-project-hygiene.md`](15-project-hygiene.md).
 
+## GitHub transport
+
+The loop's GitHub reads run over one keep-alive HTTPS connection per
+host instead of one `gh` subprocess per call, and repeat reads
+revalidate with the stored ETag (`If-None-Match`): a 304 answer serves
+the stored body and spends no REST budget. The token comes from
+`gh auth token` once per pass, held in memory only, never written,
+logged, or placed in an argument list. Validators live in the board
+store's `etags` table, keyed by repository and request path; the
+schema migration to version 5 writes a backup beside the store first.
+`github.transport` falls back to the `gh` subprocess runner, and
+`korapy doctor` names the transport in use in its `github-transport`
+row.
+
 ## Settings
 
 One row per registered setting: the key, its built-in default, and
@@ -176,6 +190,7 @@ what it means. Do not edit this table by hand.
 | `git.commits.conventional` | `True` | enforce Conventional Commits |
 | `git.worktrees` | `'.worktrees/'` | worktree root, relative to the clone |
 | `github.retry_max_wait_s` | `1800` | seconds a GitHub call may wait out a rate limit for its reset before giving up (exit 3) |
+| `github.transport` | `'http'` | GitHub API transport for the loop's read paths: stdlib HTTPS or the gh subprocess |
 | `hub.heartbeat_s` | `30` | seconds between hub heartbeats |
 | `hub.host_id` | `''` | this host's operator-assigned hub id (empty means unregistered, hub mode refused) |
 | `hub.lease_ttl_s` | `90` | seconds a hub claim grant stays valid |

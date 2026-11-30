@@ -45,37 +45,84 @@ class RenameCountsTest(TempStoreTest):
         store = self.open()
         self.assertEqual(
             store.rename_counts(OLD),
-            {"items": 0, "claims": 0, "outbox": 0, "cursors": 0, "status_sets": 0, "drift": 0},
+            {
+                "items": 0,
+                "claims": 0,
+                "outbox": 0,
+                "cursors": 0,
+                "status_sets": 0,
+                "drift": 0,
+                "etags": 0,
+            },
         )
 
     def test_counts_cover_every_keyed_table(self):
         store = populated(self.open())
+        store.set_etag(OLD, "repos/acme/app/issues", '"v1"', "[]", "repos/acme/app/issues")
         self.assertEqual(
             store.rename_counts(OLD),
-            {"items": 2, "claims": 1, "outbox": 2, "cursors": 2, "status_sets": 1, "drift": 1},
+            {
+                "items": 2,
+                "claims": 1,
+                "outbox": 2,
+                "cursors": 2,
+                "status_sets": 1,
+                "drift": 1,
+                "etags": 1,
+            },
         )
 
     def test_counts_are_per_repo(self):
         store = populated(self.open())
         self.assertEqual(
             store.rename_counts(NEW),
-            {"items": 0, "claims": 0, "outbox": 0, "cursors": 0, "status_sets": 0, "drift": 0},
+            {
+                "items": 0,
+                "claims": 0,
+                "outbox": 0,
+                "cursors": 0,
+                "status_sets": 0,
+                "drift": 0,
+                "etags": 0,
+            },
         )
 
 
 class RenameRepoTest(TempStoreTest):
     def test_migrate_moves_every_key_in_one_transaction(self):
         store = populated(self.open())
+        store.set_etag(OLD, "repos/acme/app/issues", '"v1"', "[]", "repos/acme/app/issues")
         counts = store.rename_repo(OLD, NEW)
         self.assertEqual(
             counts,
-            {"items": 2, "claims": 1, "outbox": 2, "cursors": 2, "status_sets": 1, "drift": 1},
+            {
+                "items": 2,
+                "claims": 1,
+                "outbox": 2,
+                "cursors": 2,
+                "status_sets": 1,
+                "drift": 1,
+                "etags": 1,
+            },
         )
         self.assertEqual(
             store.rename_counts(OLD),
-            {"items": 0, "claims": 0, "outbox": 0, "cursors": 0, "status_sets": 0, "drift": 0},
+            {
+                "items": 0,
+                "claims": 0,
+                "outbox": 0,
+                "cursors": 0,
+                "status_sets": 0,
+                "drift": 0,
+                "etags": 0,
+            },
         )
         self.assertEqual(store.rename_counts(NEW), counts)
+        self.assertEqual(
+            store.get_etag(NEW, "repos/acme/app/issues"),
+            ('"v1"', "[]", "repos/acme/app/issues"),
+        )
+        self.assertEqual(store.get_etag(OLD, "repos/acme/app/issues"), (None, None, ""))
         self.assertEqual(sorted(item.number for item in store.items(repo=NEW)), [1, 2])
         self.assertEqual(store.get_cursor(NEW, "tracker"), "2024-01-01T00:00:00Z")
         self.assertEqual(store.get_cursor(NEW, "board"), "1700000000")
@@ -114,11 +161,27 @@ class RenameRepoTest(TempStoreTest):
         again = store.rename_repo(OLD, NEW)
         self.assertEqual(
             again,
-            {"items": 0, "claims": 0, "outbox": 0, "cursors": 0, "status_sets": 0, "drift": 0},
+            {
+                "items": 0,
+                "claims": 0,
+                "outbox": 0,
+                "cursors": 0,
+                "status_sets": 0,
+                "drift": 0,
+                "etags": 0,
+            },
         )
         self.assertEqual(
             store.rename_counts(NEW),
-            {"items": 2, "claims": 1, "outbox": 2, "cursors": 2, "status_sets": 1, "drift": 1},
+            {
+                "items": 2,
+                "claims": 1,
+                "outbox": 2,
+                "cursors": 2,
+                "status_sets": 1,
+                "drift": 1,
+                "etags": 0,
+            },
         )
 
     def test_existing_target_name_refuses_without_merging(self):
