@@ -331,16 +331,16 @@ class LiveBlockersTest(unittest.TestCase):
     def test_claims_join_routes_live_tickets_through_tracker_key(self):
         from unittest import mock
 
-        from korapy import drive
+        from korapy import repomaps
 
-        real = drive._tracker_key
+        real = repomaps.tracker_key
         seen = []
 
         def spy(ticket, mapping):
             seen.append(ticket)
             return real(ticket, mapping)
 
-        with mock.patch.object(drive, "_tracker_key", side_effect=spy):
+        with mock.patch.object(repomaps, "tracker_key", side_effect=spy):
             found = self.blockers(
                 claims=[(OLD, 1, HOLDER)],
                 live_units=frozenset({(SHORT, 1)}),

@@ -165,7 +165,7 @@ def root_short_map(root, git):
     """`{short [[repo]] name: tracker repo}` for one ops root.
 
     The one shared single-root projection of `repo_operators`: both
-    the dispatch pass (`drive.production_repo_maps`, per registered
+    the dispatch pass (`repomaps.production_repo_maps`, per registered
     root) and the fail-soft `short_to_tracker` below build from here,
     so the two builders cannot drift. A configuration problem raises
     `settings.SettingsError`, so strict callers refuse instead of
@@ -265,8 +265,8 @@ def sync_root(
     when omitted the single ``tracker`` serves every repo. Board repos
     run the feed step then the board step; a board-variant repo whose
     tracker has no board reader is exit 4 naming the repo. ``lock`` is
-    the drive-lock seam (``drive.drive_lock``, taking ``lock_path``
-    from the one resolver ``drive.lock_path``), required: the whole
+    the drive-lock seam (``drivestate.drive_lock``, taking ``lock_path``
+    from the one resolver ``drivestate.lock_path``), required: the whole
     pass runs under it, so a sync of the old name cannot land rows
     under the old key while a rename migrates them; a held lock
     refuses with exit 2 naming the holder, and a missing lock fails
@@ -275,7 +275,7 @@ def sync_root(
     if lock is None:
         _err("cannot sync without the drive lock: refusing unguarded", err)
         return USAGE
-    from korapy import drive
+    from korapy import drivestate
 
     try:
         with lock(lock_path):
@@ -294,10 +294,10 @@ def sync_root(
                 push=push,
                 tracker_factory=tracker_factory,
             )
-    except drive.LockHeld as held:
+    except drivestate.LockHeld as held:
         _err(str(held), err)
         return RACE
-    except drive.LockError as problem:
+    except drivestate.LockError as problem:
         _err(str(problem), err)
         return USAGE
 
@@ -493,7 +493,7 @@ def _sync_body(
 
 
 def cmd_sync(args: argparse.Namespace) -> int:
-    from korapy import drive, trackers
+    from korapy import drivestate, trackers
 
     root = settings.find_root(os.getcwd())
     if root is None:
@@ -534,8 +534,8 @@ def cmd_sync(args: argparse.Namespace) -> int:
             err=sys.stderr,
             push=args.push,
             tracker_factory=by_repo.__getitem__,
-            lock=drive.drive_lock,
-            lock_path=drive.lock_path(),
+            lock=drivestate.drive_lock,
+            lock_path=drivestate.lock_path(),
         )
 
 
