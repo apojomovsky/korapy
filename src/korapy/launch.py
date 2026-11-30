@@ -1074,7 +1074,7 @@ def launch(
             unit,
             number,
             model,
-            role,
+            session_role,
             runtime=session_runtime,
             profile=selection.profile.name,
             limit_s=limit_s,
@@ -1448,12 +1448,14 @@ def resume(
                 controllers_read,
             ),
         )
+        # A resumed agent always records its role: the session's own when
+        # it names one, else the resume's (worker when no role was asked).
         _register_started(
             tgt,
             unit,
             number,
             model,
-            recorded,
+            recorded or role,
             runtime=session_runtime,
             profile=profile_name,
             limit_s=limit_s,
