@@ -43,6 +43,7 @@ from korapy import (
     admission,
     board,
     boardsweep,
+    boardstatus,
     disk,
     eligibility,
     freeze,
@@ -676,11 +677,13 @@ def gate(
     verdict the real pass would print. Every input is plain data or an
     injected seam (`read_labels`); nothing is launched,
     claimed or written. With no pulls on the row the linked-pull check
-    is skipped, which is what `--plan` builds: it never contacts the
-    tracker. Unreadable pulls (None) refuse every kind instead, failing
-    closed like the hold labels, so a hold label sitting only on a
-    linked pull is never missed; the first read error rides the row and
-    names the cause in the skip.
+    reads the recorded board review instead, which is what `--plan`
+    builds: it never contacts the tracker, so a card the board shows
+    in review at last sync still refuses a fresh start. Unreadable
+    pulls (None) refuse every kind instead, failing closed like the
+    hold labels, so a hold label sitting only on a linked pull is
+    never missed; the first read error rides the row and names the
+    cause in the skip.
     """
     if candidate.request is None:
         row = candidate.row
@@ -828,6 +831,13 @@ def gate(
                 kind,
                 "row",
                 f"{ref}: pull #{opened[0].number} is open, not a fresh start, skipped",
+            )
+        if row.board_review:
+            return _skip(
+                candidate,
+                kind,
+                "row",
+                f"{ref}: board shows in review at last sync, not a fresh start, skipped",
             )
 
     if kind == "start" and area_prefix:
@@ -2646,7 +2656,31 @@ def claim_starts(store, items):
     return starts
 
 
-def _released_rows(items, released, *, pulls_by_key=None, pulls_errors=None, claims_by_key=None):
+def board_review_keys(store, items):
+    """{(repo, number): recorded in review} for the items. One query each.
+
+    The one builder of the board-review map the rows carry: the store
+    keeps the recorded Status verdict outside the items, and
+    `status_set_of` is its one resolver for it. A card whose recorded
+    derived state is `review` carried an open linked pull at the last
+    sync, so a pulls-less pass (a plan, which never contacts the
+    tracker) still refuses a fresh start on it instead of starting
+    blind. Any other recorded state, or no record, maps to False. A
+    store failure raises, and the caller fails the pass instead of
+    gating blind.
+    """
+    found = {}
+    for item in items:
+        record = store.status_set_of(item.repo, item.number)
+        found[(item.repo, item.number)] = (
+            record is not None and record.derived == boardstatus.REVIEW
+        )
+    return found
+
+
+def _released_rows(
+    items, released, *, pulls_by_key=None, pulls_errors=None, claims_by_key=None, review_by_key=None
+):
     """{(repo, number): row} with this pass's releases applied. Pure.
 
     The gate and the missing-record log read the same map, so a freed
@@ -2659,6 +2693,8 @@ def _released_rows(items, released, *, pulls_by_key=None, pulls_errors=None, cla
     claimed ticket's claim start for the merged-pull scope; a released
     row reads as unclaimed, like a row missing from the map. The gate
     reads the same row pulls, so the two never disagree.
+    `review_by_key` carries each ticket's recorded board review verdict;
+    a released row keeps its record, like a row missing from the map.
     """
     by_key = {
         (row.repo, row.number): row
@@ -2667,6 +2703,7 @@ def _released_rows(items, released, *, pulls_by_key=None, pulls_errors=None, cla
             pulls_by_key=pulls_by_key,
             pulls_errors=pulls_errors,
             claims_by_key=claims_by_key,
+            review_by_key=review_by_key,
         )
     }
     for key in released or ():
@@ -2746,6 +2783,7 @@ def _gate_all(
     index_for=None,
     pulls_max_calls=None,
     claims_by_key=None,
+    review_by_key=None,
     driven,
     area_configs=None,
 ):
@@ -2783,7 +2821,12 @@ def _gate_all(
     None reads every row as unclaimed) scopes the merged-pull check to
     merges newer than the claim start, and bounds the closed-pull
     listing to the same cutoff, so every merge the scope could fire
-    on is listed. The dependency block resolves every stored
+    on is listed. `review_by_key` ({(repo, number): recorded in review}
+    from `board_review_keys`, None reads every row as no recorded
+    review) carries the board's stored Status verdict onto the rows,
+    so a pulls-less pass (a plan, which never contacts the tracker)
+    still refuses a fresh start on a card the board shows in review.
+    The dependency block resolves every stored
     `blocked_by` ref against the same rows the gate reads, so a
     blocked ticket skips with its blocker named and `--plan` shows
     why with no tracker contact. `pulls_max_calls` (None reads
@@ -2860,12 +2903,16 @@ def _gate_all(
             if policy is None:
                 continue
             try:
-                requests = policy.eligible(eligibility.rows_from_items(items), now=now)
+                requests = policy.eligible(
+                    eligibility.rows_from_items(items, review_by_key=review_by_key), now=now
+                )
             except eligibility.EligibilityError:
                 continue
             for request in requests:
                 wanted.add((request.repo, request.number))
-        pre_by_key = _released_rows(items, released, claims_by_key=claims_by_key)
+        pre_by_key = _released_rows(
+            items, released, claims_by_key=claims_by_key, review_by_key=review_by_key
+        )
         fetch_keys = {
             key
             for key in wanted
@@ -2911,6 +2958,7 @@ def _gate_all(
         pulls_by_key=pulls_by_key,
         pulls_errors=pull_errors,
         claims_by_key=claims_by_key,
+        review_by_key=review_by_key,
     )
     waits = {(item.repo, item.number): item.tracker_updated_at for item in items}
     area_rows_by_project: dict = {}
@@ -2940,7 +2988,10 @@ def _gate_all(
             )
             continue
         project_rows = eligibility.rows_from_items(
-            shown, pulls_by_key=pulls_by_key, pulls_errors=pull_errors
+            shown,
+            pulls_by_key=pulls_by_key,
+            pulls_errors=pull_errors,
+            review_by_key=review_by_key,
         )
         area_rows_by_project[project.name] = project_rows
         try:
@@ -3158,6 +3209,11 @@ def _pass(
         else None
     )
     released = reviewed_claims(authors, finished, live_units=plan_live)
+    try:
+        review_by_key = board_review_keys(store, items)
+    except (board.StoreError, sqlite3.Error) as problem:
+        print(f"korapy drive: cannot read Status records: {problem}", file=err)
+        return USAGE
     gated_rows, problems, _, pulls_calls, pulls_limited, _, _ = _gate_all(
         items,
         registered,
@@ -3176,6 +3232,7 @@ def _pass(
         agent_states=agent_states,
         agent_tickets=agent_tickets,
         reviews=reviews,
+        review_by_key=review_by_key,
         driven=driven,
     )
     log_missing_reviews(out, finished, reviews, _released_rows(items, released), driven=driven)
@@ -6697,6 +6754,11 @@ def _launching_pass(
     except (board.StoreError, sqlite3.Error) as problem:
         print(f"korapy drive: cannot read claims: {problem}", file=err)
         return finish(USAGE)
+    try:
+        review_by_key = board_review_keys(store, _items)
+    except (board.StoreError, sqlite3.Error) as problem:
+        print(f"korapy drive: cannot read Status records: {problem}", file=err)
+        return finish(USAGE)
     area_configs = area_configs_for(registered)
     gated_rows, problems, eligible_keys, pulls_calls, pulls_limited, pulls_by_key, pull_errors = (
         _gate_all(
@@ -6720,6 +6782,7 @@ def _launching_pass(
             index_for=index_for,
             pulls_max_calls=pulls_max_calls,
             claims_by_key=claims_by_key,
+            review_by_key=review_by_key,
             driven=driven,
             area_configs=area_configs,
         )
