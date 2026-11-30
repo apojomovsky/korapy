@@ -446,7 +446,7 @@ korapy drive --plan
 rm ~/.local/state/korapy/drive.pause
 ```
 
-Repeat the pass on a cadence with the user timer:
+Repeat the pass on a gap with the user timer:
 
 ```sh
 korapy drive install-timer

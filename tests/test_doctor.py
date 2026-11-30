@@ -1165,5 +1165,59 @@ class DrivePassTest(unittest.TestCase):
         self.assertEqual(doctor.exit_code(checks), 0)
 
 
+class LoadPassViewTest(unittest.TestCase):
+    """`load_pass_view` reads the last unfinished pass off the journal."""
+
+    T0 = 1_800_000_000.0
+
+    def view(self, lines=None, missing=False):
+        tmp = tempfile.TemporaryDirectory(prefix="korapy-pass-view-")
+        self.addCleanup(tmp.cleanup)
+        journal = os.path.join(tmp.name, "journal.jsonl")
+        if not missing:
+            with open(journal, "w", encoding="utf-8") as handle:
+                handle.write("".join(line + "\n" for line in (lines or ())))
+        with mock.patch.object(doctor.drive, "journal_path", return_value=journal):
+            return doctor.load_pass_view()
+
+    def test_a_missing_journal_is_no_reading(self):
+        self.assertIsNone(self.view(missing=True))
+
+    def test_a_finished_journal_has_no_pending_pass(self):
+        self.assertEqual(
+            self.view(
+                [
+                    json.dumps({"event": "pass_start", "at": self.T0 - 900}),
+                    json.dumps({"event": "pass_end", "at": self.T0 - 500, "exit": 0}),
+                ]
+            ),
+            {"pending_since": None},
+        )
+
+    def test_two_starts_with_no_end_leave_the_latest_pending(self):
+        self.assertEqual(
+            self.view(
+                [
+                    json.dumps({"event": "pass_start", "at": self.T0 - 900}),
+                    "not json",
+                    "",
+                    json.dumps({"event": "pass_start", "at": self.T0 - 100}),
+                ]
+            ),
+            {"pending_since": float(self.T0 - 100)},
+        )
+
+    def test_a_corrupt_pass_end_does_not_clear_the_pending_pass(self):
+        self.assertEqual(
+            self.view(
+                [
+                    json.dumps({"event": "pass_start", "at": self.T0 - 900}),
+                    json.dumps({"event": "pass_end"}),
+                ]
+            ),
+            {"pending_since": float(self.T0 - 900)},
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

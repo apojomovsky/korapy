@@ -1278,6 +1278,7 @@ def drive_status(
             reason = f"freeze unreadable: {err}"
     return {
         "last_pass_at": tail[0]["at"],
+        "last_pass_end_at": end["at"] if end is not None else None,
         "last_exit": end["exit"] if end is not None else None,
         "lock_held": check_lock(lock_path),
         "paused": reason is not None,
@@ -1361,6 +1362,11 @@ def _nonblank_period(value):
         raise ValueError(f"must be a non-blank timer gap, not {value!r}")
     if any(_is_control_or_separator(ch) for ch in value):
         raise ValueError(f"must be a non-blank timer gap without control characters, not {value!r}")
+    if any(ch in value for ch in "*?:/,") or not any(ch.isdigit() for ch in value):
+        raise ValueError(
+            f"must be a systemd timespan gap like '5min', not {value!r} "
+            "(OnCalendar cadences such as '*:0/5' are no longer accepted)"
+        )
     return value
 
 
@@ -1429,10 +1435,11 @@ def timer_text(period=None) -> str:
     """The shipped timer unit: start a pass once the gap after the last one ends. Pure.
 
     `period` is the `OnUnitInactiveSec=` gap; None renders the shipped
-    default. A blank period, or one with control characters, raises
-    `TimerError` (exit 4): the seam fails closed no matter which caller
-    passes it. There is no catch-up: a pass that outlasts the gap
-    delays the next one instead of stacking behind it.
+    default. A blank period, one with control characters, or an old
+    `OnCalendar` cadence raises `TimerError` (exit 4): the seam fails
+    closed no matter which caller passes it. There is no catch-up: a
+    pass that outlasts the gap delays the next one instead of stacking
+    behind it.
     """
     if period is not None:
         try:
@@ -1551,8 +1558,9 @@ def install_timer(
     CLI reaches it only through `korapy drive install-timer`. `period`
     is the `OnUnitInactiveSec=` gap baked into the timer unit (None
     keeps the shipped default); the install-timer step resolves it from
-    the `drive.period` setting. A blank period raises `TimerError`
-    before anything is written.
+    the `drive.period` setting. A blank, control-character, or
+    calendar-shaped period raises `TimerError` before anything is
+    written.
     """
     timer = timer_text(period)
     directory = timer_dir(env)

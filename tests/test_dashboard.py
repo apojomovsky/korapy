@@ -294,6 +294,36 @@ class PlanBand(unittest.TestCase):
         self.assertTrue(got["next_pass_in_s"] is not None and got["next_pass_in_s"] >= 0)
         self.assertTrue(len(got["next"]) >= 1)
 
+    def test_counts_down_from_the_pass_end_not_the_pass_start(self):
+        drive = {
+            "last_pass_at": T0 - 400,
+            "last_pass_end_at": T0 - 100,
+            "starts_remaining": 2,
+            "skipped_by_reason": {},
+        }
+        got = dashboard.plan_projection(drive, T0)
+        self.assertEqual(got["next_pass_in_s"], dashboard.PLAN_PASS_S - 100)
+
+    def test_a_running_pass_falls_back_to_the_pass_start(self):
+        drive = {
+            "last_pass_at": T0 - 400,
+            "last_pass_end_at": None,
+            "starts_remaining": 2,
+            "skipped_by_reason": {},
+        }
+        got = dashboard.plan_projection(drive, T0)
+        self.assertEqual(got["next_pass_in_s"], 0)
+
+    def test_a_wrong_typed_pass_end_falls_back_to_the_pass_start(self):
+        drive = {
+            "last_pass_at": T0 - 100,
+            "last_pass_end_at": "soon",
+            "starts_remaining": 2,
+            "skipped_by_reason": {},
+        }
+        got = dashboard.plan_projection(drive, T0)
+        self.assertEqual(got["next_pass_in_s"], dashboard.PLAN_PASS_S - 100)
+
     def test_waits_name_skip_reasons(self):
         drive = {
             "last_pass_at": T0 - 100,

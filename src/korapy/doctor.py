@@ -2053,7 +2053,9 @@ def load_pass_view() -> dict | None:
             continue
         event = entry.get("event")
         at = entry.get("at")
-        if event == "pass_start" and isinstance(at, (int, float)) and not isinstance(at, bool):
+        if not isinstance(at, (int, float)) or isinstance(at, bool):
+            continue
+        if event == "pass_start":
             pending = float(at)
         elif event == "pass_end":
             pending = None

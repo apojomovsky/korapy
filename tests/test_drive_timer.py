@@ -206,6 +206,24 @@ class PeriodSetting(unittest.TestCase):
                 drive.timer_text(period)
             self.assertEqual(ctx.exception.exit_code, 4)
 
+    def test_timer_text_refuses_old_calendar_cadences(self):
+        for period in ("*:0/5", "*-*-* *:00:00", "hourly", "weekly"):
+            with self.subTest(period=period):
+                with self.assertRaises(drive.TimerError) as ctx:
+                    drive.timer_text(period)
+                self.assertEqual(ctx.exception.exit_code, 4)
+
+    def test_old_calendar_cadences_are_rejected_as_a_setting(self):
+        for period in ("*:0/5", "*-*-* *:00:00", "hourly"):
+            with self.subTest(period=period):
+                with self.assertRaises(drive.settings.SettingsError):
+                    drive.settings.resolve(host={"drive.period": period}, project={}, env={})
+
+    def test_plain_timespans_are_accepted(self):
+        for period in ("5min", "90s", "1h 30min"):
+            with self.subTest(period=period):
+                self.assertIn(f"OnUnitInactiveSec={period}", drive.timer_text(period))
+
     def test_timer_text_refuses_control_characters(self):
         for period in ("5min\nPersistent=false", "hourly\tdaily"):
             with self.subTest(period=period):
@@ -329,6 +347,21 @@ class InstallTimer(unittest.TestCase):
         self.assertFalse(os.path.exists(service_path))
         self.assertFalse(os.path.exists(timer_path))
 
+    def test_a_calendar_shaped_period_writes_nothing_and_is_exit_4(self):
+        env = home_env()
+
+        def run(argv, timeout):
+            raise AssertionError("a refused period must not reach systemctl")
+
+        for period in ("*:0/5", "hourly"):
+            with self.subTest(period=period):
+                with self.assertRaises(drive.TimerError) as ctx:
+                    drive.install_timer(env=env, run=run, period=period)
+                self.assertEqual(ctx.exception.exit_code, 4)
+        service_path, timer_path = drive.unit_paths(env=env)
+        self.assertFalse(os.path.exists(service_path))
+        self.assertFalse(os.path.exists(timer_path))
+
     def test_an_unwritable_home_is_exit_4(self):
         # A file where the unit dir belongs pins the exit code without
         # depending on who runs the suite.
@@ -378,13 +411,13 @@ class InstallVerb(unittest.TestCase):
 
         with (
             mock.patch.object(drive, "install_timer", return_value=("/s", "/t")) as installed,
-            mock.patch.object(drive.settings, "load", return_value={"drive.period": "hourly"}),
+            mock.patch.object(drive.settings, "load", return_value={"drive.period": "10min"}),
         ):
             with redirect_stdout(io.StringIO()):
                 code = drivehub.cmd_drive(
                     argparse.Namespace(plan=False, drive_verb="install-timer")
                 )
-        installed.assert_called_once_with(period="hourly")
+        installed.assert_called_once_with(period="10min")
         self.assertEqual(code, 0)
 
     def test_install_with_unreadable_settings_is_exit_four(self):
