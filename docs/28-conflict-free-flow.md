@@ -51,24 +51,34 @@ touch set, and publish the graph.
 
 An active branch is a driven row with a branch: an open linked pull
 head, else the worktree branch (`worktrees.py` names it
-`<type>/<n>-<slug>`). The default tip is `origin/master`
-(`diffscope.DEFAULT_BASE`), resolved once per pass. The pairwise
-computation is bounded by the admission caps the pass already
-enforces: a few dozen `merge-tree` calls at most, each local and far
-below a second.
+`<type>/<n>-<slug>`), including unclaimed rows with open linked
+pulls. The default tip is `origin/master`
+(`diffscope.DEFAULT_BASE`), resolved once per pass and reused for
+every derivation in that pass. The branch-against-default
+computation runs for every active branch; the pairwise computation
+runs only over active branches with a non-empty live touch set, and
+is capped at a fixed per-pass maximum pair count (overflow pairs
+read as unknown, never as clean), so a long tail of idle open pulls
+cannot turn the pass quadratic: a few dozen `merge-tree` calls at
+most, each local and far below a second.
 
 Pure core, thin git seam. One pure function over plain data, beside
 the existing pure cores (`classify_stuck`, `clean_mergeup_parent`):
 
 ```python
-def classify(tree_exit: int, tree_out: str, attrs: Mapping[str, str]) -> str: ...
+def classify(tree_exit: int, tree_out: str, attrs_a: Mapping[str, str], attrs_b: Mapping[str, str]) -> str: ...
 ```
 
 `clean` when the merge-tree exits 0. Otherwise the conflicts are
 parsed from its output: `auto-resolvable` when every conflicting path
 carries a trusted `merge=` attribute (mergiraf for the languages it
-supports, `union` for append-only files), else `real`, meaning hunks
-overlap and no driver resolves them. One seam runs git, shaped like
+supports, `union` for append-only files) with both sides agreeing,
+else `real`, meaning hunks overlap and no driver resolves them. The
+attribute maps are read from both refs under test
+(`git show <ref>:<path>` lineage per side, default tip included);
+a path counts as driver-covered only when both sides name the same
+trusted driver for it, so a driver declared on one side alone reads
+as `real` and the gate fails closed. One seam runs git, shaped like
 `mergeup._git` (subprocess with `gitenv.clean_env()`, a short
 timeout, None or nonzero reads as its own outcome, never an
 exception): `git merge-tree --write-tree --no-messages <first>
@@ -79,7 +89,10 @@ instead of assuming clean), and the gate fails closed.
 The live touch set is the files and hunks a branch changed relative
 to the default branch: `git diff --unified=0 <merge-base> <branch>`
 parsed to (path, changed line ranges), rename-aware through the same
-shape `diffscope.py` already owns. Overlap is intersecting ranges in
+shape `diffscope.py` already owns, where `<merge-base>` is
+`git merge-base <per-pass default tip> <branch>` against the single
+default tip the pass resolved once, so every derivation in one pass
+shares a base. Overlap is intersecting ranges in
 one path. The reads resolve through the branch refs in the shared
 object store; worktree checkouts are never entered for reads, so the
 radar never disturbs a live agent's tree, not even by reading it.
@@ -97,10 +110,12 @@ integrator's job and pages nobody; a conflict still real after the
 grace period is a task, not news.
 
 Cost per pass: n active branches cost n merge-trees against the
-default branch plus n(n-1)/2 pairwise, plus n local diffs. All local,
-zero GitHub calls, zero network. The pairwise term is the only
-quadratic piece and n is capped by admission; at the caps it stays a
-few dozen calls.
+default branch plus n local diffs, and m non-empty live touch sets
+cost at most m(m-1)/2 pairwise merge-trees under the per-pass pair
+cap. All local, zero GitHub calls, zero network. The pairwise term
+is the only quadratic piece and it ranges over touch sets, not
+driven rows, so idle open pulls with no touches add one
+branch-against-default call each and no pairwise calls.
 
 ## 2. A proactive integrator
 
@@ -150,8 +165,16 @@ is a person: both resolve inside the pass from state the host already
 holds.
 
 Declared paths. A ticket may declare the paths it will edit: a
-`touches:` line the triage agent (beside the doc 22 triage record) or
-the worker writes in its first checkpoint. The loop reads declared
+`touches:` line the triage agent writes beside the doc 22 triage
+record, or the worker writes in its first checkpoint. Format is
+repo-rooted paths, one per line entry, directories named with a
+trailing slash, no globs in version one. The worker's first
+checkpoint wins over the triage record when both exist; before the
+worker declares, the triage record stands. The gate compares at path
+level only: a declared path overlaps a live touch set when it equals
+a touched path or is a directory prefix of one (and symmetrically a
+touched directory prefix of a declared file). Hunk ranges refine the
+message but never the verdict. The loop reads declared
 paths like it reads labels and avoids starting, or queues behind, a
 ticket whose declared paths overlap a live touch set (section 1). It
 joins the gate beside `area_hold` from doc 18 (after the linked-pull
@@ -169,17 +192,27 @@ hunks, the later one is told to integrate the earlier one's branch
 now. Because worktrees share one object store the later agent merges
 the other local branch directly (`git merge <earlier-branch>`), with
 no fetch and no remote round trip. The ship order is made explicit at
-the same time through a `Depends on`-style edge (the stored
-`blocked_by` ref the gate already skips, doc 04 section 3 step 1 and
-doc 22): earlier ships first, so the later branch never merges before
-the branch it contains.
+the same time through a separate `ships_after` edge stored beside the
+ticket state: earlier ships first, so the later branch never merges
+before the branch it contains. It is deliberately not the stored
+`blocked_by` ref, which the gate (`drive.py`, before claim routing,
+for every request kind with no bypass) would otherwise turn into a
+start freeze that also blocks the later ticket's own resume, fix and
+review rounds, so the integrate-now order could never be delivered.
+The `ships_after` edge is read only by the merge step; the gate never
+refuses on it, so same-ticket resume, fix and review rounds always
+proceed and only ship waits.
 
 When the earlier branch is rejected or reworked, the edge dissolves
 by rule, not by judgment. Rejected (closed unmerged): the edge
-clears, and the later branch drops the stacked merge by resetting to
+clears, and the owning agent drops the stacked merge by resetting to
 the pre-stack head the integrator recorded before stacking (section 7
 ticket 6 makes that recording mandatory, so unwind is one command and
-never a reconstruction). Reworked (a new head): the later branch
+never a reconstruction). The loop never runs that reset on a live
+tree: it rides the resume path to the owning agent, which first
+proves a clean tree (`git status --porcelain` empty) or stashes, so
+no uncommitted work is lost, per the proof-before-removal rule.
+Reworked (a new head): the later branch
 merges the new head; any new conflict is a precise task under section
 2. Squash merges compose with stacking without history rewriting.
 When the earlier branch lands via squash, the default branch holds
@@ -280,19 +313,25 @@ no state dir), and states its per-pass GitHub cost (zero new calls in
 every ticket below: the radar and the integrator are all local git).
 
 1. Touch set and classify. The diff parser (`git diff --unified=0`
-   to path plus changed ranges, renames paired) and the pure
-   `classify` over merge-tree output plus the attribute map. Tests in
-   temp repos: disjoint files clean, disjoint hunks in one file
+   against `git merge-base` with the per-pass default tip, to path
+   plus changed ranges, renames paired) and the pure
+   `classify` over merge-tree output plus both sides' attribute maps
+   (auto-resolvable only on same-driver agreement, else real). Tests
+   in temp repos: disjoint files clean, disjoint hunks in one file
    clean, same-hunk edits real, driver-attributed paths
-   auto-resolvable, rename pairs as one path. No GitHub calls.
+   auto-resolvable, one-sided driver declarations real, rename pairs
+   as one path. No GitHub calls.
 2. Radar pass. Per-pass derivation over the driven rows (branch
-   against default, pairwise), the live touch sets, the snapshot
+   against default, pairwise over non-empty touch sets under the
+   pair cap), the live touch sets, the snapshot
    rows, the journal wording, and `drive.conflict_grace_s` (default
-   3600 seconds) keeping fresh overlap off the needs-you list. Tests
+   3600 seconds, registered in `settings.py` so the generated table
+   in [`configuration.md`](configuration.md) picks it up) keeping
+   fresh overlap off the needs-you list. Tests
    in temp repos with three branches: clean, driver and real edges
    each reported; fresh real overlap absent from needs-you, aged
-   overlap present. Cost: n plus n(n-1)/2 local merge-trees, zero
-   GitHub calls.
+   overlap present. Cost: n plus at most m(m-1)/2 local merge-trees
+   under the cap, zero GitHub calls.
 3. Idle-branch integrator. Merge-up with drivers and rerere, the fast
    check (type check plus affected tests), keep-or-abort with the
    branch byte-identical on abort, and the journal plus snapshot
@@ -306,17 +345,22 @@ every ticket below: the radar and the integrator are all local git).
    untouched while the agent is live. Tests with a fake
    `launch.resume`: the message carries hunks and branch; heads and
    mtimes unchanged. Zero GitHub calls.
-5. Declared touches and scheduling. The `touches:` parse (triage
-   record and first checkpoint), the gate check beside `area_hold`
-   refusing kind `start` on overlap with a live touch set, the
+5. Declared touches and scheduling. The `touches:` parse
+   (repo-rooted paths, trailing slash for directories, no globs;
+   worker first checkpoint wins over triage), the gate check beside
+   `area_hold` refusing kind `start` on path-level overlap with a
+   live touch set, the
    bypass for same-ticket rounds, release on claim release. Tests
    over plain rows: overlap refuses, disjoint proceeds, resume
-   bypasses, release clears. Zero GitHub calls.
-6. Stacking and ship order. Merge-earlier-now order, the `blocked_by`
-   edge, mandatory pre-stack head recording, unwind to the recorded
-   head on rejection, re-merge on rework, squash composition through
-   the default branch. Tests in temp repos for each case. Zero
-   GitHub calls.
+   bypasses, release clears, triage-versus-worker precedence holds.
+   Zero GitHub calls.
+6. Stacking and ship order. Merge-earlier-now order, the separate
+   `ships_after` edge read only by the merge step (never the
+   `blocked_by` gate ref), mandatory pre-stack head recording,
+   agent-side unwind to the recorded head on rejection with a
+   clean-tree proof or stash first, re-merge on rework, squash
+   composition through the default branch. Tests in temp repos for
+   each case. Zero GitHub calls.
 7. Ship step and CI auto-update. Merge-before-push ordering, the
    behind-tip derivation from the checks read, automatic merge-up
    plus push plus rerun with no human or agent step. Tests with a
