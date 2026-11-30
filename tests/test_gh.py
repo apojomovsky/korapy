@@ -891,6 +891,39 @@ class HeaderCaptureTest(unittest.TestCase):
         # the default instead of being dropped.
         self.assertEqual(notes, [("core", 2500, 2000.0)])
 
+    def test_note_transport_headers_forwards_a_mapping(self):
+        pacer = self.RecordingPacer()
+        with mock.patch.object(gh, "_pacer", return_value=pacer):
+            gh.note_transport_headers(
+                {
+                    "X-RateLimit-Remaining": "2500",
+                    "X-RateLimit-Reset": "2000",
+                    "X-RateLimit-Resource": "graphql",
+                },
+                "graphql",
+            )
+        self.assertEqual(pacer.notes, [("graphql", 2500, 2000.0)])
+
+    def test_note_transport_headers_ignores_a_partial_mapping(self):
+        pacer = self.RecordingPacer()
+        with mock.patch.object(gh, "_pacer", return_value=pacer):
+            gh.note_transport_headers({"X-RateLimit-Remaining": "2500"}, "core")
+            gh.note_transport_headers({}, "core")
+        self.assertEqual(pacer.notes, [])
+
+    def test_note_transport_headers_never_breaks_a_call(self):
+        class NoNote:
+            pass
+
+        with mock.patch.object(gh, "_pacer", return_value=NoNote()):
+            gh.note_transport_headers(
+                {"x-ratelimit-remaining": "1", "x-ratelimit-reset": "2"}, "core"
+            )
+        with mock.patch.object(gh, "_pacer", side_effect=OSError("no bucket")):
+            gh.note_transport_headers(
+                {"x-ratelimit-remaining": "1", "x-ratelimit-reset": "2"}, "core"
+            )
+
 
 class DefaultBudgetTest(unittest.TestCase):
     def test_the_retry_bound_resolves_once_per_process(self):
