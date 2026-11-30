@@ -1278,6 +1278,7 @@ def drive_status(
             reason = f"freeze unreadable: {err}"
     return {
         "last_pass_at": tail[0]["at"],
+        "last_pass_end_at": end["at"] if end is not None else None,
         "last_exit": end["exit"] if end is not None else None,
         "lock_held": check_lock(lock_path),
         "paused": reason is not None,
@@ -1340,32 +1341,55 @@ def drive_lock(path):
 TIMER_NAME = "korapy-drive.timer"
 SERVICE_NAME = "korapy-drive.service"
 
-#: How often the installed timer wakes a pass: the default `drive.period`,
-#: baked into the unit at install time. Changing the setting takes a
-#: reinstall; a hand-edited unit keeps working until one overwrites it.
-TIMER_ON_CALENDAR = "*:0/5"
+#: How long the installed timer waits after one pass ends before it
+#: starts the next: the default `drive.period`, baked into the unit at
+#: install time. Changing the setting takes a reinstall; a hand-edited
+#: unit keeps working until one overwrites it.
+TIMER_GAP = "5min"
+
+#: One systemd timespan token: a number with an optional unit, the
+#: grammar `OnUnitInactiveSec=` parses. A bare number reads as seconds.
+_TIMESPAN_TOKEN = re.compile(
+    r"\d+(?:\.\d+)?"
+    r"(?:us|usec|µs|ms|msec|s|sec|secs|second|seconds"
+    r"|m|min|mins|minute|minutes"
+    r"|h|hr|hrs|hour|hours|d|day|days|w|week|weeks"
+    r"|M|month|months|y|year|years)?"
+)
 
 
 def _nonblank_period(value):
-    """One timer cadence's shape, for the settings layer: a non-blank string.
+    """One timer gap's shape, for the settings layer: a non-blank string.
 
     The settings layer names the file and key around this rule. The
-    value renders verbatim into the installed `OnCalendar=` line, so a
-    blank cadence would install a timer that never wakes, and a control
-    character would bake a malformed unit that fails only later at
-    daemon-reload: both fail here, exit 4, before anything is written.
+    value renders verbatim into the installed `OnUnitInactiveSec=`
+    line, so a blank gap would install a timer that never wakes, and a
+    control character would bake a malformed unit that fails only later
+    at daemon-reload: both fail here, exit 4, before anything is
+    written. Every whitespace-separated token must be a systemd
+    timespan (a number with an optional unit like `5min`), so a typo
+    such as `5 bananas` or `-5min` fails here too instead of at
+    daemon-reload.
     """
     if not isinstance(value, str) or not value.strip():
-        raise ValueError(f"must be a non-blank OnCalendar cadence, not {value!r}")
+        raise ValueError(f"must be a non-blank timer gap, not {value!r}")
     if any(_is_control_or_separator(ch) for ch in value):
+        raise ValueError(f"must be a non-blank timer gap without control characters, not {value!r}")
+    if any(ch in value for ch in "*?:/,") or not any(ch.isdigit() for ch in value):
         raise ValueError(
-            f"must be a non-blank OnCalendar cadence without control characters, not {value!r}"
+            f"must be a systemd timespan gap like '5min', not {value!r} "
+            "(OnCalendar cadences such as '*:0/5' are no longer accepted)"
+        )
+    if any(_TIMESPAN_TOKEN.fullmatch(token) is None for token in value.split()):
+        raise ValueError(
+            f"must be a systemd timespan gap like '5min', not {value!r} "
+            "(OnCalendar cadences such as '*:0/5' are no longer accepted)"
         )
     return value
 
 
 def _is_control_or_separator(char):
-    """Whether `char` could break the single `OnCalendar=` line it renders into.
+    """Whether `char` could break the single `OnUnitInactiveSec=` line it renders into.
 
     Every Unicode control or format character (category C) is refused,
     and so are the line and paragraph separators (U+2028 is Zl, not C,
@@ -1379,8 +1403,8 @@ def _is_control_or_separator(char):
 settings.register(
     "drive.period",
     str,
-    TIMER_ON_CALENDAR,
-    "systemd OnCalendar cadence at which the installed timer wakes a pass",
+    TIMER_GAP,
+    "systemd timespan the installed timer waits after one pass ends before it starts the next",
     check=_nonblank_period,
 )
 
@@ -1392,6 +1416,12 @@ TIMER_KORAPY_BIN = "%h/.local/bin/korapy"
 #: Timeout for the read-only `systemctl is-enabled` query and for the
 #: install step's `daemon-reload` and `enable` calls.
 TIMER_TIMEOUT_S = 30
+
+#: How long the manager waits for the pass to start before killing it:
+#: three times the shipped gap, so a hung seam surfaces instead of
+#: freezing dispatch silently. The doctor names the same bound for its
+#: stale-pass row.
+SERVICE_TIMEOUT_START_SEC = 900
 
 
 class TimerError(ValueError):
@@ -1405,7 +1435,8 @@ def service_text(korapy_bin=TIMER_KORAPY_BIN) -> str:
 
     `korapy_bin` is the binary the unit starts; the default is the
     `make install` location. The pass itself never installs or enables
-    anything: only the explicit `install-timer` step writes units.
+    anything: only the explicit `install-timer` step writes units. The
+    start timeout kills a hung pass instead of freezing dispatch.
     """
     return (
         "[Unit]\n"
@@ -1414,16 +1445,19 @@ def service_text(korapy_bin=TIMER_KORAPY_BIN) -> str:
         "[Service]\n"
         "Type=oneshot\n"
         f"ExecStart={korapy_bin} drive\n"
+        f"TimeoutStartSec={SERVICE_TIMEOUT_START_SEC}\n"
     )
 
 
 def timer_text(period=None) -> str:
-    """The shipped timer unit: wake the pass, catching up one missed tick. Pure.
+    """The shipped timer unit: start a pass once the gap after the last one ends. Pure.
 
-    `period` is the `OnCalendar=` cadence; None renders the shipped
-    default. A blank period, or one with control characters, raises
-    `TimerError` (exit 4): the seam fails closed no matter which caller
-    passes it.
+    `period` is the `OnUnitInactiveSec=` gap; None renders the shipped
+    default. A blank period, one with control characters, or an old
+    `OnCalendar` cadence raises `TimerError` (exit 4): the seam fails
+    closed no matter which caller passes it. There is no catch-up: a
+    pass that outlasts the gap delays the next one instead of stacking
+    behind it.
     """
     if period is not None:
         try:
@@ -1435,8 +1469,7 @@ def timer_text(period=None) -> str:
         "Description=run the korapy dispatch pass on its schedule\n"
         "\n"
         "[Timer]\n"
-        f"OnCalendar={TIMER_ON_CALENDAR if period is None else period}\n"
-        "Persistent=true\n"
+        f"OnUnitInactiveSec={TIMER_GAP if period is None else period}\n"
         "\n"
         "[Install]\n"
         "WantedBy=timers.target\n"
@@ -1541,10 +1574,11 @@ def install_timer(
     `enable --now` the timer. Returns the (service, timer) paths. Only
     this function writes or enables units: passes never call it, and the
     CLI reaches it only through `korapy drive install-timer`. `period`
-    is the `OnCalendar=` cadence baked into the timer unit (None keeps
-    the shipped default); the install-timer step resolves it from the
-    `drive.period` setting. A blank period raises `TimerError` before
-    anything is written.
+    is the `OnUnitInactiveSec=` gap baked into the timer unit (None
+    keeps the shipped default); the install-timer step resolves it from
+    the `drive.period` setting. A blank, control-character, or
+    calendar-shaped period raises `TimerError` before anything is
+    written.
     """
     timer = timer_text(period)
     directory = timer_dir(env)
@@ -2272,13 +2306,26 @@ def pulls_check_needed(row, *, hold_label) -> bool:
     return is_managed_agent(holder)
 
 
-def merged_since_for(repo, numbers, claims_by_key) -> float | None:
+#: How far back the merged-pull listing ever pages, in days. The
+#: oldest live claim bounds the listing, but a claim older than this
+#: would page through history every pass: the cutoff reads as the
+#: claim start capped at this horizon behind the pass's ``now``.
+MERGED_SINCE_HORIZON_DAYS = 30
+
+
+def merged_since_for(repo, numbers, claims_by_key, *, now: float | None) -> float | None:
     """The oldest live claim start behind these tickets, else None. Pure.
 
     Only claimed tickets bound the closed-pull listing: a merge older
     than every live claim predates them all, so the merged-pull scope
     could never fire on it. A repo with no live claim lists no closed
-    pull requests and costs no extra call.
+    pull requests and costs no extra call. The cutoff never reaches
+    past the horizon behind the pass: history older than that costs
+    pages every pass without changing a verdict. ``now`` has no
+    default: every caller passes the pass time, or an explicit None
+    when no ticket carries a live claim. A missing pass time behind
+    live claims raises ``TypeError`` instead of paging history without
+    a bound.
     """
     starts = []
     for number in numbers:
@@ -2287,10 +2334,15 @@ def merged_since_for(repo, numbers, claims_by_key) -> float | None:
         claimed_at = claims_by_key.get((repo, number))
         if isinstance(claimed_at, (int, float)) and not isinstance(claimed_at, bool):
             starts.append(claimed_at)
-    return min(starts) if starts else None
+    if not starts:
+        return None
+    if now is None:
+        raise TypeError("merged_since_for needs the pass time: no bound without now")
+    oldest = min(starts)
+    return max(oldest, now - MERGED_SINCE_HORIZON_DAYS * 86400)
 
 
-def linked_pulls_map(keys, index_for, *, max_calls, errors=None, claims_by_key=None):
+def linked_pulls_map(keys, index_for, *, max_calls, errors=None, claims_by_key=None, now=None):
     """{(repo, number): linked pulls} for these tickets, one listing per repo.
 
     The pass's one linked-pull source: the row builders (eligibility
@@ -2298,7 +2350,8 @@ def linked_pulls_map(keys, index_for, *, max_calls, errors=None, claims_by_key=N
     the same pulls with no second lookup. Each repo lists its open
     pull requests plus its merged pull requests updated since the
     oldest live claim behind its tickets (`merged_since_for`, None
-    when nothing is claimed) once, and every ticket looks itself up
+    when nothing is claimed, capped at the horizon behind `now`) once,
+    and every ticket looks itself up
     in that listing; a ticket in no listing reads as carrying no
     pulls. An unreadable repo maps its tickets to None, and readers
     fail those tickets closed; a ticket the listing reads as empty
@@ -2306,7 +2359,10 @@ def linked_pulls_map(keys, index_for, *, max_calls, errors=None, claims_by_key=N
     unreadable ticket is recorded there, so the rows built from the
     map can name the cause. `max_calls` caps the listing calls for the
     pass: repos past the cap map to None with a "pulls lookup
-    limited" cause. Returns (found, calls, limited).
+    limited" cause. `now` may stay omitted only when no ticket
+    carries a live claim; with live claims the pass time is required,
+    and an omitted one fails instead of paging history unbounded.
+    Returns (found, calls, limited).
     """
     by_repo: dict = {}
     for key in dict.fromkeys(keys):
@@ -2327,12 +2383,12 @@ def linked_pulls_map(keys, index_for, *, max_calls, errors=None, claims_by_key=N
             limited = True
             refuse(f"pulls lookup limited at {max_calls} call(s)")
             continue
+        # The cutoff computes outside the listing's try: a missing pass
+        # time fails the map instead of dissolving into one repo's
+        # refusal with a confusing cause.
+        cutoff = merged_since_for(repo, by_repo[repo], claims_by_key, now=now)
         try:
-            by_issue, used, complete = index_for(
-                repo,
-                remaining,
-                merged_since=merged_since_for(repo, by_repo[repo], claims_by_key),
-            )
+            by_issue, used, complete = index_for(repo, remaining, merged_since=cutoff)
         except Exception as exc:
             refuse(str(exc) or type(exc).__name__)
             continue
@@ -2944,6 +3000,7 @@ def _gate_all(
                 max_calls=pulls_max_calls,
                 errors=pull_errors,
                 claims_by_key=claims_by_key,
+                now=now,
             )
             if pulls_limited:
                 unchecked = sum(1 for key in fetch_keys if pulls_by_key.get(key) is None)
