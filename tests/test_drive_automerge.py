@@ -472,6 +472,18 @@ class InPassForgeTest(unittest.TestCase):
     def test_the_in_pass_reset_wait_bound_is_zero(self):
         self.assertEqual(drivehub.DRIVE_MERGE_BUDGET_S, 0)
 
+    def test_a_threaded_transport_is_shared_not_built(self):
+        from korapy.github import transport as ghtransport
+
+        carried = ghtransport.HttpTransport(token="token-for-forge-test")
+        with mock.patch.object(
+            ghtransport,
+            "HttpTransport",
+            side_effect=AssertionError("the pass transport must be shared, not built"),
+        ):
+            forge = drivehub.in_pass_forge(carried=carried)
+        self.assertIs(forge._graphql_run, carried)
+
     def test_the_pass_forge_runs_through_the_zero_budget_wait(self):
         from korapy.github import forge as ghforge
         from korapy.github import transport as ghtransport

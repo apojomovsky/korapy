@@ -185,7 +185,8 @@ class TranslationTest(unittest.TestCase):
     def test_paced_flag_is_accepted_and_ignored(self):
         conn = FakeConnection()
         runner = make_transport(conn)
-        self.assertEqual(runner(["api", "repos/o/r"], paced=True), "{}")
+        with mock.patch.object(gh, "note_transport_headers"):
+            self.assertEqual(runner(["api", "repos/o/r"], paced=True), "{}")
 
 
 class ConditionalTest(unittest.TestCase):
@@ -228,21 +229,21 @@ class ConditionalTest(unittest.TestCase):
         self.assertEqual(runner.revalidated, 2)
         self.assertEqual(runner.spent, 2)
 
-    def test_oversize_body_refetches_on_304(self):
+    def test_oversize_body_skips_the_conditional_header(self):
         conn = FakeConnection()
         big = "x" * (transport.MAX_CACHED_BODY + 1)
         conn.queue("GET", "/repos/o/r/issues/7", FakeResponse(200, big, {"ETag": '"a"'}))
-        conn.queue("GET", "/repos/o/r/issues/7", FakeResponse(304))
         conn.queue("GET", "/repos/o/r/issues/7", FakeResponse(200, big, {"ETag": '"a"'}))
         etags = transport.MemoryEtags()
         runner = make_transport(conn, etags=etags)
         runner(["api", "repos/o/r/issues/7"])
         self.assertEqual(runner(["api", "repos/o/r/issues/7"]), big)
-        # The oversize body is never stored, so the 304 refetches unconditionally.
+        # The oversize body is never stored, so the repeat read is a
+        # plain GET: no conditional header, no 304, one call.
         self.assertIsNone(etags.get_etag("o/r", "repos/o/r/issues/7")[1])
-        self.assertNotIn("If-None-Match", conn.requests[2]["headers"])
+        self.assertNotIn("If-None-Match", conn.requests[1]["headers"])
         self.assertEqual(runner.spent, 2)
-        self.assertEqual(runner.revalidated, 1)
+        self.assertEqual(runner.revalidated, 0)
 
     def test_rate_limit_is_never_conditional(self):
         conn = FakeConnection()
@@ -298,6 +299,60 @@ class ConditionalTest(unittest.TestCase):
         runner(["api", "user"])
         runner(["api", "user"])
         self.assertNotIn("If-None-Match", conn.requests[1]["headers"])
+
+
+class RateLimitNotingTest(unittest.TestCase):
+    """Paced answers feed the shared bucket; unpaced ones stay silent."""
+
+    HEADERS = {
+        "ETag": '"a"',
+        "X-RateLimit-Remaining": "4999",
+        "X-RateLimit-Reset": "1700",
+        "X-RateLimit-Resource": "core",
+    }
+
+    def test_paced_read_notes_the_response_headers(self):
+        conn = FakeConnection()
+        conn.queue("GET", "/repos/o/r/issues/7", FakeResponse(200, "[]", self.HEADERS))
+        runner = make_transport(conn)
+        with mock.patch.object(gh, "note_transport_headers") as note:
+            self.assertEqual(runner(["api", "repos/o/r/issues/7"], paced=True), "[]")
+        headers, resource = note.call_args[0]
+        self.assertEqual(resource, "core")
+        self.assertEqual(headers["x-ratelimit-remaining"], "4999")
+
+    def test_unpaced_read_notes_nothing(self):
+        conn = FakeConnection()
+        conn.queue("GET", "/repos/o/r/issues/7", FakeResponse(200, "[]", self.HEADERS))
+        runner = make_transport(conn)
+        with mock.patch.object(gh, "note_transport_headers") as note:
+            runner(["api", "repos/o/r/issues/7"])
+        note.assert_not_called()
+
+    def test_graphql_notes_the_graphql_resource(self):
+        conn = FakeConnection()
+        conn.queue("POST", "/graphql", FakeResponse(200, '{"data": {}}', self.HEADERS))
+        runner = make_transport(conn)
+        with mock.patch.object(gh, "note_transport_headers") as note:
+            runner(["api", "graphql", "-f", "query={ a }"], paced=True)
+        self.assertEqual(note.call_args[0][1], "graphql")
+
+    def test_rate_limited_failure_still_notes(self):
+        conn = FakeConnection()
+        conn.queue(
+            "GET",
+            "/repos/o/r/issues",
+            FakeResponse(
+                403,
+                '{"message": "You have exceeded a secondary rate limit"}',
+                {**self.HEADERS, "Retry-After": "62"},
+            ),
+        )
+        runner = make_transport(conn)
+        with mock.patch.object(gh, "note_transport_headers") as note:
+            with self.assertRaises(gh.GhError):
+                runner(["api", "repos/o/r/issues"], paced=True)
+        self.assertEqual(note.call_args[0][1], "core")
 
 
 class ErrorTest(unittest.TestCase):

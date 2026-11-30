@@ -478,22 +478,28 @@ def _paced_over(transport):
     return run
 
 
-def _selected_run(variant, resolved, *, etags=None):
+def _selected_run(variant, resolved, *, etags=None, carried=None):
     """The tracker's `run` seam for one entry: the transport, or None.
 
     None keeps the caller default (the `gh` subprocess runner): the
     fallback setting selects it, and every existing fake keeps
-    working. Labels mode wraps the transport in the paced runner; board
-    mode passes it raw, the way the raw `gh` runner is passed today
-    (the board reader paces each call at its own site). The import
-    stays local: this module loads under `settings`, so a top-level
-    transport import would cycle.
+    working. `carried` is the pass's shared transport (built with the
+    pass's etags); with one, every http entry shares it, so the pass
+    costs one token subprocess and one keep-alive set. Without one this
+    builds one transport, shared when the caller threads it through
+    every entry. Labels mode wraps the transport in the paced runner;
+    board mode passes it raw, the way the raw `gh` runner is passed
+    today (the board reader paces each call at its own site). `etags`
+    is ignored when `carried` is given. The import stays local: this
+    module loads under `settings`, so a top-level transport import
+    would cycle.
     """
     from korapy.github import transport as ghtransport
 
     if not ghtransport.http_selected(resolved):
         return None
-    carried = ghtransport.HttpTransport(etags=etags)
+    if carried is None:
+        carried = ghtransport.HttpTransport(etags=etags)
     if variant == "board":
         return carried
     return _paced_over(carried)
@@ -541,7 +547,7 @@ def production_rate_limit(*, run=None) -> dict:
 
 
 def production_trackers(
-    root, names, *, git, entries=None, etags=None
+    root, names, *, git, entries=None, etags=None, carried=None
 ) -> tuple[dict[str, RepoTracker], str | None]:
     """``({entry name: RepoTracker}, None)`` for one ops root, or ``({}, problem)``.
 
@@ -554,15 +560,21 @@ def production_trackers(
     own. ``etags`` is the store-backed etag mapping the transport
     revalidates against (None keeps one pass-local memory map): the
     drive pass threads its store, so conditional reads survive across
-    passes.
+    passes. ``carried`` is the pass's shared transport; with one, every
+    http entry shares it, so the pass costs one token subprocess and
+    one keep-alive set. Without one the call builds one transport,
+    shared by its own entries (``etags`` is ignored when ``carried``
+    is given).
     """
     from korapy import settings, syncli
+    from korapy.github import transport as ghtransport
 
     if entries is None:
         entries, problem = syncli.repo_operators(root, list(names), git)
         if problem is not None:
             return {}, problem
     mapping: dict[str, RepoTracker] = {}
+    shared = carried
     for name in names:
         if name not in entries:
             return {}, f"unknown repo {name!r} (not a [[repo]] entry in {root})"
@@ -572,6 +584,8 @@ def production_trackers(
             return {}, str(err)
         tracker_repo, operators = entries[name]
         variant = resolved["tracker.variant"]
+        if shared is None and ghtransport.http_selected(resolved):
+            shared = ghtransport.HttpTransport(etags=etags)
         try:
             tracker = build_tracker(
                 variant=variant,
@@ -579,7 +593,7 @@ def production_trackers(
                 max_pages=resolved["board.poll_pages"],
                 adopt_limit=resolved["board.add_per_pass"],
                 status_limit=resolved["board.status_per_pass"],
-                run=_selected_run(variant, resolved, etags=etags),
+                run=_selected_run(variant, resolved, etags=etags, carried=shared),
             )
         except (ValueError, settings.SettingsError) as err:
             return {}, f"[[repo]] {name}: {err}"

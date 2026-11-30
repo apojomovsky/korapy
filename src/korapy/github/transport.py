@@ -4,11 +4,10 @@ Every loop pass today spends one ``gh`` subprocess per GitHub read: a
 new process and a new TLS connection each time, with no conditional
 requests. This module replaces the subprocess behind the existing
 ``run(args)`` seam with ``http.client`` over one keep-alive
-``HTTPSConnection`` per host, shared by one entry's reads, plus
-conditional reads: a GET the store already holds an ETag for carries
+``HTTPSConnection`` per host, shared by the pass, plus conditional
+reads: a GET the store holds an ETag and a body for carries
 ``If-None-Match``, and a 304 serves the stored body (counted as
-revalidated, not spent) or refetches once when the stored body was
-prudently declined.
+revalidated, not spent).
 
 The seam contract is unchanged: ``run(args, timeout=None, paced=False)``
 takes the same ``gh api`` argv the adapters already build, returns
@@ -32,16 +31,17 @@ and state parameters stay in the key, since those are different
 representations. GraphQL POSTs key on the query hash plus sorted
 variables, with ``owner/name`` variables as the repo when present.
 
-Bodies larger than ``MAX_CACHED_BODY`` store the ETag with no body:
-a later 304 refetches unconditionally once (always a 200, so this
-terminates) instead of serving what was declined. Sizes stay bounded
-both ways: one row per distinct non-``since`` URL, overwritten on
-every fresh read.
+Bodies larger than ``MAX_CACHED_BODY`` store the ETag with no body
+and are never revalidated: the next read is a plain GET, since a
+conditional read would 304 and then refetch, costing two calls where
+one suffices. Sizes stay bounded both ways: one row per distinct
+non-``since`` URL, overwritten on every fresh read.
 
-The token comes from ``gh auth token`` once per entry's transport (one
-subprocess per entry, held in memory only, never written, logged, or
-placed in an argument list) and rides as an ``Authorization`` header.
-Tests inject a token string or a token source, so no test shells out.
+The token comes from ``gh auth token`` once per pass's shared
+transport (one subprocess per pass, held in memory only, never
+written, logged, or placed in an argument list) and rides as an
+``Authorization`` header. Tests inject a token string or a token
+source, so no test shells out.
 """
 
 import hashlib
@@ -375,19 +375,21 @@ def _response_text(raw):
 
 
 class HttpTransport:
-    """One entry's keep-alive transport over ``run(args)``.
+    """The shared keep-alive transport over ``run(args)``.
 
-    `token` is an injected bearer token (tests); `token_source` is a
-    no-argument callable returning one (production builds it over
+    One instance serves a whole pass (every entry and the pass forge),
+    so one token subprocess and one keep-alive set cover all of its
+    reads. `token` is an injected bearer token (tests); `token_source`
+    is a no-argument callable returning one (production builds it over
     ``gh auth token``); with neither, the default source runs. The
-    first of the three wins, and the winner runs once per transport:
-    one entry costs one token subprocess no matter how many reads it
-    makes. `etags` is the etag mapping (the
+    first of the three wins, and the winner runs once per transport.
+    `etags` is the etag mapping (the
     store-backed one in production, memory here and in tests).
     `connection_factory` builds the connection per host (tests inject
     a fake or point at loopback). `spent` counts fresh reads and
-    `revalidated` counts 304s, so the loop's savings are counted
-    separately from the requests it still spends.
+    `revalidated` counts 304s, so the pass's savings are counted
+    separately from the requests it still spends; the pass owner reads
+    the split off its one shared instance.
     """
 
     def __init__(self, *, token=None, token_source=None, etags=None, connection_factory=None):
@@ -489,9 +491,15 @@ class HttpTransport:
         fingerprint = payload if path == "graphql" else path
         stored = self._etags.get_etag(*key) if key is not None else (None, None, "")
         etag, cached, stored_url = stored
-        if etag:
+        if etag and cached is not None:
+            # No servable body (an oversize one was declined for size):
+            # a conditional read would 304 and then refetch, costing
+            # two calls where a plain GET costs one, so send none.
             headers["If-None-Match"] = etag
+        resource = "graphql" if path == "graphql" else "core"
         status, response_headers, raw = self._exchange(method, request_path, data, headers, timeout)
+        if paced:
+            gh.note_transport_headers(response_headers, resource)
         if status == 304:
             self.revalidated += 1
             # Serve the stored body only when the request repeats the
@@ -505,6 +513,8 @@ class HttpTransport:
             status, response_headers, raw = self._exchange(
                 method, request_path, data, headers, timeout, fresh=True
             )
+            if paced:
+                gh.note_transport_headers(response_headers, resource)
             if status == 304:
                 raise gh.GhError(
                     "other", f"github api {method} {path} answered 304 with no condition"

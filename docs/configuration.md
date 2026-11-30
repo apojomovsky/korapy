@@ -140,7 +140,7 @@ the stored body and spends no REST budget. The token comes from
 `gh auth token` once per pass, held in memory only, never written,
 logged, or placed in an argument list. Validators live in the board
 store's `etags` table, keyed by repository and request path; the
-schema migration to version 5 writes a backup beside the store first.
+v5-to-v6 schema migration writes a backup beside the store first.
 `github.transport` falls back to the `gh` subprocess runner, and
 `korapy doctor` names the transport in use in its `github-transport`
 row.

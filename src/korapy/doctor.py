@@ -2438,8 +2438,10 @@ def production_env() -> Env:
     hub_probe = load_hub_probe(hub_url, hub_token)
     profile_state = load_profile_state(resolved, settings_error)
     try:
-        github_transport = resolved["github.transport"] if resolved is not None else None
-    except (KeyError, settings.SettingsError):
+        from korapy.github import transport as ghtransport
+
+        github_transport = ghtransport.transport_name(resolved) if resolved is not None else None
+    except (KeyError, settings.SettingsError, ValueError):
         github_transport = None
     return Env(
         dep_results=dep_results,
