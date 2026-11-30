@@ -49,9 +49,9 @@ Three findings from the code shape everything below:
    bind, `korapy serve` requires the token on every request
    (`_authorized` runs before routing in `do_GET`), so a
    token-entry page can never load unless the static shell is
-   exempt from auth (section 4). And `EventSource` accepts no
-   custom headers, so the existing `/v1/stream` cannot be used by
-   an authed browser at all without a workaround (section 6).
+   exempt from auth (section 4). And `EventSource` accepts no custom headers, so
+   the existing `/v1/stream` cannot be used by an authed browser
+   at all without a workaround (section 6).
 2. **The hub has no read-only credential.** A hub read route
    accepts any registered host token (`_reader` is `_authed_host`
    in `hub.py`), and that same token can propose, renew and
@@ -480,12 +480,14 @@ Routes, added identically to both processes, GET only:
 
 Method and auth precedence on the UI paths is fixed, not left
 to fall out of each handler: the asset paths are exempt from
-auth entirely (section 4), so on them a GET serves the asset
-and any other method answers 405 in host mode (never a 401 for
-an asset, even though non-GET data routes check auth first
-today); in hub mode they follow the hub's own conventions (405
-for a wrong method on a known path, 404 beyond them). Browsers
-need no HEAD, and conditional GET covers revalidation.
+auth but not from the `Host` rule (section 4), so on them a
+GET with a loopback `Host` serves the asset and any other method
+answers 405 in host mode (never a 401 for an asset, even though
+non-GET data routes check auth first today, and never anything
+but 421 for a foreign `Host`); in hub mode they follow the hub's
+own conventions (405 for a wrong method on a known path, 404
+beyond them). Browsers need no HEAD, and conditional GET covers
+revalidation.
 Everything else keeps today's behavior: unknown paths 404,
 error bodies stay minimal JSON. The `korapy serve: dashboard at URL` stdout line is a machine
 contract (`05-dashboard-api.md` section 2); on the default port the
@@ -527,7 +529,10 @@ with `hmac.compare_digest`, and never logged. On loopback no
 token is checked even when a file exists: a desktop browser on
 the host just works. A tablet can never be loopback to the host,
 so **tablet use always means a remote bind plus a token**, with
-the bind rules of `05-dashboard-api.md` section 3 unchanged.
+the bind rules of `05-dashboard-api.md` section 3 unchanged. Every
+loopback request must instead carry a loopback `Host` (the `421`
+rule of that section), so a DNS rebinding page cannot read
+transcripts through the loopback socket.
 
 **Hub mode.** Every data route requires a registered host's
 token (salted-hash storage, constant-time verify in
@@ -565,11 +570,14 @@ body instead of a token-entry form, and there is no way forward:
 browsers cannot attach an `Authorization` header to a
 navigation (UNVERIFIED as a universal, like point 1 in the
 introduction; no counter-example is relied on either way).
-What the exemption leaks is the UI's own source from
+The exemption is auth-only: in host mode the loopback `Host` rule
+still stands in front of the shell, so a rebinding page gets a
+421 there too. What the exemption leaks is the UI's own source from
 a public repository and the fact that a dashboard exists on that
 address. Every data route keeps its current rule, and the test
 plan pins both halves (assets 200 and data 401 without a token,
-on a token-required server). HTTP Basic for the shell was
+on a token-required server, and 421 for a foreign `Host` on
+either half of a loopback bind). HTTP Basic for the shell was
 rejected: it is a second credential scheme with a hostile
 tablet prompt. A token in the URL query was rejected harder:
 `serve.py` runs with request logging on by default
@@ -949,7 +957,9 @@ the existing serve and hub suites):
   pin in `serve.py`), and carries no schema field.
 - The shell exemption, per process: with a token required,
   assets and config answer 200 without one while every data
-  route answers 401 without one and 200 with one. On the hub:
+  route answers 401 without one and 200 with one; in host mode
+  a foreign `Host` on a loopback bind answers 421 on the shell as well as every
+  data route. On the hub:
   a reader token reads `/v1/hosts`, `/v1/snapshot` and
   `GET /v1/claims` and is refused (401) on every POST route (the
   claims list is read-only data of the same sensitivity as the

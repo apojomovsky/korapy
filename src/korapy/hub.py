@@ -38,11 +38,15 @@ from dataclasses import dataclass
 from typing import Any
 
 from korapy import paths, settings
-from korapy.netbind import server_family
+from korapy.netbind import is_loopback, is_loopback_host, server_family
 
 #: API major served at `/v1/*`. Hosts compare it on every call; a
 #: breaking change is a new path major with a cutover.
 HUB_API = 1
+#: The generic 421 body for a non-loopback Host header on a loopback
+#: bind. Kept equal to ``serve.MISDIRECTED`` on purpose: both servers
+#: answer a rebinding Host the same way.
+MISDIRECTED = "misdirected"
 #: Schema version stamped as ``PRAGMA user_version``. A database with
 #: a newer or unknown version fails closed instead of migrating.
 #: Version 2 adds the snapshots and projects tables for the merged
@@ -1100,6 +1104,7 @@ class HubServer(http.server.ThreadingHTTPServer):
         lease_ttl_s: int = DEFAULT_LEASE_TTL_S,
         stale_after_s: int = DEFAULT_STALE_AFTER_S,
     ):
+        self.bind = address[0]
         self.db_path = db_path
         self.clock = clock or time.time
         self.lease_ttl_s = lease_ttl_s
@@ -1193,6 +1198,25 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             return None
         return verify_token(conn, presented[len("Bearer ") :])
 
+    def _denied_host(self) -> bool:
+        """Whether the Host header fails the loopback rule: 421 when it does.
+
+        Runs before routing and auth, but only on a loopback bind: a
+        rebinding page reaches the loopback socket with the attacker's
+        Host, and must never reach a claim or snapshot route. Binds
+        beyond loopback keep their token rule unchanged and skip this
+        check. The presented Host is routing data, never a secret, so
+        it is safe to log; the wire still carries only the fixed body.
+        """
+        if not is_loopback(_server(self).bind):
+            return False
+        presented = self.headers.get("Host")
+        if is_loopback_host(presented):
+            return False
+        log.warning("hub: rejected request for foreign host %r", presented)
+        self._send(421, {"error": MISDIRECTED})
+        return True
+
     def _reject(self, text: str) -> None:
         log.warning("hub: rejected request from %s: %s", self.client_address[0], text)
         self._send(401, {"error": text})
@@ -1258,6 +1282,8 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             self.close_connection = True
 
     def do_GET(self) -> None:
+        if self._denied_host():
+            return
         if self._refuse_old_major():
             return
         self._close_on_unread_body()
@@ -1582,6 +1608,8 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
         )
 
     def do_POST(self) -> None:
+        if self._denied_host():
+            return
         if self._refuse_old_major():
             return
         path = urllib.parse.urlsplit(self.path).path
@@ -1623,30 +1651,40 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             conn.close()
 
     def do_PUT(self) -> None:
+        if self._denied_host():
+            return
         if self._refuse_old_major():
             return
         self._close_on_unread_body()
         self._send(405, {"error": "hub v1 takes GET and POST only"})
 
     def do_DELETE(self) -> None:
+        if self._denied_host():
+            return
         if self._refuse_old_major():
             return
         self._close_on_unread_body()
         self._send(405, {"error": "hub v1 takes GET and POST only"})
 
     def do_PATCH(self) -> None:
+        if self._denied_host():
+            return
         if self._refuse_old_major():
             return
         self._close_on_unread_body()
         self._send(405, {"error": "hub v1 takes GET and POST only"})
 
     def do_HEAD(self) -> None:
+        if self._denied_host():
+            return
         if self._refuse_old_major():
             return
         self._close_on_unread_body()
         self._send(405, {"error": "hub v1 takes GET and POST only"})
 
     def do_OPTIONS(self) -> None:
+        if self._denied_host():
+            return
         if self._refuse_old_major():
             return
         self._close_on_unread_body()
