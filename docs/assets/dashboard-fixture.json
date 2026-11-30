@@ -275,5 +275,40 @@
   ],
   "next_pass_in_s": 180,
   "starts_remaining": 46
+ },
+ "activity": {
+  "entries": [
+   {
+    "project": "proj-a",
+    "source": "journal",
+    "at": "2026-11-07T19:30:00-03:00",
+    "holder": "agent-a9",
+    "generation": 1,
+    "kind": "action",
+    "refs": [],
+    "text": "running the board sync"
+   },
+   {
+    "project": "proj-a",
+    "source": "event",
+    "at": "2026-11-07T19:20:00-03:00",
+    "id": "e5f6a7b8",
+    "kind": "held-merge",
+    "ref": "repo-a#42",
+    "evidence": "waiting on checks",
+    "state": "9:abc123 checks-failing",
+    "first_seen": "2026-11-07T19:10:00-03:00",
+    "resolved_at": "2026-11-07T19:20:00-03:00"
+   }
+  ],
+  "shipped": [
+   {
+    "repo": "repo-a",
+    "number": 36,
+    "title": "Fix the board sync",
+    "merged_at": 1794089536.6496754,
+    "rounds": 2
+   }
+  ]
  }
 }
