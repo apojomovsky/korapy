@@ -1,0 +1,162 @@
+"""The pre-commit scan: format-file selection and staged-line rules."""
+
+import unittest
+
+from korapy import staged
+
+
+class PythonFiles(unittest.TestCase):
+    def test_python_files_pass_and_others_drop(self):
+        self.assertEqual(
+            staged.python_files(["src/korapy/push.py", "docs/guide.md", "Makefile", None, ""]),
+            ["src/korapy/push.py"],
+        )
+
+    def test_no_staged_names_is_no_work(self):
+        self.assertEqual(staged.python_files([]), [])
+        self.assertEqual(staged.python_files(None), [])
+
+
+class ScanLine(unittest.TestCase):
+    def test_clean_line_has_no_hits(self):
+        self.assertEqual(staged.scan_line("from korapy import push"), [])
+
+    def test_em_dash_hits(self):
+        hits = staged.scan_line("value " + "\u2014" + " end")
+        self.assertEqual([rule for rule, _ in hits], [staged.RULE_EM_DASH])
+
+    def test_conflict_chevrons_hit(self):
+        self.assertEqual(
+            [rule for rule, _ in staged.scan_line("<<<<<<< HEAD")], [staged.RULE_CONFLICT]
+        )
+        self.assertEqual(
+            [rule for rule, _ in staged.scan_line(">>>>>>> other")], [staged.RULE_CONFLICT]
+        )
+
+    def test_conflict_divider_hits(self):
+        self.assertEqual([rule for rule, _ in staged.scan_line("=======")], [staged.RULE_CONFLICT])
+
+    def test_sevens_inside_code_do_not_hit(self):
+        self.assertEqual(staged.scan_line("x = a == b"), [])
+        self.assertEqual(staged.scan_line("x = 1 << 7"), [])
+
+    def test_foreign_email_hits(self):
+        hits = staged.scan_line("contact jane@" + "example.netx for access")
+        self.assertEqual([rule for rule, _ in hits], [staged.RULE_PERSONAL])
+
+    def test_example_and_project_domains_pass(self):
+        for text in (
+            "contact jane@example.com for access",
+            "mail suite@korapy.invalid about it",
+            "see sub.example.org for details",
+        ):
+            self.assertEqual(staged.scan_line(text), [], text)
+
+    def test_foreign_ip_hits(self):
+        hits = staged.scan_line("the host is 10.20.30." + "40 today")
+        self.assertEqual([rule for rule, _ in hits], [staged.RULE_PERSONAL])
+
+    def test_documentation_ranges_pass(self):
+        for text in (
+            "bind 127.0.0.1 by default",
+            "use 192.0.2.10 as the example peer",
+            "use 198.51.100.7 as the example peer",
+            "use 203.0.113.9 as the example peer",
+        ):
+            self.assertEqual(staged.scan_line(text), [], text)
+
+    def test_short_version_numbers_pass(self):
+        self.assertEqual(staged.scan_line("needs runtime 18.14 or newer"), [])
+
+    def test_dotted_quad_versions_flag(self):
+        hits = staged.scan_line("needs runtime 18.14.0." + "1 or newer")
+        self.assertEqual([rule for rule, _ in hits], [staged.RULE_PERSONAL])
+
+    def test_home_paths_hit(self):
+        # Split across literals: no source line carries a scannable hit.
+        home = "read " + "/" + "home/jane/state.json"
+        other = "read " + "/" + "Users/jane/state.json"
+        self.assertEqual([rule for rule, _ in staged.scan_line(home)], [staged.RULE_PERSONAL])
+        self.assertEqual([rule for rule, _ in staged.scan_line(other)], [staged.RULE_PERSONAL])
+
+    def test_tilde_paths_pass(self):
+        self.assertEqual(staged.scan_line("read ~/.config/korapy/state.json"), [])
+
+
+#: Fixture diffs build their personal-data hits by substitution, so no
+#: added test line carries a hit the pre-commit gate would refuse.
+HIT = "jane@" + "private.example"
+
+
+class ScanDiff(unittest.TestCase):
+    DIFF = """diff --git a/src/korapy/push.py b/src/korapy/push.py
+index 111..222 100644
+--- a/src/korapy/push.py
++++ b/src/korapy/push.py
+@@ -1,0 +1,2 @@
++contact USER_AT_HOST for access
++clean line
+""".replace("USER_AT_HOST", HIT)
+
+    def test_added_lines_scanned_with_path_and_number(self):
+        found = staged.scan_diff(self.DIFF)
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0].path, "src/korapy/push.py")
+        self.assertEqual(found[0].line, 1)
+        self.assertEqual(found[0].rule, staged.RULE_PERSONAL)
+
+    def test_removed_and_context_lines_ignored(self):
+        diff = "--- a/f\n+++ b/f\n@@ -5,2 +5,1 @@\n-old " + HIT + " here\n same\n"
+        self.assertEqual(staged.scan_diff(diff), [])
+
+    def test_deleted_file_has_no_added_lines(self):
+        diff = """--- a/f
++++ /dev/null
+@@ -1 +0,0 @@
+-gone
+"""
+        self.assertEqual(staged.scan_diff(diff), [])
+
+    def test_empty_diff_is_clean(self):
+        self.assertEqual(staged.scan_diff(""), [])
+
+    def test_binary_files_are_not_parsed(self):
+        diff = (
+            "diff --git a/img.png b/img.png\n"
+            "index 111..222 100644\n"
+            "Binary files a/img.png and b/img.png differ\n"
+        )
+        self.assertEqual(staged.scan_diff(diff), [])
+
+    def test_unparsable_nonempty_diff_fails_closed(self):
+        found = staged.scan_diff("not a diff at all\n")
+        self.assertEqual(len(found), 1)
+
+
+class FormatReport(unittest.TestCase):
+    def test_clean_scan_reports_nothing(self):
+        self.assertEqual(staged.format_report([]), [])
+
+    def test_each_finding_is_one_line(self):
+        lines = staged.format_report([staged.Finding("f.py", 3, staged.RULE_EM_DASH, "em-dash")])
+        self.assertEqual(len(lines), 1)
+        self.assertIn("f.py:3", lines[0])
+        self.assertIn(staged.RULE_EM_DASH, lines[0])
+
+
+class FormatArgv(unittest.TestCase):
+    def test_format_check_targets_staged_files(self):
+        self.assertEqual(staged.FORMAT_ARGV[:2], ("uv", "format"))
+        self.assertIn("--check", staged.FORMAT_ARGV)
+
+    def test_format_argv_matches_the_hook(self):
+        from pathlib import Path
+
+        hook = (Path(__file__).resolve().parent.parent / ".githooks" / "pre-commit").read_text()
+        start = hook.index("uv format")
+        words = hook[start:].split()
+        self.assertEqual(tuple(words[: len(staged.FORMAT_ARGV)]), staged.FORMAT_ARGV)
+
+
+if __name__ == "__main__":
+    unittest.main()

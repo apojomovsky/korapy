@@ -18,7 +18,84 @@ from . import suiteguard
 
 suiteguard.install()
 
-SUITE_TMP_ROOT = tempfile.mkdtemp(prefix="korapy-suite-tmp-")
+#: Minimum free bytes a tmpfs base must offer before the suite trusts it
+#: with its temp root: below this, fall back to the default temp dir.
+MIN_TMPFS_FREE_BYTES = 1 << 30
+
+
+def _parse_mounts(text):
+    """{mount point: fstype} for /proc/mounts-style text: one pure parse."""
+    mounts = {}
+    for line in (text or "").splitlines():
+        fields = line.split()
+        if len(fields) >= 3:
+            mounts[fields[1].replace("\\040", " ")] = fields[2]
+    return mounts
+
+
+def _fstype(path, mounts):
+    """The fstype of the deepest mount point at or above `path`."""
+    best, found = "", ""
+    for mount, fstype in mounts.items():
+        candidate = mount.rstrip("/") or "/"
+        if path == candidate or path.startswith(candidate.rstrip("/") + "/") or candidate == "/":
+            if len(candidate) > len(best):
+                best, found = candidate, fstype
+    return found
+
+
+def _tmpfs_candidates(env=None):
+    """Tmpfs bases the suite prefers, in order: shared memory first."""
+    env = os.environ if env is None else env
+    bases = ["/dev/shm"]
+    runtime = env.get("XDG_RUNTIME_DIR")
+    if runtime:
+        bases.append(runtime)
+    return bases
+
+
+def choose_tmp_base(entries):
+    """The first tmpfs entry with room, else None. Pure.
+
+    `entries` are `(path, fstype, free_bytes)` in preference order;
+    `free_bytes` None means unmeasurable, which never wins.
+    """
+    for path, fstype, free in entries:
+        if fstype == "tmpfs" and free is not None and free >= MIN_TMPFS_FREE_BYTES:
+            return path
+    return None
+
+
+def _suite_tmp_root():
+    """The suite temp root: tmpfs where available, else the default.
+
+    Most of the suite wall time is disk syncs in fixture clones, not
+    test logic; shared memory (then the per-user runtime dir) removes
+    them when it exists, is tmpfs, and has room. Anything else falls
+    back to today's default temp dir.
+    """
+    mounts = {}
+    try:
+        with open("/proc/mounts", encoding="utf-8") as handle:
+            mounts = _parse_mounts(handle.read())
+    except OSError:
+        pass
+    entries = []
+    for base in _tmpfs_candidates():
+        if not os.path.isdir(base):
+            continue
+        try:
+            free = shutil.disk_usage(base).free
+        except OSError:
+            free = None
+        entries.append((base, _fstype(base, mounts), free))
+    base = choose_tmp_base(entries)
+    if base is None:
+        return tempfile.mkdtemp(prefix="korapy-suite-tmp-")
+    return tempfile.mkdtemp(prefix="korapy-suite-tmp-", dir=base)
+
+
+SUITE_TMP_ROOT = _suite_tmp_root()
 os.environ["TMPDIR"] = SUITE_TMP_ROOT
 tempfile.tempdir = SUITE_TMP_ROOT
 atexit.register(shutil.rmtree, SUITE_TMP_ROOT, True)

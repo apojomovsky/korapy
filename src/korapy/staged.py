@@ -1,0 +1,187 @@
+"""The pre-commit gate: a format check plus a textual scan of staged lines.
+
+The hook used to run the whole suite on every commit; under load that is
+ten to twenty minutes per commit, paid again for a docs-only change. The
+full suite is the CI and takeoff gate now, not a per-commit gate, so the
+hook proves only what is cheap at commit time:
+
+- the project's format check on the staged Python files;
+- a scan of the staged added lines for the mechanical rules that need no
+  test run: em-dash characters, merge-conflict markers, and the
+  personal-data patterns the public tree forbids.
+
+Pure core, thin shell: `scan_diff` decides over the diff text, `python_files`
+over staged names; the hook in `.githooks/pre-commit` supplies both from
+git and runs the formatter. Tests inject strings; nothing here touches
+git, the network, or the tree.
+"""
+
+import re
+from typing import NamedTuple
+
+#: The project's format check, kept in step with the Makefile `lint`
+#: target (`uv format --check ...`). The hook runs it; named here so the
+#: agreement test pins the two together.
+FORMAT_ARGV = ("uv", "format", "--check", "--preview-features", "format-command", "--")
+
+#: Added-line rules the scan enforces, in report order.
+RULE_EM_DASH = "em-dash"
+RULE_CONFLICT = "conflict-marker"
+RULE_PERSONAL = "personal-data"
+
+#: Em-dash, written as an escape: the tree itself carries no em-dash.
+EM_DASH = "\u2014"
+
+#: A conflict marker left by a merge or a `git am`: the classic chevrons,
+#: and a bare `=======` divider line.
+CONFLICT_RES = (
+    re.compile(r"^(<{7} |>{7} )"),
+    re.compile(r"^={7}$"),
+    re.compile(r"^\|{7} "),
+)
+
+#: An email address, user at some domain. The allowlist below names the
+#: domains the public tree may carry.
+EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+
+#: Domains an added line may mention: the documentation domains and the
+#: project's own invalid domain for example addresses.
+ALLOWED_DOMAINS = ("example.com", "example.net", "example.org", "korapy.invalid")
+
+#: An IPv4 address with every octet in range. The allowlist below names
+#: the ranges documentation may carry.
+IPV4_RE = re.compile(r"\b(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\b")
+
+#: Documentation ranges: loopback, the unspecified address, and the three
+#: TEST-NET blocks reserved for examples.
+ALLOWED_IPV4 = (
+    ("127",),
+    ("0", "0", "0", "0"),
+    ("192", "0", "2"),
+    ("198", "51", "100"),
+    ("203", "0", "113"),
+)
+
+#: An absolute home directory: a leak of a user name, whatever follows it.
+HOME_RE = re.compile(r"/(?:home|Users)/[^\s/:]+")
+
+#: Python files the format check covers, by suffix. The hook lists staged
+#: names; anything else is not formatted and never blocked on formatting.
+PYTHON_SUFFIX = ".py"
+
+
+class Added(NamedTuple):
+    """One staged added line: the new path, its 1-based line, the text."""
+
+    path: str
+    line: int
+    text: str
+
+
+class Finding(NamedTuple):
+    """A rule hit: where it is, which rule, and the offending excerpt."""
+
+    path: str
+    line: int
+    rule: str
+    excerpt: str
+
+
+def is_python(path):
+    """True when the format check covers `path`: a Python file."""
+    return (path or "").endswith(PYTHON_SUFFIX)
+
+
+def python_files(paths):
+    """The staged names the format check should run over, in order."""
+    return [p for p in paths or () if is_python(p)]
+
+
+def _email_allowed(address):
+    domain = address.rsplit("@", 1)[-1].lower()
+    return any(domain == allowed or domain.endswith("." + allowed) for allowed in ALLOWED_DOMAINS)
+
+
+def _ipv4_allowed(octets):
+    quad = tuple(octets)
+    if quad[0] == "127":
+        return True
+    return any(quad[: len(prefix)] == tuple(prefix) for prefix in ALLOWED_IPV4[1:])
+
+
+def personal_hits(text):
+    """The personal-data patterns in `text`: emails, IPs, home paths.
+
+    Returns one short reason per hit. Allowlisted documentation values
+    (example domains, loopback and TEST-NET addresses) never hit.
+    """
+    hits = []
+    for match in EMAIL_RE.finditer(text):
+        if not _email_allowed(match.group(0)):
+            hits.append(f"email address {match.group(0)!r}")
+    for match in IPV4_RE.finditer(text):
+        if not _ipv4_allowed(match.groups()):
+            hits.append(f"IP address {match.group(0)!r}")
+    for match in HOME_RE.finditer(text):
+        hits.append(f"home path {match.group(0)!r}")
+    return hits
+
+
+def scan_line(text):
+    """`(rule, excerpt)` hits for one added line, in report order."""
+    if EM_DASH in text:
+        return [(RULE_EM_DASH, "em-dash")]
+    for expr in CONFLICT_RES:
+        if expr.search(text):
+            return [(RULE_CONFLICT, text.strip()[:40])]
+    hits = personal_hits(text)
+    if hits:
+        return [(RULE_PERSONAL, hit) for hit in hits]
+    return []
+
+
+def scan_lines(lines):
+    """`scan_line` over `(path, line, text)` rows: one Finding per hit."""
+    found = []
+    for path, lineno, text in lines:
+        for rule, excerpt in scan_line(text):
+            found.append(Finding(path, lineno, rule, excerpt))
+    return found
+
+
+def scan_diff(diff):
+    """The findings in a unified diff's added lines.
+
+    Parses `+++ b/<path>` headers and `@@ ... +<start> @@` hunks with no
+    context (`git diff -U0`); every `+` line but the header counts. An
+    unparsable diff is not empty evidence: it yields one finding that
+    fails the gate closed instead of waving the commit through.
+    """
+    added = []
+    path = None
+    lineno = 0
+    for line in (diff or "").splitlines():
+        if line.startswith("+++ "):
+            name = line[4:].strip()
+            if name.startswith('"') and name.endswith('"'):
+                name = name[1:-1]
+            if name.startswith("b/"):
+                name = name[2:]
+            path = None if name == "/dev/null" else name
+        elif line.startswith("@@ "):
+            match = re.search(r"\+(\d+)", line)
+            lineno = int(match.group(1)) if match else 0
+        elif path is not None and line.startswith("+") and not line.startswith("+++"):
+            added.append((path, lineno, line[1:]))
+            lineno += 1
+        elif path is not None and line.startswith(" "):
+            lineno += 1
+    text = diff or ""
+    if text.strip() and "+++" not in text and "Binary files" not in text:
+        return [Finding("", 0, RULE_CONFLICT, "unparsable diff: inspect the staged change")]
+    return scan_lines(added)
+
+
+def format_report(findings):
+    """The hook's stderr lines for `findings`, empty when the scan is clean."""
+    return [f"pre-commit: {f.path}:{f.line}: {f.rule}: {f.excerpt}" for f in findings]
