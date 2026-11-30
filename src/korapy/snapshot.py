@@ -639,7 +639,10 @@ def _show(doc):
             if bucket.get("remaining") is None:
                 bits.append(f"{name}: no reading yet")
             else:
-                bits.append(f"{name} {bucket.get('remaining')}/{bucket.get('limit')}")
+                limit = bucket.get("limit")
+                bits.append(
+                    f"{name} {bucket.get('remaining')}/{limit if limit is not None else '?'}"
+                )
         pacing = github.get("pacing") or {}
         if pacing.get("limited"):
             bits.append(f"cooldown {pacing.get('cooldown_remaining_s')}s")

@@ -9,6 +9,7 @@ of one answer's headers; `load` reads them back; `section` shapes the
 token, login or header.
 """
 
+import fcntl
 import json
 import math
 import os
@@ -25,10 +26,12 @@ def record(bucket, remaining, limit, reset, now=None, path=None):
     resource's name only through the caller's mapping, never here.
     `remaining` and `reset` are the reported numbers, `limit` the
     reported limit or None when the answer named none. The other
-    bucket keeps its last reading. A cache that cannot be written
-    never breaks the call that already answered, so every failure is
-    swallowed. Returns the recorded budget dict, or None when the
-    write failed.
+    bucket keeps its last reading. The read-modify-write runs under
+    the same `.lock`/`flock` pattern as the pacer, so concurrent
+    recorders cannot lose each other's bucket. A cache that cannot
+    be written never breaks the call that already answered, so every
+    failure is swallowed. Returns the recorded budget dict, or None
+    when the write failed.
     """
     from korapy import paths
 
@@ -36,13 +39,20 @@ def record(bucket, remaining, limit, reset, now=None, path=None):
         return None
     moment = time.time() if now is None else now
     target = path if path is not None else paths.github_budget_path()
-    current = load(path=target)
-    buckets = dict(current["buckets"]) if current is not None else dict.fromkeys(BUCKETS)
-    buckets[bucket] = {"remaining": remaining, "limit": limit, "resets_at": reset}
-    recorded = {"read_at": moment, "buckets": buckets}
     try:
         os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
-        paths.atomic_write_text(target, json.dumps(recorded))
+        with open(target + ".lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                current = load(path=target)
+                buckets = (
+                    dict(current["buckets"]) if current is not None else dict.fromkeys(BUCKETS)
+                )
+                buckets[bucket] = {"remaining": remaining, "limit": limit, "resets_at": reset}
+                recorded = {"read_at": moment, "buckets": buckets}
+                paths.atomic_write_text(target, json.dumps(recorded))
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_UN)
     except OSError:
         return None
     return recorded
@@ -111,10 +121,11 @@ def cooldown_remaining(path=None, now=None):
     pacer: snapshot collection must never charge or wait on the shared
     bucket, and no reader may reach the default pacer without an
     injected fake. Pacer writes land atomically, so a lock-free read
-    always sees a complete file; a missing or corrupt file reads as no
-    cooldown.
+    always sees a complete file. A missing file reads as no cooldown;
+    a corrupt one reads as the pacer's own one-backoff cooldown, so a
+    truncated file never renders as ready while real `gh` calls wait.
     """
-    from korapy.github.gh import pacing_path
+    from korapy.github.gh import GRAPHQL_COOLDOWN_S, pacing_path
 
     target = path if path is not None else pacing_path()
     moment = time.time() if now is None else now
@@ -125,10 +136,12 @@ def cooldown_remaining(path=None, now=None):
         if isinstance(until, bool):
             return 0.0
         until = float(until)
+    except FileNotFoundError:
+        return 0.0
     except (OSError, ValueError, KeyError, TypeError):
-        return 0.0
+        return float(GRAPHQL_COOLDOWN_S)
     if not math.isfinite(until):
-        return 0.0
+        return float(GRAPHQL_COOLDOWN_S)
     return max(0.0, until - moment)
 
 

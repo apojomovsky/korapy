@@ -175,6 +175,29 @@ class SnapshotSection(unittest.TestCase):
         section = budget.section(None, 45.5)
         self.assertEqual(section["pacing"], {"cooldown_remaining_s": 45.5, "limited": True})
 
+    def test_human_output_renders_a_missing_limit_as_unknown(self):
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+
+        from korapy import snapshot
+
+        doc = {
+            "github": {
+                "buckets": {
+                    "rest": {"remaining": 4842, "limit": None, "resets_at": RESET},
+                    "graphql": None,
+                },
+                "read_at": T0,
+                "pacing": {"cooldown_remaining_s": 0.0, "limited": False},
+            }
+        }
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(io.StringIO()):
+            snapshot._show(doc)
+        line = next(line for line in out.getvalue().splitlines() if "rest" in line)
+        self.assertIn("rest 4842/?", line)
+        self.assertNotIn("None", line)
+
     def test_section_never_carries_secrets(self):
         from korapy.github import budget
 
@@ -220,16 +243,35 @@ class CooldownReading(unittest.TestCase):
                 _json.dump({"cooldown_until": T0 - 10.0}, handle)
             self.assertEqual(budget.cooldown_remaining(path=target, now=T0), 0.0)
 
-    def test_missing_or_corrupt_pacer_file_reads_as_no_cooldown(self):
+    def test_missing_pacer_file_reads_as_no_cooldown(self):
         from korapy.github import budget
 
         with tempfile.TemporaryDirectory(prefix="korapy-budget-") as tmp:
             missing = os.path.join(tmp, "gone.json")
             self.assertEqual(budget.cooldown_remaining(path=missing, now=T0), 0.0)
+
+    def test_corrupt_pacer_file_reads_as_one_backoff(self):
+        from korapy.github import budget
+        from korapy.github.gh import GRAPHQL_COOLDOWN_S
+
+        with tempfile.TemporaryDirectory(prefix="korapy-budget-") as tmp:
             corrupt = os.path.join(tmp, "corrupt.json")
             with open(corrupt, "w", encoding="utf-8") as handle:
                 handle.write("{not json")
-            self.assertEqual(budget.cooldown_remaining(path=corrupt, now=T0), 0.0)
+            self.assertEqual(
+                budget.cooldown_remaining(path=corrupt, now=T0), float(GRAPHQL_COOLDOWN_S)
+            )
+
+    def test_corrupt_budget_file_reads_as_no_reading(self):
+        from korapy.github import budget
+        from korapy import paths
+
+        with tempfile.TemporaryDirectory(prefix="korapy-budget-") as tmp:
+            with mock.patch.dict(os.environ, {"KORAPY_STATE": tmp}):
+                target = paths.github_budget_path()
+                with open(target, "w", encoding="utf-8") as handle:
+                    handle.write("{not json")
+                self.assertIsNone(budget.load())
 
 
 class FixtureShape(unittest.TestCase):
