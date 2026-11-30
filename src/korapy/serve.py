@@ -21,7 +21,6 @@ import errno
 import hashlib
 import hmac
 import io
-import ipaddress
 import json
 import math
 import os
@@ -39,7 +38,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qsl, urlsplit
 
 from korapy import board, coord, coordevents, launch, projects, settings, snapshot, webui
-from korapy.netbind import server_family
+from korapy.netbind import is_loopback, is_loopback_host, server_family
 
 OK, RACE, UNREACHABLE, USAGE = 0, 2, 3, 4
 
@@ -147,23 +146,14 @@ UI_UNAVAILABLE = "dashboard unavailable"
 #: The generic 401 body: the presented value is never logged.
 UNAUTHORIZED = "unauthorized"
 
+#: The generic 421 body for a non-loopback Host header on a bind
+#: with no token: the value is echoed to stderr (it is routing data,
+#: never a secret) and never reaches the wire beyond this fixed body.
+MISDIRECTED = "misdirected"
+
 
 def _err(text: str) -> None:
     print(f"korapy serve: {text}", file=sys.stderr)
-
-
-def is_loopback(bind: str) -> bool:
-    """Whether `bind` stays on this host: a loopback literal or `localhost`.
-
-    Any other name reads as remote: without resolving it (no DNS from this
-    check) privacy cannot be proved, so it takes the token rules.
-    """
-    if str(bind or "") == "localhost":
-        return True
-    try:
-        return ipaddress.ip_address(str(bind or "")).is_loopback
-    except ValueError:
-        return False
 
 
 def check_bind(bind: str, port: int, *, allow_remote: bool, has_token: bool) -> str | None:
@@ -171,6 +161,8 @@ def check_bind(bind: str, port: int, *, allow_remote: bool, has_token: bool) -> 
 
     Section 3 refusal order: a bad port, then a non-loopback bind without
     `--allow-remote`, then a non-loopback bind without a token file.
+    A loopback bind needs no token file: every request must instead
+    carry a loopback Host, or it answers 421 before routing or auth.
     """
     if isinstance(port, bool) or not isinstance(port, int) or port < 0 or port > 65535:
         return f"serve port {port!r} must be 0-65535"
@@ -674,6 +666,27 @@ class _Handler(BaseHTTPRequestHandler):
     def _query(self) -> dict:
         return dict(parse_qsl(urlsplit(self.path).query, keep_blank_values=True))
 
+    def _denied_host(self) -> bool:
+        """Whether the Host header fails the loopback rule: 421 when it does.
+
+        Runs before routing and auth, on UI paths too, but only when
+        no token is required (a loopback bind): a rebinding page
+        reaches the loopback socket with the attacker's Host, and must
+        never reach the shell or a data route. Remote binds keep their
+        token rule unchanged and skip this check. The presented Host
+        is routing data, never a secret, so it is safe to log; the
+        wire still carries only the fixed body.
+        """
+        state = self.server_state
+        if state.token_required:
+            return False
+        presented = self.headers.get("Host")
+        if is_loopback_host(presented):
+            return False
+        print(f"korapy serve: rejected request for foreign host {presented!r}", file=sys.stderr)
+        self._send_json(421, {"error": MISDIRECTED})
+        return True
+
     def _authorized(self) -> bool:
         state = self.server_state
         if not state.token_required:
@@ -749,11 +762,13 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_empty(304, (("ETag", etag), ("Access-Control-Allow-Origin", echo)))
 
     def _serve_ui(self) -> None:
-        """The dashboard shell: the asset table, exempt from auth.
+        """The dashboard shell: the asset table, exempt from auth but not from Host.
 
-        Exact table-key lookup only, so traversal shapes 404. An empty
-        table (the assets failed to load) degrades to the dashboard
-        500 while the API routes keep serving.
+        The loopback Host rule runs before routing, so this exemption
+        never serves a rebinding page. Exact table-key lookup only, so
+        traversal shapes 404. An empty table (the assets failed to
+        load) degrades to the dashboard 500 while the API routes keep
+        serving.
         """
         state = self.server_state
         if not state.web_assets:
@@ -1408,6 +1423,8 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         self._count()
+        if self._denied_host():
+            return
         if webui.is_ui_path(urlsplit(self.path).path):
             self._serve_ui()
             return
@@ -1447,6 +1464,8 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_OPTIONS(self) -> None:
         self._count()
+        if self._denied_host():
+            return
         if webui.is_ui_path(urlsplit(self.path).path):
             self._send_json(405, {"error": f"method {self.command} not allowed"})
             return
@@ -1468,6 +1487,8 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _method_not_allowed(self) -> None:
         self._count()
+        if self._denied_host():
+            return
         if webui.is_ui_path(urlsplit(self.path).path):
             self._send_json(405, {"error": f"method {self.command} not allowed"})
             return
@@ -1519,7 +1540,14 @@ def make_server(
     binds an ephemeral one (the `serve.port` setting defaults to the
     fixed `SERVE_PORT_DEFAULT` instead); the bound address reads as
     `server.server_address`.
-    `board_open` opens the board store per board request (`board.open_store`
+    `bind` names the listening address. When no token is required (a
+    loopback bind) every request must carry a loopback Host
+    (`127.0.0.1`, `localhost`, or `::1`, with any port); any other,
+    missing, or malformed Host answers 421 before routing or auth, on
+    the dashboard shell too, so a rebinding page never reaches a data
+    route. Remote binds keep their token rule unchanged. `board_open`
+    opens the board store per
+    board request (`board.open_store`
     by default); `projects_fn` lists the registered projects
     (`projects.load_all` by default); `tail_fn` renders tail output
     (`read_tail` by default),

@@ -24,6 +24,34 @@ from korapy import paths, projects, quota, settings, syncli, trackers, units
 from korapy.github import forge as ghforge
 from korapy.github.gh import paced_run_with_reset_wait
 
+#: The reset-wait bound for the pass's own forge: zero, so a merge
+#: that trips a rate limit gives up at once and waits for the next
+#: pass instead of holding the drive lock until the reset.
+DRIVE_MERGE_BUDGET_S = 0
+
+
+def in_pass_gh_run(args, *, run=None, pacer=None, now=None, sleep=None, stop=None):
+    """One `gh` call for the pass's own forge, with no reset wait.
+
+    The same `paced_run_with_reset_wait` the other callers use, but
+    with `DRIVE_MERGE_BUDGET_S`: a rate-limited merge is left for the
+    next pass. `run`, `pacer`, `now`, `sleep` and `stop` are injected
+    for tests and default to the real ones.
+    """
+    return paced_run_with_reset_wait(
+        args, run=run, pacer=pacer, budget_s=DRIVE_MERGE_BUDGET_S, now=now, sleep=sleep, stop=stop
+    )
+
+
+def in_pass_forge():
+    """The pass's own forge: merges through `in_pass_gh_run`.
+
+    The one forge the dispatch pass merges with, so a rate-limited
+    merge defers to the next pass instead of sleeping out the reset
+    while holding the drive lock.
+    """
+    return ghforge.GithubForge(in_pass_gh_run)
+
 
 class HubMode:
     """One pass's hub conversation: propose first, short-circuit when down.
@@ -442,7 +470,7 @@ def cmd_drive(args: argparse.Namespace) -> int:
             quota_pool,
             override=quota_refresh_override,
         )
-        forge = ghforge.GithubForge(paced_run_with_reset_wait)
+        forge = in_pass_forge()
 
         def record_research_event(project, repo, number, findings_body):
             from korapy import coordevents

@@ -53,6 +53,7 @@ DRIVESTATE_NAMES = (
     "TIMER_NAME",
     "SERVICE_NAME",
     "TIMER_TIMEOUT_S",
+    "SERVICE_TIMEOUT_START_SEC",
     "timer_state",
 )
 

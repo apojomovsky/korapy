@@ -322,6 +322,7 @@ def drive_status(
             reason = f"freeze unreadable: {err}"
     return {
         "last_pass_at": tail[0]["at"],
+        "last_pass_end_at": end["at"] if end is not None else None,
         "last_exit": end["exit"] if end is not None else None,
         "lock_held": check_lock(lock_path),
         "paused": reason is not None,
@@ -387,6 +388,12 @@ SERVICE_NAME = "korapy-drive.service"
 #: Timeout for the read-only `systemctl is-enabled` query and for the
 #: install step's `daemon-reload` and `enable` calls.
 TIMER_TIMEOUT_S = 30
+
+#: How long the manager waits for the pass to start before killing it:
+#: three times the shipped gap, so a hung seam surfaces instead of
+#: freezing dispatch silently. The doctor names the same bound for its
+#: stale-pass row.
+SERVICE_TIMEOUT_START_SEC = 900
 
 
 def timer_state(run=units.default_run) -> str:
