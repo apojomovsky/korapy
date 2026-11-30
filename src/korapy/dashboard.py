@@ -477,6 +477,148 @@ def plan_projection(drive_view, now):
     }
 
 
+#: The holds loop when the drive section is missing or broken: every
+#: field reads unknown, never a guessed unpaused loop.
+UNKNOWN_LOOP = {"paused": "unknown", "frozen": "unknown", "reason": "unknown", "since": "unknown"}
+
+
+def _holds_loop(drive_view, holds_view):
+    """The holds `loop` row from the drive section (pure).
+
+    `since` is the freeze record's creation time while frozen (the
+    pause file the freeze holds as fallback), the pause file's
+    modification time while paused, else None. Anything but a bool
+    `paused`/`frozen` pair reads the unknown loop, never a guess.
+    """
+    if not isinstance(drive_view, dict) or "error" in drive_view:
+        return dict(UNKNOWN_LOOP)
+    paused = drive_view.get("paused")
+    frozen = drive_view.get("frozen")
+    if not isinstance(paused, bool) or not isinstance(frozen, bool):
+        return dict(UNKNOWN_LOOP)
+    reason = drive_view.get("pause_reason")
+    if reason is not None and not isinstance(reason, str):
+        return dict(UNKNOWN_LOOP)
+    since = None
+    if isinstance(holds_view, dict):
+        freeze_created = holds_view.get("freeze_created")
+        pause_since = holds_view.get("pause_since")
+        if frozen and _is_time(freeze_created):
+            since = freeze_created
+        elif paused and _is_time(pause_since):
+            since = pause_since
+    return {"paused": paused, "frozen": frozen, "reason": reason, "since": since}
+
+
+def _is_time(value):
+    """Whether `value` is epoch seconds (a bool never counts as one)."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _holds_rows(holds_view):
+    """The collected open board rows, or `"unknown"` when unreadable (pure).
+
+    Malformed rows are skipped, so one bad row never blanks the list.
+    """
+    if not isinstance(holds_view, dict):
+        return "unknown"
+    rows = holds_view.get("rows")
+    if rows == "unknown":
+        return "unknown"
+    if not isinstance(rows, (list, tuple)):
+        return "unknown"
+    kept = []
+    for item in rows:
+        if not isinstance(item, dict):
+            continue
+        repo = item.get("repo")
+        number = item.get("number")
+        labels = item.get("labels")
+        agent = item.get("agent", "")
+        external = item.get("external", False)
+        if (
+            not isinstance(repo, str)
+            or not repo
+            or isinstance(number, bool)
+            or not isinstance(number, int)
+            or not isinstance(labels, list)
+            or not all(isinstance(name, str) for name in labels)
+            or not isinstance(agent, str)
+            or not isinstance(external, bool)
+        ):
+            continue
+        kept.append(
+            {"repo": repo, "number": number, "labels": labels, "agent": agent, "external": external}
+        )
+    return kept
+
+
+def holds(drive_view, holds_view=None):
+    """The holds section: everything stopped on purpose, and why (pure).
+
+    `drive_view` is the snapshot drive section; `holds_view` is the
+    collected holds inputs (`freeze_created`/`pause_since` epoch times,
+    the `hold_label`, open board `rows` as plain dicts, and the
+    `repo_project`/`project_prefix` maps), None when uncollected, or
+    the exception collecting it raised. No subprocess, no network, no
+    file reads here; the snapshot layer owns collecting, this module
+    owns deriving.
+
+    `loop` carries the pause/freeze state with its reason and start;
+    `tickets` carries one row per open ticket wearing the hold label
+    (`ref`, `project` when a live registry row names one, else null;
+    the store records no hold setter, time or note, so `by`, `since`
+    and `reason` read null); `area_locks` carries one row per
+    claim-held area (`area`, holder `ref`). Only claim-held areas
+    list: open-pull holders need a tracker read, so the pass-time
+    lock stays wider than this list. Rows no live agent names (hence
+    no project) contribute no area. A missing source reads `unknown`
+    beside the healthy parts, never an error that would degrade the
+    server.
+    """
+    from korapy import eligibility, hold
+
+    loop = _holds_loop(drive_view, holds_view)
+    if not isinstance(holds_view, dict):
+        return {"loop": loop, "tickets": "unknown", "area_locks": "unknown"}
+    rows = _holds_rows(holds_view)
+    if rows == "unknown":
+        return {"loop": loop, "tickets": "unknown", "area_locks": "unknown"}
+    label = holds_view.get("hold_label")
+    if not isinstance(label, str):
+        return {"loop": loop, "tickets": "unknown", "area_locks": "unknown"}
+    projects = holds_view.get("repo_project")
+    if not isinstance(projects, dict):
+        projects = {}
+    prefixes = holds_view.get("project_prefix")
+    if not isinstance(prefixes, dict):
+        prefixes = {}
+    tickets = []
+    locks = []
+    seen = set()
+    for item in rows:
+        ref = f"{item['repo']}#{item['number']}"
+        project = projects.get(item["repo"])
+        if not isinstance(project, str):
+            project = None
+        if hold.labels_held(item["labels"], label):
+            tickets.append(
+                {"ref": ref, "project": project, "by": None, "since": None, "reason": None}
+            )
+        agent = item["agent"]
+        if agent and not item["external"] and project is not None:
+            prefix = prefixes.get(project)
+            if isinstance(prefix, str) and prefix:
+                for path in eligibility.area_paths(item["labels"], prefix=prefix):
+                    key = (":".join(path), ref)
+                    if key not in seen:
+                        seen.add(key)
+                        locks.append({"area": key[0], "holder": ref})
+    tickets.sort(key=lambda ticket: (ticket["project"] or "", ticket["ref"]))
+    locks.sort(key=lambda lock: (lock["area"], lock["holder"]))
+    return {"loop": loop, "tickets": tickets, "area_locks": locks}
+
+
 def local_offset_s(now=None):
     """The machine's local UTC offset in seconds (one reader)."""
     moment = _time.time() if now is None else float(now)

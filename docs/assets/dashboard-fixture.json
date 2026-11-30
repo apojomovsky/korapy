@@ -1,5 +1,5 @@
 {
- "schema_version": 4,
+ "schema_version": 5,
  "fleet_header": {
   "host": "host-1",
   "now": 1794091336.6496754,
@@ -275,5 +275,28 @@
   ],
   "next_pass_in_s": 180,
   "starts_remaining": 46
+ },
+ "holds": {
+  "loop": {
+   "paused": false,
+   "frozen": false,
+   "reason": null,
+   "since": null
+  },
+  "tickets": [
+   {
+    "ref": "repo-a#43",
+    "project": "proj-a",
+    "by": null,
+    "since": null,
+    "reason": null
+   }
+  ],
+  "area_locks": [
+   {
+    "area": "ci",
+    "holder": "repo-b#7"
+   }
+  ]
  }
 }

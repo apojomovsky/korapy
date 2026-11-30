@@ -1,0 +1,323 @@
+"""Ticket 848: the holds snapshot section.
+
+Pure-builder tests for `dashboard.holds`, the build wiring in
+`snapshot.build`, and the contract over
+`docs/assets/dashboard-fixture.json`. Offline: every source is canned,
+the contract serves the fixture on loopback. No `gh`, no live host.
+"""
+
+import copy
+import json
+import unittest
+from pathlib import Path
+
+from korapy import dashboard, snapshot
+from tests.test_serve import DRIVE, ServeCase, healthy_doc
+from tests.test_snapshot import T0, config, doc_limits, doc_pressure, entry, quota_view, usage, view
+
+LOOP_UNKNOWN = {"paused": "unknown", "frozen": "unknown", "reason": "unknown", "since": "unknown"}
+
+
+def drive_view(**overrides):
+    """A drive section with the holds inputs, paused and unfrozen by default."""
+    found: dict = dict(DRIVE)
+    found.update(
+        {
+            "paused": False,
+            "pause_reason": None,
+            "frozen": False,
+            "freeze_until": [],
+            "freeze_error": None,
+        }
+    )
+    found.update(overrides)
+    return found
+
+
+def holds_view(**overrides):
+    """A collected holds view: no freeze, no pause time, no rows, no maps."""
+    found = {
+        "freeze_created": None,
+        "pause_since": None,
+        "hold_label": "hold",
+        "rows": [],
+        "repo_project": {},
+        "project_prefix": {},
+    }
+    found.update(overrides)
+    return found
+
+
+def row(repo, number, labels=(), agent="", external=False):
+    """One collected open board row, shaped like `collect_holds_view` shapes it."""
+    return {
+        "repo": repo,
+        "number": number,
+        "labels": list(labels),
+        "agent": agent,
+        "external": external,
+    }
+
+
+class HoldsLoop(unittest.TestCase):
+    def test_running_loop_reads_empty(self):
+        self.assertEqual(
+            dashboard.holds(drive_view(), holds_view()),
+            {
+                "loop": {"paused": False, "frozen": False, "reason": None, "since": None},
+                "tickets": [],
+                "area_locks": [],
+            },
+        )
+
+    def test_paused_loop_names_the_reason_and_the_pause_time(self):
+        got = dashboard.holds(
+            drive_view(paused=True, pause_reason="paused by operator"),
+            holds_view(pause_since=T0 - 60),
+        )
+        self.assertEqual(
+            got["loop"],
+            {"paused": True, "frozen": False, "reason": "paused by operator", "since": T0 - 60},
+        )
+        self.assertEqual(got["tickets"], [])
+        self.assertEqual(got["area_locks"], [])
+
+    def test_frozen_loop_reads_the_freeze_time(self):
+        got = dashboard.holds(
+            drive_view(paused=True, pause_reason="frozen: sweep", frozen=True),
+            holds_view(freeze_created=T0 - 3600, pause_since=T0 - 60),
+        )
+        self.assertEqual(
+            got["loop"],
+            {"paused": True, "frozen": True, "reason": "frozen: sweep", "since": T0 - 3600},
+        )
+
+    def test_frozen_loop_without_a_freeze_time_falls_back_to_the_pause(self):
+        got = dashboard.holds(
+            drive_view(paused=True, pause_reason="frozen: sweep", frozen=True),
+            holds_view(freeze_created=None, pause_since=T0 - 60),
+        )
+        self.assertEqual(got["loop"]["since"], T0 - 60)
+
+    def test_missing_drive_reads_an_unknown_loop(self):
+        self.assertEqual(dashboard.holds(None, holds_view())["loop"], LOOP_UNKNOWN)
+        self.assertEqual(
+            dashboard.holds(ValueError("journal unreadable"), holds_view())["loop"], LOOP_UNKNOWN
+        )
+        self.assertEqual(dashboard.holds({"error": "broken"}, holds_view())["loop"], LOOP_UNKNOWN)
+
+    def test_wrong_typed_drive_flags_read_unknown(self):
+        self.assertEqual(
+            dashboard.holds(drive_view(paused="yes"), holds_view())["loop"], LOOP_UNKNOWN
+        )
+
+
+class HoldsTickets(unittest.TestCase):
+    def test_one_held_ticket_names_its_ref_and_project(self):
+        got = dashboard.holds(
+            drive_view(),
+            holds_view(
+                rows=[row("repo-a", 43, labels=["hold"])],
+                repo_project={"repo-a": "proj-a"},
+            ),
+        )
+        self.assertEqual(
+            got["tickets"],
+            [{"ref": "repo-a#43", "project": "proj-a", "by": None, "since": None, "reason": None}],
+        )
+
+    def test_unheld_rows_stay_unlisted(self):
+        got = dashboard.holds(
+            drive_view(),
+            holds_view(rows=[row("repo-a", 41, labels=[])]),
+        )
+        self.assertEqual(got["tickets"], [])
+
+    def test_custom_hold_label(self):
+        got = dashboard.holds(
+            drive_view(),
+            holds_view(
+                hold_label="paused",
+                rows=[row("repo-a", 41, labels=["hold"]), row("repo-a", 43, labels=["paused"])],
+            ),
+        )
+        self.assertEqual([ticket["ref"] for ticket in got["tickets"]], ["repo-a#43"])
+
+    def test_unmapped_repo_reads_a_null_project(self):
+        got = dashboard.holds(
+            drive_view(),
+            holds_view(rows=[row("repo-x", 7, labels=["hold"])]),
+        )
+        self.assertEqual(got["tickets"][0]["project"], None)
+
+    def test_malformed_rows_are_skipped(self):
+        got = dashboard.holds(
+            drive_view(),
+            holds_view(
+                rows=[
+                    {"repo": "repo-a", "number": "43", "labels": ["hold"]},
+                    row("repo-a", 44, labels=["hold"]),
+                ]
+            ),
+        )
+        self.assertEqual([ticket["ref"] for ticket in got["tickets"]], ["repo-a#44"])
+
+    def test_unreadable_board_reads_unknown_tickets_and_locks(self):
+        for missing in (None, ValueError("store unreadable")):
+            got = dashboard.holds(drive_view(), missing)
+            self.assertEqual(got["tickets"], "unknown")
+            self.assertEqual(got["area_locks"], "unknown")
+        got = dashboard.holds(drive_view(), holds_view(rows="unknown"))
+        self.assertEqual(got["tickets"], "unknown")
+        self.assertEqual(got["area_locks"], "unknown")
+
+
+class HoldsAreaLocks(unittest.TestCase):
+    def test_one_claim_held_area_reads_its_holder(self):
+        got = dashboard.holds(
+            drive_view(),
+            holds_view(
+                rows=[row("repo-a", 12, labels=["area:ci"], agent="drive-abc")],
+                repo_project={"repo-a": "proj-a"},
+                project_prefix={"proj-a": "area:"},
+            ),
+        )
+        self.assertEqual(got["area_locks"], [{"area": "ci", "holder": "repo-a#12"}])
+
+    def test_unclaimed_and_prefixless_rows_hold_nothing(self):
+        got = dashboard.holds(
+            drive_view(),
+            holds_view(
+                rows=[
+                    row("repo-a", 12, labels=["area:ci"]),
+                    row("repo-a", 34, labels=["area:ci"], agent="drive-abc"),
+                ],
+                repo_project={"repo-a": "proj-a"},
+                project_prefix={},
+            ),
+        )
+        self.assertEqual(got["area_locks"], [])
+
+    def test_rows_no_live_agent_names_hold_no_area(self):
+        got = dashboard.holds(
+            drive_view(),
+            holds_view(
+                rows=[row("repo-x", 12, labels=["area:ci"], agent="drive-abc")],
+                repo_project={},
+                project_prefix={"proj-a": "area:"},
+            ),
+        )
+        self.assertEqual(got["area_locks"], [])
+
+
+class HoldsBuild(unittest.TestCase):
+    def test_build_defaults_to_unknown_holds(self):
+        doc = snapshot.build(
+            T0,
+            "host-1",
+            view((entry("a1"), "live")),
+            quota_view(),
+            config(),
+            usage,
+            copy.deepcopy(DRIVE),
+            resources_view=ValueError("limits unreadable"),
+        )
+        self.assertEqual(
+            doc["holds"],
+            {"loop": LOOP_UNKNOWN, "tickets": "unknown", "area_locks": "unknown"},
+        )
+
+    def test_build_carries_a_ready_section(self):
+        rows = view((entry("a1"), "live"))
+        resources = snapshot.resources_section(
+            rows,
+            "host-1",
+            doc_limits(),
+            doc_pressure(),
+            [],
+            lambda *args: None,
+            live_by_owner={"proj-a": ["a1"]},
+            project_names={"proj-a"},
+        )
+        doc = snapshot.build(
+            T0,
+            "host-1",
+            rows,
+            quota_view(),
+            config(),
+            usage,
+            drive_view(),
+            resources_view=resources,
+            holds_view=holds_view(),
+        )
+        self.assertEqual(
+            doc["holds"],
+            {
+                "loop": {"paused": False, "frozen": False, "reason": None, "since": None},
+                "tickets": [],
+                "area_locks": [],
+            },
+        )
+
+
+class HoldsFixtureContract(ServeCase):
+    """The committed fixture carries a holds section the API serves unchanged."""
+
+    @staticmethod
+    def fixture():
+        root = Path(__file__).resolve().parent.parent
+        with open(root / "docs" / "assets" / "dashboard-fixture.json", encoding="utf-8") as handle:
+            return json.load(handle)
+
+    def served(self, doc):
+        from korapy import serve
+
+        server, _ = self.start_server(serve.fixture_build(self.write_fixture(doc)))
+        status, _, body = self.fetch(server, "GET", "/v1/snapshot")
+        self.assertEqual(status, 200)
+        return json.loads(body)
+
+    @staticmethod
+    def write_fixture(doc):
+        import tempfile
+
+        tmp = tempfile.NamedTemporaryFile(
+            prefix="korapy-holds-fixture-", suffix=".json", delete=False, mode="w"
+        )
+        json.dump(doc, tmp)
+        tmp.close()
+        return tmp.name
+
+    def test_fixture_schema_matches_the_snapshot_module(self):
+        self.assertEqual(self.fixture()["schema_version"], snapshot.SCHEMA_VERSION)
+
+    def test_fixture_holds_shape(self):
+        holds = self.fixture()["holds"]
+        self.assertEqual(set(holds), {"loop", "tickets", "area_locks"})
+        loop = holds["loop"]
+        self.assertIsInstance(loop["paused"], bool)
+        self.assertIsInstance(loop["frozen"], bool)
+        self.assertTrue(loop["reason"] is None or isinstance(loop["reason"], str))
+        self.assertTrue(loop["since"] is None or isinstance(loop["since"], (int, float)))
+        self.assertTrue(holds["tickets"])
+        for ticket in holds["tickets"]:
+            self.assertEqual(
+                set(ticket), {"ref", "project", "by", "since", "reason"}, ticket.get("ref")
+            )
+            self.assertIsInstance(ticket["ref"], str)
+        self.assertTrue(holds["area_locks"])
+        for lock in holds["area_locks"]:
+            self.assertEqual(set(lock), {"area", "holder"})
+            self.assertIsInstance(lock["area"], str)
+            self.assertIsInstance(lock["holder"], str)
+
+    def test_served_snapshot_carries_the_fixture_holds(self):
+        self.assertEqual(self.served(self.fixture())["holds"], self.fixture()["holds"])
+
+    def test_healthy_doc_contract(self):
+        holds = self.served(healthy_doc())["holds"]
+        self.assertEqual(set(holds), {"loop", "tickets", "area_locks"})
+
+
+if __name__ == "__main__":
+    unittest.main()
