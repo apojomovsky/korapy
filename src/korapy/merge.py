@@ -274,6 +274,18 @@ def _locked(path: str):
         os.close(fd)
 
 
+@contextlib.contextmanager
+def locked(repo: str):
+    """Hold the per-repo merge lock while the caller merges.
+
+    The same lock `run_merge` takes, so the `pr-merge` verb and `korapy
+    merge` never land one repository twice: contention raises `MergeBusy`
+    (exit 2, try later), a lock setup failure raises `MergeError`.
+    """
+    with _locked(lock_path(repo)):
+        yield
+
+
 #: The kernel's live lock table: the source of the lockless probe.
 LOCKS_PATH = "/proc/locks"
 
