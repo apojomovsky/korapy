@@ -509,6 +509,30 @@ class TakeoffCase(unittest.TestCase):
         self.assertEqual(found.status, "fail")
         self.assertIn(reviewrecord.commit_id(self.head), found.detail)
 
+    def test_self_review_fails(self):
+        shutil.rmtree(os.environ["KORAPY_SESSIONS"], ignore_errors=True)
+        path = reviewrecord.record_path(REPO, NUMBER, self.head)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        payload = {
+            "repo": REPO,
+            "number": NUMBER,
+            "commit": self.head.lower(),
+            "reviewer": "agent-1",
+            "author": "agent-1",
+            "verdict": "approve",
+            "findings": [],
+            "question": "",
+            "session": "",
+            "at": 1.0,
+        }
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(payload, sort_keys=True) + "\n")
+        result = self.gate()
+        self.assertEqual(result.exit_code, 1)
+        found = [c for c in result.checks if c.name == "review"][0]
+        self.assertEqual(found.status, "fail")
+        self.assertIn("self-review", found.detail)
+
     def test_body_with_a_literal_newline_fails(self):
         self.write_body(f"Closes #{NUMBER} with a literal \\n escape\n\n## Review\nok\n")
         result = self.gate()

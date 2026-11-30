@@ -111,10 +111,55 @@ class RecordTest(unittest.TestCase):
         self.assertIsNone(reviewrecord.read_record(REPO, 1, second, sessions_root=self.root))
 
     def test_approves(self):
-        self.assertTrue(reviewrecord.approves({"verdict": "approve"}))
-        self.assertTrue(reviewrecord.approves({"verdict": "approve-with-findings"}))
+        self.assertTrue(
+            reviewrecord.approves(
+                {"verdict": "approve", "reviewer": "reviewer-1", "author": "author-1"}
+            )
+        )
+        self.assertTrue(
+            reviewrecord.approves(
+                {
+                    "verdict": "approve-with-findings",
+                    "reviewer": "reviewer-1",
+                    "author": "author-1",
+                }
+            )
+        )
         self.assertFalse(reviewrecord.approves({"verdict": "block"}))
         self.assertFalse(reviewrecord.approves(None))
+
+    def test_approves_refuses_a_self_review(self):
+        for reviewer, author in (
+            ("agent-1", "agent-1"),
+            (" agent-1 ", "agent-1"),
+            ("agent-1", " agent-1 "),
+        ):
+            with self.subTest(reviewer=reviewer, author=author):
+                self.assertFalse(
+                    reviewrecord.approves(
+                        {"verdict": "approve", "reviewer": reviewer, "author": author}
+                    )
+                )
+                self.assertFalse(
+                    reviewrecord.approves(
+                        {
+                            "verdict": "approve-with-findings",
+                            "reviewer": reviewer,
+                            "author": author,
+                        }
+                    )
+                )
+
+    def test_approves_needs_a_reviewer_and_an_author(self):
+        for record in (
+            {"verdict": "approve"},
+            {"verdict": "approve", "reviewer": "reviewer-1"},
+            {"verdict": "approve", "author": "author-1"},
+            {"verdict": "approve", "reviewer": "", "author": "author-1"},
+            {"verdict": "approve", "reviewer": "reviewer-1", "author": "  "},
+        ):
+            with self.subTest(record=record):
+                self.assertFalse(reviewrecord.approves(record))
 
     def test_bad_inputs_are_refused(self):
         for kw in (
@@ -379,6 +424,8 @@ class SeverityThresholdTest(unittest.TestCase):
             "number": 1,
             "verdict": verdict,
             "findings": findings,
+            "reviewer": "reviewer-1",
+            "author": "author-1",
             **kw,
         }
 
@@ -433,6 +480,12 @@ class SeverityThresholdTest(unittest.TestCase):
 
     def test_no_record_wants_no_fix(self):
         self.assertFalse(reviewrecord.fix_wanted(None))
+
+    def test_a_self_review_wants_a_fix(self):
+        record = self.record("approve", [])
+        record["author"] = record["reviewer"]
+        self.assertTrue(reviewrecord.is_self_review(record))
+        self.assertTrue(reviewrecord.fix_wanted(record))
 
     def test_a_plain_approve_wants_no_fix(self):
         self.assertFalse(reviewrecord.fix_wanted(self.record("approve", [])))

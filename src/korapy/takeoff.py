@@ -543,6 +543,14 @@ def _check_review(required, repo, number, toplevel, base):
     fix = f"ask a reviewer for a verdict on {short}, then record it: `{command} --reviewer <reviewer-id>`"
     if record is None:
         return Check("review", FAIL, f"no approving review record for commit {short}", fix)
+    if reviewrecord.is_self_review(record):
+        return Check(
+            "review",
+            FAIL,
+            f"the review record for commit {short} is a self-review: "
+            "the author cannot approve its own change",
+            fix,
+        )
     if not reviewrecord.approves(record):
         return Check(
             "review",

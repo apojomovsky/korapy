@@ -184,6 +184,26 @@ class MergeCase(unittest.TestCase):
             sessions_root=os.environ["KORAPY_SESSIONS"],
         )
 
+    def write_self_review(self, commit, verdict="approve"):
+        """A self-review record as a hand-placed file: `write_record` refuses these."""
+        root = os.environ["KORAPY_SESSIONS"]
+        path = reviewrecord.record_path(REPO, TICKET, commit, sessions_root=root)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        payload = {
+            "repo": REPO,
+            "number": TICKET,
+            "commit": str(commit).strip().lower(),
+            "reviewer": "agent-1",
+            "author": "agent-1",
+            "verdict": verdict,
+            "findings": [],
+            "question": "",
+            "session": "",
+            "at": 1.0,
+        }
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(payload, sort_keys=True) + "\n")
+
     def fake(self, threads=None, files=None, **overrides):
         """A fake forge whose PR links the ticket and touches a test.
 
@@ -354,6 +374,19 @@ class CoreTest(MergeCase):
         self.assertEqual(result.exit_code, 1)
         self.assertIn("block", self.row(result, "review").detail)
         self.assertFalse(result.merged)
+
+    def test_self_review_refuses(self):
+        self.write("more.txt", "more\n")
+        self.commit("more work")
+        head = self.rev("HEAD")
+        self.write_self_review(head)
+        fake = self.fake(head_sha=head)
+        result = self.do_merge(fake, head_sha=head)
+        self.assertEqual(result.exit_code, 1)
+        self.assertEqual(self.row(result, "review").status, "fail")
+        self.assertIn("self-review", self.row(result, "review").detail)
+        self.assertFalse(result.merged)
+        self.assertEqual([call for call in fake.calls if call[0] == "merge"], [])
 
     def test_inherited_review_across_a_clean_merge_up_passes(self):
         self.git("checkout", "-q", "master")

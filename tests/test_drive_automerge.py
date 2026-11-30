@@ -81,6 +81,10 @@ class MergeCandidateTest(unittest.TestCase):
         reviews = {(REPO, 7): record(verdict="block")}
         self.assertIsNone(self.candidate({(REPO, 7): row()}, reviews))
 
+    def test_self_review_record_is_no_candidate(self):
+        reviews = {(REPO, 7): {**record(), "reviewer": "agent-1", "author": "agent-1"}}
+        self.assertIsNone(self.candidate({(REPO, 7): row()}, reviews))
+
     def test_empty_pin_is_no_candidate(self):
         reviews = {(REPO, 7): record(head="")}
         self.assertIsNone(self.candidate({(REPO, 7): row()}, reviews))

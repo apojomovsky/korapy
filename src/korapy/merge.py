@@ -361,6 +361,14 @@ def _check_review(ticket_repo: str, ticket_number: int, record, found, head: str
             FAIL,
             f"no approving review record for {ticket_repo} {ticket_number} commit {short}",
         )
+    if reviewrecord.is_self_review(record):
+        return Check(
+            "review",
+            FAIL,
+            f"the review record for commit {short} is a self-review by "
+            f"`{record.get('reviewer')}`: the author cannot approve its own change; "
+            "ask another reviewer for a verdict with a new review",
+        )
     if not reviewrecord.approves(record):
         return Check(
             "review",
@@ -434,6 +442,13 @@ def _check_objectives(body, ticket_number: int, record) -> Check:
             FAIL,
             "no approving review record: objectives need an approve or "
             "approve-with-findings record with every finding filed or fixed",
+        )
+    if reviewrecord.is_self_review(record):
+        return Check(
+            "objectives",
+            FAIL,
+            "the review record is a self-review: objectives need an approve or "
+            "approve-with-findings record from a reviewer other than the author",
         )
     if not reviewrecord.approves(record):
         return Check(

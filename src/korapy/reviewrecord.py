@@ -166,7 +166,7 @@ def write_record(
     author = str(author or "").strip()
     if not author:
         raise ValueError("a review record needs the change's author, to refuse a self-review")
-    if author == reviewer:
+    if is_self_review({"reviewer": reviewer, "author": author}):
         raise ValueError(f"{repo} {number}: the author ({author}) cannot be its own reviewer")
     if not commit_id(commit):
         raise ValueError("a review record needs the reviewed commit")
@@ -237,9 +237,37 @@ def read_record(repo, number, commit, sessions_root=None):
     return payload
 
 
+def is_self_review(record) -> bool:
+    """Whether a record names its own author as the reviewer. Pure.
+
+    The one definition of a self-review, read by both the writer
+    (`write_record` refuses to write one) and every gate (`approves`
+    never honors one). Blank ids read as no self-review here: the
+    writer refuses blanks first, and `approves` refuses them too.
+    """
+    if not isinstance(record, dict):
+        return False
+    reviewer = str(record.get("reviewer") or "").strip()
+    author = str(record.get("author") or "").strip()
+    return bool(reviewer) and reviewer == author
+
+
 def approves(record):
-    """Whether a record lets a change through: approve, with or without findings."""
-    return record is not None and record.get("verdict") in ("approve", "approve-with-findings")
+    """Whether a record lets a change through: approve, with or without findings.
+
+    Only from a reviewer other than the author: a self-review, or a
+    record naming no reviewer or author to tell them apart, never
+    approves, so no gate can merge on it.
+    """
+    if not isinstance(record, dict):
+        return False
+    if record.get("verdict") not in ("approve", "approve-with-findings"):
+        return False
+    reviewer = str(record.get("reviewer") or "").strip()
+    author = str(record.get("author") or "").strip()
+    if not reviewer or not author:
+        return False
+    return not is_self_review(record)
 
 
 #: Finding severities, highest first. The shared vocabulary a fix-round
@@ -300,11 +328,12 @@ def meets_threshold(findings, threshold=DEFAULT_FIX_THRESHOLD) -> bool:
 def fix_wanted(record, threshold=DEFAULT_FIX_THRESHOLD) -> bool:
     """Whether a review record asks for a fix round. Pure.
 
-    No record says nothing, so no fix. A `block` verdict always wants
-    one, even with no findings. An approving verdict (`approve` or
-    `approve-with-findings`) wants one only when a finding meets the
-    threshold: lows alone are merge-ready and stay in the record for
-    the coordinator to file as issues.
+    No record says nothing, so no fix. Anything that does not approve
+    (`block`, a self-review, a record naming no reviewer or author)
+    always wants one, even with no findings. An approving verdict
+    (`approve` or `approve-with-findings`) wants one only when a
+    finding meets the threshold: lows alone are merge-ready and stay
+    in the record for the coordinator to file as issues.
     """
     if record is None:
         return False

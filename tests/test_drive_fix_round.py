@@ -31,11 +31,21 @@ FINISHED = registry.FINISHED
 
 
 def lows_record():
-    return {"verdict": "approve-with-findings", "findings": [{"severity": "low", "text": "t"}]}
+    return {
+        "verdict": "approve-with-findings",
+        "reviewer": "reviewer-1",
+        "author": "author-1",
+        "findings": [{"severity": "low", "text": "t"}],
+    }
 
 
 def normal_record():
-    return {"verdict": "approve-with-findings", "findings": [{"severity": "normal", "text": "t"}]}
+    return {
+        "verdict": "approve-with-findings",
+        "reviewer": "reviewer-1",
+        "author": "author-1",
+        "findings": [{"severity": "normal", "text": "t"}],
+    }
 
 
 class FixRoundThresholdPassTest(unittest.TestCase):
