@@ -15,7 +15,7 @@ section 8.
 Conventions: module, function and file names quoted below were read
 from the tree at design time (`drive.py`, `reviewrecord.py`,
 `merge.py`, `mergecli.py`, `takeoff.py`, `launch.py`, `tracker.py`,
-`hold.py`, `decision.py`, `prompts/triage.md`). Behavior not yet
+`hold.py`, `decision.py`, `src/korapy/prompts/triage.md`). Behavior not yet
 implemented is marked PROPOSED; everything else describes the tree as
 it stands.
 
@@ -49,8 +49,10 @@ loop. The implementing PRs amend doc 04 accordingly.
 PROPOSED: each store row carries `pipeline_stage`, a loop-owned
 field like the claim and the agent (`00-design.md` field ownership:
 korapy wins the agent fields), plus `pipeline_updated_at` (epoch
-seconds) and `fix_rounds` (resumes spent against the current review
-head). Unclaimed tickets carry no stage (null); claiming sets
+seconds), `fix_rounds` (resumes spent against the current review
+head), and `stalled_alert_key` (the last stalled alert as
+`<stage>@<epoch>`, null when none is outstanding; section 2, ticket
+4). Unclaimed tickets carry no stage (null); claiming sets
 `working`.
 
 Stages, in pipeline order:
@@ -79,7 +81,11 @@ calls `advance` per row, and executes the actions through the
 existing seams (`launch.resume`, the reviewer handover,
 `merge.run_merge`, the outbox). No second decider: eligibility still
 only asks, the gate still refuses, and `advance` is the one place
-that moves a stage.
+that moves a stage. The counter step rides the same call: the pass
+also hands in the stored review head, the stored `fix_rounds`, and
+the observed head, and the one pure step returns the new counter
+with the new stage (section 2 states the order), so the increment
+and the reset cannot interleave.
 
 The transition table (rows: stage, columns: event, cells: next
 stage / action):
@@ -95,10 +101,15 @@ stage / action):
 | `needs_design` | design recorded: `working` once the decision clears | - | - | - | - | `done` / release | - |
 
 A dash means the event cannot arrive in that stage; `advance`
-raises (the pass logs and keeps the stage) rather than guessing, so
-an impossible event is visible instead of silently absorbed. A human
-override anywhere is the `hold` label (section 2): a held row keeps
-its stage and takes no action until the label clears.
+raises rather than guessing, so an impossible event is visible
+instead of silently absorbed. Containment is per row: the pass
+wraps each row's derive-plus-`advance` step in its own handler, so
+a refusal (or any row-local error) is caught per row, logged with
+the ticket, stage and event, keeps that row's stage, and the pass
+continues with the next row. A single poison row never aborts the
+pass. A human override anywhere is the `hold` label (section 2): a
+held row keeps its stage and takes no action until the label
+clears.
 
 ## 2. Rules
 
@@ -117,9 +128,21 @@ the normal launch path (doc 04 section 3 step 3 already opens it).
 PROPOSED: the resume message carries the verdict plus the finding
 lines (severities and locations), built by one renderer beside the
 existing `prompts.review_record_command` builder, so the worker
-sees what to fix without re-reading the record. `fix_rounds`
-increments per resume against the current review head and resets
-when a new head is reviewed.
+sees what to fix without re-reading the record. Send-back
+resumes reuse the live session through the resume seam and never
+consume the restart budget (`restart_allowed`: only stop-plus-launch
+restarts and fresh launches count, per doc 04 section 3 step 8); a
+fix round that cannot resume and launches fresh consumes one budget
+unit like any fresh launch. The two limiters are independent and
+either moves the row to `stuck`: the fix-round limit fires in the
+transition, the restart budget fires in the launch path before any
+launch. Increment and reset are one atomic transition on (observed
+head, event), computed inside the same `advance` call: a new
+observed head resets the count to zero first, then the event's
+increment applies, then the limit check runs on the result.
+Reset-then-increment in that order, never the reverse, so a head
+change racing a send-back can neither evade nor double-count the
+limit.
 
 A red CI goes back with the failing check names. While
 `verdict_ready`, the pass reads the linked pull's checks through
@@ -138,10 +161,15 @@ in the body. Dedupe key is (tracker repo, ticket number, review
 head). PROPOSED: one small state file beside the restart budget
 (for example `drive-lows-filed.json` under the state dir, resolved
 through `paths`, one fact one place) records filed keys; the pass
-checks it before filing and writes it after. A lost file fails
-closed toward one duplicate at most: on a missing file the pass
-lists the open lows tickets once per repository (one paged tracker
-call) to rebuild it. A retry against the same head never re-files.
+checks it before filing and writes it after, and the lows step is
+the set's single owning reader. Precedence: the filed-set decides;
+the head-SHA line in the body is audit and the rebuild source, never
+a second vote. On disagreement outside a rebuild the set wins and
+the pass logs. A lost file fails closed toward one duplicate at
+most: on a missing file the pass lists the open lows tickets once
+per repository (one paged tracker call), parses the head-SHA lines
+from their bodies to repopulate the set, and only then resumes
+filing. A retry against the same head never re-files.
 
 A fix-round limit and a stalled-stage alert. PROPOSED: one setting
 `drive.max_fix_rounds` (default 3), resolved in one place like
@@ -152,11 +180,19 @@ write) with a journal line. PROPOSED: one setting
 `drive.stage_age_s` (default 86400 seconds). A ticket sitting in a
 waiting stage (`in_review` with no record, `sent_back` with no
 fresh claim, `verdict_ready` with pending checks, `merging` with a
-refused lock) past that age gets one journal line and one row in
-the snapshot drive section per pass (`stalled`, with the stage and
-the age). No label and no comment: the alert surface is the journal
-and the snapshot, which the notifier design consumes. A stalled
-ticket still advances the moment its awaited event arrives.
+refused lock) past that age gets one journal line once per stage
+(fire-once below) and one row in the snapshot drive section per
+pass while it waits (`stalled`, with the stage and the age). No
+label and no comment: the alert surface is the journal and the
+snapshot, which the notifier design consumes. PROPOSED: the row
+carries `stalled_alert_key`, null when no alert is outstanding,
+else `<stage>@<epoch>` of the last alert. The pass writes the
+journal line only when the age is crossed and the key's stage
+differs from the current stage (or the key is null), then sets the
+key; the snapshot row still prints every pass (current state, not
+an event). Any stage advance clears the key, so the next wait
+alerts again. A stalled ticket still advances the moment its
+awaited event arrives.
 
 Merge when the review approves and CI is green. From `merging` the
 pass calls the existing `merge.run_merge` in-process with the
@@ -181,14 +217,23 @@ the loop.
 
 For each duty: covered already, needs a ticket, or not needed.
 
-- Board-mode handover. Covered: the board-mode path no longer
-  plans a fresh start where the issue-mode path hands a finished
-  worker to a reviewer. This design adds no second handover; the
-  loop reuses the one handover.
-- Model pinning on resume. Needs a ticket, already open: resume
-  with launch-time profile and runtime options must carry the
-  launch profile, or a resumed round runs on the wrong model. The
-  send-back resumes in section 2 depend on it.
+- Board-mode handover. Covered (#789, "fix(drive): board mode
+  plans a fresh start for a ticket whose worker finished and whose
+  PR is open", now closed): the board-mode path no longer plans a
+  fresh start where the issue-mode path hands a finished worker to
+  a reviewer. This design adds no second handover; the loop reuses
+  the one handover. The open handover-adjacent ticket #776
+  ("review lows from #761 ... finished workers hand over") covers
+  plan-output display and follow-up recovery paths, no pass
+  behavior, so it does not block this verdict.
+- Model pinning on resume. Needs a ticket, already open (#458,
+  "resume with --profile/--runtime silently drops launch-time
+  --runtime-config extras"): resume with launch-time profile and
+  runtime options must carry the launch profile, or a resumed round
+  runs on the wrong model. The section 2 send-back resumes depend
+  on it only on the restart fallback: session-reuse resumes never
+  rebuild from a profile, so the #458 drop is off their path, but a
+  fix round that launches fresh must carry the recorded profile.
 - Ship-time merge and push through the hooks. Covered: the merge
   step calls the same `merge.run_merge` core `korapy merge` calls,
   under the same lock and preconditions, so no second merge path
@@ -206,7 +251,7 @@ For each duty: covered already, needs a ticket, or not needed.
 ## 4. A triage agent for intake
 
 Today the triage role is a prompt template
-(`prompts/triage.md`, in `prompts.ROLES`): it reads one ticket and
+(`src/korapy/prompts/triage.md`, in `prompts.ROLES`): it reads one ticket and
 proposes labels and a priority, never closing or editing. PROPOSED:
 the loop launches a triage agent for every new issue carrying the
 `needs-triage` label (which the `basic` policy already refuses, so
@@ -225,8 +270,9 @@ interface only: labels via `add_label`/`remove_label` through the
 outbox (batched by the mirror pass), splits via one new tracker
 method (for example `Tracker.create_issue`), which is the one
 public-interface addition in this design. Lows filing (section 2)
-and splits share the idempotency rule: a marker line in the body
-plus the local applied-set, so a retry files nothing twice.
+and splits share the idempotency rule under the section 2
+precedence: the local applied-set decides, the marker line in the
+body is audit and rebuild, so a retry files nothing twice.
 
 What it may decide alone: the type, priority and area from the
 project's declared vocabularies; dependency links as `Depends on`
@@ -321,22 +367,34 @@ pulls index already rides the existing per-repository listing (doc
    and a hold-keeps-stage case. No new GitHub calls.
 2. Send-back resumes: the findings renderer beside
    `review_record_command`, the resume message carrying verdict
-   plus findings, and the `fix_rounds` increment and reset. Tests
-   with a fake `launch.resume` at the existing seam: block verdict
-   resumes once with the findings text, red CI resumes with the
-   failing check names, pending checks never resume. No new
+   plus findings, and the atomic `fix_rounds` reset-then-increment
+   on (observed head, event) from section 2. Tests with a fake
+   `launch.resume` at the existing seam: block verdict resumes once
+   with the findings text, red CI resumes with the failing check
+   names, pending checks never resume; a head change racing a
+   send-back neither evades nor double-counts the limit; the joint
+   case with the budget: a session-reuse resume consumes no budget
+   unit while a fresh-launch fallback consumes one. No new
    GitHub calls (checks reads already priced).
 3. Lows filing: the head-keyed filed set in the state dir, the
-   once-per-review filing continuing the "review lows" shape, and
-   the missing-file rebuild listing. Tests with a fake tracker:
-   filed once per head, never re-filed on retry, rebuild after a
-   lost file costs one listing. One issue create per review with
+   once-per-review filing continuing the "review lows" shape, the
+   section 2 precedence (the set decides, the body line is audit
+   and rebuild), and the missing-file rebuild listing that parses
+   head-SHA lines from bodies. Tests with a fake tracker: filed
+   once per head, never re-filed on retry, a set entry with no
+   body marker still skips (the set wins), rebuild after a lost
+   file costs one listing. One issue create per review with
    lows.
 4. Limit and alert: the `drive.max_fix_rounds` and
    `drive.stage_age_s` settings, the `stuck` move with the
-   `needs-decision` outbox write, and the journal plus snapshot
-   stalled rows. Tests with a fake clock: limit fires once, alert
-   fires past the age and clears on advance. No new GitHub
+   `needs-decision` outbox write, the `stalled_alert_key` field,
+   and the fire-once journal line plus the per-pass snapshot
+   stalled row. Tests with a fake clock: limit fires once, alert
+   fires past the age with no second journal line on the next
+   pass, and clears on advance; the joint case with ticket 2: a
+   row past the fix-round limit and out of restart budget moves to
+   `stuck` exactly once (the transition limit fires first, the
+   launch path never launches past budget). No new GitHub
    calls.
 5. Merge step: the in-process `merge.run_merge` call under the
    per-repo lock with the approved head pinned, and the `done`
