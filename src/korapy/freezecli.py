@@ -198,7 +198,7 @@ def cmd_freeze(
     pause_file=None,
 ):
     """Run the verb. Seams default to the live host; tests pass fakes."""
-    from korapy import drive, freeze
+    from korapy import drivestate, freeze
     from korapy import paths as paths_mod
     from korapy import projects
 
@@ -210,7 +210,7 @@ def cmd_freeze(
         if freeze_file is None:
             freeze_file = freeze.freeze_path()
         if pause_file is None:
-            pause_file = drive.pause_path()
+            pause_file = drivestate.pause_path()
     except paths_mod.PathError as problem:
         print(f"korapy freeze: {problem}", file=err)
         return USAGE

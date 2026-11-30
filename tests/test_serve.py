@@ -443,7 +443,7 @@ class CollectDivergence(unittest.TestCase):
             mock.patch("korapy.accounts.providers", return_value=["prov-a"]),
             mock.patch("korapy.quota_ledger.load", return_value={"ledger": True}),
             mock.patch("korapy.quotacli.snapshot", return_value=quota),
-            mock.patch("korapy.drive.drive_status", return_value=dict(DRIVE)),
+            mock.patch("korapy.drivestate.drive_status", return_value=dict(DRIVE)),
             mock.patch(
                 "korapy.resources.read_pressure",
                 return_value=(R.Pressure(load_per_cpu=0.25), []),
@@ -1097,7 +1097,7 @@ class CollectWiring(unittest.TestCase):
             mock.patch("korapy.accounts.providers", return_value=["prov-a"]),
             mock.patch("korapy.quota_ledger.load", return_value={"ledger": True}),
             mock.patch("korapy.quotacli.snapshot", return_value=quota),
-            mock.patch("korapy.drive.drive_status", return_value=dict(DRIVE)),
+            mock.patch("korapy.drivestate.drive_status", return_value=dict(DRIVE)),
             mock.patch(
                 "korapy.resources.read_pressure",
                 return_value=(R.Pressure(load_per_cpu=0.25), []),
@@ -2559,13 +2559,9 @@ class TransitiveSeamClosure(unittest.TestCase):
                         found.add((name, top))
         allowlist = {
             (
-                "korapy.drive",
-                "socket",
-            ): "socket.gethostname names the agent host segment; no packets",
-            (
-                "korapy.drive",
+                "korapy.drivestate",
                 "subprocess",
-            ): "timer helpers other verbs call; no request handler reaches them",
+            ): "the timer-state systemctl seam; reads inject a fake run",
             (
                 "korapy.github.gh",
                 "subprocess",
@@ -2579,10 +2575,6 @@ class TransitiveSeamClosure(unittest.TestCase):
                 "korapy.pushenv",
                 "subprocess",
             ): "the ssh-agent probe other verbs call; reads inject fakes instead",
-            (
-                "korapy.push",
-                "subprocess",
-            ): "the ls-remote tip seam the reprompt path reads; tests inject a fake run",
             ("korapy.registry", "socket"): "socket.gethostname tags live-agent rows; local only",
             ("korapy.serve", "socket"): "MSG_PEEK flag for the client-close probe; opens nothing",
             ("korapy.snapshot", "socket"): "socket.gethostname fills the fleet header; local only",

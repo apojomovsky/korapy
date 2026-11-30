@@ -1244,7 +1244,7 @@ class CliExits(unittest.TestCase):
             mock.patch("korapy.settings.load", return_value=resolved),
             mock.patch("korapy.projects.load_all", return_value=[]),
             mock.patch("korapy.units.list_units", return_value=[]),
-            mock.patch("korapy.drive.drive_status", return_value={"last_exit": 0}),
+            mock.patch("korapy.drivestate.drive_status", return_value={"last_exit": 0}),
             mock.patch(
                 "korapy.resources.read_pressure",
                 return_value=(R.Pressure(load_per_cpu=0.4), []),
@@ -1350,7 +1350,7 @@ class CliExits(unittest.TestCase):
             mock.patch("korapy.settings.load", return_value=resolved_settings()),
             mock.patch("korapy.projects.load_all", return_value=[]),
             mock.patch("korapy.units.list_units", return_value=[]),
-            mock.patch("korapy.drive.drive_status", return_value={"last_exit": 0}),
+            mock.patch("korapy.drivestate.drive_status", return_value={"last_exit": 0}),
             mock.patch("korapy.paths.cache_dir", side_effect=OSError("gone")),
             mock.patch(
                 "korapy.resources.read_pressure",

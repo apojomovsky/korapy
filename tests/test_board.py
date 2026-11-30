@@ -759,6 +759,7 @@ class OpenTest(unittest.TestCase):
             board.open_store(migrated).close()
             conn = sqlite3.connect(migrated)
             conn.execute("DROP TABLE cursors")
+            conn.execute("ALTER TABLE items DROP COLUMN from_fork")
             conn.execute("PRAGMA user_version=1")
             conn.commit()
             conn.close()
@@ -780,6 +781,10 @@ class OpenTest(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="korapy-board-") as tmp:
             path = os.path.join(tmp, "board.sqlite")
             conn = sqlite3.connect(path)
+            conn.execute(
+                "CREATE TABLE items(repo TEXT NOT NULL, number INTEGER NOT NULL,"
+                " PRIMARY KEY(repo, number))"
+            )
             try:
                 board._migrate_1_to_2(conn)
                 version = conn.execute("PRAGMA user_version").fetchone()[0]
@@ -795,6 +800,57 @@ class OpenTest(unittest.TestCase):
                 self.assertEqual(version, board.SCHEMA_VERSION)
             finally:
                 conn.close()
+
+    def test_version_4_migrates_forward_keeping_fork_flags(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-board-") as tmp:
+            path = os.path.join(tmp, "board.sqlite")
+            conn = sqlite3.connect(path)
+            conn.executescript(
+                """
+                CREATE TABLE items(
+                    repo TEXT NOT NULL, number INTEGER NOT NULL,
+                    kind TEXT NOT NULL DEFAULT 'issue',
+                    title TEXT NOT NULL DEFAULT '',
+                    body TEXT NOT NULL DEFAULT '',
+                    state TEXT NOT NULL DEFAULT 'open',
+                    author TEXT NOT NULL DEFAULT '',
+                    labels TEXT NOT NULL DEFAULT '[]',
+                    priority TEXT NOT NULL DEFAULT '',
+                    assignees TEXT NOT NULL DEFAULT '[]',
+                    url TEXT NOT NULL DEFAULT '',
+                    tracker_updated_at REAL NOT NULL DEFAULT 0,
+                    fetched_at REAL NOT NULL DEFAULT 0,
+                    confidence TEXT NOT NULL DEFAULT 'confirmed',
+                    external INTEGER NOT NULL DEFAULT 0,
+                    extra TEXT NOT NULL DEFAULT '{}',
+                    PRIMARY KEY(repo, number));
+                CREATE TABLE claims(
+                    repo TEXT NOT NULL, number INTEGER NOT NULL,
+                    agent TEXT NOT NULL, host TEXT NOT NULL,
+                    epoch INTEGER NOT NULL, claimed_at REAL NOT NULL,
+                    PRIMARY KEY(repo, number));
+                CREATE TABLE outbox(
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    repo TEXT NOT NULL, number INTEGER NOT NULL,
+                    field TEXT NOT NULL, value TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    state TEXT NOT NULL DEFAULT 'queued',
+                    reason TEXT NOT NULL DEFAULT '');
+                """
+            )
+            conn.execute("PRAGMA user_version=4")
+            conn.commit()
+            conn.close()
+            with board.open_store(path) as store:
+                self.assertEqual(board.SCHEMA_VERSION, 5)
+                store.upsert_item(
+                    reading(kind="pr", from_fork=True),
+                    operators=["alice"],
+                    now=1000.0,
+                )
+                snapshot = {(row.repo, row.number): row for row in store.poll_snapshot()}
+                self.assertTrue(snapshot[("app", 7)].from_fork)
 
     def test_version_2_migrates_forward_adding_status_sets(self):
         with tempfile.TemporaryDirectory(prefix="korapy-board-") as tmp:
@@ -956,10 +1012,36 @@ class ReposTest(TempStoreTest):
             raw.close()
         self.assertEqual(store.repos(), ["acme/api", "acme/app"])
 
+    def test_repos_skips_a_repo_holding_only_pull_request_rows(self):
+        store = self.open()
+        store.upsert_item(reading("acme/app", 1), operators=["alice"], now=1000.0)
+        store.upsert_item(
+            reading("acme/other", 9, kind="pr", from_fork=True),
+            operators=["alice"],
+            now=1000.0,
+        )
+        # The pull-request row stays stored for the poll snapshot, but
+        # the repo holds no ticket, so the sync fan-out skips it
+        # instead of spending a feed listing or an error line on it.
+        self.assertEqual(store.repos(), ["acme/app"])
+        snapshot = {(row.repo, row.number): row for row in store.poll_snapshot()}
+        self.assertEqual(snapshot[("acme/other", 9)].kind, "pr")
+
+    def test_repos_keeps_a_repo_with_issues_beside_pull_requests(self):
+        store = self.open()
+        store.upsert_item(reading("acme/app", 1), operators=["alice"], now=1000.0)
+        store.upsert_item(
+            reading("acme/app", 9, kind="pr", from_fork=True),
+            operators=["alice"],
+            now=1000.0,
+        )
+        self.assertEqual(store.repos(), ["acme/app"])
+
 
 class PullRequestRowTest(TempStoreTest):
-    """A pull request is never a ticket row: readings are dropped and
-    legacy rows stay hidden from every reader."""
+    """A pull request is a snapshot row, never a ticket: readings are
+    stored (fork flag included) so the board poll reuses them, while
+    ticket readers, claims and writes still refuse them."""
 
     def seed_legacy_pr(self, store, number=9, **over):
         """One pre-fix row for a pull request, straight into the table.
@@ -984,13 +1066,15 @@ class PullRequestRowTest(TempStoreTest):
             "confidence": board.CONFIRMED,
             "external": 0,
             "extra": "{}",
+            "from_fork": 0,
         }
         values.update(over)
         store._conn.execute(
             "INSERT INTO items(repo, number, kind, title, body, state,"
             " author, labels, priority, assignees, url,"
-            " tracker_updated_at, fetched_at, confidence, external, extra)"
-            " VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " tracker_updated_at, fetched_at, confidence, external, extra,"
+            " from_fork)"
+            " VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 values["repo"],
                 values["number"],
@@ -1008,6 +1092,7 @@ class PullRequestRowTest(TempStoreTest):
                 values["confidence"],
                 values["external"],
                 values["extra"],
+                values["from_fork"],
             ),
         )
         return store
@@ -1015,15 +1100,35 @@ class PullRequestRowTest(TempStoreTest):
     def row_count(self, store):
         return store._conn.execute("SELECT COUNT(*) FROM items").fetchone()[0]
 
-    def test_pr_reading_is_never_stored(self):
+    def test_pr_reading_is_stored_but_hidden_from_tickets(self):
         store = self.open()
         store.upsert_item(
             reading(kind="pr", state="open", author="alice", labels=["ready"]),
             operators=["alice"],
             now=1000.0,
         )
+        # Ticket readers still skip it: only issues are tickets.
         self.assertIsNone(store.item("app", 7, now=1000.0)[0])
         self.assertEqual(store.items(), [])
+        # But the raw row is there for the poll snapshot.
+        self.assertEqual(self.row_count(store), 1)
+        snapshot = {(row.repo, row.number): row for row in store.poll_snapshot()}
+        self.assertEqual(snapshot[("app", 7)].kind, "pr")
+        self.assertEqual(snapshot[("app", 7)].title, "Title")
+
+    def test_pr_reading_persists_the_fork_flag(self):
+        store = self.open()
+        store.upsert_item(
+            reading(kind="pr", from_fork=True, tracker_updated_at=1000.0),
+            operators=["alice"],
+            now=1000.0,
+        )
+        snapshot = {(row.repo, row.number): row for row in store.poll_snapshot()}
+        self.assertTrue(snapshot[("app", 7)].from_fork)
+        reopened = board.open_store(self.path)
+        self.addCleanup(reopened.close)
+        again = {(row.repo, row.number): row for row in reopened.poll_snapshot()}
+        self.assertTrue(again[("app", 7)].from_fork)
 
     def test_legacy_pr_row_is_hidden_from_item_and_items(self):
         store = self.open()
@@ -1032,7 +1137,7 @@ class PullRequestRowTest(TempStoreTest):
         self.assertIsNone(store.item("app", 9, now=1000.0)[0])
         self.assertEqual([(row.repo, row.number) for row in store.items()], [("app", 7)])
 
-    def test_pr_reading_drops_the_legacy_row_and_keeps_issues(self):
+    def test_pr_reading_replaces_the_legacy_row_and_keeps_issues(self):
         store = self.open()
         store.upsert_item(reading(number=7), operators=["alice"], now=1000.0)
         self.seed_legacy_pr(store)
@@ -1041,10 +1146,12 @@ class PullRequestRowTest(TempStoreTest):
             operators=["alice"],
             now=2000.0,
         )
-        self.assertEqual(self.row_count(store), 1)
+        self.assertEqual(self.row_count(store), 2)
         self.assertIsNone(store.item("app", 9, now=2000.0)[0])
         row, _ = store.item("app", 7, now=2000.0)
         self.assertEqual(row.title, "Title")
+        snapshot = {(row.repo, row.number): row for row in store.poll_snapshot()}
+        self.assertEqual(sorted(snapshot), [("app", 7), ("app", 9)])
 
     def test_pr_reading_drops_the_claim_and_queued_writes(self):
         store = self.open()

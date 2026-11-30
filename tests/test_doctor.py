@@ -1177,7 +1177,7 @@ class LoadPassViewTest(unittest.TestCase):
         if not missing:
             with open(journal, "w", encoding="utf-8") as handle:
                 handle.write("".join(line + "\n" for line in (lines or ())))
-        with mock.patch.object(doctor.drive, "journal_path", return_value=journal):
+        with mock.patch.object(doctor.drivestate, "journal_path", return_value=journal):
             return doctor.load_pass_view()
 
     def test_a_missing_journal_is_no_reading(self):

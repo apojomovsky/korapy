@@ -87,6 +87,7 @@ PROVIDERS = (
     "korapy.detect",
     "korapy.disk",
     "korapy.drive",
+    "korapy.drivestate",
     "korapy.freeze",
     "korapy.github.retry",
     "korapy.github.transport",
