@@ -733,7 +733,7 @@ class OpenTest(unittest.TestCase):
             conn.commit()
             conn.close()
             with board.open_store(path) as store:
-                self.assertEqual(board.SCHEMA_VERSION, 5)
+                self.assertEqual(board.SCHEMA_VERSION, 6)
                 row, _ = store.item("app", 7, now=1000.0)
                 self.assertEqual(row.title, "Kept")
                 self.assertIsNone(store.get_cursor("app", "tracker"))
@@ -771,7 +771,7 @@ class OpenTest(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="korapy-board-") as tmp:
             path = os.path.join(tmp, "board.sqlite")
             conn = sqlite3.connect(path)
-            conn.execute("PRAGMA user_version=6")
+            conn.execute("PRAGMA user_version=7")
             conn.commit()
             conn.close()
             with self.assertRaises(board.StoreError):
@@ -796,6 +796,9 @@ class OpenTest(unittest.TestCase):
                 version = conn.execute("PRAGMA user_version").fetchone()[0]
                 self.assertEqual(version, 4)
                 board._migrate_4_to_5(conn)
+                version = conn.execute("PRAGMA user_version").fetchone()[0]
+                self.assertEqual(version, 5)
+                board._migrate_5_to_6(conn)
                 version = conn.execute("PRAGMA user_version").fetchone()[0]
                 self.assertEqual(version, board.SCHEMA_VERSION)
             finally:
@@ -843,7 +846,7 @@ class OpenTest(unittest.TestCase):
             conn.commit()
             conn.close()
             with board.open_store(path) as store:
-                self.assertEqual(board.SCHEMA_VERSION, 5)
+                self.assertEqual(board.SCHEMA_VERSION, 6)
                 store.upsert_item(
                     reading(kind="pr", from_fork=True),
                     operators=["alice"],
@@ -897,6 +900,67 @@ class OpenTest(unittest.TestCase):
             with board.open_store(path) as store:
                 store.note_drift("app", 7, now=1000.0)
                 self.assertEqual(store.drift_flags(), [("app", 7, 1000.0)])
+
+    def test_version_4_migrates_forward_adding_etags(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-board-") as tmp:
+            path = os.path.join(tmp, "board.sqlite")
+            conn = sqlite3.connect(path)
+            conn.execute(
+                "CREATE TABLE items(repo TEXT NOT NULL, number INTEGER NOT NULL,"
+                " PRIMARY KEY(repo, number))"
+            )
+            conn.execute("PRAGMA user_version=4")
+            conn.commit()
+            conn.close()
+            with board.open_store(path) as store:
+                self.assertEqual(store.get_etag("app", "repos/app/issues"), (None, None, ""))
+                store.set_etag("app", "repos/app/issues", '"v1"', "[]", "repos/app/issues")
+                self.assertEqual(
+                    store.get_etag("app", "repos/app/issues"),
+                    ('"v1"', "[]", "repos/app/issues"),
+                )
+
+    def test_migration_writes_a_backup_beside_the_store(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-board-") as tmp:
+            path = os.path.join(tmp, "board.sqlite")
+            conn = sqlite3.connect(path)
+            conn.execute(
+                "CREATE TABLE items(repo TEXT NOT NULL, number INTEGER NOT NULL,"
+                " PRIMARY KEY(repo, number))"
+            )
+            conn.execute("PRAGMA user_version=4")
+            conn.commit()
+            conn.close()
+            before = set(os.listdir(tmp))
+            with board.open_store(path):
+                pass
+            added = [
+                name
+                for name in os.listdir(tmp)
+                if name not in before and not name.endswith(("-wal", "-shm", "-journal"))
+            ]
+            self.assertEqual(len(added), 1)
+            backup = os.path.join(tmp, added[0])
+            probe = sqlite3.connect(backup)
+            try:
+                version = probe.execute("PRAGMA user_version").fetchone()[0]
+            finally:
+                probe.close()
+            self.assertEqual(version, 4)
+
+    def test_fresh_store_holds_etags(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-board-") as tmp:
+            path = os.path.join(tmp, "board.sqlite")
+            with board.open_store(path) as store:
+                self.assertEqual(store.get_etag("app", "repos/app/issues"), (None, None, ""))
+                with self.assertRaises(ValueError):
+                    store.set_etag("app", "repos/app/issues", "", "[]", "repos/app/issues")
+                store.set_etag("app", "repos/app/issues", '"v1"', "[]", "repos/app/issues")
+                store.set_etag("app", "repos/app/issues", '"v2"', None, "repos/app/issues")
+                self.assertEqual(
+                    store.get_etag("app", "repos/app/issues"),
+                    ('"v2"', None, "repos/app/issues"),
+                )
 
 
 class DriftFlagsTest(TempStoreTest):

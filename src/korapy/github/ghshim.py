@@ -43,7 +43,7 @@ separate uid.
 
 Besides pacing, the shim enforces a per-role deny list. The agent's role
 comes from the session's role file (`launch.ROLE_FILE`), found through the
-session dir the launch exports (`launch.SESSION_ENV`). An operator shell
+session dir the launch exports (`launch.SESSION_VAR`). An operator shell
 has neither a session pointer nor an agent id, so it behaves as today;
 a process with an agent id but no readable session reads as the worker
 role, so unsetting the pointer never escapes the list. The session dir
@@ -111,10 +111,10 @@ TIMED_OUT_EXIT = 124
 TAIL_BYTES = 64 * 1024
 
 #: Environment entry naming the agent's session dir, exported by the launch.
-#: `launch.SESSION_ENV` is the writer; this module only reads. The copies
+#: `launch.SESSION_VAR` is the writer; this module only reads. The copies
 #: agree by test. An operator shell has none and no agent id; a process
 #: with an agent id but no session reads as the worker role.
-SESSION_ENV = "KORAPY_AGENT_SESSION"
+SESSION_ENV = "KORAPY_SESSION"
 #: The session file holding the launch's prompt role. `launch.ROLE_FILE`
 #: is the writer; this module only reads. The copies agree by test.
 ROLE_FILE = "role"
@@ -130,8 +130,9 @@ REFUSED_EXIT = 4
 
 #: Labels the loop manages and agents never change: the hold labels
 #: (`policies.HOLD_LABELS`: hold, needs-decision, needs-hardware,
-#: needs-triage) and the eligibility default (`board.ready`, the label
-#: that makes an issue eligible). The copies agree by test.
+#: needs-triage) and the eligibility label (`board.ready`, empty by
+#: default so every issue is eligible unless a project sets one).
+#: The copies agree by test.
 PROTECTED_LABELS = frozenset({"hold", "needs-decision", "needs-hardware", "needs-triage", "ready"})
 _PROTECTED_FOLDED = frozenset(name.casefold() for name in PROTECTED_LABELS)
 

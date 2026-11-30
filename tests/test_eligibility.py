@@ -513,6 +513,99 @@ class PureCallTest(unittest.TestCase):
         self.assertIn("stub:eligible", str(ctx.exception))
 
 
+class ReadyForwardingTest(unittest.TestCase):
+    """`eligible` passes `board.ready` to policies that declare it.
+
+    The eligibility contract stays `(rows, *, now)`: a policy that does
+    not declare `ready` keeps working and never sees the label, while a
+    policy declaring `ready` (like `korapy.policies:basic`) receives the
+    project's resolved value, `""` when the caller passes none.
+    """
+
+    def test_a_policy_declaring_ready_receives_it(self):
+        seen = {}
+
+        def func(rows, *, now, ready):
+            seen["ready"] = ready
+            return []
+
+        policy = eligibility.LoadedPolicy(project="blue", entry="stub:eligible", func=func)
+        self.assertEqual(policy.eligible([], now=2000.0, ready="ready"), [])
+        self.assertEqual(seen["ready"], "ready")
+
+    def test_ready_defaults_to_empty(self):
+        seen = {}
+
+        def func(rows, *, now, ready):
+            seen["ready"] = ready
+            return []
+
+        policy = eligibility.LoadedPolicy(project="blue", entry="stub:eligible", func=func)
+        self.assertEqual(policy.eligible([], now=2000.0), [])
+        self.assertEqual(seen["ready"], "")
+
+    def test_a_policy_without_ready_is_called_without_it(self):
+        seen = {}
+
+        def func(rows, *, now):
+            seen["called"] = True
+            return []
+
+        policy = eligibility.LoadedPolicy(project="blue", entry="stub:eligible", func=func)
+        self.assertEqual(policy.eligible([], now=2000.0, ready="ready"), [])
+        self.assertTrue(seen["called"])
+
+    def test_a_kwargs_policy_receives_ready(self):
+        seen = {}
+
+        def func(rows, *, now, **kwargs):
+            seen["kwargs"] = kwargs
+            return []
+
+        policy = eligibility.LoadedPolicy(project="blue", entry="stub:eligible", func=func)
+        self.assertEqual(policy.eligible([], now=2000.0, ready="ready"), [])
+        self.assertEqual(seen["kwargs"], {"ready": "ready"})
+
+    def test_basic_filters_through_the_loaded_policy(self):
+        from korapy import policies
+
+        policy = eligibility.load_policy("korapy.policies:basic", project="blue")
+        rows = [
+            policies_row(7),
+            policies_row(9, labels=("ready",)),
+        ]
+        self.assertEqual(
+            [(request.repo, request.number) for request in policy.eligible(rows, now=1.0)],
+            [("app", 7), ("app", 9)],
+        )
+        self.assertEqual(
+            [
+                (request.repo, request.number)
+                for request in policy.eligible(rows, now=1.0, ready="ready")
+            ],
+            [("app", 9)],
+        )
+
+
+def policies_row(number, repo="app", **fields):
+    """A plain policy row with boring defaults, overridden per test."""
+    values: dict[str, Any] = {
+        "repo": repo,
+        "number": number,
+        "title": f"Ticket {number}",
+        "labels": (),
+        "priority": "normal",
+        "state": "open",
+        "agent": "",
+        "status": "",
+        "external": False,
+        "pulls": (),
+        "extra": {},
+    }
+    values.update(fields)
+    return eligibility.TicketRow(**values)
+
+
 class ForProjectTest(unittest.TestCase):
     def setUp(self):
         self.tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="korapy-elig-"))
@@ -579,6 +672,27 @@ class ForProjectTest(unittest.TestCase):
         self.assertEqual(
             [(request.repo, request.number) for request in outcome.requests],
             [("app", 7)],
+        )
+
+    def test_ready_passes_through_to_basic(self):
+        project = projects.Project(
+            name="blue",
+            unit_prefix="blue-agent",
+            root="/srv/ops/blue",
+            eligibility="korapy.policies:basic",
+        )
+        rows = [item(number=7), item(number=9, labels=["ready"])]
+        outcome = eligibility.for_project(project, rows, now=2000.0, ready="ready")
+        self.assertIsNone(outcome.skipped)
+        self.assertEqual(
+            [(request.repo, request.number) for request in outcome.requests],
+            [("app", 9)],
+        )
+        outcome = eligibility.for_project(project, rows, now=2000.0)
+        self.assertIsNone(outcome.skipped)
+        self.assertEqual(
+            [(request.repo, request.number) for request in outcome.requests],
+            [("app", 7), ("app", 9)],
         )
 
     def test_a_bad_entry_is_exit_four_naming_project_and_entry(self):

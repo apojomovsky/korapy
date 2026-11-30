@@ -1224,17 +1224,17 @@ class RoleOfTest(unittest.TestCase):
         if write:
             with open(os.path.join(session, "role"), "w", encoding="utf-8") as handle:
                 handle.write(role + "\n")
-        return {"KORAPY_AGENT_SESSION": session}
+        return {"KORAPY_SESSION": session}
 
     def test_no_session_pointer_is_no_role(self):
         self.assertIsNone(ghshim.role_of({}))
-        self.assertIsNone(ghshim.role_of({"KORAPY_AGENT_SESSION": "  "}))
+        self.assertIsNone(ghshim.role_of({"KORAPY_SESSION": "  "}))
         self.assertIsNone(ghshim.role_of({"KORAPY_AGENT_ID": "  "}))
 
     def test_an_agent_id_without_a_session_is_the_worker_role(self):
         self.assertEqual(ghshim.role_of({"KORAPY_AGENT_ID": "worker-0@h"}), "worker")
         self.assertEqual(
-            ghshim.role_of({"KORAPY_AGENT_ID": "worker-0@h", "KORAPY_AGENT_SESSION": "  "}),
+            ghshim.role_of({"KORAPY_AGENT_ID": "worker-0@h", "KORAPY_SESSION": "  "}),
             "worker",
         )
 
@@ -1255,14 +1255,14 @@ class RoleOfTest(unittest.TestCase):
             session = os.path.join(tmp, "unreadable", "worker-0")
             os.makedirs(session)
             os.makedirs(os.path.join(session, "role"))
-            env = {"KORAPY_AGENT_SESSION": session}
+            env = {"KORAPY_SESSION": session}
             self.assertEqual(ghshim.role_of(env), "worker")
 
     def test_role_file_constant_matches_the_launch_writer(self):
         from korapy import launch, reviewcli
 
         self.assertEqual(ghshim.ROLE_FILE, launch.ROLE_FILE)
-        self.assertEqual(ghshim.SESSION_ENV, launch.SESSION_ENV)
+        self.assertEqual(ghshim.SESSION_ENV, launch.SESSION_VAR)
         self.assertEqual(reviewcli.AGENT_ID_ENV, launch.AGENT_ID_VAR)
 
 
@@ -1684,8 +1684,11 @@ class RoleConstantsAgreeTest(unittest.TestCase):
         self.assertIn("hold", policies.HOLD_LABELS)
         self.assertIn(tracker.NEEDS_DECISION, ghshim.PROTECTED_LABELS)
         # The eligibility default comes from the settings registry, so a
-        # changed default fails here instead of diverging silently.
-        self.assertIn(settings.REGISTRY["board.ready"].default, ghshim.PROTECTED_LABELS)
+        # changed default fails here instead of diverging silently. Empty
+        # means every issue is eligible, so there is no label to protect.
+        ready_default = settings.REGISTRY["board.ready"].default
+        if ready_default:
+            self.assertIn(ready_default, ghshim.PROTECTED_LABELS)
         # Every hold label stays under the deny list: a new hold label
         # escapes the shim unless it is protected too.
         self.assertLessEqual(set(policies.HOLD_LABELS), set(ghshim.PROTECTED_LABELS))
@@ -1743,7 +1746,7 @@ class RefusalEndToEndTest(unittest.TestCase):
         os.makedirs(session, exist_ok=True)
         with open(os.path.join(session, "role"), "w", encoding="utf-8") as handle:
             handle.write(role + "\n")
-        return dict(self.env, KORAPY_AGENT_ID="shim-test@h", KORAPY_AGENT_SESSION=session)
+        return dict(self.env, KORAPY_AGENT_ID="shim-test@h", KORAPY_SESSION=session)
 
     def test_worker_pr_merge_is_refused_before_gh_runs(self):
         self._stub("#!/bin/sh\necho ran\nexit 0\n")

@@ -362,6 +362,85 @@ class MaxTimeTest(OpsCase):
         self.assertEqual(self.entry(unit)["outcome"], "timed-out")
 
 
+class ModelAndRoleTest(OpsCase):
+    """Ticket 847: agent rows always carry model, role and title.
+
+    Every launch path records `model` and `role` in the registry
+    entry; `role` is never null for a launched agent (a launch with
+    no role runs as the worker role and records it).
+    """
+
+    def start(self, number=5, **kwargs):
+        kwargs.setdefault("title", "feat: add the thing")
+        return launch.launch(
+            self.target("lib"),
+            number,
+            "do the thing",
+            list_fn=self.system.list_fn,
+            run=self.system.run,
+            usage=roomy,
+            host_ledger_fn=self.system.host_ledger_fn,
+            **kwargs,
+        )
+
+    def entry(self, unit):
+        (found,) = [item for item in registry.load_all() if item["id"] == unit]
+        return found
+
+    def test_a_worker_launch_without_a_role_records_worker(self):
+        unit, _ = self.start(number=5)
+        self.assertEqual(self.entry(unit)["role"], "worker")
+
+    def test_a_worker_launch_records_the_model_refinement(self):
+        unit, _ = self.start(number=6, model="provider-a/model-1")
+        found = self.entry(unit)
+        self.assertEqual(found["role"], "worker")
+        self.assertEqual(found["model"], "provider-a/model-1")
+
+    def test_a_reviewer_launch_records_reviewer(self):
+        unit, _ = self.start(number=7, role="reviewer", model="provider-a/model-1")
+        found = self.entry(unit)
+        self.assertEqual(found["role"], "reviewer")
+        self.assertEqual(found["model"], "provider-a/model-1")
+
+    def test_a_resume_records_the_session_role_and_model(self):
+        unit, _ = self.start(number=8, model="provider-a/model-1")
+        session = self.leaf("lib", 8)
+        with open(os.path.join(session, "chat.jsonl"), "w", encoding="utf-8") as handle:
+            handle.write(
+                json.dumps(
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": [
+                                {
+                                    "type": "toolCall",
+                                    "name": "bash",
+                                    "intent": "run the tests",
+                                    "arguments": {},
+                                }
+                            ],
+                        }
+                    }
+                )
+                + "\n"
+            )
+        self.system.finish(unit)
+        resumed, _ = launch.resume(
+            self.target("lib"),
+            8,
+            "keep going",
+            hold_reason_fn=_free_hold,
+            list_fn=self.system.list_fn,
+            run=self.system.run,
+            usage=roomy,
+            host_ledger_fn=self.system.host_ledger_fn,
+        )
+        found = self.entry(resumed)
+        self.assertEqual(found["role"], "worker")
+        self.assertEqual(found["model"], "provider-a/model-1")
+
+
 class AdmitTest(OpsCase):
     def test_a_free_host_admits_the_ticket(self):
         launch.admit(
@@ -1343,6 +1422,12 @@ class PushEnvTest(OpsCase):
                 found[key] = value
         return found
 
+    def test_the_unit_env_names_the_agent_and_its_session(self):
+        unit, _ = self.start()
+        env = self.setenv(self.system.started[-1])
+        self.assertEqual(env["KORAPY_AGENT_ID"], unit)
+        self.assertEqual(env["KORAPY_SESSION"], self.leaf("lib", 5))
+
     def test_the_fallback_env_reaches_the_unit(self):
         unit, _ = self.start()
         env = self.setenv(self.system.started[-1])
@@ -1352,16 +1437,11 @@ class PushEnvTest(OpsCase):
         self.assertEqual(env["GIT_CONFIG_VALUE_0"], "git@github.com:")
         self.assertEqual(env["GIT_TERMINAL_PROMPT"], "0")
 
-    def test_the_unit_env_names_the_session_for_the_shim(self):
-        unit, _ = self.start()
-        env = self.setenv(self.system.started[-1])
-        self.assertEqual(env["KORAPY_AGENT_ID"], unit)
-        self.assertEqual(env["KORAPY_AGENT_SESSION"], self.leaf("lib", 5))
-
     def test_the_reviewer_launch_gets_the_same_env(self):
         with mock.patch.object(runtimes, "get", return_value=FakeAdapter()):
             _, _ = self.start(number=6, role="reviewer")
         env = self.setenv(self.system.started[-1])
+        self.assertEqual(env["KORAPY_SESSION"], self.leaf("lib", 6, role="reviewer"))
         self.assertEqual(env["GIT_CONFIG_COUNT"], "4")
         self.assertEqual(env["GIT_TERMINAL_PROMPT"], "0")
 
@@ -1637,11 +1717,11 @@ class ReviewerWiringTest(OpsCase):
         (found,) = [e for e in registry.load_all() if e["id"] == unit]
         self.assertEqual(found["role"], "reviewer")
 
-    def test_a_launch_without_a_role_records_no_role(self):
+    def test_a_launch_without_a_role_records_worker(self):
         _, unit = self.start(None)
         self.assertFalse(os.path.exists(os.path.join(self.leaf("lib", 5), "role")))
         (found,) = [e for e in registry.load_all() if e["id"] == unit]
-        self.assertIsNone(found["role"])
+        self.assertEqual(found["role"], "worker")
 
     def test_the_cli_role_flag_records_the_role_in_the_registry(self):
         out, err = io.StringIO(), io.StringIO()
@@ -1701,7 +1781,7 @@ class ReviewerWiringTest(OpsCase):
             )
         self.assertEqual(len(self.system.started), before)
 
-    def test_a_relaunch_without_a_role_leaves_the_reviewer_record_alone(self):
+    def test_a_relaunch_without_a_role_starts_a_worker_generation(self):
         _, unit = self.start("reviewer")
         self.system.finish(unit)
         _, relaunched = self.start(None)
@@ -1709,7 +1789,7 @@ class ReviewerWiringTest(OpsCase):
             self.assertEqual(h.read(), "reviewer\n")
         self.assertFalse(os.path.exists(os.path.join(self.leaf("lib", 5), "role")))
         (found,) = [e for e in registry.load_all() if e["id"] == relaunched]
-        self.assertIsNone(found["role"])
+        self.assertEqual(found["role"], "worker")
 
     def test_resume_uses_the_role_reread_under_the_spawn_lock(self):
         class ResumableAdapter(FakeAdapter):

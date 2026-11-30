@@ -44,10 +44,13 @@ REGISTERED_NOTE = "(registered agent, counts until its heartbeat goes stale)"
 #: The unit's environment entry that names the agent, read by the agent's hooks.
 AGENT_ID_VAR = "KORAPY_AGENT_ID"
 
-#: The unit's environment entry naming the agent's session dir, read by the
-#: gh shim to find the session's role file. `github.ghshim.SESSION_ENV`
-#: is the reader; the copies agree by test.
-SESSION_ENV = "KORAPY_AGENT_SESSION"
+#: The unit's environment entry naming its own session leaf, read by
+#: `korapy review record` as the default `--session`: the gate binds
+#: a record to the session that wrote it, so the reviewer passes its
+#: own leaf without spelling a host path. The gh shim reads the same
+#: entry for the session's role file (`github.ghshim.SESSION_ENV`);
+#: the copies agree by test.
+SESSION_VAR = "KORAPY_SESSION"
 
 #: The session file holding the prompt role the launch ran with, so a
 #: resume runs the same reviewer mode. Absent for prompt-file launches
@@ -559,7 +562,7 @@ def unproven(tgt, number, *, list_fn):
 def _env(adapter, session, unit, extra=None):
     env = dict(adapter.env(session))
     env[AGENT_ID_VAR] = unit
-    env[SESSION_ENV] = session
+    env[SESSION_VAR] = session
     if extra:
         env.update(extra)
     return env
@@ -1080,7 +1083,7 @@ def launch(
             unit,
             number,
             model,
-            role,
+            session_role,
             runtime=session_runtime,
             profile=selection.profile.name,
             limit_s=limit_s,
@@ -1454,12 +1457,14 @@ def resume(
                 controllers_read,
             ),
         )
+        # A resumed agent always records its role: the session's own when
+        # it names one, else the resume's (worker when no role was asked).
         _register_started(
             tgt,
             unit,
             number,
             model,
-            recorded,
+            recorded or role,
             runtime=session_runtime,
             profile=profile_name,
             limit_s=limit_s,

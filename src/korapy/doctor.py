@@ -30,12 +30,13 @@ from korapy import (
     admission,
     boarddoctor,
     deps,
-    drive,
+    drivestate,
     freeze,
     heavy,
     host_ledger,
     hub,
     launch,
+    merge,
     models,
     paths,
     pressure,
@@ -83,6 +84,17 @@ class AreaSite(NamedTuple):
     prefix: str
     area_column: bool
     unreadable: int
+
+
+class MergeAutoSite(NamedTuple):
+    """One project's auto-merge reading for the doctor rows.
+
+    `auto` is the resolved `merge.auto` for the project: true means
+    the drive pass merges a ready pull request without a human.
+    """
+
+    project: str
+    auto: bool
 
 
 class HubProbe(NamedTuple):
@@ -221,6 +233,10 @@ class Env(NamedTuple):
     #: None means the caller has no reading, and then the report
     #: carries no `area:*` rows.
     area_sites: Sequence[AreaSite] | None = None
+    #: Per-project auto-merge readings, gathered once by production.
+    #: None means the caller has no reading, and then the report
+    #: carries no `merge-auto:*` rows.
+    merge_auto_sites: Sequence[MergeAutoSite] | None = None
     #: The freeze reading: the dict `freeze.freeze_view` returns, the
     #: exception reading it raised, or None. None means the caller has
     #: no reading, and then the report carries no freeze row.
@@ -234,6 +250,10 @@ class Env(NamedTuple):
     #: caller has no reading, and then the report carries no
     #: `drive-pass` row.
     pass_view: Mapping[str, object] | None = None
+    #: The selected GitHub transport (`"http"` or `"gh"`), resolved
+    #: once by production. None means the caller has no reading, and
+    #: then the report carries no `github-transport` row.
+    github_transport: str | None = None
 
 
 def _check_deps(results: Sequence[deps.Result], error: str | None = None) -> list[Check]:
@@ -338,7 +358,7 @@ def _check_drive_timer(state: str | None) -> list[Check]:
             Check(
                 "drive-timer",
                 "ok",
-                f"the user timer {drive.TIMER_NAME} is enabled",
+                f"the user timer {drivestate.TIMER_NAME} is enabled",
                 "",
             )
         ]
@@ -347,7 +367,7 @@ def _check_drive_timer(state: str | None) -> list[Check]:
             Check(
                 "drive-timer",
                 "warn",
-                f"the user timer {drive.TIMER_NAME} is installed but not enabled",
+                f"the user timer {drivestate.TIMER_NAME} is installed but not enabled",
                 "run `korapy drive install-timer`",
             )
         ]
@@ -356,8 +376,8 @@ def _check_drive_timer(state: str | None) -> list[Check]:
             Check(
                 "drive-timer",
                 "warn",
-                f"the user timer {drive.TIMER_NAME} is masked and cannot start",
-                f"run `systemctl --user unmask {drive.TIMER_NAME}`, "
+                f"the user timer {drivestate.TIMER_NAME} is masked and cannot start",
+                f"run `systemctl --user unmask {drivestate.TIMER_NAME}`, "
                 "then `korapy drive install-timer`",
             )
         ]
@@ -367,7 +387,7 @@ def _check_drive_timer(state: str | None) -> list[Check]:
         Check(
             "drive-timer",
             "warn",
-            f"the user timer {drive.TIMER_NAME} is not installed ({state})",
+            f"the user timer {drivestate.TIMER_NAME} is not installed ({state})",
             "run `korapy drive install-timer`",
         )
     ]
@@ -450,6 +470,33 @@ def _check_area_sites(sites: Sequence[AreaSite] | None) -> list[Check]:
                     "with (pulls unreadable): the lock is serializing on an outage",
                     "set drive.area_fail_open during a known outage, then run "
                     "`korapy doctor` again",
+                )
+            )
+    return found
+
+
+def _check_merge_auto(sites: Sequence[MergeAutoSite] | None) -> list[Check]:
+    """Auto-merge warnings, one per opted-in project.
+
+    None means the caller has no reading: no rows. A project with
+    `merge.auto` on warns: the drive pass merges a ready pull
+    request there without a human, so the opt-in stays visible
+    after the default flip. A project with it off (the default)
+    reports nothing.
+    """
+    if sites is None:
+        return []
+    found = []
+    for site in sites:
+        if site.auto:
+            found.append(
+                Check(
+                    f"merge-auto:{site.project}",
+                    "warn",
+                    f"project {site.project} sets merge.auto = true: the drive pass "
+                    "merges a ready pull request without a human",
+                    "set merge.auto = false in korapy.toml to report readiness only, "
+                    "then run `korapy doctor` again",
                 )
             )
     return found
@@ -835,6 +882,36 @@ def check_drive_pass(
     ]
 
 
+def _check_github_transport(value: str | None) -> list[Check]:
+    """The GitHub transport row: which runner the loop's reads use.
+
+    No row without a reading. Any other value reads as the stdlib
+    transport (the setting only allows the two spellings, so an
+    unexpected one is a caller bug, never a second fallback): the row
+    names what the loop runs, the way the profile rows name what the
+    launcher runs.
+    """
+    if value is None:
+        return []
+    if value == "gh":
+        return [
+            Check(
+                "github-transport",
+                "ok",
+                "GitHub reads run through the gh subprocess (github.transport=gh)",
+                "",
+            )
+        ]
+    return [
+        Check(
+            "github-transport",
+            "ok",
+            "GitHub reads run through the stdlib HTTPS transport (keep-alive, conditional)",
+            "",
+        )
+    ]
+
+
 def _check_repos(sites: Sequence[repodoctor.RepoSite]) -> list[Check]:
     """The remote-dependent rows: warn without a remote, strict with one.
 
@@ -1190,9 +1267,10 @@ def run_checks(env: Env, *, now: float | None = None) -> list[Check]:
         *check_drive_pass(
             env.pass_view,
             now=moment,
-            timeout_s=drive.SERVICE_TIMEOUT_START_SEC,
+            timeout_s=drivestate.SERVICE_TIMEOUT_START_SEC,
         ),
         *_check_area_sites(env.area_sites),
+        *_check_merge_auto(env.merge_auto_sites),
         *check_freeze(env.freeze_view, env.freeze_max_age_s),
         *_check_readers(env.reader_errors),
         *check_quota(env.quota_view),
@@ -1200,6 +1278,7 @@ def run_checks(env: Env, *, now: float | None = None) -> list[Check]:
         *check_max_time(env.max_time_s, env.registry_rows, env.reviewer_max_time_s),
         _check_prompts(env.prompts_invalid, env.prompts_stale, env.prompts_error),
         *_check_boards(env),
+        *_check_github_transport(env.github_transport),
         *_check_repos(env.repo_sites),
         *_check_disk(env.disk),
         *_check_resources(env),
@@ -1989,7 +2068,7 @@ def load_area_report() -> list[AreaSite] | None:
     except (projects.ProjectsError, paths.PathError, settings.SettingsError, OSError):
         return None
     try:
-        with open(drive.journal_path(), encoding="utf-8") as handle:
+        with open(drivestate.journal_path(), encoding="utf-8") as handle:
             raw = handle.read().splitlines()
     except OSError:
         raw = []
@@ -2026,6 +2105,32 @@ def load_area_report() -> list[AreaSite] | None:
     return sites
 
 
+def load_merge_auto_report() -> list[MergeAutoSite] | None:
+    """Per-project auto-merge readings for the live report, or None.
+
+    A project whose resolved `merge.auto` is on reports it, so the
+    opt-in stays visible; the off default reports nothing. Every
+    fallible gathering degrades to report data, never a traceback:
+    an unreadable registry reads as no reading (the projects row
+    already fails), and a project whose config does not resolve is
+    skipped (its settings error already reads through that row).
+    Only the CLI calls this; tests inject MergeAutoSite data
+    instead.
+    """
+    try:
+        registered = projects.load_all()
+    except (projects.ProjectsError, paths.PathError, settings.SettingsError, OSError):
+        return None
+    sites = []
+    for project in registered:
+        try:
+            auto = settings.load(root=project.root)[merge.AUTO_SETTING]
+        except settings.SettingsError:
+            continue
+        sites.append(MergeAutoSite(project.name, bool(auto)))
+    return sites
+
+
 def load_pass_view() -> dict | None:
     """The drive pass reading for the live report, or None.
 
@@ -2040,7 +2145,7 @@ def load_pass_view() -> dict | None:
     CLI calls this; tests inject the view directly.
     """
     try:
-        with open(drive.journal_path(), encoding="utf-8") as handle:
+        with open(drivestate.journal_path(), encoding="utf-8") as handle:
             raw = handle.read().splitlines()
     except OSError:
         return None
@@ -2153,7 +2258,7 @@ def load_timer_state() -> str:
     timer row reads, or `unreachable: ...` when the manager cannot
     be asked. Only the CLI calls this; tests never call this."""
     try:
-        return drive.timer_state()
+        return drivestate.timer_state()
     except units.Unreachable as err:
         return f"unreachable: {err}"
 
@@ -2390,6 +2495,7 @@ def production_env() -> Env:
     )
     project_problems, project_policies = load_project_report()
     area_sites = load_area_report()
+    merge_auto_sites = load_merge_auto_report()
     timer_state = load_timer_state()
     try:
         freeze_max_age_s = (
@@ -2402,6 +2508,12 @@ def production_env() -> Env:
     hub_auth = load_hub_auth(hub_url)
     hub_probe = load_hub_probe(hub_url, hub_token)
     profile_state = load_profile_state(resolved, settings_error)
+    try:
+        from korapy.github import transport as ghtransport
+
+        github_transport = ghtransport.transport_name(resolved) if resolved is not None else None
+    except (KeyError, settings.SettingsError, ValueError):
+        github_transport = None
     return Env(
         dep_results=dep_results,
         deps_error=deps_error,
@@ -2431,6 +2543,7 @@ def production_env() -> Env:
         project_problems=project_problems,
         project_policies=project_policies,
         area_sites=area_sites,
+        merge_auto_sites=merge_auto_sites,
         timer_state=timer_state,
         pass_view=load_pass_view(),
         freeze_view=load_freeze_view(resolved),
@@ -2440,6 +2553,7 @@ def production_env() -> Env:
         hub_probe=hub_probe,
         profile_state=profile_state,
         quota_view=load_quota_view(resolved),
+        github_transport=github_transport,
     )
 
 

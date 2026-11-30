@@ -66,7 +66,31 @@ def _section_error(exc):
     return {"error": error_text(exc)}
 
 
-def _agent_row(entry, state, now=None):
+def _row_title(entry, board_titles, repo_maps):
+    """The board title for one agent row, or None (pure).
+
+    `board_titles` maps `(tracker repo, number)` to titles and
+    `repo_maps` is the per-project short-to-tracker maps: the store key
+    builds through the one resolver `repomaps.project_tracker_key`,
+    never a raw `(repo, number)` comparison, so a short repo never
+    guesses its tracker spelling. Anything unreadable (no board, no
+    ticket, no row for the key, a non-string title) reads None, never a
+    guess: an agent on an unknown ticket carries a null title.
+    """
+    from korapy import registry, repomaps
+
+    if not isinstance(board_titles, dict):
+        return None
+    held = registry.ticket_of(entry)
+    if held is None:
+        return None
+    ticket = entry.get("ticket") or {}
+    project = ticket.get("project") if isinstance(ticket, dict) else None
+    title = board_titles.get(repomaps.project_tracker_key(project or None, held, repo_maps))
+    return title if isinstance(title, str) else None
+
+
+def _agent_row(entry, state, now=None, *, board_titles=None, repo_maps=None):
     """One agent row from a registry entry and its status (pure).
 
     Fields missing on the entry read as null, never absent, except the
@@ -74,7 +98,10 @@ def _agent_row(entry, state, now=None):
     The panel facts (`derived`, `idle_s`, `doing`) come from the one
     reader `dashboard.agent_state`, timed against `now`; without `now`
     the row is timed against its own `last_seen`, so only callers that
-    own no clock pass nothing.
+    own no clock pass nothing. `title` is the ticket's board title
+    through `_row_title` (null when the ticket is unknown); `project` is
+    the ticket's project, so an agent on a known ticket is never grouped
+    under "no project".
     """
     from korapy import dashboard, profiles, registry
 
@@ -100,6 +127,7 @@ def _agent_row(entry, state, now=None):
         "role": entry.get("role"),
         "profile": entry.get("profile") or profiles.DEFAULT_PROFILE_NAME,
         "model": entry.get("model"),
+        "title": _row_title(entry, board_titles, repo_maps),
         "state": state,
         "derived": panel.get("derived"),
         "idle_s": panel.get("idle_s"),
@@ -121,9 +149,38 @@ def _sort_key(row):
     return dashboard.sort_key(row)
 
 
-def _agents_and_header(registry_view, now=None):
+def default_board_titles():
+    """`{(tracker repo, number): title}` from the host board store.
+
+    The thin seam `collect_kwargs` reads through (tests inject fakes at
+    this name); raises when the store cannot be read, so the caller
+    degrades titles to null.
+    """
+    from korapy import board
+
+    with board.open_store() as store:
+        return {(item.repo, item.number): item.title for item in store.items()}
+
+
+def default_repo_maps(registered):
+    """The per-project short-to-tracker maps for the snapshot join.
+
+    The thin seam `collect_kwargs` reads through (tests inject fakes at
+    this name); raises when the maps cannot be resolved, so the caller
+    joins without them (short spellings keep themselves and only match
+    same-spelled store rows).
+    """
+    from korapy import repomaps
+
+    return repomaps.production_repo_maps(registered)
+
+
+def _agents_and_header(registry_view, now=None, board_titles=None, repo_maps=None):
     """`(fleet_header, agents)`: both error when the registry cannot be read."""
-    rows = [_agent_row(entry, state, now) for entry, state in registry_view]
+    rows = [
+        _agent_row(entry, state, now, board_titles=board_titles, repo_maps=repo_maps)
+        for entry, state in registry_view
+    ]
     rows.sort(key=_sort_key)
     header = {
         "host": None,  # filled in by build, which owns `host`
@@ -360,6 +417,8 @@ def build(
     resources_view=None,
     events_view=None,
     doctor_view=None,
+    board_titles=None,
+    repo_maps=None,
 ):
     """The snapshot document from plain data (pure, except disk paths).
 
@@ -369,7 +428,7 @@ def build(
     `settings` is a plain dict of the `admission.*` and
     `registry.count_toward_cap` values, or the exception reading it
     raised. `usage_fn(path)` reports `(total, used, free)` and defaults
-    to `shutil.disk_usage`. `drive_view` is the dict `drive.drive_status`
+    to `shutil.disk_usage`. `drive_view` is the dict `drivestate.drive_status`
     returns, or the exception reading it raised; None reads as a section
     error, since nothing collected it. `resources_view` is the dict
     `resources_section` returns, or the exception reading it raised;
@@ -380,7 +439,11 @@ def build(
     is additive and must not degrade the server. `doctor_view` is the
     last recorded doctor checks (`doctorrecord.load_last_checks`), or the
     exception reading them raised; None reads the band's doctor rows
-    as `unknown`. Sections fail
+    as `unknown`. `board_titles` maps `(tracker repo, number)` to board
+    titles (or the exception reading them raised); None reads every row
+    title as null, the way the dashboard read before titles existed.
+    `repo_maps` is the per-project short-to-tracker maps the title join
+    resolves through; None joins on the ticket spelling as-is. Sections fail
     independently: a broken one reads `{"error": ...}` while the rest
     still print.
     """
@@ -392,7 +455,9 @@ def build(
         header = agents = _section_error(registry_view)
     else:
         try:
-            header, agents = _agents_and_header(registry_view, now)
+            header, agents = _agents_and_header(
+                registry_view, now, board_titles=board_titles, repo_maps=repo_maps
+            )
         except Exception as exc:  # noqa: BLE001 - one broken section must not break the rest
             header = agents = _section_error(exc)
         else:
@@ -682,7 +747,7 @@ def collect_kwargs() -> dict:
 
     One shared helper so the `snapshot` verb and `serve.collect`
     cannot diverge: settings load, registry config, validated limits,
-    the host budget, and the registry, quota, drive and pressure
+    the host budget, and the registry, quota, drive, board and pressure
     readers in that order. Settings and limit errors propagate;
     section readers fail into the returned values, never raise. The
     budget, pressure and slice readers never touch the ledger: the
@@ -693,7 +758,7 @@ def collect_kwargs() -> dict:
         admission,
         coordevents,
         doctorrecord,
-        drive,
+        drivestate,
         freeze,
         projects,
         quota_ledger,
@@ -729,14 +794,14 @@ def collect_kwargs() -> dict:
     except Exception as exc:  # noqa: BLE001 - one broken reader must not break the rest
         quota_view = exc
     try:
-        drive_view = drive.drive_status(
+        drive_view = drivestate.drive_status(
             now=now,
             max_starts=resolved["drive.max_starts_per_day"],
-            journal_path=drive.journal_path(),
-            pause_path=drive.pause_path(),
+            journal_path=drivestate.journal_path(),
+            pause_path=drivestate.pause_path(),
             freeze_path=freeze.freeze_path(),
-            day_path=drive.day_path(),
-            lock_path=drive.lock_path(),
+            day_path=drivestate.day_path(),
+            lock_path=drivestate.lock_path(),
         )
     except Exception as exc:  # noqa: BLE001 - one broken reader must not break the rest
         drive_view = exc
@@ -748,13 +813,22 @@ def collect_kwargs() -> dict:
         doctor_view = doctorrecord.load_last_checks()
     except Exception as exc:  # noqa: BLE001 - a broken record reads unknown, never fatal
         doctor_view = exc
+    try:
+        board_titles = default_board_titles()
+    except Exception:  # noqa: BLE001 - titles degrade to null, like the old UI
+        board_titles = None
     pressure, pressure_notes = resources.read_pressure()
     notes = list(pressure_notes)
+    repo_maps = None
     try:
         registered = projects.load_all()
     except Exception as exc:  # noqa: BLE001 - without names nothing is attributable
         resources_view = exc
     else:
+        try:
+            repo_maps = default_repo_maps(registered)
+        except Exception:  # noqa: BLE001 - the title join degrades to same-spelled rows
+            repo_maps = None
         own_prefix = resolved["agents.unit_prefix"]
         local = next(
             (entry.name for entry in registered if entry.unit_prefix == own_prefix),
@@ -795,6 +869,8 @@ def collect_kwargs() -> dict:
         "resources_view": resources_view,
         "events_view": events_view,
         "doctor_view": doctor_view,
+        "board_titles": board_titles,
+        "repo_maps": repo_maps,
     }
 
 

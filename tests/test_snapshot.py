@@ -222,6 +222,7 @@ class FullDocument(unittest.TestCase):
                         "role": None,
                         "profile": "default",
                         "model": "m1",
+                        "title": None,
                         "state": "stale",
                         "derived": "stalled",
                         "idle_s": 700,
@@ -239,6 +240,7 @@ class FullDocument(unittest.TestCase):
                         "role": None,
                         "profile": "default",
                         "model": "m1",
+                        "title": None,
                         "state": "live",
                         "derived": "working",
                         "idle_s": 10,
@@ -256,6 +258,7 @@ class FullDocument(unittest.TestCase):
                         "role": None,
                         "profile": "default",
                         "model": "m1",
+                        "title": None,
                         "state": "finished",
                         "derived": "finished",
                         "idle_s": 10,
@@ -397,6 +400,7 @@ class FullDocument(unittest.TestCase):
                     "role": None,
                     "profile": "default",
                     "model": "m1",
+                    "title": None,
                     "state": "live",
                     "derived": "working",
                     "idle_s": 10,
@@ -488,6 +492,7 @@ class FullDocument(unittest.TestCase):
                 "role": None,
                 "profile": "default",
                 "model": None,
+                "title": None,
                 "state": "live",
                 "derived": "idle",
                 "idle_s": "unknown",
@@ -561,6 +566,51 @@ class SectionErrors(unittest.TestCase):
         doc = doc_of(registry_view=rows, settings=config(count=False))
         self.assertEqual(doc["capacity"]["live"], 0)
         self.assertEqual(doc["capacity"]["by_project"], {})
+
+
+class AgentTitleTest(unittest.TestCase):
+    """Ticket 847: agent rows carry the board title; null when unknown.
+
+    The title comes from the board store, joined through the one
+    short-to-tracker resolver, so rows key under the entry ticket's
+    short repo but read the store's tracker spelling.
+    """
+
+    TITLES = {("owner/repo-a", 1): "Fix the flaky board sync"}
+    MAPS = {"proj-a": {"repo-a": "owner/repo-a"}}
+
+    def doc(self, rows, board_titles=TITLES, repo_maps=MAPS):
+        return doc_of(registry_view=rows, board_titles=board_titles, repo_maps=repo_maps)
+
+    def test_a_reviewer_row_for_a_known_ticket_has_role_project_and_title(self):
+        rows = view(
+            (entry("r1", project="proj-a", repo="repo-a", number=1, role="reviewer"), "live")
+        )
+        (row,) = self.doc(rows)["agents"]
+        self.assertEqual(row["role"], "reviewer")
+        self.assertEqual(row["project"], "proj-a")
+        self.assertEqual(row["title"], "Fix the flaky board sync")
+
+    def test_title_is_null_when_the_ticket_is_unknown(self):
+        rows = view((entry("w1", project="proj-a", repo="repo-a", number=2), "live"))
+        (row,) = self.doc(rows)["agents"]
+        self.assertEqual(row["project"], "proj-a")
+        self.assertIsNone(row["title"])
+
+    def test_title_is_null_without_a_ticket(self):
+        rows = view((entry("t1", repo=None), "live"))
+        (row,) = self.doc(rows)["agents"]
+        self.assertIsNone(row["title"])
+
+    def test_title_is_null_when_the_board_is_unreadable(self):
+        rows = view((entry("r1", project="proj-a", repo="repo-a", number=1), "live"))
+        (row,) = self.doc(rows, board_titles=ValueError("store unreadable"))["agents"]
+        self.assertIsNone(row["title"])
+
+    def test_a_short_spelling_without_a_map_never_guesses(self):
+        rows = view((entry("r1", project="proj-a", repo="repo-a", number=1), "live"))
+        (row,) = self.doc(rows, repo_maps=None)["agents"]
+        self.assertIsNone(row["title"])
 
 
 class ErrorHelpers(unittest.TestCase):
@@ -1244,7 +1294,7 @@ class CliExits(unittest.TestCase):
             mock.patch("korapy.settings.load", return_value=resolved),
             mock.patch("korapy.projects.load_all", return_value=[]),
             mock.patch("korapy.units.list_units", return_value=[]),
-            mock.patch("korapy.drive.drive_status", return_value={"last_exit": 0}),
+            mock.patch("korapy.drivestate.drive_status", return_value={"last_exit": 0}),
             mock.patch(
                 "korapy.resources.read_pressure",
                 return_value=(R.Pressure(load_per_cpu=0.4), []),
@@ -1350,7 +1400,7 @@ class CliExits(unittest.TestCase):
             mock.patch("korapy.settings.load", return_value=resolved_settings()),
             mock.patch("korapy.projects.load_all", return_value=[]),
             mock.patch("korapy.units.list_units", return_value=[]),
-            mock.patch("korapy.drive.drive_status", return_value={"last_exit": 0}),
+            mock.patch("korapy.drivestate.drive_status", return_value={"last_exit": 0}),
             mock.patch("korapy.paths.cache_dir", side_effect=OSError("gone")),
             mock.patch(
                 "korapy.resources.read_pressure",

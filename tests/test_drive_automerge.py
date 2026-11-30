@@ -4,8 +4,9 @@ A pass whose rows carry an open linked pull and an approving review
 record attempts one serialized merge through the same path as
 `korapy merge`, then logs the merge or the blocking criteria. The
 step reads no forge data to select its candidate, so a pass with no
-candidate costs zero GitHub calls; `merge.auto = false` (or no
-forge seam) disables the step the same way. Fakes only: a temporary
+candidate costs zero GitHub calls; auto-merge is opt-in per project
+(`merge.auto = true`), and without it (or with no forge seam) the
+step only reports readiness. Fakes only: a temporary
 board store, stub policies, an in-memory forge, review records on
 disk under a temporary sessions root. No `gh`, no systemd, no
 network, no real state dir.
@@ -25,6 +26,7 @@ from korapy.eligibility import LinkedPull, TicketRow
 from tests.test_drive import stored
 from tests.test_drive_claims import FakeLauncher, drive_pass
 from tests.test_forge import MERGE_SHA, FakeForge, make_pr
+from tests.test_reviewrecord import prove_reviewer
 from tests.test_tracker import FakeTracker, reading
 
 NOW = 2000.0
@@ -84,6 +86,10 @@ class MergeCandidateTest(unittest.TestCase):
         reviews = {(REPO, 7): record(verdict="block")}
         self.assertIsNone(self.candidate({(REPO, 7): row()}, reviews))
 
+    def test_self_review_record_is_no_candidate(self):
+        reviews = {(REPO, 7): {**record(), "reviewer": "agent-1", "author": "agent-1"}}
+        self.assertIsNone(self.candidate({(REPO, 7): row()}, reviews))
+
     def test_empty_pin_is_no_candidate(self):
         reviews = {(REPO, 7): record(head="")}
         self.assertIsNone(self.candidate({(REPO, 7): row()}, reviews))
@@ -137,6 +143,7 @@ class AutoMergePassTest(unittest.TestCase):
         os.makedirs(self.policies)
 
     def write_record(self, number=7, head=HEAD, verdict="approve", findings=()):
+        leaf = prove_reviewer(SHORT, number, "reviewer-1", self.sessions)
         reviewrecord.write_record(
             SHORT,
             number,
@@ -145,6 +152,7 @@ class AutoMergePassTest(unittest.TestCase):
             author="worker-1",
             verdict=verdict,
             findings=list(findings),
+            session=leaf,
             sessions_root=self.sessions,
         )
         return record(number, head, verdict, findings)
@@ -345,10 +353,29 @@ class AutoMergePassTest(unittest.TestCase):
         self.assertEqual(fake.calls, [])
         self.assertNotIn("merged", err)
 
-    def test_missing_project_file_merges_by_default(self):
+    def test_missing_project_file_reports_readiness_only(self):
         store = stored(self.db, [(REPO, 7, "open")])
         self.addCleanup(store.close)
         canned = self.write_record()
+        fake = FakeForge(
+            pulls=[
+                make_pr(repo=REPO, number=9, base_sha="a" * 40, head_sha=HEAD, body="Closes #7")
+            ],
+            files={(REPO, 9): ("tests/test_x.py",)},
+        )
+        code, _, err, _ = self.run_auto(store, fake, {(REPO, 7): canned}, merge_auto=None)
+        self.assertEqual(code, 0)
+        self.assertEqual(fake.calls, [])
+        self.assertNotIn("merged", err)
+
+    def test_project_file_opts_into_auto_merge(self):
+        store = stored(self.db, [(REPO, 7, "open")])
+        self.addCleanup(store.close)
+        canned = self.write_record()
+        root = os.path.join(self.policies, "ops", "blue")
+        os.makedirs(root, exist_ok=True)
+        with open(os.path.join(root, "korapy.toml"), "w", encoding="utf-8") as handle:
+            handle.write("[merge]\nauto = true\n")
         fake = FakeForge(
             pulls=[
                 make_pr(repo=REPO, number=9, base_sha="a" * 40, head_sha=HEAD, body="Closes #7")
@@ -472,12 +499,32 @@ class InPassForgeTest(unittest.TestCase):
     def test_the_in_pass_reset_wait_bound_is_zero(self):
         self.assertEqual(drivehub.DRIVE_MERGE_BUDGET_S, 0)
 
+    def test_a_threaded_transport_is_shared_not_built(self):
+        from korapy.github import transport as ghtransport
+
+        carried = ghtransport.HttpTransport(token="token-for-forge-test")
+        with mock.patch.object(
+            ghtransport,
+            "HttpTransport",
+            side_effect=AssertionError("the pass transport must be shared, not built"),
+        ):
+            forge = drivehub.in_pass_forge(carried=carried)
+        self.assertIs(forge._graphql_run, carried)
+
     def test_the_pass_forge_runs_through_the_zero_budget_wait(self):
         from korapy.github import forge as ghforge
+        from korapy.github import transport as ghtransport
 
         forge = drivehub.in_pass_forge()
         self.assertIsInstance(forge, ghforge.GithubForge)
-        self.assertIs(forge._run, drivehub.in_pass_gh_run)
+        if ghtransport.http_selected():
+            # The transport is default: the REST seam still defers to
+            # `in_pass_gh_run` (the zero bound pinned below), and the
+            # review-threads read rides the transport directly.
+            self.assertIsInstance(forge._graphql_run, ghtransport.HttpTransport)
+            self.assertIsNot(forge._run, drivehub.in_pass_gh_run)
+        else:
+            self.assertIs(forge._run, drivehub.in_pass_gh_run)
 
     def test_a_rate_limited_merge_gives_up_without_sleeping(self):
         clock = Clock()
