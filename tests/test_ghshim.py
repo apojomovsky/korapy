@@ -646,6 +646,7 @@ class SummarizeTest(unittest.TestCase):
                     "by_minute": [],
                     "by_caller": {},
                     "by_shape": {},
+                    "by_caller_shape": {},
                 },
             )
 
@@ -1132,6 +1133,51 @@ class GhCallsCommandTest(unittest.TestCase):
         # Per-minute rows stay in the default view, not here.
         self.assertNotIn("a@h 2", text)
         self.assertNotIn("b@h 2", text)
+
+    def test_by_shape_reports_drive_calls_separately_from_agent_calls(self):
+        self._state()
+        board = "query($o:String!){ user(login:$o){ projectV2(number:1){ items(first:100){ nodes { id } } } } }"
+        ghshim.append_call(
+            caller="drive",
+            argv=["api", "graphql", "-f", f"query={board}"],
+            exit_code=0,
+            duration_s=0.2,
+            throttled=False,
+        )
+        ghshim.append_call(
+            caller="drive",
+            argv=["pr", "list"],
+            exit_code=0,
+            duration_s=0.1,
+            throttled=False,
+            shape="pr list",
+        )
+        ghshim.append_call(
+            caller="a@h",
+            argv=["api", "graphql", "-f", f"query={board}"],
+            exit_code=0,
+            duration_s=0.2,
+            throttled=False,
+        )
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = cli.main(["gh-calls", "--by-shape"])
+        self.assertEqual(code, 0)
+        text = out.getvalue()
+        self.assertIn("3 calls, 0 throttled", text)
+        self.assertIn("shape user 2", text)
+        self.assertIn("caller drive shape user 1", text)
+        self.assertIn("caller drive shape pr list 1", text)
+        self.assertIn("caller a@h shape user 1", text)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = cli.main(["gh-calls", "--json"])
+        self.assertEqual(code, 0)
+        record = json.loads(out.getvalue())
+        self.assertEqual(
+            record["by_caller_shape"],
+            {"a@h": {"user": 1}, "drive": {"pr list": 1, "user": 1}},
+        )
 
     def test_since_filters_the_summary(self):
         self._state()
