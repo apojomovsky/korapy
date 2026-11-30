@@ -618,10 +618,69 @@ def _note_run_headers(args: list[str], text: str) -> str:
         return body
 
 
+def _note_headers_on(pacer, headers: dict, default_resource: str) -> None:
+    """Fold one answer's header mapping into the bucket, downward only.
+
+    The shared core behind both note paths: `gh api -i` text (split
+    first) and the stdlib transport's response mapping (lower-cased
+    first, since the wire case varies). Only an answer carrying both
+    reported headers moves the pacer, and only through
+    `note_reported` (downward only). A pacer double with no such
+    method (older test fakes) is a no-op. An unknown resource folds
+    into the default instead of breaking a call that already answered.
+    """
+    lowered = {str(key).lower(): value for key, value in dict(headers or {}).items()}
+    try:
+        remaining = float(lowered["x-ratelimit-remaining"])
+        reset = float(lowered["x-ratelimit-reset"])
+    except (KeyError, ValueError, TypeError):
+        return
+    note = getattr(pacer, "note_reported", None)
+    if not callable(note):
+        return
+    resource = lowered.get("x-ratelimit-resource") or default_resource
+    try:
+        note(resource, remaining, reset)
+    except ValueError:
+        # An unknown resource never breaks a call that already
+        # answered: it folds into the default resource instead.
+        if resource != default_resource:
+            note(default_resource, remaining, reset)
+
+
 #: The snapshot bucket each reported resource records into: "core"
 #: is the REST word. An answer naming another resource folds into the
-#: default resource's bucket, like the pacer fallback below.
+#: default resource's bucket, like the pacer fallback above.
 _RESOURCE_BUCKETS = {"core": "rest", "rest": "rest", "graphql": "graphql"}
+
+
+def _record_budget(headers: dict, default_resource: str) -> None:
+    """Record one answer's reported numbers in the budget cache file.
+
+    Only numbers are stored (remaining, limit, reset per bucket),
+    never tokens or headers, and only for the bucket the resource
+    maps to; an answer naming another resource folds into the
+    default resource's bucket. Best-effort: a cache that cannot be
+    written never breaks the call that already answered.
+    """
+    try:
+        remaining = float(headers["x-ratelimit-remaining"])
+        reset = float(headers["x-ratelimit-reset"])
+    except (KeyError, ValueError):
+        return
+    try:
+        limit = int(headers["x-ratelimit-limit"])
+    except (KeyError, ValueError):
+        limit = None
+    resource = headers.get("x-ratelimit-resource") or default_resource
+    bucket = _RESOURCE_BUCKETS.get(resource, _RESOURCE_BUCKETS.get(default_resource))
+    if bucket is not None:
+        try:
+            from korapy.github import budget as _budget
+
+            _budget.record(bucket, int(remaining), limit, reset)
+        except Exception:
+            pass
 
 
 def _note_rate_limit_headers(pacer, text: str, default_resource: str) -> str:
@@ -637,34 +696,28 @@ def _note_rate_limit_headers(pacer, text: str, default_resource: str) -> str:
     body, headers = split_rate_limit_headers(text or "")
     if not headers:
         return body
-    try:
-        remaining = float(headers["x-ratelimit-remaining"])
-        reset = float(headers["x-ratelimit-reset"])
-    except (KeyError, ValueError):
-        return body
-    try:
-        limit = int(headers["x-ratelimit-limit"])
-    except (KeyError, ValueError):
-        limit = None
-    resource = headers.get("x-ratelimit-resource") or default_resource
-    note = getattr(pacer, "note_reported", None)
-    if callable(note):
-        try:
-            note(resource, remaining, reset)
-        except ValueError:
-            # An unknown resource never breaks a call that already
-            # answered: it folds into the default resource instead.
-            if resource != default_resource:
-                note(default_resource, remaining, reset)
-    bucket = _RESOURCE_BUCKETS.get(resource, _RESOURCE_BUCKETS.get(default_resource))
-    if bucket is not None:
-        try:
-            from korapy.github import budget as _budget
-
-            _budget.record(bucket, int(remaining), limit, reset)
-        except Exception:
-            pass
+    _note_headers_on(pacer, headers, default_resource)
+    _record_budget(headers, default_resource)
     return body
+
+
+def note_transport_headers(headers: dict, default_resource: str) -> None:
+    """Fold one transport answer's reported limits into the shared bucket.
+
+    `headers` is the stdlib transport's response header mapping (any
+    case); `default_resource` is "core" for REST and "graphql" for the
+    GraphQL read. Only an answer carrying both reported headers moves
+    the pacer, downward only, the way the subprocess path does through
+    the `-i` text. Best-effort and never raising: a bucket that cannot
+    be written never breaks a call that already answered. The transport
+    calls this for its paced answers (success and failure alike); the
+    subprocess path notes through the `-i` text instead, so both
+    selections learn the same signal (docs/19, section 5).
+    """
+    try:
+        _note_headers_on(_pacer(), headers or {}, default_resource)
+    except Exception:
+        pass
 
 
 def _include_args(args: list[str]) -> list[str]:
