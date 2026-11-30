@@ -730,12 +730,13 @@ def _agent_refusal(cmd, words, role):
     the raw argv, which the flag-content checks (`--show-token`,
     `--approve`, `--dismiss`, label flags) read, since normalization
     drops those tokens. Merges, closes, approving or dismissing reviews,
-    destructive repository, ruleset, extension, account-key, issue,
-    release, label and secret changes, auth beyond `status` (plus
-    `git-credential` past `get`), alias writes, config set and clear,
-    workflow runs, protected-label edits and direct api writes are
-    refused. Reads and the remaining writes pass; the reviewer allowlist
-    narrows further in `refusal_for`.
+    destructive repository, ruleset, extension, account-key, variable,
+    cache, run, release, fork, gist and workflow changes, issue, label
+    and secret changes, auth beyond `status` (plus `git-credential` past
+    `get`), alias writes, config set and clear, workflow runs,
+    protected-label edits (by long or `-l` flag) and direct api writes
+    are refused. Reads and the remaining writes pass; the reviewer
+    allowlist narrows further in `refusal_for`.
     """
     if len(cmd) >= 2:
         first, second = cmd[0], cmd[1]
@@ -823,7 +824,7 @@ def _agent_refusal(cmd, words, role):
                 f"gh shim: refusing `gh ruleset {second}` for role {role}: no korapy "
                 "verb changes rulesets; ask the operator instead of using gh directly"
             )
-        if first == "extension" and second in ("install", "remove"):
+        if first == "extension" and second in ("install", "remove", "upgrade", "create"):
             return (
                 f"gh shim: refusing `gh extension {second}` for role {role}: no korapy "
                 "verb manages gh extensions; ask the operator instead of using gh directly"
@@ -847,6 +848,44 @@ def _agent_refusal(cmd, words, role):
             return (
                 f"gh shim: refusing `gh run rerun` for role {role}: agents do not rerun "
                 "workflows; ask the operator instead of using gh directly"
+            )
+        if first == "variable" and second in ("set", "delete"):
+            return (
+                f"gh shim: refusing `gh variable {second}` for role {role}: no korapy "
+                "verb changes actions variables; ask the operator instead of using gh "
+                "directly"
+            )
+        if first == "cache" and second == "delete":
+            return (
+                f"gh shim: refusing `gh cache delete` for role {role}: no korapy verb "
+                "deletes caches; ask the operator instead of using gh directly"
+            )
+        if first == "run" and second in ("cancel", "delete"):
+            return (
+                f"gh shim: refusing `gh run {second}` for role {role}: no korapy verb "
+                "cancels or deletes workflow runs; ask the operator instead of using gh "
+                "directly"
+            )
+        if first == "release" and second in ("create", "upload"):
+            return (
+                f"gh shim: refusing `gh release {second}` for role {role}: no korapy "
+                "verb creates or uploads releases; ask the operator instead of using gh "
+                "directly"
+            )
+        if first == "repo" and second == "fork":
+            return (
+                f"gh shim: refusing `gh repo fork` for role {role}: no korapy verb "
+                "forks repositories; ask the operator instead of using gh directly"
+            )
+        if first == "gist" and second in ("create", "edit", "delete"):
+            return (
+                f"gh shim: refusing `gh gist {second}` for role {role}: no korapy verb "
+                "manages gists; ask the operator instead of using gh directly"
+            )
+        if first == "workflow" and second in ("disable", "enable"):
+            return (
+                f"gh shim: refusing `gh workflow {second}` for role {role}: no korapy "
+                "verb changes workflows; ask the operator instead of using gh directly"
             )
         touched = {name.casefold() for name in _edit_labels(cmd, words)} & _PROTECTED_FOLDED
         if touched:
@@ -897,8 +936,9 @@ def _edit_labels(cmd, words):
     `cmd` gates the shape (the command words, whatever flags precede
     them); the names are read from the raw `words`, since normalization
     drops flag values. `--label`, `--add-label` and `--remove-label`,
-    both flag forms (`--add-label a,b` and `--add-label=a,b`), repeatable
-    and comma-separated; anything else sets no label.
+    both flag forms (`--add-label a,b` and `--add-label=a,b`), and the
+    `-l` short form (`-l hold` and `-lhold`), repeatable and
+    comma-separated; anything else sets no label.
     """
     if len(cmd) < 2 or cmd[0] not in ("issue", "pr") or cmd[1] not in ("create", "edit"):
         return []
@@ -911,6 +951,12 @@ def _edit_labels(cmd, words):
             index += 2
         elif word.startswith(("--label=", "--add-label=", "--remove-label=")):
             found.extend(word.split("=", 1)[1].split(","))
+            index += 1
+        elif word == "-l" and index + 1 < len(words):
+            found.extend(words[index + 1].split(","))
+            index += 2
+        elif word.startswith("-l") and len(word) > 2 and not word.startswith("--"):
+            found.extend(word[2:].lstrip("=").split(","))
             index += 1
         else:
             index += 1

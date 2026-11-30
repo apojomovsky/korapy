@@ -1375,6 +1375,21 @@ class RefusalTest(unittest.TestCase):
         ["ruleset", "delete", "1"],
         ["extension", "install", "owner/gh-x"],
         ["extension", "remove", "gh-x"],
+        ["extension", "upgrade", "--all"],
+        ["extension", "create", "--name", "gh-x"],
+        ["variable", "set", "NAME", "--body", "v"],
+        ["variable", "delete", "NAME"],
+        ["cache", "delete", "1"],
+        ["run", "cancel", "123"],
+        ["run", "delete", "123"],
+        ["release", "create", "v2"],
+        ["release", "upload", "v1", "asset.zip"],
+        ["repo", "fork", "o/r"],
+        ["gist", "create", "file.txt", "--public"],
+        ["gist", "edit", "abc123", "file.txt"],
+        ["gist", "delete", "abc123"],
+        ["workflow", "disable", "ci.yml"],
+        ["workflow", "enable", "ci.yml"],
         ["issue", "edit", "12", "--add-label", "hold"],
         ["issue", "edit", "12", "--remove-label", "Needs-Decision"],
         ["issue", "edit", "12", "--add-label", "bug", "--add-label", "hold"],
@@ -1382,6 +1397,10 @@ class RefusalTest(unittest.TestCase):
         ["pr", "edit", "12", "--remove-label", "hold,ready"],
         ["issue", "create", "--title", "t", "--label", "hold"],
         ["pr", "create", "--title", "t", "--label", "ready"],
+        ["issue", "create", "--title", "t", "-l", "hold"],
+        ["issue", "edit", "12", "-l", "hold"],
+        ["pr", "edit", "12", "-l", "ready,bug"],
+        ["pr", "edit", "12", "-lready"],
         ["api", "repos/o/r/pulls/12/merge", "-X", "PUT"],
         ["api", "repos/o/r/issues/12", "-X", "DELETE"],
         ["--repo", "o/r", "api", "repos/o/r/issues/12", "-X", "DELETE"],
@@ -1431,6 +1450,15 @@ class RefusalTest(unittest.TestCase):
         ["ruleset", "view", "1"],
         ["ruleset", "list"],
         ["extension", "list"],
+        ["variable", "list"],
+        ["variable", "get", "NAME"],
+        ["cache", "list"],
+        ["run", "view", "123"],
+        ["release", "list"],
+        ["repo", "list"],
+        ["gist", "list"],
+        ["gist", "view", "abc123"],
+        ["workflow", "list"],
         ["api", "repos/o/r/pulls/12"],
         ["api", "repos/o/r/pulls/12", "-X", "GET"],
         ["api", "graphql", "-f", "query={ viewer { login } }"],
@@ -1488,6 +1516,25 @@ class RefusalTest(unittest.TestCase):
         for argv in self.ALLOWED:
             with self.subTest(argv=argv):
                 self.assertIsNone(ghshim.refusal_for(argv, "worker"))
+
+    def test_newly_denied_verbs_name_the_operator(self):
+        for argv in (
+            ["extension", "upgrade", "--all"],
+            ["extension", "create", "--name", "gh-x"],
+            ["variable", "set", "NAME", "--body", "v"],
+            ["cache", "delete", "1"],
+            ["run", "cancel", "123"],
+            ["release", "create", "v2"],
+            ["repo", "fork", "o/r"],
+            ["gist", "create", "file.txt"],
+            ["workflow", "disable", "ci.yml"],
+            ["issue", "create", "--title", "t", "-l", "hold"],
+        ):
+            with self.subTest(argv=argv):
+                for role in self.ROLES:
+                    message = ghshim.refusal_for(argv, role)
+                    self.assertIsNotNone(message, f"{argv} allowed for {role}")
+                    self.assertIn("operator", message)
 
     def test_no_role_file_is_no_refusal(self):
         for argv in self.DENIED + self.ALLOWED:
@@ -1820,6 +1867,26 @@ class RefusalEndToEndTest(unittest.TestCase):
         proc = self._shim("issue", "comment", "12", "--body", "noted", env=env)
         self.assertEqual(proc.returncode, 0)
         self.assertEqual(proc.stdout, b"ok\n")
+
+    def test_worker_extension_upgrade_is_refused_before_gh_runs(self):
+        self._stub("#!/bin/sh\necho ran\nexit 0\n")
+        proc = self._shim("extension", "upgrade", "--all", env=self._agent_env("worker"))
+        self.assertEqual(proc.returncode, 4)
+        self.assertEqual(proc.stdout, b"")
+        self.assertNotIn(b"ran", proc.stdout)
+        self.assertIn(b"operator", proc.stderr)
+        (rec,) = self._log()
+        self.assertEqual(rec["exit"], 4)
+
+    def test_worker_short_label_hold_is_refused_before_gh_runs(self):
+        self._stub("#!/bin/sh\necho ran\nexit 0\n")
+        proc = self._shim(
+            "issue", "create", "--title", "t", "-l", "hold", env=self._agent_env("worker")
+        )
+        self.assertEqual(proc.returncode, 4)
+        self.assertEqual(proc.stdout, b"")
+        self.assertNotIn(b"ran", proc.stdout)
+        self.assertIn(b"hold", proc.stderr)
 
 
 if __name__ == "__main__":
