@@ -652,7 +652,12 @@ clean merge-up of the PR base, with every finding. The commit must be
 the PR head. Exit 0 only for `approve` or `approve-with-findings`.
 `review record` states one verdict on one commit of a ticket, once; a
 self-review (reviewer naming the change's author as its own reviewer)
-is refused. Findings attach as repeatable `--finding severity:text`
+is refused. A record counts only when its reviewer is a unit the
+drive started in a reviewer-role session for that ticket and its
+session lies under that leaf (`--session` defaults to
+`$KORAPY_SESSION`, which every unit carries): anything else fails
+the review rows, so a coordinator shell cannot approve a change by
+hand. Findings attach as repeatable `--finding severity:text`
 with severities `high`, `normal` and `low`.
 
 `takeoff` is the project-level gate before a PR: the remote base (read

@@ -28,7 +28,7 @@ from korapy.eligibility import StartRequest, TicketRow
 from tests.test_drive import stored
 from tests.test_drive_gates import gate as gate_candidate
 from tests.test_forge import FakeForge, make_pr
-from tests.test_reviewrecord import git_in
+from tests.test_reviewrecord import git_in, prove_reviewer
 
 SHORT = "app"
 TRACKER = "acme/app"
@@ -55,7 +55,7 @@ def registered(root):
 
 
 def write_record(sessions, commit=COMMIT, verdict="approve", findings=(), number=NUMBER):
-    """One review record the way `review record` writes it: short name on disk."""
+    """One proven review record the way a drive-started reviewer writes it."""
     return reviewrecord.write_record(
         SHORT,
         number,
@@ -64,6 +64,7 @@ def write_record(sessions, commit=COMMIT, verdict="approve", findings=(), number
         author="worker-1",
         verdict=verdict,
         findings=list(findings),
+        session=prove_reviewer(SHORT, number, "reviewer-1", sessions),
         sessions_root=sessions,
     )
 
@@ -215,6 +216,25 @@ class DriveGateKeyTest(unittest.TestCase):
         gated = gate_candidate(self.candidate(), reviews={})
         self.assertNotIn("merge-ready", gated.reason)
 
+    def test_an_unproven_record_is_not_merge_ready(self):
+        reviewrecord.write_record(
+            SHORT,
+            NUMBER,
+            COMMIT,
+            reviewer="reviewer-9",
+            author="worker-1",
+            verdict="approve",
+            sessions_root=self.sessions,
+        )
+        store = stored(self.db, [(TRACKER, NUMBER, "open")])
+        self.addCleanup(store.close)
+        with mock.patch.dict(os.environ, {"KORAPY_SESSIONS": self.sessions}):
+            read = drive.production_review_reader(registered(self.root), git=dead_git)
+            reviews = drive.review_records_for(store.items(), read=read, err=io.StringIO())
+        self.assertEqual(reviews, {})
+        gated = gate_candidate(self.candidate(), reviews=reviews)
+        self.assertNotIn("merge-ready", gated.reason)
+
 
 class ProductionReviewReaderTest(unittest.TestCase):
     def setUp(self):
@@ -237,6 +257,18 @@ class ProductionReviewReaderTest(unittest.TestCase):
         self.assertIsNotNone(record)
         assert record is not None
         self.assertEqual(record["verdict"], "approve")
+
+    def test_the_production_reader_ignores_an_unproven_record(self):
+        reviewrecord.write_record(
+            SHORT,
+            NUMBER,
+            COMMIT,
+            reviewer="reviewer-9",
+            author="worker-1",
+            verdict="approve",
+            sessions_root=self.sessions,
+        )
+        self.assertIsNone(self.read(TRACKER, NUMBER))
 
     def test_the_production_reader_names_an_unresolvable_key(self):
         with self.assertRaises(ValueError) as caught:
@@ -349,6 +381,7 @@ class ShowCliKeyTest(unittest.TestCase):
             reviewer="reviewer-1",
             author="worker-1",
             verdict="approve",
+            session=prove_reviewer(SHORT, 1, "reviewer-1", self.sessions),
             sessions_root=self.sessions,
         )
         here = os.getcwd()
@@ -426,6 +459,7 @@ class MergeCliKeyTest(unittest.TestCase):
             reviewer="reviewer-1",
             author="worker-1",
             verdict="approve",
+            session=prove_reviewer(SHORT, 1, "reviewer-1", self.sessions),
             sessions_root=self.sessions,
         )
         here = os.getcwd()
@@ -707,6 +741,7 @@ class MergeMethodKeyTest(unittest.TestCase):
             reviewer="reviewer-1",
             author="worker-1",
             verdict="approve",
+            session=prove_reviewer(SHORT, 1, "reviewer-1", self.sessions),
             sessions_root=self.sessions,
         )
         here = os.getcwd()
