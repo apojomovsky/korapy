@@ -11,6 +11,20 @@ Evidence tags, kept from the parts:
 - **INFERRED**: reasoned from the two, not run.
 - **VERIFIED**: re-checked by the lead reviewer against the cited code. A finding with no VERIFIED mark rests on its reviewer's evidence alone.
 
+### Brief coverage
+
+The ticket brief requires one section per dimension below; section 3 groups findings by band instead, so this index maps each required heading to its finding IDs. Every heading has findings; a heading with none would say "no finding".
+
+| Brief heading | Findings |
+| --- | --- |
+| Reliability and recovery | AR-8, AR-9, AR-17, AR-18, AR-19, AR-20, AR-23, AR-29, AR-32 |
+| Performance and cost | AR-4, AR-5, AR-6, AR-7, AR-17, AR-20, AR-31 |
+| Security | AR-1, AR-2, AR-3, AR-22, AR-33, AR-34, AR-35 |
+| Scalability | AR-5, AR-6, AR-7, AR-8, AR-21 |
+| Ergonomics and operability | AR-4, AR-7, AR-23, AR-24, AR-28, AR-30, AR-32, AR-33, AR-36, AR-37 |
+| Maintainability | AR-10, AR-12, AR-13, AR-25, AR-26, AR-38 |
+| Product and workflow gaps | AR-11, AR-14, AR-15, AR-16, AR-24, AR-27, AR-28, AR-29, AR-30, AR-31, AR-39 |
+
 ## 1. Executive summary
 
 **What is strong.** The core is sound and should not be touched for its own sake. Claims are short `BEGIN IMMEDIATE` store transactions with epoch fencing. The outbox is durable and idempotent. The schema is versioned and fails closed. One-shot passes under an `flock` leave nothing in memory to supervise. Destructive seams really have no default. Every subprocess takes an argv list, ticket-derived names go through strict validators, and the web UI writes text nodes only behind a strict CSP. The settings registry is tested against the docs, and the suite guard is a real defence. Runtime dependencies are zero.
@@ -481,7 +495,7 @@ Filed tickets: AR-1 #801, AR-2 #802, AR-3 #803, AR-4 #804, AR-5 #805, AR-6 #806,
 
 **D1. Review provenance and the `merge.auto` default (AR-1).**
 Options:
-1. Provenance gate and merge.auto default false (recommended)
+1. Provenance gate, merge.auto off (recommended)
 2. Provenance gate only, keep merge.auto true
 3. Default false only, no provenance gate
 4. Drive writes records itself; the CLI cannot approve
@@ -490,7 +504,7 @@ Option 1 keeps autonomous merges for any project that sets `merge.auto = true`, 
 
 **D2. What agents may do with GitHub and the host (AR-3, and the reviewer push half of C13).**
 Options:
-1. Role deny list in the gh shim, korapy verbs exempt (recommended)
+1. Shim deny list, korapy verbs exempt (recommended)
 2. Option 1 plus reviewers launched without push rights
 3. Separate uid and gh login for agents (own design)
 4. systemd sandbox for agent units (own design)
@@ -500,14 +514,14 @@ Option 1 closes the obvious bypasses in a day. Option 2 is stronger, but reviewe
 
 **D3. Opt-in dispatch (AR-11).**
 Options:
-1. Honour board.ready; init writes it for new projects (recommended)
+1. Honour board.ready; init sets it for new (recommended)
 2. Require board.ready for every project now
 3. Delete board.ready, keep opt-out
 4. Wait for the #790 triage agent to apply labels
 
 **D4. Exit codes for SQLite failures (AR-32, LATER).**
 Options:
-1. Busy as 75, full or I/O as 3, corrupt stays 4 (recommended)
+1. Busy 75, full/I/O 3, corrupt 4 (recommended)
 2. Everything stays 4, document it
 3. All SQLite operational errors as 3
 
