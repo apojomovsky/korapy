@@ -813,6 +813,35 @@ class HubHeartbeatTest(unittest.TestCase):
         self.assertIsNone(store.claim_of("app", 7))
         self.assertIn("app#7", logged)
 
+    def test_unanswered_entry_is_left_held(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        made = claimed(store, "app", 7)
+        fake_hub = FakeHub()
+        fake_hub.rows = [hub_row("app", 7, made.agent, epoch=made.epoch)]
+        with mock.patch.object(
+            fake_hub,
+            "heartbeat",
+            return_value={"membership_epoch": 0, "now": NOW, "renewals": []},
+        ):
+            hub_now, stop, logged = self.beat(store, fake_hub)
+        self.assertEqual(hub_now, NOW)
+        self.assertEqual(stop.calls, [])
+        found = store.claim_of("app", 7)
+        assert found is not None
+        self.assertEqual(found.epoch, made.epoch)
+        self.assertIn("left held", logged)
+
+    def test_unreadable_store_skips_the_beat(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        claimed(store, "app", 7)
+        fake_hub = FakeHub()
+        with mock.patch.object(store, "items", side_effect=board.StoreError("database is locked")):
+            hub_now, _, _ = self.beat(store, fake_hub)
+        self.assertIsNone(hub_now)
+        self.assertEqual(fake_hub.calls, [])
+
     def test_unreachable_hub_marks_the_mode_down(self):
         store = stored(self.db, [("app", 7, "open")])
         self.addCleanup(store.close)
