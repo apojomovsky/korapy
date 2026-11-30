@@ -46,7 +46,7 @@ def _has(signal, text):
     return _SIGNAL[signal].search(text) is not None
 
 
-#: Seconds between drive passes (`korapy-drive.timer` `*:0/5`): the one
+#: Seconds between drive passes (the `korapy-drive.timer` gap): the one
 #: source for the plan band's "next pass in N".
 PLAN_PASS_S = 300
 
@@ -352,7 +352,9 @@ def plan_projection(drive_view, now):
     anything else reads `error`, never a coerced ready list. With no starts left the list is
     empty, so the panel reads the empty state instead of naming starts
     that can never start. `next_pass_in_s` counts down from the last
-    pass on the 5-minute timer cadence. A missing drive section reads
+    pass end on the timer gap, falling back to the last pass start
+    while a pass is still running, and reading unknown while a
+    running pass already exceeds the gap. A missing drive section reads
     `unknown`; a broken one reads `error`. A wrong-typed section (or
     wrong-typed counts inside it) reads `error` too, never an empty
     ready list. Neither invents candidates: with no pass data
@@ -447,14 +449,25 @@ def plan_projection(drive_view, now):
             nxt.append(
                 {"what": "start", "ticket": None, "waits": "slot free", "count": target - len(nxt)}
             )
+    ended = drive_view.get("last_pass_end_at")
+    if isinstance(ended, bool) or not isinstance(ended, (int, float)):
+        ended = None
     last = drive_view.get("last_pass_at")
-    if isinstance(last, bool) or not isinstance(last, (int, float)):
+    base = ended if ended is not None else last
+    if isinstance(base, bool) or not isinstance(base, (int, float)):
         countdown = None
     else:
         try:
-            countdown = max(0, int(last + PLAN_PASS_S - float(now)))
+            remaining = base + PLAN_PASS_S - float(now)
         except (TypeError, ValueError, OverflowError):
             countdown = None
+        else:
+            # A pass still running past the gap has no knowable next
+            # start: the timer waits for this run to end first.
+            if ended is None and remaining < 0:
+                countdown = None
+            else:
+                countdown = max(0, int(remaining))
     return {
         "state": "ready",
         "next": nxt,
