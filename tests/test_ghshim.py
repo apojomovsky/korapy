@@ -1288,6 +1288,22 @@ class RefusalTest(unittest.TestCase):
         ["run", "rerun", "123"],
         ["pr", "review", "12", "--approve"],
         ["pr", "review", "12", "--request-changes", "--approve"],
+        ["pr", "review", "12", "--dismiss", "--body", "x"],
+        ["pr", "review", "12", "--request-changes", "--dismiss"],
+        ["auth", "login"],
+        ["auth", "logout"],
+        ["auth", "refresh", "-s", "project"],
+        ["auth", "setup-git"],
+        ["auth", "switch", "--hostname", "example.com"],
+        ["auth", "token"],
+        ["auth", "status", "--show-token"],
+        ["auth", "git-credential", "store"],
+        ["auth", "git-credential"],
+        ["ruleset", "create"],
+        ["ruleset", "update", "1"],
+        ["ruleset", "delete", "1"],
+        ["extension", "install", "owner/gh-x"],
+        ["extension", "remove", "gh-x"],
         ["issue", "edit", "12", "--add-label", "hold"],
         ["issue", "edit", "12", "--remove-label", "Needs-Decision"],
         ["issue", "edit", "12", "--add-label", "bug", "--add-label", "hold"],
@@ -1330,6 +1346,14 @@ class RefusalTest(unittest.TestCase):
         ["workflow", "view", "ci.yml"],
         ["run", "list"],
         ["auth", "status"],
+        ["auth", "status", "--hostname", "example.com"],
+        # The unit's push path: git runs `!gh auth git-credential` through
+        # the shim on HTTPS-fallback hosts, so `get` stays open while
+        # `store` (above) is refused.
+        ["auth", "git-credential", "get"],
+        ["ruleset", "view", "1"],
+        ["ruleset", "list"],
+        ["extension", "list"],
         ["api", "repos/o/r/pulls/12"],
         ["api", "repos/o/r/pulls/12", "-X", "GET"],
         ["api", "graphql", "-f", "query={ viewer { login } }"],
@@ -1357,6 +1381,20 @@ class RefusalTest(unittest.TestCase):
                 "korapy review record",
                 ghshim.refusal_for(["pr", "review", "12", "--approve"], role),
             )
+
+    def test_dismissing_reviews_and_auth_changes_name_the_operator(self):
+        for argv in (
+            ["pr", "review", "12", "--dismiss", "--body", "x"],
+            ["auth", "login"],
+            ["auth", "token"],
+            ["auth", "status", "--show-token"],
+            ["auth", "git-credential", "store"],
+            ["ruleset", "create"],
+            ["extension", "install", "owner/gh-x"],
+        ):
+            with self.subTest(argv=argv):
+                for role in self.ROLES:
+                    self.assertIn("operator", ghshim.refusal_for(argv, role))
 
     def test_allowed_verbs_pass_for_workers(self):
         for argv in self.ALLOWED:
@@ -1416,6 +1454,9 @@ class ReviewerScopeTest(unittest.TestCase):
             ["issue", "view", "12"],
             ["issue", "list"],
             ["auth", "status"],
+            # The reviewer's push path stays open on HTTPS-fallback
+            # hosts; only `store` (the refused list above) is closed.
+            ["auth", "git-credential", "get"],
             ["alias", "list"],
             ["config", "list"],
             ["api", "repos/o/r/pulls/12"],
@@ -1541,6 +1582,25 @@ class RefusalEndToEndTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 4)
         self.assertEqual(proc.stdout, b"")
         self.assertIn(b"korapy merge", proc.stderr)
+
+    def test_worker_auth_show_token_is_refused_before_gh_runs(self):
+        self._stub("#!/bin/sh\necho ran\nexit 0\n")
+        proc = self._shim("auth", "status", "--show-token", env=self._agent_env("worker"))
+        self.assertEqual(proc.returncode, 4)
+        self.assertEqual(proc.stdout, b"")
+        self.assertNotIn(b"ran", proc.stdout)
+        self.assertIn(b"operator", proc.stderr)
+        (rec,) = self._log()
+        self.assertEqual(rec["exit"], 4)
+        self.assertEqual(rec["argv"], ["auth", "status"])
+
+    def test_worker_git_credential_get_passes_through(self):
+        # The unit's push path: git's `!gh auth git-credential` helper
+        # must reach the real gh, or HTTPS-fallback pushes fail.
+        self._stub("#!/bin/sh\necho ok\nexit 0\n")
+        proc = self._shim("auth", "git-credential", "get", env=self._agent_env("worker"))
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(proc.stdout, b"ok\n")
 
     def test_library_paced_call_is_exempt_from_refusal(self):
         self._stub("#!/bin/sh\necho ok\nexit 0\n")

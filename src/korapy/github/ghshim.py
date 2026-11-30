@@ -35,8 +35,11 @@ comes from the session's role file (`launch.ROLE_FILE`), found through the
 session dir the launch exports (`launch.SESSION_ENV`). An operator shell
 has neither a session pointer nor an agent id, so it behaves as today;
 a process with an agent id but no readable session reads as the worker
-role, so unsetting the pointer never escapes the list. Every refusal
-names the korapy verb to use, or the operator when no verb performs it.
+role, so unsetting the pointer never escapes the list. The session dir
+is same-uid writable, so a reviewer can still rewrite its own role file
+and read as worker; only the separate uid (the real boundary above)
+closes that. Every refusal names the korapy verb to use, or the
+operator when no verb performs it.
 
 Alias expansion happens inside the real `gh` after the shim approves the
 call, so a bare alias name reads as an unknown first word and passes,
@@ -118,21 +121,14 @@ _REPO_DENIED = frozenset({"delete", "archive", "rename", "transfer", "edit"})
 
 #: (`first`, `second`) shapes that mutate despite costing as reads, denied
 #: for reviewers on top of the shared list. The pacing heuristic costs them
-#: as reads (checking out, branching, copying label definitions, reading
-#: the local auth state), but none is commenting or reviewing. `auth`
-#: beyond `status` changes or shows identity context, so reviewers keep
-#: `status` only.
+#: as reads (checking out, branching, copying label definitions), but none
+#: is commenting or reviewing. `auth` beyond `status` lives in the shared
+#: list instead, so every agent role keeps `status` only.
 _REVIEWER_DENIED = frozenset(
     {
         ("pr", "checkout"),
         ("issue", "develop"),
         ("label", "clone"),
-        ("auth", "login"),
-        ("auth", "logout"),
-        ("auth", "refresh"),
-        ("auth", "setup-git"),
-        ("auth", "switch"),
-        ("auth", "token"),
     }
 )
 
@@ -585,14 +581,35 @@ def refusal_for(argv, role):
 def _agent_refusal(words, role):
     """The shared deny list every agent role runs under, or None.
 
-    Merges, closes, approving reviews, destructive repository, issue,
-    release, label and secret changes, alias and config writes, workflow
-    runs, protected-label edits and direct api writes are refused. Reads
-    and the remaining writes pass; the reviewer allowlist narrows further
-    in `refusal_for`.
+    Merges, closes, approving or dismissing reviews, destructive
+    repository, ruleset, extension, issue, release, label and secret
+    changes, auth beyond `status` (plus `git-credential` past `get`),
+    alias and config writes, workflow runs, protected-label edits and
+    direct api writes are refused. Reads and the remaining writes pass;
+    the reviewer allowlist narrows further in `refusal_for`.
     """
     if len(words) >= 2:
         first, second = words[0], words[1]
+        # `auth git-credential get` stays open: it is the unit's push path
+        # (the `!gh auth git-credential` helper `pushenv` installs, which
+        # reviewers keep), and every same-uid reader finds the same token
+        # in the shared gh config, so closing `get` would break pushes
+        # without hiding the token. The uid boundary is the real fix.
+        if first == "auth":
+            if "--show-token" in words:
+                return (
+                    f"gh shim: refusing `gh auth {second}` for role {role}: no korapy "
+                    "verb shows tokens; ask the operator instead of using gh directly"
+                )
+            if second == "status" or (
+                second == "git-credential" and len(words) > 2 and words[2] == "get"
+            ):
+                return None
+            return (
+                f"gh shim: refusing `gh auth {second}` for role {role}: no korapy verb "
+                "changes auth or the credential store; ask the operator instead of "
+                "using gh directly"
+            )
         if first in ("issue", "pr") and second in ("close", "reopen"):
             return (
                 f"gh shim: refusing `gh {first} {second}` for role {role}: no korapy "
@@ -621,6 +638,12 @@ def _agent_refusal(words, role):
                 "are recorded with `korapy review record` by a separate reviewer, never "
                 "posted with gh"
             )
+        if first == "pr" and second == "review" and _has_dismiss(words):
+            return (
+                f"gh shim: refusing `gh pr review --dismiss` for role {role}: dismissing "
+                "a review is moderation; no korapy verb dismisses reviews, so ask the "
+                "operator instead of using gh directly"
+            )
         if first == "repo" and second in _REPO_DENIED:
             return (
                 f"gh shim: refusing `gh repo {second}` for role {role}: no korapy verb "
@@ -645,6 +668,16 @@ def _agent_refusal(words, role):
             return (
                 f"gh shim: refusing `gh secret {second}` for role {role}: repository "
                 "secrets are the operator's; ask the operator instead of using gh directly"
+            )
+        if first == "ruleset" and second in ("create", "update", "delete"):
+            return (
+                f"gh shim: refusing `gh ruleset {second}` for role {role}: no korapy "
+                "verb changes rulesets; ask the operator instead of using gh directly"
+            )
+        if first == "extension" and second in ("install", "remove"):
+            return (
+                f"gh shim: refusing `gh extension {second}` for role {role}: no korapy "
+                "verb manages gh extensions; ask the operator instead of using gh directly"
             )
         if first == "workflow" and second == "run":
             return (
@@ -684,6 +717,11 @@ def _agent_refusal(words, role):
 def _has_approve(words):
     """Whether argv posts an approving review (`--approve`, or `--approve=`)."""
     return any(word == "--approve" or word.startswith("--approve=") for word in words)
+
+
+def _has_dismiss(words):
+    """Whether argv dismisses a review (`--dismiss`, or `--dismiss=`)."""
+    return any(word == "--dismiss" or word.startswith("--dismiss=") for word in words)
 
 
 def _edit_labels(words):
