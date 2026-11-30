@@ -188,6 +188,7 @@ def doc_of(**overrides):
         "settings": config(),
         "usage_fn": usage,
         "resources_view": resources_view,
+        "tickets_view": [],
     }
     params.update(overrides)
     return snapshot.build(**params)
@@ -204,7 +205,7 @@ class FullDocument(unittest.TestCase):
         self.assertEqual(
             doc,
             {
-                "schema_version": 4,
+                "schema_version": 5,
                 "fleet_header": {
                     "host": HOST,
                     "now": T0,
@@ -302,6 +303,7 @@ class FullDocument(unittest.TestCase):
                     ]
                 },
                 "drive": {"error": "drive section not collected"},
+                "tickets": [],
                 "attention": {
                     "state": "unknown",
                     "needs_decision": "unknown",
@@ -378,6 +380,7 @@ class FullDocument(unittest.TestCase):
                 "resources",
                 "disk",
                 "drive",
+                "tickets",
                 "attention",
                 "plan",
             ],
@@ -410,7 +413,7 @@ class FullDocument(unittest.TestCase):
         self.assertEqual(doc["capacity"]["live"], 0)
         self.assertEqual(doc["capacity"]["by_project"], {})
 
-    def test_schema_four_carries_the_host_facts(self):
+    def test_schema_five_carries_the_host_facts(self):
         made = snapshot.resources_section(
             view((entry("a1"), "live")),
             HOST,
@@ -434,7 +437,7 @@ class FullDocument(unittest.TestCase):
             resources_view=made,
             drive_view={"last_exit": 0},
         )
-        self.assertEqual(doc["schema_version"], 4)
+        self.assertEqual(doc["schema_version"], 5)
         self.assertEqual(
             doc["resources"]["pressure"],
             {
@@ -1277,11 +1280,12 @@ class CliExits(unittest.TestCase):
                 "resources",
                 "disk",
                 "drive",
+                "tickets",
                 "attention",
                 "plan",
             ],
         )
-        self.assertEqual(doc["schema_version"], 4)
+        self.assertEqual(doc["schema_version"], 5)
         self.assertEqual(len(doc["agents"]), 1)
         self.assertEqual(doc["drive"], {"last_exit": 0})
         self.assertEqual(doc["resources"]["schema_version"], 1)

@@ -35,11 +35,14 @@ touched by a read (section 6).
 ## 1. What the API serves, and what it does not
 
 The single source of truth is the `korapy snapshot --json` document
-(schema version 4 today): `schema_version`, `fleet_header` (host, now,
+(schema version 5 today): `schema_version`, `fleet_header` (host, now,
 `tz_offset_s` and `now_iso` carrying the machine's local offset,
 live/stale/finished counts), `agents` rows (id, project, repo, number,
 runtime, role, profile, model, state, the panel facts `derived`,
-`idle_s` and `doing`, started_at, last_seen, note),
+`idle_s` and `doing`, started_at, last_seen, note), `tickets` rows
+(repo, number, title, project, pipeline `stage`, `round`, open
+`blocked_by` refs, linked `pull`, `since`, the drive's latest `wait`,
+board `board_status` with `board_matches`),
 `quota` (per
 provider state, windows, read_at, stale, mark, reader, error, plus the
 honest-panel facts `source`, `read_failed` and `error_trimmed`),
@@ -131,6 +134,36 @@ the snapshot only summarizes:
   authoritative degraded-state channel; `/v1/health` is only a
   roll-up of those same errors for polling dashboards, never a second
   verdict.
+
+### The tickets section
+
+One row per open ticket (plus tickets closed today) per project,
+sorted by `(project, repo, number)`. The `stage` is one of `queued`,
+`blocked`, `working`, `in review`, `fixing`, `shipping` or `merged`,
+decided by the one pure function in `tickets` from stored evidence
+only: the board row state, its stored `blocked_by` refs resolved
+against the stored ticket states, the store claim, the open or merged
+linked pull (relinked offline from the stored pull-request rows),
+the ticket's local review records, and the board's Status column.
+No GitHub call feeds it: the board store and the session records are
+the whole input. `round` counts the ticket's attempt: 0 before any
+work, else 1 plus the fix rounds the reviews asked for. `pull` is
+the open linked pull number (else the merged one, else null).
+`since` is epoch seconds of the newest evidence behind the stage
+(the claim start, the pull update, the review time, the close, or
+the last sync read), null when unknown. `wait` is the drive's latest
+recorded wait reason for the ticket, null when the last pass named
+none. `board_status` carries the board's Status text (null when the
+project maps none) and `board_matches` is false exactly when that
+text says something the evidence does not: a review column with no
+open pull, a done column with no merge or close, a claimed column
+with no claim or pull, or an available column beside a claim or an
+open pull. Unrecognized wording never accuses: it reads true. A
+ticket whose board Status disagrees keeps its evidence stage, so
+the drift shows instead of silently winning. The section errors
+(degrading the server, like `drive`) when the store cannot be read;
+a missing store file reads as no tickets, and merged tickets older
+than today live only in the log.
 
 What is NOT served in v1:
 
