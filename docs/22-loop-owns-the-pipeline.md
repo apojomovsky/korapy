@@ -73,8 +73,10 @@ PROPOSED: one pure function over plain data, for example
 existing pure cores (`classify_stuck`, `needs_reprompt`,
 `severity_rank`). Events are derived once per pass from reads the
 pass already makes: claim liveness, the review-record grade against
-`drive.fix_round_threshold`, the linked-pull checks state, and the
-hold labels. Actions are a closed set the pass already performs:
+`drive.fix_round_threshold`, the linked-pull checks state, the
+hold labels, and decision clearance (a decision-store entry
+recorded plus the `needs-decision` label gone, both read by the
+existing decision check). Actions are a closed set the pass already performs:
 `none`, `request_review`, `request_fix_round`, `request_merge`,
 `release`, `flag_stuck`, `flag_stalled`. The pass derives events,
 calls `advance` per row, and executes the actions through the
@@ -90,15 +92,15 @@ and the reset cannot interleave.
 The transition table (rows: stage, columns: event, cells: next
 stage / action):
 
-| Stage | worker finished | record block | record approve | checks red | checks green | merged / closed | budget spent / limit fired |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| `working` | `in_review` / request_review | - | - | - | - | `done` / release | - |
-| `in_review` | - | `sent_back` / request_fix_round | `verdict_ready` / none | - | - | `done` / release | - |
-| `sent_back` | `in_review` / request_review | `sent_back` / request_fix_round | `verdict_ready` / none | - | - | `done` / release | `stuck` / flag_stuck |
-| `verdict_ready` | - | `sent_back` / request_fix_round | - | `sent_back` / request_fix_round | `merging` / request_merge | `done` / release | - |
-| `merging` | - | - | - | `verdict_ready` / none | `merging` / request_merge | `done` / release | - |
-| `stuck` | - | - | - | - | - | `done` / release | - |
-| `needs_design` | design recorded: `working` once the decision clears | - | - | - | - | `done` / release | - |
+| Stage | worker finished | record block | record approve | checks red | checks green | merged / closed | budget spent / limit fired | decision cleared |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `working` | `in_review` / request_review | - | - | - | - | `done` / release | - | - |
+| `in_review` | - | `sent_back` / request_fix_round | `verdict_ready` / none | - | - | `done` / release | - | - |
+| `sent_back` | `in_review` / request_review | `sent_back` / request_fix_round | `verdict_ready` / none | - | - | `done` / release | `stuck` / flag_stuck | - |
+| `verdict_ready` | - | `sent_back` / request_fix_round | - | `sent_back` / request_fix_round | `merging` / request_merge | `done` / release | - | - |
+| `merging` | - | - | - | `verdict_ready` / none | `merging` / request_merge | `done` / release | - | - |
+| `stuck` | - | - | - | - | - | `done` / release | - | `sent_back` / request_fix_round |
+| `needs_design` | design recorded, `needs_design` / none (decision requested) | - | - | - | - | `done` / release | - | `working` / none |
 
 A dash means the event cannot arrive in that stage; `advance`
 raises rather than guessing, so an impossible event is visible
@@ -166,10 +168,11 @@ the set's single owning reader. Precedence: the filed-set decides;
 the head-SHA line in the body is audit and the rebuild source, never
 a second vote. On disagreement outside a rebuild the set wins and
 the pass logs. A lost file fails closed toward one duplicate at
-most: on a missing file the pass lists the open lows tickets once
-per repository (one paged tracker call), parses the head-SHA lines
-from their bodies to repopulate the set, and only then resumes
-filing. A retry against the same head never re-files.
+most: on a missing file the pass pages through the full open-lows
+listing per repository (following the tracker's paging until no
+next page remains, however many calls that takes), parses the
+head-SHA lines from their bodies to repopulate the set, and only
+then resumes filing. A retry against the same head never re-files.
 
 A fix-round limit and a stalled-stage alert. PROPOSED: one setting
 `drive.max_fix_rounds` (default 3), resolved in one place like
@@ -208,8 +211,13 @@ releases the claim.
 A human override looks like a label. `hold` keeps the stage and
 blocks every action (existing hold semantics: skips, resume
 refuses). `needs-decision` likewise blocks the pass and routes to
-the existing decision flow (`decision.py`: a decision entry plus
-label removal clears it, and the stage advances on the next pass).
+the existing decision flow (`decision.py`): a decision entry plus
+label removal is derived as `decision_cleared` on the next pass,
+which moves `stuck` back to `sent_back` (the pass re-derives the
+resume payload from the record and checks when it executes the
+fix round; the launch path still enforces the restart budget) and
+`needs_design` to `working`. Until the decision clears the stage
+is kept.
 `priority:urgent` stays the maintainers' alone and is never set by
 the loop.
 
@@ -273,6 +281,15 @@ public-interface addition in this design. Lows filing (section 2)
 and splits share the idempotency rule under the section 2
 precedence: the local applied-set decides, the marker line in the
 body is audit and rebuild, so a retry files nothing twice.
+PROPOSED: the splits applied-set is a sibling file beside the
+lows set (for example `drive-splits-filed.json` under the state
+dir, resolved through `paths`, one fact one place), keyed by
+(tracker repo, source issue number, split ordinal); a created
+split carries a marker line naming its source issue and ordinal.
+Precedence and rebuild match section 2: the splits set decides,
+the marker line is audit and the rebuild source (page the full
+listing, as for lows), and on disagreement outside a rebuild the
+set wins and the pass logs.
 
 What it may decide alone: the type, priority and area from the
 project's declared vocabularies; dependency links as `Depends on`
@@ -346,8 +363,8 @@ pulls index already rides the existing per-repository listing (doc
   checks read per tracked pull per pass.
 - lows filing: zero per pass once filed (the local set
   short-circuits); one tracker issue create per review with lows,
-  plus one paged listing per repository only when the set file is
-  missing.
+  plus one full paged listing per repository only when the set
+  file is missing.
 - fix-round limit and stalled alert: zero; the `needs-decision`
   write rides the existing outbox batch, and the alert is journal
   plus snapshot only.
@@ -363,8 +380,10 @@ pulls index already rides the existing per-repository listing (doc
 1. Stage model: the `pipeline_stage`, `pipeline_updated_at` and
    `fix_rounds` store fields, the pure `advance` over plain data
    with the section 1 table, and the impossible-event refusal.
-   Tests with plain data: every table cell, the refusal branch,
-   and a hold-keeps-stage case. No new GitHub calls.
+   Tests with plain data: every table cell (including
+   `decision_cleared` from `stuck` to `sent_back` and from
+   `needs_design` to `working`), the refusal branch, and a
+   hold-keeps-stage case. No new GitHub calls.
 2. Send-back resumes: the findings renderer beside
    `review_record_command`, the resume message carrying verdict
    plus findings, and the atomic `fix_rounds` reset-then-increment
@@ -379,12 +398,12 @@ pulls index already rides the existing per-repository listing (doc
 3. Lows filing: the head-keyed filed set in the state dir, the
    once-per-review filing continuing the "review lows" shape, the
    section 2 precedence (the set decides, the body line is audit
-   and rebuild), and the missing-file rebuild listing that parses
-   head-SHA lines from bodies. Tests with a fake tracker: filed
-   once per head, never re-filed on retry, a set entry with no
-   body marker still skips (the set wins), rebuild after a lost
-   file costs one listing. One issue create per review with
-   lows.
+   and rebuild), and the missing-file rebuild that pages the full
+   listing and parses head-SHA lines from bodies. Tests with a
+   fake tracker: filed once per head, never re-filed on retry, a
+   set entry with no body marker still skips (the set wins), a
+   multi-page rebuild repopulates the set (one listing call per
+   page). One issue create per review with lows.
 4. Limit and alert: the `drive.max_fix_rounds` and
    `drive.stage_age_s` settings, the `stuck` move with the
    `needs-decision` outbox write, the `stalled_alert_key` field,
@@ -405,9 +424,12 @@ pulls index already rides the existing per-repository listing (doc
 6. Triage intake: the triage record shape, the per-issue triage
    launch for `needs-triage` rows, the loop-applied labels
    through the outbox, the one new `Tracker.create_issue` method
-   with its marker-line idempotency, and the `question` path to
-   `needs-decision`. Tests with fake tracker and launch seams:
-   verdict applied, splits filed once, question blocks. Label
+   with the splits applied-set (`drive-splits-filed.json`, the
+   set decides, the source-and-ordinal marker line is audit and
+   rebuild) and the `question` path to `needs-decision`. Tests
+   with fake tracker and launch seams: verdict applied, splits
+   filed once per (source issue, ordinal) with no double-file on
+   retry between create and marker write, question blocks. Label
    writes ride the outbox batch; one create per split.
 7. Design stage: the `needs_design` stage, the one design round,
    and the handoff to the existing decision flow. Tests with
