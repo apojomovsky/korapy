@@ -38,7 +38,7 @@ import contextlib
 import json
 import os
 import sqlite3
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from korapy import boardstatus
 
@@ -46,7 +46,7 @@ from korapy import paths
 
 #: Schema version stamped as ``PRAGMA user_version``. A database with a
 #: newer or unknown version fails closed instead of migrating.
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 #: The store file inside the state dir.
 DB_NAME = "board.sqlite"
@@ -165,11 +165,12 @@ def is_ticket(item) -> bool:
 
     GitHub's issues feed returns pull requests too, and the adapters
     tag them with ``kind="pr"``. The store is the one place that
-    decides: ``upsert_item`` drops any other kind (deleting a row a
-    past sync stored), and reads never return one, so every consumer
-    skips pull requests without checking kinds itself. A missing kind
-    reads as an issue, the store's default. Linked pulls are untouched:
-    they arrive through the forge, never as ticket rows.
+    decides: ``upsert_item`` stores every kind (pull-request rows feed
+    only the board poll snapshot), and ticket reads never return one,
+    so every consumer skips pull requests without checking kinds
+    itself. A missing kind reads as an issue, the store's default.
+    Linked pulls are untouched: they arrive through the forge, never
+    as ticket rows.
     """
     return getattr(item, "kind", "issue") == "issue"
 
@@ -233,6 +234,7 @@ def _migrate(conn):
             confidence TEXT NOT NULL DEFAULT 'confirmed',
             external INTEGER NOT NULL DEFAULT 0,
             extra TEXT NOT NULL DEFAULT '{}',
+            from_fork INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY(repo, number));
         CREATE TABLE IF NOT EXISTS claims(
             repo TEXT NOT NULL, number INTEGER NOT NULL,
@@ -270,6 +272,17 @@ def _migrate_2_to_3(conn):
 def _migrate_3_to_4(conn):
     """Forward a version-3 database: add the board-drift verdicts table."""
     conn.execute(_DRIFT_DDL)
+    conn.execute("PRAGMA user_version=4")
+
+
+def _migrate_4_to_5(conn):
+    """Forward a version-4 database: persist the pull-request fork flag.
+
+    A fork origin never changes, so the stored flag stays authoritative
+    once written: later passes prime the tracker's fork cache from it
+    instead of spending a ``pulls/{n}`` read per pull request.
+    """
+    conn.execute("ALTER TABLE items ADD COLUMN from_fork INTEGER NOT NULL DEFAULT 0")
     conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
 
@@ -391,9 +404,47 @@ class Store:
         return self._conn.execute(
             "SELECT repo, number, kind, title, body, state, author, labels,"
             " priority, assignees, url, tracker_updated_at, fetched_at,"
-            " confidence, external, extra FROM items WHERE repo=? AND number=?",
+            " confidence, external, extra, from_fork"
+            " FROM items WHERE repo=? AND number=?",
             (repo, number),
         ).fetchone()
+
+    def _item_from_row(self, row):
+        """One cached item from a raw items row, without coordination state.
+
+        Shared by the ticket readers (which overlay claims and queued
+        writes on top) and the poll snapshot (which needs every kind,
+        including pull requests, exactly as stored).
+        """
+        try:
+            labels = json.loads(row[7])
+            assignees = json.loads(row[9])
+            extra = json.loads(row[15])
+        except ValueError as err:
+            raise StoreError(f"unusable item {row[0]}#{row[1]}: corrupt JSON: {err}")
+        if not isinstance(labels, list) or not isinstance(assignees, list):
+            raise StoreError(f"unusable item {row[0]}#{row[1]}: labels and assignees must be lists")
+        if not isinstance(extra, dict):
+            raise StoreError(f"unusable item {row[0]}#{row[1]}: extra must be an object")
+        return Item(
+            repo=row[0],
+            number=row[1],
+            kind=row[2],
+            title=row[3],
+            body=row[4],
+            state=row[5],
+            author=row[6],
+            labels=labels,
+            priority=row[8],
+            assignees=assignees,
+            url=row[10],
+            tracker_updated_at=row[11],
+            fetched_at=row[12],
+            confidence=row[13],
+            external=bool(row[14]),
+            extra=extra,
+            from_fork=bool(row[16]),
+        )
 
     def _holder(self, repo, number):
         row = self._conn.execute(
@@ -423,8 +474,9 @@ class Store:
     def _get(self, repo, number):
         """The stored item with read-your-writes overlays, or None.
 
-        A row for a pull request reads as missing: past syncs stored
-        them, and every reader skips them until a sync drops the row.
+        A row for a pull request reads as missing: the store keeps
+        them for the board poll snapshot only, and every ticket reader
+        skips them.
         """
         row = self._row(repo, number)
         if row is None or row[2] != "issue":
@@ -432,33 +484,9 @@ class Store:
         holder = self._holder(repo, number)
         queued_agent = self._queued_value(repo, number, "agent")
         queued_status = self._queued_value(repo, number, "status")
-        try:
-            labels = json.loads(row[7])
-            assignees = json.loads(row[9])
-            extra = json.loads(row[15])
-        except ValueError as err:
-            raise StoreError(f"unusable item {repo}#{number}: corrupt JSON: {err}")
-        if not isinstance(labels, list) or not isinstance(assignees, list):
-            raise StoreError(f"unusable item {repo}#{number}: labels and assignees must be lists")
-        if not isinstance(extra, dict):
-            raise StoreError(f"unusable item {repo}#{number}: extra must be an object")
-        return Item(
-            repo=row[0],
-            number=row[1],
-            kind=row[2],
-            title=row[3],
-            body=row[4],
-            state=row[5],
-            author=row[6],
-            labels=labels,
-            priority=row[8],
-            assignees=assignees,
-            url=row[10],
-            tracker_updated_at=row[11],
-            fetched_at=row[12],
-            confidence=row[13],
-            external=bool(row[14]),
-            extra=extra,
+        found = self._item_from_row(row)
+        return replace(
+            found,
             agent=holder.agent if holder else (queued_agent or ""),
             status=queued_status or "",
         )
@@ -514,6 +542,26 @@ class Store:
         """
         rows = self._conn.execute("SELECT DISTINCT repo FROM items ORDER BY repo").fetchall()
         return [row[0] for row in rows]
+
+    def poll_snapshot(self):
+        """Every cached row as an ``Item``, issues and pull requests alike.
+
+        One bulk read, no per-row follow-ups and no coordination state:
+        the board poll reuses a row's issue facts when they already cover
+        the node's own issue time, so an unchanged card costs no per-item
+        REST call whatever repository it lives in. Ticket readers still
+        hide pull-request rows (see ``item`` and ``items``); only the
+        poll snapshot and the fork seeding read them. A corrupt row
+        raises ``StoreError`` naming the item, so the sync step falls
+        back to live reads exactly as it does for a corrupt ticket row.
+        """
+        rows = self._conn.execute(
+            "SELECT repo, number, kind, title, body, state, author, labels,"
+            " priority, assignees, url, tracker_updated_at, fetched_at,"
+            " confidence, external, extra, from_fork"
+            " FROM items ORDER BY repo ASC, number ASC"
+        ).fetchall()
+        return [self._item_from_row(row) for row in rows]
 
     def claim_of(self, repo, number):
         """The decided claim holding (``repo``, ``number``), or None.
@@ -670,17 +718,14 @@ class Store:
         drops it as overridden, and a reading that says nothing (an empty
         value, e.g. a title-only edit that left no label behind) settles
         nothing. A stale reading settles nothing either and keeps the
-        stored concepts. A reading for a pull request stores nothing: it
-        deletes a row a past sync held instead, so the next sync heals
-        stores that already hold one. The claim and the queued writes go
-        with the row: coordination state is never kept for a pull request,
-        so the mirror pass cannot write to one."""
+        stored concepts. A reading for a pull request is stored like any
+        other: only the board poll snapshot and the fork seeding read it
+        (ticket readers hide it), and its fork flag rides along because
+        a fork origin never changes. The claim and the queued writes are
+        still dropped for a pull request: coordination state is never kept
+        for one, so the mirror pass cannot write to it."""
         with _txn(self._conn):
             if not is_ticket(item):
-                self._conn.execute(
-                    "DELETE FROM items WHERE repo=? AND number=?",
-                    (item.repo, item.number),
-                )
                 self._conn.execute(
                     "DELETE FROM claims WHERE repo=? AND number=?",
                     (item.repo, item.number),
@@ -689,7 +734,6 @@ class Store:
                     "UPDATE outbox SET state=?, reason=? WHERE repo=? AND number=? AND state=?",
                     (DROPPED, "not-a-ticket", item.repo, item.number, QUEUED),
                 )
-                return
             stored = self._row(item.repo, item.number)
             external = bool(
                 (stored and stored[14]) or is_external(item.author, operators, item.from_fork)
@@ -715,8 +759,9 @@ class Store:
                 self._conn.execute(
                     "INSERT INTO items(repo, number, kind, title, body, state,"
                     " author, labels, priority, assignees, url,"
-                    " tracker_updated_at, fetched_at, confidence, external, extra)"
-                    " VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    " tracker_updated_at, fetched_at, confidence, external, extra,"
+                    " from_fork)"
+                    " VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         item.repo,
                         item.number,
@@ -734,6 +779,7 @@ class Store:
                         CONFIRMED,
                         int(external),
                         extra,
+                        int(bool(item.from_fork)),
                     ),
                 )
             else:
@@ -741,7 +787,8 @@ class Store:
                     self._conn.execute(
                         "UPDATE items SET kind=?, title=?, body=?, state=?,"
                         " author=?, labels=?, priority=?, assignees=?, url=?,"
-                        " tracker_updated_at=?, fetched_at=?, external=?, extra=?"
+                        " tracker_updated_at=?, fetched_at=?, external=?, extra=?,"
+                        " from_fork=?"
                         " WHERE repo=? AND number=?",
                         (
                             item.kind,
@@ -757,14 +804,22 @@ class Store:
                             now,
                             int(external),
                             extra,
+                            int(bool(item.from_fork)),
                             item.repo,
                             item.number,
                         ),
                     )
                 else:
                     self._conn.execute(
-                        "UPDATE items SET fetched_at=?, external=? WHERE repo=? AND number=?",
-                        (now, int(external), item.repo, item.number),
+                        "UPDATE items SET fetched_at=?, external=?, from_fork=?"
+                        " WHERE repo=? AND number=?",
+                        (
+                            now,
+                            int(external),
+                            int(bool(item.from_fork)),
+                            item.repo,
+                            item.number,
+                        ),
                     )
             for row in self._queued(item.repo, item.number):
                 _id, _, _, queued_field, queued_value, created_at, _, _, _ = row
@@ -1106,13 +1161,19 @@ def open_store(path=None):
                 _migrate_1_to_2(conn)
                 _migrate_2_to_3(conn)
                 _migrate_3_to_4(conn)
+                _migrate_4_to_5(conn)
         elif version == 2:
             with _txn(conn):
                 _migrate_2_to_3(conn)
                 _migrate_3_to_4(conn)
+                _migrate_4_to_5(conn)
         elif version == 3:
             with _txn(conn):
                 _migrate_3_to_4(conn)
+                _migrate_4_to_5(conn)
+        elif version == 4:
+            with _txn(conn):
+                _migrate_4_to_5(conn)
         elif version != SCHEMA_VERSION:
             raise StoreError(
                 f"board store {target} has schema version {version},"

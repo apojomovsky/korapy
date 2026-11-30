@@ -2272,13 +2272,22 @@ def pulls_check_needed(row, *, hold_label) -> bool:
     return is_managed_agent(holder)
 
 
-def merged_since_for(repo, numbers, claims_by_key) -> float | None:
+#: How far back the merged-pull listing ever pages, in days. The
+#: oldest live claim bounds the listing, but a claim older than this
+#: would page through history every pass: the cutoff reads as the
+#: claim start capped at this horizon behind the pass's ``now``.
+MERGED_SINCE_HORIZON_DAYS = 30
+
+
+def merged_since_for(repo, numbers, claims_by_key, *, now=None) -> float | None:
     """The oldest live claim start behind these tickets, else None. Pure.
 
     Only claimed tickets bound the closed-pull listing: a merge older
     than every live claim predates them all, so the merged-pull scope
     could never fire on it. A repo with no live claim lists no closed
-    pull requests and costs no extra call.
+    pull requests and costs no extra call. With ``now`` given, the
+    cutoff never reaches past the horizon behind the pass: history
+    older than that costs pages every pass without changing a verdict.
     """
     starts = []
     for number in numbers:
@@ -2287,10 +2296,15 @@ def merged_since_for(repo, numbers, claims_by_key) -> float | None:
         claimed_at = claims_by_key.get((repo, number))
         if isinstance(claimed_at, (int, float)) and not isinstance(claimed_at, bool):
             starts.append(claimed_at)
-    return min(starts) if starts else None
+    if not starts:
+        return None
+    oldest = min(starts)
+    if now is None:
+        return oldest
+    return max(oldest, now - MERGED_SINCE_HORIZON_DAYS * 86400)
 
 
-def linked_pulls_map(keys, index_for, *, max_calls, errors=None, claims_by_key=None):
+def linked_pulls_map(keys, index_for, *, max_calls, errors=None, claims_by_key=None, now=None):
     """{(repo, number): linked pulls} for these tickets, one listing per repo.
 
     The pass's one linked-pull source: the row builders (eligibility
@@ -2298,7 +2312,8 @@ def linked_pulls_map(keys, index_for, *, max_calls, errors=None, claims_by_key=N
     the same pulls with no second lookup. Each repo lists its open
     pull requests plus its merged pull requests updated since the
     oldest live claim behind its tickets (`merged_since_for`, None
-    when nothing is claimed) once, and every ticket looks itself up
+    when nothing is claimed, capped at the horizon behind `now`) once,
+    and every ticket looks itself up
     in that listing; a ticket in no listing reads as carrying no
     pulls. An unreadable repo maps its tickets to None, and readers
     fail those tickets closed; a ticket the listing reads as empty
@@ -2331,7 +2346,7 @@ def linked_pulls_map(keys, index_for, *, max_calls, errors=None, claims_by_key=N
             by_issue, used, complete = index_for(
                 repo,
                 remaining,
-                merged_since=merged_since_for(repo, by_repo[repo], claims_by_key),
+                merged_since=merged_since_for(repo, by_repo[repo], claims_by_key, now=now),
             )
         except Exception as exc:
             refuse(str(exc) or type(exc).__name__)
@@ -2944,6 +2959,7 @@ def _gate_all(
                 max_calls=pulls_max_calls,
                 errors=pull_errors,
                 claims_by_key=claims_by_key,
+                now=now,
             )
             if pulls_limited:
                 unchecked = sum(1 for key in fetch_keys if pulls_by_key.get(key) is None)

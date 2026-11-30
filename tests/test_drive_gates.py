@@ -1196,6 +1196,40 @@ class MergedSinceTest(unittest.TestCase):
         drive.linked_pulls_map([("app", 7)], self.listing(seen), max_calls=20)
         self.assertEqual(seen, {"app": None})
 
+    def test_a_claim_older_than_the_horizon_is_capped(self):
+        seen: dict = {}
+        now = 9_000_000.0
+        drive.linked_pulls_map(
+            [("app", 7)],
+            self.listing(seen),
+            max_calls=20,
+            claims_by_key={("app", 7): now - 60 * 86400},
+            now=now,
+        )
+        self.assertEqual(seen, {"app": now - drive.MERGED_SINCE_HORIZON_DAYS * 86400})
+
+    def test_a_recent_claim_keeps_its_own_cutoff(self):
+        seen: dict = {}
+        now = 9_000_000.0
+        drive.linked_pulls_map(
+            [("app", 7)],
+            self.listing(seen),
+            max_calls=20,
+            claims_by_key={("app", 7): now - 86400},
+            now=now,
+        )
+        self.assertEqual(seen, {"app": now - 86400})
+
+    def test_no_now_leaves_an_old_claim_uncapped(self):
+        seen: dict = {}
+        drive.linked_pulls_map(
+            [("app", 7)],
+            self.listing(seen),
+            max_calls=20,
+            claims_by_key={("app", 7): 2000.0},
+        )
+        self.assertEqual(seen, {"app": 2000.0})
+
 
 class PullsCheckNeededTest(unittest.TestCase):
     """Only tickets a check could still start trigger a listing."""

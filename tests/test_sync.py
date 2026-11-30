@@ -135,7 +135,8 @@ class ExternalTest(StoreCase):
 
     def test_fork_pr_is_no_ticket_row_for_operator_author(self):
         # A pull request is never a ticket, not even hidden as an
-        # external row: the sync drops its reading instead of storing it.
+        # external row: the sync stores its reading for the poll
+        # snapshot, but no ticket row is ever visible for it.
         fake = FakeTracker(
             [reading(number=9, kind="pr", author="alice", from_fork=True, updated_at=T0)]
         )
@@ -143,19 +144,23 @@ class ExternalTest(StoreCase):
         self.assertEqual(result.errors, ())
         self.assertIsNone(self.store.item(REPO, 9, now=T0)[0])
         self.assertEqual(self.store.items(repo=REPO), [])
+        snapshot = {(row.repo, row.number): row for row in self.store.poll_snapshot()}
+        self.assertTrue(snapshot[(REPO, 9)].from_fork)
 
 
 class PullRequestSyncTest(StoreCase):
-    """A pull request is never a ticket: no feed, listing, or audit
-    re-read may store one, and a store holding one selects nothing."""
+    """A pull request is a snapshot row, never a ticket: feed and resync
+    readings are stored for the poll snapshot, while ticket readers,
+    claims and the audit still select nothing for them."""
 
     def seed_legacy_pr(self, number=9):
         """One pre-fix row for a pull request, straight into the table."""
         self.store._conn.execute(
             "INSERT INTO items(repo, number, kind, title, body, state,"
             " author, labels, priority, assignees, url,"
-            " tracker_updated_at, fetched_at, confidence, external, extra)"
-            " VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " tracker_updated_at, fetched_at, confidence, external, extra,"
+            " from_fork)"
+            " VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 REPO,
                 number,
@@ -173,15 +178,18 @@ class PullRequestSyncTest(StoreCase):
                 board.CONFIRMED,
                 0,
                 "{}",
+                0,
             ),
         )
 
     def row_count(self):
         return self.store._conn.execute("SELECT COUNT(*) FROM items").fetchone()[0]
 
-    def test_feed_pr_stores_no_row_and_advances_cursor(self):
+    def test_feed_pr_stores_a_snapshot_row_and_advances_cursor(self):
         # The bug shape: open, operator-authored, same-repo, ready.
         # The loop once offered exactly this row as a fresh start.
+        # The reading is stored for the poll snapshot, but no ticket
+        # row is ever visible for it.
         fake = FakeTracker(
             [
                 reading(
@@ -199,6 +207,9 @@ class PullRequestSyncTest(StoreCase):
         self.assertEqual(result.cursor, tracker.format_cursor(T0))
         self.assertIsNone(self.store.item(REPO, 9, now=T0)[0])
         self.assertEqual(self.store.items(repo=REPO), [])
+        snapshot = {(row.repo, row.number): row for row in self.store.poll_snapshot()}
+        self.assertEqual(snapshot[(REPO, 9)].kind, "pr")
+        self.assertFalse(snapshot[(REPO, 9)].from_fork)
 
     def test_feed_issue_beside_pr_stores_only_the_issue(self):
         fake = FakeTracker(
@@ -212,7 +223,7 @@ class PullRequestSyncTest(StoreCase):
             [(row.repo, row.number) for row in self.store.items(repo=REPO)], [(REPO, 1)]
         )
 
-    def test_resync_pr_reading_stores_no_row_and_adopts_no_claim(self):
+    def test_resync_pr_reading_stores_a_snapshot_row_and_adopts_no_claim(self):
         fake = FakeTracker(
             [reading(number=9, kind="pr", author="alice", agent="alice", updated_at=T0)]
         )
@@ -221,6 +232,8 @@ class PullRequestSyncTest(StoreCase):
         self.assertEqual(result.conflicts, ())
         self.assertIsNone(self.store.item(REPO, 9, now=T0)[0])
         self.assertIsNone(self.store.claim_of(REPO, 9))
+        snapshot = {(row.repo, row.number): row for row in self.store.poll_snapshot()}
+        self.assertEqual(snapshot[(REPO, 9)].kind, "pr")
 
     def test_audit_skips_the_legacy_pr_row(self):
         # The audit enumerates visible rows only, so a legacy pull-request
@@ -243,6 +256,42 @@ class PullRequestSyncTest(StoreCase):
             [(request.repo, request.number) for request in policies.basic(rows, now=T0)],
             [(REPO, 1)],
         )
+
+
+class SeedForksSyncTest(StoreCase):
+    """The sync primes a tracker's fork cache from the stored PR rows.
+
+    A fork origin never changes, so a known pull request costs no
+    ``pulls/{n}`` read even on a cold tracker with an empty cache.
+    """
+
+    def test_sync_repo_seeds_known_forks_before_the_feed(self):
+        from tests.test_tracker import FakeRun, item_payload
+
+        from korapy.github import tracker as ghtracker
+
+        self.stored(9, kind="pr", from_fork=True, tracker_updated_at=T0 - 100)
+        gh = FakeRun()
+        gh.add(
+            f"repos/{REPO}/issues?state=all&sort=updated&direction=asc&per_page=100",
+            [
+                item_payload(
+                    9,
+                    pull_request={},
+                    updated_at=tracker.format_cursor(T0),
+                )
+            ],
+        )
+        result = sync.sync_repo(
+            self.store,
+            ghtracker.GithubTracker(gh),
+            REPO,
+            operators=["alice"],
+            now=T0,
+            cursor=None,
+        )
+        self.assertEqual(result.errors, ())
+        self.assertEqual([path for path in gh.paths() if path == f"repos/{REPO}/pulls/9"], [])
 
 
 class ResyncTest(StoreCase):
