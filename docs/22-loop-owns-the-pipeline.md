@@ -181,11 +181,10 @@ the loop.
 
 For each duty: covered already, needs a ticket, or not needed.
 
-- Board-mode handover. Needs a ticket, already open: the board-mode
-  path plans a fresh start where the issue-mode path hands a
-  finished worker to a reviewer. This design adds no second
-  handover; the loop reuses the one handover once that ticket
-  lands.
+- Board-mode handover. Covered: the board-mode path no longer
+  plans a fresh start where the issue-mode path hands a finished
+  worker to a reviewer. This design adds no second handover; the
+  loop reuses the one handover.
 - Model pinning on resume. Needs a ticket, already open: resume
   with launch-time profile and runtime options must carry the
   launch profile, or a resumed round runs on the wrong model. The
@@ -275,7 +274,7 @@ the replacement holds:
 
 | Coordinator duty today | Loop replacement | Proof to retire |
 | --- | --- | --- |
-| queue a reviewer per finished worker | reviewer handover (doc 04) plus the board-mode fix | the board-mode ticket closed, handover rows observed in `drive --plan` |
+| queue a reviewer per finished worker | reviewer handover (doc 04) in both modes | handover rows observed in `drive --plan` for issue and board rows |
 | read the verdict, send blocking findings back | section 2 send-back with findings in the resume | resumes carrying findings observed; no hand-written send-backs for one release cycle |
 | resume a worker on red CI | section 2 red-CI send-back with check names | red-CI resumes observed with named checks |
 | file the lows | section 2 once-per-review filing with the head-keyed set | one release cycle with no hand-filed lows tickets |
