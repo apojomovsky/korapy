@@ -369,7 +369,7 @@ def build(
     `settings` is a plain dict of the `admission.*` and
     `registry.count_toward_cap` values, or the exception reading it
     raised. `usage_fn(path)` reports `(total, used, free)` and defaults
-    to `shutil.disk_usage`. `drive_view` is the dict `drive.drive_status`
+    to `shutil.disk_usage`. `drive_view` is the dict `drivestate.drive_status`
     returns, or the exception reading it raised; None reads as a section
     error, since nothing collected it. `resources_view` is the dict
     `resources_section` returns, or the exception reading it raised;
@@ -693,7 +693,7 @@ def collect_kwargs() -> dict:
         admission,
         coordevents,
         doctorrecord,
-        drive,
+        drivestate,
         freeze,
         projects,
         quota_ledger,
@@ -729,14 +729,14 @@ def collect_kwargs() -> dict:
     except Exception as exc:  # noqa: BLE001 - one broken reader must not break the rest
         quota_view = exc
     try:
-        drive_view = drive.drive_status(
+        drive_view = drivestate.drive_status(
             now=now,
             max_starts=resolved["drive.max_starts_per_day"],
-            journal_path=drive.journal_path(),
-            pause_path=drive.pause_path(),
+            journal_path=drivestate.journal_path(),
+            pause_path=drivestate.pause_path(),
             freeze_path=freeze.freeze_path(),
-            day_path=drive.day_path(),
-            lock_path=drive.lock_path(),
+            day_path=drivestate.day_path(),
+            lock_path=drivestate.lock_path(),
         )
     except Exception as exc:  # noqa: BLE001 - one broken reader must not break the rest
         drive_view = exc
