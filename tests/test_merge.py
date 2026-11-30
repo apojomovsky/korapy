@@ -401,6 +401,23 @@ class CoreTest(MergeCase):
         self.assertIn("inherited from", self.row(result, "review").detail)
         self.assertTrue(result.merged)
 
+    def test_inherited_self_review_refuses(self):
+        self.write_self_review(self.head)
+        self.git("checkout", "-q", "master")
+        self.write("master.txt", "master\n")
+        self.commit("master work")
+        master = self.rev("master")
+        self.git("checkout", "-q", "feat/1-x")
+        self.git("merge", "-q", "--no-ff", "-m", "merge up", "master")
+        head = self.rev("HEAD")
+        fake = self.fake(base_sha=master, head_sha=head)
+        result = self.do_merge(fake, head_sha=head)
+        self.assertEqual(result.exit_code, 1)
+        self.assertEqual(self.row(result, "review").status, "fail")
+        self.assertIn("self-review", self.row(result, "review").detail)
+        self.assertFalse(result.merged)
+        self.assertEqual([call for call in fake.calls if call[0] == "merge"], [])
+
     def test_pending_and_failing_checks_refuse(self):
         for state, status in (("pending", "pending"), ("failing", "fail")):
             with self.subTest(state=state):
