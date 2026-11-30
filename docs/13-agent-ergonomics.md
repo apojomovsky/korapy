@@ -645,9 +645,11 @@ Only the GitHub adapter implements it (a `gh api` merge call
 against the pinned head, verified as in section 7.2). Everything
 else takes a `Forge`, per the rule that nothing outside the two
 adapters calls `gh`. Coordinators calling `gh pr merge` directly
-today migrate to `korapy merge`; the direct call keeps working,
-since the state stays open, but it loses serialization and the
-recorded verdict.
+today migrate to `korapy merge`; from an operator shell the direct
+call keeps working, but it loses serialization and the recorded
+verdict. From inside an agent session the shim refuses it (exit 4,
+naming `korapy merge`), along with the other destructive verbs
+listed in `github/ghshim.py`.
 
 ## 9. Core versus project
 

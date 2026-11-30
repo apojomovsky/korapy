@@ -565,18 +565,14 @@ def _env(adapter, session, unit, extra=None):
     return env
 
 
-def _push_extra(tgt, *, git, ssh_probe=None, gh_login=None, role=None):
+def _push_extra(tgt, *, git, ssh_probe=None, gh_login=None):
     """The unit's extra push environment for the target's clone.
 
     The one resolver (`pushenv.launch_env`) decides from the clone's
     origin URL: the HTTPS fallback entries when SSH cannot work, {}
     otherwise. A clone nothing can push raises LaunchError (exit 4)
-    naming both fixes, before the launch makes anything. Reviewers get
-    no push environment: their findings go back through the resumed
-    worker session, never through the reviewer pushing to the branch.
+    naming both fixes, before the launch makes anything.
     """
-    if role == "reviewer":
-        return {}
     try:
         return pushenv.launch_env(tgt.clone, git=git, ssh_probe=ssh_probe, gh_login=gh_login)
     except pushenv.PushRefused as err:
@@ -967,7 +963,7 @@ def launch(
     # How this launch pushes is decided before the first lock: a clone
     # nothing can push refuses here (exit 4), before any worktree, unit
     # or registry entry exists for it.
-    push_extra = _push_extra(tgt, git=git, ssh_probe=ssh_probe, gh_login=gh_login, role=role)
+    push_extra = _push_extra(tgt, git=git, ssh_probe=ssh_probe, gh_login=gh_login)
     _close_previous(tgt, number, list_fn, now_fn=now_fn)
 
     with units.spawn_lock():
@@ -1334,7 +1330,7 @@ def resume(
     _close_previous(tgt, number, list_fn, now_fn=now_fn)
     # Decided like at launch, before the first lock: a clone nothing
     # can push refuses here (exit 4), before any worktree or unit exists.
-    push_extra = _push_extra(tgt, git=git, ssh_probe=ssh_probe, gh_login=gh_login, role=role)
+    push_extra = _push_extra(tgt, git=git, ssh_probe=ssh_probe, gh_login=gh_login)
 
     with units.spawn_lock():
         admit(

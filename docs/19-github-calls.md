@@ -122,7 +122,12 @@ around theirs, so an in-process caller (the drive pass, `korapy
 merge`) waits the same way a script does. The shim keeps pacing
 agent calls as today and never waits until reset: it still naps
 through `acquire`, but its best-effort contract
-(a broken bucket must never break `gh`) is unchanged.
+(a broken bucket must never break `gh`) is unchanged. Beside
+pacing, the shim refuses destructive verbs for agent roles by the
+session's role file (merges, closes, repository and label changes,
+direct api writes; reviewers narrow further to comment and review),
+exit 4 naming the korapy verb to use; korapy's own paced verbs stay
+exempt and operator shells without a session keep today's behaviour.
 
 ## 2. Verbs for what the scripts do
 

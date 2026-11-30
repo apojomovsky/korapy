@@ -33,8 +33,19 @@ its own login is the real boundary and needs its own design.
 Besides pacing, the shim enforces a per-role deny list. The agent's role
 comes from the session's role file (`launch.ROLE_FILE`), found through the
 session dir the launch exports (`launch.SESSION_ENV`). An operator shell
-has no session pointer, so it behaves as today. Every refusal names the
-korapy verb to use, or the operator when no verb performs it.
+has neither a session pointer nor an agent id, so it behaves as today;
+a process with an agent id but no readable session reads as the worker
+role, so unsetting the pointer never escapes the list. Every refusal
+names the korapy verb to use, or the operator when no verb performs it.
+
+Alias expansion happens inside the real `gh` after the shim approves the
+call, so a bare alias name reads as an unknown first word and passes,
+and a pre-existing alias can run a denied verb under that name. Units
+share the home directory, so an alias written earlier (by any role, or
+by the operator) persists for later calls. The shim refuses `alias`
+writes that would install new ones, but it cannot see through names it
+never resolves; the separate home directory is part of the uid boundary
+above.
 
 The stderr scan runs on every exit code, so a stderr warning that mentions a
 rate limit can still start a cooldown. That false positive is accepted.
@@ -79,8 +90,8 @@ TAIL_BYTES = 64 * 1024
 
 #: Environment entry naming the agent's session dir, exported by the launch.
 #: `launch.SESSION_ENV` is the writer; this module only reads. The copies
-#: agree by test. An operator shell has none, so the shim cannot tell an
-#: agent from today.
+#: agree by test. An operator shell has none and no agent id; a process
+#: with an agent id but no session reads as the worker role.
 SESSION_ENV = "KORAPY_AGENT_SESSION"
 #: The session file holding the launch's prompt role. `launch.ROLE_FILE`
 #: is the writer; this module only reads. The copies agree by test.
@@ -95,10 +106,11 @@ DEFAULT_ROLE = "worker"
 #: Exit code of a refused call: a usage error, like the depth refusal.
 REFUSED_EXIT = 4
 
-#: Labels the loop manages and agents never change: the hold label
-#: (`policies.HOLD_LABELS`), the decision label (`tracker.NEEDS_DECISION`)
-#: and the eligibility default (`board.ready`). The copies agree by test.
-PROTECTED_LABELS = frozenset({"hold", "needs-decision", "ready"})
+#: Labels the loop manages and agents never change: the hold labels
+#: (`policies.HOLD_LABELS`: hold, needs-decision, needs-hardware,
+#: needs-triage) and the eligibility default (`board.ready`, the label
+#: that makes an issue eligible). The copies agree by test.
+PROTECTED_LABELS = frozenset({"hold", "needs-decision", "needs-hardware", "needs-triage", "ready"})
 _PROTECTED_FOLDED = frozenset(name.casefold() for name in PROTECTED_LABELS)
 
 #: `repo` subcommands agents never run: destructive repository changes.
@@ -106,9 +118,23 @@ _REPO_DENIED = frozenset({"delete", "archive", "rename", "transfer", "edit"})
 
 #: (`first`, `second`) shapes that mutate despite costing as reads, denied
 #: for reviewers on top of the shared list. The pacing heuristic costs them
-#: as reads (checking out, branching, copying label definitions), but none
-#: is commenting or reviewing.
-_REVIEWER_DENIED = frozenset({("pr", "checkout"), ("issue", "develop"), ("label", "clone")})
+#: as reads (checking out, branching, copying label definitions, reading
+#: the local auth state), but none is commenting or reviewing. `auth`
+#: beyond `status` changes or shows identity context, so reviewers keep
+#: `status` only.
+_REVIEWER_DENIED = frozenset(
+    {
+        ("pr", "checkout"),
+        ("issue", "develop"),
+        ("label", "clone"),
+        ("auth", "login"),
+        ("auth", "logout"),
+        ("auth", "refresh"),
+        ("auth", "setup-git"),
+        ("auth", "switch"),
+        ("auth", "token"),
+    }
+)
 
 #: Non-GET `gh api` endpoint shapes agents may still write, as
 #: `(method, path-substring)` pairs matched case-sensitively. Empty: agent
@@ -510,13 +536,17 @@ def _is_local(first, rest):
 def role_of(env=None):
     """The agent role for this process, from the session's role file.
 
-    None for an operator shell (no `SESSION_ENV`), which keeps today's
-    behaviour. A session without a readable known role reads as the
-    worker role, so every agent lands under the deny list below.
+    None for an operator shell (no `SESSION_ENV` and no agent id), which
+    keeps today's behaviour. A process with an agent id but no session
+    reads as the worker role, so dropping the pointer never escapes the
+    list below. A session without a readable known role reads as the
+    worker role too, so every agent lands under the deny list.
     """
     source = os.environ if env is None else env
     session = (source.get(SESSION_ENV) or "").strip()
     if not session:
+        if (source.get(AGENT_ID_ENV) or "").strip():
+            return DEFAULT_ROLE
         return None
     try:
         with open(os.path.join(session, ROLE_FILE), encoding="utf-8") as handle:
@@ -555,13 +585,31 @@ def refusal_for(argv, role):
 def _agent_refusal(words, role):
     """The shared deny list every agent role runs under, or None.
 
-    Merges, approving reviews, destructive repository, issue, release,
-    label and secret changes, workflow runs, protected-label edits and
-    direct api writes are refused. Reads and the remaining writes pass;
-    the reviewer allowlist narrows further in `refusal_for`.
+    Merges, closes, approving reviews, destructive repository, issue,
+    release, label and secret changes, alias and config writes, workflow
+    runs, protected-label edits and direct api writes are refused. Reads
+    and the remaining writes pass; the reviewer allowlist narrows further
+    in `refusal_for`.
     """
     if len(words) >= 2:
         first, second = words[0], words[1]
+        if first in ("issue", "pr") and second in ("close", "reopen"):
+            return (
+                f"gh shim: refusing `gh {first} {second}` for role {role}: no korapy "
+                "verb closes or reopens issues or pulls; ask the operator instead "
+                "of using gh directly"
+            )
+        if first == "alias" and second in ("set", "delete", "import"):
+            return (
+                f"gh shim: refusing `gh alias {second}` for role {role}: no korapy "
+                "verb manages gh aliases; ask the operator instead of using gh "
+                "directly"
+            )
+        if first == "config" and second == "set":
+            return (
+                f"gh shim: refusing `gh config set` for role {role}: no korapy verb "
+                "changes gh config; ask the operator instead of using gh directly"
+            )
         if first == "pr" and second == "merge":
             return (
                 f"gh shim: refusing `gh pr merge` for role {role}: merge through "

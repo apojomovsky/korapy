@@ -1202,9 +1202,11 @@ class GhCallsCommandTest(unittest.TestCase):
 class RoleOfTest(unittest.TestCase):
     """The shim reads the agent role from the session's role file.
 
-    No session pointer (an operator shell) reads as None and keeps
-    today's behaviour; a session without a readable known role reads
-    as the worker role, so every agent lands under the deny list.
+    Neither a session pointer nor an agent id (an operator shell) reads
+    as None and keeps today's behaviour; an agent id without a session
+    reads as the worker role, so dropping the pointer never escapes the
+    list. A session without a readable known role reads as the worker
+    role too, so every agent lands under the deny list.
     """
 
     def _env(self, root, role="worker", write=True):
@@ -1218,6 +1220,14 @@ class RoleOfTest(unittest.TestCase):
     def test_no_session_pointer_is_no_role(self):
         self.assertIsNone(ghshim.role_of({}))
         self.assertIsNone(ghshim.role_of({"KORAPY_AGENT_SESSION": "  "}))
+        self.assertIsNone(ghshim.role_of({"KORAPY_AGENT_ID": "  "}))
+
+    def test_an_agent_id_without_a_session_is_the_worker_role(self):
+        self.assertEqual(ghshim.role_of({"KORAPY_AGENT_ID": "worker-0@h"}), "worker")
+        self.assertEqual(
+            ghshim.role_of({"KORAPY_AGENT_ID": "worker-0@h", "KORAPY_AGENT_SESSION": "  "}),
+            "worker",
+        )
 
     def test_session_without_a_role_file_is_the_worker_role(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1240,10 +1250,11 @@ class RoleOfTest(unittest.TestCase):
             self.assertEqual(ghshim.role_of(env), "worker")
 
     def test_role_file_constant_matches_the_launch_writer(self):
-        from korapy import launch
+        from korapy import launch, reviewcli
 
         self.assertEqual(ghshim.ROLE_FILE, launch.ROLE_FILE)
         self.assertEqual(ghshim.SESSION_ENV, launch.SESSION_ENV)
+        self.assertEqual(reviewcli.AGENT_ID_ENV, launch.AGENT_ID_VAR)
 
 
 class RefusalTest(unittest.TestCase):
@@ -1254,6 +1265,10 @@ class RefusalTest(unittest.TestCase):
     DENIED = [
         ["pr", "merge"],
         ["pr", "merge", "--repo", "o/r", "12"],
+        ["pr", "close", "12"],
+        ["pr", "reopen", "12"],
+        ["issue", "close", "12"],
+        ["issue", "reopen", "12"],
         ["repo", "delete", "o/r"],
         ["repo", "archive", "o/r"],
         ["repo", "rename", "o/r", "new"],
@@ -1263,6 +1278,10 @@ class RefusalTest(unittest.TestCase):
         ["issue", "transfer", "12", "o/r"],
         ["release", "delete", "v1"],
         ["label", "delete", "hold"],
+        ["alias", "set", "mg", "pr merge"],
+        ["alias", "delete", "mg"],
+        ["alias", "import", "mg"],
+        ["config", "set", "editor", "vim"],
         ["secret", "set", "TOKEN"],
         ["secret", "delete", "TOKEN"],
         ["workflow", "run", "ci.yml"],
@@ -1295,7 +1314,9 @@ class RefusalTest(unittest.TestCase):
         ["issue", "view", "12"],
         ["issue", "create", "--title", "t"],
         ["issue", "comment", "12", "--body", "noted"],
-        ["issue", "close", "12"],
+        ["alias", "list"],
+        ["config", "list"],
+        ["config", "get", "editor"],
         ["issue", "edit", "12", "--add-label", "bug"],
         ["issue", "create", "--title", "t", "--label", "bug"],
         ["pr", "checkout", "12"],
@@ -1347,6 +1368,15 @@ class RefusalTest(unittest.TestCase):
             with self.subTest(argv=argv):
                 self.assertIsNone(ghshim.refusal_for(argv, None))
 
+    def test_an_allowlisted_api_write_passes(self):
+        argv = ["api", "repos/o/r/issues/12", "-X", "POST", "-f", "title=t"]
+        self.assertIsNotNone(ghshim.refusal_for(argv, "worker"))
+        with mock.patch.object(ghshim, "ALLOWED_API_WRITES", (("POST", "repos/o/r"),)):
+            self.assertIsNone(ghshim.refusal_for(argv, "worker"))
+            self.assertIsNotNone(
+                ghshim.refusal_for(["api", "repos/o/r/issues/12", "-X", "DELETE"], "worker")
+            )
+
 
 class ReviewerScopeTest(unittest.TestCase):
     """Reviewers may only comment and review; reads stay open."""
@@ -1363,6 +1393,12 @@ class ReviewerScopeTest(unittest.TestCase):
             ["pr", "checkout", "12"],
             ["issue", "develop", "12"],
             ["label", "clone", "--source", "o/r"],
+            ["auth", "login"],
+            ["auth", "logout"],
+            ["auth", "refresh"],
+            ["auth", "setup-git"],
+            ["auth", "switch"],
+            ["auth", "token"],
         ):
             with self.subTest(argv=argv):
                 message = ghshim.refusal_for(argv, "reviewer")
@@ -1380,6 +1416,8 @@ class ReviewerScopeTest(unittest.TestCase):
             ["issue", "view", "12"],
             ["issue", "list"],
             ["auth", "status"],
+            ["alias", "list"],
+            ["config", "list"],
             ["api", "repos/o/r/pulls/12"],
             ["api", "graphql", "-f", "query={ viewer { login } }"],
             ["pr", "comment", "12", "--body", "lgtm"],
@@ -1414,9 +1452,15 @@ class RoleConstantsAgreeTest(unittest.TestCase):
         # The eligibility default comes from the settings registry, so a
         # changed default fails here instead of diverging silently.
         self.assertIn(settings.REGISTRY["board.ready"].default, ghshim.PROTECTED_LABELS)
-        # The loop manages exactly these three labels, so the shim refuses
+        # Every hold label stays under the deny list: a new hold label
+        # escapes the shim unless it is protected too.
+        self.assertLessEqual(set(policies.HOLD_LABELS), set(ghshim.PROTECTED_LABELS))
+        # The loop manages exactly these labels, so the shim refuses
         # exactly them.
-        self.assertEqual(ghshim.PROTECTED_LABELS, frozenset({"hold", "needs-decision", "ready"}))
+        self.assertEqual(
+            ghshim.PROTECTED_LABELS,
+            frozenset({"hold", "needs-decision", "needs-hardware", "needs-triage", "ready"}),
+        )
 
 
 class RefusalEndToEndTest(unittest.TestCase):
@@ -1429,16 +1473,18 @@ class RefusalEndToEndTest(unittest.TestCase):
         self.bindir = os.path.join(self.tmp.name, "bin")
         os.makedirs(self.bindir)
         self.wrapper = ghshim.install_shim(self.shimdir, state=self.tmp.name)
+        # The base env models an operator shell: no agent id and no
+        # session pointer. Agent cases add both through `_agent_env`.
         self.env = dict(
             os.environ,
             PATH=os.pathsep.join([self.shimdir, self.bindir]),
             PYTHONPATH=SRC_DIR,
             KORAPY_STATE=self.tmp.name,
-            KORAPY_AGENT_ID="shim-test@h",
         )
         self.env.pop(gh.PACED_MARKER, None)
         self.env.pop(ghshim.DEPTH_ENV, None)
         self.env.pop(ghshim.SESSION_ENV, None)
+        self.env.pop("KORAPY_AGENT_ID", None)
 
     def _stub(self, body):
         path = os.path.join(self.bindir, "gh")
@@ -1463,7 +1509,7 @@ class RefusalEndToEndTest(unittest.TestCase):
         os.makedirs(session, exist_ok=True)
         with open(os.path.join(session, "role"), "w", encoding="utf-8") as handle:
             handle.write(role + "\n")
-        return dict(self.env, KORAPY_AGENT_SESSION=session)
+        return dict(self.env, KORAPY_AGENT_ID="shim-test@h", KORAPY_AGENT_SESSION=session)
 
     def test_worker_pr_merge_is_refused_before_gh_runs(self):
         self._stub("#!/bin/sh\necho ran\nexit 0\n")
@@ -1488,10 +1534,25 @@ class RefusalEndToEndTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0)
         self.assertEqual(proc.stdout, b"ok\n")
 
+    def test_agent_id_without_a_session_is_refused(self):
+        self._stub("#!/bin/sh\necho ran\nexit 0\n")
+        env = dict(self.env, KORAPY_AGENT_ID="shim-test@h")
+        proc = self._shim("pr", "merge", "12", env=env)
+        self.assertEqual(proc.returncode, 4)
+        self.assertEqual(proc.stdout, b"")
+        self.assertIn(b"korapy merge", proc.stderr)
+
     def test_library_paced_call_is_exempt_from_refusal(self):
         self._stub("#!/bin/sh\necho ok\nexit 0\n")
         env = dict(self._agent_env("worker"), **{gh.PACED_MARKER: "1"})
         proc = self._shim("pr", "merge", "12", env=env)
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(proc.stdout, b"ok\n")
+
+    def test_library_paced_comment_passes_through(self):
+        self._stub("#!/bin/sh\necho ok\nexit 0\n")
+        env = dict(self._agent_env("worker"), **{gh.PACED_MARKER: "1"})
+        proc = self._shim("issue", "comment", "12", "--body", "noted", env=env)
         self.assertEqual(proc.returncode, 0)
         self.assertEqual(proc.stdout, b"ok\n")
 

@@ -183,8 +183,9 @@ def main(argv=None):
         return USAGE
     # Library-paced callers (`gh.run(paced=True)`) already charged the bucket
     # and cooled it down on errors, and korapy's own verbs run this way from
-    # inside agent sessions. They are exempt from the role deny list below;
-    # a direct agent `gh` call never carries the marker.
+    # inside agent sessions. They are exempt from the role deny list below.
+    # The marker is forgeable by the same-uid agent (see `ghshim`): it tells
+    # korapy's verbs from direct calls only against a confused deputy.
     library_paced = ghshim.paced_marker_set()
     if not library_paced:
         refusal = ghshim.refusal_for(args, ghshim.role_of())
@@ -199,7 +200,12 @@ def main(argv=None):
                     throttled=False,
                 )
             except Exception:
-                pass
+                # The audit record is lost; the refusal stands, and the
+                # message goes out again so the failure is visible.
+                try:
+                    sys.stderr.write(refusal + "\n")
+                except OSError:
+                    pass
             return ghshim.REFUSED_EXIT
     real_gh = find_on_path("gh", shim_dir)
     if real_gh is None:
