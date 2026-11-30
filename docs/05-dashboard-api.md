@@ -190,11 +190,10 @@ never opens the stream loses nothing: polling covers every fact.
 
 Discovery: the server binds the fixed default port 8420
 (`serve.port`, one constant in `serve.py`), so the dashboard address
-is bookmarkable: `http://127.0.0.1:8420/`. Startup prints
+is bookmarkable: `http://127.0.0.1:8420/`. Startup prints one line,
 `korapy serve: dashboard at URL`, as the machine contract, with the
 real bound port (an ephemeral `--port 0` still prints the port the
-socket bound), plus the token-file line naming where the page's
-one-time token lives. `--port N` overrides `serve.port` for one run;
+socket bound). `--port N` overrides `serve.port` for one run;
 `--port 0` keeps meaning "pick a free port" and is the way to run a
 second instance or a throwaway one. A wildcard bind prints the bind
 and names the client address instead of a URL. Port 8420 is
@@ -211,36 +210,36 @@ the message.
   guard's line (`tests/suiteguard.py` refuses every non-loopback
   address): loopback is the only address the suite can exercise, and
   production should need an explicit decision to go wider.
-- Host allowlist: every request, on the dashboard shell as well as
-  the API, must carry a loopback `Host` (`127.0.0.0/8`, `::1` or
-  `localhost`, with any port) or exactly the bound address; anything
-  else, including a missing or malformed `Host`, answers `403`
-  before routing or auth. A DNS rebinding page reaches the loopback
-  socket with the attacker's `Host`, so the allowlist stops it before
-  it can read a transcript or probe the token. A wildcard bind
-  (`0.0.0.0`, `::`) cannot allowlist, since it answers on whatever
-  address the client used, and so accepts any `Host`: the token
-  below is its whole defense.
+- Host rule: on a loopback bind no token is required, so every
+  request, on the dashboard shell as well as the API, must carry a
+  loopback `Host` (`127.0.0.1`, `localhost` or `::1`, with any port);
+  anything else, including a missing or malformed `Host`, answers
+  `421` before routing or auth. A DNS rebinding page reaches the
+  loopback socket with the attacker's `Host`, so the rule stops it
+  before it can read a transcript. A remote bind keeps its token
+  rule below and skips this check; the hub enforces the same rule
+  on its own loopback binds.
 - Token: `<config_dir>/token`, resolved by one helper
   (`paths.api_token_path`, the same "one fact, one place" rule as
   every other path). The file holds one Bearer token. It is read at
   call time, compared in constant time, and never stored or logged;
   like every secret, it is never a setting (`settings.py`:
-  "Secrets are never settings"). The token is required on every
-  bind, loopback included, and every data request needs
-  `Authorization: Bearer <token>`; without it the server answers
-  `401` and logs only the fact of the rejection, never the presented
-  value. A missing token file refuses to start (exit 4, with the
-  `--new-token` hint); a token file that exists but cannot be read
-  is a configuration error instead (exit 4, section 4): failing
-  closed keeps a broken credential from reading as no credential.
+  "Secrets are never settings"). On a loopback bind no token file is
+  needed: the Host rule above is the only gate, and it answers before
+  routing or auth. On a non-loopback bind the token is
+  required and every request needs `Authorization: Bearer <token>`;
+  without it the server answers `401` and logs only the fact of the
+  rejection, never the presented value. A token file that exists but
+  cannot be read is a configuration error instead (exit 4, section 4),
+  on loopback too: failing closed keeps a broken credential from
+  reading as no credential.
   This matches the milestone 2 rule korapy already records: host
   plus Bearer token, never the network layer, is the
   authentication.
 - Token file permissions: created `0600` when `korapy serve
   --new-token` mints one (the only write the verb ever does, to its
   own file); a token file readable beyond its owner warns on stderr
-  and refuses to start (exit 4).
+  and, on a non-loopback bind, refuses to start (exit 4).
 - CORS: no `Access-Control-Allow-Origin: *` ever. Default serves
   same-origin only; `--allow-origin ORIGIN` (repeatable, exact match,
   no wildcards) adds named dashboard origins. Preflight answers only
@@ -279,9 +278,9 @@ the message.
 - Exit codes of the verb (a public interface, AGENTS.md): `0` on a
   clean shutdown after `SIGINT`/`SIGTERM`; `4` on a usage or
   configuration error (bad `--bind`/`--port`, a non-loopback bind
-  without `--allow-remote`, any bind without a readable token file,
-  a token file readable beyond its owner, a bind error other than a
-  held port such as a bad address or permission); `2` when the port cannot be bound because it is already
+  without `--allow-remote` and a token, an unreadable token file, a
+  bind error other than a held port such as a bad address or
+  permission); `2` when the port cannot be bound because it is already
   in use (`EADDRINUSE`: race lost or already running); `3` only when
   the state dir cannot be read at startup (the `snapshot.py`
   all-failed precedent). A request that finds one section unreadable
@@ -390,15 +389,16 @@ takes injected views):
   every per-row `item()` call in one listing received the same `now`
   (a fake store or clock records the values); journal pagination returns
   a continuous log across the live file boundary using canned archives.
-- Security: any bind without `--allow-remote` (remote) or a token
-  file (every bind, loopback included) refuses before listening
-  (exit 4, asserted on the parser/validator, not by binding); with
-  token required, a missing or wrong Bearer is `401` and the
-  presented value never appears in logs (asserted with a capturing
-  log handler); a foreign, missing or malformed `Host` is `403`
-  before routing or auth, on the dashboard shell as well as the API
-  (asserted with raw loopback sockets carrying a rebinding `Host`,
-  with and without a valid token); `--allow-origin` echoes only
+- Security: a non-loopback bind without `--allow-remote` or without
+  a token file refuses before listening (exit 4, asserted on the
+  parser/validator, not by binding); with a token required, a missing
+  or wrong Bearer is `401` and the presented value never appears in
+  logs (asserted with a capturing log handler, and a token-required
+  bind skips the Host check); a foreign, missing or malformed `Host`
+  on a loopback bind is `421` before routing or auth, on the
+  dashboard shell as well as the API (asserted with raw loopback
+  sockets carrying a rebinding `Host`, on GET and OPTIONS, for
+  `/v1/peek` and `/v1/snapshot`); `--allow-origin` echoes only
   configured origins, never `*`.
 - Stream: an SSE response parses as `text/event-stream`, carries ids,
   and resumes from `Last-Event-ID` with no gaps against a canned

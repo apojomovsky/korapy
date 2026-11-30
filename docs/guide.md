@@ -595,10 +595,11 @@ document the dashboard serves.
 
 `serve` runs the read-only dashboard API on loopback, default port
 8420, so `http://127.0.0.1:8420/` in a browser is the dashboard.
-Mint the API token once with `korapy serve --new-token`; every bind
-needs that token file (the page asks for it once), and a wider bind
-also needs `--allow-remote`. Requests with a foreign `Host` (such as
-a DNS rebinding page) answer 403 before routing or auth.
+A wider bind needs `--allow-remote` and a token file (mint one
+with `korapy serve --new-token`; the page asks for it once). On a
+loopback bind no token is needed, but every request must carry a
+loopback `Host`: requests with a foreign `Host` (such as a DNS
+rebinding page) answer 421 before routing or auth.
 Startup prints that URL; `--port N` overrides `serve.port` for one
 run, and `--port 0` picks a free port for a second or throwaway
 instance. A held port exits 2 with the `--port` fix in the message.

@@ -284,6 +284,66 @@ class ServerCase(unittest.TestCase):
             body = None
         return response.status, body
 
+    def raw_host_call(self, method, target, host="127.0.0.1", omit_host=False):
+        sock = socket.create_connection(("127.0.0.1", self.port), timeout=10)
+        try:
+            lines = [f"{method} {target} HTTP/1.0", "Connection: close"]
+            if not omit_host:
+                lines.append(f"Host: {host}")
+            sock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("ascii"))
+            data = b""
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+            head, _, body = data.partition(b"\r\n\r\n")
+            status = int(head.decode("latin-1").split(" ", 2)[1])
+            try:
+                payload = json.loads(body.decode("utf-8")) if body else None
+            except ValueError:
+                payload = None
+            return status, payload
+        finally:
+            sock.close()
+
+
+class LoopbackHostTest(ServerCase):
+    """The loopback Host rule on the hub: 421 for a foreign or missing Host.
+
+    A loopback hub bind answers 421 before routing or auth to any
+    request whose Host is not `127.0.0.1`, `localhost`, or `::1`,
+    while each of the three loopback spellings still serves.
+    """
+
+    def test_foreign_host_is_421_on_the_open_version(self):
+        status, payload = self.raw_host_call("GET", "/v1/version", host="attacker.example:8000")
+        self.assertEqual(status, 421)
+        self.assertEqual(payload, {"error": "misdirected"})
+
+    def test_foreign_host_is_421_before_auth(self):
+        status, payload = self.raw_host_call("GET", "/v1/hosts", host="attacker.example:8000")
+        self.assertEqual(status, 421)
+        self.assertEqual(payload, {"error": "misdirected"})
+
+    def test_missing_host_is_421(self):
+        for method in ("GET", "POST"):
+            with self.subTest(method=method):
+                status, payload = self.raw_host_call(method, "/v1/version", omit_host=True)
+                self.assertEqual(status, 421)
+                self.assertEqual(payload, {"error": "misdirected"})
+
+    def test_each_loopback_spelling_still_serves(self):
+        for host in (
+            f"127.0.0.1:{self.port}",
+            f"localhost:{self.port}",
+            f"[::1]:{self.port}",
+        ):
+            with self.subTest(host=host):
+                status, payload = self.raw_host_call("GET", "/v1/version", host=host)
+                self.assertEqual(status, 200)
+                self.assertEqual(payload["api"], hub.HUB_API)
+
 
 class ClaimRouteTest(ServerCase):
     def test_grant_returns_the_receipt_with_epoch_one(self):
