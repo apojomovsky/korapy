@@ -84,6 +84,8 @@ class FakeForge:
 
     def merge(self, repo, number, *, head_sha, method):
         self.merges.append((repo, number, head_sha, method))
+        if self.pr_error is not None:
+            raise self.pr_error
         if self.merge_error is not None:
             raise self.merge_error
         if self.pr is None:
@@ -236,17 +238,19 @@ class PrMergeTest(unittest.TestCase):
         self.assertEqual(err, "")
         self.assertEqual(lock.repos, [REPO])
         self.assertEqual(forge.merges, [(REPO, NUMBER, HEAD, "squash")])
+        self.assertEqual(forge.requested, [])
 
-    def test_an_already_merged_pr_reports_already_merged(self):
+    def test_an_already_merged_pr_reports_merged_without_a_pre_read(self):
         forge = FakeForge(make_pr(state=forge_iface.MERGED))
         lock = FakeLock()
         code, out, _ = run_pr_merge(
             REPO, NUMBER, head=HEAD, method="squash", forge=forge, locker=lock
         )
         self.assertEqual(code, 0)
-        self.assertEqual(out, f"already merged {MERGE_SHA}\n")
+        self.assertEqual(out, f"merged {MERGE_SHA}\n")
         self.assertEqual(lock.repos, [REPO])
         self.assertEqual(len(forge.merges), 1)
+        self.assertEqual(forge.requested, [])
 
     def test_a_moved_head_is_refused(self):
         forge = FakeForge(make_pr(head="d" * 40))
@@ -463,6 +467,47 @@ class CommentTest(unittest.TestCase):
         self.assertEqual(out, f"posted to {REPO}#{NUMBER}\n")
         self.assertEqual(tracker.posted, ["the decision"])
 
+    def test_a_substring_of_a_longer_line_still_posts(self):
+        tracker = FakeTracker(make_item(), comments=("not done yet",))
+        code, out, _ = run_comment(
+            REPO,
+            NUMBER,
+            body="done",
+            expect="done",
+            tracker=tracker,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(out, f"posted to {REPO}#{NUMBER}\n")
+        self.assertEqual(tracker.posted, ["done"])
+
+    def test_an_expected_line_inside_a_longer_body_posts_nothing(self):
+        tracker = FakeTracker(make_item(), comments=("notes\nthe decision\ntail",))
+        code, out, _ = run_comment(
+            REPO,
+            NUMBER,
+            body="the decision",
+            expect="the decision",
+            tracker=tracker,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(out, f"already posted to {REPO}#{NUMBER}\n")
+        self.assertEqual(tracker.posted, [])
+
+    def test_a_blank_expect_is_exit_4_and_posts_nothing(self):
+        for blank in ("", "   "):
+            tracker = FakeTracker(make_item(), comments=("hello",))
+            code, _, err = run_comment(
+                REPO,
+                NUMBER,
+                body="the decision",
+                expect=blank,
+                tracker=tracker,
+            )
+            self.assertEqual(code, 4, msg=f"expect={blank!r}")
+            self.assertIn("--expect", err)
+            self.assertEqual(tracker.posted, [])
+            self.assertEqual(tracker.calls, [])
+
     def test_a_body_file_posts_its_text(self):
         with tempfile.TemporaryDirectory(prefix="korapy-verbs-") as tmp:
             path = os.path.join(tmp, "body.md")
@@ -490,6 +535,18 @@ class CommentTest(unittest.TestCase):
         code, _, err = run_comment(REPO, NUMBER, body_file="/nonexistent/body.md", tracker=tracker)
         self.assertEqual(code, 4)
         self.assertIn("body-file", err)
+        self.assertEqual(tracker.calls, [])
+
+    def test_a_non_utf8_body_file_is_exit_4(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-verbs-") as tmp:
+            path = os.path.join(tmp, "body.md")
+            with open(path, "wb") as handle:
+                handle.write(b"\xff\xfe not text \x80")
+            tracker = FakeTracker(make_item())
+            code, _, err = run_comment(REPO, NUMBER, body_file=path, tracker=tracker)
+        self.assertEqual(code, 4)
+        self.assertIn("body-file", err)
+        self.assertEqual(tracker.posted, [])
         self.assertEqual(tracker.calls, [])
 
     def test_a_rejected_post_is_exit_1(self):

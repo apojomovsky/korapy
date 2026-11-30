@@ -22,8 +22,8 @@ request, ``pr-merge`` merges one under the per-repo merger lock,
 ``issue-labels`` reads or writes one item's labels, ``comment`` lists one
 item's comments live then posts, and ``rate-limit`` reads the quota. The
 verbs take plain ``owner/name`` spellings and build no provider URLs: only
-the adapters do. Exits follow the public table: 0 done, 1 the provider
-answered but refused (or the thing is missing, or already posted), 2 the
+the adapters do. Exits follow the public table: 0 done (including ``already posted``),
+1 the provider answered but refused (or the thing is missing), 2 the
 merger lock is held, 3 the provider is unreachable, 4 usage.
 """
 
@@ -479,11 +479,13 @@ def pr_merge(repo, number, *, head, method, forge, locker, out, err) -> int:
     ``locker`` is a required seam (no default to a real lock): production
     passes ``merge.locked``, the same per-repo lock ``korapy merge`` takes,
     so two ships racing one PR resolve to 0 plus 2, never a double merge.
-    0 merged, printing the SHA (``already merged <sha>`` when the PR is
-    settled at the pin); 1 refused or missing; 2 the lock is held; 3
-    unreachable; 4 a bad repo, head, method, or lock. The pre-read and the
-    merge both run under the lock, so the ``already merged`` message never
-    skips the adapter's own checks.
+    0 merged, printing the SHA; 1 refused or missing; 2 the lock is held; 3
+    unreachable; 4 a bad repo, head, method, or lock. The merge runs under
+    the lock, and the adapter's own merge-if-not-merged check converges a
+    retried merge, so the verb reads nothing itself. Costs what the adapter
+    costs: 3 calls for squash (pre-read, PUT, verify read), 4 for a merge
+    commit (plus the parents read); 1 for squash and 2 for a merge commit
+    when merge-if-not-merged short-circuits on the pre-read.
     """
     from korapy import trackers
 
@@ -503,19 +505,6 @@ def pr_merge(repo, number, *, head, method, forge, locker, out, err) -> int:
     try:
         with locker(repo):
             try:
-                current = forge.pull_request(repo, number)
-            except forge_iface.ForgeError as exc:
-                if trackers.github_forge.is_not_found(exc):
-                    _err(f"pr-merge: no such PR: {repo}#{number}", err)
-                    return NOTHING
-                _err(f"pr-merge: forge unreachable: {exc}", err)
-                return UNREACHABLE
-            settled = (
-                current.state == forge_iface.MERGED
-                and current.head_sha == head
-                and current.merge_sha is not None
-            )
-            try:
                 sha = forge.merge(repo, number, head_sha=head, method=method)
             except forge_iface.ForgeRefused as exc:
                 _err(f"pr-merge refused: {exc}", err)
@@ -532,7 +521,7 @@ def pr_merge(repo, number, *, head, method, forge, locker, out, err) -> int:
     except merge.MergeError as exc:
         _err(f"pr-merge: {exc}", err)
         return USAGE
-    out.write(f"{'already merged' if settled else 'merged'} {sha}\n")
+    out.write(f"merged {sha}\n")
     return OK
 
 
@@ -583,12 +572,13 @@ def comment(repo, number, *, body=None, body_file=None, expect=None, tracker, ou
     """Post ``body`` on one item, unless ``expect`` is already posted.
 
     The verb always lists the item's comments live, then posts, unless an
-    ``--expect`` line names a line the listing already holds: then it
+    ``--expect`` line matches a whole line of a listed comment: then it
     prints ``already posted`` and posts nothing, so a re-run after a
-    timeout converges instead of posting twice. 0 posted or already
-    posted; 1 refused; 3 unreachable; 4 a bad repo or body. Costs the
-    listing (usually one page) plus one post, or the listing alone when
-    the expect line hits.
+    timeout converges instead of posting twice. A substring of a longer
+    line does not match. 0 posted or already posted; 1 refused;
+    3 unreachable; 4 a bad repo, a bad body, or a blank ``--expect``.
+    Costs the listing (usually one page) plus one post, or the listing
+    alone when the expect line hits.
     """
     if not _repo_ok(repo, "comment", err):
         return USAGE
@@ -599,11 +589,14 @@ def comment(repo, number, *, body=None, body_file=None, expect=None, tracker, ou
         try:
             with open(body_file, encoding="utf-8") as handle:
                 body = handle.read()
-        except OSError as exc:
+        except (OSError, UnicodeError) as exc:
             _err(f"comment: cannot read --body-file {body_file}: {exc}", err)
             return USAGE
     if not body:
         _err("comment: refusing to post an empty body", err)
+        return USAGE
+    if expect is not None and not expect.strip():
+        _err("comment: --expect names no line when it is blank", err)
         return USAGE
     try:
         bodies = tracker.comments(repo, number)
@@ -613,7 +606,9 @@ def comment(repo, number, *, body=None, body_file=None, expect=None, tracker, ou
     except iface.TrackerError as exc:
         _err(f"comment: tracker unreachable: {exc}", err)
         return UNREACHABLE
-    if expect is not None and any(expect in existing for existing in bodies):
+    if expect is not None and any(
+        expect == line for existing in bodies for line in existing.splitlines()
+    ):
         out.write(f"already posted to {repo}#{number}\n")
         return OK
     try:
