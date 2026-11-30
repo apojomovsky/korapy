@@ -1,0 +1,373 @@
+# 22: the loop owns the pipeline
+
+Status: design, awaiting maintainer approval. No code ships with this doc.
+
+Today a coordinator does the mechanical steps around every pull
+request: queue a reviewer, read its verdict, send blocking findings
+back to the worker, resume a worker on red CI, file the low-severity
+leftovers, merge an approved green PR, and watch for stalled tickets.
+When that coordinator is away nothing moves. These steps are rules,
+not judgment, so the loop should own them for every registered
+project (issue mode and board mode), and a triage agent should own
+intake. Implementation waits for approval and follows the tickets in
+section 8.
+
+Conventions: module, function and file names quoted below were read
+from the tree at design time (`drive.py`, `reviewrecord.py`,
+`merge.py`, `mergecli.py`, `takeoff.py`, `launch.py`, `tracker.py`,
+`hold.py`, `decision.py`, `prompts/triage.md`). Behavior not yet
+implemented is marked PROPOSED; everything else describes the tree as
+it stands.
+
+## 0. Scope and non-goals
+
+PROPOSED: one stage model per ticket with one pure transition
+function (section 1), the send-back, lows, limit, alert and merge
+rules (section 2), the gap list against what the coordinator does
+today (section 3), triage-agent intake with a design stage (section
+4), cross-project filing boundaries (section 5), and the migration
+that retires the coordinator's mechanical daemon (section 6). The
+implementing tickets in section 8 carry tests and per-pass GitHub
+call counts.
+
+Non-goals: changing what a review record means or who writes it
+(doc 17 stands); a second merge gate (the loop reuses
+`merge.run_merge`); a second reviewer path (handover per doc 04
+section 3 stands); judgment calls (section 4 names what stops for a
+human); touching the coordinator lease, journal and event queue,
+which stay project-owned building blocks per `00-design.md` section
+2 item 11.
+
+This design revises two non-goals of doc 04 section 0: "merging (a
+maintainer merges)" and, for intake mechanics only, "triage policy
+(projects own it)". Policy stays project-owned (vocabularies,
+thresholds, the decision flow); the mechanical steps move into the
+loop. The implementing PRs amend doc 04 accordingly.
+
+## 1. Stage model: one field, one transition function
+
+PROPOSED: each store row carries `pipeline_stage`, a loop-owned
+field like the claim and the agent (`00-design.md` field ownership:
+korapy wins the agent fields), plus `pipeline_updated_at` (epoch
+seconds) and `fix_rounds` (resumes spent against the current review
+head). Unclaimed tickets carry no stage (null); claiming sets
+`working`.
+
+Stages, in pipeline order:
+
+| Stage | Meaning |
+| --- | --- |
+| `working` | a managed claim holds the ticket; a worker round is in flight |
+| `in_review` | worker finished; a reviewer holds the claim (handover) or is awaited |
+| `sent_back` | verdict or CI failed; a fix round was ordered (resume requested) |
+| `verdict_ready` | an approving record exists; the loop waits for green checks |
+| `merging` | checks green; the loop holds the per-repo merger lock and merges |
+| `done` | merged (or closed); terminal, claim released |
+| `stuck` | the stuck sweep voted restart and the budget is spent, or the fix-round limit fired; waits for a human |
+| `needs_design` | design-first ticket; a design round runs before any worker round |
+
+PROPOSED: one pure function over plain data, for example
+`pipeline.advance(stage, event) -> (stage, action)`, beside the
+existing pure cores (`classify_stuck`, `needs_reprompt`,
+`severity_rank`). Events are derived once per pass from reads the
+pass already makes: claim liveness, the review-record grade against
+`drive.fix_round_threshold`, the linked-pull checks state, and the
+hold labels. Actions are a closed set the pass already performs:
+`none`, `request_review`, `request_fix_round`, `request_merge`,
+`release`, `flag_stuck`, `flag_stalled`. The pass derives events,
+calls `advance` per row, and executes the actions through the
+existing seams (`launch.resume`, the reviewer handover,
+`merge.run_merge`, the outbox). No second decider: eligibility still
+only asks, the gate still refuses, and `advance` is the one place
+that moves a stage.
+
+The transition table (rows: stage, columns: event, cells: next
+stage / action):
+
+| Stage | worker finished | record block | record approve | checks red | checks green | merged / closed | budget spent / limit fired |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `working` | `in_review` / request_review | - | - | - | - | `done` / release | - |
+| `in_review` | - | `sent_back` / request_fix_round | `verdict_ready` / none | - | - | `done` / release | - |
+| `sent_back` | `in_review` / request_review | `sent_back` / request_fix_round | `verdict_ready` / none | - | - | `done` / release | `stuck` / flag_stuck |
+| `verdict_ready` | - | `sent_back` / request_fix_round | - | `sent_back` / request_fix_round | `merging` / request_merge | `done` / release | - |
+| `merging` | - | - | - | `verdict_ready` / none | `merging` / request_merge | `done` / release | - |
+| `stuck` | - | - | - | - | - | `done` / release | - |
+| `needs_design` | design recorded: `working` once the decision clears | - | - | - | - | `done` / release | - |
+
+A dash means the event cannot arrive in that stage; `advance`
+raises (the pass logs and keeps the stage) rather than guessing, so
+an impossible event is visible instead of silently absorbed. A human
+override anywhere is the `hold` label (section 2): a held row keeps
+its stage and takes no action until the label clears.
+
+## 2. Rules
+
+Every rule below reuses a loop-owned piece: the reviewer handover
+(doc 04 section 3 step 2), the review record (doc 17), the merge
+gate (`merge.run_merge` with the per-repo lock), the restart budget
+(`restart_allowed`, `RESTART_BUDGET` per ticket per sliding 24
+hours), the stuck sweep (`classify_stuck`, `handle_stuck`), the
+outbox and mirror for tracker writes, and the journal plus the
+snapshot drive section for visibility.
+
+Blocking findings go back as a resume carrying the findings. A
+`block` verdict, or any finding at or above
+`drive.fix_round_threshold`, orders exactly one fix round through
+the normal launch path (doc 04 section 3 step 3 already opens it).
+PROPOSED: the resume message carries the verdict plus the finding
+lines (severities and locations), built by one renderer beside the
+existing `prompts.review_record_command` builder, so the worker
+sees what to fix without re-reading the record. `fix_rounds`
+increments per resume against the current review head and resets
+when a new head is reviewed.
+
+A red CI goes back with the failing check names. While
+`verdict_ready`, the pass reads the linked pull's checks through
+the forge seam (the same checks read the merge gate reports). A
+failing row moves the stage to `sent_back` and the resume carries
+the failing check names, not the whole log. A `pending` checks row
+is a wait, never a fix round: the stage stays `verdict_ready` and
+the pass moves on (the one-shot pass model per doc 04 section 1;
+the next tick re-reads). No `--wait` inside the pass: the pass
+never holds the merge lock while polling.
+
+Lows are filed once per review. Findings below the threshold become
+one follow-up ticket per review, continuing the existing "review
+lows" practice, with the reviewed head SHA and the finding lines
+in the body. Dedupe key is (tracker repo, ticket number, review
+head). PROPOSED: one small state file beside the restart budget
+(for example `drive-lows-filed.json` under the state dir, resolved
+through `paths`, one fact one place) records filed keys; the pass
+checks it before filing and writes it after. A lost file fails
+closed toward one duplicate at most: on a missing file the pass
+lists the open lows tickets once per repository (one paged tracker
+call) to rebuild it. A retry against the same head never re-files.
+
+A fix-round limit and a stalled-stage alert. PROPOSED: one setting
+`drive.max_fix_rounds` (default 3), resolved in one place like
+`drive.fix_round_threshold`. Past the limit the stage moves to
+`stuck`, the loop stops resuming, and the pass applies the
+`needs-decision` label through the outbox (one batched tracker
+write) with a journal line. PROPOSED: one setting
+`drive.stage_age_s` (default 86400 seconds). A ticket sitting in a
+waiting stage (`in_review` with no record, `sent_back` with no
+fresh claim, `verdict_ready` with pending checks, `merging` with a
+refused lock) past that age gets one journal line and one row in
+the snapshot drive section per pass (`stalled`, with the stage and
+the age). No label and no comment: the alert surface is the journal
+and the snapshot, which the notifier design consumes. A stalled
+ticket still advances the moment its awaited event arrives.
+
+Merge when the review approves and CI is green. From `merging` the
+pass calls the existing `merge.run_merge` in-process with the
+loop's forge adapter (GithubForge over the paced runner, behind the
+same retry that waits out resets per doc 19 section 1), the head
+pinned to the approved review head, under the same per-repo merger
+lock `korapy merge` takes (a lost race is exit 2, recorded, never
+retried in the same pass). Merge preconditions are unchanged: the
+record check, unresolved threads, the ticket link, the test-file
+rule (section 3). A merged head moves the stage to `done` and
+releases the claim.
+
+A human override looks like a label. `hold` keeps the stage and
+blocks every action (existing hold semantics: skips, resume
+refuses). `needs-decision` likewise blocks the pass and routes to
+the existing decision flow (`decision.py`: a decision entry plus
+label removal clears it, and the stage advances on the next pass).
+`priority:urgent` stays the maintainers' alone and is never set by
+the loop.
+
+## 3. What the coordinator does today that the loop does not
+
+For each duty: covered already, needs a ticket, or not needed.
+
+- Board-mode handover. Needs a ticket, already open: the board-mode
+  path plans a fresh start where the issue-mode path hands a
+  finished worker to a reviewer. This design adds no second
+  handover; the loop reuses the one handover once that ticket
+  lands.
+- Model pinning on resume. Needs a ticket, already open: resume
+  with launch-time profile and runtime options must carry the
+  launch profile, or a resumed round runs on the wrong model. The
+  send-back resumes in section 2 depend on it.
+- Ship-time merge and push through the hooks. Covered: the merge
+  step calls the same `merge.run_merge` core `korapy merge` calls,
+  under the same lock and preconditions, so no second merge path
+  appears. Worker pushes still run the project's own hooks
+  (pre-push included); the loop never pushes a branch itself, so
+  there is nothing extra to route through hooks.
+- `Depends on` blockers. Covered: the gate already skips a ticket
+  whose stored `blocked_by` refs name an open ticket (doc 04
+  section 3 step 1), reading the already-fetched body at no new
+  cost.
+- Test-file recognition. Covered: the merge gate already requires
+  a diff touching a test file, touching only documentation, or
+  carrying the `no-tests` label (`prose.is_test_path`).
+
+## 4. A triage agent for intake
+
+Today the triage role is a prompt template
+(`prompts/triage.md`, in `prompts.ROLES`): it reads one ticket and
+proposes labels and a priority, never closing or editing. PROPOSED:
+the loop launches a triage agent for every new issue carrying the
+`needs-triage` label (which the `basic` policy already refuses, so
+untriaged issues never start work), one per issue, under the
+project's profile and ceiling like any other role.
+
+The triage agent writes a machine-readable triage record, one JSON
+file per issue beside the session leaves (the review-record
+precedent: the agent proves its verdict in a file the loop reads,
+never in prose the loop parses). PROPOSED fields: `type`,
+`priority`, `area`, `dependencies` (as written, bare and qualified
+refs), `splits` (title plus body sketch each), `design_first`
+(bool), and either the verdict or exactly one `question` it needs
+answered. The loop applies the verdict through the tracker
+interface only: labels via `add_label`/`remove_label` through the
+outbox (batched by the mirror pass), splits via one new tracker
+method (for example `Tracker.create_issue`), which is the one
+public-interface addition in this design. Lows filing (section 2)
+and splits share the idempotency rule: a marker line in the body
+plus the local applied-set, so a retry files nothing twice.
+
+What it may decide alone: the type, priority and area from the
+project's declared vocabularies; dependency links as `Depends on`
+lines; splitting one report into several tickets; marking a ticket
+design-first. What stops for a human: anything the maintainers kept
+for themselves per AGENTS.md (a public interface change, a new
+dependency, anything that spends maintainer-only approval), plus
+any `question` the agent records, which the loop turns into a
+`needs-decision` label through the outbox instead of labels.
+
+Design-first tickets get a design stage. A ticket the triage marks
+`design_first` (for example a `needs-design` label) enters
+`needs_design`, never `working`: the loop runs one design round on
+the ticket branch, and when the design is recorded the pass
+applies `needs-decision` pointing at it. The existing decision
+flow approves it (a decision entry plus label removal); only then
+does the stage advance to `working`. Designs stay human-approved;
+the loop only moves the paper.
+
+## 5. Filing across projects, and the boundaries
+
+A maintainer working in one project who finds a feature request or
+bug report against another project files an issue in that
+project's tracker. No special mode, no cross-project command: the
+tracker's own issue filing, through the paced verbs (doc 19
+section 2) once they land, so the spend stays inside the shared
+bucket.
+
+An agent never edits a repository other than its ticket's. It never
+opens a worktree, branch or pull request elsewhere, and never
+writes to another tracker. A defect an agent finds in another
+repository becomes a comment on its own ticket (or a section in its
+outcome), never a direct filing: the triage agent turns that note
+into a ticket in the right repository on the next intake pass. The
+loop itself may file across the projects it drives (it holds every
+driven tracker adapter in one pass), but agents act only inside
+their ticket's repository. External items stay read-only throughout
+(`00-design.md` field ownership; the existing `external` refusal).
+
+## 6. Migration: retiring the mechanical daemon
+
+The coordinator's daemon retires duty by duty, never by flag day.
+Each row names the loop duty that replaces it and the proof that
+the replacement holds:
+
+| Coordinator duty today | Loop replacement | Proof to retire |
+| --- | --- | --- |
+| queue a reviewer per finished worker | reviewer handover (doc 04) plus the board-mode fix | the board-mode ticket closed, handover rows observed in `drive --plan` |
+| read the verdict, send blocking findings back | section 2 send-back with findings in the resume | resumes carrying findings observed; no hand-written send-backs for one release cycle |
+| resume a worker on red CI | section 2 red-CI send-back with check names | red-CI resumes observed with named checks |
+| file the lows | section 2 once-per-review filing with the head-keyed set | one release cycle with no hand-filed lows tickets |
+| merge an approved green PR | section 2 merge step on `merge.run_merge` | merges observed under the per-repo lock; no hand merges for one release cycle |
+| watch for stalled tickets | section 2 stalled alert in journal and snapshot | stalled rows observed and consumed |
+| triage new issues | section 4 triage agent with the triage record | `needs-triage` queue drains without hand triage |
+
+The daemon retires only when every row's proof holds on a host the
+maintainer names. The lease, journal, follow-ups and event queue
+stay: they are project-owned building blocks, not mechanical
+duties.
+
+## 7. Per-pass GitHub call counts
+
+The stage derivation itself costs nothing new: claim liveness is
+store-local, the review record reads local session dirs, and the
+pulls index already rides the existing per-repository listing (doc
+04 section 2). Added costs per pass, worst case:
+
+- send-back resumes (findings or red CI): zero tracker calls; one
+  local unit resume through the existing launch seam. The red-CI
+  verdict needs the checks read it already prices: one forge
+  checks read per tracked pull per pass.
+- lows filing: zero per pass once filed (the local set
+  short-circuits); one tracker issue create per review with lows,
+  plus one paged listing per repository only when the set file is
+  missing.
+- fix-round limit and stalled alert: zero; the `needs-decision`
+  write rides the existing outbox batch, and the alert is journal
+  plus snapshot only.
+- merge step: the `pr-merge` price from doc 19 section 5 (3 calls
+  for squash, 4 for a merge commit) per merged PR, plus the lock
+  file, which is local.
+- triage intake: per untriaged issue, the existing sync rows plus
+  label writes through the outbox batch, and one issue create per
+  approved split. No per-pass polling cost once triaged.
+
+## 8. Implementation tickets, in order
+
+1. Stage model: the `pipeline_stage`, `pipeline_updated_at` and
+   `fix_rounds` store fields, the pure `advance` over plain data
+   with the section 1 table, and the impossible-event refusal.
+   Tests with plain data: every table cell, the refusal branch,
+   and a hold-keeps-stage case. No new GitHub calls.
+2. Send-back resumes: the findings renderer beside
+   `review_record_command`, the resume message carrying verdict
+   plus findings, and the `fix_rounds` increment and reset. Tests
+   with a fake `launch.resume` at the existing seam: block verdict
+   resumes once with the findings text, red CI resumes with the
+   failing check names, pending checks never resume. No new
+   GitHub calls (checks reads already priced).
+3. Lows filing: the head-keyed filed set in the state dir, the
+   once-per-review filing continuing the "review lows" shape, and
+   the missing-file rebuild listing. Tests with a fake tracker:
+   filed once per head, never re-filed on retry, rebuild after a
+   lost file costs one listing. One issue create per review with
+   lows.
+4. Limit and alert: the `drive.max_fix_rounds` and
+   `drive.stage_age_s` settings, the `stuck` move with the
+   `needs-decision` outbox write, and the journal plus snapshot
+   stalled rows. Tests with a fake clock: limit fires once, alert
+   fires past the age and clears on advance. No new GitHub
+   calls.
+5. Merge step: the in-process `merge.run_merge` call under the
+   per-repo lock with the approved head pinned, and the `done`
+   move with claim release. Tests with a fake forge: lock race
+   resolves to 2 with the stage kept, moved head refuses, green
+   merges and releases. The doc 19 `pr-merge` call price per
+   merge.
+6. Triage intake: the triage record shape, the per-issue triage
+   launch for `needs-triage` rows, the loop-applied labels
+   through the outbox, the one new `Tracker.create_issue` method
+   with its marker-line idempotency, and the `question` path to
+   `needs-decision`. Tests with fake tracker and launch seams:
+   verdict applied, splits filed once, question blocks. Label
+   writes ride the outbox batch; one create per split.
+7. Design stage: the `needs_design` stage, the one design round,
+   and the handoff to the existing decision flow. Tests with
+   plain data and a fake tracker: design-first never starts work,
+   decision clearance advances to `working`. No new GitHub
+   calls.
+8. Migration: per-duty proofs from the section 6 table observed on
+   one host, then the daemon retires there. No code; the proof is
+   journal and snapshot rows.
+
+## Options:
+
+1. Loop-owned stages with one pure transition, rules as above
+   (recommended)
+2. Derived-only stages (no stored field; recompute from
+   claim, record and pulls every pass)
+3. Loop sends back and merges, but lows stay a hand step
+4. Loop sends back, merges and files lows, but triage stays a
+   hand step
+5. Do nothing: the coordinator keeps the mechanical work
