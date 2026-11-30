@@ -68,6 +68,7 @@ verbs is [`guide.md`](guide.md); every setting they read is listed in
 | Command | What it does |
 | --- | --- |
 | `korapy hub serve [--bind ADDR] [--port N]` | run the hub claim service on loopback (a public bind warns on stderr and keeps serving); prints the listening address; hosts name it with `hub.url` (empty means single-host); exit 2 when the port is held |
+| `korapy hub heartbeat [--once]` | renew this host's held hub claims every `hub.heartbeat_s` (`--once` posts one beat); a refused renewal stops the ticket's units and drops the local claim; exit 3 when the hub is unreachable, 4 on a usage or configuration error |
 | `korapy hub add-host --id ID` | mint a host id and its Bearer [REDACTED] in the hub database (prints the token once); exit 4 when the id is taken or badly shaped |
 | `korapy hub remove-host --id ID` | drop a host: bump the membership epoch, release its claims with epochs kept, revoke its token; a removed host that rejoins waits to be added again; exit 4 when the id is unknown |
 | `korapy hub release REPO NUMBER [--reason TEXT]` | force-release one ticket's claim as an operator override (the epoch is kept so the next grant fences); the reason is logged; exit 4 when the ticket holds no claim |
