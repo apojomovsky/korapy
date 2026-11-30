@@ -38,8 +38,9 @@ The single source of truth is the `korapy snapshot --json` document
 (schema version 5 today): `schema_version`, `fleet_header` (host, now,
 `tz_offset_s` and `now_iso` carrying the machine's local offset,
 live/stale/finished counts), `agents` rows (id, project, repo, number,
-runtime, role, profile, model, state, the panel facts `derived`,
-`idle_s` and `doing`, started_at, last_seen, note),
+runtime, role, profile, model, title, state, the panel facts `derived`,
+`idle_s` and `doing`, started_at, last_seen, note: `title` is the
+ticket's board title, null when the ticket is unknown),
 `quota` (per
 provider state, windows, read_at, stale, mark, reader, error, plus the
 honest-panel facts `source`, `read_failed` and `error_trimmed`),
