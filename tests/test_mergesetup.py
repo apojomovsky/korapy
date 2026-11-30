@@ -280,11 +280,44 @@ class RealGitRepo(unittest.TestCase):
         with self.assertRaises(mergesetup.SetupError):
             mergesetup.setup_repo(self.tmp.name, git=self.fake_git(), available_fn=lambda: True)
 
+    def test_the_setup_shares_config_across_worktrees(self):
+        self.assertEqual(self.git("commit", "-q", "--allow-empty", "-m", "base").returncode, 0)
+        proc = self.git("worktree", "add", "--detach", "wt")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        wt = os.path.join(self.repo, "wt")
+        root, _, skipped = mergesetup.setup_repo(wt, git=self.fake_git(), available_fn=lambda: True)
+        self.assertEqual(root, wt)
+        self.assertFalse(skipped)
+        listed = self.config_list()
+        self.assertIn("rerere.enabled=true", listed)
+        self.assertIn(f"merge.mergiraf.driver={mergesetup.DRIVER_COMMAND}", listed)
+
 
 class Main(unittest.TestCase):
     def test_an_argument_is_a_usage_error(self):
         with mock.patch("sys.stderr"):
             self.assertEqual(mergesetup.main(["--help"]), 4)
+
+
+class Availability(unittest.TestCase):
+    def test_a_missing_or_unreadable_entry_reads_as_unavailable(self):
+        with mock.patch("korapy.deps.load", return_value=[]):
+            self.assertFalse(mergesetup.driver_available())
+        with mock.patch("korapy.deps.load", side_effect=Exception("broken")):
+            self.assertFalse(mergesetup.driver_available())
+
+
+class AttributesAgreement(unittest.TestCase):
+    def test_the_attributes_file_matches_the_module_lines_in_order(self):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(root, ".gitattributes"), encoding="utf-8") as handle:
+            text = handle.read()
+        lines = [
+            line.strip() for line in text.splitlines() if line.strip() and not line.startswith("#")
+        ]
+        # Order is load-bearing: later lines win over earlier ones, so the
+        # union indexes must stay after the *.md routing.
+        self.assertEqual(lines, list(mergesetup.ATTRIBUTE_LINES))
 
 
 class MakefilePointsAtTheModule(unittest.TestCase):

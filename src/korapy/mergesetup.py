@@ -16,7 +16,6 @@ worktree of the clone shares.
 """
 
 import os
-import shutil
 import subprocess
 import sys
 from collections.abc import Callable, Sequence
@@ -65,9 +64,6 @@ ATTRIBUTE_LINES = (
 #: that records the host program (its probe and install command).
 MERGIRAF_DEP_NAME = "mergiraf"
 
-#: The fallback install locations, mirroring the entry's `paths`.
-MERGIRAF_PATHS = ("~/.local/bin/mergiraf", "~/.cargo/bin/mergiraf")
-
 
 class MergeSetup(NamedTuple):
     """The clone's merge readings, as data. None means unread."""
@@ -90,7 +86,7 @@ class MergeRow(NamedTuple):
 
 
 class SetupError(Exception):
-    """The setup cannot run in this directory (exit 1)."""
+    """The setup cannot run in this directory (exit 4)."""
 
 
 def missing_routes(attributes_text: str | None) -> tuple[str, ...]:
@@ -189,9 +185,7 @@ def driver_available() -> bool:
     except Exception:
         return False
     if not entries:
-        return shutil.which(DRIVER_NAME) is not None or any(
-            os.access(os.path.expanduser(path), os.X_OK) for path in MERGIRAF_PATHS
-        )
+        return False
     try:
         return _deps.check(entries[0], _deps.run_probe).ok
     except Exception:
@@ -303,7 +297,12 @@ def setup_repo(
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Apply the merge setup to the clone holding the cwd. Exit 0 on success, 1 to report."""
+    """Apply the merge setup to the clone holding the cwd.
+
+    Exit 0 on success, 4 on a configuration or usage error (not a git
+    clone, an unwritable config): the setup changes the clone, so a
+    refusal is a configuration error, never "nothing to do".
+    """
     args = list(sys.argv[1:] if argv is None else argv)
     if args:
         print("usage: python -m korapy.mergesetup", file=sys.stderr)
@@ -312,7 +311,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         root, written, skipped = setup_repo(os.getcwd())
     except SetupError as err:
         print(f"korapy mergesetup: {err}", file=sys.stderr)
-        return 1
+        return 4
     print(f"korapy mergesetup: merge setup registered in {root} ({len(written)} keys)")
     if skipped:
         print("korapy mergesetup: mergiraf is not on PATH, the driver keys were skipped")
