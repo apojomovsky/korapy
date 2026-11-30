@@ -105,11 +105,15 @@ class HubMode:
         Builds one renewal entry per locally held managed claim and
         posts the batch through the client, so a lease never lapses
         while its agent runs even when passes run minutes apart. A
-        refused entry means another owner holds the ticket: the beat
-        fences through `drive.drop_stale_claim` (stop, drop locally,
-        never touch the hub row), exactly like the reconnect rule. A
-        beat racing a concurrent pass re-reads the local claim first
-        and leaves a claim whose epoch moved past the refused entry
+        refused entry naming a live other holder fences through
+        `drive.drop_stale_claim` (stop, drop locally, never touch the
+        hub row), exactly like the reconnect rule: either the foreign
+        refusal with no holder key, or a holder naming another owner.
+        A refusal with an empty holder (the hub shows no row) or
+        naming this host (a lapsed self lease the pass re-grants) is
+        kept with a log line, matching the reconnect rule. A beat
+        racing a concurrent pass re-reads the local claim first and
+        leaves a claim whose epoch moved past the refused entry
         held: the refusal answers an older epoch, not the live one. A
         reply without a renewals list is `drive.HubConfigError` (exit
         4); a down hub is `drive.HubGone` (exit 3, retry later).
@@ -167,6 +171,17 @@ class HubMode:
                     f"{ref}: local claim moved past the refused beat entry, left held",
                     file=out,
                 )
+                continue
+            holder = answer.get("holder")
+            if isinstance(holder, dict) and holder.get("agent"):
+                if holder.get("host_id") == self.host_id and holder.get("agent") == entry["agent"]:
+                    print(
+                        f"{ref}: hub holder is this host, left held for the pass to re-grant",
+                        file=out,
+                    )
+                    continue
+            elif answer.get("status") != 409 or "holder" in answer:
+                print(f"{ref}: hub shows no live holder, claim kept", file=out)
                 continue
             drive.drop_stale_claim(
                 store,

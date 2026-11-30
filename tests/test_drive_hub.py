@@ -114,7 +114,12 @@ class FakeHub:
 
         Granted entries extend their row's lease from the fake hub
         clock, so repeated beats prove a lease never lapses while the
-        agent runs. Refused entries answer ``ok`` false, like a 409.
+        agent runs. A renewal the server guards refuse answers ``ok``
+        false with the refusing holder: an unknown or cleared row
+        answers an empty holder, a lapsed lease or a wrong agent or
+        epoch answers the row's holder. Scripted ``beat_refusals``
+        answer the foreign shape instead (no holder key), like a row
+        another live host holds.
         """
         entries = [(entry["repo"], entry["number"]) for entry in renewals]
         self.calls.append(("heartbeat", entries))
@@ -126,9 +131,45 @@ class FakeHub:
             if (entry["repo"], entry["number"]) in self.beat_refusals:
                 answers.append({**entry, "ok": False, "status": 409, "error": "taken"})
                 continue
-            for row in self.rows:
-                if (row["repo"], row["number"]) == (entry["repo"], entry["number"]):
-                    row["lease_expires"] = base + LEASE
+            row = next(
+                (
+                    found
+                    for found in self.rows
+                    if (found["repo"], found["number"]) == (entry["repo"], entry["number"])
+                ),
+                None,
+            )
+            if row is None or not row["agent"]:
+                answers.append(
+                    {
+                        **entry,
+                        "ok": False,
+                        "status": 409,
+                        "error": "unknown",
+                        "holder": {"agent": "", "host_id": "", "epoch": 0},
+                    }
+                )
+                continue
+            if (
+                row["agent"] != entry["agent"]
+                or row["epoch"] != entry["epoch"]
+                or row["lease_expires"] <= base
+            ):
+                answers.append(
+                    {
+                        **entry,
+                        "ok": False,
+                        "status": 409,
+                        "error": "held",
+                        "holder": {
+                            "agent": row["agent"],
+                            "host_id": row["host_id"],
+                            "epoch": row["epoch"],
+                        },
+                    }
+                )
+                continue
+            row["lease_expires"] = base + LEASE
             answers.append({**entry, "ok": True})
         return {"membership_epoch": 0, "now": self.hub_now, "renewals": answers}
 
@@ -742,8 +783,10 @@ class HubHeartbeatTest(unittest.TestCase):
 
     The heartbeat carries one renewal entry per held claim, so a
     lease never lapses while its agent runs even when passes run
-    minutes apart. A refused renewal stops the units and drops the
-    local claim, exactly like the reconnect fence.
+    minutes apart. A refusal naming a live other holder stops the
+    units and drops the local claim, exactly like the reconnect
+    fence; a refusal with an empty holder or naming this host is
+    kept for the pass, like the reconnect rule.
     """
 
     def setUp(self):
@@ -808,6 +851,57 @@ class HubHeartbeatTest(unittest.TestCase):
         fake_hub = FakeHub()
         fake_hub.rows = [hub_row("app", 7, made.agent, epoch=made.epoch)]
         fake_hub.beat_refusals = {("app", 7)}
+        _, stop, logged = self.beat(store, fake_hub)
+        self.assertEqual(stop.calls, [("app", 7)])
+        self.assertIsNone(store.claim_of("app", 7))
+        self.assertIn("app#7", logged)
+
+    def test_beat_keeps_a_claim_the_hub_shows_no_row_for(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        made = claimed(store, "app", 7)
+        fake_hub = FakeHub()
+        fake_hub.rows = []
+        _, stop, logged = self.beat(store, fake_hub)
+        self.assertEqual(stop.calls, [])
+        found = store.claim_of("app", 7)
+        assert found is not None
+        self.assertEqual(found.epoch, made.epoch)
+        self.assertIn("no live holder", logged)
+
+    def test_beat_keeps_a_cleared_row_for_the_pass(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        made = claimed(store, "app", 7)
+        fake_hub = FakeHub()
+        row = hub_row("app", 7, made.agent, epoch=made.epoch)
+        row["agent"] = ""
+        row["host_id"] = ""
+        fake_hub.rows = [row]
+        _, stop, logged = self.beat(store, fake_hub)
+        self.assertEqual(stop.calls, [])
+        self.assertIsNotNone(store.claim_of("app", 7))
+        self.assertIn("no live holder", logged)
+
+    def test_beat_keeps_a_self_held_lapsed_lease_for_the_pass(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        made = claimed(store, "app", 7)
+        fake_hub = FakeHub()
+        fake_hub.rows = [hub_row("app", 7, made.agent, epoch=made.epoch, lease=NOW - 1.0)]
+        _, stop, logged = self.beat(store, fake_hub)
+        self.assertEqual(stop.calls, [])
+        found = store.claim_of("app", 7)
+        assert found is not None
+        self.assertEqual(found.epoch, made.epoch)
+        self.assertIn("this host", logged)
+
+    def test_beat_fences_a_claim_another_holder_took(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        claimed(store, "app", 7)
+        fake_hub = FakeHub()
+        fake_hub.rows = [hub_row("app", 7, "someone-else", host_id="host-2")]
         _, stop, logged = self.beat(store, fake_hub)
         self.assertEqual(stop.calls, [("app", 7)])
         self.assertIsNone(store.claim_of("app", 7))

@@ -1901,11 +1901,11 @@ class HubClient:
         Posts ``renewals`` (one ``renewal_entry`` per held claim) and
         returns the decoded hub reply: the membership epoch, the hub
         clock under ``now``, and one granted-or-refused answer per
-        entry. A refused entry never raises here: the caller stops the
-        ticket's units and drops its local claim, exactly like the
-        reconnect rule. A 500 or a dropped connection is
-        ``HubUnreachable`` (exit 3, retry later), like every other
-        ``HubClient`` call.
+        entry. A refused entry never raises here: the caller fences
+        only a refusal naming a live other holder and keeps the rest
+        for the pass, exactly like the reconnect rule. A 500 or a
+        dropped connection is ``HubUnreachable`` (exit 3, retry
+        later), like every other ``HubClient`` call.
         """
         status, payload = self._request(
             "POST", HEARTBEAT_PATH, {"host_id": self.host_id, "renewals": list(renewals)}
