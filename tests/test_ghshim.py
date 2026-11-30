@@ -157,6 +157,15 @@ class CostTest(unittest.TestCase):
     def test_plain_api_read_costs_one(self):
         self.assertEqual(ghshim.cost_for(["api", "repos/x"]), 1.0)
 
+    def test_flags_before_the_subcommand_do_not_change_the_cost(self):
+        # The cost follows the dispatched command, not the raw positions:
+        # a flagged write still costs a write, a flagged read a read.
+        self.assertEqual(ghshim.cost_for(["pr", "--repo", "o/r", "merge", "12"]), 5.0)
+        self.assertEqual(ghshim.cost_for(["--repo", "o/r", "pr", "merge", "12"]), 5.0)
+        self.assertEqual(ghshim.cost_for(["pr", "--repo", "o/r", "view", "12"]), 1.0)
+        self.assertIsNone(ghshim.cost_for(["auth", "--hostname", "x", "status"]))
+        self.assertEqual(ghshim.cost_for(["--repo", "o/r", "api", "repos/x", "-X", "DELETE"]), 5.0)
+
     def test_local_commands_are_not_paced(self):
         self.assertIsNone(ghshim.cost_for([]))
         self.assertIsNone(ghshim.cost_for(["--version"]))
@@ -1265,6 +1274,16 @@ class RefusalTest(unittest.TestCase):
     DENIED = [
         ["pr", "merge"],
         ["pr", "merge", "--repo", "o/r", "12"],
+        # Flags before the subcommand must not hide it: `gh` finds the
+        # subcommand past persistent and subcommand flags alike.
+        ["pr", "--repo", "o/r", "merge", "12"],
+        ["pr", "-R", "o/r", "merge", "12"],
+        ["pr", "--repo=o/r", "merge", "12"],
+        ["pr", "--body", "text", "merge", "12"],
+        ["--repo", "o/r", "pr", "merge", "12"],
+        ["issue", "--repo", "o/r", "close", "12"],
+        ["issue", "-R", "o/r", "delete", "12"],
+        ["repo", "--repo", "o/r", "delete", "o/r"],
         ["pr", "close", "12"],
         ["pr", "reopen", "12"],
         ["issue", "close", "12"],
@@ -1282,6 +1301,11 @@ class RefusalTest(unittest.TestCase):
         ["alias", "delete", "mg"],
         ["alias", "import", "mg"],
         ["config", "set", "editor", "vim"],
+        ["config", "clear"],
+        ["ssh-key", "add", "key.pub"],
+        ["ssh-key", "delete", "key-id"],
+        ["gpg-key", "add", "key.asc"],
+        ["gpg-key", "delete", "key-id"],
         ["secret", "set", "TOKEN"],
         ["secret", "delete", "TOKEN"],
         ["workflow", "run", "ci.yml"],
@@ -1313,6 +1337,7 @@ class RefusalTest(unittest.TestCase):
         ["pr", "create", "--title", "t", "--label", "ready"],
         ["api", "repos/o/r/pulls/12/merge", "-X", "PUT"],
         ["api", "repos/o/r/issues/12", "-X", "DELETE"],
+        ["--repo", "o/r", "api", "repos/o/r/issues/12", "-X", "DELETE"],
         ["api", "repos/o/r", "--method", "PATCH", "-f", "x=1"],
         ["api", "repos/o/r", "-f", "x=1"],
         ["api", "graphql", "-f", "query=mutation { x }"],
@@ -1322,6 +1347,9 @@ class RefusalTest(unittest.TestCase):
     ALLOWED = [
         ["pr", "create", "--title", "t"],
         ["pr", "view", "12"],
+        ["pr", "view", "12", "--help"],
+        ["pr", "--repo", "o/r", "view", "12"],
+        ["issue", "--repo", "o/r", "list"],
         ["pr", "list"],
         ["pr", "comment", "12", "--body", "lgtm"],
         ["pr", "review", "12", "--comment", "--body", "lgtm"],
@@ -1343,6 +1371,8 @@ class RefusalTest(unittest.TestCase):
         ["release", "view", "v1"],
         ["label", "list"],
         ["secret", "list"],
+        ["ssh-key", "list"],
+        ["gpg-key", "list"],
         ["workflow", "view", "ci.yml"],
         ["run", "list"],
         ["auth", "status"],
@@ -1375,6 +1405,14 @@ class RefusalTest(unittest.TestCase):
         for role in self.ROLES:
             self.assertIn("korapy merge", ghshim.refusal_for(["pr", "merge"], role))
 
+    def test_a_flagged_merge_still_names_korapy_merge(self):
+        for role in self.ROLES:
+            with self.subTest(role=role):
+                self.assertIn(
+                    "korapy merge",
+                    ghshim.refusal_for(["pr", "--repo", "o/r", "merge", "12"], role),
+                )
+
     def test_approving_reviews_name_the_review_record(self):
         for role in self.ROLES:
             self.assertIn(
@@ -1391,6 +1429,9 @@ class RefusalTest(unittest.TestCase):
             ["auth", "git-credential", "store"],
             ["ruleset", "create"],
             ["extension", "install", "owner/gh-x"],
+            ["ssh-key", "add", "key.pub"],
+            ["gpg-key", "delete", "key-id"],
+            ["config", "clear"],
         ):
             with self.subTest(argv=argv):
                 for role in self.ROLES:
@@ -1416,6 +1457,57 @@ class RefusalTest(unittest.TestCase):
             )
 
 
+class CommandWordsTest(unittest.TestCase):
+    """Flag words never hide the dispatched command.
+
+    The normalization mirrors how `gh` finds the subcommand: a
+    `--flag value` pair drops together, `--flag=value` and attached
+    shorts drop whole, and only known booleans drop alone. The first
+    two command words are what `gh` dispatches.
+    """
+
+    def test_plain_argv_is_untouched(self):
+        self.assertEqual(ghshim._command_words(["pr", "merge", "12"]), ["pr", "merge", "12"])
+        self.assertEqual(ghshim._command_words([]), [])
+
+    def test_long_flag_and_value_drop_together(self):
+        self.assertEqual(
+            ghshim._command_words(["pr", "--repo", "o/r", "merge", "12"]),
+            ["pr", "merge", "12"],
+        )
+
+    def test_attached_flag_value_drops_whole(self):
+        self.assertEqual(
+            ghshim._command_words(["pr", "--repo=o/r", "merge", "12"]),
+            ["pr", "merge", "12"],
+        )
+
+    def test_short_flag_and_value_drop_together(self):
+        self.assertEqual(
+            ghshim._command_words(["pr", "-R", "o/r", "merge", "12"]),
+            ["pr", "merge", "12"],
+        )
+
+    def test_attached_short_drops_whole(self):
+        self.assertEqual(ghshim._command_words(["api", "x", "-XPOST"]), ["api", "x"])
+        self.assertEqual(
+            ghshim._command_words(["pr", "-Ro/r", "merge", "12"]), ["pr", "merge", "12"]
+        )
+
+    def test_help_drops_alone(self):
+        self.assertEqual(ghshim._command_words(["pr", "--help", "merge"]), ["pr", "merge"])
+        self.assertEqual(ghshim._command_words(["pr", "-h", "merge"]), ["pr", "merge"])
+
+    def test_unknown_flag_consumes_its_neighbour_like_gh(self):
+        self.assertEqual(ghshim._command_words(["pr", "--bogus", "merge"]), ["pr"])
+        self.assertEqual(ghshim._command_words(["--version"]), [])
+
+    def test_double_dash_keeps_the_rest_verbatim(self):
+        self.assertEqual(
+            ghshim._command_words(["pr", "--", "merge", "12"]), ["pr", "--", "merge", "12"]
+        )
+
+
 class ReviewerScopeTest(unittest.TestCase):
     """Reviewers may only comment and review; reads stay open."""
 
@@ -1437,6 +1529,11 @@ class ReviewerScopeTest(unittest.TestCase):
             ["auth", "setup-git"],
             ["auth", "switch"],
             ["auth", "token"],
+            # Flags before the subcommand must not smuggle a write past.
+            ["pr", "--repo", "o/r", "create", "--title", "t"],
+            ["pr", "--repo", "o/r", "edit", "12", "--title", "t"],
+            ["pr", "--repo", "o/r", "checkout", "12"],
+            ["issue", "--repo", "o/r", "close", "12"],
         ):
             with self.subTest(argv=argv):
                 message = ghshim.refusal_for(argv, "reviewer")
@@ -1464,6 +1561,8 @@ class ReviewerScopeTest(unittest.TestCase):
             ["pr", "comment", "12", "--body", "lgtm"],
             ["issue", "comment", "12", "--body", "noted"],
             ["pr", "review", "12", "--comment", "--body", "lgtm"],
+            ["pr", "--repo", "o/r", "view", "12"],
+            ["issue", "--repo", "o/r", "comment", "12", "--body", "noted"],
         ):
             with self.subTest(argv=argv):
                 self.assertIsNone(ghshim.refusal_for(argv, "reviewer"))
@@ -1562,6 +1661,16 @@ class RefusalEndToEndTest(unittest.TestCase):
         self.assertEqual(rec["exit"], 4)
         self.assertEqual(rec["argv"], ["pr", "merge"])
 
+    def test_worker_flagged_merge_is_refused_before_gh_runs(self):
+        # A persistent flag before the subcommand dispatches the same
+        # merge inside `gh`; the shim refuses it all the same.
+        self._stub("#!/bin/sh\necho ran\nexit 0\n")
+        proc = self._shim("pr", "--repo", "o/r", "merge", "12", env=self._agent_env("worker"))
+        self.assertEqual(proc.returncode, 4)
+        self.assertEqual(proc.stdout, b"")
+        self.assertNotIn(b"ran", proc.stdout)
+        self.assertIn(b"korapy merge", proc.stderr)
+
     def test_reviewer_pr_create_is_refused(self):
         self._stub("#!/bin/sh\necho ran\nexit 0\n")
         proc = self._shim("pr", "create", "--title", "t", env=self._agent_env("reviewer"))
@@ -1572,6 +1681,14 @@ class RefusalEndToEndTest(unittest.TestCase):
     def test_operator_shell_without_a_session_passes_through(self):
         self._stub("#!/bin/sh\necho ok\nexit 0\n")
         proc = self._shim("pr", "merge", "12")
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(proc.stdout, b"ok\n")
+
+    def test_operator_flagged_merge_passes_through(self):
+        # No session pointer and no agent id behaves as today: flags
+        # and all, the call reaches the real gh.
+        self._stub("#!/bin/sh\necho ok\nexit 0\n")
+        proc = self._shim("pr", "--repo", "o/r", "merge", "12")
         self.assertEqual(proc.returncode, 0)
         self.assertEqual(proc.stdout, b"ok\n")
 

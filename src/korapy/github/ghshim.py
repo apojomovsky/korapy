@@ -50,6 +50,14 @@ writes that would install new ones, but it cannot see through names it
 never resolves; the separate home directory is part of the uid boundary
 above.
 
+Flags never hide the dispatched command: the deny list matches the
+command words (`gh pr --repo o/r merge` reads as `pr merge`), skipping
+`--flag value`, `--flag=value` and short flags the way `gh` itself
+skips them when it finds the subcommand. Anything `gh` would reject as
+an unknown flag stays a pass here and fails closed inside `gh`. Help
+for a refused verb is refused too and points at the korapy verb; help
+for anything allowed still prints.
+
 The stderr scan runs on every exit code, so a stderr warning that mentions a
 rate limit can still start a cooldown. That false positive is accepted.
 """
@@ -148,6 +156,72 @@ _LOCAL_SECOND = {
     "extension": {"list"},
 }
 _LOCAL_FIRST = {"completion", "help", "--help", "-h", "--version", "-V"}
+
+#: Flags that never take a value, so a following token stays a command
+#: word. Every other `-...` token mirrors cobra's `Find`: `gh` skips the
+#: flag and, without an `=`, the next token too, assuming a value. Only
+#: these booleans drop alone; anything unknown drops its neighbour exactly
+#: like `gh` does, so the command words below are the ones `gh` dispatches.
+#: Help for a refused verb is refused too: it points at the korapy verb.
+_HELP_FLAGS = frozenset({"-h", "--help"})
+
+
+def _command_words(argv):
+    """Command tokens of argv with flag words removed.
+
+    Drops `--flag value`, `--flag=value` and short flags (an attached
+    short form like `-XPOST` drops whole; any other short flag drops its
+    neighbour, the way `gh` assumes a value). A bare `--` ends flag
+    parsing and keeps the rest verbatim, as `gh` does. The first two
+    command words are the group and subcommand `gh` dispatches, so the
+    deny list matches them instead of the raw positions: `gh pr --repo
+    o/r merge` reads as `pr merge`, and a flag value can never smuggle
+    a denied word past the match.
+    """
+    words = [str(word) for word in (argv or [])]
+    out = []
+    index = 0
+    while index < len(words):
+        word = words[index]
+        if word == "--":
+            out.append(word)
+            out.extend(words[index + 1 :])
+            break
+        if len(word) > 1 and word.startswith("-"):
+            if "=" in word or (len(word) > 2 and word[1] != "-"):
+                index += 1
+                continue
+            if word in _HELP_FLAGS:
+                index += 1
+                continue
+            index += 2
+            continue
+        out.append(word)
+        index += 1
+    return out
+
+
+def _api_words(words, cmd):
+    """The argv `api` analysis reads, or None when this is no `api` call.
+
+    Plain `gh api ...` reads as-is. A leading `-R`/`--repo` pair (the
+    value flag `gh` accepts at root) is stripped, so `gh --repo o/r api
+    ...` reads from the `api` word on. Anything else before `api` is a
+    shape `gh` itself rejects, so there is no analysis for it.
+    """
+    if not cmd or cmd[0] != "api":
+        return None
+    if words and words[0] == "api":
+        return list(words)
+    rest = list(words or [])
+    while len(rest) > 1 and rest[0] in ("-R", "--repo"):
+        del rest[:2]
+    while rest and rest[0].startswith("--repo="):
+        del rest[:1]
+    if rest and rest[0] == "api":
+        return rest
+    return None
+
 
 #: Subcommand words that mutate state, charged at the write cost. A
 #: heuristic, not a rule: a missed word undercharges one call, and the
@@ -286,17 +360,24 @@ def cost_for(argv):
     words = [str(word) for word in (argv or [])]
     if not words:
         return None
-    first = words[0]
+    cmd = _command_words(words)
+    if not cmd:
+        return None
+    first = cmd[0]
     if first in _LOCAL_FIRST:
         return None
-    rest = words[1:]
+    rest = cmd[1:]
     if first in _LOCAL_SECOND and _is_local(first, rest):
         # `auth status`, every `config`/`alias` read, `extension list`:
         # local files, never the API. Other subcommands (`auth login`,
         # `extension install`) fall through to normal costing below.
         return None
     if first == "api":
-        return _api_cost(words)
+        api = _api_words(words, cmd)
+        if api is None:
+            # Flags `gh` itself rejects before `api`: never a cheap read.
+            return gh.REST_WRITE_COST
+        return _api_cost(api)
     if rest and rest[0] in _WRITE_WORDS:
         return gh.REST_WRITE_COST
     return gh.REST_READ_COST
@@ -564,11 +645,12 @@ def refusal_for(argv, role):
     words = [str(word) for word in (argv or [])]
     if role is None:
         return None
-    hit = _agent_refusal(words, role)
+    cmd = _command_words(words)
+    hit = _agent_refusal(cmd, words, role)
     if hit is not None:
         return hit
-    if role == REVIEWER_ROLE and not _reviewer_allowed(words):
-        head = " ".join(words[:2]) if words else ""
+    if role == REVIEWER_ROLE and not _reviewer_allowed(cmd, words):
+        head = " ".join(cmd[:2]) if cmd else ""
         return (
             f"gh shim: refusing `gh {head}` for role reviewer: reviewers may only "
             "comment and review (reads plus `gh issue comment`, `gh pr comment` and "
@@ -578,18 +660,23 @@ def refusal_for(argv, role):
     return None
 
 
-def _agent_refusal(words, role):
+def _agent_refusal(cmd, words, role):
     """The shared deny list every agent role runs under, or None.
 
-    Merges, closes, approving or dismissing reviews, destructive
-    repository, ruleset, extension, issue, release, label and secret
-    changes, auth beyond `status` (plus `git-credential` past `get`),
-    alias and config writes, workflow runs, protected-label edits and
-    direct api writes are refused. Reads and the remaining writes pass;
-    the reviewer allowlist narrows further in `refusal_for`.
+    `cmd` holds the command words (`_command_words`): the group and
+    subcommand `gh` dispatches, whatever flags precede them. `words` is
+    the raw argv, which the flag-content checks (`--show-token`,
+    `--approve`, `--dismiss`, label flags) read, since normalization
+    drops those tokens. Merges, closes, approving or dismissing reviews,
+    destructive repository, ruleset, extension, account-key, issue,
+    release, label and secret changes, auth beyond `status` (plus
+    `git-credential` past `get`), alias writes, config set and clear,
+    workflow runs, protected-label edits and direct api writes are
+    refused. Reads and the remaining writes pass; the reviewer allowlist
+    narrows further in `refusal_for`.
     """
-    if len(words) >= 2:
-        first, second = words[0], words[1]
+    if len(cmd) >= 2:
+        first, second = cmd[0], cmd[1]
         # `auth git-credential get` stays open: it is the unit's push path
         # (the `!gh auth git-credential` helper `pushenv` installs, which
         # reviewers keep), and every same-uid reader finds the same token
@@ -622,10 +709,10 @@ def _agent_refusal(words, role):
                 "verb manages gh aliases; ask the operator instead of using gh "
                 "directly"
             )
-        if first == "config" and second == "set":
+        if first == "config" and second in ("set", "clear"):
             return (
-                f"gh shim: refusing `gh config set` for role {role}: no korapy verb "
-                "changes gh config; ask the operator instead of using gh directly"
+                f"gh shim: refusing `gh config {second}` for role {role}: no korapy "
+                "verb changes gh config; ask the operator instead of using gh directly"
             )
         if first == "pr" and second == "merge":
             return (
@@ -679,6 +766,16 @@ def _agent_refusal(words, role):
                 f"gh shim: refusing `gh extension {second}` for role {role}: no korapy "
                 "verb manages gh extensions; ask the operator instead of using gh directly"
             )
+        if first == "ssh-key" and second in ("add", "delete"):
+            return (
+                f"gh shim: refusing `gh ssh-key {second}` for role {role}: no korapy "
+                "verb manages account keys; ask the operator instead of using gh directly"
+            )
+        if first == "gpg-key" and second in ("add", "delete"):
+            return (
+                f"gh shim: refusing `gh gpg-key {second}` for role {role}: no korapy "
+                "verb manages account keys; ask the operator instead of using gh directly"
+            )
         if first == "workflow" and second == "run":
             return (
                 f"gh shim: refusing `gh workflow run` for role {role}: agents do not run "
@@ -689,7 +786,7 @@ def _agent_refusal(words, role):
                 f"gh shim: refusing `gh run rerun` for role {role}: agents do not rerun "
                 "workflows; ask the operator instead of using gh directly"
             )
-        touched = {name.casefold() for name in _edit_labels(words)} & _PROTECTED_FOLDED
+        touched = {name.casefold() for name in _edit_labels(cmd, words)} & _PROTECTED_FOLDED
         if touched:
             names = "/".join(
                 sorted(name for name in PROTECTED_LABELS if name.casefold() in touched)
@@ -699,8 +796,16 @@ def _agent_refusal(words, role):
                 "label(s) are managed by the loop; no korapy verb changes them, so ask "
                 "the operator instead"
             )
-    write = _api_write(words)
-    if write is not None and not _api_allowlisted(words, write[0]):
+    api = _api_words(words, cmd)
+    if api is None:
+        write = (
+            ("UNKNOWN", "flags the shim cannot read before `api`")
+            if cmd and cmd[0] == "api"
+            else None
+        )
+    else:
+        write = _api_write(api)
+    if write is not None and (api is None or not _api_allowlisted(api, write[0])):
         if any("merge" in word for word in words):
             return (
                 f"gh shim: refusing `gh api` for role {role}: merge through "
@@ -724,17 +829,19 @@ def _has_dismiss(words):
     return any(word == "--dismiss" or word.startswith("--dismiss=") for word in words)
 
 
-def _edit_labels(words):
+def _edit_labels(cmd, words):
     """Label names an `issue`/`pr` `create` or `edit` assigns or removes, else [].
 
-    `--label`, `--add-label` and `--remove-label`, both flag forms
-    (`--add-label a,b` and `--add-label=a,b`), repeatable and
-    comma-separated; anything else sets no label.
+    `cmd` gates the shape (the command words, whatever flags precede
+    them); the names are read from the raw `words`, since normalization
+    drops flag values. `--label`, `--add-label` and `--remove-label`,
+    both flag forms (`--add-label a,b` and `--add-label=a,b`), repeatable
+    and comma-separated; anything else sets no label.
     """
-    if len(words) < 2 or words[0] not in ("issue", "pr") or words[1] not in ("create", "edit"):
+    if len(cmd) < 2 or cmd[0] not in ("issue", "pr") or cmd[1] not in ("create", "edit"):
         return []
     found = []
-    index = 2
+    index = 0
     while index < len(words):
         word = words[index]
         if word in ("--label", "--add-label", "--remove-label") and index + 1 < len(words):
@@ -785,17 +892,20 @@ def _api_allowlisted(words, method):
     return False
 
 
-def _reviewer_allowed(words):
+def _reviewer_allowed(cmd, words):
     """Whether a reviewer may run argv: reads, comments and reviews only.
 
-    Local-only commands and reads pass on cost; comment and review writes
-    pass by shape. Shapes in `_REVIEWER_DENIED` mutate despite costing as
-    reads (checkout, branching, copying labels), so they are refused
-    explicitly; anything else costed as a write is refused too. The cost
-    split stays a pacing heuristic, not a security proof: a mutative verb
-    it misses would pass here, so the residual is tracked, not claimed.
+    `cmd` holds the command words (`_command_words`), so flags before
+    the subcommand cannot smuggle a write past the shape checks; the cost
+    split (`cost_for`, which normalizes the same way) stays a pacing
+    heuristic, not a security proof: a mutative verb it misses would pass
+    here, so the residual is tracked, not claimed. Local-only commands
+    and reads pass on cost; comment and review writes pass by shape.
+    Shapes in `_REVIEWER_DENIED` mutate despite costing as reads
+    (checkout, branching, copying labels), so they are refused
+    explicitly; anything else costed as a write is refused too.
     """
-    head = tuple(words[:2])
+    head = tuple(cmd[:2])
     if head in _REVIEWER_DENIED:
         return False
     cost = cost_for(words)
