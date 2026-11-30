@@ -450,6 +450,44 @@ class ProductionTrackersTest(WiringCase):
         self.assertIn("demo", detail)
         self.assertIn("tracker.variant", detail)
 
+    def test_entries_share_one_transport(self):
+        from korapy.github import transport as ghtransport
+
+        built = []
+        real = ghtransport.HttpTransport
+
+        def spy(**kwargs):
+            inst = real(**kwargs)
+            built.append((inst, kwargs))
+            return inst
+
+        with mock.patch.object(ghtransport, "HttpTransport", side_effect=spy):
+            mapping, problem = trackers.production_trackers(
+                self.root, ["app", "demo"], git=self.git
+            )
+        self.assertIsNone(problem)
+        # One labels entry plus one board entry share one transport:
+        # one token subprocess and one keep-alive set for both.
+        self.assertEqual(len(built), 1)
+        (inst, kwargs) = built[0]
+        self.assertIs(getattr(mapping["demo"].tracker, "_run"), inst)
+        self.assertIn("etags", kwargs)
+
+    def test_threaded_carried_is_shared_and_builds_nothing(self):
+        from korapy.github import transport as ghtransport
+
+        carried = ghtransport.HttpTransport(token="token-for-sharing-test")
+        with mock.patch.object(
+            ghtransport,
+            "HttpTransport",
+            side_effect=AssertionError("the pass transport must be shared, not built"),
+        ):
+            mapping, problem = trackers.production_trackers(
+                self.root, ["app", "demo"], git=self.git, carried=carried
+            )
+        self.assertIsNone(problem)
+        self.assertIs(getattr(mapping["demo"].tracker, "_run"), carried)
+
 
 class DoctorFetchTest(unittest.TestCase):
     def test_production_fetch_uses_the_factory(self):
