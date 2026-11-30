@@ -135,6 +135,24 @@ class JournalTest(unittest.TestCase):
         self.assertEqual(end["released"], 0)
         self.assertEqual(end["gave_up"], 0)
 
+    def test_pass_end_carries_wall_clock_at_and_duration(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        ticks = [3000.0, 3410.5]
+        clock = lambda: ticks.pop(0) if len(ticks) > 1 else ticks[0]
+        code, _, _ = self.passing(
+            store, found=[("blue", [("app", 7, "start")])], now=NOW, clock=clock
+        )
+        self.assertEqual(code, 0)
+        entries = journal_lines(self.paths["journal_path"])
+        start = entries[0]
+        end = entries[-1]
+        self.assertEqual(start["event"], "pass_start")
+        self.assertEqual(start["at"], NOW)
+        self.assertEqual(end["event"], "pass_end")
+        self.assertEqual(end["at"], 3410.5)
+        self.assertEqual(end["duration_s"], 410.5)
+
     def test_no_launcher_journals_no_start_rows(self):
         store = stored(self.db, [("app", 7, "open")])
         self.addCleanup(store.close)
