@@ -5,10 +5,13 @@ H1 ships two verbs: `add-host` mints a host id and its bearer token
 `remove-host`, `release` and `rotate-token`. H6 adds three operations
 verbs: `export` writes the movable state as JSON (hosts, claims with
 epochs, no token material), `import` loads it into a fresh hub, and
-`backup` copies the database file. Every verb acts on the hub database
-from `paths.hub_db_path`, never on a worker host's state. Exit codes
-follow the public table: 0 ok, 2 a held port, 4 a usage or
-configuration error.
+`backup` copies the database file. `heartbeat` renews this host's held
+claims every `hub.heartbeat_s` (`--once` posts one beat). Every verb
+except `heartbeat` acts on the hub database from `paths.hub_db_path`,
+never on a worker host's state; `heartbeat` reads the worker's board
+store instead and never touches the hub database. Exit codes
+follow the public table: 0 ok, 2 a held port, 3 the hub is unreachable,
+4 a usage or configuration error.
 """
 
 import argparse
@@ -18,7 +21,7 @@ import signal
 import sys
 import time
 
-OK, RACE, USAGE = 0, 2, 4
+OK, RACE, DOWN, USAGE = 0, 2, 3, 4
 
 
 def _err(text: str) -> None:
@@ -261,11 +264,96 @@ def cmd_backup(args: argparse.Namespace) -> int:
     return OK
 
 
+def _beat_once(mode, store, stop_unit) -> int:
+    from korapy import drive
+
+    try:
+        mode.heartbeat(
+            store,
+            stop_unit=stop_unit,
+            out=sys.stdout,
+            err=sys.stderr,
+            now=time.time(),
+        )
+    except drive.HubGone as gone:
+        print(f"korapy hub heartbeat: hub unreachable, keeping held work ({gone})")
+        return DOWN
+    except drive.HubConfigError as problem:
+        _err(str(problem))
+        return USAGE
+    return OK
+
+
+def cmd_heartbeat(args: argparse.Namespace) -> int:
+    from korapy import board, drive, drivehub, paths, projects, settings
+    from korapy import syncli
+
+    try:
+        resolved = settings.load()
+    except settings.SettingsError as err:
+        _err(str(err))
+        return USAGE
+    if not str(resolved["hub.url"] or "").strip():
+        _err("hub.url is empty: heartbeat needs a hub, register this host first")
+        return USAGE
+    if not str(resolved["hub.host_id"] or "").strip():
+        _err("hub.host_id is empty: heartbeat needs an id, register this host first")
+        return USAGE
+    beat_s = resolved["hub.heartbeat_s"]
+    if isinstance(beat_s, bool) or not isinstance(beat_s, int) or beat_s <= 0:
+        _err(f"hub.heartbeat_s {beat_s!r} must be a positive number of seconds")
+        return USAGE
+    try:
+        store = board.open_store()
+    except board.StoreError as err:
+        _err(str(err))
+        return USAGE
+    with store:
+        try:
+            mode = drivehub.hub_mode_for(resolved, token_path=paths.hub_token_path())
+        except (drive.HubConfigError, paths.PathError) as problem:
+            _err(str(problem))
+            return USAGE
+        try:
+            registered = projects.load_all()
+        except projects.ProjectsError as problem:
+            _err(str(problem))
+            return USAGE
+        try:
+            entries: dict = {}
+            for project in registered:
+                try:
+                    names = settings.repo_names(project.root)
+                except settings.SettingsError as err:
+                    _err(str(err))
+                    return USAGE
+                operators, problem = syncli.repo_operators(project.root, names, syncli._git)
+                if problem is not None:
+                    _err(str(problem))
+                    return USAGE
+                entries[project.root] = operators
+            repo_map = drive.production_repo_maps(registered, resolved=entries)
+        except settings.SettingsError as problem:
+            _err(str(problem))
+            return USAGE
+        stop_unit = drive.production_stopper(registered, mapping=repo_map)
+        if args.once:
+            return _beat_once(mode, store, stop_unit)
+        while True:
+            _beat_once(mode, store, stop_unit)
+            try:
+                time.sleep(beat_s)
+            except KeyboardInterrupt:
+                return OK
+
+
 def cmd_hub(args: argparse.Namespace) -> int:
     if args.hub_verb == "add-host":
         return cmd_add_host(args)
     if args.hub_verb == "serve":
         return cmd_serve(args)
+    if args.hub_verb == "heartbeat":
+        return cmd_heartbeat(args)
     if args.hub_verb == "remove-host":
         return cmd_remove_host(args)
     if args.hub_verb == "release":
@@ -302,6 +390,15 @@ def add_parser(sub) -> None:
     p.add_argument("--reason", default="", help="why the claim is released (logged)")
     p = verbs.add_parser("rotate-token", help="revoke one host's token and mint its replacement")
     p.add_argument("--id", required=True, help="stable operator-assigned host id")
+    p = verbs.add_parser(
+        "heartbeat",
+        help="renew this host's held hub claims every hub.heartbeat_s (one beat with --once)",
+    )
+    p.add_argument(
+        "--once",
+        action="store_true",
+        help="post one heartbeat beat and exit",
+    )
     p = verbs.add_parser("serve", help="run the hub claim service")
     p.add_argument("--bind", default="127.0.0.1", help="address to bind (default 127.0.0.1)")
     p.add_argument(

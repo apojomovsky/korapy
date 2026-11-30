@@ -178,7 +178,7 @@ what it means. Do not edit this table by hand.
 | `github.retry_max_wait_s` | `1800` | seconds a GitHub call may wait out a rate limit for its reset before giving up (exit 3) |
 | `hub.heartbeat_s` | `30` | seconds between hub heartbeats |
 | `hub.host_id` | `''` | this host's operator-assigned hub id (empty means unregistered, hub mode refused) |
-| `hub.lease_ttl_s` | `90` | seconds a hub claim grant stays valid |
+| `hub.lease_ttl_s` | `1260` | seconds a hub claim grant stays valid |
 | `hub.stale_after_s` | `90` | seconds after the last heartbeat a host reads stale on the merged dashboard |
 | `hub.url` | `''` | address of the hub, for example http://host-1:8000 (empty means single-host) |
 | `merge.auto` | `True` | the drive pass merges a pull request that meets every readiness criterion; false only reports readiness, never merges |

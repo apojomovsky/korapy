@@ -63,6 +63,8 @@ class FakeHub:
         self.peek = lambda repo, number: None
         self.releases = []
         self.release_errors = {}
+        self.hub_now: float | None = NOW
+        self.beat_refusals: set = set()
 
     def _check(self, op, repo, number, agent):
         try:
@@ -99,6 +101,36 @@ class FakeHub:
         if self.unreachable:
             raise hub.HubUnreachable("hub away")
         return [dict(row) for row in self.rows]
+
+    def claims_with_now(self):
+        """The claims table plus the hub clock, like `HubClient.claims_with_now`."""
+        self.calls.append(("claims",))
+        if self.unreachable:
+            raise hub.HubUnreachable("hub away")
+        return [dict(row) for row in self.rows], self.hub_now
+
+    def heartbeat(self, renewals):
+        """One beat: renew every entry, refusing the scripted ones, like the hub.
+
+        Granted entries extend their row's lease from the fake hub
+        clock, so repeated beats prove a lease never lapses while the
+        agent runs. Refused entries answer ``ok`` false, like a 409.
+        """
+        entries = [(entry["repo"], entry["number"]) for entry in renewals]
+        self.calls.append(("heartbeat", entries))
+        if self.unreachable:
+            raise hub.HubUnreachable("hub away")
+        answers = []
+        base = self.hub_now if self.hub_now is not None else NOW
+        for entry in renewals:
+            if (entry["repo"], entry["number"]) in self.beat_refusals:
+                answers.append({**entry, "ok": False, "status": 409, "error": "taken"})
+                continue
+            for row in self.rows:
+                if (row["repo"], row["number"]) == (entry["repo"], entry["number"]):
+                    row["lease_expires"] = base + LEASE
+            answers.append({**entry, "ok": True})
+        return {"membership_epoch": 0, "now": self.hub_now, "renewals": answers}
 
 
 def hub_pass(
@@ -636,6 +668,193 @@ class HubReconcileTest(unittest.TestCase):
                 ("renew", "app", 8, live.agent),
             ],
         )
+
+
+class HubSkewedClockTest(unittest.TestCase):
+    """The reconcile verdict follows the hub clock, never the local one.
+
+    A host whose clock runs fast must not re-grant a lease the hub
+    still holds live; a host whose clock runs slow must not renew a
+    lease the hub already lapsed. With no hub clock (an older hub),
+    the verdict falls back to the local clock.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-hub-skew-")
+        self.addCleanup(self.tmp.cleanup)
+        self.db = os.path.join(self.tmp.name, "board.sqlite")
+
+    def reconcile(self, store, fake_hub, **fields):
+        stop = fields.pop("stop", FakeStop())
+        out = fields.pop("out", io.StringIO())
+        hub_now = fields.pop("hub_now", NOW)
+        fake_hub.hub_now = hub_now
+        values = {"stop_unit": stop, "out": out, "err": io.StringIO(), "now": NOW}
+        values.update(fields)
+        mode = drivehub.HubMode(fake_hub, HOST)
+        table = mode.reconcile(store, **values)
+        return table, stop, out.getvalue()
+
+    def test_live_hub_lease_renews_when_the_local_clock_runs_fast(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        made = claimed(store, "app", 7)
+        fake_hub = FakeHub()
+        fake_hub.rows = [hub_row("app", 7, made.agent, epoch=made.epoch)]
+        table, stop, _ = self.reconcile(store, fake_hub, now=NOW + 500.0)
+        self.assertIn(("renew", "app", 7, made.agent), fake_hub.calls)
+        self.assertEqual([call for call in fake_hub.calls if call[0] == "propose"], [])
+        self.assertEqual(stop.calls, [])
+        found = store.claim_of("app", 7)
+        assert found is not None
+        self.assertEqual(found.epoch, made.epoch)
+        self.assertEqual(table[("app", 7)], made.epoch)
+
+    def test_lapsed_hub_lease_regrants_when_the_local_clock_runs_slow(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        made = claimed(store, "app", 7)
+        fake_hub = FakeHub()
+        fake_hub.rows = [hub_row("app", 7, made.agent, epoch=made.epoch, lease=NOW - 1.0)]
+        fake_hub.receipts[("app", 7)] = made.epoch + 1
+        table, stop, logged = self.reconcile(store, fake_hub, now=NOW - 500.0)
+        self.assertIn(("propose", "app", 7, made.agent), fake_hub.calls)
+        self.assertEqual(stop.calls, [])
+        found = store.claim_of("app", 7)
+        assert found is not None
+        self.assertEqual(found.epoch, made.epoch + 1)
+        self.assertIn("re-grant", logged)
+
+    def test_missing_hub_clock_falls_back_to_the_local_clock(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        made = claimed(store, "app", 7)
+        fake_hub = FakeHub()
+        fake_hub.rows = [hub_row("app", 7, made.agent, epoch=made.epoch)]
+        table, stop, _ = self.reconcile(store, fake_hub, hub_now=None)
+        self.assertIn(("renew", "app", 7, made.agent), fake_hub.calls)
+        self.assertEqual(stop.calls, [])
+        self.assertEqual(table[("app", 7)], made.epoch)
+
+
+class HubHeartbeatTest(unittest.TestCase):
+    """One beat renews every locally held managed claim, between passes.
+
+    The heartbeat carries one renewal entry per held claim, so a
+    lease never lapses while its agent runs even when passes run
+    minutes apart. A refused renewal stops the units and drops the
+    local claim, exactly like the reconnect fence.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-hub-beat-")
+        self.addCleanup(self.tmp.cleanup)
+        self.db = os.path.join(self.tmp.name, "board.sqlite")
+
+    def beat(self, store, fake_hub, **fields):
+        stop = fields.pop("stop", FakeStop())
+        out = fields.pop("out", io.StringIO())
+        values = {"stop_unit": stop, "out": out, "err": io.StringIO(), "now": NOW}
+        values.update(fields)
+        mode = drivehub.HubMode(fake_hub, HOST)
+        hub_now = mode.heartbeat(store, **values)
+        return hub_now, stop, out.getvalue()
+
+    def test_beat_renews_every_held_managed_claim(self):
+        store = stored(self.db, [("app", 7, "open"), ("app", 8, "open")])
+        self.addCleanup(store.close)
+        first = claimed(store, "app", 7)
+        second = claimed(store, "app", 8)
+        fake_hub = FakeHub()
+        fake_hub.rows = [
+            hub_row("app", 7, first.agent, epoch=first.epoch),
+            hub_row("app", 8, second.agent, epoch=second.epoch),
+        ]
+        hub_now, stop, _ = self.beat(store, fake_hub)
+        self.assertEqual(hub_now, NOW)
+        beats = [call for call in fake_hub.calls if call[0] == "heartbeat"]
+        self.assertEqual(len(beats), 1)
+        self.assertEqual(sorted(beats[0][1]), [("app", 7), ("app", 8)])
+        self.assertEqual(stop.calls, [])
+        self.assertIsNotNone(store.claim_of("app", 7))
+        self.assertIsNotNone(store.claim_of("app", 8))
+
+    def test_beat_skips_unclaimed_and_foreign_rows(self):
+        store = stored(self.db, [("app", 7, "open"), ("app", 8, "open")])
+        self.addCleanup(store.close)
+        made = claimed(store, "app", 7)
+        store.claim("app", 8, "someone-else", "elsewhere", now=1000.0)
+        fake_hub = FakeHub()
+        fake_hub.rows = [hub_row("app", 7, made.agent, epoch=made.epoch)]
+        self.beat(store, fake_hub)
+        beats = [call for call in fake_hub.calls if call[0] == "heartbeat"]
+        self.assertEqual(len(beats), 1)
+        self.assertEqual(beats[0][1], [("app", 7)])
+
+    def test_beat_with_no_held_claims_posts_empty_renewals(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        fake_hub = FakeHub()
+        hub_now, stop, _ = self.beat(store, fake_hub)
+        self.assertEqual(hub_now, NOW)
+        beats = [call for call in fake_hub.calls if call[0] == "heartbeat"]
+        self.assertEqual(beats, [("heartbeat", [])])
+        self.assertEqual(stop.calls, [])
+
+    def test_refused_renewal_stops_and_drops_the_local_claim(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        made = claimed(store, "app", 7)
+        fake_hub = FakeHub()
+        fake_hub.rows = [hub_row("app", 7, made.agent, epoch=made.epoch)]
+        fake_hub.beat_refusals = {("app", 7)}
+        _, stop, logged = self.beat(store, fake_hub)
+        self.assertEqual(stop.calls, [("app", 7)])
+        self.assertIsNone(store.claim_of("app", 7))
+        self.assertIn("app#7", logged)
+
+    def test_unreachable_hub_marks_the_mode_down(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        claimed(store, "app", 7)
+        fake_hub = FakeHub()
+        fake_hub.unreachable = True
+        mode = drivehub.HubMode(fake_hub, HOST)
+        with self.assertRaises(drive.HubGone):
+            mode.heartbeat(
+                store, stop_unit=FakeStop(), out=io.StringIO(), err=io.StringIO(), now=NOW
+            )
+        self.assertTrue(mode.down)
+        beats = [call for call in fake_hub.calls if call[0] == "heartbeat"]
+        with self.assertRaises(drive.HubGone):
+            mode.heartbeat(
+                store, stop_unit=FakeStop(), out=io.StringIO(), err=io.StringIO(), now=NOW
+            )
+        self.assertEqual([call for call in fake_hub.calls if call[0] == "heartbeat"], beats)
+
+    def test_repeated_beats_keep_the_lease_live_between_passes(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        made = claimed(store, "app", 7)
+        fake_hub = FakeHub()
+        fake_hub.rows = [hub_row("app", 7, made.agent, epoch=made.epoch)]
+        mode = drivehub.HubMode(fake_hub, HOST)
+        stop = FakeStop()
+        for step in range(6):
+            fake_hub.hub_now = NOW + step * 30.0
+            hub_now = mode.heartbeat(
+                store, stop_unit=stop, out=io.StringIO(), err=io.StringIO(), now=NOW
+            )
+            self.assertEqual(hub_now, NOW + step * 30.0)
+        beats = [call for call in fake_hub.calls if call[0] == "heartbeat"]
+        self.assertEqual(len(beats), 6)
+        for beat in beats:
+            self.assertEqual(beat[1], [("app", 7)])
+        self.assertEqual(stop.calls, [])
+        found = store.claim_of("app", 7)
+        assert found is not None
+        self.assertEqual(found.epoch, made.epoch)
+        self.assertGreater(fake_hub.rows[0]["lease_expires"], fake_hub.hub_now)
 
 
 class HubStuckWiringTest(unittest.TestCase):
