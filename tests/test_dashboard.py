@@ -294,6 +294,46 @@ class PlanBand(unittest.TestCase):
         self.assertTrue(got["next_pass_in_s"] is not None and got["next_pass_in_s"] >= 0)
         self.assertTrue(len(got["next"]) >= 1)
 
+    def test_counts_down_from_the_pass_end_not_the_pass_start(self):
+        drive = {
+            "last_pass_at": T0 - 400,
+            "last_pass_end_at": T0 - 100,
+            "starts_remaining": 2,
+            "skipped_by_reason": {},
+        }
+        got = dashboard.plan_projection(drive, T0)
+        self.assertEqual(got["next_pass_in_s"], dashboard.PLAN_PASS_S - 100)
+
+    def test_a_running_pass_falls_back_to_the_pass_start(self):
+        drive = {
+            "last_pass_at": T0 - 100,
+            "last_pass_end_at": None,
+            "starts_remaining": 2,
+            "skipped_by_reason": {},
+        }
+        got = dashboard.plan_projection(drive, T0)
+        self.assertEqual(got["next_pass_in_s"], dashboard.PLAN_PASS_S - 100)
+
+    def test_a_pass_running_past_the_gap_reads_unknown(self):
+        drive = {
+            "last_pass_at": T0 - 400,
+            "last_pass_end_at": None,
+            "starts_remaining": 2,
+            "skipped_by_reason": {},
+        }
+        got = dashboard.plan_projection(drive, T0)
+        self.assertIsNone(got["next_pass_in_s"])
+
+    def test_a_wrong_typed_pass_end_falls_back_to_the_pass_start(self):
+        drive = {
+            "last_pass_at": T0 - 100,
+            "last_pass_end_at": "soon",
+            "starts_remaining": 2,
+            "skipped_by_reason": {},
+        }
+        got = dashboard.plan_projection(drive, T0)
+        self.assertEqual(got["next_pass_in_s"], dashboard.PLAN_PASS_S - 100)
+
     def test_waits_name_skip_reasons(self):
         drive = {
             "last_pass_at": T0 - 100,
@@ -543,16 +583,16 @@ class LocalTime(unittest.TestCase):
 
 
 class CadenceAgreement(unittest.TestCase):
-    """The plan countdown repeats the drive timer's cadence: one fact, one place.
+    """The plan countdown repeats the drive timer's gap: one fact, one place.
 
-    `drive.TIMER_ON_CALENDAR` owns the installed cadence; `PLAN_PASS_S`
+    `drive.TIMER_GAP` owns the installed gap; `PLAN_PASS_S`
     restates it in seconds, so this test pins the copies to agree.
     """
 
     def test_plan_pass_matches_the_drive_timer(self):
         from korapy import drive
 
-        self.assertEqual(drive.TIMER_ON_CALENDAR, "*:0/5")
+        self.assertEqual(drive.TIMER_GAP, "5min")
         self.assertEqual(dashboard.PLAN_PASS_S, 300)
 
 

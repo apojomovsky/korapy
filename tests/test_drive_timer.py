@@ -32,6 +32,10 @@ class UnitText(unittest.TestCase):
         self.assertIn("korapy drive", text)
         self.assertNotIn("--plan", text)
 
+    def test_service_kills_a_hung_pass_past_the_start_timeout(self):
+        text = drive.service_text()
+        self.assertIn(f"TimeoutStartSec={drive.SERVICE_TIMEOUT_START_SEC}", text)
+
     def test_service_exec_uses_the_shipped_binary_by_default(self):
         text = drive.service_text()
         self.assertIn(drive.TIMER_KORAPY_BIN, text)
@@ -41,11 +45,11 @@ class UnitText(unittest.TestCase):
         text = drive.service_text("/opt/fleet/bin/korapy")
         self.assertIn("ExecStart=/opt/fleet/bin/korapy drive", text)
 
-    def test_timer_wakes_a_pass_every_five_minutes_and_catches_up(self):
+    def test_timer_waits_for_a_gap_after_each_pass_instead_of_catching_up(self):
         text = drive.timer_text()
-        self.assertIn("OnCalendar=", text)
-        self.assertIn("0/5", text)
-        self.assertIn("Persistent=true", text)
+        self.assertIn(f"OnUnitInactiveSec={drive.TIMER_GAP}", text)
+        self.assertNotIn("OnCalendar=", text)
+        self.assertNotIn("Persistent=", text)
 
     def test_timer_and_service_share_one_basename(self):
         # systemd pairs foo.timer with foo.service by default, so the
@@ -182,19 +186,19 @@ class TimerState(unittest.TestCase):
 
 
 class PeriodSetting(unittest.TestCase):
-    def test_period_is_a_registered_setting_defaulting_to_the_shipped_cadence(self):
-        self.assertEqual(drive.settings.REGISTRY["drive.period"].default, drive.TIMER_ON_CALENDAR)
+    def test_period_is_a_registered_setting_defaulting_to_the_shipped_gap(self):
+        self.assertEqual(drive.settings.REGISTRY["drive.period"].default, drive.TIMER_GAP)
 
     def test_a_blank_period_is_rejected(self):
         with self.assertRaises(drive.settings.SettingsError):
             drive.settings.resolve(host={"drive.period": "  "}, project={}, env={})
 
     def test_timer_text_renders_a_given_period(self):
-        text = drive.timer_text("*-*-* *:00:00")
-        self.assertIn("OnCalendar=*-*-* *:00:00", text)
+        text = drive.timer_text("10min")
+        self.assertIn("OnUnitInactiveSec=10min", text)
 
-    def test_timer_text_defaults_to_the_shipped_cadence(self):
-        self.assertIn(f"OnCalendar={drive.TIMER_ON_CALENDAR}", drive.timer_text())
+    def test_timer_text_defaults_to_the_shipped_gap(self):
+        self.assertIn(f"OnUnitInactiveSec={drive.TIMER_GAP}", drive.timer_text())
 
     def test_timer_text_refuses_a_blank_period(self):
         for period in ("", "   "):
@@ -202,15 +206,42 @@ class PeriodSetting(unittest.TestCase):
                 drive.timer_text(period)
             self.assertEqual(ctx.exception.exit_code, 4)
 
+    def test_timer_text_refuses_old_calendar_cadences(self):
+        for period in ("*:0/5", "*-*-* *:00:00", "hourly", "weekly"):
+            with self.subTest(period=period):
+                with self.assertRaises(drive.TimerError) as ctx:
+                    drive.timer_text(period)
+                self.assertEqual(ctx.exception.exit_code, 4)
+
+    def test_old_calendar_cadences_are_rejected_as_a_setting(self):
+        for period in ("*:0/5", "*-*-* *:00:00", "hourly"):
+            with self.subTest(period=period):
+                with self.assertRaises(drive.settings.SettingsError):
+                    drive.settings.resolve(host={"drive.period": period}, project={}, env={})
+
+    def test_plain_timespans_are_accepted(self):
+        for period in ("5min", "90s", "1h 30min", "300", "1.5h"):
+            with self.subTest(period=period):
+                self.assertIn(f"OnUnitInactiveSec={period}", drive.timer_text(period))
+
+    def test_nonsense_tokens_are_rejected_before_anything_is_written(self):
+        for period in ("5 bananas", "-5min", "5min-", "min", "1h 30 bananas"):
+            with self.subTest(period=period):
+                with self.assertRaises(drive.TimerError) as ctx:
+                    drive.timer_text(period)
+                self.assertEqual(ctx.exception.exit_code, 4)
+                with self.assertRaises(drive.settings.SettingsError):
+                    drive.settings.resolve(host={"drive.period": period}, project={}, env={})
+
     def test_timer_text_refuses_control_characters(self):
-        for period in ("*-*-* *:00:00\nPersistent=false", "hourly\tdaily"):
+        for period in ("5min\nPersistent=false", "hourly\tdaily"):
             with self.subTest(period=period):
                 with self.assertRaises(drive.TimerError) as ctx:
                     drive.timer_text(period)
                 self.assertEqual(ctx.exception.exit_code, 4)
 
     def test_a_period_with_control_characters_is_rejected(self):
-        for period in ("*-*-* *:00:00\nPersistent=false", "hourly\tdaily"):
+        for period in ("5min\nPersistent=false", "hourly\tdaily"):
             with self.subTest(period=period):
                 with self.assertRaises(drive.settings.SettingsError):
                     drive.settings.resolve(host={"drive.period": period}, project={}, env={})
@@ -316,7 +347,22 @@ class InstallTimer(unittest.TestCase):
         def run(argv, timeout):
             raise AssertionError("a refused period must not reach systemctl")
 
-        for period in ("*-*-* *:00:00\nPersistent=false", "hourly\tdaily"):
+        for period in ("5min\nPersistent=false", "hourly\tdaily"):
+            with self.subTest(period=period):
+                with self.assertRaises(drive.TimerError) as ctx:
+                    drive.install_timer(env=env, run=run, period=period)
+                self.assertEqual(ctx.exception.exit_code, 4)
+        service_path, timer_path = drive.unit_paths(env=env)
+        self.assertFalse(os.path.exists(service_path))
+        self.assertFalse(os.path.exists(timer_path))
+
+    def test_a_calendar_shaped_period_writes_nothing_and_is_exit_4(self):
+        env = home_env()
+
+        def run(argv, timeout):
+            raise AssertionError("a refused period must not reach systemctl")
+
+        for period in ("*:0/5", "hourly"):
             with self.subTest(period=period):
                 with self.assertRaises(drive.TimerError) as ctx:
                     drive.install_timer(env=env, run=run, period=period)
@@ -359,13 +405,13 @@ class InstallVerb(unittest.TestCase):
 
         with (
             mock.patch.object(drive, "install_timer", return_value=("/s", "/t")) as installed,
-            mock.patch.object(drive.settings, "load", return_value={"drive.period": "*:0/5"}),
+            mock.patch.object(drive.settings, "load", return_value={"drive.period": "5min"}),
         ):
             with redirect_stdout(io.StringIO()):
                 code = drivehub.cmd_drive(
                     argparse.Namespace(plan=False, drive_verb="install-timer")
                 )
-        installed.assert_called_once_with(period="*:0/5")
+        installed.assert_called_once_with(period="5min")
         self.assertEqual(code, 0)
 
     def test_install_resolves_the_period_from_settings(self):
@@ -374,13 +420,13 @@ class InstallVerb(unittest.TestCase):
 
         with (
             mock.patch.object(drive, "install_timer", return_value=("/s", "/t")) as installed,
-            mock.patch.object(drive.settings, "load", return_value={"drive.period": "hourly"}),
+            mock.patch.object(drive.settings, "load", return_value={"drive.period": "10min"}),
         ):
             with redirect_stdout(io.StringIO()):
                 code = drivehub.cmd_drive(
                     argparse.Namespace(plan=False, drive_verb="install-timer")
                 )
-        installed.assert_called_once_with(period="hourly")
+        installed.assert_called_once_with(period="10min")
         self.assertEqual(code, 0)
 
     def test_install_with_unreadable_settings_is_exit_four(self):
@@ -446,7 +492,7 @@ class InstallVerb(unittest.TestCase):
         out = io.StringIO()
         with (
             mock.patch.object(drive, "install_timer", return_value=("/u/svc", "/u/tmr")),
-            mock.patch.object(drive.settings, "load", return_value={"drive.period": "*:0/5"}),
+            mock.patch.object(drive.settings, "load", return_value={"drive.period": "5min"}),
         ):
             with redirect_stdout(out):
                 code = drivehub.cmd_drive(
@@ -464,11 +510,11 @@ class InstallVerb(unittest.TestCase):
             seen.append(argv)
             return proc("")
 
-        _, timer_path = drive.install_timer(env=env, run=run, period="*-*-* *:00:00")
+        _, timer_path = drive.install_timer(env=env, run=run, period="10min")
         with open(timer_path, encoding="utf-8") as handle:
-            self.assertIn("OnCalendar=*-*-* *:00:00", handle.read())
+            self.assertIn("OnUnitInactiveSec=10min", handle.read())
 
-    def test_install_defaults_to_the_shipped_cadence(self):
+    def test_install_defaults_to_the_shipped_gap(self):
         env = home_env()
 
         def run(argv, timeout):
@@ -476,7 +522,7 @@ class InstallVerb(unittest.TestCase):
 
         _, timer_path = drive.install_timer(env=env, run=run)
         with open(timer_path, encoding="utf-8") as handle:
-            self.assertIn(f"OnCalendar={drive.TIMER_ON_CALENDAR}", handle.read())
+            self.assertIn(f"OnUnitInactiveSec={drive.TIMER_GAP}", handle.read())
 
     def test_install_failure_maps_to_the_public_exit_codes(self):
         import io
@@ -488,7 +534,7 @@ class InstallVerb(unittest.TestCase):
         ):
             with (
                 mock.patch.object(drive, "install_timer", side_effect=error),
-                mock.patch.object(drive.settings, "load", return_value={"drive.period": "*:0/5"}),
+                mock.patch.object(drive.settings, "load", return_value={"drive.period": "5min"}),
             ):
                 with redirect_stderr(io.StringIO()):
                     code = drivehub.cmd_drive(

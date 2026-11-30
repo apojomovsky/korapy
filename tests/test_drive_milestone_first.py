@@ -322,7 +322,7 @@ class MilestoneSettingTest(unittest.TestCase):
         root = os.path.join(tmp, "ops", "blue")
         os.makedirs(root)
         with open(os.path.join(root, "korapy.toml"), "w", encoding="utf-8") as handle:
-            handle.write("[drive]\nperiod = '*:0/5'\n")
+            handle.write("[drive]\nperiod = '5min'\n")
         project = projects_mod.Project(name="blue", unit_prefix="blue-agent-", root=root)
         self.assertEqual(drive.milestone_first_for([project]), {"blue": False})
 
