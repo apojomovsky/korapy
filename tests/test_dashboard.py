@@ -306,13 +306,23 @@ class PlanBand(unittest.TestCase):
 
     def test_a_running_pass_falls_back_to_the_pass_start(self):
         drive = {
+            "last_pass_at": T0 - 100,
+            "last_pass_end_at": None,
+            "starts_remaining": 2,
+            "skipped_by_reason": {},
+        }
+        got = dashboard.plan_projection(drive, T0)
+        self.assertEqual(got["next_pass_in_s"], dashboard.PLAN_PASS_S - 100)
+
+    def test_a_pass_running_past_the_gap_reads_unknown(self):
+        drive = {
             "last_pass_at": T0 - 400,
             "last_pass_end_at": None,
             "starts_remaining": 2,
             "skipped_by_reason": {},
         }
         got = dashboard.plan_projection(drive, T0)
-        self.assertEqual(got["next_pass_in_s"], 0)
+        self.assertIsNone(got["next_pass_in_s"])
 
     def test_a_wrong_typed_pass_end_falls_back_to_the_pass_start(self):
         drive = {

@@ -456,7 +456,12 @@ That writes the `korapy-drive` user units, reloads the manager and
 enables the timer. The gap is baked from `drive.period` at install
 time (default `5min` after the previous pass ends, with no catch-up
 when a pass overruns), so a new gap needs a
-reinstall, which overwrites hand edits to the installed units. Passes
+reinstall, which overwrites hand edits to the installed units. If you
+pinned the old calendar value (`drive.period='*:0/5'`), rewrite it as
+a timespan (for example `5min`) and reinstall: calendar shapes are
+rejected now. The shipped service kills a pass hung past 900 seconds
+(`TimeoutStartSec`), whatever the gap, and `korapy doctor` warns on a
+pass start that old with no pass end. Passes
 never install the timer themselves; installing is an explicit operator
 step. There is no dry run: `install-timer` refuses `--plan`.
 

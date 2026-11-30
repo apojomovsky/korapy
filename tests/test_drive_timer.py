@@ -220,9 +220,18 @@ class PeriodSetting(unittest.TestCase):
                     drive.settings.resolve(host={"drive.period": period}, project={}, env={})
 
     def test_plain_timespans_are_accepted(self):
-        for period in ("5min", "90s", "1h 30min"):
+        for period in ("5min", "90s", "1h 30min", "300", "1.5h"):
             with self.subTest(period=period):
                 self.assertIn(f"OnUnitInactiveSec={period}", drive.timer_text(period))
+
+    def test_nonsense_tokens_are_rejected_before_anything_is_written(self):
+        for period in ("5 bananas", "-5min", "5min-", "min", "1h 30 bananas"):
+            with self.subTest(period=period):
+                with self.assertRaises(drive.TimerError) as ctx:
+                    drive.timer_text(period)
+                self.assertEqual(ctx.exception.exit_code, 4)
+                with self.assertRaises(drive.settings.SettingsError):
+                    drive.settings.resolve(host={"drive.period": period}, project={}, env={})
 
     def test_timer_text_refuses_control_characters(self):
         for period in ("5min\nPersistent=false", "hourly\tdaily"):

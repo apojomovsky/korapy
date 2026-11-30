@@ -2034,6 +2034,9 @@ def load_pass_view() -> dict | None:
     finished. A missing or unreadable journal is None (no row: with no
     reading the row cannot judge). Blank and corrupt lines are
     skipped, the way the area report reads the same journal. Only the
+    live journal is read: a `pass_start` rotated into an archive with
+    no later `pass_end` in range goes quiet, so the row judges the
+    recent window, not the whole history. Only the
     CLI calls this; tests inject the view directly.
     """
     try:

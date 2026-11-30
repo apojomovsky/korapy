@@ -1347,6 +1347,16 @@ SERVICE_NAME = "korapy-drive.service"
 #: unit keeps working until one overwrites it.
 TIMER_GAP = "5min"
 
+#: One systemd timespan token: a number with an optional unit, the
+#: grammar `OnUnitInactiveSec=` parses. A bare number reads as seconds.
+_TIMESPAN_TOKEN = re.compile(
+    r"\d+(?:\.\d+)?"
+    r"(?:us|usec|µs|ms|msec|s|sec|secs|second|seconds"
+    r"|m|min|mins|minute|minutes"
+    r"|h|hr|hrs|hour|hours|d|day|days|w|week|weeks"
+    r"|M|month|months|y|year|years)?"
+)
+
 
 def _nonblank_period(value):
     """One timer gap's shape, for the settings layer: a non-blank string.
@@ -1356,13 +1366,21 @@ def _nonblank_period(value):
     line, so a blank gap would install a timer that never wakes, and a
     control character would bake a malformed unit that fails only later
     at daemon-reload: both fail here, exit 4, before anything is
-    written.
+    written. Every whitespace-separated token must be a systemd
+    timespan (a number with an optional unit like `5min`), so a typo
+    such as `5 bananas` or `-5min` fails here too instead of at
+    daemon-reload.
     """
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"must be a non-blank timer gap, not {value!r}")
     if any(_is_control_or_separator(ch) for ch in value):
         raise ValueError(f"must be a non-blank timer gap without control characters, not {value!r}")
     if any(ch in value for ch in "*?:/,") or not any(ch.isdigit() for ch in value):
+        raise ValueError(
+            f"must be a systemd timespan gap like '5min', not {value!r} "
+            "(OnCalendar cadences such as '*:0/5' are no longer accepted)"
+        )
+    if any(_TIMESPAN_TOKEN.fullmatch(token) is None for token in value.split()):
         raise ValueError(
             f"must be a systemd timespan gap like '5min', not {value!r} "
             "(OnCalendar cadences such as '*:0/5' are no longer accepted)"

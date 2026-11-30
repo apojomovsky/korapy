@@ -409,6 +409,40 @@ class AutoMergePassTest(unittest.TestCase):
         self.assertEqual(fake.calls, [])
         self.assertNotIn("merged", err.getvalue())
 
+    def test_rate_limited_merge_defers_to_the_next_pass(self):
+        from korapy.github import forge as ghforge
+
+        store = stored(self.db, [(REPO, 7, "open")])
+        self.addCleanup(store.close)
+        canned = self.write_record()
+        clock = Clock()
+        script = ScriptedRun(clock, [limited(), rate_limit_payload(clock, core_in=3600.0)])
+
+        def run(args, timeout=None, paced=False):
+            return script(args)
+
+        def unreachable(*args, **kwargs):
+            raise AssertionError("a rate-limited pass stops at the first forge read")
+
+        forge = ghforge.GithubForge(
+            lambda args: drivehub.in_pass_gh_run(
+                args, run=run, pacer=StubPacer(), now=clock.now, sleep=clock.sleep
+            ),
+            pacer=StubPacer(),
+            graphql_run=unreachable,
+        )
+        code, _, err, launcher = self.run_auto(
+            store,
+            forge,
+            {(REPO, 7): canned},
+            merge_run=lambda candidate: drivehub.merge_candidate_run(candidate, forge),
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(launcher.calls, [])
+        self.assertEqual(clock.sleeps, [])
+        self.assertEqual(script.calls[-1], ["api", "rate_limit"])
+        self.assertIn("korapy drive: cannot merge acme/app#9", err)
+
 
 class StubPacer:
     """No metering and no cooldown: the retry bound under test owns the wait."""
