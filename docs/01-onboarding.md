@@ -54,7 +54,7 @@ korapy new my-repo             # or a new project: scaffold, then init
 
 korapy doctor                  # is this project ready to run agents?
 korapy launch 42               # the first agent, on issue #42
-korapy drive install-timer   # repeat the pass every five minutes (explicit; nothing enables it for you)
+korapy drive install-timer   # repeat the pass with a gap between passes (explicit; nothing enables it for you)
 korapy drive --plan          # what the next pass would do, without changing anything
 ```
 
@@ -62,12 +62,14 @@ The timer is the one explicit operator step for repeating the pass:
 `install-timer` writes `korapy-drive.service` and `korapy-drive.timer`
 into `~/.config/systemd/user/`, reloads the manager, and enables the
 timer starting now. Nothing in korapy installs or enables units on its
-own, and no pass touches the timer. The timer wakes one pass every five
-minutes and catches up one missed tick after a reboot (`Persistent`).
+own, and no pass touches the timer. The timer starts one pass once the
+`drive.period` gap after the previous pass ends (default `5min`), with
+no catch-up when a pass overruns: a slow pass delays the next one
+instead of stacking behind it.
 It starts `korapy drive` from the `make install` location; when korapy
 lives elsewhere, edit the installed `ExecStart` line, which korapy
-never rewrites. A different cadence is the `drive.period` setting
-plus a reinstall, which bakes it into the installed `OnCalendar`
+never rewrites. A different gap is the `drive.period` setting
+plus a reinstall, which bakes it into the installed `OnUnitInactiveSec`
 line (a hand edit there also works, until the next reinstall
 overwrites it). The timer runs while the user manager runs, so keep
 linger on (the doctor checks that too). `korapy doctor` reports a

@@ -543,16 +543,16 @@ class LocalTime(unittest.TestCase):
 
 
 class CadenceAgreement(unittest.TestCase):
-    """The plan countdown repeats the drive timer's cadence: one fact, one place.
+    """The plan countdown repeats the drive timer's gap: one fact, one place.
 
-    `drive.TIMER_ON_CALENDAR` owns the installed cadence; `PLAN_PASS_S`
+    `drive.TIMER_GAP` owns the installed gap; `PLAN_PASS_S`
     restates it in seconds, so this test pins the copies to agree.
     """
 
     def test_plan_pass_matches_the_drive_timer(self):
         from korapy import drive
 
-        self.assertEqual(drive.TIMER_ON_CALENDAR, "*:0/5")
+        self.assertEqual(drive.TIMER_GAP, "5min")
         self.assertEqual(dashboard.PLAN_PASS_S, 300)
 
 

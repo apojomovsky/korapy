@@ -453,8 +453,9 @@ korapy drive install-timer
 ```
 
 That writes the `korapy-drive` user units, reloads the manager and
-enables the timer. The cadence is baked from `drive.period` at install
-time (default `*:0/5`, every five minutes), so a new cadence needs a
+enables the timer. The gap is baked from `drive.period` at install
+time (default `5min` after the previous pass ends, with no catch-up
+when a pass overruns), so a new gap needs a
 reinstall, which overwrites hand edits to the installed units. Passes
 never install the timer themselves; installing is an explicit operator
 step. There is no dry run: `install-timer` refuses `--plan`.

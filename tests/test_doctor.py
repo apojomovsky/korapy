@@ -1140,5 +1140,30 @@ class QuotaFreshness(unittest.TestCase):
         self.assertEqual(doctor.exit_code(checks), 0)
 
 
+class DrivePassTest(unittest.TestCase):
+    """The `drive-pass` row: quiet unless a pass started with no end past the timeout."""
+
+    T0 = 1_800_000_000.0
+
+    def test_no_reading_carries_no_row(self):
+        checks = doctor.run_checks(env(), now=self.T0)
+        self.assertNotIn("drive-pass", names(checks))
+
+    def test_a_finished_pass_is_quiet(self):
+        checks = doctor.run_checks(env(pass_view={"pending_since": None}), now=self.T0)
+        self.assertNotIn("drive-pass", names(checks))
+
+    def test_a_fresh_unfinished_pass_is_quiet(self):
+        checks = doctor.run_checks(env(pass_view={"pending_since": self.T0 - 60}), now=self.T0)
+        self.assertNotIn("drive-pass", names(checks))
+
+    def test_a_stale_unfinished_pass_warns_naming_the_fix(self):
+        checks = doctor.run_checks(env(pass_view={"pending_since": self.T0 - 3600}), now=self.T0)
+        found = [check for check in checks if check.name == "drive-pass"]
+        self.assertEqual([check.status for check in found], ["warn"])
+        self.assertIn("korapy drive", found[0].fix)
+        self.assertEqual(doctor.exit_code(checks), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

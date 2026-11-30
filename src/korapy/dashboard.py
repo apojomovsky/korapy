@@ -46,7 +46,7 @@ def _has(signal, text):
     return _SIGNAL[signal].search(text) is not None
 
 
-#: Seconds between drive passes (`korapy-drive.timer` `*:0/5`): the one
+#: Seconds between drive passes (the `korapy-drive.timer` gap): the one
 #: source for the plan band's "next pass in N".
 PLAN_PASS_S = 300
 

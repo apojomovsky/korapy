@@ -12,12 +12,15 @@ network, no real state dir.
 """
 
 import io
+import json
 import os
 import tempfile
 import unittest
 from unittest import mock
 
 from korapy import drive, drivehub, reviewrecord
+from korapy.github import gh
+from tests.test_github_retry import Clock, ScriptedRun, limited, rate_limit_payload
 from korapy.eligibility import LinkedPull, TicketRow
 from tests.test_drive import stored
 from tests.test_drive_claims import FakeLauncher, drive_pass
@@ -405,3 +408,61 @@ class AutoMergePassTest(unittest.TestCase):
         self.assertEqual(fake.requested, [])
         self.assertEqual(fake.calls, [])
         self.assertNotIn("merged", err.getvalue())
+
+
+class StubPacer:
+    """No metering and no cooldown: the retry bound under test owns the wait."""
+
+    def __init__(self):
+        self.cooldowns = []
+
+    def acquire(self, *args, **kwargs):
+        return None
+
+    def charge(self, *args, **kwargs):
+        return None
+
+    def cooldown(self, seconds):
+        self.cooldowns.append(seconds)
+
+
+class InPassForgeTest(unittest.TestCase):
+    """The pass's own forge never sleeps out a reset: a rate-limited merge defers.
+
+    The in-pass forge runs `paced_run_with_reset_wait` with a zero
+    reset-wait bound, so a merge that trips a core limit gives up at
+    once (the pass logs it and the next pass retries) instead of
+    holding the drive lock until the reset.
+    """
+
+    def test_the_in_pass_reset_wait_bound_is_zero(self):
+        self.assertEqual(drivehub.DRIVE_MERGE_BUDGET_S, 0)
+
+    def test_the_pass_forge_runs_through_the_zero_budget_wait(self):
+        from korapy.github import forge as ghforge
+
+        forge = drivehub.in_pass_forge()
+        self.assertIsInstance(forge, ghforge.GithubForge)
+        self.assertIs(forge._run, drivehub.in_pass_gh_run)
+
+    def test_a_rate_limited_merge_gives_up_without_sleeping(self):
+        clock = Clock()
+        script = ScriptedRun(clock, [limited(), rate_limit_payload(clock, core_in=3600.0)])
+
+        def run(args, timeout=None, paced=False):
+            return script(args)
+
+        with self.assertRaises(gh.GhError) as caught:
+            drivehub.in_pass_gh_run(
+                ["api", "repos/acme/app/pulls/9/merge"],
+                run=run,
+                pacer=StubPacer(),
+                now=clock.now,
+                sleep=clock.sleep,
+            )
+        self.assertEqual(caught.exception.kind, "unavailable")
+        self.assertEqual(clock.sleeps, [])
+        self.assertEqual(
+            script.calls[-1],
+            ["api", "rate_limit"],
+        )
