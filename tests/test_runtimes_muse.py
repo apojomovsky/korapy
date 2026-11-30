@@ -152,15 +152,23 @@ class ResumeArgv(SessionCase):
             ],
         )
 
-    def test_a_resume_takes_no_model_from_the_config(self):
+    def test_a_resume_without_an_override_passes_the_recorded_model(self):
         self.write_config_model("muse/spark-1")
+        argv = muse.RUNTIME.argv(self.sdir, PROMPT, resume=EXISTING_ID)
+        self.assertEqual(argv[argv.index("--model") + 1], "spark-1")
+
+    def test_a_resume_with_no_recorded_model_passes_no_model(self):
+        with open(os.path.join(self.sdir, "muse.json"), "w", encoding="utf-8") as handle:
+            json.dump({}, handle)
         self.assertNotIn("--model", muse.RUNTIME.argv(self.sdir, PROMPT, resume=EXISTING_ID))
 
-    def test_a_resume_model_override_takes_the_same_stripped_path(self):
+    def test_a_resume_model_override_beats_the_recorded_model(self):
+        self.write_config_model("muse/spark-1")
         for override in ("muse/other", "other"):
             with self.subTest(override=override):
                 argv = muse.RUNTIME.argv(self.sdir, PROMPT, resume=EXISTING_ID, model=override)
                 self.assertEqual(argv[argv.index("--model") + 1], "other")
+                self.assertNotIn("spark-1", argv)
 
     def test_a_resumed_reviewer_keeps_disable_write(self):
         argv = muse.RUNTIME.argv(
@@ -461,10 +469,10 @@ class DashC(SessionCase):
         argv = muse.RUNTIME.argv(self.sdir, PROMPT, session_id=SESSION_ID)
         self.assertEqual(argv[argv.index("-c") + 1], 'name="x-${SECRET}"')
 
-    def test_a_resume_keeps_dash_c_but_takes_no_model_from_the_config(self):
+    def test_a_resume_keeps_dash_c_and_passes_the_recorded_model(self):
         self.write_config({"model": "muse/spark-1", "tab.width": 4})
         argv = muse.RUNTIME.argv(self.sdir, PROMPT, resume=EXISTING_ID)
-        self.assertNotIn("--model", argv)
+        self.assertEqual(argv[argv.index("--model") + 1], "spark-1")
         self.assertIn("-c", argv)
         self.assertEqual(argv[argv.index("-c") + 1], "tab.width=4")
 

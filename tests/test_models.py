@@ -237,6 +237,20 @@ class BareId(unittest.TestCase):
         self.assertEqual(models.bare_id("muse/a/b"), "a/b")
 
 
+class MissingDefaultChain(unittest.TestCase):
+    def test_a_muse_profile_without_a_default_chain_runs_the_runtime_default(self):
+        self.assertTrue(models.missing_default_chain("muse", {}))
+        self.assertTrue(models.missing_default_chain("muse", {"reviewer": ["a/x"]}))
+        self.assertTrue(models.missing_default_chain("muse", None))
+
+    def test_a_muse_profile_with_a_default_chain_names_its_model(self):
+        self.assertFalse(models.missing_default_chain("muse", {"default": ["a/x"]}))
+
+    def test_a_runtime_without_a_default_model_never_warns(self):
+        self.assertFalse(models.missing_default_chain("omp", {}))
+        self.assertFalse(models.missing_default_chain("ghost", {}))
+
+
 def pool(*names):
     return [accounts.Provider(name=name, reader="fake:Reader") for name in names]
 

@@ -263,5 +263,37 @@ class MissingDefault(unittest.TestCase):
         self.assertNotIn("profile-default", by_name(checks))
 
 
+class MissingDefaultChain(unittest.TestCase):
+    def test_a_default_profile_without_a_chain_warns_naming_the_setting(self):
+        parsed = profiles.validate({"default": {"runtime": "muse"}}, [])
+        checks = check(state(parsed=parsed), [dep("muse")])
+        rows = by_name(checks)
+        self.assertEqual(rows["profile-models"].status, "warn")
+        self.assertIn("default", rows["profile-models"].detail)
+        self.assertIn("muse", rows["profile-models"].detail)
+        self.assertIn("[profiles.default.models.default]", rows["profile-models"].fix)
+        self.assertEqual(doctor.exit_code(checks), 0)
+
+    def test_a_default_profile_with_a_chain_carries_no_warning(self):
+        checks = check(state(parsed=declared()), [dep("muse"), dep("omp")])
+        self.assertNotIn("profile-models", by_name(checks))
+
+    def test_a_default_profile_on_a_runtime_without_a_default_carries_no_warning(self):
+        parsed = profiles.validate({"default": {"runtime": "omp"}}, [])
+        checks = check(state(parsed=parsed), [dep("omp")])
+        self.assertNotIn("profile-models", by_name(checks))
+
+    def test_no_declared_default_carries_no_chain_warning(self):
+        fast = profiles.validate({"fast": {"runtime": "muse"}}, [])
+        checks = check(state(parsed=fast), [dep("muse")])
+        rows = by_name(checks)
+        self.assertNotIn("profile-models", rows)
+        self.assertEqual(rows["profile-default"].status, "fail")
+
+    def test_a_broken_declaration_carries_no_chain_warning(self):
+        checks = check(state(error="profile 'fast': unknown runtime 'nope'"), [])
+        self.assertNotIn("profile-models", by_name(checks))
+
+
 if __name__ == "__main__":
     unittest.main()

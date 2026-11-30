@@ -36,6 +36,7 @@ from korapy import (
     host_ledger,
     hub,
     launch,
+    models,
     paths,
     pressure,
     profiles,
@@ -1077,15 +1078,46 @@ def _check_profile_default(state: ProfileState) -> list[Check]:
     return [Check("profile-default", "fail", detail, profiles.MISSING_DEFAULT_FIX)]
 
 
+def _check_profile_models(state: ProfileState) -> list[Check]:
+    """The `profile-models` warning: the default profile names no model.
+
+    A default profile on a runtime with its own default model
+    (`models.missing_default_chain`) and no `[models.default]` chain
+    runs every launch and resume on the runtime's default, which may
+    cost more than a chained model. A warning, never a fail: the runs
+    still pass the quota gate. No declared default, a broken
+    declaration, or a declared chain carries no row.
+    """
+    if state.error is not None:
+        return []
+    default = profiles.declared_default(state.parsed)
+    if default is None:
+        return []
+    if not models.missing_default_chain(default.runtime, default.models):
+        return []
+    return [
+        Check(
+            "profile-models",
+            "warn",
+            f"profile {default.name!r} uses runtime {default.runtime!r} with no "
+            "[models.default] chain: every launch and resume runs the "
+            "runtime's own default model",
+            "declare [profiles.default.models.default] with a chain, "
+            'e.g. chain = ["provider-a/model-x"], then run `korapy doctor` again',
+        )
+    ]
+
+
 def check_profiles(state: ProfileState, dep_results) -> list[Check]:
-    """The profile rows: declarations, runtimes, override, default and shadows.
+    """The profile rows: declarations, runtimes, override, default, models, shadows.
 
     Pure over the readings in `state`: declarations validate, every
     selection, pin, override and committed default names a declared
     profile, every referenced runtime resolves, an expired override
     fails until reset, and a missing default over declared profiles (or
     over none at all) fails naming the fix. Unknown runtime, missing
-    binary, expiry and a missing default fail; a shadowed name is a note.
+    binary, expiry and a missing default fail; a shadowed name and a
+    missing default chain on a default-model runtime are notes.
     """
     if state.error is not None:
         return [
@@ -1097,6 +1129,7 @@ def check_profiles(state: ProfileState, dep_results) -> list[Check]:
         *_check_profile_runtimes(state, dep_results),
         *_check_profile_override(state),
         *_check_profile_default(state),
+        *_check_profile_models(state),
         *_check_profile_shadows(state),
     ]
 

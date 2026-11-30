@@ -70,7 +70,18 @@ from collections.abc import Callable
 from importlib import resources
 from typing import NamedTuple
 
-from korapy import detect, gc, paths, profiles, projects, runtimes, settings, tracker, worktrees
+from korapy import (
+    detect,
+    gc,
+    models,
+    paths,
+    profiles,
+    projects,
+    runtimes,
+    settings,
+    tracker,
+    worktrees,
+)
 
 OK, NOTHING, USAGE = 0, 1, 4
 
@@ -494,17 +505,29 @@ def _profiles_block(inputs):
     the `[profile]` default selection naming it, so its launches resolve
     without any operator switch: there is no shipped default to fall back
     to. A `--runtime` writes that runtime instead of the default one.
-    Model chains are never written: detection does not know them.
+    Model chains are never written: detection does not know them. On a
+    runtime with its own default model (`models.missing_default_chain`)
+    the block also carries a commented chain naming the setting, so the
+    first launch does not silently bill the runtime's default.
     """
     runtime = inputs.runtime or DEFAULT_PROFILE_RUNTIME
-    return (
-        "[profile]\n"
-        f"default = {json.dumps(profiles.DEFAULT_PROFILE_NAME)}\n"
-        "\n"
-        "[profiles.default]\n"
-        f"runtime = {json.dumps(runtime)}\n"
-        "\n"
-    )
+    lines = [
+        "[profile]",
+        f"default = {json.dumps(profiles.DEFAULT_PROFILE_NAME)}",
+        "",
+        "[profiles.default]",
+        f"runtime = {json.dumps(runtime)}",
+        "",
+    ]
+    if models.missing_default_chain(runtime, {}):
+        lines += [
+            "# No [models.default] chain is declared, so every run uses the",
+            "# runtime's own default model. Declare a chain to pin one:",
+            "# [profiles.default.models.default]",
+            '# chain = ["provider-a/model-x", "provider-b/model-y"]',
+            "",
+        ]
+    return "\n".join(lines) + "\n"
 
 
 def render(inputs):
