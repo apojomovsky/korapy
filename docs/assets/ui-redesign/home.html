@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>korapy: home (redesign mockup)</title>
+<link rel="stylesheet" href="mockup.css">
+</head>
+<body>
+<header class="top">
+  <span class="brand">korapy</span>
+  <nav class="tabs" aria-label="views">
+    <a href="home.html" aria-current="page">Home</a>
+    <a href="tickets.html">Tickets</a>
+    <a href="limits.html">Limits</a>
+    <a href="#">Log</a>
+  </nav>
+  <span class="keys"><kbd>?</kbd> keys <kbd>:</kbd> go to</span>
+  <span class="age" role="status">data as of 19:42:16, 8 s old</span>
+</header>
+<main>
+  <p class="verdict" role="status" aria-label="fleet verdict">
+    <span class="st you">3 need you</span>
+    <span class="st run">3 agents running</span>
+    <span class="st ok">limits fine</span>
+    <span class="st ok">loop running, next pass in 3 min</span>
+  </p>
+
+  <div class="grid">
+    <div class="stack">
+      <section class="card needs" aria-labelledby="needs-h">
+        <h2 id="needs-h">Needs you <span class="count">(3)</span></h2>
+        <ol>
+          <li>
+            <span class="st you" aria-hidden="true"></span>
+            <span class="what">Decision: repo-a#38 asks you to choose a cache layout</span>
+            <span class="why">The worker stopped with an Options block (3 options, one recommended). Asked 3 h ago.</span>
+            <span class="do">Answer on the ticket; the loop resumes the same session.</span>
+            <a class="go" href="tickets.html">open #38 &#8594;</a>
+          </li>
+          <li>
+            <span class="st lost" aria-hidden="true"></span>
+            <span class="what">Agent lost: repo-a#44 worker stopped 25 min ago with no result</span>
+            <span class="why">The process is gone and no exit was recorded. The ticket is still claimed, so nothing else will pick it up.</span>
+            <span class="do">Resume it, or release the claim.</span>
+            <a class="go" href="tickets.html">why? &#8594;</a>
+          </li>
+          <li>
+            <span class="st warn" aria-hidden="true"></span>
+            <span class="what">Stuck: repo-b#12 has been in review for 9 h</span>
+            <span class="why">No reviewer is running and none is queued: the review slot is held by repo-b#9.</span>
+            <span class="do">See the ticket's timeline for the cause.</span>
+            <a class="go" href="tickets.html">why? &#8594;</a>
+          </li>
+        </ol>
+      </section>
+
+      <section class="card" aria-labelledby="run-h">
+        <h2 id="run-h">Running now <span class="count">(3 running, 1 lost)</span></h2>
+        <p class="sub">Newest activity first. Select a row to peek at its output.</p>
+        <table>
+          <thead><tr><th>Status</th><th>Ticket</th><th>Doing</th><th class="hide-phone">For</th><th class="hide-phone">Model</th></tr></thead>
+          <tbody>
+            <tr class="sel">
+              <td><span class="st run">running</span></td>
+              <td><span class="tk">repo-a#42</span> <span class="chip">reviewer</span><br><span class="title">Dashboard: one verdict line</span></td>
+              <td class="doing">reviewing round 2 against the acceptance criteria</td>
+              <td class="hide-phone">18 min</td>
+              <td class="hide-phone"><span class="chip">model-m1</span></td>
+            </tr>
+            <tr>
+              <td><span class="st run">running</span></td>
+              <td><span class="tk">repo-b#7</span> <span class="chip">worker</span><br><span class="title">Board sync retries</span></td>
+              <td class="doing">running the test suite (2 min)</td>
+              <td class="hide-phone">41 min</td>
+              <td class="hide-phone"><span class="chip">model-m2</span></td>
+            </tr>
+            <tr>
+              <td><span class="st quiet">quiet 16 min</span></td>
+              <td><span class="tk">repo-a#41</span> <span class="chip">worker</span><br><span class="title">Disk view per project</span></td>
+              <td class="doing">waiting on CI checks for its pull request</td>
+              <td class="hide-phone">50 min</td>
+              <td class="hide-phone"><span class="chip">model-m1</span></td>
+            </tr>
+            <tr>
+              <td><span class="st lost">lost</span></td>
+              <td><span class="tk">repo-a#44</span> <span class="chip">worker</span><br><span class="title">Journal archive reader</span></td>
+              <td class="doing muted">last seen: editing the reader tests</td>
+              <td class="hide-phone">ended 25 min ago</td>
+              <td class="hide-phone"><span class="chip">model-m1</span></td>
+            </tr>
+          </tbody>
+        </table>
+        <p class="tiny muted">7 ended today. <a href="#">show them</a></p>
+      </section>
+
+      <section class="card" aria-labelledby="pipe-h">
+        <h2 id="pipe-h">Pipeline</h2>
+        <p class="sub">Open tickets per stage. A highlighted cell holds something that needs you.</p>
+        <div class="lanes">
+          <div class="lane head"><div></div><div>Queued</div><div>Blocked</div><div>Working</div><div>In review</div><div>Fixing</div><div>Shipping</div><div>Merged today</div></div>
+          <div class="lane">
+            <div class="pname">proj-a <small>issue mode</small></div>
+            <a class="cell" data-stage="Queued" href="tickets.html"><b>4</b></a>
+            <a class="cell" data-stage="Blocked" href="tickets.html"><b>2</b> by #30</a>
+            <a class="cell you" data-stage="Working" href="tickets.html"><b>3</b> 1 lost</a>
+            <a class="cell" data-stage="In review" href="tickets.html"><b>1</b></a>
+            <a class="cell zero" data-stage="Fixing" href="tickets.html"><b>0</b></a>
+            <a class="cell" data-stage="Shipping" href="tickets.html"><b>1</b></a>
+            <a class="cell" data-stage="Merged today" href="tickets.html"><b>3</b></a>
+          </div>
+          <div class="lane">
+            <div class="pname">proj-b <small>board mode</small></div>
+            <a class="cell" data-stage="Queued" href="tickets.html"><b>6</b></a>
+            <a class="cell zero" data-stage="Blocked" href="tickets.html"><b>0</b></a>
+            <a class="cell" data-stage="Working" href="tickets.html"><b>1</b></a>
+            <a class="cell warn" data-stage="In review" href="tickets.html"><b>1</b> 9 h</a>
+            <a class="cell" data-stage="Fixing" href="tickets.html"><b>1</b> round 2</a>
+            <a class="cell zero" data-stage="Shipping" href="tickets.html"><b>0</b></a>
+            <a class="cell" data-stage="Merged today" href="tickets.html"><b>1</b></a>
+          </div>
+        </div>
+      </section>
+
+      <section class="card" aria-labelledby="lim-h">
+        <h2 id="lim-h">Limits <span class="count">(the tightest one of each kind)</span></h2>
+        <ul class="limits">
+          <li><span class="lbl">Provider allowance</span><span>provider-a: 42% of the weekly window used, resets Thu 21:00</span><svg class="meter" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect class="track" width="100" height="6" rx="3"/><rect class="fill-ok" width="42" height="6" rx="3"/></svg></li>
+          <li><span class="lbl">GitHub requests</span><span>1,240 of 5,000 left this hour, resets 20:10</span><svg class="meter" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect class="track" width="100" height="6" rx="3"/><rect class="fill-ok" width="75" height="6" rx="3"/></svg></li>
+          <li><span class="lbl">Agent slots</span><span>3 of 6 in use; daily starts 4 of 50</span><svg class="meter" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect class="track" width="100" height="6" rx="3"/><rect class="fill-ok" width="50" height="6" rx="3"/></svg></li>
+          <li><span class="lbl">Host</span><span>CPU 40%, memory 55% used, not saturated</span><svg class="meter" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect class="track" width="100" height="6" rx="3"/><rect class="fill-ok" width="55" height="6" rx="3"/></svg></li>
+          <li><span class="lbl">Disk</span><span>45 GB of 100 GB used on /state</span><svg class="meter" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect class="track" width="100" height="6" rx="3"/><rect class="fill-ok" width="45" height="6" rx="3"/></svg></li>
+        </ul>
+        <p class="tiny muted"><a href="limits.html">all limits and what is held &#8594;</a></p>
+      </section>
+    </div>
+
+    <aside class="card" aria-labelledby="peek-h">
+      <div class="peek-head">
+        <h2 id="peek-h">repo-a#42 reviewer</h2>
+        <span class="st run">running</span>
+      </div>
+      <p class="sub">Dashboard: one verdict line</p>
+      <dl class="facts">
+        <dt>Doing</dt><dd>reviewing round 2 against the acceptance criteria</dd>
+        <dt>Stage</dt><dd>In review, round 2 (fixes sent back once)</dd>
+        <dt>Running for</dt><dd>18 min, last output 40 s ago</dd>
+        <dt>Model</dt><dd>model-m1 on runtime-x, profile default</dd>
+        <dt>Project</dt><dd>proj-a</dd>
+      </dl>
+      <div class="btns"><button type="button">pause peek</button><button type="button">open ticket</button><button type="button">copy link</button></div>
+      <pre class="peek" aria-label="recent output">19:39:02  read docs/12-web-dashboard.md
+19:39:40  read src/korapy/web/views.js (lines 1-200)
+19:40:11  -&gt; run: make test
+19:41:30  tests pass (412)
+19:41:58  checking criterion 3: verdict names the loop state
+19:42:08  finding: verdict omits a paused loop (minor)</pre>
+      <p class="tiny muted">Last 50 lines from the session, read-only.</p>
+      <h2>Shipped recently</h2>
+      <ul class="shipped">
+        <li>repo-a#36 merged 1 h ago, 2 review rounds</li>
+        <li>repo-b#5 merged 3 h ago, 1 round</li>
+        <li>repo-a#35 merged 5 h ago, 1 round</li>
+      </ul>
+    </aside>
+  </div>
+</main>
+<nav class="bottom" aria-label="views">
+  <a href="home.html" aria-current="page">Home</a>
+  <a href="tickets.html">Tickets</a>
+  <a href="limits.html">Limits</a>
+  <a href="#">Log</a>
+</nav>
+</body>
+</html>

@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>korapy: limits (redesign mockup)</title>
+<link rel="stylesheet" href="mockup.css">
+</head>
+<body>
+<header class="top">
+  <span class="brand">korapy</span>
+  <nav class="tabs" aria-label="views">
+    <a href="home.html">Home</a>
+    <a href="tickets.html">Tickets</a>
+    <a href="limits.html" aria-current="page">Limits</a>
+    <a href="#">Log</a>
+  </nav>
+  <span class="keys"><kbd>?</kbd> keys <kbd>:</kbd> go to</span>
+  <span class="age" role="status">data as of 19:42:16, 8 s old</span>
+</header>
+<main>
+  <p class="verdict" role="status">
+    <span class="st ok">Nothing is waiting on a limit</span>
+    <span class="st warn">1 reading is too old to trust</span>
+    <span class="st held">1 ticket held</span>
+  </p>
+  <div class="lgrid">
+    <section class="card" aria-labelledby="prov-h">
+      <h2 id="prov-h">Agent provider allowance</h2>
+      <p class="sub">What the providers allow before the gate stops new starts.</p>
+      <ul class="rows">
+        <li><span><b>provider-a</b> weekly</span><svg class="meter" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect class="track" width="100" height="6" rx="3"/><rect class="fill-ok" width="42" height="6" rx="3"/><rect class="mark" x="85" width="1" height="6"/></svg><span class="r">42% used</span></li>
+        <li><span class="muted">resets</span><span>Thu 21:00, in 3 d 4 h. Read 40 s ago.</span><span class="r st ok">fine</span></li>
+        <li><span><b>provider-b</b> daily</span><svg class="meter" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect class="track" width="100" height="6" rx="3"/><rect class="fill-warn" width="88" height="6" rx="3"/><rect class="mark" x="85" width="1" height="6"/></svg><span class="r">88% used?</span></li>
+        <li><span class="muted">reading</span><span>22 d old, an estimate. The gate treats it as unknown and skips this provider. Run <code>korapy quota refresh</code>.</span><span class="r st warn">too old</span></li>
+      </ul>
+      <p class="sowhat">So what: new starts use provider-a. The tick marks the stop line (85%).</p>
+    </section>
+
+    <section class="card" aria-labelledby="gh-h">
+      <h2 id="gh-h">GitHub request budget</h2>
+      <p class="sub">Shared by every project on this host; the pacer slows calls before it runs out.</p>
+      <div class="big">1,240 <span class="small muted">of 5,000 left</span></div>
+      <ul class="rows">
+        <li><span>REST</span><svg class="meter" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect class="track" width="100" height="6" rx="3"/><rect class="fill-ok" width="25" height="6" rx="3"/></svg><span class="r">resets 20:10</span></li>
+        <li><span>GraphQL</span><svg class="meter" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect class="track" width="100" height="6" rx="3"/><rect class="fill-ok" width="61" height="6" rx="3"/></svg><span class="r">resets 20:25</span></li>
+      </ul>
+      <p class="sowhat">So what: pacing is normal. At the last hour's rate this lasts until the reset.</p>
+    </section>
+
+    <section class="card" aria-labelledby="host-h">
+      <h2 id="host-h">Slots and host</h2>
+      <p class="sub">How many agents may run, and what the host can take.</p>
+      <ul class="rows">
+        <li><span>Agent slots</span><svg class="meter" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect class="track" width="100" height="6" rx="3"/><rect class="fill-ok" width="50" height="6" rx="3"/></svg><span class="r">3 of 6</span></li>
+        <li><span>Daily starts</span><svg class="meter" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect class="track" width="100" height="6" rx="3"/><rect class="fill-ok" width="8" height="6" rx="3"/></svg><span class="r">4 of 50</span></li>
+        <li><span>CPU</span><svg class="meter" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect class="track" width="100" height="6" rx="3"/><rect class="fill-ok" width="40" height="6" rx="3"/><rect class="mark" x="19" width="1" height="6"/></svg><span class="r">40% busy</span></li>
+        <li><span>Memory</span><svg class="meter" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect class="track" width="100" height="6" rx="3"/><rect class="fill-ok" width="55" height="6" rx="3"/><rect class="mark" x="19" width="1" height="6"/></svg><span class="r">55% used</span></li>
+        <li><span>Shares</span><span>proj-a 1 running (limit 3), proj-b 1 (limit 3)</span><span class="r"></span></li>
+      </ul>
+      <p class="sowhat">So what: room for 3 more agents. The tick is what the loop reserved for its agents.</p>
+    </section>
+
+    <section class="card" aria-labelledby="disk-h">
+      <h2 id="disk-h">Disk</h2>
+      <p class="sub">The state and cache disks korapy writes to.</p>
+      <ul class="rows">
+        <li><span>/state</span><svg class="meter" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect class="track" width="100" height="6" rx="3"/><rect class="fill-ok" width="45" height="6" rx="3"/></svg><span class="r">55 GB free</span></li>
+        <li><span>/cache</span><svg class="meter" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect class="track" width="100" height="6" rx="3"/><rect class="fill-ok" width="9" height="6" rx="3"/></svg><span class="r">91 GB free</span></li>
+      </ul>
+      <p class="sowhat">So what: plenty of room; gc has nothing urgent.</p>
+    </section>
+
+    <section class="card" aria-labelledby="held-h">
+      <h2 id="held-h">Held and paused</h2>
+      <p class="sub">Everything a person stopped on purpose, and why.</p>
+      <ul class="rows">
+        <li><span>Loop</span><span>running; last pass 1 min ago finished cleanly</span><span class="r st ok">running</span></li>
+        <li><span>repo-a#50</span><span>hold label, set 2 d ago: "wait for the hub design"</span><span class="r st held">held</span></li>
+        <li><span>Area locks</span><span>web/ locked by repo-a#42</span><span class="r muted">1 lock</span></li>
+      </ul>
+    </section>
+
+    <section class="card" aria-labelledby="wait-h">
+      <h2 id="wait-h">Waiting on a limit</h2>
+      <p class="sub">Tickets the loop wanted to start but did not, with the limit that said no.</p>
+      <p class="all-clear">&#10003; Nothing waits on a limit right now.</p>
+      <p class="tiny muted">Next pass in 3 min. When something waits, it is listed here with its limit and links to the card above.</p>
+    </section>
+  </div>
+</main>
+<nav class="bottom" aria-label="views">
+  <a href="home.html">Home</a>
+  <a href="tickets.html">Tickets</a>
+  <a href="limits.html" aria-current="page">Limits</a>
+  <a href="#">Log</a>
+</nav>
+</body>
+</html>

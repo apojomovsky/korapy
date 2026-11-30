@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>korapy: tickets (redesign mockup)</title>
+<link rel="stylesheet" href="mockup.css">
+</head>
+<body>
+<header class="top">
+  <span class="brand">korapy</span>
+  <nav class="tabs" aria-label="views">
+    <a href="home.html">Home</a>
+    <a href="tickets.html" aria-current="page">Tickets</a>
+    <a href="limits.html">Limits</a>
+    <a href="#">Log</a>
+  </nav>
+  <span class="keys"><kbd>?</kbd> keys <kbd>:</kbd> go to</span>
+  <span class="age" role="status">data as of 19:42:16, 8 s old</span>
+</header>
+<main>
+  <section class="card" aria-labelledby="focus-h">
+    <div class="focus">
+      <h2 id="focus-h">Focus: repo-a#30 Multi-host claims</h2>
+      <ol class="chain" aria-label="dependency chain, 2 of 5 merged">
+        <li class="done">#26</li><li class="arrow" aria-hidden="true">&#8594;</li>
+        <li class="done">#27</li><li class="arrow" aria-hidden="true">&#8594;</li>
+        <li class="now">#28 working</li><li class="arrow" aria-hidden="true">&#8594;</li>
+        <li class="next">#29 blocked by #28</li><li class="arrow" aria-hidden="true">&#8594;</li>
+        <li class="next">#30</li>
+      </ol>
+      <span class="small muted">2 of 5 merged; proj-a share 60%, proj-b 40%</span>
+    </div>
+  </section>
+
+  <div class="grid">
+    <div>
+      <div class="proj-h"><h2>proj-a</h2><span class="small muted">issue mode, 11 open, 3 merged today</span></div>
+      <div class="board" role="list" aria-label="proj-a by stage">
+        <div class="col"><h3>Queued 4</h3>
+          <div class="tcard"><span class="tk">#45</span>Quota card copy<span class="meta">waits for a slot</span></div>
+          <div class="tcard"><span class="tk">#46</span>Disk per project<span class="meta">waits for a slot</span></div>
+          <div class="tcard"><span class="tk">#47</span>Log paging<span class="meta">queued 2 d</span></div>
+          <div class="tcard"><span class="tk">#48</span>Token screen<span class="meta">queued 2 d</span></div>
+        </div>
+        <div class="col"><h3>Blocked 2</h3>
+          <div class="tcard"><span class="tk">#29</span>Hub leases<span class="meta">blocked by #28 (working)</span></div>
+          <div class="tcard"><span class="tk">#30</span>Multi-host claims<span class="meta">blocked by #29</span></div>
+        </div>
+        <div class="col"><h3>Working 3</h3>
+          <div class="tcard"><span class="tk">#28</span>Hub registry<span class="meta">&#9679; worker, 1 h</span></div>
+          <div class="tcard flag"><span class="tk">#41</span>Disk view<span class="meta">&#9680; quiet 16 min</span></div>
+          <div class="tcard you"><span class="tk">#44</span>Journal reader<span class="meta">&#10005; agent lost 25 min ago</span></div>
+        </div>
+        <div class="col"><h3>In review 1</h3>
+          <div class="tcard"><span class="tk">#42</span>Verdict line<span class="meta">&#9679; reviewer, round 2</span></div>
+        </div>
+        <div class="col"><h3>Fixing 0</h3></div>
+        <div class="col"><h3>Shipping 1</h3>
+          <div class="tcard"><span class="tk">#40</span>Peek bounds<span class="meta">PR #301, checks running</span></div>
+        </div>
+        <div class="col"><h3>Merged today 3</h3>
+          <div class="tcard"><span class="tk">#36</span>Board pager<span class="meta">&#10003; 1 h ago</span></div>
+          <div class="tcard"><span class="tk">#35</span>Plan card<span class="meta">&#10003; 5 h ago</span></div>
+        </div>
+      </div>
+
+      <div class="proj-h"><h2>proj-b</h2><span class="small muted">board mode, 9 open, 1 merged today</span></div>
+      <div class="board" role="list" aria-label="proj-b by stage">
+        <div class="col"><h3>Queued 6</h3>
+          <div class="tcard"><span class="tk">#14</span>Retry budget<span class="meta">queued 1 d</span></div>
+          <div class="tcard"><span class="tk">#15</span>Docs pass<span class="meta">+4 more</span></div>
+        </div>
+        <div class="col"><h3>Blocked 0</h3></div>
+        <div class="col"><h3>Working 1</h3>
+          <div class="tcard"><span class="tk">#7</span>Board sync retries<span class="meta">&#9679; worker, 41 min</span></div>
+        </div>
+        <div class="col"><h3>In review 1</h3>
+          <div class="tcard flag sel"><span class="tk">#12</span>Field mapping<span class="meta">&#9650; 9 h, no reviewer</span></div>
+        </div>
+        <div class="col"><h3>Fixing 1</h3>
+          <div class="tcard"><span class="tk">#9</span>Status writer<span class="meta">fixes sent back, round 2</span></div>
+        </div>
+        <div class="col"><h3>Shipping 0</h3></div>
+        <div class="col"><h3>Merged today 1</h3>
+          <div class="tcard"><span class="tk">#5</span>Option ids<span class="meta">&#10003; 3 h ago</span></div>
+        </div>
+      </div>
+    </div>
+
+    <aside class="card" aria-labelledby="why-h">
+      <h2 id="why-h">repo-b#12 Field mapping</h2>
+      <p class="sub">proj-b, stage In review for 9 h (usual: under 2 h)</p>
+      <p class="answer">Why it waits: the review slot for repo-b is held by #9 (round 2 fixes), so no reviewer was started for #12.</p>
+      <dl class="facts">
+        <dt>Pull request</dt><dd>#88, checks green</dd>
+        <dt>Rounds</dt><dd>0 reviews so far</dd>
+        <dt>Claim</dt><dd>none (released after the worker opened the PR)</dd>
+        <dt>Board status</dt><dd>In review (matches)</dd>
+      </dl>
+      <h2>Timeline</h2>
+      <ol class="timeline">
+        <li><time>09:58</time><span>queued (priority high)</span></li>
+        <li><time>10:20</time><span>worker started, model-m2</span></li>
+        <li><time>10:51</time><span>pull request #88 opened; worker ended cleanly</span></li>
+        <li><time>10:52</time><span>review wanted; waits: repo review slot held by #9</span></li>
+        <li><time>19:40</time><span>still waiting (same reason, 9 h)</span></li>
+      </ol>
+      <div class="btns"><button type="button">open on tracker</button><button type="button">copy link</button></div>
+    </aside>
+  </div>
+</main>
+<nav class="bottom" aria-label="views">
+  <a href="home.html">Home</a>
+  <a href="tickets.html" aria-current="page">Tickets</a>
+  <a href="limits.html">Limits</a>
+  <a href="#">Log</a>
+</nav>
+</body>
+</html>
