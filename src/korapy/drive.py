@@ -6375,6 +6375,7 @@ def _launching_pass(
     reprompt_sessions_root=None,
     comments_for=None,
     record_event=None,
+    clock=None,
 ) -> int:
     """One claiming pass: sync, release, gate, claim, launch, merge, mirror, print.
 
@@ -6409,7 +6410,10 @@ def _launching_pass(
     When `journal_path` is set, the
     pass appends its start, every start, skip, release, restart and
     give-up, and its end with verdict counts; a journal write failure
-    warns and the pass continues. When `day_path` and `max_starts` are
+    warns and the pass continues. `clock` (None reads the wall clock)
+    stamps `pass_end` and measures its `duration_s` off the same clock;
+    every other journal stamp stays on `now`, the pass's frozen clock.
+    When `day_path` and `max_starts` are
     set, at most the remaining starts launch and the pass ends with exit
     1 once the cap stops a start. `hub` is the injected hub facade
     (built CLI-side: `drive` never names the hub module); None means
@@ -6464,6 +6468,11 @@ def _launching_pass(
     """
     events: list[dict] = []
     released = 0
+    # `clock` stamps the pass end on the wall clock (and measures the
+    # real pass duration off it); every other `at` stays on `now`, the
+    # pass's frozen business clock. None reads the wall clock.
+    wall = time.time if clock is None else clock
+    start_wall = wall()
 
     def note(entry):
         if journal_path is not None:
@@ -6481,15 +6490,17 @@ def _launching_pass(
         if journal_path is not None:
             for entry in events:
                 journal_write(entry)
+            end_wall = wall()
             journal_write(
                 {
                     "event": "pass_end",
-                    "at": now,
+                    "at": end_wall,
                     "exit": code,
                     "started": started,
                     "skipped_by_reason": skipped or {},
                     "released": released,
                     "gave_up": sum(1 for entry in events if entry.get("event") == "give_up"),
+                    "duration_s": round(end_wall - start_wall, 3),
                 }
             )
         return code
@@ -7081,6 +7092,7 @@ def run_pass(
     reprompt_sessions_root=None,
     comments_for=None,
     record_event=None,
+    clock=None,
 ) -> int:
     """One pass: gate and print, or sync, claim, launch, merge, mirror and print.
 
@@ -7176,7 +7188,9 @@ def run_pass(
     marks (None reads the host default). `now` defaults to the wall
     clock; every other None means the host default, so tests inject
     plain data or fakes at those seams and
-    production reads the host. `repo_map` is the pass's one
+    production reads the host. `clock` (None reads the wall clock)
+    stamps the claiming pass's `pass_end` and measures its `duration_s`.
+    `repo_map` is the pass's one
     per-project short-to-tracker map ({project name: {short [[repo]]
     name: tracker repo}}), built by `production_repo_maps` once per
     production pass; with none, the readers that need it resolve
@@ -7278,6 +7292,7 @@ def run_pass(
                 reprompt_sessions_root=reprompt_sessions_root,
                 comments_for=comments_for,
                 record_event=record_event,
+                clock=clock,
                 **args,
             )
     except LockHeld as held:
