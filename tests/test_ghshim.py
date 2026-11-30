@@ -1266,6 +1266,53 @@ class RoleOfTest(unittest.TestCase):
         self.assertEqual(reviewcli.AGENT_ID_ENV, launch.AGENT_ID_VAR)
 
 
+class KorapyParentTest(unittest.TestCase):
+    """Only korapy's own runner is exempt, by parentage nothing can forge."""
+
+    def test_python_running_korapy_is_korapy(self):
+        for exe, cmdline in (
+            ("python", ["/tools/korapy", "merge"]),
+            ("python3", ["python", "-m", "korapy", "drive"]),
+            ("python3.11", ["/tools/bin/korapy", "review", "record"]),
+        ):
+            with self.subTest(exe=exe, cmdline=cmdline):
+                self.assertTrue(ghshim.is_korapy_parent(exe, cmdline))
+
+    def test_anything_else_is_not_korapy(self):
+        for exe, cmdline in (
+            ("bash", ["bash", "-c", "gh pr merge 12"]),
+            ("sh", ["sh", "-c", "gh pr merge 12"]),
+            ("gh", ["gh", "pr", "merge", "12"]),
+            ("git", ["git", "credential", "fill"]),
+            ("systemd", ["systemd", "--user"]),
+            ("python3", ["operate.py", "merge"]),
+            ("python3", []),
+            ("pypy3", ["korapy", "merge"]),
+            ("", []),
+            (None, None),
+        ):
+            with self.subTest(exe=exe, cmdline=cmdline):
+                self.assertFalse(ghshim.is_korapy_parent(exe, cmdline))
+
+    def test_unreadable_parent_fails_closed(self):
+        with mock.patch.object(ghshim, "_read_parent_identity", side_effect=OSError):
+            self.assertFalse(ghshim.korapy_parent())
+
+    def test_readable_korapy_parent_passes(self):
+        with mock.patch.object(
+            ghshim,
+            "_read_parent_identity",
+            return_value=("python3", ["korapy", "merge"]),
+        ):
+            self.assertTrue(ghshim.korapy_parent())
+
+    def test_readable_other_parent_does_not_pass(self):
+        with mock.patch.object(
+            ghshim, "_read_parent_identity", return_value=("bash", ["-c", "gh"])
+        ):
+            self.assertFalse(ghshim.korapy_parent())
+
+
 class RefusalTest(unittest.TestCase):
     """The shared deny list: one test per refused verb, for every agent role."""
 
@@ -1719,10 +1766,51 @@ class RefusalEndToEndTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0)
         self.assertEqual(proc.stdout, b"ok\n")
 
-    def test_library_paced_call_is_exempt_from_refusal(self):
-        self._stub("#!/bin/sh\necho ok\nexit 0\n")
+    def test_forged_marker_does_not_exempt_refusal(self):
+        # One export used to bypass the whole list; the deny list
+        # ignores the marker, so the merge is refused and gh never runs.
+        self._stub("#!/bin/sh\necho ran\nexit 0\n")
         env = dict(self._agent_env("worker"), **{gh.PACED_MARKER: "1"})
         proc = self._shim("pr", "merge", "12", env=env)
+        self.assertEqual(proc.returncode, 4)
+        self.assertNotIn(b"ran", proc.stdout)
+        self.assertIn(b"korapy merge", proc.stderr)
+
+    def _korapy_parent_shim(self, *argv, env=None):
+        """Run the wrapper under a korapy-shaped parent, like `gh.run`.
+
+        The probe is a python process whose command line names korapy
+        and which execs the wrapper, so the shim's parent reads as
+        korapy's own runner through real /proc.
+        """
+        probe = os.path.join(self.tmp.name, "korapy-parent-probe")
+        with open(probe, "w", encoding="utf-8") as handle:
+            handle.write(
+                "#!%s\nimport subprocess\nimport sys\n"
+                "child = subprocess.run([sys.argv[1], *sys.argv[2:]])\n"
+                "sys.exit(child.returncode)\n" % sys.executable
+            )
+        os.chmod(probe, os.stat(probe).st_mode | stat.S_IXUSR)
+        return subprocess.run(
+            [probe, self.wrapper, *argv],
+            capture_output=True,
+            env=self.env if env is None else env,
+            timeout=120,
+        )
+
+    def test_korapy_parent_is_exempt_with_the_marker(self):
+        # Korapy's own paced runner: marker set, korapy parent.
+        self._stub("#!/bin/sh\necho ok\nexit 0\n")
+        env = dict(self._agent_env("worker"), **{gh.PACED_MARKER: "1"})
+        proc = self._korapy_parent_shim("pr", "merge", "12", env=env)
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(proc.stdout, b"ok\n")
+
+    def test_korapy_parent_is_exempt_without_the_marker(self):
+        # The exemption proves parentage, not the marker: an unpaced
+        # korapy call passes the same way.
+        self._stub("#!/bin/sh\necho ok\nexit 0\n")
+        proc = self._korapy_parent_shim("pr", "merge", "12", env=self._agent_env("worker"))
         self.assertEqual(proc.returncode, 0)
         self.assertEqual(proc.stdout, b"ok\n")
 

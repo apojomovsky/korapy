@@ -128,9 +128,9 @@ session's role file (merges, closes, auth, credential and account-key
 changes, repository, ruleset, extension and label changes, direct api
 writes; reviewers narrow further to comment and review), matching the
 dispatched command past any flags (`gh pr --repo o/r merge` reads as
-`pr merge`), exit 4 naming the korapy verb to use; korapy's own paced
-verbs stay exempt and operator shells without a session keep today's
-behaviour.
+`pr merge`), exit 4 naming the korapy verb to use; korapy's own verbs
+stay exempt by parentage (a forged paced marker never exempts) and
+operator shells without a session keep today's behaviour.
 
 ## 2. Verbs for what the scripts do
 

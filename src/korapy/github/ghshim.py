@@ -19,16 +19,27 @@ Writers do not lock the rotation, so under concurrent writers a rotation
 can race and drop at most one generation of log lines. Nothing leaks into
 the wrong file, and the pacer state is never touched by rotation.
 
-`KORAPY_GH_PACED=1` (gh.PACED_MARKER) is a trusted-environment marker. Korapy's
-own paced runner sets it on its children, which already paid the bucket. An
-agent that sets it by hand only skips its own accounting; it gains no
-other access. The same marker exempts Korapy's own verbs from the role
-deny list below, so `korapy merge` keeps working from inside an agent
-session while a direct `gh pr merge` from the same session is refused.
-The marker is forgeable by the same-uid agent (one export bypasses the
-whole list), so it tells korapy's verbs from direct calls only against a
-confused deputy, never against deliberate evasion. A separate uid with
-its own login is the real boundary and needs its own design.
+`KORAPY_GH_PACED=1` (gh.PACED_MARKER) is an accounting hint, not an
+authorization. Korapy's own paced runner sets it on its children, which
+already paid the bucket, so the shim neither charges nor cools down for
+them. An agent that sets it by hand only skips its own accounting; the
+role deny list below ignores the marker either way. Forging it never
+reaches a refused verb, but it does underpay the forger's bucket share
+(the call is still logged, flagged paced, under the forger's caller
+id). A separate uid with its own login is the real boundary for that
+too and needs its own design.
+
+The deny list exempts korapy's own verbs by parentage, which the caller
+cannot choose: the shim's parent process id is assigned by the kernel,
+so a direct `gh pr merge` from an agent shell (parent `sh`, `bash`,
+...) is refused even with the marker set, while korapy's own runner
+(parent a python running korapy) passes through. Only a direct child
+of korapy is exempt; anything nested deeper (a gh extension, a git
+credential helper) is checked on its own merits, the way the helper's
+`get` passes and its `store` does not. Spoofing a korapy parent takes
+a crafted python process, not one export; that deliberate-evasion
+residual, like the marker, alias and role-file ones, waits on the
+separate uid.
 
 Besides pacing, the shim enforces a per-role deny list. The agent's role
 comes from the session's role file (`launch.ROLE_FILE`), found through the
@@ -317,10 +328,61 @@ def paced_marker_set(env=None):
     """Whether this call already went through the shared bucket.
 
     `gh.run(paced=True)` sets the marker on its children, which already
-    charged the bucket and cooled it down on errors.
+    charged the bucket and cooled it down on errors. An accounting hint
+    only: the deny list never consults it.
     """
     env = os.environ if env is None else env
     return env.get(gh.PACED_MARKER) == "1"
+
+
+def is_korapy_parent(exe_name, cmdline):
+    """Whether a parent identity is korapy's own runner (pure).
+
+    `exe_name` is the parent executable's basename, `cmdline` its argv
+    words. Korapy always runs under a CPython interpreter whose command
+    line names korapy (the installed `korapy` script, `python -m
+    korapy`, ...); a shell, `gh`, `git` or anything else is not. A
+    same-uid process can fake both halves with a crafted python, so
+    this proves parentage only against the confused deputy, never
+    against deliberate evasion.
+    """
+    if not (exe_name or "").startswith("python"):
+        return False
+    return any("korapy" in word for word in (cmdline or []))
+
+
+def _read_parent_identity():
+    """(Parent exe basename, parent argv words), from `/proc`.
+
+    Raises OSError when the parent cannot be read (no procfs, a
+    reaped parent, ...); the caller fails closed. Linux-only, like the
+    rest of korapy.
+    """
+    with open("/proc/self/stat", encoding="utf-8") as handle:
+        stat = handle.read()
+    # The comm field (2) may hold spaces or parens, so split past its
+    # closing paren: state is next, then the parent pid.
+    rest = stat.rsplit(")", 1)[1].split()
+    ppid = rest[1]
+    exe = os.path.basename(os.readlink(f"/proc/{ppid}/exe"))
+    with open(f"/proc/{ppid}/cmdline", "rb") as handle:
+        raw = handle.read().split(b"\0")
+    words = [word.decode("utf-8", "replace") for word in raw if word]
+    return exe, words
+
+
+def korapy_parent():
+    """Whether this shim was spawned by korapy's own runner.
+
+    The parent pid is assigned by the kernel, so a direct agent call
+    can never carry a korapy parent no matter what it exports. False
+    on any read failure.
+    """
+    try:
+        exe, words = _read_parent_identity()
+    except OSError:
+        return False
+    return is_korapy_parent(exe, words)
 
 
 #: A second word that is a plain name (`list`, `create`). Anything else, such as
