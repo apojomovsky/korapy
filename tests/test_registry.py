@@ -383,6 +383,24 @@ class RoleTest(RegistryCase):
         self.register(role="worker", now=T0 + 10)
         self.assertEqual(self.entry()["role"], "worker")
 
+    def test_the_model_is_recorded_and_reads_back(self):
+        self.register(model="m1")
+        self.assertEqual(self.entry()["model"], "m1")
+
+    def test_no_model_reads_as_none(self):
+        self.register()
+        self.assertIsNone(self.entry()["model"])
+
+    def test_reregister_without_a_model_keeps_it(self):
+        self.register(model="m1")
+        self.register(now=T0 + 10)
+        self.assertEqual(self.entry()["model"], "m1")
+
+    def test_reregister_with_a_model_replaces_it(self):
+        self.register(model="m1")
+        self.register(model="m2", now=T0 + 10)
+        self.assertEqual(self.entry()["model"], "m2")
+
 
 class ProfileFieldTest(RegistryCase):
     def test_the_profile_is_recorded_and_reads_back(self):

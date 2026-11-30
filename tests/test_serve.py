@@ -449,6 +449,8 @@ class CollectDivergence(unittest.TestCase):
                 return_value=(R.Pressure(load_per_cpu=0.25), []),
             ),
             mock.patch("korapy.snapshot.default_measured", return_value=None),
+            mock.patch("korapy.snapshot.default_board_titles", return_value={}),
+            mock.patch("korapy.snapshot.default_repo_maps", return_value={}),
             mock.patch(
                 "korapy.snapshot.collect_holds_view",
                 return_value={
@@ -456,7 +458,7 @@ class CollectDivergence(unittest.TestCase):
                     "pause_since": None,
                     "hold_label": "hold",
                     "rows": [],
-                    "repo_project": {},
+                    "repo_maps": {},
                     "project_prefix": {},
                 },
             ),
