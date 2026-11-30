@@ -404,6 +404,11 @@ default = "default"
 [profiles.default]
 runtime = "muse"
 
+# No [models.default] chain is declared, so every run uses the
+# runtime's own default model. Declare a chain to pin one:
+# [profiles.default.models.default]
+# chain = ["provider-a/model-x", "provider-b/model-y"]
+
 """
 
 
@@ -427,6 +432,11 @@ default = "default"
 
 [profiles.default]
 runtime = "muse"
+
+# No [models.default] chain is declared, so every run uses the
+# runtime's own default model. Declare a chain to pin one:
+# [profiles.default.models.default]
+# chain = ["provider-a/model-x", "provider-b/model-y"]
 
 [[repo]]
 name = "empty"
@@ -821,6 +831,21 @@ class FlagsCase(Fixture):
         env = {"KORAPY_CONFIG": os.path.join(self.root, "none")}
         resolved = settings.load(root=self.root, repo=self.name, env=env)
         self.assertEqual(resolved.profiles["default"]["runtime"], "omp")
+
+    def test_a_muse_default_table_names_the_missing_chain_setting(self):
+        code, _, _ = self.run_cli("--test-cmd", "make check", self.root)
+        self.assertEqual(code, 0)
+        with open(self.target(), encoding="utf-8") as handle:
+            text = handle.read()
+        self.assertIn("# [profiles.default.models.default]\n", text)
+        self.assertIn('# chain = ["provider-a/model-x", "provider-b/model-y"]\n', text)
+
+    def test_an_omp_default_table_carries_no_chain_placeholder(self):
+        code, _, _ = self.run_cli("--test-cmd", "make check", "--runtime", "omp", self.root)
+        self.assertEqual(code, 0)
+        with open(self.target(), encoding="utf-8") as handle:
+            text = handle.read()
+        self.assertNotIn("[profiles.default.models.default]", text)
 
     def test_yes_is_a_no_op(self):
         code, _, _ = self.run_cli("--yes", "--test-cmd", "make check", self.root)
