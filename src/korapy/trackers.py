@@ -12,10 +12,17 @@ from typing import NamedTuple
 
 from korapy import boardstatus
 from korapy import tracker as iface
+from korapy.github import forge as github_forge
 from korapy.github import gh
 from korapy.github.board import BoardReader, BoardSchema, BoardTracker, GithubBoardProvisioner
 from korapy.github.gh import paced_run_with_reset_wait
 from korapy.github.tracker import GithubTracker
+
+#: The forge adapter, reached through this module so the `korapy github`
+#: verbs (which take plain `owner/name` spellings, not entries) never
+#: import the adapter: they build the forge through `production_forge`
+#: below and read the adapter's pure predicates (`is_repo_name` for the
+#: usage check, `is_not_found` for the missing-PR signal) here.
 
 #: The tracker variants one ``[[repo]]`` entry may name. ``settings``
 #: imports this set instead of keeping its own copy.
@@ -460,6 +467,38 @@ def production_board_provisioner(*, run=None, pacer=None) -> GithubBoardProvisio
     mode. Tests pass fakes; production takes the defaults.
     """
     return GithubBoardProvisioner(gh.run if run is None else run, pacer=pacer)
+
+
+def production_forge(*, run=None):
+    """One forge over the production paced runner, for the `korapy github` verbs.
+
+    The verbs take plain `owner/name` spellings instead of entries, so no
+    settings resolution runs; the forge is still the shared paced runner
+    with the reset-wait retry, the way an in-process caller waits. Tests
+    pass a fake forge to the verbs instead.
+    """
+    return github_forge.GithubForge(paced_run_with_reset_wait if run is None else run)
+
+
+def production_tracker(*, run=None) -> iface.Tracker:
+    """One labels-mode tracker over the production paced runner, for the verbs.
+
+    The verbs read and write labels through the plain REST tracker, never
+    a board mapping, so one labels tracker serves every verb. Tests pass a
+    fake tracker to the verbs instead.
+    """
+    return GithubTracker(paced_run_with_reset_wait if run is None else run)
+
+
+def production_rate_limit(*, run=None) -> dict:
+    """The live `rate_limit` reading as plain data, for the `rate-limit` verb.
+
+    One REST read through the shared paced runner. Tests pass a fake
+    reader to the verb instead.
+    """
+    from korapy.github.retry import read_rate_limit
+
+    return read_rate_limit(paced_run_with_reset_wait if run is None else run)
 
 
 def production_trackers(
