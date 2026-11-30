@@ -914,6 +914,66 @@ class HeartbeatCommandTest(unittest.TestCase):
             code, _ = self.run_verb(self.parse("--once"), fake_hub, store)
             self.assertEqual(code, 3)
 
+    def test_malformed_beat_reply_exits_four(self):
+        import os
+        import tempfile
+        from unittest import mock
+
+        from tests.test_drive import stored
+        from tests.test_drive_hub import FakeHub, hub_row
+        from tests.test_drive_stuck import claimed
+
+        with tempfile.TemporaryDirectory(prefix="korapy-hub-beat-") as tmp:
+            store = stored(os.path.join(tmp, "board.sqlite"), [("app", 7, "open")])
+            self.addCleanup(store.close)
+            made = claimed(store, "app", 7)
+            fake_hub = FakeHub()
+            fake_hub.rows = [hub_row("app", 7, made.agent, epoch=made.epoch)]
+            with mock.patch.object(
+                fake_hub,
+                "heartbeat",
+                return_value={"membership_epoch": 0, "now": 2000.0},
+            ):
+                code, _ = self.run_verb(self.parse("--once"), fake_hub, store)
+            self.assertEqual(code, 4)
+
+    def test_loop_stops_at_once_on_a_config_error(self):
+        import os
+        import tempfile
+        from unittest import mock
+
+        from korapy import hubcli
+        from tests.test_drive import stored
+        from tests.test_drive_hub import FakeHub
+
+        with tempfile.TemporaryDirectory(prefix="korapy-hub-beat-") as tmp:
+            store = stored(os.path.join(tmp, "board.sqlite"), [("app", 7, "open")])
+            self.addCleanup(store.close)
+            fake_hub = FakeHub()
+            with mock.patch.object(hubcli, "_beat_once", return_value=4) as beat:
+                with mock.patch.object(hubcli.time, "sleep") as slept:
+                    code, _ = self.run_verb(self.parse(), fake_hub, store)
+            self.assertEqual(code, 4)
+            self.assertEqual(beat.call_count, 1)
+            slept.assert_not_called()
+
+    def test_keyboard_interrupt_during_the_beat_exits_zero(self):
+        import os
+        import tempfile
+        from unittest import mock
+
+        from korapy import hubcli
+        from tests.test_drive import stored
+        from tests.test_drive_hub import FakeHub
+
+        with tempfile.TemporaryDirectory(prefix="korapy-hub-beat-") as tmp:
+            store = stored(os.path.join(tmp, "board.sqlite"), [("app", 7, "open")])
+            self.addCleanup(store.close)
+            fake_hub = FakeHub()
+            with mock.patch.object(hubcli, "_beat_once", side_effect=KeyboardInterrupt):
+                code, _ = self.run_verb(self.parse(), fake_hub, store)
+            self.assertEqual(code, 0)
+
     def test_loop_sleeps_every_heartbeat_s(self):
         import os
         import tempfile
@@ -1400,6 +1460,29 @@ class HubClientTest(ServerCase):
         reply = client.heartbeat([entry])
         self.assertEqual(reply["renewals"][0]["ok"], True)
         self.assertIsInstance(reply["now"], (int, float))
+
+    def test_as_hub_now_reads_numbers_and_absent_clocks(self):
+        self.assertEqual(hub.as_hub_now(2000.0), 2000.0)
+        self.assertEqual(hub.as_hub_now(2000), 2000.0)
+        self.assertIsNone(hub.as_hub_now(None))
+        self.assertIsNone(hub.as_hub_now(True))
+        self.assertIsNone(hub.as_hub_now("2000.0"))
+
+    def test_heartbeat_without_a_renewals_list_is_a_hub_error(self):
+        from unittest import mock
+
+        client = self.make_client()
+        body = {
+            "api": hub.HUB_API,
+            "schema_version": hub.SCHEMA_VERSION,
+            "membership_epoch": 0,
+            "now": 2000.0,
+        }
+        with mock.patch.object(
+            client, "_request", return_value=(200, json.dumps(body).encode("utf-8"))
+        ):
+            with self.assertRaises(hub.HubError):
+                client.heartbeat([])
 
     def test_an_unreachable_hub_is_hub_unreachable(self):
         probe = socket.socket()

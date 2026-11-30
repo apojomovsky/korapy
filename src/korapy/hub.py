@@ -1035,6 +1035,20 @@ def read_snapshot(
     return {"project": project, "now": now, "hosts": hosts}
 
 
+def as_hub_now(value: Any) -> float | None:
+    """The hub clock from a reply, or None when the hub sends none.
+
+    One reader for every hub-clock field (`claims` and heartbeat
+    replies both carry it under `now`), so the readers cannot
+    diverge: a boolean or a non-number reads as absent (an older
+    hub), and the caller falls back to the local clock. Anything
+    numeric reads as a float.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
+
+
 def renewal_entry(repo: str, number: int, agent: str, epoch: int) -> dict[str, Any]:
     """One entry of the heartbeat ``renewals`` list.
 
@@ -1874,10 +1888,7 @@ class HubClient:
             ):
                 raise HubError(f"hub at {self.url} answered a malformed claim row")
             found.append(row)
-        now = decoded.get("now")
-        if isinstance(now, bool) or not isinstance(now, (int, float)):
-            now = None
-        return found, now
+        return found, as_hub_now(decoded.get("now"))
 
     def claims(self) -> list[dict[str, Any]]:
         """Every hub claim row, for the reconnect compare. Raises ``HubUnreachable``."""

@@ -813,6 +813,46 @@ class HubHeartbeatTest(unittest.TestCase):
         self.assertIsNone(store.claim_of("app", 7))
         self.assertIn("app#7", logged)
 
+    def test_malformed_beat_reply_is_a_config_error(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        made = claimed(store, "app", 7)
+        fake_hub = FakeHub()
+        fake_hub.rows = [hub_row("app", 7, made.agent, epoch=made.epoch)]
+        mode = drivehub.HubMode(fake_hub, HOST)
+        with mock.patch.object(
+            fake_hub,
+            "heartbeat",
+            return_value={"membership_epoch": 0, "now": NOW},
+        ):
+            with self.assertRaises(drive.HubConfigError):
+                mode.heartbeat(
+                    store, stop_unit=FakeStop(), out=io.StringIO(), err=io.StringIO(), now=NOW
+                )
+
+    def test_refusal_after_a_concurrent_regrant_leaves_the_new_epoch_held(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        made = claimed(store, "app", 7)
+        fake_hub = FakeHub()
+        fake_hub.rows = [hub_row("app", 7, made.agent, epoch=made.epoch)]
+
+        def regrant_mid_beat(renewals):
+            store.claim("app", 7, made.agent, HOST, now=NOW, epoch=made.epoch + 1)
+            entry = dict(renewals[0])
+            return {"membership_epoch": 0, "now": NOW, "renewals": [{**entry, "ok": False}]}
+
+        mode = drivehub.HubMode(fake_hub, HOST)
+        stop = FakeStop()
+        with mock.patch.object(fake_hub, "heartbeat", side_effect=regrant_mid_beat):
+            out = io.StringIO()
+            mode.heartbeat(store, stop_unit=stop, out=out, err=io.StringIO(), now=NOW)
+        self.assertEqual(stop.calls, [])
+        self.assertIn("left held", out.getvalue())
+        found = store.claim_of("app", 7)
+        assert found is not None
+        self.assertEqual(found.epoch, made.epoch + 1)
+
     def test_unanswered_entry_is_left_held(self):
         store = stored(self.db, [("app", 7, "open")])
         self.addCleanup(store.close)

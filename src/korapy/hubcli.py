@@ -340,7 +340,12 @@ def cmd_heartbeat(args: argparse.Namespace) -> int:
         if args.once:
             return _beat_once(mode, store, stop_unit)
         while True:
-            _beat_once(mode, store, stop_unit)
+            try:
+                result = _beat_once(mode, store, stop_unit)
+            except KeyboardInterrupt:
+                return OK
+            if result == USAGE:
+                return USAGE
             try:
                 time.sleep(beat_s)
             except KeyboardInterrupt:

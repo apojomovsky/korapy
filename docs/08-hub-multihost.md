@@ -145,7 +145,11 @@ tickets the hub shows as unclaimed. Suggested defaults, tunable as
 (`korapy hub heartbeat` posts one beat per interval), lease about
 three measured pass lengths (1260 seconds against the 368 to 410 s
 passes of AR-7), so one grant outlasts three passes even where no
-heartbeat runs yet. The reconnect verdict and every heartbeat compare
+heartbeat runs yet. Nothing runs that verb on its own yet: no timer
+unit and no serve path posts beats, so the operator runs
+`korapy hub heartbeat` beside the drive; until that loop runs, the
+1260 s lease is the only protection and it lapses again after three
+pass intervals. The reconnect verdict and every heartbeat compare
 `lease_expires` against the hub clock from the reply, never the local
 clock. `GET /v1/claims` and the heartbeat reply both carry that clock
 under `now`.

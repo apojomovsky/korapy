@@ -108,6 +108,9 @@ class HubMode:
         refused entry means another owner holds the ticket: the beat
         fences through `drive.drop_stale_claim` (stop, drop locally,
         never touch the hub row), exactly like the reconnect rule. A
+        beat racing a concurrent pass re-reads the local claim first
+        and leaves a claim whose epoch moved past the refused entry
+        held: the refusal answers an older epoch, not the live one. A
         reply without a renewals list is `drive.HubConfigError` (exit
         4); a down hub is `drive.HubGone` (exit 3, retry later).
         Returns the hub clock from the reply, or None when an older
@@ -133,11 +136,7 @@ class HubMode:
         reply = self._call(lambda: self.client.heartbeat(entries))
         if not isinstance(reply, dict) or not isinstance(reply.get("renewals"), list):
             raise drive.HubConfigError("hub heartbeat answered without a renewals list")
-        hub_now = reply.get("now")
-        if isinstance(hub_now, bool) or not isinstance(hub_now, (int, float)):
-            hub_now = None
-        else:
-            hub_now = float(hub_now)
+        hub_now = hubmod.as_hub_now(reply.get("now"))
         answers = reply["renewals"]
         by_ticket = {}
         for answer in answers:
@@ -156,6 +155,18 @@ class HubMode:
                 )
                 continue
             if answer.get("ok"):
+                continue
+            ref = f"{entry['repo']}#{entry['number']}"
+            try:
+                current = store.claim_of(entry["repo"], entry["number"])
+            except (board.StoreError, sqlite3.Error) as problem:
+                print(f"{ref}: heartbeat re-read unreadable ({problem}), left held", file=out)
+                continue
+            if current is None or current.epoch != entry["epoch"]:
+                print(
+                    f"{ref}: local claim moved past the refused beat entry, left held",
+                    file=out,
+                )
                 continue
             drive.drop_stale_claim(
                 store,
@@ -192,7 +203,7 @@ class HubMode:
         idempotent, so a pass cut mid-reconcile is safe to re-run.
         """
         remote, hub_now = self.fetch()
-        if isinstance(hub_now, bool) or not isinstance(hub_now, (int, float)):
+        if hub_now is None:
             hub_now = now
         by_ticket = {(row["repo"], row["number"]): row for row in remote}
         table = {key: row["epoch"] for key, row in by_ticket.items()}
