@@ -146,6 +146,21 @@ class DriveSplitTest(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertIs(getattr(drive, name), getattr(repomaps, name))
 
+    def test_pass_reads_the_canonical_day_string(self):
+        from korapy import drive, drivestate
+
+        self.assertIs(drive._day_string, drivestate._day_string)
+        self.assertFalse(hasattr(drive, "_flock"))
+        tree = ast.parse((SRC / "drive.py").read_text(encoding="utf-8"))
+        forks = [
+            node.lineno
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Name)
+            and node.id == "_day_string"
+            and isinstance(node.ctx, ast.Load)
+        ]
+        self.assertEqual(forks, [])
+
 
 if __name__ == "__main__":
     unittest.main()

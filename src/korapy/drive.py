@@ -103,7 +103,6 @@ SERVICE_NAME = drivestate.SERVICE_NAME
 TIMER_TIMEOUT_S = drivestate.TIMER_TIMEOUT_S
 timer_state = drivestate.timer_state
 _day_string = drivestate._day_string
-_flock = drivestate._flock
 production_repo_maps = repomaps.production_repo_maps
 is_project_maps = repomaps.is_project_maps
 tracker_key = repomaps.tracker_key
@@ -6145,7 +6144,7 @@ def _launching_pass(
         if max_starts < 0:
             print("korapy drive: drive.max_starts_per_day must not be negative", file=err)
             return finish(USAGE)
-        day_today = _day_string(now)
+        day_today = drivestate._day_string(now)
         try:
             day_used = read_day_count(day_path, day_today)
         except JournalError as problem:
