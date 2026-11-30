@@ -488,14 +488,14 @@ class GithubForge:
 
         One GraphQL read (resolved state is GraphQL-only), taken only
         when a merge is evaluated. The shared GraphQL bucket meters
-        it; rate-limit text maps like any other read.
+        it; a rate limit waits out the reported reset through the
+        reset-wait retry, like every other GraphQL read.
         """
         if not _REPO.fullmatch(repo or ""):
             raise forge.ForgeError(f"unusable forge repo {repo!r}")
         owner, name = repo.split("/", 1)
-        # Outside the reset-wait retry: this one GraphQL read stays paced only (tracked by #739).
         try:
-            data = gh.graphql(
+            data = gh.graphql_with_reset_wait(
                 _THREADS_QUERY,
                 run=self._graphql_run,
                 pacer=self._pacer,
