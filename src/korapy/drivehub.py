@@ -43,13 +43,26 @@ def in_pass_gh_run(args, *, run=None, pacer=None, now=None, sleep=None, stop=Non
     )
 
 
-def in_pass_forge():
+def in_pass_forge(resolved=None, carried=None):
     """The pass's own forge: merges through `in_pass_gh_run`.
 
     The one forge the dispatch pass merges with, so a rate-limited
     merge defers to the next pass instead of sleeping out the reset
-    while holding the drive lock.
+    while holding the drive lock. `resolved` is the pass's already
+    resolved host settings (None resolves live): the transport choice
+    never costs the pass a second settings load. `carried` is the
+    pass's shared transport; with one, the forge shares the entries'
+    token subprocess and keep-alive set instead of building its own.
     """
+    from korapy.github import transport as ghtransport
+
+    if ghtransport.http_selected(resolved):
+        if carried is None:
+            carried = ghtransport.HttpTransport()
+        return ghforge.GithubForge(
+            lambda args: in_pass_gh_run(args, run=carried),
+            graphql_run=carried,
+        )
     return ghforge.GithubForge(in_pass_gh_run)
 
 
@@ -533,11 +546,29 @@ def cmd_drive(args: argparse.Namespace) -> int:
         if problem is not None:
             print(f"korapy drive: {problem}", file=sys.stderr)
             return drive.USAGE
+        from korapy.github import transport as ghtransport
+
+        # One shared transport for the whole pass: every entry and the
+        # pass forge read through it, so the pass costs one token
+        # subprocess and one keep-alive set. The host settings already
+        # resolve the transport choice, so building it costs no extra
+        # load; on the `gh` fallback there is nothing to share.
+        # `spent`/`revalidated` aggregate on it for the pass.
+        pass_transport = (
+            ghtransport.HttpTransport(etags=store)
+            if ghtransport.http_selected(host_settings)
+            else None
+        )
         by_repo: dict = {}
         for project in registered:
             root_entries = resolved[project.root]
             mapping, problem = trackers.production_trackers(
-                project.root, list(root_entries), git=syncli._git, entries=root_entries
+                project.root,
+                list(root_entries),
+                git=syncli._git,
+                entries=root_entries,
+                etags=store,
+                carried=pass_transport,
             )
             if problem is not None:
                 print(f"korapy drive: {problem}", file=sys.stderr)
@@ -575,7 +606,7 @@ def cmd_drive(args: argparse.Namespace) -> int:
             quota_pool,
             override=quota_refresh_override,
         )
-        forge = in_pass_forge()
+        forge = in_pass_forge(resolved=host_settings, carried=pass_transport)
 
         def record_research_event(project, repo, number, findings_body):
             from korapy import coordevents
@@ -595,7 +626,7 @@ def cmd_drive(args: argparse.Namespace) -> int:
                 now=moment,
             )
 
-        return drive.run_pass(
+        code = drive.run_pass(
             plan=False,
             store=store,
             lock_path=drive.lock_path(),
@@ -635,6 +666,12 @@ def cmd_drive(args: argparse.Namespace) -> int:
             comments_for=drive.research_comments_for(tracker_factory),
             record_event=record_research_event,
         )
+        if pass_transport is not None:
+            # The pass owned its keep-alive set; drop it now rather
+            # than leaving the sockets for the collector. The
+            # spent/revalidated split stays readable on the instance.
+            pass_transport.close()
+        return code
 
 
 def add_parser(sub) -> None:
