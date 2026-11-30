@@ -76,6 +76,17 @@ class RecordReading(unittest.TestCase):
         self.assertEqual(recorded["buckets"]["graphql"]["remaining"], 4990)
         self.assertEqual(recorded["buckets"]["rest"]["remaining"], 4842)
 
+    def test_unknown_resource_folds_into_the_default_bucket(self):
+        from korapy.github import budget
+
+        reply = REST_REPLY.replace("resource: core", "resource: search")
+        with tempfile.TemporaryDirectory(prefix="korapy-budget-") as tmp:
+            with mock.patch.dict(os.environ, {"KORAPY_STATE": tmp}):
+                gh._note_rate_limit_headers(FakePacer(), reply, "core")
+                recorded = budget.load()
+        self.assertEqual(recorded["buckets"]["rest"]["remaining"], 4842)
+        self.assertIsNone(recorded["buckets"]["graphql"])
+
     def test_answer_without_headers_records_nothing(self):
         from korapy.github import budget
 
