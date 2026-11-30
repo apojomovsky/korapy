@@ -107,8 +107,13 @@ class HubMode:
             raise drive.HubConflict(err.holder) from None
 
     def fetch(self):
-        """Every hub claim row, for the reconnect compare."""
-        return self._call(lambda: self.client.claims())
+        """Every hub claim row plus the hub clock, for the reconnect compare.
+
+        Returns ``(rows, hub_now)``: ``hub_now`` is the hub's clock, or
+        None when an older hub answers without one. The verdict compares
+        ``lease_expires`` (hub clock) against it, never the local clock.
+        """
+        return self._call(lambda: self.client.claims_with_now())
 
     def propose(self, repo, number, agent):
         """Grant or refuse one claim: the receipt, or `HubConflict`."""
@@ -122,11 +127,109 @@ class HubMode:
         """Release a hub row the host holds nothing for. Returns the kept epoch."""
         return self._proposing(lambda: self.client.release(repo, number, agent, epoch))
 
+    def heartbeat(self, store, *, stop_unit, out, err, now):
+        """One beat: renew every locally held managed claim.
+
+        Builds one renewal entry per locally held managed claim and
+        posts the batch through the client, so a lease never lapses
+        while its agent runs even when passes run minutes apart. A
+        refused entry naming a live other holder fences through
+        `drive.drop_stale_claim` (stop, drop locally, never touch the
+        hub row), exactly like the reconnect rule: either the foreign
+        refusal with no holder key, or a holder naming another owner.
+        A refusal with an empty holder (the hub shows no row) or
+        naming this host (a lapsed self lease the pass re-grants) is
+        kept with a log line, matching the reconnect rule. A beat
+        racing a concurrent pass re-reads the local claim first and
+        leaves a claim whose epoch moved past the refused entry
+        held: the refusal answers an older epoch, not the live one. A
+        reply without a renewals list is `drive.HubConfigError` (exit
+        4); a down hub is `drive.HubGone` (exit 3, retry later).
+        Returns the hub clock from the reply, or None when an older
+        hub answers without one. Steps are idempotent, so a beat cut
+        mid-loop is safe to re-run.
+        """
+        try:
+            items = store.items()
+        except (board.StoreError, sqlite3.Error) as problem:
+            print(f"korapy heartbeat: hub renewals unreadable ({problem}), skipped", file=err)
+            return None
+        entries = []
+        for item in items:
+            try:
+                claim = store.claim_of(item.repo, item.number)
+            except (board.StoreError, sqlite3.Error):
+                continue
+            if claim is None or not claim.agent:
+                continue
+            if not drive.is_managed_agent(claim.agent):
+                continue
+            entries.append(hubmod.renewal_entry(claim.repo, claim.number, claim.agent, claim.epoch))
+        reply = self._call(lambda: self.client.heartbeat(entries))
+        if not isinstance(reply, dict) or not isinstance(reply.get("renewals"), list):
+            raise drive.HubConfigError("hub heartbeat answered without a renewals list")
+        hub_now = hubmod.as_hub_now(reply.get("now"))
+        answers = reply["renewals"]
+        by_ticket = {}
+        for answer in answers:
+            if not isinstance(answer, dict):
+                continue
+            try:
+                by_ticket[(answer["repo"], answer["number"])] = answer
+            except KeyError:
+                continue
+        for entry in entries:
+            answer = by_ticket.get((entry["repo"], entry["number"]))
+            if answer is None:
+                print(
+                    f"{entry['repo']}#{entry['number']}: heartbeat answered nothing, left held",
+                    file=out,
+                )
+                continue
+            if answer.get("ok"):
+                continue
+            ref = f"{entry['repo']}#{entry['number']}"
+            try:
+                current = store.claim_of(entry["repo"], entry["number"])
+            except (board.StoreError, sqlite3.Error) as problem:
+                print(f"{ref}: heartbeat re-read unreadable ({problem}), left held", file=out)
+                continue
+            if current is None or current.epoch != entry["epoch"]:
+                print(
+                    f"{ref}: local claim moved past the refused beat entry, left held",
+                    file=out,
+                )
+                continue
+            holder = answer.get("holder")
+            if isinstance(holder, dict) and holder.get("agent"):
+                if holder.get("host_id") == self.host_id and holder.get("agent") == entry["agent"]:
+                    print(
+                        f"{ref}: hub holder is this host, left held for the pass to re-grant",
+                        file=out,
+                    )
+                    continue
+            elif answer.get("status") != 409 or "holder" in answer:
+                print(f"{ref}: hub shows no live holder, claim kept", file=out)
+                continue
+            drive.drop_stale_claim(
+                store,
+                entry["repo"],
+                entry["number"],
+                stop_unit=stop_unit,
+                out=out,
+                now=now,
+            )
+        return hub_now
+
     def reconcile(self, store, *, stop_unit, out, err, now):
         """Section-3 steps 2-4: fetch, fence the stale, re-adopt the live.
 
         Compares the hub claims table against locally held claims,
-        ticket by ticket, in store order. A local claim the hub shows
+        ticket by ticket, in store order. The live-or-lapsed verdict
+        compares `lease_expires` (hub clock) against the hub clock
+        from the fetch, never the local clock, so a skewed local clock
+        changes nothing; with no hub clock (an older hub) the verdict
+        falls back to `now`. A local claim the hub shows
         under a newer epoch or a different holder is fenced through
         `drive.drop_stale_claim` (stop, drop locally, never touch the
         hub row). A live row renews a live lease or re-grants a lapsed
@@ -142,7 +245,9 @@ class HubMode:
         row defers that ticket instead of aborting the loop. Steps are
         idempotent, so a pass cut mid-reconcile is safe to re-run.
         """
-        remote = self.fetch()
+        remote, hub_now = self.fetch()
+        if hub_now is None:
+            hub_now = now
         by_ticket = {(row["repo"], row["number"]): row for row in remote}
         table = {key: row["epoch"] for key, row in by_ticket.items()}
         self.table = table
@@ -174,7 +279,7 @@ class HubMode:
                 and row["agent"] == claim.agent
                 and row["epoch"] == claim.epoch
             ):
-                if row["lease_expires"] > now:
+                if row["lease_expires"] > hub_now:
                     try:
                         self.renew(claim.repo, claim.number, claim.agent, claim.epoch)
                     except drive.HubConflict:
