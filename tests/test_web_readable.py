@@ -62,6 +62,7 @@ class SnapshotSchemaUnchanged(ServeCase):
                 "drive",
                 "attention",
                 "plan",
+                "github",
             },
         )
 

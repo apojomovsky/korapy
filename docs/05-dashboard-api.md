@@ -35,7 +35,7 @@ touched by a read (section 6).
 ## 1. What the API serves, and what it does not
 
 The single source of truth is the `korapy snapshot --json` document
-(schema version 4 today): `schema_version`, `fleet_header` (host, now,
+(schema version 5 today): `schema_version`, `fleet_header` (host, now,
 `tz_offset_s` and `now_iso` carrying the machine's local offset,
 live/stale/finished counts), `agents` rows (id, project, repo, number,
 runtime, role, profile, model, state, the panel facts `derived`,
@@ -56,7 +56,14 @@ one record reader in `doctorrecord`; `unknown` when no run has been
 recorded, so the poll never runs a check or a GitHub call) and `plan` (the next starts with their named
 waits, identical waits collapsed with a count and the ticket list,
 and the next-pass countdown, `unknown` when the drive journal has no
-reading).
+reading), and `github` (the GitHub request budget: `buckets` with one
+`remaining`/`limit`/`resets_at` reading per bucket (`rest` for the REST
+core budget, `graphql` for the GraphQL budget), `read_at` for the
+reading, and `pacing` with the pacer's remaining cooldown
+(`cooldown_remaining_s`, `limited`). The reading is the last one the
+`gh` seam recorded into its cache file, so no endpoint makes a GitHub
+call; both buckets read as null with null `read_at` when nothing has
+been recorded yet, rendered as "no reading yet").
 `GET /v1/snapshot` returns that
 document unchanged, built by the same `snapshot.build` with the same
 injected views, so the CLI and the API can never disagree.
@@ -326,7 +333,11 @@ design in `08-hub-multihost.md`.
   read never touches the quota ledger or any other launch machinery.
   The `gh` seam is unreachable from any request handler, and a test
   asserts the transitive import closure (section 7). A dashboard that
-  polls forever cannot pace-limit the fleet.
+  polls forever cannot pace-limit the fleet. The `github` section is
+  the one place budget numbers appear, and it still makes no call: it
+  reads the cache file the seam maintains (`github-budget.json` in
+  the state dir, resolved through `paths`), which holds only the
+  numbers, never a token, login or header.
 - Cost bounds: a snapshot is local file reads plus one SQLite query
   set; `tail` is capped at a server side maximum (`serve.tail_max`,
   default 200 lines: a larger `last` is clamped, not refused);

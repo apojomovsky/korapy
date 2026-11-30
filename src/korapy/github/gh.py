@@ -618,12 +618,21 @@ def _note_run_headers(args: list[str], text: str) -> str:
         return body
 
 
+#: The snapshot bucket each reported resource records into: "core"
+#: is the REST word. An answer naming another resource folds into the
+#: default resource's bucket, like the pacer fallback below.
+_RESOURCE_BUCKETS = {"core": "rest", "rest": "rest", "graphql": "graphql"}
+
+
 def _note_rate_limit_headers(pacer, text: str, default_resource: str) -> str:
     """Note one answer's reported rate limit on `pacer`; return its body.
 
     Only an answer carrying both reported headers moves the pacer, and
-    only through `note_reported` (downward only). A pacer double with
-    no such method (older test fakes) simply keeps the body.
+    only through `note_reported` (downward only). The same answer is
+    recorded in the budget cache file for the snapshot's `github`
+    section: only numbers, best-effort, so a cache that cannot be
+    written never breaks the call. A pacer double with no such method
+    (older test fakes) simply keeps the body.
     """
     body, headers = split_rate_limit_headers(text or "")
     if not headers:
@@ -633,9 +642,13 @@ def _note_rate_limit_headers(pacer, text: str, default_resource: str) -> str:
         reset = float(headers["x-ratelimit-reset"])
     except (KeyError, ValueError):
         return body
+    try:
+        limit = int(headers["x-ratelimit-limit"])
+    except (KeyError, ValueError):
+        limit = None
+    resource = headers.get("x-ratelimit-resource") or default_resource
     note = getattr(pacer, "note_reported", None)
     if callable(note):
-        resource = headers.get("x-ratelimit-resource") or default_resource
         try:
             note(resource, remaining, reset)
         except ValueError:
@@ -643,6 +656,14 @@ def _note_rate_limit_headers(pacer, text: str, default_resource: str) -> str:
             # answered: it folds into the default resource instead.
             if resource != default_resource:
                 note(default_resource, remaining, reset)
+    bucket = _RESOURCE_BUCKETS.get(resource, _RESOURCE_BUCKETS.get(default_resource))
+    if bucket is not None:
+        try:
+            from korapy.github import budget as _budget
+
+            _budget.record(bucket, int(remaining), limit, reset)
+        except Exception:
+            pass
     return body
 
 

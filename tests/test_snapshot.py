@@ -204,7 +204,7 @@ class FullDocument(unittest.TestCase):
         self.assertEqual(
             doc,
             {
-                "schema_version": 4,
+                "schema_version": 5,
                 "fleet_header": {
                     "host": HOST,
                     "now": T0,
@@ -318,6 +318,11 @@ class FullDocument(unittest.TestCase):
                     "next_pass_in_s": "unknown",
                     "starts_remaining": "unknown",
                 },
+                "github": {
+                    "buckets": {"rest": None, "graphql": None},
+                    "read_at": None,
+                    "pacing": {"cooldown_remaining_s": 0.0, "limited": False},
+                },
                 "resources": {
                     "schema_version": 1,
                     "host_budget": {"cpu_m": 8000, "memory_mb": 16000, "pids": 4096},
@@ -380,6 +385,7 @@ class FullDocument(unittest.TestCase):
                 "drive",
                 "attention",
                 "plan",
+                "github",
             ],
         )
 
@@ -434,7 +440,7 @@ class FullDocument(unittest.TestCase):
             resources_view=made,
             drive_view={"last_exit": 0},
         )
-        self.assertEqual(doc["schema_version"], 4)
+        self.assertEqual(doc["schema_version"], 5)
         self.assertEqual(
             doc["resources"]["pressure"],
             {
@@ -1279,9 +1285,10 @@ class CliExits(unittest.TestCase):
                 "drive",
                 "attention",
                 "plan",
+                "github",
             ],
         )
-        self.assertEqual(doc["schema_version"], 4)
+        self.assertEqual(doc["schema_version"], 5)
         self.assertEqual(len(doc["agents"]), 1)
         self.assertEqual(doc["drive"], {"last_exit": 0})
         self.assertEqual(doc["resources"]["schema_version"], 1)

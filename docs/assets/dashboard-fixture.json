@@ -1,5 +1,5 @@
 {
- "schema_version": 4,
+ "schema_version": 5,
  "fleet_header": {
   "host": "host-1",
   "now": 1794091336.6496754,
@@ -252,6 +252,25 @@
     }
    ],
    "truncated": false
+  }
+ },
+ "github": {
+  "buckets": {
+   "rest": {
+    "remaining": 1240,
+    "limit": 5000,
+    "resets_at": 1794094800.0
+   },
+   "graphql": {
+    "remaining": 4990,
+    "limit": 5000,
+    "resets_at": 1794094800.0
+   }
+  },
+  "read_at": 1794091336.6496754,
+  "pacing": {
+   "cooldown_remaining_s": 0.0,
+   "limited": false
   }
  },
  "plan": {

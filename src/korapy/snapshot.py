@@ -32,18 +32,22 @@ OK, UNREACHABLE, USAGE = 0, 3, 4
 #: `idle_s` and `doing` row fields, honest quota `source`/`read_failed`/
 #: `error_trimmed` per provider, the `attention` and `plan` sections,
 #: and the fleet header's `tz_offset_s`/`now_iso` local-time facts.
-SCHEMA_VERSION = 4
+#: Version 5 adds the `github` request-budget section: the last
+#: recorded rate-limit reading per bucket plus the pacer cooldown.
+SCHEMA_VERSION = 5
 
 #: Sections whose `{"error"}` body marks the server degraded.
 #: The one owner of the section names; `serve` reads through this.
 ERROR_SECTIONS = ("agents", "quota", "capacity", "resources", "disk", "drive")
 
-#: Panel sections that never degrade the server: they read their own
-#: `{"state"}` (`ready`, `unknown` or `error`) instead of the section
-#: `{"error"}` body, so a missing source reads `unknown`, never a
-#: failed section. The one owner of the panel names; the docs gate
-#: reads through this with `ERROR_SECTIONS`.
-PANEL_SECTIONS = ("attention", "plan")
+#: Panel sections that never degrade the server. `attention` and `plan`
+#: read their own `{"state"}` (`ready`, `unknown` or `error`) instead of
+#: the section `{"error"}` body, so a missing source reads `unknown`,
+#: never a failed section. `github` likewise never errors: with no
+#: reading recorded both buckets read as None ("no reading yet").
+#: The one owner of the panel names; the docs gate reads through this
+#: with `ERROR_SECTIONS`.
+PANEL_SECTIONS = ("attention", "plan", "github")
 
 
 def _err(text):
@@ -360,6 +364,8 @@ def build(
     resources_view=None,
     events_view=None,
     doctor_view=None,
+    github_view=None,
+    github_pacing=0.0,
 ):
     """The snapshot document from plain data (pure, except disk paths).
 
@@ -380,11 +386,16 @@ def build(
     is additive and must not degrade the server. `doctor_view` is the
     last recorded doctor checks (`doctorrecord.load_last_checks`), or the
     exception reading them raised; None reads the band's doctor rows
-    as `unknown`. Sections fail
+    as `unknown`. `github_view` is the budget `github.budget.load`
+    returns, or None when nothing was recorded yet: both buckets then
+    read as None ("no reading yet"), never an error, and only budget
+    numbers reach the section. `github_pacing` is the pacer's remaining
+    cooldown in seconds. Sections fail
     independently: a broken one reads `{"error": ...}` while the rest
     still print.
     """
     from korapy import dashboard
+    from korapy.github import budget as github_budget
 
     if usage_fn is None:
         usage_fn = shutil.disk_usage
@@ -448,6 +459,10 @@ def build(
         plan = dashboard.plan_projection(drive_view, now)
     except Exception as exc:  # noqa: BLE001 - the panel never breaks the document
         plan = {"state": "error", "error": error_text(exc)}
+    try:
+        github = github_budget.section(github_view, github_pacing)
+    except Exception:  # noqa: BLE001 - the budget section never breaks the document
+        github = github_budget.section(None, 0.0)
     return {
         "schema_version": SCHEMA_VERSION,
         "fleet_header": header,
@@ -459,6 +474,7 @@ def build(
         "drive": drive,
         "attention": attention,
         "plan": plan,
+        "github": github,
     }
 
 
@@ -615,6 +631,23 @@ def _show(doc):
         _err(
             f"drive: {drive.get('error', 'unreadable') if isinstance(drive, dict) else 'unreadable'}"
         )
+    github = doc.get("github")
+    if isinstance(github, dict) and isinstance(github.get("buckets"), dict):
+        bits = []
+        for name in ("rest", "graphql"):
+            bucket = github["buckets"].get(name) or {}
+            if bucket.get("remaining") is None:
+                bits.append(f"{name}: no reading yet")
+            else:
+                bits.append(f"{name} {bucket.get('remaining')}/{bucket.get('limit')}")
+        pacing = github.get("pacing") or {}
+        if pacing.get("limited"):
+            bits.append(f"cooldown {pacing.get('cooldown_remaining_s')}s")
+        print(f"github: {', '.join(bits)}")
+    else:
+        _err(
+            f"github: {github.get('error', 'unreadable') if isinstance(github, dict) else 'unreadable'}"
+        )
 
 
 def _settings_root(start):
@@ -748,6 +781,14 @@ def collect_kwargs() -> dict:
         doctor_view = doctorrecord.load_last_checks()
     except Exception as exc:  # noqa: BLE001 - a broken record reads unknown, never fatal
         doctor_view = exc
+    try:
+        from korapy.github import budget as github_budget_mod
+
+        github_view = github_budget_mod.load()
+        github_pacing = github_budget_mod.cooldown_remaining()
+    except Exception:  # noqa: BLE001 - a bad cache reads as no reading, never fatal
+        github_view = None
+        github_pacing = 0.0
     pressure, pressure_notes = resources.read_pressure()
     notes = list(pressure_notes)
     try:
@@ -795,6 +836,8 @@ def collect_kwargs() -> dict:
         "resources_view": resources_view,
         "events_view": events_view,
         "doctor_view": doctor_view,
+        "github_view": github_view,
+        "github_pacing": github_pacing,
     }
 
 
@@ -822,7 +865,7 @@ def add_parser(sub) -> None:
     """Register `snapshot` on the top-level subparsers."""
     p = sub.add_parser(
         "snapshot",
-        help="one read-only view of the host: agents, quota, capacity, resources, disks, drive, attention and plan",
+        help="one read-only view of the host: agents, quota, capacity, resources, disks, drive, github, attention and plan",
     )
     p.add_argument("--json", action="store_true", help="print the stable machine-readable document")
     p.set_defaults(func=cmd_snapshot)
