@@ -587,6 +587,33 @@ class FailClosed(unittest.TestCase):
         )
 
 
+class MergeAutoRows(unittest.TestCase):
+    def test_no_reading_means_no_merge_auto_rows(self):
+        self.assertNotIn("merge-auto:blue", names(doctor.run_checks(env(merge_auto_sites=None))))
+
+    def test_projects_with_auto_merge_off_report_nothing(self):
+        checks = doctor.run_checks(env(merge_auto_sites=(doctor.MergeAutoSite("blue", False),)))
+        self.assertEqual([check for check in checks if "merge-auto" in check.name], [])
+        self.assertEqual(doctor.exit_code(checks), 0)
+
+    def test_an_opted_in_project_warns_without_failing(self):
+        checks = doctor.run_checks(
+            env(
+                merge_auto_sites=(
+                    doctor.MergeAutoSite("blue", True),
+                    doctor.MergeAutoSite("green", False),
+                )
+            )
+        )
+        found = [check for check in checks if check.name.startswith("merge-auto")]
+        self.assertEqual(
+            [(check.name, check.status) for check in found], [("merge-auto:blue", "warn")]
+        )
+        self.assertIn("merge.auto = true", found[0].detail)
+        self.assertTrue(found[0].fix)
+        self.assertEqual(doctor.exit_code(checks), 0)
+
+
 class DriveRows(unittest.TestCase):
     def test_no_reading_means_no_drive_rows(self):
         self.assertEqual(

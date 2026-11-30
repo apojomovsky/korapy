@@ -82,6 +82,17 @@ opaque and display names are comments only. Details:
 [`07-board-fields.md`](07-board-fields.md) and
 [`11-board-standard.md`](11-board-standard.md).
 
+`board.ready` is the dispatch label, read project-wide from the
+top-level `[board]` table: when it names a label, the ready-made
+policy selects only tickets carrying that label; when it is empty
+(the default for existing projects) every startable ticket selects as
+before. `korapy init` writes `ready = "ready"` for new projects. A
+custom policy that declares `ready` receives the same value, while one
+that does not keeps selecting as before. Set it at the top level, not
+in a `[[repo]]` entry: a per-entry value does not gate dispatch, and a
+per-entry `[repo.board]` table collides with the mapping table setup
+appends there.
+
 ## Host budget
 
 With no `[resources.host]` table nothing is enforced: launches set no
@@ -164,7 +175,7 @@ what it means. Do not edit this table by hand.
 | `board.hold_label` | `'hold'` | label that holds a ticket for a human |
 | `board.item_max_age_s` | `300` | seconds before a freshness-gated read re-reads a board row live |
 | `board.poll_pages` | `5` | board poll page cap per pass (default: small) |
-| `board.ready` | `'ready'` | label that makes an issue eligible |
+| `board.ready` | `''` | issue label dispatch requires when non-empty (empty means every issue is eligible) |
 | `board.schema_max_age_s` | `3600` | seconds before the board step refreshes the cached board schema |
 | `board.status_per_pass` | `20` | board Status writes per repo per pass (default: 20; 0 or less syncs nothing) |
 | `checks.no_em_dash` | `True` | takeoff refuses added lines and bodies with an em-dash |
@@ -196,7 +207,7 @@ what it means. Do not edit this table by hand.
 | `hub.lease_ttl_s` | `1260` | seconds a hub claim grant stays valid |
 | `hub.stale_after_s` | `90` | seconds after the last heartbeat a host reads stale on the merged dashboard |
 | `hub.url` | `''` | address of the hub, for example http://host-1:8000 (empty means single-host) |
-| `merge.auto` | `True` | the drive pass merges a pull request that meets every readiness criterion; false only reports readiness, never merges |
+| `merge.auto` | `False` | the drive pass merges a pull request that meets every readiness criterion; false only reports readiness, never merges (opt in per project by setting merge.auto = true) |
 | `merge.method` | `'squash'` | how korapy merge lands a PR: a squash, or a merge commit |
 | `prompts.research` | `''` | override file for the research prompt (relative to the ops root) |
 | `prompts.reviewer` | `''` | override file for the reviewer prompt (relative to the ops root) |

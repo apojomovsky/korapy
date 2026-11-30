@@ -28,10 +28,18 @@ import os
 import tempfile
 import time
 
-from korapy import paths
+from korapy import paths, units
 
 #: Where review records live under a ticket's session dir.
 REVIEWS_DIRNAME = "reviews"
+
+#: The reviewer role: only a session the drive launched under this
+#: role can back a record. The spelling agrees with `prompts.ROLES`
+#: and with the role leaves the drive starts; `test_reviewrecord`
+#: pins the three together, so a rename fails there instead of
+#: silently unproving every review. `drive` still spells roles
+#: inline at its call sites.
+REVIEWER_ROLE = "reviewer"
 
 
 def _pairs(short_to_tracker):
@@ -155,7 +163,13 @@ def write_record(
     A commit is reviewed once. The file is created exclusively, so the
     first record wins even when two reviewers race: a later write is a
     no-op when it repeats the same reviewer and verdict (a retried
-    reviewer loses nothing), and refused otherwise.
+    reviewer loses nothing), and refused otherwise. One exception: a
+    record the drive started overrules an unproven file for the same
+    commit. A forged record would otherwise wedge the slot: the drive
+    reader drops it as unproven while the exclusive create refuses
+    the real reviewer's record, forcing a fresh commit per forgery.
+    A proven record always stands, so only an unproven file is ever
+    replaced, and only by a record with a proving leaf behind it.
     """
     verdict = str(verdict or "").strip().lower()
     if verdict not in VERDICTS:
@@ -166,7 +180,7 @@ def write_record(
     author = str(author or "").strip()
     if not author:
         raise ValueError("a review record needs the change's author, to refuse a self-review")
-    if author == reviewer:
+    if is_self_review({"reviewer": reviewer, "author": author}):
         raise ValueError(f"{repo} {number}: the author ({author}) cannot be its own reviewer")
     if not commit_id(commit):
         raise ValueError("a review record needs the reviewed commit")
@@ -195,6 +209,12 @@ def write_record(
         os.link(tmp, path)
     except FileExistsError:
         existing = _load(path) or {}
+        if (
+            proving_leaf(existing, repo, number, sessions_root) is None
+            and proving_leaf(payload, repo, number, sessions_root) is not None
+        ):
+            os.replace(tmp, path)
+            return path
         if existing.get("reviewer") == reviewer and existing.get("verdict") == verdict:
             return path
         raise ValueError(
@@ -237,9 +257,93 @@ def read_record(repo, number, commit, sessions_root=None):
     return payload
 
 
+def is_self_review(record) -> bool:
+    """Whether a record names its own author as the reviewer. Pure.
+
+    The one definition of a self-review, read by both the writer
+    (`write_record` refuses to write one) and every gate (`approves`
+    never honors one). Blank ids read as no self-review here: the
+    writer refuses blanks first, and `approves` refuses them too.
+    """
+    if not isinstance(record, dict):
+        return False
+    reviewer = str(record.get("reviewer") or "").strip()
+    author = str(record.get("author") or "").strip()
+    return bool(reviewer) and reviewer == author
+
+
+def _under(candidate, leaf):
+    """Whether `candidate` is the leaf dir or lies under it. Pure.
+
+    Only an absolute path can sit under a leaf: a blank or relative
+    session never proves anything. Symlinks resolve on both sides so
+    a symlinked sessions root still matches the leaf it holds.
+    """
+    if not isinstance(candidate, str) or not os.path.isabs(candidate):
+        return False
+    try:
+        leaf_real = os.path.realpath(leaf)
+        return os.path.commonpath([os.path.realpath(candidate), leaf_real]) == leaf_real
+    except (OSError, ValueError):
+        return False
+
+
+def proving_leaf(record, repo, number, sessions_root=None):
+    """The drive-started reviewer session backing `record`, or None.
+
+    A record counts only when its `reviewer` names a unit the drive
+    started in one of the ticket's reviewer-role sessions (that
+    session's `units.log` proves the start, never the record's own
+    words) and its `session` lies under that same session's leaf.
+    The ticket identity is the caller's `(repo, number)`, never the
+    record's free-text fields. Anything else (a blank reviewer or
+    session, a reviewer the drive never started for this ticket, a
+    session outside every started reviewer leaf, an unreadable
+    session tree) reads as no proof: the merge and takeoff gates
+    fail the review row instead of merging on it.
+    """
+    if not isinstance(record, dict):
+        return None
+    reviewer = str(record.get("reviewer") or "").strip()
+    session = str(record.get("session") or "").strip()
+    if not reviewer or not session:
+        return None
+    try:
+        leaves = paths.ticket_sessions(repo, number, root=sessions_root)
+    except (paths.PathError, OSError, ValueError):
+        return None
+    for leaf in leaves:
+        if leaf.role != REVIEWER_ROLE:
+            continue
+        try:
+            started = units.started_units(leaf.path)
+        except units.UnitsError:
+            continue
+        if reviewer not in started:
+            continue
+        if _under(session, leaf.path):
+            return leaf.path
+    return None
+
+
 def approves(record):
-    """Whether a record lets a change through: approve, with or without findings."""
-    return record is not None and record.get("verdict") in ("approve", "approve-with-findings")
+    """Whether a record lets a change through: approve, with or without findings.
+
+    Only from a reviewer other than the author: a self-review, or a
+    record naming no reviewer or author to tell them apart, never
+    approves, so no gate can merge on it. The verdict level only:
+    the merge and takeoff gates additionally require `proving_leaf`
+    to name the drive-started reviewer session behind the record.
+    """
+    if not isinstance(record, dict):
+        return False
+    if record.get("verdict") not in ("approve", "approve-with-findings"):
+        return False
+    reviewer = str(record.get("reviewer") or "").strip()
+    author = str(record.get("author") or "").strip()
+    if not reviewer or not author:
+        return False
+    return not is_self_review(record)
 
 
 #: Finding severities, highest first. The shared vocabulary a fix-round
@@ -300,11 +404,12 @@ def meets_threshold(findings, threshold=DEFAULT_FIX_THRESHOLD) -> bool:
 def fix_wanted(record, threshold=DEFAULT_FIX_THRESHOLD) -> bool:
     """Whether a review record asks for a fix round. Pure.
 
-    No record says nothing, so no fix. A `block` verdict always wants
-    one, even with no findings. An approving verdict (`approve` or
-    `approve-with-findings`) wants one only when a finding meets the
-    threshold: lows alone are merge-ready and stay in the record for
-    the coordinator to file as issues.
+    No record says nothing, so no fix. Anything that does not approve
+    (`block`, a self-review, a record naming no reviewer or author)
+    always wants one, even with no findings. An approving verdict
+    (`approve` or `approve-with-findings`) wants one only when a
+    finding meets the threshold: lows alone are merge-ready and stay
+    in the record for the coordinator to file as issues.
     """
     if record is None:
         return False

@@ -1448,10 +1448,28 @@ def production_review_reader(registered, *, git, mapping=None):
     short name another project also names still finds its record
     under that short name. Raises SettingsError for bad registry
     or project settings, like the sibling production builders: the
-    pass refuses instead of gating blind.
+    pass refuses instead of gating blind. A record the drive cannot
+    prove (no drive-started reviewer session behind it, via
+    `reviewrecord.proving_leaf`) reads as no record: the loop only
+    ever sees what a reviewer it started wrote, so a forged record
+    lands the ticket back in `review-missing` (and one reprompt)
+    instead of wedging it as merge-ready.
     """
     mapping = _resolved_maps(registered, mapping, git)
-    return reviewrecord.store_reader(_local_pairs(mapping))
+    pairs = _local_pairs(mapping)
+    read = reviewrecord.store_reader(pairs)
+
+    def proven(repo, number):
+        # An unresolvable key raises naming it, like the reader itself.
+        short = reviewrecord.local_repo(repo, pairs)
+        record = read(repo, number)
+        if record is None:
+            return None
+        if reviewrecord.proving_leaf(record, short, number) is None:
+            return None
+        return record
+
+    return proven
 
 
 def _review_missing(holder, newest, reviews, key) -> bool:
@@ -1633,7 +1651,7 @@ def _reprompt_one(repo, number, reviewer, *, title, tgt, mark, run):
             "refused: the reviewer prompt names no author",
             "the reviewer prompt names no author",
         )
-    if author == reviewer:
+    if reviewrecord.is_self_review({"reviewer": reviewer, "author": author}):
         return (
             "refused: the author is the reviewer itself",
             "the author is the reviewer itself",
@@ -2431,6 +2449,28 @@ def area_configs_for(registered):
     return configs
 
 
+def ready_labels_for(registered):
+    """Per-project `board.ready` label: `{name: label}`. Pure lookup.
+
+    The one resolver for a pass: `_gate_all` resolves once and passes
+    each project's value to its policy, so the setting never resolves
+    twice two ways in one pass. An empty label reads as opted out: the
+    policy selects as before. A project whose settings fail to load is
+    left out of the map, like the area configs: the pre-pass skips it
+    instead of reading it as opted out and spending pulls lookups its
+    rows never use, and the main loop reports the quota problem for the
+    same file, so this reader adds no second problem for it.
+    """
+    labels = {}
+    for project in registered:
+        try:
+            resolved = settings.load(root=project.root)
+        except settings.SettingsError:
+            continue
+        labels[project.name] = resolved["board.ready"]
+    return labels
+
+
 def _gate_all(
     items,
     registered,
@@ -2457,6 +2497,7 @@ def _gate_all(
     review_by_key=None,
     driven,
     area_configs=None,
+    ready_labels=None,
 ):
     """Eligibility plus the section 3 gate order over every candidate.
 
@@ -2566,6 +2607,8 @@ def _gate_all(
             policy_errors[project.name] = problem
     if area_configs is None:
         area_configs = area_configs_for(registered)
+    if ready_labels is None:
+        ready_labels = ready_labels_for(registered)
     milestone_projects = {name for name, on in milestone_first_for(registered).items() if on}
     if index_for is not None:
         wanted: set = set()
@@ -2573,9 +2616,17 @@ def _gate_all(
             policy = policies.get(project.name)
             if policy is None:
                 continue
+            if project.name not in ready_labels:
+                # Settings failed to load: the main loop reports the
+                # quota problem and skips the project, so the pre-pass
+                # skips it too instead of reading it as opted out and
+                # spending pulls lookups its rows never use.
+                continue
             try:
                 requests = policy.eligible(
-                    eligibility.rows_from_items(items, review_by_key=review_by_key), now=now
+                    eligibility.rows_from_items(items, review_by_key=review_by_key),
+                    now=now,
+                    ready=ready_labels[project.name],
                 )
             except eligibility.EligibilityError:
                 continue
@@ -2670,6 +2721,7 @@ def _gate_all(
             requests = policy.eligible(
                 project_rows,
                 now=now,
+                ready=ready_labels.get(project.name, ""),
             )
         except eligibility.EligibilityError as problem:
             problems.append(f"korapy drive: {problem}")
