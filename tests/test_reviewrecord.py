@@ -14,7 +14,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
-from korapy import cli, drive, mergeup, paths, reviewcli, reviewrecord, settings, units
+from korapy import cli, drive, mergeup, paths, prompts, reviewcli, reviewrecord, settings, units
 from tests.test_forge import FakeForge, make_pr
 
 REPO = "lib"
@@ -129,6 +129,44 @@ class RecordTest(unittest.TestCase):
             os.listdir(reviewrecord.reviews_dir(REPO, 1, self.root)), ["review-abc123def456.json"]
         )
 
+    def test_a_proven_record_supersedes_an_unproven_record_for_the_same_commit(self):
+        self.write(session="/tmp/nowhere", now=1.0)
+        leaf = prove_reviewer(REPO, 1, "reviewer-9", self.root)
+        self.write(reviewer="reviewer-9", session=leaf, now=2.0)
+        record = reviewrecord.read_record(REPO, 1, "abc123def456", sessions_root=self.root)
+        self.assertEqual((record["reviewer"], record["session"]), ("reviewer-9", leaf))
+        self.assertIsNotNone(reviewrecord.proving_leaf(record, REPO, 1, sessions_root=self.root))
+
+    def test_a_proven_record_reusing_the_forged_reviewer_id_supersedes_it(self):
+        self.write(session="/tmp/nowhere", now=1.0)
+        leaf = prove_reviewer(REPO, 1, "reviewer-1", self.root)
+        self.write(session=leaf, now=2.0)
+        record = reviewrecord.read_record(REPO, 1, "abc123def456", sessions_root=self.root)
+        self.assertEqual(record["session"], leaf)
+        self.assertIsNotNone(reviewrecord.proving_leaf(record, REPO, 1, sessions_root=self.root))
+
+    def test_a_proven_record_stands_against_a_later_write(self):
+        leaf = prove_reviewer(REPO, 1, "reviewer-1", self.root)
+        self.write(session=leaf, now=1.0)
+        self.write(session=leaf, now=2.0)
+        for kw in ({"verdict": "block"}, {"reviewer": "reviewer-2"}):
+            with self.subTest(kw=kw), self.assertRaises(ValueError):
+                self.write(session="/tmp/nowhere", **kw)
+        record = reviewrecord.read_record(REPO, 1, "abc123def456", sessions_root=self.root)
+        self.assertEqual(
+            (record["verdict"], record["reviewer"], record["at"], record["session"]),
+            ("approve", "reviewer-1", 1.0, leaf),
+        )
+
+    def test_an_unproven_second_write_changes_nothing(self):
+        self.write(session="/tmp/nowhere", now=1.0)
+        self.write(session="/tmp/elsewhere", now=2.0)
+        with self.assertRaises(ValueError):
+            self.write(session="/tmp/elsewhere", verdict="block")
+        record = reviewrecord.read_record(REPO, 1, "abc123def456", sessions_root=self.root)
+        self.assertEqual((record["verdict"], record["at"]), ("approve", 1.0))
+        self.assertIsNone(reviewrecord.proving_leaf(record, REPO, 1, sessions_root=self.root))
+
     def test_a_commit_sharing_the_file_prefix_does_not_share_the_record(self):
         first, second = "a" * 12 + "1" * 28, "a" * 12 + "2" * 28
         self.write(first)
@@ -232,6 +270,12 @@ class ProvingLeafTest(unittest.TestCase):
             reviewrecord.proving_leaf(self.record(session=leaf), REPO, 1, sessions_root=self.root),
             leaf,
         )
+
+    def test_reviewer_role_agrees_with_the_prompt_and_session_spellings(self):
+        self.assertIn(reviewrecord.REVIEWER_ROLE, prompts.ROLES)
+        prove_reviewer(REPO, 1, "reviewer-1", self.root)
+        roles = {leaf.role for leaf in paths.ticket_sessions(REPO, 1, root=self.root)}
+        self.assertIn(reviewrecord.REVIEWER_ROLE, roles)
 
     def test_a_record_without_a_session_is_unproven(self):
         prove_reviewer(REPO, 1, "reviewer-1", self.root)

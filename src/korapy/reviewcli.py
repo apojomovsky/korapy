@@ -19,7 +19,10 @@ Exit codes: 0 the commit has an approving record (`approve` or
 `approve-with-findings`), 1 no record, a `block`, or no authoritative
 base, 3 the forge is unreachable, 4 usage (a bad verdict, a missing
 author, a self-review, a commit that does not resolve, a commit
-already reviewed, a bad `--forge-repo`).
+already reviewed, a bad `--forge-repo`). Exit 0 reports the verdict
+alone: the merge and takeoff gates additionally require a proving
+leaf behind the record (see `reviewrecord.proving_leaf`), so `show`
+passing never means the gates will.
 """
 
 import argparse

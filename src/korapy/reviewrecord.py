@@ -34,8 +34,11 @@ from korapy import paths, units
 REVIEWS_DIRNAME = "reviews"
 
 #: The reviewer role: only a session the drive launched under this
-#: role can back a record. The spelling matches `prompts.ROLES`;
-#: the literal here matches `drive`, which spells roles inline too.
+#: role can back a record. The spelling agrees with `prompts.ROLES`
+#: and with the role leaves the drive starts; `test_reviewrecord`
+#: pins the three together, so a rename fails there instead of
+#: silently unproving every review. `drive` still spells roles
+#: inline at its call sites.
 REVIEWER_ROLE = "reviewer"
 
 
@@ -160,7 +163,13 @@ def write_record(
     A commit is reviewed once. The file is created exclusively, so the
     first record wins even when two reviewers race: a later write is a
     no-op when it repeats the same reviewer and verdict (a retried
-    reviewer loses nothing), and refused otherwise.
+    reviewer loses nothing), and refused otherwise. One exception: a
+    record the drive started overrules an unproven file for the same
+    commit. A forged record would otherwise wedge the slot: the drive
+    reader drops it as unproven while the exclusive create refuses
+    the real reviewer's record, forcing a fresh commit per forgery.
+    A proven record always stands, so only an unproven file is ever
+    replaced, and only by a record with a proving leaf behind it.
     """
     verdict = str(verdict or "").strip().lower()
     if verdict not in VERDICTS:
@@ -200,6 +209,12 @@ def write_record(
         os.link(tmp, path)
     except FileExistsError:
         existing = _load(path) or {}
+        if (
+            proving_leaf(existing, repo, number, sessions_root) is None
+            and proving_leaf(payload, repo, number, sessions_root) is not None
+        ):
+            os.replace(tmp, path)
+            return path
         if existing.get("reviewer") == reviewer and existing.get("verdict") == verdict:
             return path
         raise ValueError(
