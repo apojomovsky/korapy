@@ -268,6 +268,37 @@ One to implement this design (prompt reorder, mark,
 `ruff` spawn failure seen in the same run, against the
 runtime, not the loop.
 
+## 8. Provenance: only a drive-started reviewer session counts
+
+Status: implemented. A record is valid only when its `reviewer`
+names a unit the drive started in a reviewer-role session for
+that ticket (the session leaf's `units.log` proves the start)
+and its `session` lies under that same leaf
+(`reviewrecord.proving_leaf`). The merge gate
+(`merge._check_review`, `merge._check_objectives`) and the
+takeoff review row fail a record no leaf proves, before the
+self-review and verdict checks. The loop's review reader drops
+unproven records the same way, so a forged record reads as
+`review-missing` (with one reprompt) instead of wedging the
+ticket as merge-ready. The gates fail closed: a reviewer the
+drive did not start, including one a coordinator runs outside
+the launch path, never counts until a verb exists that
+registers an external reviewer identity for a ticket.
+
+The reviewer passes its own leaf without spelling a host path:
+every unit carries its session leaf in `KORAPY_SESSION`
+(`launch._env`), `korapy review record --session` defaults to
+it, and the reviewer prompt passes it explicitly. `merge.auto`
+defaults to false, so a pass only merges for a project that
+opts in with `merge.auto = true`; `korapy doctor` warns once
+per opted-in project (`merge-auto:project` rows).
+
+Second layer, operator-owned: protect the default branch with
+a branch ruleset that requires a status check only the
+coordinator identity posts. The core never posts status
+checks itself, so no agent-run process can satisfy that rule
+on its own, even with a proven record in hand.
+
 ## Options:
 
 1. Checklist-first prompt plus one resume (recommended)
