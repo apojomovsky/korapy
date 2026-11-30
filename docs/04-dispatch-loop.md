@@ -28,7 +28,8 @@ loop deletes (section 7: the loop deletes nothing).
 ## 1. Process model: a timer running a one-shot pass
 
 Decision: no daemon. `korapy drive` runs one pass and exits. A
-`systemd --user` timer wakes it every `drive.period`
+`systemd --user` timer starts it once the `drive.period` gap after the
+previous pass ends
 (default in [`configuration.md`](configuration.md)). The timer unit
 ships with korapy and is enabled by the operator; installing or
 enabling host units needs a maintainer's go-ahead per AGENTS.md, so
@@ -928,7 +929,7 @@ the modules named.
     through the single settings resolver.
 11. Timer unit, doctor checks and docs. Criteria: user timer installed
     and enabled by an explicit operator step; the installed unit
-    carries the `drive.period` cadence (default in [`configuration.md`](configuration.md))
+    carries the `drive.period` gap (default in [`configuration.md`](configuration.md))
     resolved through the single settings resolver; doctor reports missing
     timer, bad registration entries and unreadable policy modules;
     README commands row added if a verb ships.

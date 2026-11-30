@@ -223,6 +223,17 @@ class GithubTracker:
         except Exception as err:
             raise self._write_error(err) from err
 
+    def seed_forks(self, known: dict[tuple[str, int], bool]) -> None:
+        """Prime the fork cache from the store's persisted flags.
+
+        A fork origin never changes, so a flag the store already holds
+        stays authoritative: the next ``_from_fork`` for that pull
+        request spends no ``pulls/{n}`` read. Seeding never overrides a
+        flag this tracker already read live in this pass.
+        """
+        for key, flag in known.items():
+            self._forks.setdefault(key, bool(flag))
+
     def _from_fork(self, repo, number) -> bool:
         """Whether PR ``number`` comes from a fork, cached per tracker.
 

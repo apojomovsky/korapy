@@ -17,7 +17,17 @@ import tempfile
 import unittest
 from unittest import mock
 
-from korapy import admission, board, cli, drive, drivehub, launch, quota_ledger, settings
+from korapy import (
+    admission,
+    board,
+    cli,
+    drive,
+    drivehub,
+    drivestate,
+    launch,
+    quota_ledger,
+    settings,
+)
 from korapy import syncli
 from korapy import tracker
 from korapy import projects as projects_mod
@@ -939,16 +949,16 @@ class PlanTest(unittest.TestCase):
     def test_non_contention_flock_error_is_exit_four(self):
         store = stored(self.db, [("app", 7, "open")])
         self.addCleanup(store.close)
-        real = drive._flock
+        real = drivestate._flock
 
         def broken(_fd: int, _op: int) -> None:
             raise OSError(errno.ENOLCK, "No locks available")
 
-        drive._flock = broken
+        drivestate._flock = broken
         try:
             code, _, err = self.run_pass(store, plan=False)
         finally:
-            drive._flock = real
+            drivestate._flock = real
         self.assertEqual(code, 4)
         self.assertIn("korapy drive:", err)
         self.assertNotIn("already running", err)
