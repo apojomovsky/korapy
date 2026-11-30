@@ -1,8 +1,11 @@
 """`korapy review`: write and read review records.
 
 `record` is run by the reviewer process, never the author's shell: it
-states the verdict for one commit of a ticket, and names the change's
-author so a self-review is refused. `show` prints the record a commit
+states the verdict for one commit of a ticket, names the change's
+author so a self-review is refused, and names the reviewer's own
+session leaf (defaulting to `KORAPY_SESSION`) so the merge and
+takeoff gates only honor records a drive-started reviewer session
+wrote. `show` prints the record a commit
 has, inherited across clean merge-ups of the PR base.
 
 The base is authoritative, never a local ref the author's clone
@@ -16,7 +19,10 @@ Exit codes: 0 the commit has an approving record (`approve` or
 `approve-with-findings`), 1 no record, a `block`, or no authoritative
 base, 3 the forge is unreachable, 4 usage (a bad verdict, a missing
 author, a self-review, a commit that does not resolve, a commit
-already reviewed, a bad `--forge-repo`).
+already reviewed, a bad `--forge-repo`). Exit 0 reports the verdict
+alone: the merge and takeoff gates additionally require a proving
+leaf behind the record (see `reviewrecord.proving_leaf`), so `show`
+passing never means the gates will.
 """
 
 import argparse
@@ -28,6 +34,11 @@ import sys
 OK, NO, UNREACHABLE, USAGE = 0, 1, 3, 4
 
 AGENT_ID_ENV = "KORAPY_AGENT_ID"
+
+#: The environment entry naming the caller's own session leaf
+#: (`launch` sets it on every unit): the default `--session`, so a
+#: reviewer records from its own session without spelling a host path.
+SESSION_ENV = "KORAPY_SESSION"
 
 
 def _err(text):
@@ -106,6 +117,7 @@ def cmd_record(args: argparse.Namespace) -> int:
     if not reviewer:
         _err(f"review record needs --reviewer (or {AGENT_ID_ENV})")
         return USAGE
+    session = args.session or os.environ.get(SESSION_ENV, "")
     commit = _commit(args.commit, os.getcwd())
     if commit is None:
         _err(
@@ -129,7 +141,7 @@ def cmd_record(args: argparse.Namespace) -> int:
             verdict=args.verdict,
             findings=findings,
             question=args.question,
-            session=args.session,
+            session=session,
             author=args.author,
         )
     except ValueError as err:
@@ -235,7 +247,11 @@ def add_parser(sub) -> None:
         "--author", required=True, help="the change's author; refused as its own reviewer"
     )
     p.add_argument("--question", default="", help="the one question the review answered")
-    p.add_argument("--session", default="", help="the reviewer's own session")
+    p.add_argument(
+        "--session",
+        default="",
+        help=f"the reviewer's own session leaf (or {SESSION_ENV}, set on every unit)",
+    )
     p.set_defaults(func=cmd_record)
     p = verbs.add_parser("show", parents=[ticket], help="the record a commit has, or inherits")
     p.add_argument(
