@@ -65,7 +65,7 @@ Stages, in pipeline order:
 | `verdict_ready` | an approving record exists; the loop waits for green checks |
 | `merging` | checks green; the loop holds the per-repo merger lock and merges |
 | `done` | merged (or closed); terminal, claim released |
-| `stuck` | the stuck sweep voted restart and the budget is spent, or the fix-round limit fired; waits for a human |
+| `stuck` | the stuck sweep voted restart and the budget is spent, the fix-round limit fired, or a merge refused; waits for a human |
 | `needs_design` | design-first ticket; a design round runs before any worker round |
 
 PROPOSED: one pure function over plain data, for example
@@ -73,12 +73,34 @@ PROPOSED: one pure function over plain data, for example
 existing pure cores (`classify_stuck`, `needs_reprompt`,
 `severity_rank`). Events are derived once per pass from reads the
 pass already makes: claim liveness, the review-record grade against
-`drive.fix_round_threshold`, the linked-pull checks state, the
-hold labels, and decision clearance (a decision-store entry
-recorded plus the `needs-decision` label gone, both read by the
-existing decision check). Actions are a closed set the pass already performs:
-`none`, `request_review`, `request_fix_round`, `request_merge`,
-`release`, `flag_stuck`, `flag_stalled`. The pass derives events,
+`drive.fix_round_threshold` for the observed head, the linked-pull
+checks state, the hold labels, decision clearance (a decision-store
+entry recorded plus the `needs-decision` label gone, both read by
+the existing decision check; derived only for `stuck` and
+`needs_design` rows), and, for a `needs_design` row, whether a
+design round is in flight or a design is already recorded (the
+design-round output the triage `design_first` mark awaits). A
+pending checks read derives no event at all: the pass waits without
+calling `advance`. When several conditions fire at once the pass
+derives exactly one event, in this order: `merged / closed` first
+(a hand-merged ticket releases even when held or against a pending
+block record), then the hold check (a held row derives no event at
+all: it keeps its stage and takes no action until the label
+clears), then `decision cleared`, then the record grade, then the
+checks state, then `worker finished` (or `design due`), then limit
+fired from the counter. The budget-spent half of the last column
+never derives from reads: it applies at execution, when the launch
+path refuses a fix round the pass just ordered (section 2), so the
+two halves never race for one cell. Derivation is scoped to the
+row's stage: the pass only derives events with a non-dash cell in
+that row (plus `merged / closed` and the hold check, which apply
+everywhere), so an impossible event reaching `advance` means a
+derivation bug, which the raise makes visible. Actions are a closed
+set: `none`, `request_review`, `request_fix_round`,
+`request_merge`, `request_design`, `release`, `flag_stuck`,
+`flag_stalled`, where `request_design` is the one new action
+(ticket 7) and the rest the pass already performs. The pass
+derives events,
 calls `advance` per row, and executes the actions through the
 existing seams (`launch.resume`, the reviewer handover,
 `merge.run_merge`, the outbox). No second decider: eligibility still
@@ -92,15 +114,15 @@ and the reset cannot interleave.
 The transition table (rows: stage, columns: event, cells: next
 stage / action):
 
-| Stage | worker finished | record block | record approve | checks red | checks green | merged / closed | budget spent / limit fired | decision cleared |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `working` | `in_review` / request_review | - | - | - | - | `done` / release | - | - |
-| `in_review` | - | `sent_back` / request_fix_round | `verdict_ready` / none | - | - | `done` / release | - | - |
-| `sent_back` | `in_review` / request_review | `sent_back` / request_fix_round | `verdict_ready` / none | - | - | `done` / release | `stuck` / flag_stuck | - |
-| `verdict_ready` | - | `sent_back` / request_fix_round | - | `sent_back` / request_fix_round | `merging` / request_merge | `done` / release | - | - |
-| `merging` | - | - | - | `verdict_ready` / none | `merging` / request_merge | `done` / release | - | - |
-| `stuck` | - | - | - | - | - | `done` / release | - | `sent_back` / request_fix_round |
-| `needs_design` | design recorded, `needs_design` / none (decision requested) | - | - | - | - | `done` / release | - | `working` / none |
+| Stage | worker finished | record block | record approve | checks red | checks green | merged / closed | budget spent / limit fired | decision cleared | design due | merge refused |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `working` | `in_review` / request_review | - | - | - | - | `done` / release | - | - | - | - |
+| `in_review` | - | `sent_back` / request_fix_round | `verdict_ready` / none | - | - | `done` / release | - | - | - | - |
+| `sent_back` | `in_review` / request_review | `sent_back` / request_fix_round | `verdict_ready` / none | - | - | `done` / release | `stuck` / flag_stuck | - | - | - |
+| `verdict_ready` | - | `sent_back` / request_fix_round | - | `sent_back` / request_fix_round | `merging` / request_merge | `done` / release | - | - | - | - |
+| `merging` | - | - | - | `verdict_ready` / none | `merging` / request_merge | `done` / release | - | - | - | `stuck` / flag_stuck |
+| `stuck` | - | - | - | - | - | `done` / release | - | `sent_back` / request_fix_round | - | - |
+| `needs_design` | design recorded, `needs_design` / none (decision requested) | - | - | - | - | `done` / release | - | `working` / none | `needs_design` / request_design | - |
 
 A dash means the event cannot arrive in that stage; `advance`
 raises rather than guessing, so an impossible event is visible
@@ -126,19 +148,24 @@ snapshot drive section for visibility.
 Blocking findings go back as a resume carrying the findings. A
 `block` verdict, or any finding at or above
 `drive.fix_round_threshold`, orders exactly one fix round through
-the normal launch path (doc 04 section 3 step 3 already opens it).
+the normal launch path (doc 04 section 5 already opens it: claimed rows start through the existing launch path).
 PROPOSED: the resume message carries the verdict plus the finding
 lines (severities and locations), built by one renderer beside the
 existing `prompts.review_record_command` builder, so the worker
 sees what to fix without re-reading the record. Send-back
 resumes reuse the live session through the resume seam and never
 consume the restart budget (`restart_allowed`: only stop-plus-launch
-restarts and fresh launches count, per doc 04 section 3 step 8); a
+restarts and fresh launches count, per doc 04 sections 4 and 5 and section 10 ticket 8); a
 fix round that cannot resume and launches fresh consumes one budget
 unit like any fresh launch. The two limiters are independent and
 either moves the row to `stuck`: the fix-round limit fires in the
 transition, the restart budget fires in the launch path before any
-launch. Increment and reset are one atomic transition on (observed
+launch, applied by the same pass that ordered the fix round. When
+the pass executes `request_fix_round` and the launch path refuses
+on a spent budget, the pass applies `sent_back` to `stuck` at once
+(with the `needs-decision` outbox write and journal line from the
+limit rule), so a refused row never sits in `sent_back` with no
+event. Increment and reset are one atomic transition on (observed
 head, event), computed inside the same `advance` call: a new
 observed head resets the count to zero first, then the event's
 increment applies, then the limit check runs on the result.
@@ -151,7 +178,8 @@ A red CI goes back with the failing check names. While
 the forge seam (the same checks read the merge gate reports). A
 failing row moves the stage to `sent_back` and the resume carries
 the failing check names, not the whole log. A `pending` checks row
-is a wait, never a fix round: the stage stays `verdict_ready` and
+is a wait, never a fix round: pending derives no event (section 1),
+so the stage stays `verdict_ready` and
 the pass moves on (the one-shot pass model per doc 04 section 1;
 the next tick re-reads). No `--wait` inside the pass: the pass
 never holds the merge lock while polling.
@@ -162,9 +190,15 @@ lows" practice, with the reviewed head SHA and the finding lines
 in the body. Dedupe key is (tracker repo, ticket number, review
 head). PROPOSED: one small state file beside the restart budget
 (for example `drive-lows-filed.json` under the state dir, resolved
-through `paths`, one fact one place) records filed keys; the pass
-checks it before filing and writes it after, and the lows step is
-the set's single owning reader. Precedence: the filed-set decides;
+through `paths`, one fact one place) records filed keys, and the
+lows step is the set's single owning reader. Before each create
+the pass checks in this order: the set, then the listing (the
+head-SHA body lines), then it creates with the SHA line in the
+body, then it writes the set; a listing hit backfills the set with
+no create. The marker line rides the create call itself, so create
+and marker are atomic and only the set write can lag: a retry
+landing between create and set-write sees the marker and files
+nothing twice. Precedence: the filed-set decides;
 the head-SHA line in the body is audit and the rebuild source, never
 a second vote. On disagreement outside a rebuild the set wins and
 the pass logs. A lost file fails closed toward one duplicate at
@@ -182,8 +216,9 @@ A fix-round limit and a stalled-stage alert. PROPOSED: one setting
 write) with a journal line. PROPOSED: one setting
 `drive.stage_age_s` (default 86400 seconds). A ticket sitting in a
 waiting stage (`in_review` with no record, `sent_back` with no
-fresh claim, `verdict_ready` with pending checks, `merging` with a
-refused lock) past that age gets one journal line once per stage
+fresh claim, `verdict_ready` with no advance, `merging` with a
+refused lock or pending checks, `needs_design` with no design round
+in flight) past that age gets one journal line once per stage
 (fire-once below) and one row in the snapshot drive section per
 pass while it waits (`stalled`, with the stage and the age). No
 label and no comment: the alert surface is the journal and the
@@ -205,7 +240,15 @@ pinned to the approved review head, under the same per-repo merger
 lock `korapy merge` takes (a lost race is exit 2, recorded, never
 retried in the same pass). Merge preconditions are unchanged: the
 record check, unresolved threads, the ticket link, the test-file
-rule (section 3). A merged head moves the stage to `done` and
+rule (section 3). A lost lock race and pending checks in `merging`
+derive no event: the stage is kept and the next pass re-reads. A
+`run_merge` refusal (a moved head, or a failed precondition on the
+approved head, including a late block record tripping the record
+check) derives `merge refused` for that row in the same pass and
+moves `merging` to `stuck`, recorded as one journal line naming the
+cause; the `needs-decision` label routes it to a human, whose
+clearance returns the row via `sent_back` (section 1). A merged
+head moves the stage to `done` and
 releases the claim.
 
 A human override looks like a label. `hold` keeps the stage and
@@ -215,7 +258,7 @@ the existing decision flow (`decision.py`): a decision entry plus
 label removal is derived as `decision_cleared` on the next pass,
 which moves `stuck` back to `sent_back` (the pass re-derives the
 resume payload from the record and checks when it executes the
-fix round; the launch path still enforces the restart budget) and
+fix round; the launch path still enforces the restart budget, and a budget refusal applies the `stuck` move at once) and
 `needs_design` to `working`. Until the decision clears the stage
 is kept.
 `priority:urgent` stays the maintainers' alone and is never set by
@@ -285,7 +328,12 @@ PROPOSED: the splits applied-set is a sibling file beside the
 lows set (for example `drive-splits-filed.json` under the state
 dir, resolved through `paths`, one fact one place), keyed by
 (tracker repo, source issue number, split ordinal); a created
-split carries a marker line naming its source issue and ordinal.
+split carries a marker line naming its source issue and ordinal in
+the created body, so create and marker are atomic. Before each
+split create the pass checks the splits set, then the listing
+marker, then creates, then writes the set; a marker hit backfills
+the set with no create, so a retry landing between create and
+set-write files nothing twice.
 Precedence and rebuild match section 2: the splits set decides,
 the marker line is audit and the rebuild source (page the full
 listing, as for lows), and on disagreement outside a rebuild the
@@ -303,7 +351,9 @@ any `question` the agent records, which the loop turns into a
 Design-first tickets get a design stage. A ticket the triage marks
 `design_first` (for example a `needs-design` label) enters
 `needs_design`, never `working`: the loop runs one design round on
-the ticket branch, and when the design is recorded the pass
+the ticket branch (ordered as `request_design` when the pass derives
+`design due`, section 1), and when the design round finishes
+(`worker finished`) the pass
 applies `needs-decision` pointing at it. The existing decision
 flow approves it (a decision entry plus label removal); only then
 does the stage advance to `working`. Designs stay human-approved;
@@ -370,7 +420,8 @@ pulls index already rides the existing per-repository listing (doc
   plus snapshot only.
 - merge step: the `pr-merge` price from doc 19 section 5 (3 calls
   for squash, 4 for a merge commit) per merged PR, plus the lock
-  file, which is local.
+  file, which is local. A refused merge costs the failed attempt
+  plus the batched `needs-decision` write.
 - triage intake: per untriaged issue, the existing sync rows plus
   label writes through the outbox batch, and one issue create per
   approved split. No per-pass polling cost once triaged.
@@ -382,8 +433,11 @@ pulls index already rides the existing per-repository listing (doc
    with the section 1 table, and the impossible-event refusal.
    Tests with plain data: every table cell (including
    `decision_cleared` from `stuck` to `sent_back` and from
-   `needs_design` to `working`), the refusal branch, and a
-   hold-keeps-stage case. No new GitHub calls.
+   `needs_design` to `working`, `design due` from `needs_design`
+   to `needs_design` with `request_design`, and `merge refused`
+   from `merging` to `stuck`), the refusal branch, a
+   pending-checks-derive-nothing case, the derivation precedence
+   order, and a hold-keeps-stage case. No new GitHub calls.
 2. Send-back resumes: the findings renderer beside
    `review_record_command`, the resume message carrying verdict
    plus findings, and the atomic `fix_rounds` reset-then-increment
@@ -402,8 +456,10 @@ pulls index already rides the existing per-repository listing (doc
    listing and parses head-SHA lines from bodies. Tests with a
    fake tracker: filed once per head, never re-filed on retry, a
    set entry with no body marker still skips (the set wins), a
-   multi-page rebuild repopulates the set (one listing call per
-   page). One issue create per review with lows.
+   retry between create and set-write sees the listing marker and
+   backfills without creating, and a multi-page rebuild
+   repopulates the set (one listing call per page). One issue
+   create per review with lows.
 4. Limit and alert: the `drive.max_fix_rounds` and
    `drive.stage_age_s` settings, the `stuck` move with the
    `needs-decision` outbox write, the `stalled_alert_key` field,
@@ -413,14 +469,18 @@ pulls index already rides the existing per-repository listing (doc
    pass, and clears on advance; the joint case with ticket 2: a
    row past the fix-round limit and out of restart budget moves to
    `stuck` exactly once (the transition limit fires first, the
-   launch path never launches past budget). No new GitHub
+   launch path never launches past budget); and a launch-path
+   budget refusal on a row under the fix-round limit applies the
+   same `stuck` move in the same pass. No new GitHub
    calls.
 5. Merge step: the in-process `merge.run_merge` call under the
    per-repo lock with the approved head pinned, and the `done`
    move with claim release. Tests with a fake forge: lock race
-   resolves to 2 with the stage kept, moved head refuses, green
-   merges and releases. The doc 19 `pr-merge` call price per
-   merge.
+   resolves to 2 with the stage kept, pending checks in `merging`
+   derive no event with the stage kept, moved head refuses into
+   `stuck` with the cause journaled, failed precondition refuses
+   into `stuck`, green merges and releases. The doc 19 `pr-merge`
+   call price per merge.
 6. Triage intake: the triage record shape, the per-issue triage
    launch for `needs-triage` rows, the loop-applied labels
    through the outbox, the one new `Tracker.create_issue` method
@@ -429,13 +489,19 @@ pulls index already rides the existing per-repository listing (doc
    rebuild) and the `question` path to `needs-decision`. Tests
    with fake tracker and launch seams: verdict applied, splits
    filed once per (source issue, ordinal) with no double-file on
-   retry between create and marker write, question blocks. Label
-   writes ride the outbox batch; one create per split.
-7. Design stage: the `needs_design` stage, the one design round,
-   and the handoff to the existing decision flow. Tests with
-   plain data and a fake tracker: design-first never starts work,
-   decision clearance advances to `working`. No new GitHub
-   calls.
+   retry between create and set-write (the listing marker check
+   runs before every create and backfills the set), question
+   blocks. Label writes ride the outbox batch; one create per
+   split.
+7. Design stage: the `needs_design` stage, the `design due`
+   derivation with the one design round ordered as
+   `request_design`, and the handoff to the existing decision
+   flow. Tests with plain data and fake launch and tracker seams:
+   a `needs_design` row with no round in flight launches exactly
+   one design round, no launch while a round is in flight or a
+   design is recorded, no design round outside `needs_design`,
+   design-first never starts worker work, decision clearance
+   advances to `working`. No new GitHub calls.
 8. Migration: per-duty proofs from the section 6 table observed on
    one host, then the daemon retires there. No code; the proof is
    journal and snapshot rows.
