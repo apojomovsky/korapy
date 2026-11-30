@@ -99,7 +99,7 @@ Everything a project might reasonably do differently is a named setting with a d
 | `git.branch` | `{type}/{issue}-{slug}` | a template that must render `<type>/<n>-<slug>` (lowercase type, no leading zero in `<n>`); `feature/{issue}` alone does not |
 | `git.worktrees` | `.worktrees/` | relative to the clone |
 | `git.commits.conventional` | `true` | the commit-msg hook can be turned off |
-| `board.ready` | label `ready` | which issues an agent may take |
+| `board.ready` | `''` (empty) | the label dispatch requires when set; `init` writes `ready` for new projects |
 | `board.labels` | `needs-triage`, `needs-decision`, `priority:*` | names only; the meanings are korapy's |
 | `checks.test` | detected (see 3) | the command the agent and takeoff run |
 | `checks.takeoff` | `[checks.test]` | any list of commands; each must exit 0 |

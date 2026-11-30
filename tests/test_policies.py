@@ -177,6 +177,51 @@ class SelectionTest(unittest.TestCase):
         self.assertEqual(selected(rows), [("app", 1), ("app", 3), ("app", 5), ("app", 6)])
 
 
+class ReadyLabelTest(unittest.TestCase):
+    """`basic` honours `board.ready` when it is non-empty (opt-in dispatch).
+
+    An empty `ready` keeps today's behaviour: every startable ticket is
+    selected. A non-empty one requires the label: an unlabelled ticket is
+    never selected, claimed or not, while a labelled one selects as before.
+    """
+
+    def selected_with(self, rows, ready):
+        return [
+            (request.repo, request.number)
+            for request in policies.basic(rows, now=1000.0, ready=ready)
+        ]
+
+    def test_empty_ready_selects_as_before(self):
+        rows = [row(1), row(2, labels=("ready",))]
+        self.assertEqual(self.selected_with(rows, ""), [("app", 1), ("app", 2)])
+
+    def test_labelled_ticket_is_selected(self):
+        self.assertEqual(self.selected_with([row(7, labels=("ready",))], "ready"), [("app", 7)])
+
+    def test_unlabelled_ticket_is_skipped(self):
+        self.assertEqual(self.selected_with([row(7)], "ready"), [])
+
+    def test_custom_label_is_required_by_name(self):
+        self.assertEqual(self.selected_with([row(7, labels=("triage",))], "triage"), [("app", 7)])
+        self.assertEqual(self.selected_with([row(7, labels=("ready",))], "triage"), [])
+
+    def test_claimed_labelled_ticket_stays_requested(self):
+        self.assertEqual(
+            self.selected_with([row(7, agent="drive-host-1--app-7", labels=("ready",))], "ready"),
+            [("app", 7)],
+        )
+
+    def test_claimed_unlabelled_ticket_is_withdrawn(self):
+        self.assertEqual(self.selected_with([row(7, agent="drive-host-1--app-7")], "ready"), [])
+
+    def test_research_ticket_needs_the_label_too(self):
+        self.assertEqual(self.selected_with([row(7, labels=("research",))], "ready"), [])
+        (request,) = policies.basic(
+            [row(7, labels=("research", "ready"))], now=1000.0, ready="ready"
+        )
+        self.assertEqual(request.kind, "research")
+
+
 class WeightsTest(unittest.TestCase):
     def test_weights_follow_priority_rank_highest_first(self):
         rows = [
