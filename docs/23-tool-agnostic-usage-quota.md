@@ -4,7 +4,7 @@ Status: design, awaiting maintainer approval. No code ships with
 this doc. It designs one usage and quota interface that every tool
 reports through and every gate reads from, with quota states keyed
 by model family (AR-20) and spend attributed per ticket (AR-31),
-first for Muse Code, then for Ollama Cloud. Implementation waits
+first for muse, then for a second provider. Implementation waits
 for approval and follows the tickets in section 10.
 
 Conventions: module, function and file names quoted below were
@@ -20,7 +20,7 @@ read from the tree at design time (`quota.py` with
 `docs/02-accounts-quota.md`, `docs/03-muse-runtime.md` and
 `docs/09-host-resource-governance.md`). Behaviour not yet
 implemented is marked PROPOSED; everything else describes the
-tree as it stands. Ollama Cloud endpoint paths, field names and
+tree as it stands. The second provider's endpoint paths, field names and
 metering grain could not be verified from the tree and are marked
 UNVERIFIED, each with the safe read-only probe that settles it
 (section 6). Nothing in this doc names a person, a host, an
@@ -37,9 +37,9 @@ evaluated per chain entry instead of per provider; one
 tool-neutral shape for per-run spend keyed by full chain entry;
 a spend ledger keyed by ticket; per-ticket totals in the
 snapshot; and one more gate row, a per-ticket ceiling. The first
-tool on the interface is Muse Code (`muse usage --json` for
+tool on the interface is muse (`muse usage --json` for
 quota, the run stream's `run.usage` records for spend); the
-second is Ollama Cloud, sequenced after the Muse Code slices
+second is provider-b, sequenced after the muse slices
 land.
 
 Non-goals: CPU and memory budgets (doc 09 owns them; this doc
@@ -75,9 +75,9 @@ directory per `<repo>-<number>` with one leaf per role
 generation, but no ledger records it.
 
 Third, each tool reports differently and each reader starts
-from scratch. Muse Code exposes `muse usage --json` (account
+from scratch. muse exposes `muse usage --json` (account
 allowance) plus per-model token counts in the run stream;
-Ollama Cloud exposes its own usage surface (UNVERIFIED,
+a second provider exposes its own usage surface (UNVERIFIED,
 section 6). Without one interface, the second tool repeats the
 parsing, ledger and gate work of the first, and the gate learns
 each tool's model names by hand.
@@ -240,9 +240,9 @@ Operator relief is symmetric with marks: `korapy usage release
 way `korapy quota unmark` drops one provider mark, and T5
 covers its acceptance.
 
-## 5. First tool: Muse Code
+## 5. First tool: muse
 
-Muse Code reports through both reads with no new credentials:
+muse reports through both reads with no new credentials:
 allowance by poll, spend by stream.
 
 Quota: the ops-side reader polls `muse usage --json` on a
@@ -281,10 +281,10 @@ mark: marks block providers, and spend is per ticket. The
 ceiling in section 4 is the only automatic consequence of
 spend.
 
-## 6. Second tool: Ollama Cloud
+## 6. Second provider
 
-Ollama Cloud reports through the same two reads, after the
-Muse Code slices land, so the second tool proves the interface
+provider-b reports through the same two reads, after the
+muse slices land, so the second tool proves the interface
 is tool-agnostic instead of muse-shaped. Everything about its
 surface is UNVERIFIED: the usage endpoint path, the field names
 for allowance and per-model counts, and whether it meters per
@@ -294,12 +294,12 @@ query with call-time credentials that spends no model turn
 (probe P-a), and one recorded terminal record from a
 maintainer-spend run that spends exactly one short turn (probe
 P-b, needs the
-maintainer's go-ahead like any spend). If Ollama Cloud reports
+maintainer's go-ahead like any spend). If provider-b reports
 no per-model counts, its `spend_of` returns `{}` and only its
 quota read lands; the interface holds that shape on purpose.
 
-Sequencing is load-bearing: no Ollama Cloud slice starts
-before the Muse Code quota and spend slices pass review, so a
+Sequencing is load-bearing: no provider-b slice starts
+before the muse quota and spend slices pass review, so a
 flaw in the shared shapes is found once, in the first tool,
 not twice.
 
@@ -402,12 +402,12 @@ public surface beyond sections 7 and 8.
   for operator relief. Acceptance: at-bound refuses, below
   passes, unset passes; release drops one key and reads back
   empty; exit code per D1.
-- T6: Ollama Cloud quota read (ops side, after T1 lands).
+- T6: provider-b quota read (ops side, after T1 lands).
   Reader against the allowance surface with the section 6
   window and family mapping. Acceptance: fake-endpoint tests
   map a canned allowance document to tagged windows; failure
   raises `ReaderError`; the reader lives outside korapy.
-- T7: Ollama Cloud spend read (after T3 and probe P-b). `spend_of`
+- T7: provider-b spend read (after T3 and probe P-b). `spend_of`
   for its terminal records, or `{}` with the reason recorded
   when it reports none. Acceptance: like T3 against its
   fixtures, or an explicit no-spend note with the blocking
