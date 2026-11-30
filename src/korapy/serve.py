@@ -147,6 +147,11 @@ UI_UNAVAILABLE = "dashboard unavailable"
 #: The generic 401 body: the presented value is never logged.
 UNAUTHORIZED = "unauthorized"
 
+#: The generic 403 body for a foreign Host header: the value is
+#: echoed to stderr (it is routing data, never a secret) and never
+#: reaches the wire beyond this fixed body.
+FORBIDDEN = "forbidden"
+
 
 def _err(text: str) -> None:
     print(f"korapy serve: {text}", file=sys.stderr)
@@ -157,8 +162,10 @@ def is_loopback(bind: str) -> bool:
 
     Any other name reads as remote: without resolving it (no DNS from this
     check) privacy cannot be proved, so it takes the token rules.
+    `localhost` matches in any case: DNS names are case-insensitive,
+    and a stricter read would demand `--allow-remote` for a loopback bind.
     """
-    if str(bind or "") == "localhost":
+    if str(bind or "").lower() == "localhost":
         return True
     try:
         return ipaddress.ip_address(str(bind or "")).is_loopback
@@ -169,16 +176,88 @@ def is_loopback(bind: str) -> bool:
 def check_bind(bind: str, port: int, *, allow_remote: bool, has_token: bool) -> str | None:
     """Why the server must refuse to start, or None when it may listen.
 
-    Section 3 refusal order: a bad port, then a non-loopback bind without
-    `--allow-remote`, then a non-loopback bind without a token file.
+    Section 3 refusal order: a bad port, then a non-loopback bind
+    without `--allow-remote`, then any bind without a token file.
+    Every bind needs the file, loopback included: without it a DNS
+    rebinding page can read the API from the loopback boundary.
     """
     if isinstance(port, bool) or not isinstance(port, int) or port < 0 or port > 65535:
         return f"serve port {port!r} must be 0-65535"
     if not is_loopback(bind) and not allow_remote:
         return f"non-loopback bind {bind!r} needs --allow-remote and a token file"
-    if not is_loopback(bind) and not has_token:
-        return f"non-loopback bind {bind!r} needs a readable token file (mint one with --new-token)"
+    if not has_token:
+        return f"serve bind {bind!r} needs a readable token file (mint one with --new-token)"
     return None
+
+
+#: Binds no Host value can be allowlisted against: a wildcard listener
+#: answers on whatever address the client used, so any Host may be
+#: legitimate. The Bearer token still guards every data route there.
+WILDCARD_BINDS = frozenset({"0.0.0.0", "::"})
+
+
+def _split_host(value: str) -> str | None:
+    """The hostname part of a Host header value, or None when malformed.
+
+    Handles `host`, `host:port`, `[v6]` and `[v6]:port`. Anything else
+    (an unterminated bracket, a bare port, a bare multi-colon literal)
+    fails closed, except a bare IPv6 literal without brackets, which
+    some clients send and which parses unambiguously.
+    """
+    text = value.strip()
+    if not text:
+        return None
+    if text.startswith("["):
+        end = text.find("]")
+        if end == -1:
+            return None
+        rest = text[end + 1 :]
+        if rest and (not rest.startswith(":") or not rest[1:].isdigit()):
+            return None
+        return text[1:end] or None
+    if text.count(":") > 1:
+        try:
+            ipaddress.ip_address(text)
+        except ValueError:
+            return None
+        return text
+    name, sep, port = text.rpartition(":")
+    if sep:
+        if not port.isdigit():
+            return None
+        return name or None
+    return text
+
+
+def host_allowed(value: str | None, bind: str) -> bool:
+    """Whether an HTTP Host header value may reach a server bound at `bind`.
+
+    Loopback literals and `localhost` always pass: that is the address
+    a tunneled or on-host browser sends. A single-address bind also
+    accepts exactly its own address, so a remote browser over the
+    overlay address keeps working. A wildcard bind accepts anything:
+    it answers on whatever address the client used, so no single
+    value proves a rebinding page. A missing or malformed Host fails
+    closed. Names that merely contain a loopback literal (such as a
+    rebinding domain ending in one) never pass: only the exact
+    loopback literal or `localhost` does.
+    """
+    if isinstance(bind, (bytes, bytearray)):
+        bind = bytes(bind).decode("ascii", "replace")
+    bound = str(bind or "").strip().lower()
+    if bound in WILDCARD_BINDS:
+        return True
+    if value is None:
+        return False
+    name = _split_host(str(value))
+    if name is None:
+        return False
+    name = name.strip().lower()
+    if is_loopback(name):
+        return True
+    if bound.startswith("[") and bound.endswith("]"):
+        bound = bound[1:-1]
+    return bool(name) and name == bound
 
 
 def check_origins(origins) -> str | None:
@@ -559,6 +638,7 @@ class _State:
         build: Callable[[], dict],
         clock: Callable[[], float],
         quiet: bool,
+        bind: str = "127.0.0.1",
         allowed_origins: tuple[str, ...] = (),
         token_required: bool = False,
         token_reader: Callable[[], str | None] | None = None,
@@ -582,6 +662,7 @@ class _State:
         self.total = 0
         self.not_modified = 0
         self.quiet = quiet
+        self.bind = bind
         self.allowed_origins = tuple(allowed_origins)
         self.token_required = token_required
         self.token_reader = token_reader
@@ -674,6 +755,23 @@ class _Handler(BaseHTTPRequestHandler):
     def _query(self) -> dict:
         return dict(parse_qsl(urlsplit(self.path).query, keep_blank_values=True))
 
+    def _denied_host(self) -> bool:
+        """Whether the Host header fails the bind allowlist: 403 when it does.
+
+        Runs before routing and auth, on UI paths too: a rebinding
+        page reaches the loopback socket with the attacker's Host, and
+        must never reach the shell or a token probe. The presented
+        Host is routing data, never a secret, so it is safe to log;
+        the wire still carries only the fixed body.
+        """
+        state = self.server_state
+        presented = self.headers.get("Host")
+        if host_allowed(presented, state.bind):
+            return False
+        print(f"korapy serve: rejected request for foreign host {presented!r}", file=sys.stderr)
+        self._send_json(403, {"error": FORBIDDEN})
+        return True
+
     def _authorized(self) -> bool:
         state = self.server_state
         if not state.token_required:
@@ -749,11 +847,13 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_empty(304, (("ETag", etag), ("Access-Control-Allow-Origin", echo)))
 
     def _serve_ui(self) -> None:
-        """The dashboard shell: the asset table, exempt from auth.
+        """The dashboard shell: the asset table, exempt from auth but not from Host.
 
-        Exact table-key lookup only, so traversal shapes 404. An empty
-        table (the assets failed to load) degrades to the dashboard
-        500 while the API routes keep serving.
+        The Host allowlist runs before routing, so this exemption never
+        serves a rebinding page. Exact table-key lookup only, so
+        traversal shapes 404. An empty table (the assets failed to
+        load) degrades to the dashboard 500 while the API routes keep
+        serving.
         """
         state = self.server_state
         if not state.web_assets:
@@ -1408,6 +1508,8 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         self._count()
+        if self._denied_host():
+            return
         if webui.is_ui_path(urlsplit(self.path).path):
             self._serve_ui()
             return
@@ -1447,6 +1549,8 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_OPTIONS(self) -> None:
         self._count()
+        if self._denied_host():
+            return
         if webui.is_ui_path(urlsplit(self.path).path):
             self._send_json(405, {"error": f"method {self.command} not allowed"})
             return
@@ -1468,6 +1572,8 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _method_not_allowed(self) -> None:
         self._count()
+        if self._denied_host():
+            return
         if webui.is_ui_path(urlsplit(self.path).path):
             self._send_json(405, {"error": f"method {self.command} not allowed"})
             return
@@ -1519,7 +1625,11 @@ def make_server(
     binds an ephemeral one (the `serve.port` setting defaults to the
     fixed `SERVE_PORT_DEFAULT` instead); the bound address reads as
     `server.server_address`.
-    `board_open` opens the board store per board request (`board.open_store`
+    `bind` names the listening address: the Host allowlist accepts
+    loopback Hosts plus exactly this address, so a rebinding page
+    with a foreign Host answers 403 before routing or auth (on the
+    dashboard shell too). `board_open` opens the board store per
+    board request (`board.open_store`
     by default); `projects_fn` lists the registered projects
     (`projects.load_all` by default); `tail_fn` renders tail output
     (`read_tail` by default),
@@ -1551,6 +1661,7 @@ def make_server(
         build=build if build is not None else collect,
         clock=clock if clock is not None else time.time,
         quiet=quiet,
+        bind=bind,
         allowed_origins=allowed_origins,
         token_required=token_required,
         token_reader=token_reader,
@@ -1675,7 +1786,6 @@ def cmd_serve(args: argparse.Namespace) -> int:
     bind = args.bind or resolved["serve.bind"]
     port = args.port if args.port is not None else resolved["serve.port"]
     origins = list(resolved["serve.origins"]) + list(args.allow_origin or ())
-    remote = not is_loopback(bind)
     if args.new_token:
         try:
             mint_token(token_path)
@@ -1696,8 +1806,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
     warning = token_file_warning(token_path)
     if warning is not None:
         _err(warning)
-        if remote:
-            return USAGE
+        return USAGE
     try:
         state_dir = paths.state_dir()
     except paths.PathError as err:
@@ -1724,7 +1833,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
             bind=bind,
             port=port,
             allowed_origins=tuple(origins),
-            token_required=remote,
+            token_required=True,
             token_reader=lambda: read_token(token_path),
             peek_fn=peek_reader,
             tail_max=resolved["serve.tail_max"],
@@ -1741,7 +1850,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         _err(f"cannot bind serve to {bind}:{port}: {err.strerror or err}")
         return USAGE
     host, bound, *_ = server.server_address
-    for line in startup_lines(host, bound, token_required=remote, token_path=token_path):
+    for line in startup_lines(host, bound, token_required=True, token_path=token_path):
         print(line)
 
     def _stop(signum: int, frame: object) -> None:
@@ -1761,7 +1870,7 @@ def add_parser(sub) -> None:
     """Register `serve` on the top-level subparsers."""
     p = sub.add_parser(
         "serve",
-        help="run the read-only dashboard API on loopback (a wider bind needs --allow-remote and a token)",
+        help="run the read-only dashboard API on loopback (needs a token file; a wider bind also needs --allow-remote)",
     )
     p.add_argument("--bind", default=None, help="address to bind (default serve.bind, 127.0.0.1)")
     p.add_argument(

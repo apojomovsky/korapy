@@ -492,7 +492,7 @@ class ApiTokenPathTest(unittest.TestCase):
 
 class LoopbackTest(unittest.TestCase):
     def test_loopback_addresses(self):
-        for bind in ("127.0.0.1", "127.0.0.2", "::1", "localhost"):
+        for bind in ("127.0.0.1", "127.0.0.2", "::1", "localhost", "LOCALHOST"):
             with self.subTest(bind=bind):
                 self.assertTrue(serve.is_loopback(bind))
 
@@ -503,10 +503,14 @@ class LoopbackTest(unittest.TestCase):
 
 
 class BindCheckTest(unittest.TestCase):
-    def test_loopback_binds_are_open(self):
+    def test_loopback_binds_need_a_token(self):
         for bind in ("127.0.0.1", "::1", "localhost"):
             with self.subTest(bind=bind):
-                self.assertIsNone(serve.check_bind(bind, 0, allow_remote=False, has_token=False))
+                problem = serve.check_bind(bind, 0, allow_remote=False, has_token=False)
+                self.assertIsNotNone(problem)
+                self.assertIn("token", str(problem))
+                self.assertIn("--new-token", str(problem))
+                self.assertIsNone(serve.check_bind(bind, 0, allow_remote=False, has_token=True))
 
     def test_port_range(self):
         for port in (-1, 65536):
@@ -517,7 +521,7 @@ class BindCheckTest(unittest.TestCase):
         for port in (0, 4321, 65535):
             with self.subTest(port=port):
                 self.assertIsNone(
-                    serve.check_bind("127.0.0.1", port, allow_remote=False, has_token=False)
+                    serve.check_bind("127.0.0.1", port, allow_remote=False, has_token=True)
                 )
 
     def test_remote_bind_needs_flag_and_token(self):
@@ -538,6 +542,54 @@ class BindCheckTest(unittest.TestCase):
         for origins in (["*"], ["https://*.example.com"], [""], [42]):
             with self.subTest(origins=origins):
                 self.assertIsNotNone(serve.check_origins(origins))
+
+
+class HostAllowlistTest(unittest.TestCase):
+    def test_loopback_hosts_pass_on_a_loopback_bind(self):
+        for host in (
+            "127.0.0.1",
+            "127.0.0.1:8420",
+            "127.0.0.2:8420",
+            "127.1.2.3",
+            "::1",
+            "[::1]:8420",
+            "localhost",
+            "localhost:8420",
+            "LOCALHOST:8420",
+        ):
+            with self.subTest(host=host):
+                self.assertTrue(serve.host_allowed(host, "127.0.0.1"), host)
+
+    def test_foreign_hosts_fail_on_a_loopback_bind(self):
+        for host in (
+            None,
+            "",
+            "evil.com",
+            "evil.com:8420",
+            "127.0.0.1.evil.com",
+            "evil-127.0.0.1.com",
+            "[::1",
+            "127.0.0.1:",
+            "localhost.evil.com:8420",
+        ):
+            with self.subTest(host=host):
+                self.assertFalse(serve.host_allowed(host, "127.0.0.1"), host)
+
+    def test_single_address_bind_accepts_itself_and_loopback(self):
+        self.assertTrue(serve.host_allowed("192.168.1.5:8420", "192.168.1.5"))
+        self.assertTrue(serve.host_allowed("192.168.1.5", "192.168.1.5"))
+        self.assertTrue(serve.host_allowed("127.0.0.1:8420", "192.168.1.5"))
+        self.assertTrue(serve.host_allowed("[::1]:8420", "[::1]"))
+        self.assertTrue(serve.host_allowed("2001:db8::1", "2001:db8::1"))
+        self.assertTrue(serve.host_allowed("[2001:db8::1]:8420", "2001:db8::1"))
+        self.assertFalse(serve.host_allowed("evil.com:8420", "192.168.1.5"))
+        self.assertFalse(serve.host_allowed("other-1.example.com", "192.168.1.5"))
+        self.assertFalse(serve.host_allowed("2001:db8::2", "2001:db8::1"))
+
+    def test_wildcard_binds_cannot_allowlist_so_the_token_guards(self):
+        for bind in ("0.0.0.0", "::"):
+            with self.subTest(bind=bind):
+                self.assertTrue(serve.host_allowed("192.168.1.5:8420", bind))
 
 
 class TokenFileTest(unittest.TestCase):
@@ -649,6 +701,81 @@ class TokenAuthTest(ServeCase):
         self.assertEqual(status, 401)
 
 
+class HostEnforcementTest(ServeCase):
+    def fetch_raw(self, server, target, host="127.0.0.1", omit_host=False):
+        port = server.server_address[1]
+        sock = socket.create_connection(("127.0.0.1", port), timeout=10)
+        try:
+            lines = [f"GET {target} HTTP/1.0", "Connection: close"]
+            if not omit_host and host is not None:
+                lines.append(f"Host: {host}")
+            sock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("ascii"))
+            data = b""
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+            head, _, body = data.partition(b"\r\n\r\n")
+            status = int(head.decode("latin-1").split(" ", 2)[1])
+            return status, body
+        finally:
+            sock.close()
+
+    def test_foreign_host_is_403_on_data_routes_without_a_token(self):
+        server, _ = self.start_server(FakeBuilder(healthy_doc()))
+        for target in (
+            "/v1/snapshot",
+            "/v1/tail?repo=demo&number=1",
+            "/v1/peek?repo=demo&number=1",
+        ):
+            with self.subTest(target=target):
+                status, body = self.fetch_raw(server, target, host="evil.com:8420")
+                self.assertEqual(status, 403, target)
+                self.assertEqual(json.loads(body), {"error": "forbidden"})
+
+    def test_foreign_host_is_403_on_ui_routes_without_a_token(self):
+        server, _ = self.start_server(FakeBuilder(healthy_doc()))
+        for target in ("/", "/ui/app.js", "/ui/config.json"):
+            with self.subTest(target=target):
+                status, body = self.fetch_raw(server, target, host="evil.com:8420")
+                self.assertEqual(status, 403, target)
+                self.assertEqual(json.loads(body), {"error": "forbidden"})
+
+    def test_foreign_host_is_403_even_with_a_valid_token(self):
+        server, _ = self.start_server(
+            FakeBuilder(healthy_doc()),
+            token_required=True,
+            token_reader=lambda: "tok-1",
+        )
+        port = server.server_address[1]
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        try:
+            conn.request(
+                "GET",
+                "/v1/snapshot",
+                headers={"Authorization": "Bearer tok-1", "Host": "evil.com:8420"},
+            )
+            resp = conn.getresponse()
+            body = resp.read()
+        finally:
+            conn.close()
+        self.assertEqual(resp.status, 403)
+        self.assertEqual(json.loads(body), {"error": "forbidden"})
+
+    def test_missing_host_is_403(self):
+        server, _ = self.start_server(FakeBuilder(healthy_doc()))
+        status, body = self.fetch_raw(server, "/v1/snapshot", omit_host=True)
+        self.assertEqual(status, 403)
+        self.assertEqual(json.loads(body), {"error": "forbidden"})
+
+    def test_loopback_host_with_port_still_serves(self):
+        server, _ = self.start_server(FakeBuilder(healthy_doc()))
+        status, body = self.fetch_raw(server, "/v1/snapshot", host="127.0.0.1:8420")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body), healthy_doc())
+
+
 class CorsTest(ServeCase):
     ORIGIN = "https://dash.example.com"
 
@@ -739,7 +866,7 @@ class ServeCommandTest(unittest.TestCase):
     def parse(self, *argv):
         return cli.build_parser().parse_args(["serve", *argv])
 
-    def run_func(self, argv, config=None, state=None):
+    def run_func(self, argv, config=None, state=None, token=False):
         config_dir = tempfile.mkdtemp(prefix="korapy-serve-config-")
         self.addCleanup(shutil.rmtree, config_dir)
         state_dir = tempfile.mkdtemp(prefix="korapy-serve-state-")
@@ -747,6 +874,10 @@ class ServeCommandTest(unittest.TestCase):
         if config is not None:
             with open(os.path.join(config_dir, "config.toml"), "w", encoding="utf-8") as handle:
                 handle.write(config)
+        if token:
+            with open(os.path.join(config_dir, "token"), "w", encoding="utf-8") as handle:
+                handle.write("tok-1\n")
+            os.chmod(os.path.join(config_dir, "token"), 0o600)
         env = {"KORAPY_CONFIG": config_dir, "KORAPY_STATE": state_dir}
         if state == "missing":
             missing = os.path.join(state_dir, "gone")
@@ -769,6 +900,10 @@ class ServeCommandTest(unittest.TestCase):
     def test_remote_bind_with_flag_but_no_token_refuses(self):
         with mock.patch.object(serve, "make_server", side_effect=AssertionError("must not bind")):
             self.assertEqual(self.run_func(["--bind", "8.8.8.8", "--allow-remote"]), 4)
+
+    def test_loopback_without_token_refuses(self):
+        with mock.patch.object(serve, "make_server", side_effect=AssertionError("must not bind")):
+            self.assertEqual(self.run_func([]), 4)
 
     def test_remote_bind_with_flag_and_token_serves(self):
         class FakeServer:
@@ -800,16 +935,7 @@ class ServeCommandTest(unittest.TestCase):
         made.assert_called_once()
         self.assertIn("dashboard at http://8.8.8.8:4321/", out.getvalue())
 
-    def test_world_readable_token_warns_on_loopback_and_serves(self):
-        class FakeServer:
-            server_address = ("127.0.0.1", 4321)
-
-            def serve_forever(self):
-                pass
-
-            def server_close(self):
-                pass
-
+    def test_world_readable_token_refuses_on_loopback(self):
         with tempfile.TemporaryDirectory(prefix="korapy-serve-cmd-") as tmp:
             with open(os.path.join(tmp, "token"), "w", encoding="utf-8") as handle:
                 handle.write("tok-1\n")
@@ -819,13 +945,16 @@ class ServeCommandTest(unittest.TestCase):
                 {"KORAPY_CONFIG": tmp, "KORAPY_STATE": tmp},
                 clear=False,
             ):
-                with mock.patch.object(serve, "make_server", return_value=FakeServer()):
+                with mock.patch.object(
+                    serve,
+                    "make_server",
+                    side_effect=AssertionError("must not bind"),
+                ):
                     out, err = io.StringIO(), io.StringIO()
                     args = self.parse()
                     with redirect_stdout(out), redirect_stderr(err):
-                        self.assertEqual(args.func(args), 0)
+                        self.assertEqual(args.func(args), 4)
             self.assertIn("readable beyond its owner", err.getvalue())
-            self.assertIn("dashboard at http://127.0.0.1:4321/", out.getvalue())
 
     def test_world_readable_token_refuses_remote(self):
         with tempfile.TemporaryDirectory(prefix="korapy-serve-cmd-") as tmp:
@@ -847,6 +976,9 @@ class ServeCommandTest(unittest.TestCase):
 
     def test_held_loopback_port_is_a_race(self):
         with tempfile.TemporaryDirectory(prefix="korapy-serve-cmd-") as tmp:
+            with open(os.path.join(tmp, "token"), "w", encoding="utf-8") as handle:
+                handle.write("tok-1\n")
+            os.chmod(os.path.join(tmp, "token"), 0o600)
             holder = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             try:
                 holder.bind(("127.0.0.1", 0))
@@ -870,11 +1002,11 @@ class ServeCommandTest(unittest.TestCase):
             "make_server",
             side_effect=OSError(errno.EACCES, "permission denied"),
         ):
-            self.assertEqual(self.run_func([]), 4)
+            self.assertEqual(self.run_func([], token=True), 4)
 
     def test_unreadable_state_dir_is_unreachable(self):
         with mock.patch.object(serve, "make_server", side_effect=AssertionError("must not bind")):
-            self.assertEqual(self.run_func([], state="missing"), 3)
+            self.assertEqual(self.run_func([], state="missing", token=True), 3)
 
     def test_settings_bind_reaches_the_verb(self):
         with mock.patch.object(serve, "make_server", side_effect=AssertionError("must not bind")):
@@ -2193,6 +2325,9 @@ class StreamSettings(unittest.TestCase):
             state_dir = os.path.join(tmp, "state")
             os.makedirs(config_dir)
             os.makedirs(state_dir)
+            with open(os.path.join(config_dir, "token"), "w", encoding="utf-8") as handle:
+                handle.write("tok-1\n")
+            os.chmod(os.path.join(config_dir, "token"), 0o600)
             with open(os.path.join(config_dir, "config.toml"), "w", encoding="utf-8") as handle:
                 handle.write("[serve]\nmax_streams = 3\n")
             args = cli.build_parser().parse_args(["serve"])
@@ -2744,6 +2879,9 @@ class SnapshotTtlWiring(ServeCommandTest):
                 pass
 
         with tempfile.TemporaryDirectory(prefix="korapy-serve-ttl-") as tmp:
+            with open(os.path.join(tmp, "token"), "w", encoding="utf-8") as handle:
+                handle.write("tok-1\n")
+            os.chmod(os.path.join(tmp, "token"), 0o600)
             with mock.patch.dict(
                 os.environ,
                 {"KORAPY_CONFIG": tmp, "KORAPY_STATE": tmp},
@@ -2780,6 +2918,9 @@ class SnapshotTtlWiring(ServeCommandTest):
 
         config = "[serve]\nsnapshot_ttl_s = 9\n"
         with tempfile.TemporaryDirectory(prefix="korapy-serve-ttl-") as tmp:
+            with open(os.path.join(tmp, "token"), "w", encoding="utf-8") as handle:
+                handle.write("tok-1\n")
+            os.chmod(os.path.join(tmp, "token"), 0o600)
             with mock.patch.dict(
                 os.environ,
                 {"KORAPY_CONFIG": tmp, "KORAPY_STATE": tmp},
@@ -2881,8 +3022,12 @@ class StartupLinesTest(unittest.TestCase):
         self.assertIn("/x/config/token", text)
         self.assertIn("asks for it once", text)
 
-    def test_no_token_line_on_loopback_without_a_token(self):
-        self.assertEqual(len(serve.startup_lines("127.0.0.1", 8420)), 1)
+    def test_token_line_on_loopback_when_required(self):
+        lines = serve.startup_lines(
+            "127.0.0.1", 8420, token_required=True, token_path="/x/config/token"
+        )
+        self.assertEqual(len(lines), 2)
+        self.assertIn("/x/config/token", "\n".join(lines))
 
 
 class ConfigurableServer:
@@ -2911,6 +3056,9 @@ class ServeStartupTest(ServeCommandTest):
         if config is not None:
             with open(os.path.join(config_dir, "config.toml"), "w", encoding="utf-8") as handle:
                 handle.write(config)
+        with open(os.path.join(config_dir, "token"), "w", encoding="utf-8") as handle:
+            handle.write("tok-1\n")
+        os.chmod(os.path.join(config_dir, "token"), 0o600)
         ConfigurableServer.address = address
         env = {"KORAPY_CONFIG": config_dir, "KORAPY_STATE": state_dir}
         args = self.parse(*argv)
@@ -2926,6 +3074,13 @@ class ServeStartupTest(ServeCommandTest):
         self.assertEqual(code, 0)
         self.assertEqual(made.call_args.kwargs["port"], serve.SERVE_PORT_DEFAULT)
         self.assertIn("korapy serve: dashboard at http://127.0.0.1:8420/", out)
+
+    def test_loopback_startup_requires_a_token(self):
+        code, out, _, made = self.run_capture([], address=("127.0.0.1", 8420))
+        self.assertEqual(code, 0)
+        self.assertTrue(made.call_args.kwargs["token_required"])
+        self.assertIn("a token is required", out)
+        self.assertIn("asks for it once", out)
 
     def test_flag_beats_config(self):
         code, _, _, made = self.run_capture(["--port", "4322"], config="[serve]\nport = 4321\n")
@@ -2953,6 +3108,9 @@ class ServeStartupTest(ServeCommandTest):
             self.addCleanup(shutil.rmtree, config_dir)
             state_dir = tempfile.mkdtemp(prefix="korapy-serve-held-state-")
             self.addCleanup(shutil.rmtree, state_dir)
+            with open(os.path.join(config_dir, "token"), "w", encoding="utf-8") as handle:
+                handle.write("tok-1\n")
+            os.chmod(os.path.join(config_dir, "token"), 0o600)
             env = {"KORAPY_CONFIG": config_dir, "KORAPY_STATE": state_dir}
             args = self.parse("--port", str(held))
             with mock.patch.dict(os.environ, env, clear=False):

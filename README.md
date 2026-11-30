@@ -86,7 +86,7 @@ korapy drive --plan  # what one pass would start
 korapy drive         # run the pass
                      # project NAME: project NAME has no eligibility entry: skipped
                      # pass: 0 candidate(s), started 0, pulls calls 0
-korapy serve         # the dashboard, on loopback
+korapy serve --new-token  # the dashboard, on loopback (mints the API token once)
                      # korapy serve: dashboard at http://127.0.0.1:8420/
 ```
 
