@@ -4,11 +4,11 @@ The server decides, the browser draws: `decide` maps one ticket's
 stored evidence to its stage, and `build_section` runs it over every
 open ticket (plus tickets closed today) the board store holds. No
 GitHub, no network, no service control here: the inputs are board
-store rows, store claims, local review records and `Depends on`
-lines already carried in the store's `extra`, plus linked pull
-requests relinked offline from the stored pull-request rows.
-`gather` reads those inputs from the host; `snapshot` owns calling
-it, like every other section reader.
+store rows, store claims, live worker-agent rows from the registry,
+local review records and `Depends on` lines already carried in the
+store's `extra`, plus linked pull requests relinked offline from the
+stored pull-request rows. `gather` reads those inputs from the host;
+`snapshot` owns calling it, like every other section reader.
 """
 
 import datetime
@@ -71,16 +71,19 @@ def _display_refs(blocked_by):
 
     A list rides through as written; a raw string (an unparseable
     entry the sync carried verbatim) reads as its own single ref, so
-    the row shows what blocks instead of dropping it; anything else
-    reads as no refs.
+    the row shows what blocks instead of dropping it. Any other shape
+    (a hand-written mapping or number) reads as its debug rendering,
+    never as no refs: the gate blocks on those shapes, so the row
+    must show something blocking instead of an empty list beside a
+    `blocked` stage. Empty shapes read as no refs, like the gate.
     """
-    if blocked_by is None:
+    if not blocked_by:
         return []
     if isinstance(blocked_by, str):
         return [blocked_by]
     if isinstance(blocked_by, (list, tuple)):
         return [ref for ref in blocked_by if isinstance(ref, str)]
-    return []
+    return [repr(blocked_by)]
 
 
 def _open_blockers(blocked_by, repo, states):
@@ -90,9 +93,13 @@ def _open_blockers(blocked_by, repo, states):
     (an unknown ticket reads as not found, also blocking, so a
     dependency the sync never stored never starts); a ref to another
     repository blocks whatever that ticket says; an unparseable entry
-    blocks naming its text. The same fail-closed rule the dispatch
-    gate reads, so the stage and the gate never disagree.
+    blocks naming its text. Any other shape blocks too, exactly like
+    the dispatch gate, so the stage and the gate never disagree.
     """
+    if not blocked_by:
+        return False
+    if not isinstance(blocked_by, (list, tuple, str)):
+        return True
     refs = _display_refs(blocked_by)
     if isinstance(blocked_by, (list, tuple)) and len(refs) != len(blocked_by):
         return True
@@ -116,16 +123,21 @@ def board_matches(board_status, *, state, open_pull, merged_pull, claimed):
     The board column is people-owned free text matched by whole word,
     so unknown wording never accuses (`network` is not `work`,
     `renewed` is not `new`): only a review word with no open pull, a
-    done word with no merge or close, a claimed word with no claim or
-    pull, and an available word beside a claim or an open pull read
-    as drift. An empty column always matches.
+    shipping word with no open pull, a done word with no merge or
+    close, a claimed word with no claim or pull, and an available word
+    beside a claim or an open pull read as drift. An empty column
+    always matches. `shipped` stays a done word (it claims the merge
+    happened); `ship` and `shipping` name work still afloat, so they
+    read against the open pull instead.
     """
     words = set(_re.findall(r"[a-z0-9]+", str(board_status or "").lower()))
     if not words:
         return True
     if "review" in words or "reviews" in words:
         return open_pull is not None
-    if words & {"done", "merged", "merges", "ship", "shipped", "shipping", "close", "closed"}:
+    if words & {"ship", "shipping"}:
+        return open_pull is not None
+    if words & {"done", "merged", "merges", "shipped", "close", "closed"}:
         return state == "closed" or merged_pull is not None
     if words & {"claim", "claims", "claimed", "progress", "working", "work", "wip"}:
         return claimed or open_pull is not None or merged_pull is not None
@@ -138,6 +150,45 @@ def board_matches(board_status, *, state, open_pull, merged_pull, claimed):
 def _latest(records):
     """The newest review record: `all_records` returns oldest first."""
     return records[-1] if records else None
+
+
+def live_worker_tickets(entries, maps) -> set:
+    """`{(tracker repo, number)}` with a live worker agent. Pure.
+
+    `entries` are `(registry entry dict, liveness state)` pairs as
+    `registry.visible` returns them; `maps` is the per-project
+    short-to-tracker maps `repomaps.production_repo_maps` builds.
+    Only a `live` entry counts: stale, finished and gone entries read
+    as no worker, so a claim a finished reviewer kept (or any orphaned
+    claim between passes) never reads as work in progress. Only a
+    non-reviewer role counts: a reviewer takeover is review evidence,
+    never a worker row, so reviewer-only tickets fall back to queued.
+    Keys resolve through `repomaps.project_tracker_key`, so a short
+    repo spelling keys under its own tracker repo and an unknown or
+    ambiguous short never matches a store row.
+    """
+    from korapy import registry, repomaps
+
+    live = set()
+    for entry, state in entries or ():
+        if state != registry.LIVE:
+            continue
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("role") == "reviewer":
+            continue
+        ticket = entry.get("ticket")
+        if not isinstance(ticket, dict):
+            continue
+        repo = ticket.get("repo")
+        number = ticket.get("number")
+        if not isinstance(repo, str) or not repo:
+            continue
+        if isinstance(number, bool) or not isinstance(number, int):
+            continue
+        project = ticket.get("project") or None
+        live.add(repomaps.project_tracker_key(project, (repo, number), maps))
+    return live
 
 
 def _round(open_pull, merged_pull, claim, records):
@@ -166,6 +217,7 @@ def decide(
     open_pull=None,
     merged_pull=None,
     claim=None,
+    live_worker=False,
     reviews=(),
     board_status=None,
     fetched_at=None,
@@ -176,9 +228,13 @@ def decide(
 
     `open_pull`/`merged_pull` are `{"number", "updated_at"}` mappings
     (or None); `claim` is `{"agent", "claimed_at"}` (or None);
-    `reviews` the ticket's valid review records oldest first;
-    `states` maps `(repo, number)` to the stored issue state for
-    blocker resolution. A closed ticket reads `merged` (closed as
+    `live_worker` is whether a live worker agent holds this ticket
+    (from `live_worker_tickets`); `reviews` the ticket's valid review
+    records oldest first; `states` maps `(repo, number)` to the stored
+    issue state for blocker resolution. `working` needs the claim
+    plus the live worker: a stored claim with no live worker (a claim
+    a finished reviewer kept, or any orphaned claim between passes)
+    falls back to `queued`. A closed ticket reads `merged` (closed as
     done counts, like the stage model); the caller keeps only today's
     closed rows. `wait` is the drive's latest recorded wait reason
     for the ticket, or None.
@@ -200,7 +256,7 @@ def decide(
             stage = "shipping"
         else:
             stage = "in review"
-    elif claim is not None:
+    elif claim is not None and live_worker:
         stage = "working"
     else:
         stage = "queued"
@@ -280,6 +336,7 @@ def build_section(
     issues,
     pulls_by_ticket=None,
     claims=None,
+    live_workers=None,
     record_lists=None,
     project_by_repo=None,
     waits=None,
@@ -292,14 +349,20 @@ def build_section(
     rows list only when updated today, so yesterday's merges live in
     the log, not the pipeline. `claims` maps `(repo, number)` to
     `{"agent", "claimed_at"}`: one claim holds one ticket, so two
-    agents on one ticket still give one row. `record_lists` maps
-    review records oldest first; `waits` maps `(repo, number)` to the
-    drive's latest wait reason. Rows sort by `(project, repo,
-    number)` so two tickets sharing a number in two repos stay two
-    rows in a stable order.
+    agents on one ticket still give one row. `live_workers` is the
+    `(repo, number)` set from `live_worker_tickets`: `working` needs
+    the claim plus membership here, so a stored claim with no live
+    worker falls back to `queued`. `record_lists` maps review records
+    oldest first; `waits` maps `(repo, number)` to the drive's latest
+    wait reason. Rows sort by `(project, repo, number)` so two tickets
+    sharing a number in two repos stay two rows in a stable order.
     """
     pulls_by_ticket = pulls_by_ticket or {}
     claims = claims if isinstance(claims, dict) else {}
+    try:
+        live = set(live_workers or ())
+    except TypeError:
+        live = set()
     record_lists = record_lists if isinstance(record_lists, dict) else {}
     project_by_repo = project_by_repo if isinstance(project_by_repo, dict) else {}
     waits = waits if isinstance(waits, dict) else {}
@@ -326,6 +389,7 @@ def build_section(
                 open_pull=open_pull,
                 merged_pull=merged_pull,
                 claim=claims.get((issue.repo, issue.number)),
+                live_worker=(issue.repo, issue.number) in live,
                 reviews=record_lists.get((issue.repo, issue.number), ()),
                 board_status=extra.get("board_status"),
                 fetched_at=issue.fetched_at,
@@ -338,7 +402,14 @@ def build_section(
 
 
 def gather(
-    *, now, drive_view, store=None, project_by_repo=None, record_lists=None, sessions_root=None
+    *,
+    now,
+    drive_view,
+    store=None,
+    project_by_repo=None,
+    record_lists=None,
+    sessions_root=None,
+    live_workers=None,
 ):
     """The `build_section` inputs from the host's local readers.
 
@@ -346,17 +417,23 @@ def gather(
     file reads as no tickets, never an error, since tickets only
     exist after a sync writes them. `project_by_repo` maps tracker
     repos to project names (None resolves it from the registered
-    projects through the one `driven_repos` resolver, so the section
+    projects through `repomaps.production_repo_maps`, so the section
     and the dispatch pass never disagree on who drives what).
     `record_lists` maps `(repo, number)` to review records (None
-    reads them under each ticket's short session dir). `drive_view`
-    is the collected drive section (an unreadable drive reads no
-    waits, never an error). A tracker repo two projects drive reads
-    as the first project by name, so the section never double-counts
-    it. Raises the store, settings or record error for the caller to
-    file as the section error.
+    reads them under each ticket's short session dir, through the
+    same maps, so a bad project config reads no records, never
+    fatal). `live_workers` is the `(repo, number)` set with a live
+    worker agent (None reads it from the host registry through
+    `live_worker_tickets`, so a stored claim with no live worker
+    never reads as work in progress; an unreadable registry reads no
+    live workers, never fatal). `drive_view` is the collected drive
+    section (an unreadable drive reads no waits, never an error). A
+    tracker repo two projects drive reads as the first project by
+    name, so the section never double-counts it. Raises the store,
+    settings or record error for the caller to file as the section
+    error.
     """
-    from korapy import board, projects, repomaps, syncli
+    from korapy import board, projects, repomaps
 
     if store is None:
         if not os.path.exists(board.db_path()):
@@ -384,15 +461,10 @@ def gather(
         record_lists = {}
         try:
             registered = projects.load_all()
+            maps = repomaps.production_repo_maps(registered)
         except Exception:  # noqa: BLE001 - without names nothing is attributable
-            registered = []
-        pairs = []
-        for project in registered:
-            try:
-                shorts = syncli.root_short_map(project.root, syncli._git)
-            except Exception:  # noqa: BLE001 - one bad root reads no records, never fatal
-                continue
-            pairs.extend((short, tracker) for short, tracker in shorts.items())
+            maps = {}
+        pairs = [(short, tracker) for shorts in maps.values() for short, tracker in shorts.items()]
         for issue in issues:
             try:
                 short = reviewrecord.local_repo(issue.repo, pairs)
@@ -404,6 +476,17 @@ def gather(
                 continue
             if found:
                 record_lists[(issue.repo, issue.number)] = found
+    if live_workers is None:
+        try:
+            from korapy import registry
+
+            registered = projects.load_all()
+            maps = repomaps.production_repo_maps(registered)
+            seen = registry.visible(now, registry.config())
+        except Exception:  # noqa: BLE001 - an unreadable registry reads no live workers
+            live_workers = set()
+        else:
+            live_workers = live_worker_tickets(seen, maps)
     waits = {}
     if isinstance(drive_view, dict):
         for entry in drive_view.get("waits") or ():
@@ -420,6 +503,7 @@ def gather(
         "issues": issues,
         "pulls_by_ticket": pulls_by_ticket,
         "claims": claims,
+        "live_workers": live_workers,
         "record_lists": record_lists,
         "project_by_repo": project_by_repo,
         "waits": waits,

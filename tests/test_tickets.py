@@ -106,6 +106,7 @@ def inputs(**overrides):
         "issues": [item()],
         "pulls_by_ticket": {},
         "claims": {},
+        "live_workers": set(),
         "record_lists": {},
         "project_by_repo": {REPO: "proj-a", OTHER: "proj-b"},
         "waits": {},
@@ -169,17 +170,27 @@ class StageTransitions(unittest.TestCase):
         )
         self.assertEqual(row["stage"], "queued")
 
-    def test_working_claim_without_pull(self):
+    def test_working_claim_with_a_live_worker(self):
         row = decide(
             claims={(REPO, 1): {"agent": "a1", "claimed_at": T0 - 60}},
+            live_workers={(REPO, 1)},
         )
         self.assertEqual(row["stage"], "working")
         self.assertEqual(row["round"], 1)
         self.assertEqual(row["since"], T0 - 60)
 
-    def test_working_without_a_registry_row(self):
+    def test_stale_claim_without_a_live_worker_is_queued(self):
         row = decide(claims={(REPO, 1): {"agent": "gone", "claimed_at": T0 - 60}})
-        self.assertEqual(row["stage"], "working")
+        self.assertEqual(row["stage"], "queued")
+        self.assertEqual(row["round"], 1)
+        self.assertEqual(row["since"], T0)
+
+    def test_reviewer_only_ticket_is_queued(self):
+        row = decide(
+            claims={(REPO, 1): {"agent": "reviewer", "claimed_at": T0 - 60}},
+            live_workers={(OTHER, 9)},
+        )
+        self.assertEqual(row["stage"], "queued")
 
     def test_in_review_open_pull_no_record(self):
         row = decide(
@@ -272,8 +283,34 @@ class StageTransitions(unittest.TestCase):
         row = decide(
             issues=[item(extra={"blocked_by": [f"{REPO}#2"]}), item(number=2)],
             claims={(REPO, 1): {"agent": "a1", "claimed_at": T0 - 60}},
+            live_workers={(REPO, 1)},
         )
         self.assertEqual(row["stage"], "blocked")
+
+    def test_open_pull_with_an_open_blocker_stays_blocked(self):
+        row = decide(
+            issues=[item(extra={"blocked_by": [f"{REPO}#2"]}), item(number=2)],
+            pulls_by_ticket={(REPO, 1): [{"number": 7, "state": "open", "updated_at": T0 - 30}]},
+        )
+        self.assertEqual(row["stage"], "blocked")
+        self.assertEqual(row["pull"], 7)
+        self.assertEqual(row["since"], T0)
+
+    def test_mapping_blocked_by_blocks_and_shows_itself(self):
+        blocked_by = {"dep": f"{REPO}#2"}
+        row = decide(issues=[item(extra={"blocked_by": blocked_by})])
+        self.assertEqual(row["stage"], "blocked")
+        self.assertEqual(row["blocked_by"], [repr(blocked_by)])
+
+    def test_number_blocked_by_blocks_and_shows_itself(self):
+        row = decide(issues=[item(extra={"blocked_by": 5})])
+        self.assertEqual(row["stage"], "blocked")
+        self.assertEqual(row["blocked_by"], ["5"])
+
+    def test_empty_blocked_by_string_is_queued(self):
+        row = decide(issues=[item(extra={"blocked_by": ""})])
+        self.assertEqual(row["stage"], "queued")
+        self.assertEqual(row["blocked_by"], [])
 
 
 class BoardMatches(unittest.TestCase):
@@ -281,6 +318,7 @@ class BoardMatches(unittest.TestCase):
         row = decide(
             issues=[item(extra={"board_status": "In review"})],
             claims={(REPO, 1): {"agent": "a1", "claimed_at": T0 - 60}},
+            live_workers={(REPO, 1)},
         )
         self.assertEqual(row["stage"], "working")
         self.assertFalse(row["board_matches"])
@@ -288,6 +326,14 @@ class BoardMatches(unittest.TestCase):
 
     def test_in_review_without_a_pull_or_claim_is_queued_and_differs(self):
         row = decide(issues=[item(extra={"board_status": "In review"})])
+        self.assertEqual(row["stage"], "queued")
+        self.assertFalse(row["board_matches"])
+
+    def test_in_review_with_a_stale_claim_is_queued_and_differs(self):
+        row = decide(
+            issues=[item(extra={"board_status": "In review"})],
+            claims={(REPO, 1): {"agent": "gone", "claimed_at": T0 - 60}},
+        )
         self.assertEqual(row["stage"], "queued")
         self.assertFalse(row["board_matches"])
 
@@ -301,6 +347,48 @@ class BoardMatches(unittest.TestCase):
 
     def test_done_without_evidence_differs(self):
         row = decide(issues=[item(extra={"board_status": "Done"})])
+        self.assertFalse(row["board_matches"])
+
+    def test_done_with_a_merge_agrees(self):
+        row = decide(
+            issues=[item(extra={"board_status": "Done"})],
+            pulls_by_ticket={(REPO, 1): [{"number": 7, "state": "merged", "updated_at": T0 - 10}]},
+        )
+        self.assertEqual(row["stage"], "merged")
+        self.assertTrue(row["board_matches"])
+
+    def test_claimed_with_a_pull_agrees(self):
+        row = decide(
+            issues=[item(extra={"board_status": "Claimed"})],
+            pulls_by_ticket={(REPO, 1): [{"number": 7, "state": "open", "updated_at": T0 - 30}]},
+        )
+        self.assertTrue(row["board_matches"])
+
+    def test_shipping_with_an_open_pull_agrees(self):
+        row = decide(
+            issues=[item(extra={"board_status": "Shipping"})],
+            pulls_by_ticket={(REPO, 1): [{"number": 7, "state": "open", "updated_at": T0 - 30}]},
+        )
+        self.assertEqual(row["stage"], "in review")
+        self.assertTrue(row["board_matches"])
+
+    def test_shipping_without_a_pull_differs(self):
+        row = decide(issues=[item(extra={"board_status": "Shipping"})])
+        self.assertEqual(row["stage"], "queued")
+        self.assertFalse(row["board_matches"])
+
+    def test_shipped_with_a_merge_agrees(self):
+        row = decide(
+            issues=[item(extra={"board_status": "Shipped"})],
+            pulls_by_ticket={(REPO, 1): [{"number": 7, "state": "merged", "updated_at": T0 - 10}]},
+        )
+        self.assertTrue(row["board_matches"])
+
+    def test_shipped_with_only_an_open_pull_differs(self):
+        row = decide(
+            issues=[item(extra={"board_status": "Shipped"})],
+            pulls_by_ticket={(REPO, 1): [{"number": 7, "state": "open", "updated_at": T0 - 30}]},
+        )
         self.assertFalse(row["board_matches"])
 
     def test_available_with_a_claim_differs(self):
@@ -323,6 +411,7 @@ class BoardMatches(unittest.TestCase):
         row = decide(
             issues=[item(extra={"board_status": "In Progress"})],
             claims={(REPO, 1): {"agent": "a1", "claimed_at": T0 - 60}},
+            live_workers={(REPO, 1)},
         )
         self.assertTrue(row["board_matches"])
         self.assertEqual(row["stage"], "working")
@@ -344,6 +433,7 @@ class SectionShape(unittest.TestCase):
         rows = tickets.build_section(
             **inputs(
                 claims={(REPO, 1): {"agent": "a1", "claimed_at": T0 - 60}},
+                live_workers={(REPO, 1)},
             )
         )
         self.assertEqual(len(rows), 1)
@@ -439,6 +529,63 @@ class LinkPulls(unittest.TestCase):
 
         prs = [pr(body="Closes owner/repo-b#3")]
         self.assertEqual(tickets.link_pulls(prs), {})
+
+
+class LiveWorkerTickets(unittest.TestCase):
+    MAPS = {"proj-a": {"repo-a": REPO}, "proj-b": {"repo-b": OTHER}}
+
+    def entry(self, role="worker", state="live", repo="repo-a", number=1, project="proj-a"):
+        from korapy import registry
+
+        states = {
+            "live": registry.LIVE,
+            "stale": registry.STALE,
+            "finished": registry.FINISHED,
+        }
+        return (
+            {
+                "id": f"{role}-{repo}-{number}",
+                "role": role,
+                "ticket": {"project": project, "repo": repo, "number": number},
+            },
+            states[state],
+        )
+
+    def live(self, entries):
+        from korapy import tickets
+
+        return tickets.live_worker_tickets(entries, self.MAPS)
+
+    def test_live_worker_resolves_the_short_name(self):
+        self.assertEqual(self.live([self.entry()]), {(REPO, 1)})
+
+    def test_finished_reviewer_does_not_count(self):
+        self.assertEqual(self.live([self.entry(role="reviewer", state="finished")]), set())
+
+    def test_live_reviewer_does_not_count(self):
+        self.assertEqual(self.live([self.entry(role="reviewer")]), set())
+
+    def test_stale_worker_does_not_count(self):
+        self.assertEqual(self.live([self.entry(state="stale")]), set())
+
+    def test_entry_without_a_ticket_does_not_count(self):
+        self.assertEqual(self.live([({"id": "scout", "role": "worker"}, "live")]), set())
+
+    def test_unknown_short_keeps_itself(self):
+        self.assertEqual(self.live([self.entry(repo="nope")]), {("nope", 1)})
+
+    def test_same_short_in_two_projects_stays_apart(self):
+        from korapy import tickets
+
+        maps = {"proj-a": {"repo": REPO}, "proj-b": {"repo": OTHER}}
+        entries = [
+            self.entry(project="proj-a", repo="repo"),
+            self.entry(project="proj-b", repo="repo"),
+        ]
+        self.assertEqual(tickets.live_worker_tickets(entries, maps), {(REPO, 1), (OTHER, 1)})
+
+    def test_triage_role_counts_as_a_worker(self):
+        self.assertEqual(self.live([self.entry(role="triage")]), {(REPO, 1)})
 
 
 class SnapshotContract(unittest.TestCase):
@@ -624,6 +771,47 @@ class GatherWiring(unittest.TestCase):
         found = tickets.gather(now=T0, drive_view={})
         self.assertEqual(found, {"issues": []})
         self.assertEqual(tickets.build_section(now=T0, **found), [])
+
+    def seed_claim_without_a_pull(self):
+        from korapy import board
+
+        with board.open_store() as store:
+            store.upsert_item(item(), operators=["op"], now=T0)
+            store.claim(REPO, 1, "a1", HOST, now=T0 - 60)
+
+    def test_gather_reads_live_workers_from_the_registry(self):
+        from korapy import registry, tickets
+
+        self.write_host()
+        self.write_project("proj-a", "repo-a")
+        self.seed_claim_without_a_pull()
+        registry.register(
+            "unit-1",
+            "omp",
+            ticket={"project": "proj-a", "repo": "repo-a", "number": 1},
+            role="worker",
+            now=T0,
+        )
+        found = tickets.gather(now=T0, drive_view={})
+        self.assertEqual(found["live_workers"], {(REPO, 1)})
+        rows = tickets.build_section(now=T0, **found)
+        self.assertEqual([row["stage"] for row in rows], ["working"])
+
+    def test_gather_reviewer_only_claim_stays_queued(self):
+        from korapy import registry, tickets
+
+        self.write_host()
+        self.write_project("proj-a", "repo-a")
+        self.seed_claim_without_a_pull()
+        registry.register(
+            "unit-1",
+            "omp",
+            ticket={"project": "proj-a", "repo": "repo-a", "number": 1},
+            role="reviewer",
+            now=T0,
+        )
+        rows = tickets.build_section(now=T0, **tickets.gather(now=T0, drive_view={}))
+        self.assertEqual([row["stage"] for row in rows], ["queued"])
 
 
 class FixtureContract(unittest.TestCase):

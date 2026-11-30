@@ -142,23 +142,31 @@ sorted by `(project, repo, number)`. The `stage` is one of `queued`,
 `blocked`, `working`, `in review`, `fixing`, `shipping` or `merged`,
 decided by the one pure function in `tickets` from stored evidence
 only: the board row state, its stored `blocked_by` refs resolved
-against the stored ticket states, the store claim, the open or merged
-linked pull (relinked offline from the stored pull-request rows),
-the ticket's local review records, and the board's Status column.
-No GitHub call feeds it: the board store and the session records are
-the whole input. `round` counts the ticket's attempt: 0 before any
-work, else 1 plus the fix rounds the reviews asked for. `pull` is
-the open linked pull number (else the merged one, else null).
-`since` is epoch seconds of the newest evidence behind the stage
-(the claim start, the pull update, the review time, the close, or
-the last sync read), null when unknown. `wait` is the drive's latest
-recorded wait reason for the ticket, null when the last pass named
-none. `board_status` carries the board's Status text (null when the
-project maps none) and `board_matches` is false exactly when that
-text says something the evidence does not: a review column with no
-open pull, a done column with no merge or close, a claimed column
-with no claim or pull, or an available column beside a claim or an
-open pull. Unrecognized wording never accuses: it reads true. A
+against the stored ticket states, the store claim plus the live
+worker-agent rows from the registry, the open or merged linked pull
+(relinked offline from the stored pull-request rows), the ticket's
+local review records, and the board's Status column. No GitHub call
+feeds it: the board store, the registry and the session records are
+the whole input. `working` needs the claim plus a live worker
+agent: a stored claim with no live worker (a claim a finished
+reviewer kept, or any orphaned claim between passes) falls back to
+`queued`. A `blocked_by` entry no parser accepts blocks, like the
+dispatch gate, and the row shows it verbatim. `round` counts the
+ticket's attempt: 0 before any work, else 1 plus the fix rounds the
+reviews asked for. `pull` is the open linked pull number (else the
+merged one, else null). `since` is epoch seconds of the newest
+evidence behind the stage (the claim start, the pull update, the
+review time, the close, or the last sync read), null when unknown.
+`wait` is the drive's latest recorded wait reason for the ticket,
+null when the last pass named none. `board_status` carries the
+board's Status text (null when the project maps none) and
+`board_matches` is false exactly when that text says something the
+evidence does not: a review column with no open pull, a shipping
+column with no open pull, a done column with no merge or close, a
+claimed column with no claim or pull, or an available column beside
+a claim or an open pull. `shipped` stays a done word; `ship` and
+`shipping` name work still afloat, so they read against the open
+pull instead. Unrecognized wording never accuses: it reads true. A
 ticket whose board Status disagrees keeps its evidence stage, so
 the drift shows instead of silently winning. The section errors
 (degrading the server, like `drive`) when the store cannot be read;
