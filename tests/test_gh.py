@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from korapy.github import gh
+from korapy.github import gh, ghshim
 
 
 def _popen(returncode=0, stdout="", stderr=""):
@@ -953,3 +953,78 @@ class DependsOnTest(unittest.TestCase):
             gh.depends_blocked_by("acme/app", "Depends on #3 and other/repo#5"),
             ["acme/app#3", "other/repo#5"],
         )
+
+
+class DriveCallLogTest(unittest.TestCase):
+    """The drive's own calls land in the shared call log: one redacted line.
+
+    No subprocess runs: the run seam is injected, and the log lands in
+    the suite's hermetic state dir. Every line carries the drive caller
+    tag and a shape, and never argument or body text.
+    """
+
+    def _new_records(self, before):
+        with open(ghshim.log_path(), encoding="utf-8") as handle:
+            lines = [line for line in handle.read().splitlines() if line.strip()]
+        return [json.loads(line) for line in lines[before:]]
+
+    def _record_count(self):
+        try:
+            with open(ghshim.log_path(), encoding="utf-8") as handle:
+                return sum(1 for line in handle.read().splitlines() if line.strip())
+        except FileNotFoundError:
+            return 0
+
+    def test_paced_call_appends_one_redacted_line(self):
+        before = self._record_count()
+        pacer = HeaderCaptureTest.RecordingPacer()
+        out = gh.paced_run(
+            ["api", "repos/acme/lib", "--jq", ".default_branch"],
+            run=lambda args, **kw: '{"default_branch": "main"}',
+            pacer=pacer,
+        )
+        self.assertEqual(out, '{"default_branch": "main"}')
+        (rec,) = self._new_records(before)
+        self.assertEqual(rec["caller"], "drive")
+        self.assertEqual(rec["shape"], "api <arg>")
+        self.assertEqual(rec["exit"], 0)
+        self.assertFalse(rec["throttled"])
+        self.assertNotIn("repos/acme/lib", json.dumps(rec))
+
+    def test_graphql_call_appends_one_line_with_shape(self):
+        before = self._record_count()
+        pacer = HeaderCaptureTest.RecordingPacer()
+
+        def run(args, **kwargs):
+            self.assertEqual(args[:2], ["api", "graphql"])
+            return json.dumps({"data": {"user": {"login": "acme"}}})
+
+        out = gh.graphql(
+            "query($login:String!){ user(login:$login){ login } }",
+            run=run,
+            pacer=pacer,
+            login="s3cr3t-login",
+        )
+        self.assertEqual(out, {"user": {"login": "acme"}})
+        (rec,) = self._new_records(before)
+        self.assertEqual(rec["caller"], "drive")
+        self.assertEqual(rec["shape"], "user")
+        self.assertEqual(rec["exit"], 0)
+        self.assertFalse(rec["throttled"])
+        line = json.dumps(rec)
+        self.assertNotIn("s3cr3t-login", line)
+        self.assertNotIn("user(login", line)
+
+    def test_rate_limited_paced_call_marks_throttled(self):
+        before = self._record_count()
+        pacer = HeaderCaptureTest.RecordingPacer()
+
+        def run(args, **kwargs):
+            raise gh.GhError("unavailable", "API rate limit exceeded for user ID 1.")
+
+        with self.assertRaises(gh.GhError):
+            gh.paced_run(["api", "x"], run=run, pacer=pacer)
+        (rec,) = self._new_records(before)
+        self.assertEqual(rec["caller"], "drive")
+        self.assertTrue(rec["throttled"])
+        self.assertNotEqual(rec["exit"], 0)
