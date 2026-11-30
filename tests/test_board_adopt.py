@@ -43,14 +43,30 @@ def listed(number, state="open", closed_days_ago=None, pr=False):
     return payload
 
 
-def listing_route(run, *pages):
-    """Script the paged adoptable-issues REST listing (state=all)."""
-    for index, page in enumerate(pages):
-        path = f"repos/{REPO}/issues?state=all&per_page=100"
+def listing_route(run, open_pages, closed_pages=(), *, since=None):
+    """Script the split adopt listings: open plus recently closed.
+
+    The adopt never lists ``state=all``: open issues list unfiltered
+    while closed issues list with ``since`` at the adopt window, so a
+    pass costs pages of change, not pages of history.
+    """
+    for index, page in enumerate(open_pages):
+        path = f"repos/{REPO}/issues?state=open&per_page=100"
+        if index:
+            path += f"&page={index + 1}"
+        run.add_rest(path, page)
+    window = since if since is not None else tracker.format_cursor(T0 - 3 * DAY)
+    for index, page in enumerate(closed_pages):
+        path = f"repos/{REPO}/issues?state=closed&per_page=100&since={window}"
         if index:
             path += f"&page={index + 1}"
         run.add_rest(path, page)
     return run
+
+
+def listed_paths(run):
+    """Every REST path the fake transport saw, in order."""
+    return [args[1] for args, _ in run.calls if args[1] != "graphql"]
 
 
 def add_route(run, answers):
@@ -170,13 +186,8 @@ class AdoptingTrackerTest(unittest.TestCase):
         run = BoardFakeRun()
         listing_route(
             run,
-            [
-                listed(1),
-                listed(2),
-                listed(3, state="closed", closed_days_ago=1),
-                listed(4, state="closed", closed_days_ago=10),
-                listed(5, pr=True),
-            ],
+            [[listed(1), listed(2), listed(5, pr=True)]],
+            [[listed(3, state="closed", closed_days_ago=1)]],
         )
         add_route(run, [added_answer("ITEM_2"), added_answer("ITEM_3")])
         report = self.adopt(run, present={(REPO, 1)})
@@ -188,16 +199,42 @@ class AdoptingTrackerTest(unittest.TestCase):
         added_ids = [call["content"] for call in flags]
         self.assertEqual(added_ids, ["I_2", "I_3"])
 
+    def test_adopt_lists_open_plus_recently_closed_never_all(self):
+        run = BoardFakeRun()
+        listing_route(
+            run,
+            [[listed(1), listed(2)]],
+            [[listed(3, state="closed", closed_days_ago=1)]],
+        )
+        add_route(run, [added_answer("ITEM_2"), added_answer("ITEM_3")])
+        self.adopt(run, present={(REPO, 1)})
+        paths = listed_paths(run)
+        window = tracker.format_cursor(T0 - 3 * DAY)
+        self.assertIn(f"repos/{REPO}/issues?state=open&per_page=100", paths)
+        self.assertIn(f"repos/{REPO}/issues?state=closed&per_page=100&since={window}", paths)
+        self.assertFalse(any("state=all" in path for path in paths))
+
+    def test_adopt_skips_long_closed_issues(self):
+        run = BoardFakeRun()
+        listing_route(
+            run,
+            [[listed(2)]],
+            [[listed(4, state="closed", closed_days_ago=10)]],
+        )
+        add_route(run, [added_answer("ITEM_2")])
+        report = self.adopt(run)
+        self.assertEqual(report.added, (f"{REPO}#2",))
+
     def test_adopt_respects_the_cap(self):
         run = BoardFakeRun()
-        listing_route(run, [listed(2), listed(3)])
+        listing_route(run, [[listed(2), listed(3)]], [[]])
         add_route(run, [added_answer("ITEM_2")])
         report = self.adopt(run, limit=1)
         self.assertEqual(report.added, (f"{REPO}#2",))
 
     def test_adopt_rate_limit_stops_cleanly(self):
         run = BoardFakeRun()
-        listing_route(run, [listed(2), listed(3)])
+        listing_route(run, [[listed(2), listed(3)]], [[]])
         add_route(run, [added_answer("ITEM_2"), rate_limited_answer()])
         report = self.adopt(run)
         self.assertEqual(report.added, (f"{REPO}#2",))
@@ -205,7 +242,7 @@ class AdoptingTrackerTest(unittest.TestCase):
 
     def test_an_unexpected_state_fails_the_adopt(self):
         run = BoardFakeRun()
-        listing_route(run, [listed(2, state="bogus")])
+        listing_route(run, [[listed(2, state="bogus")]])
         with self.assertRaises(tracker.TrackerError):
             self.adopt(run)
 
@@ -242,7 +279,7 @@ class SharedFunctionTest(unittest.TestCase):
         issues_route(populate_run, [issue(2)])
         add_route(populate_run, [added_answer("ITEM_2")])
         adopt_run = BoardFakeRun()
-        listing_route(adopt_run, [listed(3)])
+        listing_route(adopt_run, [[listed(3)]], [[]])
         add_route(adopt_run, [added_answer("ITEM_3")])
         from tests.test_board_reader import config
 

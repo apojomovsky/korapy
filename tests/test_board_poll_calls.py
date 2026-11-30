@@ -6,10 +6,12 @@ items drained the shared hourly REST budget on every pass. The poll now
 reuses the stored issue facts for an item whose issue has not changed
 since the last pass, keyed by the issue's ``updated_at`` carried on the
 board node itself, and reads live exactly the items the snapshot cannot
-cover: first sightings, changed issues, pull-request nodes (the store
-keeps no pull-request rows), and rows the snapshot cannot parse. Fakes
-only: canned GraphQL pages and REST payloads at the injected ``run``
-seam, a temporary store, no network, no real state dir.
+cover: first sightings, changed issues, and rows the snapshot cannot
+parse. The snapshot covers every repository the board holds in one bulk
+read, and the store keeps pull-request rows (with their fork flag, which
+never changes), so cross-repository cards and PR cards hit it too.
+Fakes only: canned GraphQL pages and REST payloads at the injected
+``run`` seam, a temporary store, no network, no real state dir.
 """
 
 import json
@@ -17,6 +19,7 @@ import os
 import re
 import tempfile
 import unittest
+from dataclasses import replace as dc_replace
 
 from korapy import board as store
 from korapy import sync
@@ -258,22 +261,65 @@ class UnchangedSkipTest(unittest.TestCase):
         self.assertEqual(found[0].extra["milestone_due"], "2026-12-05T00:00:00Z")
         self.assertIs(found[0].extra["milestone_closed"], True)
 
-    def test_pull_request_node_reads_live_every_pass(self):
+    def test_pull_request_node_reads_live_only_once(self):
         run = BoardFakeRun()
         run.add_rest(f"repos/{REPO}/issues/9", item_payload(9, pull_request={}, updated_at=ISSUE_T))
         run.add_rest(f"repos/{REPO}/pulls/9", pull_payload(9, fork=False))
         stored = {(REPO, 1): stored_row(1)}
         found, _ = poll_with(run, [node(9, typename="PullRequest")], stored)
         self.assertEqual([item.kind for item in found], ["pr"])
-        # A second identical pass costs the same again: the store keeps
-        # no pull-request rows, so the snapshot never covers one. Each
-        # card costs its issue read plus its fork lookup.
-        poll_with(run, [node(9, typename="PullRequest")], stored)
-        paths = [args[1] for args, _ in run.calls if args[1] != "graphql"]
         self.assertEqual(
-            paths,
-            [f"repos/{REPO}/issues/9", f"repos/{REPO}/pulls/9"] * 2,
+            [args[1] for args, _ in run.calls if args[1] != "graphql"],
+            [f"repos/{REPO}/issues/9", f"repos/{REPO}/pulls/9"],
         )
+
+    def test_cross_repository_card_reuses_the_snapshot(self):
+        other = "example/other"
+        run = BoardFakeRun()
+        stored = {(REPO, 1): stored_row(1), (other, 2): dc_replace(stored_row(2), repo=other)}
+        nodes = [node(1), item_node(2, repo=other, updated=ISSUE_T, issue_updated=ISSUE_T)]
+        found, _ = poll_with(run, nodes, stored)
+        self.assertEqual([(item.repo, item.number) for item in found], [(REPO, 1), (other, 2)])
+        self.assertEqual(rest_calls(run), [])
+
+    def test_pr_card_in_store_costs_no_rest_call(self):
+        tmp = tempfile.TemporaryDirectory(prefix="korapy-board-pr-snapshot-")
+        self.addCleanup(tmp.cleanup)
+        st = store.open_store(os.path.join(tmp.name, "board.sqlite"))
+        self.addCleanup(st.close)
+        first = BoardFakeRun()
+        first.add_rest(
+            f"repos/{REPO}/issues/9", item_payload(9, pull_request={}, updated_at=ISSUE_T)
+        )
+        first.add_rest(f"repos/{REPO}/pulls/9", pull_payload(9, fork=True))
+        found, _ = poll_with(first, [node(9, typename="PullRequest", issue_time=ISSUE_T)], {})
+        self.assertEqual([item.kind for item in found], ["pr"])
+        self.assertTrue(found[0].from_fork)
+        # The sync step stocks the store with the live reading, fork flag
+        # included; the next pass reuses it through the snapshot.
+        st.upsert_item(sync._reading(found[0]), operators=["alice"], now=T0)
+        snapshot = {(row.repo, row.number): row for row in st.poll_snapshot()}
+        self.assertEqual(snapshot[(REPO, 9)].kind, "pr")
+        self.assertTrue(snapshot[(REPO, 9)].from_fork)
+        # A cold second pass scripts no REST route at all: any per-item
+        # read would fail the run instead of reaching the network.
+        second = BoardFakeRun()
+        again, _ = poll_with(
+            second, [node(9, typename="PullRequest", issue_time=ISSUE_T)], snapshot
+        )
+        self.assertEqual([(item.kind, item.from_fork) for item in again], [("pr", True)])
+        self.assertEqual(rest_calls(second), [])
+
+    def test_pr_card_from_another_fork_state_rereads_live(self):
+        run = BoardFakeRun()
+        rest_issue(run, 9, pull_request={}, updated_at=ISSUE_T)
+        run.add_rest(f"repos/{REPO}/pulls/9", pull_payload(9, fork=True))
+        stored = {(REPO, 9): stored_row(9)}
+        found, _ = poll_with(run, [node(9, typename="PullRequest", issue_time=ISSUE_T)], stored)
+        # An issue-kind snapshot row never covers a pull-request node:
+        # the kinds must match before the stored facts are reused.
+        self.assertEqual(single_issue_numbers(run), ["9"])
+        self.assertEqual([(item.kind, item.from_fork) for item in found], [("pr", True)])
 
     def test_duplicate_nodes_for_one_issue_share_the_snapshot_row(self):
         run = BoardFakeRun()
@@ -333,12 +379,15 @@ class QuietPassBudgetTest(unittest.TestCase):
         self.addCleanup(self.store.close)
         self.fake = BoardFakeRun()
         self.feed_changed: list = []
+        self.adopt_closed_entries: list = []
         self.singles: dict = {}
         self.fake.rest_fallback = self.route
 
     def route(self, path):
         prefix = f"repos/{REPO}/issues"
         if path.startswith(prefix + "?"):
+            if "state=closed" in path:
+                return json.dumps(self.adopt_closed_entries)
             page = 1
             for part in path.split("&"):
                 if part.startswith("page="):
@@ -513,6 +562,27 @@ class SnapshotWiringTest(unittest.TestCase):
         self.assertEqual(set(snapshot), {(SYNC_REPO, 1), (SYNC_REPO, 2)})
         self.assertEqual(snapshot[(SYNC_REPO, 1)].tracker_updated_at, T0)
 
+    def test_snapshot_covers_every_repository_in_one_read(self):
+        self.seed(1, T0)
+        self.store.upsert_item(
+            store.Item(
+                repo="example/other",
+                number=2,
+                title="Title",
+                body="Body",
+                tracker_updated_at=T0,
+            ),
+            operators=["alice"],
+            now=T0,
+        )
+        reader = FakeBoardReader([reading(repo=SYNC_REPO, number=1, updated_at=T0)])
+        result = sync.sync_board_repo(
+            self.store, reader, sync_schema(), SYNC_REPO, operators=["alice"], now=T0, max_pages=5
+        )
+        self.assertEqual(result.errors, ())
+        snapshot = reader.calls[0]["stored"]
+        self.assertEqual(set(snapshot), {(SYNC_REPO, 1), ("example/other", 2)})
+
     def test_corrupt_store_falls_back_to_live_reads(self):
         self.seed(1, T0)
         self.store._conn.execute(
@@ -526,3 +596,61 @@ class SnapshotWiringTest(unittest.TestCase):
         self.assertEqual(reader.calls[0]["stored"], None)
         self.assertEqual(result.errors, ())
         self.assertEqual(len(result.store_errors), 1)
+
+    def test_stale_pr_on_cold_reader_costs_no_pulls_read(self):
+        other = "example/other"
+        self.store.upsert_item(
+            store.Item(
+                repo=other,
+                number=9,
+                kind="pr",
+                title="Title 9",
+                body="Body 9",
+                tracker_updated_at=T0,
+                from_fork=True,
+            ),
+            operators=["alice"],
+            now=T0,
+        )
+        run = BoardFakeRun()
+        run.script("BoardSchemaByNumber", [schema_payload(*full_schema_fields())])
+        run.script(
+            "BoardItems",
+            [
+                items_payload(
+                    [
+                        item_node(
+                            9,
+                            repo=other,
+                            updated=ISSUE_T,
+                            issue_updated=NEW_T,
+                            typename="PullRequest",
+                        )
+                    ],
+                    end="C0",
+                )
+            ],
+        )
+        # The stale card's issue facts are re-read live (necessary),
+        # but no pulls route is scripted: any fork re-read fails the
+        # run instead of reaching the network.
+        rest_issue(run, 9, repo=other, pull_request={}, updated_at=NEW_T)
+        reader = boardreader.BoardReader(config(), run, pacer=FakePacer())
+        result = sync.sync_board_repo(
+            self.store,
+            reader,
+            reader.schema(),
+            SYNC_REPO,
+            operators=["alice"],
+            now=T1,
+            max_pages=5,
+        )
+        self.assertEqual(result.errors, ())
+        self.assertEqual(result.items_seen, 1)
+        rest = [args for args, _ in run.calls if args[1] != "graphql"]
+        self.assertIn(f"repos/{other}/issues/9", [args[1] for args in rest])
+        self.assertEqual([args[1] for args in rest if "/pulls/" in args[1]], [])
+        snapshot = {(row.repo, row.number): row for row in self.store.poll_snapshot()}
+        self.assertEqual(
+            [(snapshot[(other, 9)].kind, snapshot[(other, 9)].from_fork)], [("pr", True)]
+        )

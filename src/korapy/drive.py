@@ -2306,13 +2306,26 @@ def pulls_check_needed(row, *, hold_label) -> bool:
     return is_managed_agent(holder)
 
 
-def merged_since_for(repo, numbers, claims_by_key) -> float | None:
+#: How far back the merged-pull listing ever pages, in days. The
+#: oldest live claim bounds the listing, but a claim older than this
+#: would page through history every pass: the cutoff reads as the
+#: claim start capped at this horizon behind the pass's ``now``.
+MERGED_SINCE_HORIZON_DAYS = 30
+
+
+def merged_since_for(repo, numbers, claims_by_key, *, now: float | None) -> float | None:
     """The oldest live claim start behind these tickets, else None. Pure.
 
     Only claimed tickets bound the closed-pull listing: a merge older
     than every live claim predates them all, so the merged-pull scope
     could never fire on it. A repo with no live claim lists no closed
-    pull requests and costs no extra call.
+    pull requests and costs no extra call. The cutoff never reaches
+    past the horizon behind the pass: history older than that costs
+    pages every pass without changing a verdict. ``now`` has no
+    default: every caller passes the pass time, or an explicit None
+    when no ticket carries a live claim. A missing pass time behind
+    live claims raises ``TypeError`` instead of paging history without
+    a bound.
     """
     starts = []
     for number in numbers:
@@ -2321,10 +2334,15 @@ def merged_since_for(repo, numbers, claims_by_key) -> float | None:
         claimed_at = claims_by_key.get((repo, number))
         if isinstance(claimed_at, (int, float)) and not isinstance(claimed_at, bool):
             starts.append(claimed_at)
-    return min(starts) if starts else None
+    if not starts:
+        return None
+    if now is None:
+        raise TypeError("merged_since_for needs the pass time: no bound without now")
+    oldest = min(starts)
+    return max(oldest, now - MERGED_SINCE_HORIZON_DAYS * 86400)
 
 
-def linked_pulls_map(keys, index_for, *, max_calls, errors=None, claims_by_key=None):
+def linked_pulls_map(keys, index_for, *, max_calls, errors=None, claims_by_key=None, now=None):
     """{(repo, number): linked pulls} for these tickets, one listing per repo.
 
     The pass's one linked-pull source: the row builders (eligibility
@@ -2332,7 +2350,8 @@ def linked_pulls_map(keys, index_for, *, max_calls, errors=None, claims_by_key=N
     the same pulls with no second lookup. Each repo lists its open
     pull requests plus its merged pull requests updated since the
     oldest live claim behind its tickets (`merged_since_for`, None
-    when nothing is claimed) once, and every ticket looks itself up
+    when nothing is claimed, capped at the horizon behind `now`) once,
+    and every ticket looks itself up
     in that listing; a ticket in no listing reads as carrying no
     pulls. An unreadable repo maps its tickets to None, and readers
     fail those tickets closed; a ticket the listing reads as empty
@@ -2340,7 +2359,10 @@ def linked_pulls_map(keys, index_for, *, max_calls, errors=None, claims_by_key=N
     unreadable ticket is recorded there, so the rows built from the
     map can name the cause. `max_calls` caps the listing calls for the
     pass: repos past the cap map to None with a "pulls lookup
-    limited" cause. Returns (found, calls, limited).
+    limited" cause. `now` may stay omitted only when no ticket
+    carries a live claim; with live claims the pass time is required,
+    and an omitted one fails instead of paging history unbounded.
+    Returns (found, calls, limited).
     """
     by_repo: dict = {}
     for key in dict.fromkeys(keys):
@@ -2361,12 +2383,12 @@ def linked_pulls_map(keys, index_for, *, max_calls, errors=None, claims_by_key=N
             limited = True
             refuse(f"pulls lookup limited at {max_calls} call(s)")
             continue
+        # The cutoff computes outside the listing's try: a missing pass
+        # time fails the map instead of dissolving into one repo's
+        # refusal with a confusing cause.
+        cutoff = merged_since_for(repo, by_repo[repo], claims_by_key, now=now)
         try:
-            by_issue, used, complete = index_for(
-                repo,
-                remaining,
-                merged_since=merged_since_for(repo, by_repo[repo], claims_by_key),
-            )
+            by_issue, used, complete = index_for(repo, remaining, merged_since=cutoff)
         except Exception as exc:
             refuse(str(exc) or type(exc).__name__)
             continue
@@ -2978,6 +3000,7 @@ def _gate_all(
                 max_calls=pulls_max_calls,
                 errors=pull_errors,
                 claims_by_key=claims_by_key,
+                now=now,
             )
             if pulls_limited:
                 unchecked = sum(1 for key in fetch_keys if pulls_by_key.get(key) is None)
