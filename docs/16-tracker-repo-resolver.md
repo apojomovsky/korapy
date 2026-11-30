@@ -89,7 +89,7 @@ through; neither answers which tracker repo an entry feeds.
   Deliberate and unchanged.
 - `drive.production_repo_map`, `driven_repos`: already built
   on `root_short_map`. No change.
-- `drive._tracker_key` (`mapping.get(repo, repo)`): kept. It
+- `repomaps.tracker_key` (`mapping.get(repo, repo)`): kept. It
   keys registry short spellings against the pass map; an
   unknown short keeps itself by design (removed projects),
   which is join behavior, not a second answer for an entry.

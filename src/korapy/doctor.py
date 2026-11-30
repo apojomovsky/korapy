@@ -30,12 +30,13 @@ from korapy import (
     admission,
     boarddoctor,
     deps,
-    drive,
+    drivestate,
     freeze,
     heavy,
     host_ledger,
     hub,
     launch,
+    merge,
     models,
     paths,
     pressure,
@@ -243,6 +244,12 @@ class Env(NamedTuple):
     #: The `freeze.max_age_s` setting the staleness warning reads
     #: against, resolved once by production.
     freeze_max_age_s: int = freeze.DEFAULT_MAX_AGE_S
+    #: The drive pass reading: the dict `load_pass_view` returns (with
+    #: `pending_since`, the last `pass_start` with no `pass_end` after
+    #: it, or None when every pass finished), or None. None means the
+    #: caller has no reading, and then the report carries no
+    #: `drive-pass` row.
+    pass_view: Mapping[str, object] | None = None
 
 
 def _check_deps(results: Sequence[deps.Result], error: str | None = None) -> list[Check]:
@@ -347,7 +354,7 @@ def _check_drive_timer(state: str | None) -> list[Check]:
             Check(
                 "drive-timer",
                 "ok",
-                f"the user timer {drive.TIMER_NAME} is enabled",
+                f"the user timer {drivestate.TIMER_NAME} is enabled",
                 "",
             )
         ]
@@ -356,7 +363,7 @@ def _check_drive_timer(state: str | None) -> list[Check]:
             Check(
                 "drive-timer",
                 "warn",
-                f"the user timer {drive.TIMER_NAME} is installed but not enabled",
+                f"the user timer {drivestate.TIMER_NAME} is installed but not enabled",
                 "run `korapy drive install-timer`",
             )
         ]
@@ -365,8 +372,8 @@ def _check_drive_timer(state: str | None) -> list[Check]:
             Check(
                 "drive-timer",
                 "warn",
-                f"the user timer {drive.TIMER_NAME} is masked and cannot start",
-                f"run `systemctl --user unmask {drive.TIMER_NAME}`, "
+                f"the user timer {drivestate.TIMER_NAME} is masked and cannot start",
+                f"run `systemctl --user unmask {drivestate.TIMER_NAME}`, "
                 "then `korapy drive install-timer`",
             )
         ]
@@ -376,7 +383,7 @@ def _check_drive_timer(state: str | None) -> list[Check]:
         Check(
             "drive-timer",
             "warn",
-            f"the user timer {drive.TIMER_NAME} is not installed ({state})",
+            f"the user timer {drivestate.TIMER_NAME} is not installed ({state})",
             "run `korapy drive install-timer`",
         )
     ]
@@ -841,6 +848,36 @@ def check_freeze(view: Mapping[str, object] | Exception | None, max_age_s: int) 
     ]
 
 
+def check_drive_pass(
+    view: Mapping[str, object] | None, *, now: float, timeout_s: float
+) -> list[Check]:
+    """The `drive-pass` row: quiet unless a pass started with no end past the timeout.
+
+    No reading, a finished journal (every `pass_start` matched by a
+    later `pass_end`), or a pass still inside its start timeout carries
+    no row. A `pass_start` older than `timeout_s` with no `pass_end`
+    after it warns: the pass may be hung holding the drive lock, and
+    the service timeout is the bound it should already have tripped.
+    """
+    if view is None:
+        return []
+    pending = view.get("pending_since")
+    if not isinstance(pending, (int, float)) or isinstance(pending, bool):
+        return []
+    if now - pending <= timeout_s:
+        return []
+    age = quotacli.format_age(now - pending)
+    return [
+        Check(
+            "drive-pass",
+            "warn",
+            f"a drive pass started {age} ago with no pass end "
+            f"(older than the {int(timeout_s)}s pass start timeout)",
+            "check whether a drive pass is still running, then run `korapy drive` again",
+        )
+    ]
+
+
 def _check_repos(sites: Sequence[repodoctor.RepoSite]) -> list[Check]:
     """The remote-dependent rows: warn without a remote, strict with one.
 
@@ -1176,8 +1213,14 @@ def check_profiles(state: ProfileState, dep_results) -> list[Check]:
     ]
 
 
-def run_checks(env: Env) -> list[Check]:
-    """Every check, in report order. Pure over the seams in `env`."""
+def run_checks(env: Env, *, now: float | None = None) -> list[Check]:
+    """Every check, in report order. Pure over the seams in `env`.
+
+    `now` is the clock the `drive-pass` staleness reads against;
+    None reads the wall clock, so existing callers keep working and
+    tests pin the time.
+    """
+    moment = time.time() if now is None else now
     return [
         *_check_deps(env.dep_results, env.deps_error),
         _check_accounts(env.account_problems),
@@ -1187,6 +1230,11 @@ def run_checks(env: Env) -> list[Check]:
         _check_manager(env.unit_prefix, env.list_fn),
         *_check_drive_timer(env.timer_state),
         *_check_drive_projects(env.project_problems, env.project_policies),
+        *check_drive_pass(
+            env.pass_view,
+            now=moment,
+            timeout_s=drivestate.SERVICE_TIMEOUT_START_SEC,
+        ),
         *_check_area_sites(env.area_sites),
         *_check_merge_auto(env.merge_auto_sites),
         *check_freeze(env.freeze_view, env.freeze_max_age_s),
@@ -1985,7 +2033,7 @@ def load_area_report() -> list[AreaSite] | None:
     except (projects.ProjectsError, paths.PathError, settings.SettingsError, OSError):
         return None
     try:
-        with open(drive.journal_path(), encoding="utf-8") as handle:
+        with open(drivestate.journal_path(), encoding="utf-8") as handle:
             raw = handle.read().splitlines()
     except OSError:
         raw = []
@@ -2041,11 +2089,50 @@ def load_merge_auto_report() -> list[MergeAutoSite] | None:
     sites = []
     for project in registered:
         try:
-            auto = settings.load(root=project.root)[drive.MERGE_AUTO_SETTING]
+            auto = settings.load(root=project.root)[merge.AUTO_SETTING]
         except settings.SettingsError:
             continue
         sites.append(MergeAutoSite(project.name, bool(auto)))
     return sites
+
+
+def load_pass_view() -> dict | None:
+    """The drive pass reading for the live report, or None.
+
+    `{"pending_since": at}` names the last `pass_start` with no
+    `pass_end` after it; `{"pending_since": None}` when every pass
+    finished. A missing or unreadable journal is None (no row: with no
+    reading the row cannot judge). Blank and corrupt lines are
+    skipped, the way the area report reads the same journal. Only the
+    live journal is read: a `pass_start` rotated into an archive with
+    no later `pass_end` in range goes quiet, so the row judges the
+    recent window, not the whole history. Only the
+    CLI calls this; tests inject the view directly.
+    """
+    try:
+        with open(drivestate.journal_path(), encoding="utf-8") as handle:
+            raw = handle.read().splitlines()
+    except OSError:
+        return None
+    pending: float | None = None
+    for line in raw:
+        if not line.strip():
+            continue
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(entry, dict):
+            continue
+        event = entry.get("event")
+        at = entry.get("at")
+        if not isinstance(at, (int, float)) or isinstance(at, bool):
+            continue
+        if event == "pass_start":
+            pending = float(at)
+        elif event == "pass_end":
+            pending = None
+    return {"pending_since": pending}
 
 
 def load_project_problems() -> list[str]:
@@ -2136,7 +2223,7 @@ def load_timer_state() -> str:
     timer row reads, or `unreachable: ...` when the manager cannot
     be asked. Only the CLI calls this; tests never call this."""
     try:
-        return drive.timer_state()
+        return drivestate.timer_state()
     except units.Unreachable as err:
         return f"unreachable: {err}"
 
@@ -2417,6 +2504,7 @@ def production_env() -> Env:
         area_sites=area_sites,
         merge_auto_sites=merge_auto_sites,
         timer_state=timer_state,
+        pass_view=load_pass_view(),
         freeze_view=load_freeze_view(resolved),
         freeze_max_age_s=freeze_max_age_s,
         hub_url=hub_url or None,

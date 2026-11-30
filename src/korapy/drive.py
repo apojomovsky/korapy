@@ -21,10 +21,7 @@ is still 0: saturation is routine dispatch state, not an error.
 """
 
 import argparse
-import contextlib
 import datetime
-import errno
-import fcntl
 import hashlib
 import io
 import json
@@ -35,7 +32,7 @@ import sqlite3
 import sys
 import time
 import unicodedata
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 
 from korapy import (
@@ -68,18 +65,51 @@ from korapy import (
     units,
     worktrees,
 )
-from korapy import syncli
+from korapy import drivestate, repomaps, syncli
 from korapy import tracker as iface
 from korapy.eligibility import LinkedPull, StartRequest, TicketRow
 
 OK, NO, RACE, UNREACHABLE, USAGE = 0, 1, 2, 3, 4
 
-settings.register(
-    "drive.max_starts_per_day",
-    int,
-    50,
-    "real starts one dispatch pass may launch per calendar day (plans never count)",
-)
+#: Stages 1 and 2 of the drive split: the host-state helpers live in
+#: `korapy.drivestate` and the repo-map helpers in `korapy.repomaps`.
+#: `drive` re-exports the same objects, so existing readers keep
+#: working while importers move to the new homes.
+LOCK_NAME = drivestate.LOCK_NAME
+LockHeld = drivestate.LockHeld
+LockError = drivestate.LockError
+lock_path = drivestate.lock_path
+check_lock = drivestate.check_lock
+drive_lock = drivestate.drive_lock
+DRIVE_DIRNAME = drivestate.DRIVE_DIRNAME
+JOURNAL_NAME = drivestate.JOURNAL_NAME
+JOURNAL_ARCHIVE_PREFIX = drivestate.JOURNAL_ARCHIVE_PREFIX
+JOURNAL_MAX = drivestate.JOURNAL_MAX
+ARCHIVE_KEEP_DAYS = drivestate.ARCHIVE_KEEP_DAYS
+PAUSE_NAME = drivestate.PAUSE_NAME
+DAY_NAME = drivestate.DAY_NAME
+JournalError = drivestate.JournalError
+drive_dir = drivestate.drive_dir
+journal_path = drivestate.journal_path
+pause_path = drivestate.pause_path
+day_path = drivestate.day_path
+log_event = drivestate.log_event
+pause_reason = drivestate.pause_reason
+read_day_count = drivestate.read_day_count
+write_day_count = drivestate.write_day_count
+drive_status = drivestate.drive_status
+TIMER_NAME = drivestate.TIMER_NAME
+SERVICE_NAME = drivestate.SERVICE_NAME
+TIMER_TIMEOUT_S = drivestate.TIMER_TIMEOUT_S
+timer_state = drivestate.timer_state
+_day_string = drivestate._day_string
+production_repo_maps = repomaps.production_repo_maps
+is_project_maps = repomaps.is_project_maps
+tracker_key = repomaps.tracker_key
+project_tracker_key = repomaps.project_tracker_key
+_is_project_maps = repomaps.is_project_maps
+_tracker_key = repomaps.tracker_key
+_project_tracker_key = repomaps.project_tracker_key
 
 settings.register(
     "drive.agent_host",
@@ -157,9 +187,6 @@ settings.register(
     "due date, then version title, unmilestoned and closed-milestone "
     "last) instead of by priority alone",
 )
-
-#: The lock file inside the state dir.
-LOCK_NAME = "drive.lock"
 
 #: The agent id prefix the loop mints. Claim routing trusts only this
 #: prefix to tell a managed holder (an id this loop minted) from a
@@ -936,18 +963,6 @@ def gate(
     )
 
 
-class LockHeld(Exception):
-    """Another pass holds the drive lock (exit 2)."""
-
-    exit_code = 2
-
-
-class LockError(Exception):
-    """The lock could not be set up: bad directory or file (exit 4)."""
-
-    exit_code = 4
-
-
 class ForeignRepoError(Exception):
     """A gated candidate names a repo its project does not drive (exit 4)."""
 
@@ -964,152 +979,6 @@ class Candidate:
     kind: str
     verdict: str
     reason: str
-
-
-def lock_path():
-    """The single-instance lock file: inside the state dir.
-
-    The only path join for it (AGENTS.md, "One fact, one place").
-    """
-    return os.path.join(paths.state_dir(), LOCK_NAME)
-
-
-#: Safety and observability state. The journal lives in its own
-#: directory; the pause file and the day counter sit beside the lock in
-#: the state dir, each resolved here and nowhere else.
-DRIVE_DIRNAME = "drive"
-JOURNAL_NAME = "journal.jsonl"
-JOURNAL_ARCHIVE_PREFIX = "journal-"
-JOURNAL_MAX = 500
-ARCHIVE_KEEP_DAYS = 14
-PAUSE_NAME = "drive.pause"
-DAY_NAME = "drive.starts.json"
-
-
-class JournalError(Exception):
-    """Drive safety state is missing or unreadable (exit 4 at the loop)."""
-
-
-def drive_dir():
-    """The drive journal directory: inside the state dir."""
-    return os.path.join(paths.state_dir(), DRIVE_DIRNAME)
-
-
-def journal_path(base=None):
-    """The live drive journal file, under `base` or the drive dir."""
-    return os.path.join(base if base is not None else drive_dir(), JOURNAL_NAME)
-
-
-def pause_path():
-    """The pause file: inside the state dir."""
-    return os.path.join(paths.state_dir(), PAUSE_NAME)
-
-
-def day_path():
-    """The day counter file: inside the state dir."""
-    return os.path.join(paths.state_dir(), DAY_NAME)
-
-
-def _day_string(now):
-    """The UTC calendar date of `now`, the day counter's key."""
-    return datetime.datetime.fromtimestamp(now, datetime.timezone.utc).date().isoformat()
-
-
-def _archive_stamp(entry_at, today):
-    """The archive date for one journal line: its own date, else today."""
-    if isinstance(entry_at, bool):
-        return today
-    if isinstance(entry_at, (int, float)):
-        try:
-            return (
-                datetime.datetime.fromtimestamp(entry_at, datetime.timezone.utc).date().isoformat()
-            )
-        except (OverflowError, OSError, ValueError):
-            return today
-    return today
-
-
-def _rotate_journal(live, directory, today):
-    """Rotation inside the append: past the max, oldest move to archives.
-
-    Archives are `journal-YYYY-MM-DD.jsonl` by entry date; archives older
-    than two weeks are deleted. Unparseable lines keep today's date, so
-    rotation never drops what it cannot read.
-    """
-    pruned: list[str] = []
-    if len(live) <= JOURNAL_MAX:
-        return live, pruned
-    rest = live[: len(live) - JOURNAL_MAX]
-    kept = live[len(live) - JOURNAL_MAX :]
-    by_date: dict[str, list[str]] = {}
-    for line in rest:
-        try:
-            entry = json.loads(line)
-        except ValueError:
-            entry = None
-        stamp = _archive_stamp(entry.get("at"), today) if isinstance(entry, dict) else today
-        by_date.setdefault(stamp, []).append(line)
-    for stamp, rows in sorted(by_date.items()):
-        path = os.path.join(directory, f"{JOURNAL_ARCHIVE_PREFIX}{stamp}.jsonl")
-        with open(path, "a", encoding="utf-8") as handle:
-            for row in rows:
-                handle.write(row + "\n")
-        pruned.append(os.path.basename(path))
-    try:
-        names = os.listdir(directory)
-    except OSError:
-        names = []
-    for name in names:
-        if not (name.startswith(JOURNAL_ARCHIVE_PREFIX) and name.endswith(".jsonl")):
-            continue
-        stamp = name[len(JOURNAL_ARCHIVE_PREFIX) : -len(".jsonl")]
-        try:
-            file_day = datetime.date.fromisoformat(stamp)
-        except ValueError:
-            continue
-        if (datetime.date.fromisoformat(today) - file_day).days > ARCHIVE_KEEP_DAYS:
-            try:
-                os.remove(os.path.join(directory, name))
-            except OSError:
-                continue
-            pruned.append(name)
-    return kept, pruned
-
-
-def log_event(path, event):
-    """Append one JSON object line to the drive journal, rotating as needed."""
-    directory = os.path.dirname(path)
-    if directory:
-        os.makedirs(directory, exist_ok=True)
-    try:
-        with open(path, encoding="utf-8") as handle:
-            live = [line for line in handle.read().splitlines() if line.strip()]
-    except FileNotFoundError:
-        live = []
-    today = _archive_stamp(event.get("at"), _day_string(time.time()))
-    live.append(json.dumps(event, sort_keys=True))
-    live, _ = _rotate_journal(live, directory or ".", today)
-    paths.atomic_write_text(path, "".join(line + "\n" for line in live))
-
-
-def pause_reason(path, freeze_path=None):
-    """The effective pause reason: the pause file, else the freeze, else None.
-
-    One resolver for every reader: the dispatch pass, the snapshot and
-    the dashboard all ask here, so a freeze holds the same pause with
-    no second flag. The operator pause wins when both stand.
-    """
-    try:
-        with open(path, encoding="utf-8") as handle:
-            text = handle.read()
-    except FileNotFoundError:
-        pass
-    else:
-        first = text.splitlines()[0].strip() if text.splitlines() else ""
-        return first if first else "paused by operator"
-    if freeze_path is not None:
-        return freeze.active_reason(freeze_path)
-    return None
 
 
 def _freeze_item_state(tracker_factory):
@@ -1144,228 +1013,55 @@ def _release_freeze(freeze_path, pause_path, tracker_factory, out):
     return True
 
 
-def read_day_count(path, today):
-    """Starts already launched on `today`: 0 when absent or a prior date."""
-    try:
-        with open(path, encoding="utf-8") as handle:
-            data = json.load(handle)
-    except FileNotFoundError:
-        return 0
-    except (OSError, ValueError) as err:
-        raise JournalError(f"day counter {path} is unreadable: {err}") from None
-    if not isinstance(data, dict) or data.get("date") != today:
-        return 0
-    starts = data.get("starts")
-    if isinstance(starts, bool) or not isinstance(starts, int) or starts < 0:
-        raise JournalError(f"day counter {path} is corrupt")
-    return starts
+#: How long the installed timer waits after one pass ends before it
+#: starts the next: the default `drive.period`, baked into the unit at
+#: install time. Changing the setting takes a reinstall; a hand-edited
+#: unit keeps working until one overwrites it.
+TIMER_GAP = "5min"
 
-
-def write_day_count(path, today, count):
-    """Record `count` starts launched on `today`, atomically."""
-    directory = os.path.dirname(path)
-    if directory:
-        os.makedirs(directory, exist_ok=True)
-    payload = json.dumps({"date": today, "starts": count}, sort_keys=True) + "\n"
-    paths.atomic_write_text(path, payload)
-
-
-def check_lock(path):
-    """Whether another pass holds the drive lock now: read-only.
-
-    A missing lock file means no holder. Only contention reads held;
-    any other lock failure raises.
-    """
-    try:
-        fd = os.open(path, os.O_RDONLY)
-    except FileNotFoundError:
-        return False
-    try:
-        try:
-            _flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as err:
-            if err.errno in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES):
-                return True
-            raise
-    finally:
-        os.close(fd)
-    return False
-
-
-def drive_status(
-    *, now, max_starts, journal_path, pause_path, freeze_path=None, day_path, lock_path
-):
-    """The `snapshot` drive section from host state (pure reads).
-
-    Raises JournalError when the journal is missing or corrupt, so the
-    section reports a section error instead of crashing. A missing day
-    counter reads as zero starts; a corrupt one raises too. A corrupt
-    freeze file never raises here: the section reports it as an
-    unreadable freeze holding the pause, so the dashboard names it.
-    """
-    try:
-        with open(journal_path, encoding="utf-8") as handle:
-            raw = handle.read().splitlines()
-    except FileNotFoundError:
-        raise JournalError(f"no drive passes recorded yet ({journal_path})") from None
-    entries = []
-    for lineno, line in enumerate(raw, 1):
-        if not line.strip():
-            continue
-        try:
-            data = json.loads(line)
-        except ValueError:
-            raise JournalError(f"drive journal {journal_path} line {lineno} is not JSON") from None
-        if (
-            not isinstance(data, dict)
-            or not isinstance(data.get("event"), str)
-            or isinstance(data.get("at"), bool)
-            or not isinstance(data.get("at"), (int, float))
-        ):
-            raise JournalError(
-                f"drive journal {journal_path} line {lineno} is not a drive entry"
-            ) from None
-        if data["event"] == "pass_end":
-            exit_code = data.get("exit")
-            if isinstance(exit_code, bool) or not isinstance(exit_code, int):
-                raise JournalError(
-                    f"drive journal {journal_path} line {lineno} pass_end has no exit"
-                ) from None
-        entries.append(data)
-    starts = [index for index, item in enumerate(entries) if item["event"] == "pass_start"]
-    if not starts:
-        raise JournalError(f"drive journal {journal_path} records no pass")
-    tail = entries[starts[-1] :]
-    ends = [item for item in tail if item["event"] == "pass_end"]
-    end = ends[-1] if ends else None
-    skipped: dict[str, int] = {}
-    waits: list[dict[str, str]] = []
-    for item in tail:
-        if item["event"] == "skip":
-            code = item.get("code") or "skip"
-            skipped[str(code)] = skipped.get(str(code), 0) + 1
-            # One named wait per skipped ticket, in journal order: the
-            # plan band names the ticket and the reason instead of a
-            # bare count. Entries keep the journal's own words; the
-            # dashboard strips the ticket prefix when it renders.
-            waits.append(
-                {
-                    "ticket": item.get("ticket"),
-                    "code": str(code),
-                    "reason": item.get("reason"),
-                }
-            )
-    today = _day_string(now)
-    used = read_day_count(day_path, today)
-    frozen = False
-    freeze_until: list = []
-    freeze_error = None
-    try:
-        reason = pause_reason(pause_path, freeze_path)
-        if freeze_path is not None:
-            record = freeze.read_freeze(freeze_path)
-            if record is not None:
-                frozen = True
-                freeze_until = list(record["until"])
-    except freeze.FreezeError as err:
-        frozen = True
-        freeze_error = str(err)
-        try:
-            reason = pause_reason(pause_path)
-        except OSError:
-            reason = None
-        if reason is None:
-            reason = f"freeze unreadable: {err}"
-    return {
-        "last_pass_at": tail[0]["at"],
-        "last_exit": end["exit"] if end is not None else None,
-        "lock_held": check_lock(lock_path),
-        "paused": reason is not None,
-        "pause_reason": reason,
-        "pause_file": PAUSE_NAME,
-        "frozen": frozen,
-        "freeze_until": freeze_until,
-        "freeze_file": freeze.FREEZE_NAME,
-        "freeze_error": freeze_error,
-        "starts_today": used,
-        "starts_remaining": max(0, max_starts - used),
-        "max_starts_per_day": max_starts,
-        "started": sum(1 for item in tail if item["event"] == "start"),
-        "skipped_by_reason": skipped,
-        "waits": waits,
-        "released": sum(1 for item in tail if item["event"] == "release"),
-        "gave_up": sum(1 for item in tail if item["event"] == "give_up"),
-    }
-
-
-#: The flock seam: production locks with fcntl, tests assign a fake.
-_flock: Callable[[int, int], None] = fcntl.flock
-
-
-@contextlib.contextmanager
-def drive_lock(path):
-    """Hold a non-blocking exclusive flock on `path` for the pass.
-
-    Creates the lock file when missing. Raises `LockHeld` only for
-    lock contention (`EWOULDBLOCK`, `EAGAIN`, `EACCES`); setup, open
-    and other lock failures raise `LockError`. The lock releases when
-    the context exits.
-    """
-    parent = os.path.dirname(path)
-    if parent:
-        try:
-            os.makedirs(parent, exist_ok=True)
-        except OSError as err:
-            raise LockError(f"cannot set up the drive lock: {err}")
-    try:
-        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
-    except OSError as err:
-        raise LockError(f"cannot open the drive lock {path}: {err}")
-    try:
-        _flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError as err:
-        os.close(fd)
-        if err.errno in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES):
-            raise LockHeld(f"another drive pass is already running (lock {path})")
-        raise LockError(f"cannot lock {path}: {err}")
-    try:
-        yield
-    finally:
-        os.close(fd)
-
-
-#: The user timer that repeats the dispatch pass, and the service it
-#: starts. One fact, one place: the doctor names the same timer, and the
-#: install step writes these exact file names.
-TIMER_NAME = "korapy-drive.timer"
-SERVICE_NAME = "korapy-drive.service"
-
-#: How often the installed timer wakes a pass: the default `drive.period`,
-#: baked into the unit at install time. Changing the setting takes a
-#: reinstall; a hand-edited unit keeps working until one overwrites it.
-TIMER_ON_CALENDAR = "*:0/5"
+#: One systemd timespan token: a number with an optional unit, the
+#: grammar `OnUnitInactiveSec=` parses. A bare number reads as seconds.
+_TIMESPAN_TOKEN = re.compile(
+    r"\d+(?:\.\d+)?"
+    r"(?:us|usec|µs|ms|msec|s|sec|secs|second|seconds"
+    r"|m|min|mins|minute|minutes"
+    r"|h|hr|hrs|hour|hours|d|day|days|w|week|weeks"
+    r"|M|month|months|y|year|years)?"
+)
 
 
 def _nonblank_period(value):
-    """One timer cadence's shape, for the settings layer: a non-blank string.
+    """One timer gap's shape, for the settings layer: a non-blank string.
 
     The settings layer names the file and key around this rule. The
-    value renders verbatim into the installed `OnCalendar=` line, so a
-    blank cadence would install a timer that never wakes, and a control
-    character would bake a malformed unit that fails only later at
-    daemon-reload: both fail here, exit 4, before anything is written.
+    value renders verbatim into the installed `OnUnitInactiveSec=`
+    line, so a blank gap would install a timer that never wakes, and a
+    control character would bake a malformed unit that fails only later
+    at daemon-reload: both fail here, exit 4, before anything is
+    written. Every whitespace-separated token must be a systemd
+    timespan (a number with an optional unit like `5min`), so a typo
+    such as `5 bananas` or `-5min` fails here too instead of at
+    daemon-reload.
     """
     if not isinstance(value, str) or not value.strip():
-        raise ValueError(f"must be a non-blank OnCalendar cadence, not {value!r}")
+        raise ValueError(f"must be a non-blank timer gap, not {value!r}")
     if any(_is_control_or_separator(ch) for ch in value):
+        raise ValueError(f"must be a non-blank timer gap without control characters, not {value!r}")
+    if any(ch in value for ch in "*?:/,") or not any(ch.isdigit() for ch in value):
         raise ValueError(
-            f"must be a non-blank OnCalendar cadence without control characters, not {value!r}"
+            f"must be a systemd timespan gap like '5min', not {value!r} "
+            "(OnCalendar cadences such as '*:0/5' are no longer accepted)"
+        )
+    if any(_TIMESPAN_TOKEN.fullmatch(token) is None for token in value.split()):
+        raise ValueError(
+            f"must be a systemd timespan gap like '5min', not {value!r} "
+            "(OnCalendar cadences such as '*:0/5' are no longer accepted)"
         )
     return value
 
 
 def _is_control_or_separator(char):
-    """Whether `char` could break the single `OnCalendar=` line it renders into.
+    """Whether `char` could break the single `OnUnitInactiveSec=` line it renders into.
 
     Every Unicode control or format character (category C) is refused,
     and so are the line and paragraph separators (U+2028 is Zl, not C,
@@ -1379,8 +1075,8 @@ def _is_control_or_separator(char):
 settings.register(
     "drive.period",
     str,
-    TIMER_ON_CALENDAR,
-    "systemd OnCalendar cadence at which the installed timer wakes a pass",
+    TIMER_GAP,
+    "systemd timespan the installed timer waits after one pass ends before it starts the next",
     check=_nonblank_period,
 )
 
@@ -1389,9 +1085,7 @@ settings.register(
 #: installed unit, never this default.
 TIMER_KORAPY_BIN = "%h/.local/bin/korapy"
 
-#: Timeout for the read-only `systemctl is-enabled` query and for the
-#: install step's `daemon-reload` and `enable` calls.
-TIMER_TIMEOUT_S = 30
+SERVICE_TIMEOUT_START_SEC = drivestate.SERVICE_TIMEOUT_START_SEC
 
 
 class TimerError(ValueError):
@@ -1405,7 +1099,8 @@ def service_text(korapy_bin=TIMER_KORAPY_BIN) -> str:
 
     `korapy_bin` is the binary the unit starts; the default is the
     `make install` location. The pass itself never installs or enables
-    anything: only the explicit `install-timer` step writes units.
+    anything: only the explicit `install-timer` step writes units. The
+    start timeout kills a hung pass instead of freezing dispatch.
     """
     return (
         "[Unit]\n"
@@ -1414,16 +1109,19 @@ def service_text(korapy_bin=TIMER_KORAPY_BIN) -> str:
         "[Service]\n"
         "Type=oneshot\n"
         f"ExecStart={korapy_bin} drive\n"
+        f"TimeoutStartSec={SERVICE_TIMEOUT_START_SEC}\n"
     )
 
 
 def timer_text(period=None) -> str:
-    """The shipped timer unit: wake the pass, catching up one missed tick. Pure.
+    """The shipped timer unit: start a pass once the gap after the last one ends. Pure.
 
-    `period` is the `OnCalendar=` cadence; None renders the shipped
-    default. A blank period, or one with control characters, raises
-    `TimerError` (exit 4): the seam fails closed no matter which caller
-    passes it.
+    `period` is the `OnUnitInactiveSec=` gap; None renders the shipped
+    default. A blank period, one with control characters, or an old
+    `OnCalendar` cadence raises `TimerError` (exit 4): the seam fails
+    closed no matter which caller passes it. There is no catch-up: a
+    pass that outlasts the gap delays the next one instead of stacking
+    behind it.
     """
     if period is not None:
         try:
@@ -1435,8 +1133,7 @@ def timer_text(period=None) -> str:
         "Description=run the korapy dispatch pass on its schedule\n"
         "\n"
         "[Timer]\n"
-        f"OnCalendar={TIMER_ON_CALENDAR if period is None else period}\n"
-        "Persistent=true\n"
+        f"OnUnitInactiveSec={TIMER_GAP if period is None else period}\n"
         "\n"
         "[Install]\n"
         "WantedBy=timers.target\n"
@@ -1458,55 +1155,6 @@ def unit_paths(env=None) -> tuple:
     """(service path, timer path) the install step writes. Pure."""
     directory = timer_dir(env)
     return os.path.join(directory, SERVICE_NAME), os.path.join(directory, TIMER_NAME)
-
-
-def timer_state(run=units.default_run) -> str:
-    """Whether the user timer is enabled: one of "enabled", "disabled",
-    "masked" or "missing". Pure over the `run` seam.
-
-    The enabled words read as "enabled" and the masked words as
-    "masked"; "disabled", "static", "indirect", "generated" and
-    "transient" read as "disabled"; the known not-installed answers
-    read as "missing". A manager that cannot be asked raises
-    `units.Unreachable` (exit 3): a missing `systemctl`, a dead bus,
-    or an answered state outside those known words, success or not.
-    An unknown answer is never guessed at.
-    """
-    import subprocess
-
-    try:
-        proc = run(["systemctl", "--user", "is-enabled", TIMER_NAME], timeout=TIMER_TIMEOUT_S)
-    except (OSError, subprocess.SubprocessError) as err:
-        raise units.Unreachable(f"cannot ask whether {TIMER_NAME} is enabled: {err}") from err
-    if proc.returncode == 127:
-        detail = (proc.stderr or "").strip() or "systemctl not found (exit 127)"
-        raise units.Unreachable(f"cannot ask whether {TIMER_NAME} is enabled: {detail}")
-    out = ((proc.stdout or "").strip().split() or [""])[0]
-    err_text = (proc.stderr or "").strip()
-    if proc.returncode == 0 and out in ("enabled", "enabled-runtime"):
-        return "enabled"
-    low = f"{out} {err_text}".lower()
-    if "failed to connect to bus" in low or "no medium found" in low:
-        raise units.Unreachable(f"cannot ask whether {TIMER_NAME} is enabled: {err_text or out}")
-    if out in ("masked", "masked-runtime"):
-        return "masked"
-    if out in (
-        "disabled",
-        "static",
-        "indirect",
-        "generated",
-        "transient",
-    ):
-        return "disabled"
-    if (
-        "failed to get unit file state" in low
-        or "could not be found" in low
-        or "no such file" in low
-    ):
-        return "missing"
-    raise units.Unreachable(
-        f"cannot read the {TIMER_NAME} state: {(err_text or out or proc.returncode)}"
-    )
 
 
 def _timer_systemctl(args, run):
@@ -1541,10 +1189,11 @@ def install_timer(
     `enable --now` the timer. Returns the (service, timer) paths. Only
     this function writes or enables units: passes never call it, and the
     CLI reaches it only through `korapy drive install-timer`. `period`
-    is the `OnCalendar=` cadence baked into the timer unit (None keeps
-    the shipped default); the install-timer step resolves it from the
-    `drive.period` setting. A blank period raises `TimerError` before
-    anything is written.
+    is the `OnUnitInactiveSec=` gap baked into the timer unit (None
+    keeps the shipped default); the install-timer step resolves it from
+    the `drive.period` setting. A blank, control-character, or
+    calendar-shaped period raises `TimerError` before anything is
+    written.
     """
     timer = timer_text(period)
     directory = timer_dir(env)
@@ -1578,7 +1227,7 @@ def _default_live(registered, *, mapping=None, git=None):
     """
     mapping = _resolved_maps(registered, mapping, syncli._git if git is None else git)
     return {
-        (project, *_project_tracker_key(project, (repo, number), mapping))
+        (project, *project_tracker_key(project, (repo, number), mapping))
         for project, repo, number in launch.admission_state(
             registered, units.list_units, registry.config(), ""
         )
@@ -2290,13 +1939,26 @@ def pulls_check_needed(row, *, hold_label) -> bool:
     return is_managed_agent(holder)
 
 
-def merged_since_for(repo, numbers, claims_by_key) -> float | None:
+#: How far back the merged-pull listing ever pages, in days. The
+#: oldest live claim bounds the listing, but a claim older than this
+#: would page through history every pass: the cutoff reads as the
+#: claim start capped at this horizon behind the pass's ``now``.
+MERGED_SINCE_HORIZON_DAYS = 30
+
+
+def merged_since_for(repo, numbers, claims_by_key, *, now: float | None) -> float | None:
     """The oldest live claim start behind these tickets, else None. Pure.
 
     Only claimed tickets bound the closed-pull listing: a merge older
     than every live claim predates them all, so the merged-pull scope
     could never fire on it. A repo with no live claim lists no closed
-    pull requests and costs no extra call.
+    pull requests and costs no extra call. The cutoff never reaches
+    past the horizon behind the pass: history older than that costs
+    pages every pass without changing a verdict. ``now`` has no
+    default: every caller passes the pass time, or an explicit None
+    when no ticket carries a live claim. A missing pass time behind
+    live claims raises ``TypeError`` instead of paging history without
+    a bound.
     """
     starts = []
     for number in numbers:
@@ -2305,10 +1967,15 @@ def merged_since_for(repo, numbers, claims_by_key) -> float | None:
         claimed_at = claims_by_key.get((repo, number))
         if isinstance(claimed_at, (int, float)) and not isinstance(claimed_at, bool):
             starts.append(claimed_at)
-    return min(starts) if starts else None
+    if not starts:
+        return None
+    if now is None:
+        raise TypeError("merged_since_for needs the pass time: no bound without now")
+    oldest = min(starts)
+    return max(oldest, now - MERGED_SINCE_HORIZON_DAYS * 86400)
 
 
-def linked_pulls_map(keys, index_for, *, max_calls, errors=None, claims_by_key=None):
+def linked_pulls_map(keys, index_for, *, max_calls, errors=None, claims_by_key=None, now=None):
     """{(repo, number): linked pulls} for these tickets, one listing per repo.
 
     The pass's one linked-pull source: the row builders (eligibility
@@ -2316,7 +1983,8 @@ def linked_pulls_map(keys, index_for, *, max_calls, errors=None, claims_by_key=N
     the same pulls with no second lookup. Each repo lists its open
     pull requests plus its merged pull requests updated since the
     oldest live claim behind its tickets (`merged_since_for`, None
-    when nothing is claimed) once, and every ticket looks itself up
+    when nothing is claimed, capped at the horizon behind `now`) once,
+    and every ticket looks itself up
     in that listing; a ticket in no listing reads as carrying no
     pulls. An unreadable repo maps its tickets to None, and readers
     fail those tickets closed; a ticket the listing reads as empty
@@ -2324,7 +1992,10 @@ def linked_pulls_map(keys, index_for, *, max_calls, errors=None, claims_by_key=N
     unreadable ticket is recorded there, so the rows built from the
     map can name the cause. `max_calls` caps the listing calls for the
     pass: repos past the cap map to None with a "pulls lookup
-    limited" cause. Returns (found, calls, limited).
+    limited" cause. `now` may stay omitted only when no ticket
+    carries a live claim; with live claims the pass time is required,
+    and an omitted one fails instead of paging history unbounded.
+    Returns (found, calls, limited).
     """
     by_repo: dict = {}
     for key in dict.fromkeys(keys):
@@ -2345,12 +2016,12 @@ def linked_pulls_map(keys, index_for, *, max_calls, errors=None, claims_by_key=N
             limited = True
             refuse(f"pulls lookup limited at {max_calls} call(s)")
             continue
+        # The cutoff computes outside the listing's try: a missing pass
+        # time fails the map instead of dissolving into one repo's
+        # refusal with a confusing cause.
+        cutoff = merged_since_for(repo, by_repo[repo], claims_by_key, now=now)
         try:
-            by_issue, used, complete = index_for(
-                repo,
-                remaining,
-                merged_since=merged_since_for(repo, by_repo[repo], claims_by_key),
-            )
+            by_issue, used, complete = index_for(repo, remaining, merged_since=cutoff)
         except Exception as exc:
             refuse(str(exc) or type(exc).__name__)
             continue
@@ -2962,6 +2633,7 @@ def _gate_all(
                 max_calls=pulls_max_calls,
                 errors=pull_errors,
                 claims_by_key=claims_by_key,
+                now=now,
             )
             if pulls_limited:
                 unchecked = sum(1 for key in fetch_keys if pulls_by_key.get(key) is None)
@@ -4233,7 +3905,7 @@ def production_finished_for(
         ticket = registry.ticket_of(entry)
         if ticket is None:
             continue
-        key = _project_tracker_key(_entry_project(entry), ticket, mapping)
+        key = project_tracker_key(_entry_project(entry), ticket, mapping)
         at = entry.get("ended_at") or entry.get("last_seen") or 0
         prior = found.get(key)
         if prior is not None and prior[3] >= at:
@@ -4631,45 +4303,6 @@ def give_up(store, claim, tracker, *, observed, restarts, now, out, events=None)
         events.append({"event": "give_up", "at": now, "ticket": ref, "agent": claim.agent})
 
 
-def production_repo_maps(registered, *, git=None, resolved=None):
-    """`{project name: {short [[repo]] name: tracker repo}}` over the roots.
-
-    The one resolver for the tracker repo behind a registry entry's
-    short ticket repo: each root resolves through the shared
-    `syncli.root_short_map`, and each project keeps its own entries,
-    so two projects naming the same short name for different tracker
-    repos never collapse onto the first project's repo.
-    A configuration problem raises SettingsError, so the pass refuses
-    with exit 4 instead of joining against a guess. `resolved` maps
-    each registered root to its already-resolved `{name: (tracker
-    repo, operators)}` entries: with it the pass shares its one
-    resolution instead of resolving again (a root with no entry is a
-    SettingsError, never a silent empty map); with none, the builder
-    resolves its own. The CLI builds it once per pass and threads it
-    into the admission live set, the stuck, finished and orphan
-    builders and `run_pass`, so a `korapy.toml` edit between two of
-    them cannot make two joins disagree, and each repo lacking an
-    explicit `tracker.repo` shells git once per pass. `git` names
-    the origin-lookup seam; None is the real runner. A builder given
-    no map builds its own, which is the seam tests fake.
-    """
-    git = syncli._git if git is None else git
-    maps = {}
-    for project in registered:
-        if resolved is None:
-            shorts = syncli.root_short_map(project.root, git)
-        else:
-            try:
-                entries = resolved[project.root]
-            except KeyError:
-                raise settings.SettingsError(
-                    f"{project.root}: no resolved [[repo]] entries for this root"
-                ) from None
-            shorts = {name: tracker_repo for name, (tracker_repo, _ops) in entries.items()}
-        maps[project.name] = shorts
-    return maps
-
-
 def production_repo_map(registered, *, git=None, resolved=None):
     """`{short [[repo]] name: tracker repo}` across registered roots.
 
@@ -4727,55 +4360,6 @@ def _resolved_maps(registered, mapping, git):
     return production_repo_maps(registered, git=git)
 
 
-def _is_project_maps(mapping) -> bool:
-    """Whether `mapping` is `{project: {short: tracker}}`, not a flat map."""
-    return (
-        isinstance(mapping, Mapping)
-        and bool(mapping)
-        and all(isinstance(value, Mapping) for value in mapping.values())
-    )
-
-
-def _tracker_key(ticket, mapping):
-    """The store key `(tracker repo, number)` for one registry ticket. Pure.
-
-    A ticket the mapping knows takes its tracker repo; an unknown
-    short name keeps itself, so entries from a removed project behave
-    exactly as before (they never match a store row either way). Every
-    registry-to-store join builds its keys through here, never a raw
-    `(ticket, (claim.repo, claim.number))` comparison elsewhere.
-    """
-    repo, number = ticket
-    return (mapping.get(repo, repo), number)
-
-
-def _project_tracker_key(project, ticket, mapping):
-    """The store key for `ticket` under `project`'s own short map. Pure.
-
-    `mapping` is the pass's per-project maps
-    (`production_repo_maps`); a flat `{short: tracker}` map reads as
-    the project-less fallback for callers that have no project. A
-    ticket whose project the maps know takes that project's tracker
-    repo, so two projects naming the same short name never key under
-    each other's repo. A ticket with no project (or an unregistered
-    one) takes the tracker only when every project naming the short
-    agrees on it; an ambiguous short keeps itself, so it never
-    matches a store row under a guessed repo. An unknown short name
-    keeps itself, exactly as in `_tracker_key`.
-    """
-    if _is_project_maps(mapping):
-        if project and project in mapping:
-            return _tracker_key(ticket, mapping[project])
-        repo, _number = ticket
-        trackers = {shorts[repo] for shorts in mapping.values() if repo in shorts}
-        if len(trackers) == 1:
-            return _tracker_key(ticket, {repo: trackers.pop()})
-        return _tracker_key(ticket, {})
-    if isinstance(mapping, Mapping):
-        return _tracker_key(ticket, mapping)
-    return _tracker_key(ticket, dict(mapping or ()))
-
-
 def _entry_project(entry):
     """The project a registry entry's ticket names, or None. Pure."""
     ticket = entry.get("ticket") if isinstance(entry, Mapping) else None
@@ -4791,7 +4375,7 @@ def _local_pairs(mapping):
     short, which a flat map keyed by the short name cannot hold; the
     review-record spelling reads them through `local_repo`.
     """
-    if _is_project_maps(mapping):
+    if is_project_maps(mapping):
         return [
             (short, tracker) for shorts in mapping.values() for short, tracker in shorts.items()
         ]
@@ -4828,7 +4412,7 @@ def production_stuck_inputs(registered, *, now, path=None, git=None, mapping=Non
         states[entry["id"]] = (state, float(last))
         ticket = registry.ticket_of(entry)
         if ticket is not None:
-            tickets[entry["id"]] = _project_tracker_key(_entry_project(entry), ticket, mapping)
+            tickets[entry["id"]] = project_tracker_key(_entry_project(entry), ticket, mapping)
     return states, cfg["stale_s"], tickets
 
 
@@ -5985,7 +5569,7 @@ def production_orphan_inputs(registered, *, now, path=None, git=None, mapping=No
     for project in registered:
         listed = units.list_units(project.unit_prefix, run=units.default_run)
         for ticket in units.live_tickets(project.unit_prefix, listed):
-            live.add(_project_tracker_key(project.name, ticket, mapping))
+            live.add(project_tracker_key(project.name, ticket, mapping))
     return present, live, cfg["gone_s"]
 
 
@@ -6630,7 +6214,7 @@ def _launching_pass(
         if max_starts < 0:
             print("korapy drive: drive.max_starts_per_day must not be negative", file=err)
             return finish(USAGE)
-        day_today = _day_string(now)
+        day_today = drivestate._day_string(now)
         try:
             day_used = read_day_count(day_path, day_today)
         except JournalError as problem:

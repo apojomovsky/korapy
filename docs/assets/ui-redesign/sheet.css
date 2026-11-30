@@ -1,0 +1,56 @@
+/*
+ * Layout of the component sheet (components.html) only. Mockup file:
+ * not copied into src/korapy/web/. It places the same components side
+ * by side in both themes; every component itself comes from
+ * components.css and tokens.css.
+ */
+.sheet {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  min-height: 100vh;
+}
+
+.sheet__col {
+  display: grid;
+  align-content: start;
+  gap: var(--sp-4);
+  padding: var(--sp-8);
+}
+
+.sheet__title {
+  font-size: var(--fs-lg);
+  line-height: var(--lh-lg);
+  font-weight: var(--fw-semibold);
+}
+
+.sheet__h {
+  margin-top: var(--sp-4);
+  padding-bottom: var(--sp-2);
+  border-bottom: 1px solid var(--border);
+  font-size: var(--fs-2xs);
+  line-height: var(--lh-2xs);
+  font-weight: var(--fw-semibold);
+  letter-spacing: var(--tr-caps);
+  text-transform: uppercase;
+  color: var(--text-3);
+}
+
+.sheet__row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-3);
+}
+
+.sheet__tiles {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: var(--sp-2);
+}
+
+.sheet__pad { padding: var(--sp-4) var(--sp-5); }
+
+@media (max-width: 760px) {
+  .sheet { grid-template-columns: minmax(0, 1fr); }
+  .sheet__col { padding: var(--sp-5) var(--sp-4); }
+}

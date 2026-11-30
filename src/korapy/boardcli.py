@@ -259,8 +259,8 @@ def sweep_root(
     ``SetupEntry`` (``ValueError`` names the entry's usage error),
     ``tracker_factory`` builds its board tracker, and ``open_store``
     opens the board store once for the whole run. ``lock`` is the
-    drive-lock seam (``drive.drive_lock``, taking ``lock_path`` from
-    the one resolver ``drive.lock_path``), required for ``--apply``:
+    drive-lock seam (``drivestate.drive_lock``, taking ``lock_path`` from
+    the one resolver ``drivestate.lock_path``), required for ``--apply``:
     the whole apply pass runs under it, so a timer drive pass running
     the board step cannot adopt and write against the same partial
     view; a held lock refuses with exit 2 naming the holder, and a
@@ -289,7 +289,7 @@ def sweep_root(
     if lock is None:
         _err("cannot sweep without the drive lock: refusing unguarded", err)
         return USAGE
-    from korapy import drive
+    from korapy import drivestate
 
     try:
         with lock(lock_path):
@@ -306,10 +306,10 @@ def sweep_root(
                 pulls_max_calls=pulls_max_calls,
                 git=git,
             )
-    except drive.LockHeld as held:
+    except drivestate.LockHeld as held:
         _err(str(held), err)
         return RACE
-    except drive.LockError as problem:
+    except drivestate.LockError as problem:
         _err(str(problem), err)
         return USAGE
 
@@ -410,7 +410,7 @@ def _sweep_body(
 
 
 def cmd_sweep(args: argparse.Namespace) -> int:
-    from korapy import drive
+    from korapy import drivestate
 
     root = settings.find_root(os.getcwd())
     if root is None:
@@ -427,8 +427,8 @@ def cmd_sweep(args: argparse.Namespace) -> int:
         now=time.time(),
         plan=not args.apply,
         git=syncli._git,
-        lock=drive.drive_lock,
-        lock_path=drive.lock_path(),
+        lock=drivestate.drive_lock,
+        lock_path=drivestate.lock_path(),
     )
 
 
