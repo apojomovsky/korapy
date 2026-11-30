@@ -8,6 +8,11 @@ The change lives in worktree {worktree}, on branch {branch}. The project's
 rules are in {project_agents_md}; the overlay below says how this review
 is driven. The project checks its code with {checks.test}.
 
+The full suite already ran at takeoff for this tree: the author's green
+matrix proof covers the identical tree, so read that proof instead of
+rerunning the suite. Rerun only what the proof does not cover (a tree
+the proof predates, or a finding that needs a live reproduction).
+
 ## Overlay
 
 {overlay}
