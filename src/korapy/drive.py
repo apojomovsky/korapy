@@ -1278,6 +1278,7 @@ def drive_status(
             reason = f"freeze unreadable: {err}"
     return {
         "last_pass_at": tail[0]["at"],
+        "last_pass_end_at": end["at"] if end is not None else None,
         "last_exit": end["exit"] if end is not None else None,
         "lock_held": check_lock(lock_path),
         "paused": reason is not None,
@@ -1340,32 +1341,55 @@ def drive_lock(path):
 TIMER_NAME = "korapy-drive.timer"
 SERVICE_NAME = "korapy-drive.service"
 
-#: How often the installed timer wakes a pass: the default `drive.period`,
-#: baked into the unit at install time. Changing the setting takes a
-#: reinstall; a hand-edited unit keeps working until one overwrites it.
-TIMER_ON_CALENDAR = "*:0/5"
+#: How long the installed timer waits after one pass ends before it
+#: starts the next: the default `drive.period`, baked into the unit at
+#: install time. Changing the setting takes a reinstall; a hand-edited
+#: unit keeps working until one overwrites it.
+TIMER_GAP = "5min"
+
+#: One systemd timespan token: a number with an optional unit, the
+#: grammar `OnUnitInactiveSec=` parses. A bare number reads as seconds.
+_TIMESPAN_TOKEN = re.compile(
+    r"\d+(?:\.\d+)?"
+    r"(?:us|usec|µs|ms|msec|s|sec|secs|second|seconds"
+    r"|m|min|mins|minute|minutes"
+    r"|h|hr|hrs|hour|hours|d|day|days|w|week|weeks"
+    r"|M|month|months|y|year|years)?"
+)
 
 
 def _nonblank_period(value):
-    """One timer cadence's shape, for the settings layer: a non-blank string.
+    """One timer gap's shape, for the settings layer: a non-blank string.
 
     The settings layer names the file and key around this rule. The
-    value renders verbatim into the installed `OnCalendar=` line, so a
-    blank cadence would install a timer that never wakes, and a control
-    character would bake a malformed unit that fails only later at
-    daemon-reload: both fail here, exit 4, before anything is written.
+    value renders verbatim into the installed `OnUnitInactiveSec=`
+    line, so a blank gap would install a timer that never wakes, and a
+    control character would bake a malformed unit that fails only later
+    at daemon-reload: both fail here, exit 4, before anything is
+    written. Every whitespace-separated token must be a systemd
+    timespan (a number with an optional unit like `5min`), so a typo
+    such as `5 bananas` or `-5min` fails here too instead of at
+    daemon-reload.
     """
     if not isinstance(value, str) or not value.strip():
-        raise ValueError(f"must be a non-blank OnCalendar cadence, not {value!r}")
+        raise ValueError(f"must be a non-blank timer gap, not {value!r}")
     if any(_is_control_or_separator(ch) for ch in value):
+        raise ValueError(f"must be a non-blank timer gap without control characters, not {value!r}")
+    if any(ch in value for ch in "*?:/,") or not any(ch.isdigit() for ch in value):
         raise ValueError(
-            f"must be a non-blank OnCalendar cadence without control characters, not {value!r}"
+            f"must be a systemd timespan gap like '5min', not {value!r} "
+            "(OnCalendar cadences such as '*:0/5' are no longer accepted)"
+        )
+    if any(_TIMESPAN_TOKEN.fullmatch(token) is None for token in value.split()):
+        raise ValueError(
+            f"must be a systemd timespan gap like '5min', not {value!r} "
+            "(OnCalendar cadences such as '*:0/5' are no longer accepted)"
         )
     return value
 
 
 def _is_control_or_separator(char):
-    """Whether `char` could break the single `OnCalendar=` line it renders into.
+    """Whether `char` could break the single `OnUnitInactiveSec=` line it renders into.
 
     Every Unicode control or format character (category C) is refused,
     and so are the line and paragraph separators (U+2028 is Zl, not C,
@@ -1379,8 +1403,8 @@ def _is_control_or_separator(char):
 settings.register(
     "drive.period",
     str,
-    TIMER_ON_CALENDAR,
-    "systemd OnCalendar cadence at which the installed timer wakes a pass",
+    TIMER_GAP,
+    "systemd timespan the installed timer waits after one pass ends before it starts the next",
     check=_nonblank_period,
 )
 
@@ -1392,6 +1416,12 @@ TIMER_KORAPY_BIN = "%h/.local/bin/korapy"
 #: Timeout for the read-only `systemctl is-enabled` query and for the
 #: install step's `daemon-reload` and `enable` calls.
 TIMER_TIMEOUT_S = 30
+
+#: How long the manager waits for the pass to start before killing it:
+#: three times the shipped gap, so a hung seam surfaces instead of
+#: freezing dispatch silently. The doctor names the same bound for its
+#: stale-pass row.
+SERVICE_TIMEOUT_START_SEC = 900
 
 
 class TimerError(ValueError):
@@ -1405,7 +1435,8 @@ def service_text(korapy_bin=TIMER_KORAPY_BIN) -> str:
 
     `korapy_bin` is the binary the unit starts; the default is the
     `make install` location. The pass itself never installs or enables
-    anything: only the explicit `install-timer` step writes units.
+    anything: only the explicit `install-timer` step writes units. The
+    start timeout kills a hung pass instead of freezing dispatch.
     """
     return (
         "[Unit]\n"
@@ -1414,16 +1445,19 @@ def service_text(korapy_bin=TIMER_KORAPY_BIN) -> str:
         "[Service]\n"
         "Type=oneshot\n"
         f"ExecStart={korapy_bin} drive\n"
+        f"TimeoutStartSec={SERVICE_TIMEOUT_START_SEC}\n"
     )
 
 
 def timer_text(period=None) -> str:
-    """The shipped timer unit: wake the pass, catching up one missed tick. Pure.
+    """The shipped timer unit: start a pass once the gap after the last one ends. Pure.
 
-    `period` is the `OnCalendar=` cadence; None renders the shipped
-    default. A blank period, or one with control characters, raises
-    `TimerError` (exit 4): the seam fails closed no matter which caller
-    passes it.
+    `period` is the `OnUnitInactiveSec=` gap; None renders the shipped
+    default. A blank period, one with control characters, or an old
+    `OnCalendar` cadence raises `TimerError` (exit 4): the seam fails
+    closed no matter which caller passes it. There is no catch-up: a
+    pass that outlasts the gap delays the next one instead of stacking
+    behind it.
     """
     if period is not None:
         try:
@@ -1435,8 +1469,7 @@ def timer_text(period=None) -> str:
         "Description=run the korapy dispatch pass on its schedule\n"
         "\n"
         "[Timer]\n"
-        f"OnCalendar={TIMER_ON_CALENDAR if period is None else period}\n"
-        "Persistent=true\n"
+        f"OnUnitInactiveSec={TIMER_GAP if period is None else period}\n"
         "\n"
         "[Install]\n"
         "WantedBy=timers.target\n"
@@ -1541,10 +1574,11 @@ def install_timer(
     `enable --now` the timer. Returns the (service, timer) paths. Only
     this function writes or enables units: passes never call it, and the
     CLI reaches it only through `korapy drive install-timer`. `period`
-    is the `OnCalendar=` cadence baked into the timer unit (None keeps
-    the shipped default); the install-timer step resolves it from the
-    `drive.period` setting. A blank period raises `TimerError` before
-    anything is written.
+    is the `OnUnitInactiveSec=` gap baked into the timer unit (None
+    keeps the shipped default); the install-timer step resolves it from
+    the `drive.period` setting. A blank, control-character, or
+    calendar-shaped period raises `TimerError` before anything is
+    written.
     """
     timer = timer_text(period)
     directory = timer_dir(env)
