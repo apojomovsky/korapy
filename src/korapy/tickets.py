@@ -356,7 +356,7 @@ def gather(
     it. Raises the store, settings or record error for the caller to
     file as the section error.
     """
-    from korapy import board, drive, projects, syncli
+    from korapy import board, projects, repomaps, syncli
 
     if store is None:
         if not os.path.exists(board.db_path()):
@@ -376,8 +376,9 @@ def gather(
     if project_by_repo is None:
         registered = projects.load_all()
         project_by_repo = {}
+        maps = repomaps.production_repo_maps(registered)
         for project in registered:
-            for tracker in drive.driven_repos(project):
+            for tracker in maps.get(project.name, {}).values():
                 project_by_repo.setdefault(tracker, project.name)
     if record_lists is None:
         record_lists = {}
