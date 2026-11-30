@@ -450,6 +450,8 @@ class CollectDivergence(unittest.TestCase):
                 return_value=(R.Pressure(load_per_cpu=0.25), []),
             ),
             mock.patch("korapy.snapshot.default_measured", return_value=None),
+            mock.patch("korapy.snapshot.default_board_titles", return_value={}),
+            mock.patch("korapy.snapshot.default_repo_maps", return_value={}),
             mock.patch("shutil.disk_usage", return_value=(1000, 400, 600)),
             mock.patch("time.time", return_value=T0),
             mock.patch("socket.gethostname", return_value=HOST),
