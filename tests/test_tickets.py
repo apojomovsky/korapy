@@ -83,9 +83,20 @@ def pr(number=7, state="open", updated_at=T0, body="Closes #1"):
     )
 
 
-def record(verdict, findings=(), at=T0):
-    """One review record as the builder reads it."""
-    return {"verdict": verdict, "findings": list(findings), "at": at}
+def record(verdict, findings=(), at=T0, reviewer="r1", author="a1"):
+    """One review record as the builder reads it.
+
+    Records always carry their reviewer and author, like
+    `write_record` writes them; a record naming neither never
+    approves, so bare fixtures would read as fixes wanted.
+    """
+    return {
+        "verdict": verdict,
+        "findings": list(findings),
+        "at": at,
+        "reviewer": reviewer,
+        "author": author,
+    }
 
 
 def inputs(**overrides):
@@ -233,6 +244,14 @@ class StageTransitions(unittest.TestCase):
             pulls_by_ticket={(REPO, 1): [{"number": 7, "state": "merged", "updated_at": T0 - 10}]},
         )
         self.assertEqual(row["stage"], "merged")
+
+    def test_unproven_record_always_wants_a_fix(self):
+        row = decide(
+            pulls_by_ticket={(REPO, 1): [{"number": 7, "state": "open", "updated_at": T0 - 30}]},
+            record_lists={(REPO, 1): [record("approve", [], at=T0 - 20, reviewer="", author="")]},
+        )
+        self.assertEqual(row["stage"], "fixing")
+        self.assertEqual(row["round"], 2)
 
     def test_merged_since_reads_the_newest_evidence(self):
         row = decide(
