@@ -323,7 +323,11 @@ eligibility = "korapy.policies:basic"
 It selects open, unheld, unblocked tickets with no linked pull
 merged since the claim start (a ticket whose
 work landed during its claim stays withdrawn, so no new
-round starts on landed work), weighted by board priority. A ticket
+round starts on landed work), weighted by board priority. When
+`board.ready` names a label in the top-level `[board]` table, only
+tickets carrying that label select: `korapy init` writes
+`ready = "ready"` for new projects, while existing projects keep
+dispatching everything until they set it. A ticket
 with an open linked pull stays selected: the gate refuses the fresh
 start on it, routes a finished worker to a reviewer takeover, and
 grades an approving record as merge-ready, so the row stays visible

@@ -5,7 +5,7 @@ import json
 import unittest
 from typing import Any
 
-from korapy import board, hold, settings, tracker
+from korapy import board, hold, tracker
 from korapy.github import gh as ghmod
 from korapy.github import tracker as ghtracker
 
@@ -624,7 +624,6 @@ class BootstrapLabelsTest(unittest.TestCase):
 
     def test_names_agree_with_the_readers(self):
         names = [label.name for label in tracker.BOOTSTRAP_LABELS]
-        self.assertIn(settings.REGISTRY["board.ready"].default, names)
         self.assertIn(hold.HOLD_LABEL, names)
         self.assertIn(tracker.NEEDS_DECISION, names)
         for priority in tracker.PRIORITIES:

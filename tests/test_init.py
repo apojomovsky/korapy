@@ -12,7 +12,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from types import SimpleNamespace
 from unittest import mock
 
-from korapy import cli, detect, init, projects, settings
+from korapy import cli, detect, init, projects, settings, tracker
 from korapy.gitenv import clean_env
 
 
@@ -293,7 +293,6 @@ TAIL = """# Defaults: uncomment to override.
 # board.hold_label = "hold"  # label that holds a ticket for a human
 # board.item_max_age_s = 300  # seconds before a freshness-gated read re-reads a board row live
 # board.poll_pages = 5  # board poll page cap per pass (default: small)
-# board.ready = "ready"  # label that makes an issue eligible
 # board.schema_max_age_s = 3600  # seconds before the board step refreshes the cached board schema
 # board.status_per_pass = 20  # board Status writes per repo per pass (default: 20; 0 or less syncs nothing)
 #
@@ -384,8 +383,8 @@ TAIL = """# Defaults: uncomment to override.
 """
 
 HEAD = """# korapy.toml, written by `korapy init`. Settings that differ
-# from the defaults live in [[repo]]; everything else is
-# commented out below with its default.
+# from the defaults live in [[repo]] (and `[board]`); everything
+# else is commented out below with its default.
 [[repo]]
 name = "%s"
 
@@ -416,17 +415,28 @@ def _with_default_profiles(rendered):
     return rendered.replace("[[repo]]\nname =", DEFAULT_PROFILES + "[[repo]]\nname =", 1)
 
 
-GOLDEN_EMPTY = _with_default_profiles(HEAD % ("empty", "make check")) + TAIL
-GOLDEN_PYUV = _with_default_profiles(HEAD % ("pyuv", "uv run python -m unittest")) + TAIL
-GOLDEN_PYPLAIN = _with_default_profiles(HEAD % ("pyplain", "uv run pytest")) + TAIL
-GOLDEN_NODE = _with_default_profiles(HEAD % ("node", "npm test")) + TAIL
-GOLDEN_RUSTY = _with_default_profiles(HEAD % ("rusty", "cargo test")) + TAIL
-GOLDEN_GOPHER = _with_default_profiles(HEAD % ("gopher", "go test ./...")) + TAIL
-GOLDEN_DOCSY = _with_default_profiles(HEAD % ("docsy", "make test")) + TAIL
+def _with_board_ready(rendered, label="ready"):
+    """`rendered` with init's top-level `[board]` opt-in ahead of the entry."""
+    return rendered.replace(
+        "[[repo]]\nname =", '[board]\nready = "%s"\n\n[[repo]]\nname =' % label, 1
+    )
+
+
+GOLDEN_EMPTY = _with_board_ready(_with_default_profiles(HEAD % ("empty", "make check"))) + TAIL
+GOLDEN_PYUV = (
+    _with_board_ready(_with_default_profiles(HEAD % ("pyuv", "uv run python -m unittest"))) + TAIL
+)
+GOLDEN_PYPLAIN = (
+    _with_board_ready(_with_default_profiles(HEAD % ("pyplain", "uv run pytest"))) + TAIL
+)
+GOLDEN_NODE = _with_board_ready(_with_default_profiles(HEAD % ("node", "npm test"))) + TAIL
+GOLDEN_RUSTY = _with_board_ready(_with_default_profiles(HEAD % ("rusty", "cargo test"))) + TAIL
+GOLDEN_GOPHER = _with_board_ready(_with_default_profiles(HEAD % ("gopher", "go test ./..."))) + TAIL
+GOLDEN_DOCSY = _with_board_ready(_with_default_profiles(HEAD % ("docsy", "make test"))) + TAIL
 
 GOLDEN_FLAGS = """# korapy.toml, written by `korapy init`. Settings that differ
-# from the defaults live in [[repo]]; everything else is
-# commented out below with its default.
+# from the defaults live in [[repo]] (and `[board]`); everything
+# else is commented out below with its default.
 [profile]
 default = "default"
 
@@ -438,14 +448,14 @@ runtime = "muse"
 # [profiles.default.models.default]
 # chain = ["provider-a/model-x", "provider-b/model-y"]
 
+[board]
+ready = "triage"
+
 [[repo]]
 name = "empty"
 
 [repo.agents]
 cap = 3
-
-[repo.board]
-ready = "triage"
 
 [repo.checks]
 test = "make check"
@@ -677,6 +687,7 @@ class GoldenCase(Fixture):
         self.assertEqual(resolved["checks.test"], self.want_test())
         self.assertEqual(resolved["clone.path"], ".")
         self.assertEqual(resolved["clone.default_branch"], "main")
+        self.assertEqual(resolved["board.ready"], "ready")
 
     def want_test(self):
         return self.extra[self.extra.index("--test-cmd") + 1]
@@ -822,6 +833,26 @@ class FlagsCase(Fixture):
         self.assertEqual(resolved.profiles["default"]["runtime"], "muse")
         self.assertEqual(resolved.profile_committed["default"], "default")
 
+    def test_an_explicit_empty_ready_writes_no_label(self):
+        # `--set board.ready=` opts back out: no top-level table, and
+        # the commented default still documents the off state.
+        code, _, _ = self.run_cli("--test-cmd", "make check", "--set", "board.ready=", self.root)
+        self.assertEqual(code, 0)
+        with open(self.target(), encoding="utf-8") as handle:
+            text = handle.read()
+        self.assertNotIn("\n[board]\n", text)
+        self.assertNotIn('ready = "ready"', text)
+        self.assertIn('# board.ready = ""', text)
+        env = {"KORAPY_CONFIG": os.path.join(self.root, "none")}
+        resolved = settings.load(root=self.root, repo=self.name, env=env)
+        self.assertEqual(resolved["board.ready"], "")
+
+    def test_init_ready_matches_the_bootstrapped_label(self):
+        # The opt-in names the label `github setup` bootstraps: two
+        # copies of one fact, asserted to agree.
+        names = [label.name for label in tracker.BOOTSTRAP_LABELS]
+        self.assertIn(init.INIT_READY_LABEL, names)
+
     def test_an_explicit_omp_runtime_writes_its_own_default_table(self):
         code, _, _ = self.run_cli("--test-cmd", "make check", "--runtime", "omp", self.root)
         self.assertEqual(code, 0)
@@ -861,7 +892,14 @@ class FlagsCase(Fixture):
         for key in settings.REGISTRY:
             prefix, leaf = key.split(".", 1)
             with self.subTest(key=key):
-                if key in active:
+                if key == "board.ready":
+                    # init's opt-in lives in the top-level `[board]`
+                    # table, never in the entry or the commented
+                    # defaults (see `init.render`).
+                    self.assertIn("[board]\n", rendered)
+                    self.assertIn("ready = ", rendered)
+                    self.assertNotIn("[repo.board]\n", rendered)
+                elif key in active:
                     self.assertIn(f"[repo.{prefix}]\n", rendered)
                     self.assertIn(f"{leaf} = ", rendered)
                 else:
@@ -1740,6 +1778,39 @@ class BoardTableConvergence(unittest.TestCase):
             )
         with self.assertRaises(init.InitError):
             init._split_toml_change(target, self.inputs())
+
+    def test_split_change_ignores_the_top_level_owned_ready(self):
+        # The opt-in lives top-level, so a stored entry without a
+        # per-entry value converges against inputs carrying it.
+        stored = init.render(self.inputs())
+        target = os.path.join(tempfile.mkdtemp(prefix="korapy-init-"), "korapy.toml")
+        self.addCleanup(shutil.rmtree, os.path.dirname(target), True)
+        with open(target, "w", encoding="utf-8") as handle:
+            handle.write(stored)
+        ready_inputs = init.PlanInputs(
+            name="demo",
+            path=".",
+            default_branch="main",
+            test_command="make test",
+            extra=(("board.ready", "ready"),),
+        )
+        text, noop = init._split_toml_change(target, ready_inputs)
+        self.assertEqual((text, noop), (None, True))
+
+    def test_split_change_refuses_a_per_entry_ready_with_a_move_hint(self):
+        # A stored per-entry value (hand-added, or `--set` before the
+        # cutover) never converges: dispatch reads the project-wide
+        # value, so the re-run refuses instead of keeping it silently.
+        stored = init.render(self.inputs())
+        target = os.path.join(tempfile.mkdtemp(prefix="korapy-init-"), "korapy.toml")
+        self.addCleanup(shutil.rmtree, os.path.dirname(target), True)
+        with open(target, "w", encoding="utf-8") as handle:
+            handle.write(
+                init._insert_board_table(stored, "demo", '[repo.board]\nready = "triage"\n')
+            )
+        with self.assertRaises(init.InitError) as ctx:
+            init._split_toml_change(target, self.inputs())
+        self.assertIn("top-level [board]", str(ctx.exception))
 
 
 if __name__ == "__main__":

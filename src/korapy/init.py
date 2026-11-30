@@ -118,6 +118,13 @@ OPS_DEFAULT = ""
 #: own; this is the runtime the project actually uses.
 DEFAULT_PROFILE_RUNTIME = "muse"
 
+#: The `board.ready` value a plain `init` writes. A fresh project
+#: dispatches only tickets carrying this label, through the `ready`
+#: label `github setup` bootstraps; existing projects keep today's
+#: opt-out behaviour (the setting defaults to empty) unless they set
+#: it. A test asserts this still names the bootstrapped label.
+INIT_READY_LABEL = "ready"
+
 
 class PlanInputs(NamedTuple):
     """Everything `render` needs: detection plus flag overrides."""
@@ -265,6 +272,11 @@ def collect(path, *, git, test_cmd=None, runtime=None, cap=None, sets=(), clone_
         "agents.cap": cap,
     }
     rest.update(overrides)
+    if "board.ready" not in overrides:
+        # Fresh projects opt into dispatch through the bootstrapped
+        # ready label; an explicit `--set board.ready=` (even empty,
+        # which reads as opted out) wins over this default.
+        rest["board.ready"] = INIT_READY_LABEL
     extra = tuple(
         sorted(
             (key, value)
@@ -479,8 +491,15 @@ def _entry_lines(name, active):
 
 
 def _entry_block(name, active):
-    """The `[[repo]]` block text for entry `name` (trailing newline)."""
-    return "\n".join(_entry_lines(name, active)) + "\n"
+    """The `[[repo]]` block text for entry `name` (trailing newline).
+
+    `board.ready` never lands here: `render` owns it at the top level
+    (a per-entry `[repo.board]` table would collide with the mapping
+    table setup appends), so split appends strip it and entries carrying
+    it stay the operator's to move by hand (see `_entry_values_equal`).
+    """
+    stripped = {key: value for key, value in active.items() if key != "board.ready"}
+    return "\n".join(_entry_lines(name, stripped)) + "\n"
 
 
 def _entry_values_equal(entry, name, active):
@@ -488,14 +507,21 @@ def _entry_values_equal(entry, name, active):
 
     Setup's `[repo.board]` mapping table is not init's to judge: its
     keys are excluded from the comparison, so a provisioned entry still
-    converges. Board settings init owns (such as `ready`) still compare.
+    converges. `board.ready` is init's at the top level instead (see
+    `render`), so it is excluded from both sides here: a stored
+    per-entry value (hand-added, or written by `--set` before the
+    cutover) never converges, and the re-run refuses with the diff
+    instead of silently keeping a value dispatch never reads.
     """
     if not isinstance(entry, dict) or entry.get("name") != name:
         return False
     flat = _flatten_entry(entry)
     for key in _canonical_board_table(entry.get("board")):
         flat.pop(f"board.{key}", None)
-    return flat == active
+    if "board.ready" in flat:
+        return False
+    mine = {key: value for key, value in active.items() if key != "board.ready"}
+    return flat == mine
 
 
 def _profiles_block(inputs):
@@ -532,24 +558,40 @@ def _profiles_block(inputs):
 
 def render(inputs):
     """The `korapy.toml` text for `inputs`: the settings that differ
-    from the defaults live in the single `[[repo]]` entry; the top-level
+    from the defaults live in the single `[[repo]]` entry, except
+    `board.ready`, which lives in a top-level `[board]` table (a
+    per-entry `[repo.board]` table would collide with the mapping
+    table `github setup` appends there); the top-level
     `[profiles.default]` table (plus the `[profile]` default selection)
     is always written above it, carrying `--runtime` when one was given;
     every other registered setting is commented out with its default and
     one-line help, grouped by prefix, so the template never goes stale."""
     settings._load_providers()
     active = _active(inputs)
+    ready = active.pop("board.ready", None)
     lines = [
         "# korapy.toml, written by `korapy init`. Settings that differ",
-        "# from the defaults live in [[repo]]; everything else is",
-        "# commented out below with its default.",
+        "# from the defaults live in [[repo]] (and `[board]`); everything",
+        "# else is commented out below with its default.",
     ]
     block = _profiles_block(inputs)
     if block:
         lines.extend(block.strip("\n").splitlines())
         lines.append("")
+    if ready is not None:
+        # The opt-in `init` writes for fresh projects (`collect`
+        # defaults it; an explicit `--set` overrides it here too).
+        # Absent only when the operator explicitly set it empty, which
+        # reads as opted out, so no trace is written.
+        lines.append("[board]")
+        lines.append(f"ready = {_toml(ready)}")
+        lines.append("")
     lines.extend(_entry_lines(inputs.name, active))
-    commented = [key for key in settings.REGISTRY if key not in active]
+    commented = [
+        key
+        for key in settings.REGISTRY
+        if key not in active and (key != "board.ready" or ready is None)
+    ]
     lines.append("# Defaults: uncomment to override.")
     groups = {}
     for key in commented:
@@ -911,6 +953,15 @@ def _split_toml_change(toml_target, inputs):
     matches = [e for e in entries if isinstance(e, dict) and e.get("name") == inputs.name]
     if matches and all(_entry_values_equal(m, inputs.name, active) for m in matches):
         return None, True
+    for match in matches:
+        board = match.get("board")
+        if isinstance(board, dict) and "ready" in board:
+            raise InitError(
+                f"{toml_target} holds [[repo]] {inputs.name!r} with a per-entry "
+                "[repo.board] ready: move it to the top-level [board] table by hand "
+                "(dispatch reads the project-wide value, and a per-entry table "
+                "would collide with the mapping table setup appends there)"
+            )
     if matches:
         old_block = _entry_block(inputs.name, _flatten_entry(matches[0]))
         sys.stdout.write(

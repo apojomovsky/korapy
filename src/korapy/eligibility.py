@@ -30,6 +30,7 @@ blocking only that project.
 
 import importlib
 import importlib.util
+import inspect
 import math
 import os
 import sys
@@ -500,6 +501,29 @@ def _load_file(path: str, *, entry: str, project: str, base: str | None = None) 
     return module, os.path.abspath(path)
 
 
+def _accepts_ready(func: Callable[..., Any]) -> bool:
+    """Whether the policy entry declares a `ready` keyword. Pure.
+
+    Policies keep the `(rows, *, now)` contract: only an entry that
+    declares `ready` (like `korapy.policies:basic`) receives the
+    project's resolved `board.ready` label, so existing custom policies
+    keep working and never see the value. An entry declaring `**kwargs`
+    accepts it the same way. An unsignaturable entry reads as not
+    accepting, so it is called as before.
+    """
+    try:
+        params = inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return False
+    if "ready" in params and params["ready"].kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+        inspect.Parameter.VAR_KEYWORD,
+    ):
+        return True
+    return any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values())
+
+
 @dataclass(frozen=True)
 class LoadedPolicy:
     """One project's policy: the loaded entry plus who named it.
@@ -509,6 +533,8 @@ class LoadedPolicy:
     answer is an EligibilityError naming the project and the entry.
     `source` is the file the entry's module loaded from (None when the
     module reports none), so a shadowed name shows which copy won.
+    `ready` carries the project's resolved `board.ready` label and
+    reaches only entries that declare it; the rest run as before.
     """
 
     project: str
@@ -516,9 +542,14 @@ class LoadedPolicy:
     func: Callable[..., Any] = field(compare=False)
     source: str | None = None
 
-    def eligible(self, rows: Sequence[TicketRow], *, now: float) -> list[StartRequest]:
+    def eligible(
+        self, rows: Sequence[TicketRow], *, now: float, ready: str = ""
+    ) -> list[StartRequest]:
         try:
-            found = self.func(list(rows), now=now)
+            if _accepts_ready(self.func):
+                found = self.func(list(rows), now=now, ready=ready)
+            else:
+                found = self.func(list(rows), now=now)
         except EligibilityError as err:
             raise EligibilityError(
                 f"project {self.project}: eligibility {self.entry!r} failed: {err}"
@@ -627,6 +658,7 @@ def for_project(
     now: float,
     pulls_by_key: Mapping[tuple[str, int], tuple | None] | None = None,
     pulls_errors: Mapping[tuple[str, int], str] | None = None,
+    ready: str = "",
 ) -> Outcome:
     """One project's ordered requests over these store items.
 
@@ -634,10 +666,11 @@ def for_project(
     read through the tracker, so the policy and the gate read the
     same row pulls; with none every row reads empty. `pulls_errors`
     maps (repo, number) to the first error that read reported, so the
-    rows carry the cause with them. Raises EligibilityError (exit 4,
-    naming the project and the entry) when the entry does not load or
-    the answer is invalid. Blocks only this project: the caller moves
-    on to the next one.
+    rows carry the cause with them. `ready` is the project's resolved
+    `board.ready` label, forwarded only to entries that declare it.
+    Raises EligibilityError (exit 4, naming the project and the entry)
+    when the entry does not load or the answer is invalid. Blocks only
+    this project: the caller moves on to the next one.
     """
     if not project.eligibility:
         return Outcome([], no_entry_line(project.name))
@@ -646,6 +679,7 @@ def for_project(
         policy.eligible(
             rows_from_items(items, pulls_by_key=pulls_by_key, pulls_errors=pulls_errors),
             now=now,
+            ready=ready,
         ),
         None,
     )
