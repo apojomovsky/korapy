@@ -57,12 +57,13 @@ DRIVESTATE_NAMES = (
     "timer_state",
 )
 
-#: Every name stage 2 moved into `repomaps`.
+#: Every per-project map name living in `repomaps`, re-exported by `drive`.
 REPOMAPS_NAMES = (
     "production_repo_maps",
     "is_project_maps",
     "tracker_key",
     "project_tracker_key",
+    "area_configs_for",
 )
 
 
