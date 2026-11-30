@@ -259,7 +259,9 @@ The `drive.pulls_max_calls` setting (default in [`configuration.md`](configurati
 per pass: repositories past the cap leave their tickets unreadable, and
 the gate refuses those starts, failing closed like an unreadable
 listing. `--plan` builds rows with `pulls` empty: it never contacts the
-tracker. Which findings reopen work is the gate's call too: it grades
+tracker, and reads the board's recorded Status verdict instead, so a
+card the sync shows in review at last sync still refuses a fresh start
+with no new GitHub calls. Which findings reopen work is the gate's call too: it grades
 the ticket's latest review record against the fix-round threshold, so a
 policy only decides to ask, never whether the asking succeeds
 (section 5).
@@ -387,8 +389,9 @@ Per-candidate gate order, cheapest first:
    A `fix`, `resume`, or takeover `review` on a claimed row reads the same row pulls:
    unreadable pulls refuse it with the cause named, and a hold label
    on a linked pull hold-skips it. `--plan` builds rows with no pulls
-   and skips this check: it never
-   contacts the tracker. The summary line counts the listing calls
+   and reads the board's recorded Status verdict instead: a card the
+   sync shows in review at last sync still refuses the fresh start,
+   with no new GitHub calls. The summary line counts the listing calls
    (`pulls calls`), so a regression is visible at once.
 4. Area lock: one lane per label path. A project opts in with the
    `drive.area_prefix` setting (default in [`configuration.md`](configuration.md)).

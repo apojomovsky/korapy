@@ -84,7 +84,11 @@ class TicketRow:
     ticket, so skips can name the cause; it defaults to empty.
     `claimed_at` is the current claim's start time as epoch seconds,
     None when the ticket is unclaimed or the pass did not read claims;
-    the merged-pull check scopes old merges against it.
+    the merged-pull check scopes old merges against it. `board_review`
+    is whether the board's recorded Status verdict says in review: the
+    card carried an open linked pull at the last sync, so a pulls-less
+    pass (a plan, which never contacts the tracker) still refuses a
+    fresh start on it instead of starting blind; it defaults to False.
     """
 
     repo: str
@@ -99,6 +103,7 @@ class TicketRow:
     pulls: tuple | None = ()
     pulls_error: str = ""
     claimed_at: float | None = None
+    board_review: bool = False
     extra: Mapping[str, object] | None = None
 
     def __post_init__(self) -> None:
@@ -238,6 +243,7 @@ def row_from_item(
     pulls: tuple | None = (),
     pulls_error: str = "",
     claimed_at: float | None = None,
+    board_review: bool = False,
 ) -> TicketRow:
     """The policy view of one board store item. Pure.
 
@@ -247,9 +253,12 @@ def row_from_item(
     the first error that read reported for the ticket, so skips can name
     the cause. `claimed_at` is the current claim's start time, passed
     beside the item because the store keeps claims outside the item;
-    None reads as unclaimed. Board concepts ride along in extra, copied
-    on read so no two rows share one dict; a missing value reads as
-    carrying nothing.
+    None reads as unclaimed. `board_review` is the recorded Status
+    verdict beside the item (the store keeps Status records outside the
+    item too); True reads as an open linked pull at the last sync, so
+    pulls-less rows still refuse a fresh start. Board concepts ride
+    along in extra, copied on read so no two rows share one dict; a
+    missing value reads as carrying nothing.
     """
     return TicketRow(
         repo=item.repo,
@@ -264,6 +273,7 @@ def row_from_item(
         pulls=pulls,
         pulls_error=pulls_error,
         claimed_at=claimed_at,
+        board_review=board_review,
         extra=dict(item.extra) if isinstance(item.extra, dict) else {},
     )
 
@@ -274,6 +284,7 @@ def rows_from_items(
     pulls_by_key: Mapping[tuple[str, int], tuple | None] | None = None,
     pulls_errors: Mapping[tuple[str, int], str] | None = None,
     claims_by_key: Mapping[tuple[str, int], float | None] | None = None,
+    review_by_key: Mapping[tuple[str, int], bool] | None = None,
 ) -> list[TicketRow]:
     """The policy view of every given item, in the given order. Pure.
 
@@ -285,21 +296,32 @@ def rows_from_items(
     first error that read reported, so skips can name the cause; a
     ticket missing from it reads as reporting none. `claims_by_key`
     maps (repo, number) to the current claim's start time; a ticket
-    missing from it reads as unclaimed.
+    missing from it reads as unclaimed. `review_by_key` maps (repo,
+    number) to the recorded board review verdict; a ticket missing
+    from it, or no map at all, reads as no recorded review.
     """
     rows = []
     for item in items:
         pulls: tuple | None = ()
         pulls_error = ""
         claimed_at: float | None = None
+        board_review = False
         if pulls_by_key is not None:
             pulls = pulls_by_key.get((item.repo, item.number), ())
         if pulls_errors is not None:
             pulls_error = pulls_errors.get((item.repo, item.number), "")
         if claims_by_key is not None:
             claimed_at = claims_by_key.get((item.repo, item.number))
+        if review_by_key is not None:
+            board_review = bool(review_by_key.get((item.repo, item.number), False))
         rows.append(
-            row_from_item(item, pulls=pulls, pulls_error=pulls_error, claimed_at=claimed_at)
+            row_from_item(
+                item,
+                pulls=pulls,
+                pulls_error=pulls_error,
+                claimed_at=claimed_at,
+                board_review=board_review,
+            )
         )
     return rows
 
