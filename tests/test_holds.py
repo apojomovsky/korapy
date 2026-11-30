@@ -41,11 +41,16 @@ def holds_view(**overrides):
         "pause_since": None,
         "hold_label": "hold",
         "rows": [],
-        "repo_project": {},
+        "repo_maps": {},
         "project_prefix": {},
     }
     found.update(overrides)
     return found
+
+
+def project_maps(**projects):
+    """Per-project short-to-tracker maps, as `production_repo_maps` returns."""
+    return dict(projects)
 
 
 def row(repo, number, labels=(), agent="", external=False):
@@ -118,13 +123,35 @@ class HoldsTickets(unittest.TestCase):
             drive_view(),
             holds_view(
                 rows=[row("repo-a", 43, labels=["hold"])],
-                repo_project={"repo-a": "proj-a"},
+                repo_maps=project_maps(**{"proj-a": {"repo-a": "repo-a"}}),
             ),
         )
         self.assertEqual(
             got["tickets"],
             [{"ref": "repo-a#43", "project": "proj-a", "by": None, "since": None, "reason": None}],
         )
+
+    def test_short_and_tracker_spellings_join_through_the_maps(self):
+        got = dashboard.holds(
+            drive_view(),
+            holds_view(
+                rows=[row("owner/repo-a", 43, labels=["hold"])],
+                repo_maps=project_maps(**{"proj-a": {"repo-a": "owner/repo-a"}}),
+            ),
+        )
+        self.assertEqual(got["tickets"][0]["project"], "proj-a")
+
+    def test_ambiguous_tracker_reads_a_null_project(self):
+        got = dashboard.holds(
+            drive_view(),
+            holds_view(
+                rows=[row("owner/repo-a", 43, labels=["hold"])],
+                repo_maps=project_maps(
+                    **{"proj-a": {"repo-a": "owner/repo-a"}, "proj-b": {"repo-b": "owner/repo-a"}}
+                ),
+            ),
+        )
+        self.assertEqual(got["tickets"][0]["project"], None)
 
     def test_unheld_rows_stay_unlisted(self):
         got = dashboard.holds(
@@ -147,6 +174,16 @@ class HoldsTickets(unittest.TestCase):
         got = dashboard.holds(
             drive_view(),
             holds_view(rows=[row("repo-x", 7, labels=["hold"])]),
+        )
+        self.assertEqual(got["tickets"][0]["project"], None)
+
+    def test_flat_maps_name_no_project(self):
+        got = dashboard.holds(
+            drive_view(),
+            holds_view(
+                rows=[row("repo-a", 7, labels=["hold"])],
+                repo_maps={"repo-a": "repo-a"},
+            ),
         )
         self.assertEqual(got["tickets"][0]["project"], None)
 
@@ -178,7 +215,7 @@ class HoldsAreaLocks(unittest.TestCase):
             drive_view(),
             holds_view(
                 rows=[row("repo-a", 12, labels=["area:ci"], agent="drive-abc")],
-                repo_project={"repo-a": "proj-a"},
+                repo_maps=project_maps(**{"proj-a": {"repo-a": "repo-a"}}),
                 project_prefix={"proj-a": "area:"},
             ),
         )
@@ -198,12 +235,12 @@ class HoldsAreaLocks(unittest.TestCase):
         )
         self.assertEqual(got["area_locks"], [])
 
-    def test_rows_no_live_agent_names_hold_no_area(self):
+    def test_rows_no_project_drives_hold_no_area(self):
         got = dashboard.holds(
             drive_view(),
             holds_view(
                 rows=[row("repo-x", 12, labels=["area:ci"], agent="drive-abc")],
-                repo_project={},
+                repo_maps={},
                 project_prefix={"proj-a": "area:"},
             ),
         )

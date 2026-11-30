@@ -102,6 +102,23 @@ def project_tracker_key(project, ticket, mapping):
     return tracker_key(ticket, dict(mapping or ()))
 
 
+def tracker_project(repo, maps):
+    """The project driving tracker `repo`, or None. Pure.
+
+    `maps` is the per-project short-to-tracker maps
+    (`production_repo_maps`): the project whose entries name the
+    tracker. Zero or ambiguous claimants read None, never a guess,
+    so a repo shared across projects attributes to no project. A
+    flat map names no project and always reads None.
+    """
+    if not isinstance(repo, str) or not repo:
+        return None
+    if not is_project_maps(maps):
+        return None
+    found = [name for name, shorts in maps.items() if repo in shorts.values()]
+    return found[0] if len(found) == 1 else None
+
+
 def area_configs_for(registered):
     """Per-project (prefix, hold_until_merged, fail_open). Pure lookup.
 

@@ -559,24 +559,24 @@ def holds(drive_view, holds_view=None):
     `drive_view` is the snapshot drive section; `holds_view` is the
     collected holds inputs (`freeze_created`/`pause_since` epoch times,
     the `hold_label`, open board `rows` as plain dicts, and the
-    `repo_project`/`project_prefix` maps), None when uncollected, or
+    `repo_maps`/`project_prefix` maps), None when uncollected, or
     the exception collecting it raised. No subprocess, no network, no
     file reads here; the snapshot layer owns collecting, this module
     owns deriving.
 
     `loop` carries the pause/freeze state with its reason and start;
     `tickets` carries one row per open ticket wearing the hold label
-    (`ref`, `project` when a live registry row names one, else null;
+    (`ref`, `project` through the one resolver
+    `repomaps.tracker_project` over the per-project maps, else null;
     the store records no hold setter, time or note, so `by`, `since`
     and `reason` read null); `area_locks` carries one row per
     claim-held area (`area`, holder `ref`). Only claim-held areas
     list: open-pull holders need a tracker read, so the pass-time
-    lock stays wider than this list. Rows no live agent names (hence
-    no project) contribute no area. A missing source reads `unknown`
-    beside the healthy parts, never an error that would degrade the
-    server.
+    lock stays wider than this list. Rows no project drives
+    contribute no area. A missing source reads `unknown` beside the
+    healthy parts, never an error that would degrade the server.
     """
-    from korapy import eligibility, hold
+    from korapy import eligibility, hold, repomaps
 
     loop = _holds_loop(drive_view, holds_view)
     if not isinstance(holds_view, dict):
@@ -587,9 +587,7 @@ def holds(drive_view, holds_view=None):
     label = holds_view.get("hold_label")
     if not isinstance(label, str):
         return {"loop": loop, "tickets": "unknown", "area_locks": "unknown"}
-    projects = holds_view.get("repo_project")
-    if not isinstance(projects, dict):
-        projects = {}
+    maps = holds_view.get("repo_maps")
     prefixes = holds_view.get("project_prefix")
     if not isinstance(prefixes, dict):
         prefixes = {}
@@ -598,9 +596,7 @@ def holds(drive_view, holds_view=None):
     seen = set()
     for item in rows:
         ref = f"{item['repo']}#{item['number']}"
-        project = projects.get(item["repo"])
-        if not isinstance(project, str):
-            project = None
+        project = repomaps.tracker_project(item["repo"], maps)
         if hold.labels_held(item["labels"], label):
             tickets.append(
                 {"ref": ref, "project": project, "by": None, "since": None, "reason": None}
