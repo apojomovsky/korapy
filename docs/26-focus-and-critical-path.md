@@ -45,23 +45,28 @@ per host, like the loop that reads it).
 
 ## 1. What a focus is
 
-PROPOSED: a focus is one recorded target, resolved in exactly one place.
-The record carries the target (one ticket ref, a set of ticket refs, a
-milestone title, or a short goal sentence), who set it, when, a reason,
-an optional expiry, and a kind: `detour` (time-boxed, the previous plan
-resumes when it lapses) or `scope` (the milestone itself changes, through
-the dialogue in section 4).
+PROPOSED: a focus is one recorded state object with two named slots,
+resolved in exactly one place. Each slot record carries the target (one
+ticket ref, a set of ticket refs, a milestone title, or a short goal
+sentence), who set it, when, a reason, an optional expiry, and a kind:
+`detour` (time-boxed, the previous plan resumes when it lapses) or
+`scope` (the milestone itself changes, through the dialogue in
+section 4). The `primary` slot holds the top priority; the optional
+`secondary` slot holds the short overlap while one goal lands and the
+next spins up (section 6). An empty slot is null, never a second file.
 
-One fact, one place: the record lives in one file in the shared state
-dir, resolved through `paths` beside the wake state file (doc 29
+One fact, one place: the state object lives in one file in the shared
+state dir, resolved through `paths` beside the wake state file (doc 29
 section 1; the file itself is described in section 7), read through one
-`focus.current` resolver. It is not a setting:
-settings are layered per-project configuration, while a focus is runtime
-state with timestamps and an expiry, and it may span projects (section
-6). Writes are atomic (temporary file plus rename, the same rule as the
-onboarding progress file in doc 25 section 4), so two setters converge
-and a half-written file never reads. Setting twice replaces: last write
-wins, and the replaced record stays in the logbook.
+`focus.current` resolver that returns both slots together. It is not a
+setting: settings are layered per-project configuration, while a focus
+is runtime state with timestamps and an expiry, and it may span
+projects (section 6). There is no second record file and no per-slot
+resolver. Writes are atomic (temporary file plus rename, the same rule
+as the onboarding progress file in doc 25 section 4), so two setters
+converge and a half-written file never reads. Setting the same slot
+twice replaces: last write wins per slot, and the replaced record
+stays in the logbook.
 
 A goal sentence does not resolve itself. The triage agent (doc 22
 section 4) maps it to tickets and asks back on the ticket when it
@@ -72,14 +77,17 @@ PROPOSED verb, usable by the maintainer and by a coordinator agent
 through the same verb and the same audit trail:
 
 ```bash
-korapy focus set REPO#N... [--milestone TITLE] [--goal TEXT] [--kind detour|scope] [--expires HOURS] [--reason TEXT]
+korapy focus set REPO#N... [--milestone TITLE] [--goal TEXT] [--kind detour|scope] [--expires HOURS] [--reason TEXT] [--slot primary|secondary]
 korapy focus show [--json]
-korapy focus clear [--reason TEXT]
+korapy focus clear [--slot primary|secondary|all] [--reason TEXT]
 ```
 
-`set` with no kind asks the scope-or-detour question first (section 4)
-and records the answer; an explicit kind still records the choice. Every
-set and clear lands one logbook line with who, when, what and why.
+`set` defaults to `--slot primary`; setting the secondary slot while a
+primary is active leaves the primary untouched. `clear` defaults to
+`--slot all`. `set` with no kind asks the scope-or-detour question
+first (section 4) and records the answer; an explicit kind still
+records the choice. Every set and clear lands one logbook line with
+who, when, what and why.
 
 ## 2. The critical path
 
@@ -127,21 +135,27 @@ treated as still blocking and named (`focus-unknown`): the ticket keeps
 its normal order and `drive --plan` says why. An unknown edge never
 promotes a ticket, for the same reason an unreadable listing never
 starts one (doc 04 section 3). The same holds for a ticket whose own
-edge set is unknown: a stored row with no positively synced edge set
-(the pass never recorded that ticket's blockers, so falsy `blocked_by`
-cannot prove it has none) is named `focus-unknown`, kept at normal
-order, and never counted startable or promoted. Only a positively
-synced empty edge set counts as unblocked.
+edge set is unknown: only a row whose stored `extra` carries a truthy
+`blocked_by_seen` marker counts as positively synced, and only a
+positively synced empty edge set counts as unblocked. A row without
+that marker (its blockers were never recorded this pass, so falsy
+`blocked_by` cannot prove it has none) is named `focus-unknown`, kept
+at normal order, and never counted startable or promoted. Both listing
+adapters write the marker on every listing: the tracker `_listing`
+beside `blocked_by`, and the board `_extra` beside `blocked_by`
+(section 7, T2), including the empty list and the raw-text cases.
 
 ## 3. What the scheduler does with it
 
 PROPOSED: the pass post-sorts focus tickets inside `drive.order`, the
 same shape as the `milestone_first_for` post-sort: required kinds first
 (`resume`, `fix`, reviewer takeovers on in-flight work are never
-starved by new starts), then startable critical-path tickets (longest
-remaining chain first, then today's section-3 order), then every other
-candidate in today's order. `drive --plan` names the focus rank and the
-reason on every row it reorders (`focus`, `focus-cycle`,
+starved by new starts), then startable primary-path tickets (longest
+remaining chain first, then today's section-3 order), then startable
+secondary-path tickets in the same order, then every other candidate in
+today's order. `drive --plan` names the focus rank and the reason on
+every row it reorders (`focus` for the primary path,
+`focus-secondary` for the secondary path, `focus-cycle`,
 `focus-unknown`), so the reorder is inspectable before anything starts.
 
 Startable critical-path tickets may take as many agent slots as exist,
@@ -243,29 +257,37 @@ The critical path is computed from the stored snapshot on every ticket:
 any new GitHub call fails its test.
 
 - T1: the focus record and the verb. One file in the state dir resolved
-  through `paths`, one `focus.current` resolver, atomic writes, last
-  write wins with the replaced record in the logbook; `korapy focus
-  set/show/clear` with the fields from section 1. Tests: set, show,
-  clear and replace against a fake state dir; concurrent setters
-  converge; a half-written file never reads. GitHub calls: none.
-- T2: the pure critical path. `focus.critical_path` over stored rows:
-  transitive blockers plus milestone members, the startable rule from
-  section 2, chain lengths, cross-repo edges through the `repomaps`
-  resolvers, cycles reported as `focus-cycle` with no promotion, unknown
-  refs kept at normal order as `focus-unknown`. Tests: canned rows for
-  each shape (linear chain, diamond, cross-repo edge, cycle, unknown
-  ref, ticket with an unknown edge set such as an unsynced row, never
-  startable, milestone member with no edges). GitHub calls: none,
-  pinned by refusing tracker fakes.
+  through `paths`, one `focus.current` resolver returning both slots,
+  atomic writes, last write wins per slot with the replaced record in
+  the logbook; `korapy focus set/show/clear` with the fields and
+  `--slot` handling from section 1. Tests: set, show, clear and
+  replace per slot against a fake state dir; setting secondary leaves
+  primary untouched; concurrent setters converge; a half-written file
+  never reads. GitHub calls: none.
+- T2: the pure critical path plus the sync marker. `focus.critical_path`
+  over stored rows: transitive blockers plus milestone members, the
+  startable rule from section 2 (a row counts only with truthy
+  `extra["blocked_by_seen"]`), chain lengths, cross-repo edges through
+  the `repomaps` resolvers, cycles reported as `focus-cycle` with no
+  promotion, unknown refs kept at normal order as `focus-unknown`; the
+  tracker `_listing` and the board `_extra` write
+  `extra["blocked_by_seen"] = True` on every listing. Tests: canned
+  rows for each shape (linear chain, diamond, cross-repo edge, cycle,
+  unknown ref, row without the marker such as an unsynced row, never
+  startable, milestone member with no edges but with the marker).
+  GitHub calls: none, pinned by refusing tracker fakes.
 - T3: the scheduler. The focus-first post-sort inside `drive.order`
-  (required kinds, then startable path tickets longest-chain first,
-  then today's order), the `drive --plan` reasons (`focus`,
+  (required kinds, then startable primary-path tickets longest-chain
+  first, then startable secondary-path tickets, then today's order),
+  the `drive --plan` reasons (`focus`, `focus-secondary`,
   `focus-cycle`, `focus-unknown`), and the never-list from section 3
   (ceilings, shares, quota, holds, exit 75 handling all unchanged).
-  Tests: the post-sort against canned candidates, off-by-default
-  byte-identical order with no focus set, a full pass where path
-  tickets fill the project ceiling while the rest keeps the remainder.
-  GitHub calls: none beyond the pass's existing per-repo pulls listing.
+  Tests: the post-sort against canned candidates including the
+  two-path case (primary before secondary before the rest),
+  off-by-default byte-identical order with no focus set, a full pass
+  where path tickets fill the project ceiling while the rest keeps the
+  remainder. GitHub calls: none beyond the pass's existing per-repo
+  pulls listing.
 - T4: the dialogue. The coordinator's one question, the milestone diff
   proposal, apply-through-tracker on yes, `detour` expiry resuming the
   previous order, every question and answer through `korapy decision
