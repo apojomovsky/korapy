@@ -262,6 +262,41 @@ class ExitCodeTest(SyncRootCase):
             handle.write("")
         self.assertEqual(self.run_sync(FakeTracker()), 4)
 
+    def test_default_sync_audits_the_rows_the_feed_skipped(self):
+        # Like the loop pass: an item the feed skipped still heals
+        # through the rolling audit, without a manual --audit run.
+        self.seed(1)
+
+        class SkippingFeedTracker(FakeTracker):
+            def changes(self, repo, cursor):
+                self.calls.append(("changes", repo, cursor))
+                return [], cursor
+
+        fake = SkippingFeedTracker(
+            [reading(number=1, author="acme", state="closed", updated_at=T0)]
+        )
+        self.assertEqual(self.run_sync(fake), 0)
+        row, _ = self.store.item(REPO, 1, now=T0)
+        self.assertEqual(row.state, "closed")
+        self.assertIn(("item", REPO, 1), fake.calls)
+
+    def test_default_sync_skips_audit_when_the_feed_failed(self):
+        self.seed(1)
+        fake = FakeTracker([reading(number=1, author="acme", updated_at=T0)])
+        fake.changes_error = "connection refused"
+        self.assertEqual(self.run_sync(fake), 3)
+        self.assertFalse([call for call in fake.calls if call[0] == "item"])
+
+    def test_failing_audit_is_reported_without_failing_the_pass(self):
+        # The rolling audit is best-effort: a row the tracker no longer
+        # knows is one audit line on stderr, never a sync error, so an
+        # empty pass still exits 1 instead of 3.
+        self.seed(1)
+        fake = FakeTracker()
+        fake.item_errors[(REPO, 1)] = tracker.TrackerError("tracker unreachable: gone")
+        self.assertEqual(self.run_sync(fake), 1)
+        self.assertIn(f"{REPO}#1", self.err.getvalue())
+
 
 class WiringTest(SyncRootCase):
     def test_tracker_repo_setting_skips_origin(self):
@@ -363,9 +398,11 @@ class WiringTest(SyncRootCase):
         fake = FakeTracker([reading(number=1, updated_at=T0)])
         self.assertEqual(self.run_sync(fake, as_json=True), 0)
         doc = json.loads(self.out.getvalue())
-        self.assertEqual(doc["repos"]["app"]["seen"], 1)
+        # The feed applies the row once and the rolling audit re-reads
+        # it once more.
+        self.assertEqual(doc["repos"]["app"]["seen"], 2)
         self.assertEqual(doc["repos"]["app"]["errors"], [])
-        self.assertEqual(doc["seen"], 1)
+        self.assertEqual(doc["seen"], 2)
 
     def test_json_reports_tracker_errors(self):
         fake = FakeTracker()

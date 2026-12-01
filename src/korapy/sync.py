@@ -74,6 +74,13 @@ RESERVED_AGENT_PREFIXES = ("drive-",)
 #: repeated here and a test pins the copies).
 DEFAULT_PULLS_MAX_CALLS = 20
 
+#: Rows the rolling audit re-reads per repo per pass, after a clean feed
+#: step. The store enumerates oldest-verified first, so every pass heals
+#: the rows the feed skipped longest ago; a failed feed step skips the
+#: audit, so an unreachable tracker costs no extra calls. AR-6 owns the
+#: pass-wide GitHub budget; this stays inside it.
+AUDIT_PER_PASS = 5
+
 #: The cursor name this module keeps in the store's cursor table.
 CURSOR_NAME = "tracker"
 

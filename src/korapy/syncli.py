@@ -3,7 +3,11 @@
 Runs the incremental feed for the ops root's repositories (each
 ``[[repo]]`` entry; ``tracker.repo`` when set, else the clone's
 origin), with ``--resync`` for a full rebuild and ``--audit N`` for
-the rolling re-read of the N rows verified least recently. Exit codes:
+the rolling re-read of the N rows verified least recently. After a
+clean feed step each pass also runs a bounded rolling audit of the
+least-recently-verified rows, so an item the feed skipped still heals;
+a failing audit re-read is reported but never fails the pass, like a
+failed board add. Exit codes:
 0 synced, 1 nothing changed, 2 a rename or a drive pass holds the
 drive lock, 3 tracker unreachable, 4 usage or configuration error.
 A read the tracker answers with a validation
@@ -364,6 +368,8 @@ def _sync_body(
             )
             return USAGE
         try:
+            rolling_seen = 0
+            rolling_audit_errors: list = []
             if resync:
                 result = sync.resync_repo(
                     store, repo_tracker, tracker_repo, operators=operators, now=now
@@ -386,6 +392,19 @@ def _sync_body(
                     now=now,
                     cursor=store.get_cursor(tracker_repo, sync.CURSOR_NAME),
                 )
+                if not result.errors and not result.refused and not result.store_errors:
+                    rolling = sync.audit_repo(
+                        store,
+                        repo_tracker,
+                        tracker_repo,
+                        operators=operators,
+                        now=now,
+                        limit=sync.AUDIT_PER_PASS,
+                    )
+                    rolling_seen = rolling.items_seen
+                    rolling_audit_errors = (
+                        list(rolling.errors) + list(rolling.refused) + list(rolling.store_errors)
+                    )
             board_result = None
             if variants[name] == "board":
                 board_result = _board_step(
@@ -402,7 +421,7 @@ def _sync_body(
         board_status_errors = list(board_result.status_errors) if board_result is not None else []
         results[name] = {
             "tracker": tracker_repo,
-            "seen": result.items_seen + board_seen,
+            "seen": result.items_seen + board_seen + rolling_seen,
             "cursor": result.cursor,
             "errors": list(result.errors) + board_errors,
             "refused": list(result.refused) + board_refused,
@@ -410,6 +429,7 @@ def _sync_body(
             "conflicts": list(result.conflicts),
             "adopt_errors": list(board_adopt_errors),
             "status_errors": list(board_status_errors),
+            "audit_errors": rolling_audit_errors,
         }
         if board_result is not None:
             results[name]["board_seen"] = board_seen
@@ -430,6 +450,8 @@ def _sync_body(
         for line in board_adopt_errors:
             _err(line, err)
         for line in board_status_errors:
+            _err(line, err)
+        for line in rolling_audit_errors:
             _err(line, err)
         for line in result.conflicts:
             _err(f"claim conflict: {line} (korapy wins)", err)

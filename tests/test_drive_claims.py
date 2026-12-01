@@ -739,7 +739,9 @@ class OutageTest(unittest.TestCase):
             stale_after=300.0,
         )
         self.assertEqual(code, 0)
-        self.assertEqual(err.getvalue(), "")
+        # The rolling audit reports the same failing re-read on stderr
+        # without failing the pass.
+        self.assertEqual(err.getvalue(), "korapy drive: app#7: gone from the tracker\n")
         self.assertEqual(launcher.calls, [])
         self.assertIn("tracker unreachable", out.getvalue())
         self.assertIn("stale", out.getvalue())
@@ -770,7 +772,12 @@ class OutageTest(unittest.TestCase):
             stale_after=300.0,
         )
         self.assertEqual(code, 0)
-        self.assertEqual(err.getvalue(), "")
+        # The rolling audit reports the same rejected re-read on stderr
+        # without failing the pass.
+        self.assertEqual(
+            err.getvalue(),
+            "korapy drive: app#7: tracker rejected: gh: Validation Failed (HTTP 422)\n",
+        )
         self.assertEqual(launcher.calls, [])
         self.assertIn("rejected", out.getvalue())
         self.assertNotIn("unreachable", out.getvalue())
@@ -1010,7 +1017,9 @@ class BoardExtraRefreshTest(unittest.TestCase):
             stale_after=300.0,
         )
         self.assertEqual(code, 0)
-        self.assertEqual(err.getvalue(), "")
+        # The rolling audit reports the same failing re-read on stderr
+        # without failing the pass.
+        self.assertEqual(err.getvalue(), "korapy drive: app#7: board unreachable\n")
         self.assertEqual(launcher.calls, [])
         self.assertIn("tracker unreachable", out.getvalue())
         self.assertIn("stale", out.getvalue())
