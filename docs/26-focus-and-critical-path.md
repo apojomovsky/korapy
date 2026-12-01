@@ -123,15 +123,19 @@ Definitions, in dependency order:
   the focus milestone counts as on-path). For a target that is a set of
   refs or a milestone title, the path is the union over the member
   tickets plus each member's transitive blockers.
-- A path ticket is startable now when it is open, no stored `blocked_by`
-  ref names an open ticket, it is not claimed, it passes the same unheld
-  predicate the gate reads (`policies.basic`: none of the hold labels
-  `hold`, `needs-decision`, `needs-hardware`, `needs-triage`, no
-  standalone `HOLD` word in the title, no `blocked` label, plus the
-  `hold.reason` label read on the ticket and its linked pulls), and it
-  has no open linked pull (read from the row pulls, or from the recorded
-  Status verdict under `--plan`, exactly as the gate does in doc 04
-  section 3). "Never counted startable" below means never counted
+- A path ticket is startable now when it is open, it is not claimed,
+  it passes the same unheld predicate the gate reads (`policies.basic`:
+  none of the hold labels `hold`, `needs-decision`, `needs-hardware`,
+  `needs-triage`, no standalone `HOLD` word in the title, no `blocked`
+  label, plus the `hold.reason` label read on the ticket and its linked
+  pulls), it has no open linked pull (read from the row pulls, or from
+  the recorded Status verdict under `--plan`, exactly as the gate does
+  in doc 04 section 3), and its stored `blocked_by` edge set releases
+  it under the same fail-closed rule the gate applies
+  (`drive.blocked_refusal`): a same-repo ref blocks unless that ticket
+  reads closed, and any ref naming another repository blocks whatever
+  the remote ticket says, even when a stored row for it reads closed
+  elsewhere. "Never counted startable" below means never counted
   startable-on-path: an unheld-shaped row that fails this rule is never
   ranked `focus` or `focus-secondary` and keeps today's order with only
   the reason string; its normal eligibility through the gate is
@@ -144,8 +148,14 @@ Definitions, in dependency order:
 
 Edges that cross repositories and projects resolve through the same
 `repomaps` resolvers the drive already reads: a ticket in one project
-that blocks a ticket in another still counts, and the critical path to
-a cross-project goal may run through several projects' tickets.
+that blocks a ticket in another still counts for path membership, and
+the critical path to a cross-project goal may run through several
+projects' tickets. Membership is not startability: a path ticket
+carrying any cross-repo `blocked_by` ref keeps normal order as
+`focus-unknown` and is never counted startable-on-path, matching the
+gate, until its `Depends on` line clears. No gate change ships in T2
+or T3; the path shows the cross-repo edge as what would unblock it
+(section 5) instead of starting around it.
 
 Cycles fail closed and out loud. A dependency cycle on the path is
 reported as `focus-cycle` naming its members, and none of the members
@@ -184,9 +194,14 @@ remaining chain first, then today's section-3 order), then startable
 secondary-path tickets in the same order, then every other candidate in
 today's order. Only startable path rows are reordered and ranked
 (`focus` for the primary path, `focus-secondary` for the secondary
-path). Cycle members (`focus-cycle`) and unknown-edge rows
-(`focus-unknown`) keep today's order and carry the reason string
-without a rank, so the reorder is inspectable before anything starts.
+path). A `pending`-kind record (section 1) still steers scheduling and
+carries the slot rank: a startable primary-path row under a pending
+record ranks `focus`, a startable secondary-path row ranks
+`focus-secondary`; there is no separate pending rank. Cycle members
+(`focus-cycle`) and unknown-edge rows (`focus-unknown`, including
+cross-repo dependents per section 2) keep today's order and carry the
+reason string without a rank, so the reorder is inspectable before
+anything starts.
 
 Startable critical-path tickets may take as many agent slots as exist,
 up to the project and host ceilings, ahead of other eligible work.
@@ -303,7 +318,8 @@ any new GitHub call fails its test.
   `--slot` handling from section 1. Tests: set, show, clear and replace
   per slot against a fake state dir; setting secondary leaves primary
   untouched; concurrent setters on different slots both survive;
-  concurrent setters on the same slot converge with last write wins; a
+  sequential setters on the same slot converge with last write wins
+  (write A, then B, assert B wins with A preserved in the logbook); a
   half-written file never reads; set with no kind stores `pending`;
   `set --kind detour` without `--expires` exits 4 and changes nothing;
   an expired slot reads as null while its file stays on disk, and the
@@ -318,11 +334,14 @@ any new GitHub call fails its test.
   `"blocked_by"`) and the board row-extra builder
   (`src/korapy/github/board.py`, beside `extra["blocked_by"]`) write
   `extra["blocked_by_seen"] = True` on every listing. Tests: canned
-  rows for each shape (linear chain, diamond, cross-repo edge, cycle,
-  unknown ref, row without the marker such as an unsynced row, never
+  rows for each shape (linear chain, diamond, cycle, unknown ref,
+  row without the marker such as an unsynced row, never
   startable-on-path (never ranked, normal order kept), raw-text
   non-list `blocked_by` with the marker set (named `focus-unknown`,
-  normal order kept, never startable-on-path), one set target (union
+  normal order kept, never startable-on-path), one cross-repo edge
+  (membership follows it, the dependent keeps normal order as
+  `focus-unknown` and is never startable-on-path even when the remote
+  row reads closed, matching the gate), one set target (union
   over members plus transitive blockers), one milestone title target
   (members plus transitive blockers), milestone member with no edges
   but with the marker).
@@ -334,7 +353,9 @@ any new GitHub call fails its test.
   `focus-cycle`, `focus-unknown`), and the never-list from section 3
   (ceilings, shares, quota, holds, exit 75 handling all unchanged).
   Tests: the post-sort against canned candidates including the
-  two-path case (primary before secondary before the rest),
+  two-path case (primary before secondary before the rest), the pending
+  case (a pending-kind primary still orders its startable path first
+  with the `focus` rank, per section 3),
   off-by-default byte-identical order with no focus set, a full pass
   where path tickets fill the project ceiling while the rest keeps the
   remainder. GitHub calls: none beyond the pass's existing per-repo
