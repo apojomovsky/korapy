@@ -1,0 +1,270 @@
+/*
+ * korapy web UI: design tokens.
+ *
+ * Production file. The implementation copies it into src/korapy/web/next/
+ * unchanged. Every colour, size, space, radius, shadow and duration the
+ * components use is a custom property defined here, once per theme.
+ *
+ * Themes. Light is the default: the plain :root block below IS the
+ * light theme, so a page without the theme script, or before it runs,
+ * is light. theme.js sets data-theme="light" or data-theme="dark" on
+ * <html> before first paint. Any element may carry data-theme to
+ * render a subtree in the other theme (the component sheet does this).
+ * The two themes are designed separately: dark is a warm charcoal with
+ * lifted, slightly desaturated hues, not an inversion of light.
+ *
+ * Contrast. docs/assets/ui-redesign/contrast.py reads this file and
+ * checks every text and status pair against WCAG AA (4.5:1 for text,
+ * 3:1 for glyphs, meters and focus rings). Change a colour, run it.
+ */
+
+/* ------------------------------------------------------------------ */
+/* Theme-independent tokens                                            */
+/* ------------------------------------------------------------------ */
+:root {
+  /* Type families. System stacks only: no download, no font service.
+     Each platform's best UI face first, then the generic fallback. */
+  --font-sans: "Inter Variable", "Inter", ui-sans-serif, system-ui, -apple-system,
+    "Segoe UI Variable Text", "Segoe UI", "Ubuntu Sans", "Noto Sans", Roboto,
+    "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", "Cascadia Mono", "JetBrains Mono",
+    "Ubuntu Sans Mono", "Noto Sans Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace;
+
+  /* Type scale (rem, 1rem = 16px). Each step has a fixed line height
+     so rows of mixed sizes still sit on the 4px grid. */
+  --fs-2xs: 0.6875rem;  /* 11: eyebrow labels, uppercase only */
+  --lh-2xs: 1rem;
+  --fs-xs: 0.75rem;     /* 12: meta, captions, chips, log */
+  --lh-xs: 1rem;
+  --fs-sm: 0.8125rem;   /* 13: secondary lines, table meta */
+  --lh-sm: 1.25rem;
+  --fs-md: 0.875rem;    /* 14: body on desktop, rows */
+  --lh-md: 1.25rem;
+  --fs-base: 1rem;      /* 16: body on phones, card titles */
+  --lh-base: 1.5rem;
+  --fs-lg: 1.25rem;     /* 20: view titles, pane titles */
+  --lh-lg: 1.75rem;
+  --fs-xl: 1.625rem;    /* 26: the verdict sentence */
+  --lh-xl: 2rem;
+  --fs-num: 1.75rem;    /* 28: big numbers (budget left, stage counts) */
+  --lh-num: 2rem;
+
+  /* Weights. 400 reads, 500 labels, 600 titles and status words,
+     700 only for the big numbers. */
+  --fw-regular: 400;
+  --fw-medium: 500;
+  --fw-semibold: 600;
+  --fw-bold: 700;
+
+  /* Tracking. Tighten large type, open up small capitals. */
+  --tr-tight: -0.02em;
+  --tr-snug: -0.01em;
+  --tr-normal: 0;
+  --tr-caps: 0.07em;
+
+  /* Spacing on a 4px grid. Use these, never raw pixels. */
+  --sp-0: 0;
+  --sp-1: 0.25rem;  /* 4 */
+  --sp-2: 0.5rem;   /* 8 */
+  --sp-3: 0.75rem;  /* 12 */
+  --sp-4: 1rem;     /* 16 */
+  --sp-5: 1.25rem;  /* 20 */
+  --sp-6: 1.5rem;   /* 24 */
+  --sp-8: 2rem;     /* 32 */
+  --sp-10: 2.5rem;  /* 40 */
+  --sp-12: 3rem;    /* 48 */
+  --sp-16: 4rem;    /* 64 */
+
+  /* Radii. Small things are tight, containers are soft. */
+  --r-xs: 4px;    /* chips, kbd, meter ends */
+  --r-sm: 6px;    /* buttons, inputs, tiles */
+  --r-md: 10px;   /* cards inside cards, log well */
+  --r-lg: 14px;   /* cards, panes */
+  --r-xl: 18px;   /* palette, sheets */
+  --r-full: 999px;
+
+  /* Layout. */
+  --page-max: 84rem;        /* 1344px content width */
+  --pane-w: 25rem;          /* 400px right pane */
+  --header-h: 3.5rem;       /* 56px */
+  --tap: 2.75rem;           /* 44px minimum touch target on phones */
+  --bp-phone: 760px;        /* documented; media queries repeat it */
+
+  /* Motion. One duration for state changes, one easing. Everything is
+     switched off under prefers-reduced-motion (bottom of this file). */
+  --dur-fast: 150ms;
+  --dur-slow: 240ms;
+  --dur-pulse: 2000ms;
+  --dur-shimmer: 1400ms;
+  --ease: cubic-bezier(0.2, 0, 0, 1);
+
+  /* Layers. */
+  --z-header: 20;
+  --z-sheet: 40;
+  --z-palette: 50;
+  --z-tooltip: 60;
+}
+
+/* ------------------------------------------------------------------ */
+/* Light theme (default). Warm paper neutrals, cobalt accent.          */
+/* ------------------------------------------------------------------ */
+:root,
+[data-theme="light"] {
+  color-scheme: light;
+
+  /* Surfaces, back to front. Depth comes from surface steps and
+     hairlines, not from heavy shadows. */
+  --bg: #f5f4f0;           /* page canvas */
+  --surface: #ffffff;      /* cards, panes */
+  --surface-2: #f2f1ed;    /* wells: log, table heads, zero tiles */
+  --surface-3: #eae8e3;    /* hover on rows and ghost buttons */
+  --surface-pop: #ffffff;  /* palette, tooltips' light variant */
+  --overlay: rgb(26 25 22 / 0.32); /* scrim behind palette and sheets */
+
+  /* Lines. */
+  --border: #e4e2dc;
+  --border-strong: #cfccc4;
+
+  /* Text, strongest to quietest. All three pass 4.5:1 on --bg,
+     --surface and --surface-2. */
+  --text: #1a1916;
+  --text-2: #4d4a43;
+  --text-3: #686459;
+  --text-on-strong: #ffffff; /* on filled accent or attention pills */
+
+  /* Brand accent: cobalt. Links, focus, selection, the active view,
+     and running work. Used sparingly: one accent on the page. */
+  --accent: #2f52cc;
+  --accent-hover: #2442ad;
+  --accent-soft: #edf1fc;
+  --accent-line: #c8d3f5;
+  --focus: #2f52cc;
+  --selection: #d6e0fb;
+
+  /* Semantic colours. Each has a text/glyph value (fg), a tinted
+     background (soft) and a border (line). Never used for decoration. */
+  --ok: #17754a;          /* merged, fine, all clear */
+  --ok-soft: #e7f4ec;
+  --ok-line: #bfe0cc;
+
+  --run: #2f52cc;         /* an agent producing output (the accent) */
+  --run-soft: #edf1fc;
+  --run-line: #c8d3f5;
+
+  --you: #6a3bc4;         /* needs you: violet, used for nothing else */
+  --you-soft: #f4effd;
+  --you-line: #dccff6;
+  --you-strong: #6a3bc4;  /* filled pill background, white text */
+
+  --warn: #8c5900;        /* quiet, stuck, too old, near a limit */
+  --warn-soft: #fcf3e0;
+  --warn-line: #efd8a4;
+
+  --err: #bd2f28;         /* lost, failed, over a limit */
+  --err-soft: #fcedeb;
+  --err-line: #f2c8c4;
+
+  --idle: #6e6a62;        /* ended, zero, nothing to say */
+  --idle-soft: #f0efeb;
+  --idle-line: #dcd9d2;
+
+  /* Meters. The track is a surface step, the fill a semantic colour. */
+  --meter-track: #e8e6e0;
+  --meter-fill: #5b6a9c;  /* a reading within bounds: calm slate */
+  --meter-tick: #1a1916;
+
+  /* Elevation. Hairline plus a soft drop for cards; a real shadow only
+     for things that float (palette, tooltip, sheet). */
+  --shadow-card: 0 1px 2px rgb(26 25 22 / 0.04), 0 1px 1px rgb(26 25 22 / 0.02);
+  --shadow-pop: 0 12px 32px -8px rgb(26 25 22 / 0.22), 0 2px 6px rgb(26 25 22 / 0.08);
+  --ring-card: 0 0 0 1px var(--border);
+
+  /* Skeleton shimmer. */
+  --skeleton: #ebe9e4;
+  --skeleton-hi: #f6f5f1;
+
+  /* Scrollbars. */
+  --scroll-thumb: #cfccc4;
+}
+
+/* ------------------------------------------------------------------ */
+/* Dark theme (optional, by the header toggle). Warm charcoal, lifted  */
+/* hues. Designed on its own: lower saturation, softer whites, tints   */
+/* as deep washes rather than pastel fills.                            */
+/* ------------------------------------------------------------------ */
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  --bg: #111113;
+  --surface: #19191c;
+  --surface-2: #141416;
+  --surface-3: #232327;
+  --surface-pop: #222226;
+  --overlay: rgb(0 0 0 / 0.56);
+
+  --border: #29292e;
+  --border-strong: #3a3a40;
+
+  --text: #edebe6;
+  --text-2: #b8b5ad;
+  --text-3: #918e86;
+  --text-on-strong: #160f2b;
+
+  --accent: #8ea6ff;
+  --accent-hover: #aabcff;
+  --accent-soft: #1b2140;
+  --accent-line: #2f3b6e;
+  --focus: #8ea6ff;
+  --selection: #2c3a72;
+
+  --ok: #5cc894;
+  --ok-soft: #13251c;
+  --ok-line: #224433;
+
+  --run: #8ea6ff;
+  --run-soft: #1b2140;
+  --run-line: #2f3b6e;
+
+  --you: #bba2ff;
+  --you-soft: #1f1833;
+  --you-line: #3d2e66;
+  --you-strong: #bba2ff;
+
+  --warn: #e6b45a;
+  --warn-soft: #29200f;
+  --warn-line: #4b3a1a;
+
+  --err: #ff8b80;
+  --err-soft: #2e1716;
+  --err-line: #5a2a26;
+
+  --idle: #918e86;
+  --idle-soft: #1e1e21;
+  --idle-line: #333338;
+
+  --meter-track: #2a2a2f;
+  --meter-fill: #8d9bc9;
+  --meter-tick: #edebe6;
+
+  --shadow-card: 0 1px 0 rgb(255 255 255 / 0.02) inset, 0 1px 2px rgb(0 0 0 / 0.3);
+  --shadow-pop: 0 16px 40px -8px rgb(0 0 0 / 0.6), 0 2px 8px rgb(0 0 0 / 0.4);
+  --ring-card: 0 0 0 1px var(--border);
+
+  --skeleton: #222226;
+  --skeleton-hi: #2c2c31;
+
+  --scroll-thumb: #3a3a40;
+}
+
+/* ------------------------------------------------------------------ */
+/* Reduced motion: every duration collapses, the pulse and shimmer     */
+/* stop. Components read only these tokens, so nothing else is needed. */
+/* ------------------------------------------------------------------ */
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --dur-fast: 0ms;
+    --dur-slow: 0ms;
+    --dur-pulse: 0ms;
+    --dur-shimmer: 0ms;
+  }
+}

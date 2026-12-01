@@ -1,0 +1,443 @@
+"""T1: the new UI shell at /next (host mode).
+
+The foundation of the redesigned web UI lives beside the old one: the
+document at `/next`, its assets at `/ui/next/<name>`, served through
+the same asset table, content types, ETags and security headers. The
+three visual-system files ship byte-identical to the design copies;
+`words.js` is the one table of UI words; the shell polls the snapshot
+and dates everything from the snapshot's own `now`.
+
+Offline: a real HTTP server on a loopback ephemeral port, spoken to
+with `http.client`, plus source reads over the packaged
+`korapy/web/next/` files and the design copies. No `gh`, no network
+beyond loopback, no real state dirs.
+"""
+
+import hashlib
+import http.client
+import importlib.util
+import json
+import pathlib
+import re
+import threading
+import unittest
+from importlib import resources
+
+from korapy import serve, webui
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+DESIGN = ROOT / "docs" / "assets" / "ui-redesign"
+FIXTURE = ROOT / "docs" / "assets" / "dashboard-fixture.json"
+
+NEXT_FILES = ("index.html", "app.js", "words.js", "tokens.css", "components.css", "theme.js")
+
+NEXT_CONTENT_TYPES = {
+    "index.html": "text/html; charset=utf-8",
+    "app.js": "text/javascript; charset=utf-8",
+    "words.js": "text/javascript; charset=utf-8",
+    "tokens.css": "text/css; charset=utf-8",
+    "components.css": "text/css; charset=utf-8",
+    "theme.js": "text/javascript; charset=utf-8",
+}
+
+CSP = (
+    "default-src 'self'; script-src 'self'; style-src 'self'; "
+    "img-src 'self'; connect-src 'self'; font-src 'self'; "
+    "object-src 'none'; base-uri 'none'; form-action 'self'; "
+    "frame-ancestors 'none'"
+)
+
+STAGES = ["queued", "blocked", "working", "in review", "fixing", "shipping", "merged"]
+AGENT_STATUSES = ["running", "quiet", "lost", "failed", "ended"]
+NEEDS_YOU_KINDS = [
+    "decision",
+    "agent-lost",
+    "agent-failed",
+    "stuck",
+    "ci-failed",
+    "limit-blocked",
+    "doctor",
+]
+RETIRED_WORDS = ["stale", "stalled", "active", "live", "unheld", "confirmed", "claimed"]
+
+
+def next_bytes(name):
+    return resources.files("korapy").joinpath(f"web/next/{name}").read_bytes()
+
+
+class NextCase(unittest.TestCase):
+    """A live loopback server per test, shut down on cleanup."""
+
+    def start_server(self, build, **kwargs):
+        kwargs.setdefault("quiet", True)
+        server = serve.make_server(build=build, **kwargs)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        thread.daemon = True
+        thread.start()
+        self.addCleanup(self._stop, server, thread)
+        return server
+
+    def _stop(self, server, thread):
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=10)
+
+    def fetch(self, server, method, target, headers=None):
+        port = server.server_address[1]
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        try:
+            conn.request(method, target, headers=headers or {})
+            resp = conn.getresponse()
+            return resp.status, dict(resp.getheaders()), resp.read()
+        finally:
+            conn.close()
+
+
+class NextAssetTable(unittest.TestCase):
+    def test_every_expected_file_loads_non_empty_utf8(self):
+        assets = webui.load_assets()
+        want = ["/next"] + [f"/ui/next/{name}" for name in NEXT_FILES if name != "index.html"]
+        for path in want:
+            self.assertIn(path, assets, path)
+            self.assertTrue(assets[path].data, path)
+            assets[path].data.decode("utf-8")
+
+    def test_content_types_are_exact(self):
+        assets = webui.load_assets()
+        for name, want in NEXT_CONTENT_TYPES.items():
+            key = "/next" if name == "index.html" else f"/ui/next/{name}"
+            self.assertEqual(assets[key].content_type, want, key)
+
+    def test_etag_is_the_truncated_content_hash(self):
+        assets = webui.load_assets()
+        for name in NEXT_FILES:
+            key = "/next" if name == "index.html" else f"/ui/next/{name}"
+            asset = assets[key]
+            want = '"' + hashlib.sha256(asset.data).hexdigest()[:32] + '"'
+            self.assertEqual(asset.etag, want, key)
+
+    def test_unknown_names_never_enter_the_table(self):
+        table = webui.build_assets(
+            {
+                "index.html": b"<html></html>",
+                "config.json": b"{}",
+                "nope.js": b"alert(1)",
+                "next/nope.js": b"alert(1)",
+                "next/index.html": b"<html></html>",
+            }
+        )
+        self.assertEqual(sorted(table), ["/", "/next"])
+
+    def test_ui_path_covers_next(self):
+        self.assertTrue(webui.is_ui_path("/next"))
+        self.assertTrue(webui.is_ui_path("/ui/next/app.js"))
+        self.assertTrue(webui.is_ui_path(webui.CONFIG_PATH))
+        self.assertFalse(webui.is_ui_path("/next/"))
+        self.assertFalse(webui.is_ui_path("/nextra"))
+
+
+class NextDocumentServing(NextCase):
+    def trivial_doc(self):
+        return {"schema_version": 1}
+
+    def test_next_returns_index_bytes_with_security_headers(self):
+        server = self.start_server(self.trivial_doc)
+        status, headers, body = self.fetch(server, "GET", "/next")
+        self.assertEqual(status, 200)
+        self.assertEqual(body, next_bytes("index.html"))
+        self.assertEqual(headers.get("Content-Type"), "text/html; charset=utf-8")
+        self.assertEqual(headers.get("Content-Security-Policy"), CSP)
+        self.assertEqual(headers.get("X-Content-Type-Options"), "nosniff")
+        self.assertEqual(headers.get("X-Frame-Options"), "DENY")
+        self.assertEqual(headers.get("Referrer-Policy"), "no-referrer")
+        self.assertEqual(headers.get("Cache-Control"), "no-cache")
+        self.assertIn("ETag", headers)
+
+    def test_each_asset_returns_table_bytes_with_security_headers(self):
+        server = self.start_server(self.trivial_doc)
+        for name in ("app.js", "words.js", "tokens.css", "components.css", "theme.js"):
+            status, headers, body = self.fetch(server, "GET", f"/ui/next/{name}")
+            self.assertEqual(status, 200, name)
+            self.assertEqual(body, next_bytes(name), name)
+            self.assertEqual(headers.get("Content-Type"), NEXT_CONTENT_TYPES[name], name)
+            self.assertEqual(headers.get("Content-Security-Policy"), CSP, name)
+            self.assertEqual(headers.get("X-Content-Type-Options"), "nosniff", name)
+            self.assertEqual(headers.get("Cache-Control"), "no-cache", name)
+            self.assertIn("ETag", headers, name)
+
+    def test_conditional_get_yields_304_with_empty_body(self):
+        server = self.start_server(self.trivial_doc)
+        _, headers, _ = self.fetch(server, "GET", "/next")
+        etag = headers["ETag"]
+        status, _, body = self.fetch(server, "GET", "/next", headers={"If-None-Match": etag})
+        self.assertEqual(status, 304)
+        self.assertEqual(body, b"")
+        status, _, body = self.fetch(
+            server, "GET", "/ui/next/app.js", headers={"If-None-Match": '"no-such-etag"'}
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(body)
+
+    def test_unknown_names_under_next_are_404(self):
+        server = self.start_server(self.trivial_doc)
+        for target in (
+            "/ui/next/nope.js",
+            "/ui/next/../app.js",
+            "/ui/next//app.js",
+            "/ui/next/app.js/",
+            "/ui/next/index.html",
+            "/next/",
+        ):
+            status, _, body = self.fetch(server, "GET", target)
+            self.assertEqual(status, 404, target)
+            self.assertEqual(json.loads(body), {"error": "not found"})
+
+    def test_non_get_on_next_paths_is_405(self):
+        server = self.start_server(self.trivial_doc)
+        for target in ("/next", "/ui/next/app.js"):
+            status, _, body = self.fetch(server, "POST", target)
+            self.assertEqual(status, 405, target)
+            self.assertIn("error", json.loads(body))
+
+    def test_fixture_server_serves_next_and_the_fixture_now(self):
+        server = self.start_server(serve.fixture_build(str(FIXTURE)))
+        status, _, body = self.fetch(server, "GET", "/next")
+        self.assertEqual(status, 200)
+        self.assertIn("data as of", body.decode("utf-8"))
+        status, _, body = self.fetch(server, "GET", "/v1/snapshot")
+        self.assertEqual(status, 200)
+        doc = json.loads(body)
+        fixture = json.loads(FIXTURE.read_text(encoding="utf-8"))
+        self.assertEqual(doc["fleet_header"]["now"], fixture["fleet_header"]["now"])
+
+    def test_empty_asset_table_is_500_on_next_routes_only(self):
+        from contextlib import redirect_stderr
+        import io
+
+        server = self.start_server(self.trivial_doc, web_files={})
+        err = io.StringIO()
+        with redirect_stderr(err):
+            for target in ("/next", "/ui/next/app.js"):
+                status, _, body = self.fetch(server, "GET", target)
+                self.assertEqual(status, 500, target)
+                self.assertEqual(json.loads(body), {"error": serve.UI_UNAVAILABLE})
+        status, _, _ = self.fetch(server, "GET", "/v1/snapshot")
+        self.assertEqual(status, 200)
+
+
+class NextSourceDiscipline(unittest.TestCase):
+    def test_no_dangerous_sinks_or_external_references_in_next_sources(self):
+        for name in ("app.js", "words.js", "theme.js", "index.html"):
+            text = next_bytes(name).decode("utf-8")
+            self.assertNotIn("innerHTML", text, name)
+            self.assertNotIn("eval(", text, name)
+            self.assertNotIn("document.write", text, name)
+            self.assertNotIn("http://", text, name)
+            self.assertNotIn("https://", text, name)
+
+    def test_snapshot_now_is_the_only_clock_in_next_js(self):
+        for name in ("app.js", "words.js"):
+            text = next_bytes(name).decode("utf-8")
+            self.assertNotIn("Date.now()", text, name)
+        app = next_bytes("app.js").decode("utf-8")
+        self.assertIn("fleet_header", app)
+        self.assertTrue("now_iso" in app or '"now"' in app, "freshness reads the snapshot now")
+
+    def test_no_inline_style_vector_in_next_sources(self):
+        for name in ("app.js", "words.js", "theme.js", "index.html"):
+            text = next_bytes(name).decode("utf-8")
+            self.assertNotIn(".style", text, name)
+            self.assertNotIn("style=", text, name)
+
+    def test_token_key_has_a_single_resolver(self):
+        app = next_bytes("app.js").decode("utf-8")
+        imports = re.findall(r'import\s*\{([^}]*)\}\s*from\s*"\.\./api\.js"', app)
+        self.assertTrue(imports, "app.js imports from ../api.js")
+        self.assertIn("TOKEN_KEY", " ".join(imports))
+        self.assertIn("getItem(TOKEN_KEY)", app)
+        for name in NEXT_FILES:
+            text = next_bytes(name).decode("utf-8")
+            self.assertNotIn('"korapy.token"', text, name)
+
+    def test_poll_cadence_has_a_single_resolver(self):
+        app = next_bytes("app.js").decode("utf-8")
+        imports = re.findall(r'import\s*\{([^}]*)\}\s*from\s*"\.\./api\.js"', app)
+        self.assertTrue(imports, "app.js imports from ../api.js")
+        self.assertIn("POLL_MS", " ".join(imports))
+        self.assertIsNone(re.search(r"(const|let|var)\s+POLL_MS\s*=", app))
+        self.assertIsNone(re.search(r"POLL_MS\s*=\s*\d+", app))
+
+    def test_only_the_theme_preference_touches_storage(self):
+        found = set()
+        for name in ("app.js", "words.js", "theme.js", "index.html"):
+            text = next_bytes(name).decode("utf-8")
+            found.update(re.findall(r"korapy\.[A-Za-z_]+", text))
+        self.assertEqual(found, {"korapy.theme"})
+
+    def test_no_external_references_in_next_html_or_css(self):
+        for name in ("index.html", "tokens.css", "components.css"):
+            text = next_bytes(name).decode("utf-8")
+            self.assertNotIn("http://", text, name)
+            self.assertNotIn("https://", text, name)
+
+    def test_theme_script_runs_before_first_paint(self):
+        text = next_bytes("index.html").decode("utf-8")
+        scripts = re.findall(r"<script\b[^>]*>", text)
+        self.assertEqual(len(scripts), 2)
+        theme, app = scripts
+        self.assertIn('src="/ui/next/theme.js"', theme)
+        self.assertNotIn("type=", theme)
+        self.assertIn('src="/ui/next/app.js"', app)
+        self.assertIn('type="module"', app)
+        head_end = text.find("</head>")
+        body_start = text.find("<body")
+        self.assertGreater(head_end, 0)
+        self.assertGreater(body_start, head_end)
+        self.assertLess(text.find('<script src="/ui/next/theme.js"'), head_end)
+        self.assertLess(text.find('<script src="/ui/next/theme.js"'), body_start)
+        for match in re.finditer(r"<script\b[^>]*>(.*?)</script>", text, re.S):
+            self.assertEqual(match.group(1).strip(), "")
+        self.assertNotIn("<style", text)
+        self.assertIsNone(re.search(r"\son\w+\s*=", text))
+
+    def test_stylesheets_load_before_the_theme_script(self):
+        text = next_bytes("index.html").decode("utf-8")
+        tokens = text.find('<link rel="stylesheet" href="/ui/next/tokens.css">')
+        components = text.find('<link rel="stylesheet" href="/ui/next/components.css">')
+        theme = text.find('<script src="/ui/next/theme.js">')
+        self.assertGreater(tokens, -1)
+        self.assertGreater(components, tokens)
+        self.assertGreater(theme, components)
+
+    def test_shell_names_the_four_views_and_the_theme_toggle(self):
+        text = next_bytes("index.html").decode("utf-8")
+        for view in ("Home", "Tickets", "Limits", "Log"):
+            self.assertIn(view, text)
+        self.assertIn("data-theme-toggle", text)
+        for pref in ("light", "dark", "system"):
+            self.assertIn(f'data-theme-set="{pref}"', text)
+        self.assertIn("bottom-nav", text)
+        self.assertIn("data as of", text)
+        self.assertIn('role="status"', text)
+        self.assertIn("banner", text)
+
+    def test_router_covers_the_section_3_routes(self):
+        app = next_bytes("app.js").decode("utf-8")
+        for route in ("#/", "#/tickets", "#/limits", "#/log", "#/t/", "#/a/"):
+            self.assertIn(route, app)
+        self.assertIn("aria-current", app)
+        self.assertIn("Unknown view", app)
+
+    def test_offline_state_greys_the_page(self):
+        app = next_bytes("app.js").decode("utf-8")
+        self.assertIn("data-offline", app)
+        shell = next_bytes("index.html").decode("utf-8")
+        self.assertIn('role="alert"', shell)
+
+    def test_freshness_uses_the_fixture_time_not_just_now(self):
+        shell = next_bytes("index.html").decode("utf-8")
+        app = next_bytes("app.js").decode("utf-8")
+        self.assertIn("data as of", shell)
+        self.assertIn("data as of", app)
+        for name in NEXT_FILES:
+            text = next_bytes(name).decode("utf-8")
+            self.assertNotIn("just now", text, name)
+
+    def test_words_table_matches_the_section_2_vocabulary(self):
+        text = next_bytes("words.js").decode("utf-8")
+
+        def keys_of(const):
+            match = re.search(const + r"\s*=\s*(.*?);", text, re.S)
+            self.assertIsNotNone(match, const)
+            assert match is not None
+            return re.findall(r'"([^"]+)"\s*:', match.group(1))
+
+        found = re.search(r"STAGES\s*=\s*\[(.*?)\];", text, re.S)
+        self.assertIsNotNone(found, "STAGES")
+        assert found is not None
+        stages = re.findall(r'"([^"]+)"', found.group(1))
+        self.assertEqual(stages, STAGES)
+        self.assertEqual(keys_of("AGENT_STATUSES"), AGENT_STATUSES)
+        self.assertEqual(keys_of("NEEDS_YOU_KINDS"), NEEDS_YOU_KINDS)
+
+    def test_retired_words_are_absent_from_words(self):
+        text = next_bytes("words.js").decode("utf-8")
+        for word in RETIRED_WORDS:
+            self.assertNotIn(f'"{word}"', text, word)
+
+    def test_theme_resolves_an_unset_preference_to_light(self):
+        theme = next_bytes("theme.js").decode("utf-8")
+        self.assertIn("korapy.theme", theme)
+        self.assertIn('|| "light"', theme)
+        self.assertIn('p === "system"', theme)
+
+
+class NextVisualSystem(unittest.TestCase):
+    def test_phone_segmented_buttons_meet_the_tap_target(self):
+        text = next_bytes("components.css").decode("utf-8")
+        at = text.find("@media (max-width: 760px)")
+        self.assertGreater(at, -1)
+        block = self._media_block(text, at)
+        match = re.search(r"\.seg button\s*\{([^}]*)\}", block)
+        self.assertIsNotNone(match, "the phone block sizes .seg button")
+        assert match is not None
+        body = match.group(1)
+        self.assertIsNotNone(re.search(r"min-width\s*:\s*var\(--tap\)", body))
+        self.assertIsNotNone(re.search(r"height\s*:\s*var\(--tap\)", body))
+
+    def test_shipped_files_are_byte_identical_to_the_design_copies(self):
+        for name in ("tokens.css", "components.css", "theme.js"):
+            shipped = next_bytes(name)
+            designed = (DESIGN / name).read_bytes()
+            self.assertEqual(shipped, designed, name)
+
+    def test_contrast_over_shipped_tokens_meets_wcag_aa(self):
+        spec = importlib.util.spec_from_file_location("redesign_contrast", DESIGN / "contrast.py")
+        assert spec is not None and spec.loader is not None
+        contrast = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(contrast)
+        themes = contrast.blocks(next_bytes("tokens.css").decode("utf-8"))
+        failures = []
+        for fg, bg, need, what in contrast.PAIRS:
+            for theme in ("light", "dark"):
+                ratio = contrast.ratio(themes[theme][fg], themes[theme][bg])
+                if ratio < need:
+                    failures.append(f"{fg} on {bg} [{theme}]: {ratio:.2f} < {need} ({what})")
+        self.assertEqual(failures, [])
+
+    def test_reduced_motion_disables_animation_and_collapses_durations(self):
+        tokens = next_bytes("tokens.css").decode("utf-8")
+        names = {"--" + name for name in re.findall(r"--(dur-[\w-]+)\s*:", tokens)}
+        self.assertTrue(names, "the token file defines durations")
+        at = tokens.find("@media (prefers-reduced-motion: reduce)")
+        self.assertGreater(at, -1)
+        block = self._media_block(tokens, at)
+        for name in names:
+            self.assertIsNotNone(re.search(re.escape(name) + r"\s*:\s*0ms\s*;", block), name)
+        components = next_bytes("components.css").decode("utf-8")
+        at = components.find("@media (prefers-reduced-motion: reduce)")
+        self.assertGreater(at, -1)
+        block = self._media_block(components, at)
+        self.assertIn("animation: none", block)
+        self.assertIn("transition: none", block)
+
+    def _media_block(self, text, at):
+        start = text.find("{", at)
+        depth = 0
+        for pos in range(start, len(text)):
+            if text[pos] == "{":
+                depth += 1
+            elif text[pos] == "}":
+                depth -= 1
+                if depth == 0:
+                    return text[start:pos]
+        raise AssertionError("unbalanced braces in media block")
+
+
+class OldUiUntouched(NextCase):
+    def test_root_still_serves_the_old_shell(self):
+        server = self.start_server(lambda: {"schema_version": 1})
+        status, headers, body = self.fetch(server, "GET", "/")
+        self.assertEqual(status, 200)
+        self.assertEqual(body, resources.files("korapy").joinpath("web/index.html").read_bytes())
+        self.assertEqual(headers.get("Content-Type"), "text/html; charset=utf-8")
