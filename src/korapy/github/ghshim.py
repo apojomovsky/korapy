@@ -861,6 +861,20 @@ def _auth_refusal(words, cmd, role):
     )
 
 
+def _api_merges(api):
+    """Whether this `api` argv merges: a bare `merge` word or a `merge` endpoint path segment.
+
+    Payload text (a `-f` value merely containing "merge") never counts:
+    only the endpoint the call writes to earns the merge pointer.
+    """
+    for word in api:
+        if word == "merge":
+            return True
+        if "/" in word and "merge" in word.split("/"):
+            return True
+    return False
+
+
 def _api_refusal(words, cmd, role):
     """The `api` branch of the allow list, or None for a read."""
     api = _api_words(words, cmd)
@@ -873,7 +887,7 @@ def _api_refusal(words, cmd, role):
     write = _api_write(api)
     if write is None:
         return None
-    if any("merge" in word for word in words):
+    if _api_merges(api):
         return _refuse("api", role, _HINTS[("pr", "merge")])
     return _refuse(
         "api",

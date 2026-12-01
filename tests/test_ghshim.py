@@ -1653,6 +1653,18 @@ class AllowListTest(unittest.TestCase):
         message = ghshim.refusal_for(["api", "repos/o/r/pulls/12/merge", "-X", "PUT"], "worker")
         self.assertIn("korapy merge", message)
 
+    def test_non_merge_api_write_names_the_operator(self):
+        # The merge hint matches the endpoint path, not payload text: a
+        # write whose body merely contains "merge" names the operator.
+        for role in self.ROLES:
+            message = ghshim.refusal_for(
+                ["api", "repos/o/r/issues/1", "-X", "POST", "-f", "title=emergency fix"],
+                role,
+            )
+            self.assertIsNotNone(message)
+            self.assertNotIn("korapy merge", message)
+            self.assertIn("operator", message)
+
 
 class CommandWordsTest(unittest.TestCase):
     """Flag words never hide the dispatched command.
