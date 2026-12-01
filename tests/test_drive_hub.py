@@ -1343,6 +1343,58 @@ class CmdDriveHubBuildTest(unittest.TestCase):
         self.assertIsNotNone(seen.get("driven"))
         self.assertEqual(seen["driven"], {"blue": frozenset({"acme/app"})})
 
+    def test_claiming_pass_hands_forge_to_run_pass(self):
+        seen = {}
+
+        def spy(*args, **kwargs):
+            seen.update(kwargs)
+            return 0
+
+        with mock.patch.object(drive, "run_pass", side_effect=spy):
+            code, _logged, _errors = self.run_non_plan()
+        self.assertEqual(code, 0)
+        self.assertIsNotNone(seen.get("forge"))
+
+    def test_claiming_consults_forge_red_refuses_start(self):
+        from tests.test_forge import FakeForge
+
+        fake = FakeForge(branch_green={"acme/app": False})
+        fake_tracker = FakeTracker(
+            [reading(repo="acme/app", number=7, author="operator", updated_at=1900.0)]
+        )
+        launcher = FakeLauncher()
+        entry = trackers.RepoTracker(
+            name="app",
+            tracker_repo="acme/app",
+            operators=["operator"],
+            variant="labels",
+            tracker=fake_tracker,
+        )
+        out, err = io.StringIO(), io.StringIO()
+        self._branch_patch.stop()
+        self.addCleanup(self._branch_patch.start)
+        with (
+            mock.patch.object(drivehub, "in_pass_forge", return_value=fake),
+            mock.patch.object(
+                drive, "production_operators", return_value=({"acme/app": ["operator"]}, None)
+            ),
+            mock.patch.object(
+                trackers, "production_trackers", return_value=({"acme/app": entry}, None)
+            ),
+            mock.patch.object(drive, "production_launcher", return_value=launcher),
+            mock.patch.object(drive, "production_stopper", return_value=FakeStop()),
+            mock.patch.object(drive.sys, "stdout", out),
+            mock.patch.object(drive.sys, "stderr", err),
+        ):
+            code = drivehub.cmd_drive(argparse.Namespace(plan=False, drive_verb=None))
+        self.assertEqual(code, 0)
+        logged = out.getvalue()
+        self.assertIn("acme/app#7", logged)
+        self.assertIn("branch-green", logged)
+        self.assertIn("default branch", logged)
+        self.assertEqual(launcher.calls, [])
+        self.assertEqual(fake.branch_requested, ["acme/app"])
+
     def test_non_plan_with_unusable_token_path_is_a_usage_error(self):
         with open(os.path.join(self.config, "config.toml"), "w", encoding="utf-8") as handle:
             handle.write('[hub]\nurl = "http://host-1:8000"\nhost_id = "host-1"\n')

@@ -2,8 +2,9 @@
 
 A red default branch refuses fresh starts and auto-merge for that
 repository only; green passes; an unreadable status fails closed for
-merge and fresh starts and open for resumes. One cached check-status
-read per repository per pass. Fakes only: a temporary board store,
+merge and fresh starts and open for resumes. One cached gate read
+(branch name, status, check runs) per repository per pass. Fakes only:
+a temporary board store,
 stub policies, an in-memory tracker and forge. No `gh`, no systemd,
 no network, no real state dir.
 """
@@ -536,36 +537,37 @@ def check_runs_payload(*runs):
 
 
 class DefaultBranchGreenAdapterTest(unittest.TestCase):
-    def run_branch(self, branch="master", state="success", runs=(), fail=()):
+    def run_branch(self, branch="master", state="success", posted=0, runs=(), pages=None):
         calls = []
 
         def run(args):
             calls.append(list(args))
             key = tuple(args)
-            if key in fail:
-                raise RuntimeError("boom")
             if key == ("api", "repos/acme/app", "--jq", ".default_branch"):
                 return branch
             if key == ("api", "repos/acme/app/commits/master/status"):
-                return json.dumps({"state": state})
-            if key == (
-                "api",
-                "repos/acme/app/commits/master/check-runs?per_page=100",
-            ):
-                return json.dumps(check_runs_payload(*runs))
+                return json.dumps({"state": state, "statuses": [{"state": "success"}] * posted})
+            wanted = [list(runs)] if pages is None else [list(page) for page in pages]
+            for index, page_runs in enumerate(wanted, start=1):
+                if key == (
+                    "api",
+                    f"repos/acme/app/commits/master/check-runs?per_page=100&page={index}",
+                ):
+                    return json.dumps(check_runs_payload(*page_runs))
             raise AssertionError(f"unexpected call {args}")
 
         result = ghforge.GithubForge(run).default_branch_green("acme/app")
         return result, calls
 
     def test_success_with_no_checks_is_green(self):
-        green, calls = self.run_branch(state="success", runs=())
+        green, calls = self.run_branch(state="success", posted=1, runs=())
         self.assertTrue(green)
         self.assertEqual(len(calls), 3)
 
     def test_success_with_passing_runs_is_green(self):
         green, calls = self.run_branch(
             state="success",
+            posted=2,
             runs=[("completed", "success"), ("completed", "neutral"), ("completed", "skipped")],
         )
         self.assertTrue(green)
@@ -573,23 +575,111 @@ class DefaultBranchGreenAdapterTest(unittest.TestCase):
 
     def test_success_with_pending_run_is_red(self):
         green, _ = self.run_branch(
-            state="success", runs=[("completed", "success"), ("in_progress", None)]
+            state="success",
+            posted=1,
+            runs=[("completed", "success"), ("in_progress", None)],
         )
         self.assertFalse(green)
 
     def test_success_with_failing_run_is_red(self):
         green, _ = self.run_branch(
-            state="success", runs=[("completed", "success"), ("completed", "failure")]
+            state="success",
+            posted=1,
+            runs=[("completed", "success"), ("completed", "failure")],
         )
         self.assertFalse(green)
 
     def test_failure_with_green_runs_is_red(self):
-        green, _ = self.run_branch(state="failure", runs=[("completed", "success")])
+        green, calls = self.run_branch(state="failure", posted=2, runs=[("completed", "success")])
+        self.assertFalse(green)
+        self.assertEqual(len(calls), 2)
+
+    def test_error_with_green_runs_is_red(self):
+        green, calls = self.run_branch(state="error", posted=1, runs=[("completed", "success")])
+        self.assertFalse(green)
+        self.assertEqual(len(calls), 2)
+
+    def test_pending_with_posted_statuses_is_red(self):
+        green, calls = self.run_branch(state="pending", posted=2, runs=())
+        self.assertFalse(green)
+        self.assertEqual(len(calls), 2)
+
+    def test_pending_without_statuses_defers_to_passing_runs(self):
+        green, calls = self.run_branch(state="pending", posted=0, runs=[("completed", "success")])
+        self.assertTrue(green)
+        self.assertEqual(len(calls), 3)
+
+    def test_pending_without_statuses_and_failing_run_is_red(self):
+        green, _ = self.run_branch(state="pending", posted=0, runs=[("completed", "failure")])
         self.assertFalse(green)
 
-    def test_pending_with_no_runs_is_red(self):
-        green, _ = self.run_branch(state="pending", runs=())
+    def test_pending_without_statuses_or_runs_is_green(self):
+        green, _ = self.run_branch(state="pending", posted=0, runs=())
+        self.assertTrue(green)
+
+    def test_expected_without_statuses_defers_to_runs(self):
+        green, _ = self.run_branch(state="expected", posted=0, runs=[("completed", "success")])
+        self.assertTrue(green)
+
+    def test_pending_without_status_list_is_forge_error(self):
+        def run(args):
+            key = tuple(args)
+            if key == ("api", "repos/acme/app", "--jq", ".default_branch"):
+                return "master"
+            if key == ("api", "repos/acme/app/commits/master/status"):
+                return json.dumps({"state": "pending"})
+            raise AssertionError(f"unexpected call {args}")
+
+        with self.assertRaises(forgeiface.ForgeError):
+            ghforge.GithubForge(run).default_branch_green("acme/app")
+
+    def test_full_first_page_reads_the_second(self):
+        first = [("completed", "success")] * 100
+        green, calls = self.run_branch(state="success", posted=1, pages=[first, []])
+        self.assertTrue(green)
+        self.assertEqual(len(calls), 4)
+
+    def test_red_run_past_the_first_page_is_red(self):
+        first = [("completed", "success")] * 100
+        green, calls = self.run_branch(
+            state="success", posted=1, pages=[first, [("completed", "failure")]]
+        )
         self.assertFalse(green)
+        self.assertEqual(len(calls), 4)
+
+    def test_red_first_page_skips_the_second(self):
+        first = [("completed", "failure")] + [("completed", "success")] * 99
+        green, calls = self.run_branch(
+            state="success", posted=1, pages=[first, [("completed", "success")]]
+        )
+        self.assertFalse(green)
+        self.assertEqual(len(calls), 3)
+
+    def test_branch_name_is_cached_within_the_forge(self):
+        calls = []
+
+        def run(args):
+            calls.append(list(args))
+            key = tuple(args)
+            if key == ("api", "repos/acme/app", "--jq", ".default_branch"):
+                return "master"
+            if key == ("api", "repos/acme/app/commits/master/status"):
+                return json.dumps({"state": "success", "statuses": [{"state": "success"}]})
+            if key == (
+                "api",
+                "repos/acme/app/commits/master/check-runs?per_page=100&page=1",
+            ):
+                return json.dumps(check_runs_payload())
+            raise AssertionError(f"unexpected call {args}")
+
+        gate = ghforge.GithubForge(run)
+        self.assertTrue(gate.default_branch_green("acme/app"))
+        self.assertTrue(gate.default_branch_green("acme/app"))
+        branch_reads = [
+            call for call in calls if call == ["api", "repos/acme/app", "--jq", ".default_branch"]
+        ]
+        self.assertEqual(len(branch_reads), 1)
+        self.assertEqual(len(calls), 5)
 
     def test_bad_check_runs_shape_is_forge_error(self):
         def run(args):
@@ -600,7 +690,7 @@ class DefaultBranchGreenAdapterTest(unittest.TestCase):
                 return json.dumps({"state": "success"})
             if key == (
                 "api",
-                "repos/acme/app/commits/master/check-runs?per_page=100",
+                "repos/acme/app/commits/master/check-runs?per_page=100&page=1",
             ):
                 return json.dumps({"check_runs": [{"status": "completed"}]})
             raise AssertionError(f"unexpected call {args}")
