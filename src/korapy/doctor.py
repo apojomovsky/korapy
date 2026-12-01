@@ -1064,6 +1064,84 @@ def check_held_tickets(label, *, max_age_s, open_store, now) -> list[Check]:
     ]
 
 
+#: The `outbox` row warns when the queued writes reach this count: a
+#: burst that large never drains in one mirror pass, so the mirror is
+#: stalled or the tracker is refusing writes.
+OUTBOX_WARN_COUNT = 10
+
+#: The `outbox` row warns when the oldest queued write is older than
+#: this many seconds: the mirror drains every pass, so anything older
+#: survived several passes and the backlog is the early signal of a
+#: stuck mirror (the variant flip refuses only once it is unavoidable).
+OUTBOX_WARN_AGE_S = 3600
+
+#: How many backed-up repos one `outbox` row names before counting the rest.
+_SHOWN_OUTBOX = 5
+
+
+def check_outbox(open_store, *, now) -> list[Check]:
+    """The `outbox` attention row from the store's queued writes.
+
+    No row without a store seam. A store read that fails fails the
+    row, like the board rows. A drained outbox reads ok, and so do a
+    few fresh writes: one pass may simply not have mirrored yet. A
+    backlog warns naming the repos: the count reached
+    `OUTBOX_WARN_COUNT`, or the oldest write is older than
+    `OUTBOX_WARN_AGE_S` and survived several mirror passes. Warn-only,
+    so the row never flips the exit code on its own: it surfaces the
+    stall before a variant flip refuses with a fail.
+    """
+    if open_store is None:
+        return []
+    try:
+        with open_store() as handle:
+            rows = handle.queued_writes()
+    except Exception as err:
+        return [
+            Check(
+                "outbox",
+                "fail",
+                f"cannot read the board store: {err}",
+                "make the state dir usable, then run `korapy doctor` again",
+            )
+        ]
+    if not rows:
+        return [Check("outbox", "ok", "the outbox is drained", "")]
+    count = len(rows)
+    oldest = max(now - row.created_at for row in rows)
+    if count < OUTBOX_WARN_COUNT and oldest <= OUTBOX_WARN_AGE_S:
+        writes = "write" if count == 1 else "writes"
+        return [
+            Check(
+                "outbox",
+                "ok",
+                f"the outbox holds {count} queued {writes}, oldest {quotacli.format_age(oldest)}",
+                "",
+            )
+        ]
+    repos = sorted({row.repo for row in rows})
+    shown = ", ".join(repos[:_SHOWN_OUTBOX])
+    rest = len(repos) - _SHOWN_OUTBOX
+    tail = f" and {rest} more" if rest > 0 else ""
+    writes = "write" if count == 1 else "writes"
+    reasons = []
+    if count >= OUTBOX_WARN_COUNT:
+        reasons.append(f"{count} queued writes reach the {OUTBOX_WARN_COUNT}-write warning mark")
+    if oldest > OUTBOX_WARN_AGE_S:
+        reasons.append(
+            f"the oldest write is {quotacli.format_age(oldest)} old"
+            f" (past the {quotacli.format_age(OUTBOX_WARN_AGE_S)} warning window)"
+        )
+    return [
+        Check(
+            "outbox",
+            "warn",
+            f"the outbox holds {count} queued {writes} ({shown}{tail}): " + "; ".join(reasons),
+            "run `korapy sync --push` to drain the outbox, then run `korapy doctor` again",
+        )
+    ]
+
+
 def _check_github_transport(value: str | None) -> list[Check]:
     """The GitHub transport row: which runner the loop's reads use.
 
@@ -1498,6 +1576,7 @@ def run_checks(env: Env, *, now: float | None = None) -> list[Check]:
         *check_max_time(env.max_time_s, env.registry_rows, env.reviewer_max_time_s),
         _check_prompts(env.prompts_invalid, env.prompts_stale, env.prompts_error),
         *_check_boards(env),
+        *check_outbox(env.board_open_store, now=moment),
         *_check_github_transport(env.github_transport),
         *_check_repos(env.repo_sites),
         *_check_merge_setup(env.merge_setup),
