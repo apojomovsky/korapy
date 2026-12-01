@@ -1164,13 +1164,19 @@ class Store:
         like the store itself: ``VACUUM INTO`` follows the process
         umask, so the mode is tightened after the copy, and a copy
         that cannot be tightened is removed again, so no world-readable
-        residue stays beside the store. Raises ``StoreError`` when the
-        snapshot cannot be written or protected.
+        residue stays beside the store. A copy the database cannot
+        finish is removed again too, so a partial file never poses as
+        the day's backup. Raises ``StoreError`` when the snapshot
+        cannot be written or protected.
         """
         literal = "'" + str(path).replace("'", "''") + "'"
         try:
             self._conn.execute(f"VACUUM INTO {literal}")
         except sqlite3.Error as err:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
             raise StoreError(f"cannot back up the board store into {path}: {err}") from err
         try:
             os.chmod(path, 0o600)

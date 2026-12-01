@@ -1041,6 +1041,42 @@ class OpenTest(unittest.TestCase):
                         store.backup_into(candidate)
                 self.assertFalse(os.path.exists(candidate))
 
+    def test_backup_into_removes_a_partial_copy_on_write_failure(self):
+        class _FailingConn:
+            def execute(self, *args):
+                raise sqlite3.OperationalError("disk full")
+
+        with tempfile.TemporaryDirectory(prefix="korapy-board-") as tmp:
+            candidate = os.path.join(tmp, "board-backup-partial.sqlite")
+            with open(candidate, "wb") as handle:
+                handle.write(b"partial")
+            with self.assertRaises(board.StoreError):
+                board.Store(_FailingConn()).backup_into(candidate)
+            self.assertFalse(os.path.exists(candidate))
+
+    def test_failed_migration_backup_leaves_the_old_version(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-board-") as tmp:
+            path = os.path.join(tmp, "board.sqlite")
+            conn = sqlite3.connect(path)
+            conn.execute(
+                "CREATE TABLE items(repo TEXT NOT NULL, number INTEGER NOT NULL,"
+                " PRIMARY KEY(repo, number))"
+            )
+            conn.execute("PRAGMA user_version=3")
+            conn.commit()
+            conn.close()
+            with mock.patch.object(
+                board.Store, "backup_into", side_effect=board.StoreError("no room")
+            ):
+                with self.assertRaises(board.StoreError):
+                    board.open_store(path)
+            probe = sqlite3.connect(path)
+            try:
+                version = probe.execute("PRAGMA user_version").fetchone()[0]
+            finally:
+                probe.close()
+            self.assertEqual(version, 3)
+
     def test_corrupt_store_error_names_resync_without_a_backup(self):
         with tempfile.TemporaryDirectory(prefix="korapy-board-") as tmp:
             path = os.path.join(tmp, "board.sqlite")
