@@ -3,7 +3,13 @@
 Runs the incremental feed for the ops root's repositories (each
 ``[[repo]]`` entry; ``tracker.repo`` when set, else the clone's
 origin), with ``--resync`` for a full rebuild and ``--audit N`` for
-the rolling re-read of the N rows verified least recently. Exit codes:
+the rolling re-read of the N rows verified least recently. After a
+clean feed step each pass also runs a bounded rolling audit of the
+least-recently-verified rows (up to `sync.audit_per_pass` per repo),
+so an item the feed skipped still heals; a failing audit re-read is
+reported but never fails the pass, like a failed board add, and audit
+re-reads never count as synced, so a pass that only re-read healthy
+rows still exits 1. Exit codes:
 0 synced, 1 nothing changed, 2 a rename or a drive pass holds the
 drive lock, 3 tracker unreachable, 4 usage or configuration error.
 A read the tracker answers with a validation
@@ -70,6 +76,44 @@ def _operators(configured, tracker_repo):
         names = []
     kept = [name.strip() for name in names if isinstance(name, str) and name.strip()]
     return kept or [tracker_repo.split("/")[0]]
+
+
+def _operators_key(ops) -> tuple:
+    """The agreement key for one operator list. Pure.
+
+    Membership is what the sync and mirror steps decide on
+    (case-insensitive), so order, case and repeats never count as a
+    disagreement: only a different member set does.
+    """
+    return tuple(
+        sorted({name.lower() for name in ops or () if isinstance(name, str) and name.strip()})
+    )
+
+
+def operator_disagreement(claims) -> str | None:
+    """The first operator disagreement across projects, or None. Pure.
+
+    `claims` is `[(project name, tracker repo, operators)]` in load
+    order: two entries naming one tracker repo with different operator
+    sets disagree, and the problem names both projects and the repo, so
+    the second registration never silently loses. Order, case and
+    repeats never count (see `_operators_key`). None when every shared
+    repo agrees. The one judge for shared-tracker operators: the
+    dispatch pass and the doctor report both read through here.
+    """
+    seen: dict = {}
+    for project_name, tracker_repo, ops in claims:
+        if tracker_repo in seen:
+            first_name, first_ops = seen[tracker_repo]
+            if _operators_key(first_ops) != _operators_key(ops):
+                return (
+                    f"tracker repo {tracker_repo!r} lists different operators "
+                    f"in projects {first_name!r} and {project_name!r}: "
+                    "make tracker.operators agree"
+                )
+        else:
+            seen[tracker_repo] = (project_name, ops)
+    return None
 
 
 #: Sentinel for `tracker_repo`'s `origin`: absent means the helper
@@ -345,6 +389,11 @@ def _sync_body(
     results: dict = {}
     mirror_ops: dict = {}
     repo_trackers: dict = {}
+    try:
+        audit_limit = sync.rolling_audit_limit(root)
+    except settings.SettingsError as problem:
+        _err(str(problem), err)
+        return USAGE
     for name in names or wanted:
         tracker_repo, operators = entries[name]
         if tracker_factory is not None:
@@ -364,6 +413,8 @@ def _sync_body(
             )
             return USAGE
         try:
+            rolling_seen = 0
+            rolling_audit_errors: list = []
             if resync:
                 result = sync.resync_repo(
                     store, repo_tracker, tracker_repo, operators=operators, now=now
@@ -386,6 +437,19 @@ def _sync_body(
                     now=now,
                     cursor=store.get_cursor(tracker_repo, sync.CURSOR_NAME),
                 )
+                if not result.errors and not result.refused and not result.store_errors:
+                    rolling = sync.audit_repo(
+                        store,
+                        repo_tracker,
+                        tracker_repo,
+                        operators=operators,
+                        now=now,
+                        limit=audit_limit,
+                    )
+                    rolling_seen = rolling.items_seen
+                    rolling_audit_errors = (
+                        list(rolling.errors) + list(rolling.refused) + list(rolling.store_errors)
+                    )
             board_result = None
             if variants[name] == "board":
                 board_result = _board_step(
@@ -403,6 +467,7 @@ def _sync_body(
         results[name] = {
             "tracker": tracker_repo,
             "seen": result.items_seen + board_seen,
+            "audit_seen": rolling_seen,
             "cursor": result.cursor,
             "errors": list(result.errors) + board_errors,
             "refused": list(result.refused) + board_refused,
@@ -410,6 +475,7 @@ def _sync_body(
             "conflicts": list(result.conflicts),
             "adopt_errors": list(board_adopt_errors),
             "status_errors": list(board_status_errors),
+            "audit_errors": rolling_audit_errors,
         }
         if board_result is not None:
             results[name]["board_seen"] = board_seen
@@ -430,6 +496,8 @@ def _sync_body(
         for line in board_adopt_errors:
             _err(line, err)
         for line in board_status_errors:
+            _err(line, err)
+        for line in rolling_audit_errors:
             _err(line, err)
         for line in result.conflicts:
             _err(f"claim conflict: {line} (korapy wins)", err)
@@ -459,7 +527,11 @@ def _sync_body(
         for line in outcome.errors:
             _err(line, err)
     if as_json:
-        doc: dict = {"repos": results, "seen": seen}
+        doc: dict = {
+            "repos": results,
+            "seen": seen,
+            "audit_seen": sum(row["audit_seen"] for row in results.values()),
+        }
         if pushed is not None:
             doc["mirror"] = pushed
         out.write(json.dumps(doc, indent=2, sort_keys=True))

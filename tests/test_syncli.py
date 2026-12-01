@@ -262,6 +262,93 @@ class ExitCodeTest(SyncRootCase):
             handle.write("")
         self.assertEqual(self.run_sync(FakeTracker()), 4)
 
+    def test_default_sync_audits_the_rows_the_feed_skipped(self):
+        # Like the loop pass: an item the feed skipped still heals
+        # through the rolling audit, without a manual --audit run. The
+        # healing re-read does not count as synced, so the pass exits 1.
+        self.seed(1)
+
+        class SkippingFeedTracker(FakeTracker):
+            def changes(self, repo, cursor):
+                self.calls.append(("changes", repo, cursor))
+                return [], cursor
+
+        fake = SkippingFeedTracker(
+            [reading(number=1, author="acme", state="closed", updated_at=T0)]
+        )
+        self.assertEqual(self.run_sync(fake), 1)
+        row, _ = self.store.item(REPO, 1, now=T0)
+        self.assertEqual(row.state, "closed")
+        self.assertIn(("item", REPO, 1), fake.calls)
+
+    def test_seeded_idle_pass_exits_1_while_the_audit_rereads(self):
+        # A clean idle pass over a seeded store: the feed delivers
+        # nothing new, the rolling audit re-reads the healthy row, and
+        # the pass still exits 1 because audit re-reads never count.
+        self.seed(1)
+        self.store.set_cursor(REPO, sync.CURSOR_NAME, tracker.format_cursor(T0))
+        fake = FakeTracker([reading(number=1, author="acme", updated_at=T0 - 100)])
+        self.assertEqual(self.run_sync(fake), 1)
+        self.assertIn(("item", REPO, 1), fake.calls)
+        self.assertEqual(self.err.getvalue(), "")
+
+    def test_rolling_audit_cap_is_a_setting(self):
+        # The project file tunes the rolling audit: at most the
+        # configured rows re-read per pass, and 0 disables it.
+        with open(os.path.join(self.root, "korapy.toml"), "w", encoding="utf-8") as handle:
+            handle.write(TOML + "[sync]\naudit_per_pass = 1\n")
+        for number in (1, 2, 3):
+            self.seed(number)
+
+        class SkippingFeedTracker(FakeTracker):
+            def changes(self, repo, cursor):
+                self.calls.append(("changes", repo, cursor))
+                return [], cursor
+
+        fake = SkippingFeedTracker(
+            [reading(number=number, author="acme", updated_at=T0) for number in (1, 2, 3)]
+        )
+        self.assertEqual(self.run_sync(fake), 1)
+        reread = [call for call in fake.calls if call[0] == "item"]
+        self.assertEqual(len(reread), 1)
+
+    def test_rolling_audit_zero_disables_the_reread(self):
+        with open(os.path.join(self.root, "korapy.toml"), "w", encoding="utf-8") as handle:
+            handle.write(TOML + "[sync]\naudit_per_pass = 0\n")
+        self.seed(1)
+
+        class SkippingFeedTracker(FakeTracker):
+            def changes(self, repo, cursor):
+                self.calls.append(("changes", repo, cursor))
+                return [], cursor
+
+        fake = SkippingFeedTracker([reading(number=1, author="acme", updated_at=T0)])
+        self.assertEqual(self.run_sync(fake), 1)
+        self.assertFalse([call for call in fake.calls if call[0] == "item"])
+
+    def test_broken_rolling_audit_setting_exits_4(self):
+        with open(os.path.join(self.root, "korapy.toml"), "w", encoding="utf-8") as handle:
+            handle.write(TOML + '[sync]\naudit_per_pass = "many"\n')
+        self.assertEqual(self.run_sync(FakeTracker()), 4)
+        self.assertIn("sync.audit_per_pass", self.err.getvalue())
+
+    def test_default_sync_skips_audit_when_the_feed_failed(self):
+        self.seed(1)
+        fake = FakeTracker([reading(number=1, author="acme", updated_at=T0)])
+        fake.changes_error = "connection refused"
+        self.assertEqual(self.run_sync(fake), 3)
+        self.assertFalse([call for call in fake.calls if call[0] == "item"])
+
+    def test_failing_audit_is_reported_without_failing_the_pass(self):
+        # The rolling audit is best-effort: a row the tracker no longer
+        # knows is one audit line on stderr, never a sync error, so an
+        # empty pass still exits 1 instead of 3.
+        self.seed(1)
+        fake = FakeTracker()
+        fake.item_errors[(REPO, 1)] = tracker.TrackerError("tracker unreachable: gone")
+        self.assertEqual(self.run_sync(fake), 1)
+        self.assertIn(f"{REPO}#1", self.err.getvalue())
+
 
 class WiringTest(SyncRootCase):
     def test_tracker_repo_setting_skips_origin(self):
@@ -363,9 +450,13 @@ class WiringTest(SyncRootCase):
         fake = FakeTracker([reading(number=1, updated_at=T0)])
         self.assertEqual(self.run_sync(fake, as_json=True), 0)
         doc = json.loads(self.out.getvalue())
+        # The feed applies the row once; the rolling audit re-reads it
+        # under its own key, never counted as synced.
         self.assertEqual(doc["repos"]["app"]["seen"], 1)
+        self.assertEqual(doc["repos"]["app"]["audit_seen"], 1)
         self.assertEqual(doc["repos"]["app"]["errors"], [])
         self.assertEqual(doc["seen"], 1)
+        self.assertEqual(doc["audit_seen"], 1)
 
     def test_json_reports_tracker_errors(self):
         fake = FakeTracker()

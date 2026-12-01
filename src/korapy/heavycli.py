@@ -420,7 +420,7 @@ def cmd_rollup(args, *, state_dir=None, now=None):
     default = heavy.rollup_path(state_dir)
     failed = False
     try:
-        os.makedirs(os.path.dirname(default), exist_ok=True)
+        paths.ensure_dir(os.path.dirname(default))
         paths.atomic_write_text(default, text)
     except OSError as err:
         _err(f"cannot write the rollup to {default}: {err}")

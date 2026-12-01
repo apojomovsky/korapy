@@ -195,7 +195,7 @@ def spawn_lock():
     Not reentrant: nesting it in the same process deadlocks.
     """
     state = paths.state_dir()
-    os.makedirs(state, exist_ok=True)
+    paths.ensure_dir(state)
     with open(os.path.join(state, SPAWN_LOCK), "a", encoding="utf-8") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX)
         try:

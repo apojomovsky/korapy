@@ -1,8 +1,6 @@
 # 10: agent profiles (runtime, models and options)
 
-Status: design, awaiting maintainer approval. No code ships with this doc.
-
-Decided by the maintainer (do not reopen):
+Status: built (tickets 1 to 8 in section 10 ship as `profiles.py` and `profilecli.py`; decided by the maintainer, do not reopen):
 
 1. korapy lets the operator change not only the model backend (provider
    and model) but also the program that runs the agent: muse or omp.

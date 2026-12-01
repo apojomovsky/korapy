@@ -253,7 +253,7 @@ def _holder_identity(holder, self_pid=None, proc=None):
 @contextlib.contextmanager
 def _locked(exclusive=True, root=None):
     path = lock_path(root)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    paths.ensure_dir(os.path.dirname(path))
     with open(path, "a", encoding="utf-8") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
         try:
@@ -275,7 +275,7 @@ def _read_lease(root=None):
 
 def _write_lease(data, root=None):
     path = lease_path(root)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    paths.ensure_dir(os.path.dirname(path))
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".lease-")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -521,7 +521,7 @@ def journal_lock_path(root=None):
 @contextlib.contextmanager
 def _journal_locked(exclusive=True, root=None):
     path = journal_lock_path(root)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    paths.ensure_dir(os.path.dirname(path))
     with open(path, "a+") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
         try:
@@ -661,7 +661,7 @@ def _rotate(entries, root, now):
 
 def _write_entries(entries, root=None):
     path = journal_path(root)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    paths.ensure_dir(os.path.dirname(path))
     handle = tempfile.NamedTemporaryFile(
         "w", encoding="utf-8", dir=os.path.dirname(path), delete=False
     )
