@@ -840,6 +840,47 @@ class DriveStatusTest(unittest.TestCase):
             self.assertTrue(self.status()["lock_held"])
         self.assertFalse(self.status()["lock_held"])
 
+    def test_status_counts_only_orphan_releases(self):
+        os.makedirs(os.path.dirname(self.paths["journal_path"]), exist_ok=True)
+        with open(self.paths["journal_path"], "w", encoding="utf-8") as handle:
+            handle.write('{"event": "pass_start", "at": 1}\n')
+            handle.write(
+                '{"event": "release", "at": 2, "ticket": "app#7",'
+                ' "agent": "drive-host-1-1-a", "cause": "orphan"}\n'
+            )
+            handle.write(
+                '{"event": "release", "at": 3, "ticket": "app#8",'
+                ' "agent": "drive-host-1-2-b", "cause": "takeover"}\n'
+            )
+            handle.write(
+                '{"event": "release", "at": 4, "ticket": "app#9",'
+                ' "agent": "drive-host-1-3-c", "cause": "reviewed"}\n'
+            )
+            handle.write(
+                '{"event": "release", "at": 5, "ticket": "app#10",'
+                ' "agent": "drive-host-1-4-d", "cause": "stuck"}\n'
+            )
+            handle.write(
+                '{"event": "release", "at": 6, "ticket": "app#11",'
+                ' "agent": "drive-host-1-5-e", "cause": "research"}\n'
+            )
+            handle.write(
+                '{"event": "pass_end", "at": 7, "exit": 0, "started": 0,'
+                ' "skipped_by_reason": {}, "released": 1, "gave_up": 0}\n'
+            )
+        self.assertEqual(self.status()["released"], 1)
+
+    def test_status_ignores_untagged_releases(self):
+        os.makedirs(os.path.dirname(self.paths["journal_path"]), exist_ok=True)
+        with open(self.paths["journal_path"], "w", encoding="utf-8") as handle:
+            handle.write('{"event": "pass_start", "at": 1}\n')
+            handle.write('{"event": "release", "at": 2, "ticket": "app#7"}\n')
+            handle.write(
+                '{"event": "pass_end", "at": 3, "exit": 0, "started": 0,'
+                ' "skipped_by_reason": {}, "released": 0, "gave_up": 0}\n'
+            )
+        self.assertEqual(self.status()["released"], 0)
+
 
 class CheckLockTest(unittest.TestCase):
     def setUp(self):

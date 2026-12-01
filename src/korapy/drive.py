@@ -6301,15 +6301,11 @@ def _orphan_release_count(events) -> int:
     """The orphan releases in these journal events. Pure.
 
     The crash path's `pass_end.released`, matching the clean pass's
-    `released` counter (the claiming pass counts orphan recovery only):
-    release events carry their cause (`orphan`, `reviewed`, `takeover`,
-    `stuck`, `research`), and only `orphan` counts. Anything else (a
-    start, skip, restart, give-up, or a release of another cause, or an
-    untagged release of unknown kind) counts nothing.
+    `released` counter (the claiming pass counts orphan recovery only).
+    The count itself lives in `korapy.drivestate`, next to the snapshot
+    view that reports it; this stays as the pass's own name for it.
     """
-    return sum(
-        1 for entry in events if entry.get("event") == "release" and entry.get("cause") == "orphan"
-    )
+    return drivestate.orphan_release_count(events)
 
 
 def _pass_end_entry(events, *, at, code, started, skipped, released, start_wall) -> dict:
