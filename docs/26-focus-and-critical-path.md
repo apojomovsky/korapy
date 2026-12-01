@@ -112,11 +112,18 @@ Definitions, in dependency order:
   on, following `blocked_by` refs and milestone membership (a ticket in
   the focus milestone counts as on-path).
 - A path ticket is startable now when it is open, no stored `blocked_by`
-  ref names an open ticket, it is not claimed, it carries no hold label
-  (the hold set the gate reads: `hold.reason` plus the
-  `needs-decision` label), and it has no open linked pull (read from the row
-  pulls, or from the recorded Status verdict under `--plan`, exactly as
-  the gate does in doc 04 section 3).
+  ref names an open ticket, it is not claimed, it passes the same unheld
+  predicate the gate reads (`policies.basic`: none of the hold labels
+  `hold`, `needs-decision`, `needs-hardware`, `needs-triage`, no
+  standalone `HOLD` word in the title, no `blocked` label, plus the
+  `hold.reason` label read on the ticket and its linked pulls), and it
+  has no open linked pull (read from the row pulls, or from the recorded
+  Status verdict under `--plan`, exactly as the gate does in doc 04
+  section 3). "Never counted startable" below means never counted
+  startable-on-path: an unheld-shaped row that fails this rule is never
+  ranked `focus` or `focus-secondary` and keeps today's order with only
+  the reason string; its normal eligibility through the gate is
+  unchanged, so no gate change ships in T2 or T3.
 - The chain length of a ticket is the longest remaining dependent
   chain from it up to the target (following dependents, not blockers:
   in T<-A<-{B,C}<-D, B's length runs B->A->T). The reported length of
@@ -144,10 +151,12 @@ edge set is unknown: only a row whose stored `extra` carries a truthy
 positively synced empty edge set counts as unblocked. A row without
 that marker (its blockers were never recorded this pass, so falsy
 `blocked_by` cannot prove it has none) is named `focus-unknown`, kept
-at normal order, and never counted startable or promoted. Both listing
-adapters write the marker on every listing: the tracker `_listing`
-beside `blocked_by`, and the board `_extra` beside `blocked_by`
-(section 7, T2), including the empty list and the raw-text cases.
+at normal order, and never counted startable-on-path or promoted. Both
+row builders write the marker on every listing: the tracker row builder
+in `src/korapy/github/tracker.py` beside `"blocked_by"`, and the board
+row-extra builder in `src/korapy/github/board.py` beside
+`extra["blocked_by"]` (section 7, T2), including the empty list and the
+raw-text cases.
 
 ## 3. What the scheduler does with it
 
@@ -277,11 +286,14 @@ any new GitHub call fails its test.
   `extra["blocked_by_seen"]`), chain lengths, cross-repo edges through
   the `repomaps` resolvers, cycles reported as `focus-cycle` with no
   promotion, unknown refs kept at normal order as `focus-unknown`; the
-  tracker `_listing` and the board `_extra` write
+  tracker row builder (`src/korapy/github/tracker.py`, beside
+  `"blocked_by"`) and the board row-extra builder
+  (`src/korapy/github/board.py`, beside `extra["blocked_by"]`) write
   `extra["blocked_by_seen"] = True` on every listing. Tests: canned
   rows for each shape (linear chain, diamond, cross-repo edge, cycle,
   unknown ref, row without the marker such as an unsynced row, never
-  startable, milestone member with no edges but with the marker).
+  startable-on-path (never ranked, normal order kept), milestone member
+  with no edges but with the marker).
   GitHub calls: none, pinned by refusing tracker fakes.
 - T3: the scheduler. The focus-first post-sort inside `drive.order`
   (required kinds, then startable primary-path tickets longest-chain
