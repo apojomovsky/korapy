@@ -17,6 +17,7 @@ Secrets are never settings: tokens and keys are read at call time from
 their own stores. Nothing in the registry holds one.
 """
 
+import json
 import os
 import re
 import tomllib
@@ -26,10 +27,25 @@ from typing import TYPE_CHECKING, NamedTuple
 
 from korapy import paths
 from korapy.boardstatus import STATUS_ID_ATTRS
-from korapy.trackers import VARIANTS
 
 if TYPE_CHECKING:
     from korapy.resources import Tables
+
+
+def __getattr__(name):
+    """Lazily re-exported names kept importable without their home graph.
+
+    ``VARIANTS`` lives in ``korapy.trackers``, whose import loads the
+    GitHub adapters; resolving it here at load time would make every
+    ``settings`` reader load them too. The attribute still resolves to
+    the same object, on first use.
+    """
+    if name == "VARIANTS":
+        from korapy.trackers import VARIANTS
+
+        return VARIANTS
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 DEFAULT = "default"
 HOST = "host"
@@ -87,8 +103,10 @@ PROVIDERS = (
     "korapy.detect",
     "korapy.disk",
     "korapy.drive",
+    "korapy.drivestate",
     "korapy.freeze",
     "korapy.github.retry",
+    "korapy.github.transport",
     "korapy.hold",
     "korapy.hub",
     "korapy.launch",
@@ -114,7 +132,12 @@ def _load_providers():
 register("git.branch", str, "{type}/{issue}-{slug}", "branch name template")
 register("git.worktrees", str, ".worktrees/", "worktree root, relative to the clone")
 register("git.commits.conventional", bool, True, "enforce Conventional Commits")
-register("board.ready", str, "ready", "label that makes an issue eligible")
+register(
+    "board.ready",
+    str,
+    "",
+    "issue label dispatch requires when non-empty (empty means every issue is eligible)",
+)
 register("agents.cap", int, 1, "this project's ceiling of live agents on the host")
 
 
@@ -507,7 +530,12 @@ def _check_variant(value, where):
     The one validator for the variant, used for every ``[[repo]]`` entry
     and for the resolved value (so an environment or flag typo fails the
     same way as a file typo instead of silently running label mode).
+
+    Imported here, at call time: a load-time import would make every
+    ``settings`` reader load the tracker and GitHub adapter graphs.
     """
+    from korapy.trackers import VARIANTS
+
     if value not in VARIANTS:
         raise SettingsError(f"{where}: tracker.variant {value!r} must be one of {sorted(VARIANTS)}")
     return value
@@ -816,6 +844,25 @@ def load(root=None, repo=None, env=None, flags=None):
         host_name=host_path,
         project_name=project_path or PROJECT_FILE,
     )
+
+
+def toml_scalar(value):
+    """`value` as TOML: one scalar writer for every file korapy writes.
+
+    Booleans render as `true`/`false`, integers plain, strings as basic
+    strings with their escapes rendered. Anything else is a `TypeError`:
+    only scalars ride along here, never a table or list. The one
+    writer behind `init`'s entry rendering, `profiles`' selection
+    rendering and `projects`' registration rendering, so the three
+    can never disagree on an escape.
+    """
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, str):
+        return json.dumps(value)
+    raise TypeError(f"not a TOML scalar: {value!r}")
 
 
 def render(resolved, origin=False):

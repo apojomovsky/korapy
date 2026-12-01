@@ -70,7 +70,18 @@ from collections.abc import Callable
 from importlib import resources
 from typing import NamedTuple
 
-from korapy import detect, gc, paths, profiles, projects, runtimes, settings, tracker, worktrees
+from korapy import (
+    detect,
+    gc,
+    models,
+    paths,
+    profiles,
+    projects,
+    runtimes,
+    settings,
+    tracker,
+    worktrees,
+)
 
 OK, NOTHING, USAGE = 0, 1, 4
 
@@ -106,6 +117,13 @@ OPS_DEFAULT = ""
 #: shipped default to fall back to, so every fresh project declares its
 #: own; this is the runtime the project actually uses.
 DEFAULT_PROFILE_RUNTIME = "muse"
+
+#: The `board.ready` value a plain `init` writes. A fresh project
+#: dispatches only tickets carrying this label, through the `ready`
+#: label `github setup` bootstraps; existing projects keep today's
+#: opt-out behaviour (the setting defaults to empty) unless they set
+#: it. A test asserts this still names the bootstrapped label.
+INIT_READY_LABEL = "ready"
 
 
 class PlanInputs(NamedTuple):
@@ -254,6 +272,11 @@ def collect(path, *, git, test_cmd=None, runtime=None, cap=None, sets=(), clone_
         "agents.cap": cap,
     }
     rest.update(overrides)
+    if "board.ready" not in overrides:
+        # Fresh projects opt into dispatch through the bootstrapped
+        # ready label; an explicit `--set board.ready=` (even empty,
+        # which reads as opted out) wins over this default.
+        rest["board.ready"] = INIT_READY_LABEL
     extra = tuple(
         sorted(
             (key, value)
@@ -433,15 +456,6 @@ def remove_exclude_line(target):
     return True
 
 
-def _toml(value):
-    """A registry default or active value as TOML."""
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    if isinstance(value, int):
-        return str(value)
-    return json.dumps(value)
-
-
 def _active(inputs):
     """The `[[repo]]` entry values for `inputs`, as flat `prefix.leaf` keys."""
     active = {
@@ -455,21 +469,30 @@ def _active(inputs):
 
 def _entry_lines(name, active):
     """The `[[repo]]` block lines for entry `name` with flat `active` values."""
-    lines = ["[[repo]]", f"name = {_toml(name)}", ""]
+    lines = ["[[repo]]", f"name = {settings.toml_scalar(name)}", ""]
     groups: dict[str, list[str]] = {}
     for key in active:
         groups.setdefault(key.split(".")[0], []).append(key)
     for prefix in sorted(groups):
         lines.append(f"[repo.{prefix}]")
         for key in sorted(groups[prefix]):
-            lines.append(f"{key.split('.', 1)[1]} = {_toml(active[key])}")
+            lines.append(f"{key.split('.', 1)[1]} = {settings.toml_scalar(active[key])}")
         lines.append("")
     return lines
 
 
 def _entry_block(name, active):
-    """The `[[repo]]` block text for entry `name` (trailing newline)."""
-    return "\n".join(_entry_lines(name, active)) + "\n"
+    """The `[[repo]]` block text for entry `name` (trailing newline).
+
+    `board.ready` never lands here: `render` owns it at the top level
+    (a per-entry `[repo.board]` table would collide with the mapping
+    table setup appends), so split appends strip it here and write it to
+    the top-level `[board]` table instead (see `_split_toml_change`); a
+    stored per-entry value stays the operator's to move by hand (see
+    `_entry_values_equal`).
+    """
+    stripped = {key: value for key, value in active.items() if key != "board.ready"}
+    return "\n".join(_entry_lines(name, stripped)) + "\n"
 
 
 def _entry_values_equal(entry, name, active):
@@ -477,14 +500,21 @@ def _entry_values_equal(entry, name, active):
 
     Setup's `[repo.board]` mapping table is not init's to judge: its
     keys are excluded from the comparison, so a provisioned entry still
-    converges. Board settings init owns (such as `ready`) still compare.
+    converges. `board.ready` is init's at the top level instead (see
+    `render`), so it is excluded from both sides here: a stored
+    per-entry value (hand-added, or written by `--set` before the
+    cutover) never converges, and the re-run refuses with the diff
+    instead of silently keeping a value dispatch never reads.
     """
     if not isinstance(entry, dict) or entry.get("name") != name:
         return False
     flat = _flatten_entry(entry)
     for key in _canonical_board_table(entry.get("board")):
         flat.pop(f"board.{key}", None)
-    return flat == active
+    if "board.ready" in flat:
+        return False
+    mine = {key: value for key, value in active.items() if key != "board.ready"}
+    return flat == mine
 
 
 def _profiles_block(inputs):
@@ -494,39 +524,67 @@ def _profiles_block(inputs):
     the `[profile]` default selection naming it, so its launches resolve
     without any operator switch: there is no shipped default to fall back
     to. A `--runtime` writes that runtime instead of the default one.
-    Model chains are never written: detection does not know them.
+    Model chains are never written: detection does not know them. On a
+    runtime with its own default model (`models.missing_default_chain`)
+    the block also carries a commented chain naming the setting, so the
+    first launch does not silently bill the runtime's default.
     """
     runtime = inputs.runtime or DEFAULT_PROFILE_RUNTIME
-    return (
-        "[profile]\n"
-        f"default = {json.dumps(profiles.DEFAULT_PROFILE_NAME)}\n"
-        "\n"
-        "[profiles.default]\n"
-        f"runtime = {json.dumps(runtime)}\n"
-        "\n"
-    )
+    lines = [
+        "[profile]",
+        f"default = {json.dumps(profiles.DEFAULT_PROFILE_NAME)}",
+        "",
+        "[profiles.default]",
+        f"runtime = {json.dumps(runtime)}",
+        "",
+    ]
+    if models.missing_default_chain(runtime, {}):
+        lines += [
+            "# No [models.default] chain is declared, so every run uses the",
+            "# runtime's own default model. Declare a chain to pin one:",
+            "# [profiles.default.models.default]",
+            '# chain = ["provider-a/model-x", "provider-b/model-y"]',
+            "",
+        ]
+    return "\n".join(lines) + "\n"
 
 
 def render(inputs):
     """The `korapy.toml` text for `inputs`: the settings that differ
-    from the defaults live in the single `[[repo]]` entry; the top-level
+    from the defaults live in the single `[[repo]]` entry, except
+    `board.ready`, which lives in a top-level `[board]` table (a
+    per-entry `[repo.board]` table would collide with the mapping
+    table `github setup` appends there); the top-level
     `[profiles.default]` table (plus the `[profile]` default selection)
     is always written above it, carrying `--runtime` when one was given;
     every other registered setting is commented out with its default and
     one-line help, grouped by prefix, so the template never goes stale."""
     settings._load_providers()
     active = _active(inputs)
+    ready = active.pop("board.ready", None)
     lines = [
         "# korapy.toml, written by `korapy init`. Settings that differ",
-        "# from the defaults live in [[repo]]; everything else is",
-        "# commented out below with its default.",
+        "# from the defaults live in [[repo]] (and `[board]`); everything",
+        "# else is commented out below with its default.",
     ]
     block = _profiles_block(inputs)
     if block:
         lines.extend(block.strip("\n").splitlines())
         lines.append("")
+    if ready is not None:
+        # The opt-in `init` writes for fresh projects (`collect`
+        # defaults it; an explicit `--set` overrides it here too).
+        # Absent only when the operator explicitly set it empty, which
+        # reads as opted out, so no trace is written.
+        lines.append("[board]")
+        lines.append(f"ready = {settings.toml_scalar(ready)}")
+        lines.append("")
     lines.extend(_entry_lines(inputs.name, active))
-    commented = [key for key in settings.REGISTRY if key not in active]
+    commented = [
+        key
+        for key in settings.REGISTRY
+        if key not in active and (key != "board.ready" or ready is None)
+    ]
     lines.append("# Defaults: uncomment to override.")
     groups = {}
     for key in commented:
@@ -536,7 +594,11 @@ def render(inputs):
         lines.append(f"# [{prefix}]")
         for key in sorted(groups[prefix]):
             setting = settings.REGISTRY[key]
-            lines.append(f"# {key} = {_toml(setting.default)}  # {setting.help}")
+            # Commented defaults are human text, never parsed values, so
+            # they render through `json` directly: the shared scalar
+            # writer stays scalars-only while a list default still reads
+            # as one.
+            lines.append(f"# {key} = {json.dumps(setting.default)}  # {setting.help}")
     lines.append("")
     return "\n".join(lines)
 
@@ -590,11 +652,11 @@ def registration_text(name, root, cap):
             "# The host registration for this project, written by `korapy init`.",
             "# `korapy uninit` removes this file while its content still matches",
             "# what `korapy init` would write; edit it and `uninit` leaves it alone.",
-            f"name = {_toml(name)}",
-            f"unit_prefix = {_toml(f'{name}-agent-')}",
-            f"root = {_toml(root)}",
+            f"name = {settings.toml_scalar(name)}",
+            f"unit_prefix = {settings.toml_scalar(f'{name}-agent-')}",
+            f"root = {settings.toml_scalar(root)}",
             "floor = 0",
-            f"ceiling = {_toml(cap)}",
+            f"ceiling = {settings.toml_scalar(cap)}",
             "",
         ]
     )
@@ -607,8 +669,8 @@ def _legacy_registration_text(name, root, cap):
     wrote it, only with the older spelling.
     """
     return registration_text(name, root, cap).replace(
-        f"unit_prefix = {_toml(f'{name}-agent-')}",
-        f"unit_prefix = {_toml(f'{name}-agent')}",
+        f"unit_prefix = {settings.toml_scalar(f'{name}-agent-')}",
+        f"unit_prefix = {settings.toml_scalar(f'{name}-agent')}",
     )
 
 
@@ -857,6 +919,21 @@ def _split_profiles_converged(data, inputs):
     return _split_profile_refusal(data, inputs.runtime) is None
 
 
+def _missing_top_level_ready(data, active):
+    """Whether the parsed file needs the opt-in `active` carries.
+
+    `board.ready` lives in the top-level `[board]` table (see `render`):
+    a file predating the opt-in sets no such key, so converging or
+    appending an entry that carries a non-empty one must also write the
+    table, or the new project dispatches everything. A file that already
+    sets the key (even to empty, an explicit opt-out) converges as is.
+    """
+    if not active.get("board.ready"):
+        return False
+    board = data.get("board")
+    return not (isinstance(board, dict) and "ready" in board)
+
+
 def _split_toml_change(toml_target, inputs):
     """`(new_text, is_noop)` for the split layout's append-only `korapy.toml`.
 
@@ -865,7 +942,11 @@ def _split_toml_change(toml_target, inputs):
     entry with the same name but different values prints its diff and is
     exit 4, even with `--force`: edit it by hand. A `--runtime` the
     existing file's `[profiles.default]` table does not already carry is
-    exit 4 the same way: the shared tables are never rewritten here.
+    exit 4 the same way: the shared tables are never rewritten here. An
+    entry carrying a non-empty `board.ready` also writes the top-level
+    `[board]` table when the file sets no such key, so a project added
+    to a file from before the opt-in still dispatches only labelled
+    tickets; a `--set board.ready=` (empty, opted out) writes nothing.
     """
     active = _active(inputs)
     current = _read_text(toml_target)
@@ -886,8 +967,21 @@ def _split_toml_change(toml_target, inputs):
     if not isinstance(entries, list):
         raise InitError(f"{toml_target}: the file must hold a [[repo]] list to append to")
     matches = [e for e in entries if isinstance(e, dict) and e.get("name") == inputs.name]
+    missing_ready = _missing_top_level_ready(data, active)
     if matches and all(_entry_values_equal(m, inputs.name, active) for m in matches):
+        if missing_ready:
+            ready = active["board.ready"]
+            return _insert_top_level_ready(toml_target, current, data, ready), False
         return None, True
+    for match in matches:
+        board = match.get("board")
+        if isinstance(board, dict) and "ready" in board:
+            raise InitError(
+                f"{toml_target} holds [[repo]] {inputs.name!r} with a per-entry "
+                "[repo.board] ready: move it to the top-level [board] table by hand "
+                "(dispatch reads the project-wide value, and a per-entry table "
+                "would collide with the mapping table setup appends there)"
+            )
     if matches:
         old_block = _entry_block(inputs.name, _flatten_entry(matches[0]))
         sys.stdout.write(
@@ -904,13 +998,54 @@ def _split_toml_change(toml_target, inputs):
         sep = "\n"
     else:
         sep = "\n\n"
-    return current + sep + block, False
+    new_text = current + sep + block
+    if missing_ready:
+        # The appended entry would otherwise dispatch everything: the
+        # entry block never carries `board.ready` (see `_entry_block`),
+        # so the table goes here, at the end where a top-level table
+        # still parses as top-level.
+        ready = active["board.ready"]
+        new_text = _insert_top_level_ready(toml_target, new_text, data, ready)
+    return new_text, False
+
+
+def _insert_top_level_ready(toml_target, text, data, ready):
+    """`text` with top-level `board.ready` set to `ready`.
+
+    Appends a `[board]` table when the file has none, else inserts the
+    key after the existing header; every other byte is preserved. A
+    top-level `board` with no `[board]` header (dotted keys, a subtable
+    alone, or a non-table value) refuses with a hand-edit hint instead
+    of writing TOML that no longer parses.
+    """
+    key = f"ready = {settings.toml_scalar(ready)}\n"
+    found = _TOP_BOARD_HEADER.search(text)
+    if found is None:
+        if "board" in data:
+            raise InitError(
+                f"{toml_target} holds top-level `board` settings but no `[board]` table: "
+                "move them under a `[board]` header by hand, adding a `ready` key"
+            )
+        if text.endswith("\n\n"):
+            sep = ""
+        elif text.endswith("\n"):
+            sep = "\n"
+        else:
+            sep = "\n\n"
+        return text + sep + "[board]\n" + key
+    head = text[: found.end()] + "\n"
+    rest = text[found.end() :]
+    return head + key + (rest[1:] if rest.startswith("\n") else rest)
 
 
 #: A `[[repo]]` header line, however spaced: the entry-block scanner's
 #: only anchor. Anything else (an inline `repo = [{...}]` table, a
 #: quoted variant) is unscannable and reported as exit 4.
 _REPO_HEADER = re.compile(r"^\s*\[\[\s*repo\s*\]\]\s*(?:#.*)?$")
+
+#: A top-level `[board]` header line, however spaced: never `[repo.board]`
+#: (whose `board]` tail cannot match this) and never a `[board.*]` subtable.
+_TOP_BOARD_HEADER = re.compile(r"^\s*\[board\]\s*(?:#.*)?$", re.MULTILINE)
 
 #: The board table header exactly: never the `priority_map` subtable.
 _BOARD_HEADER = re.compile(r"^\s*\[repo\.board\]\s*(?:#.*)?$")
@@ -950,22 +1085,24 @@ def render_board_table(spec, provision):
     asked = {field.concept for field in spec.fields}
     lines = ["[repo.board]"]
     lines.append(
-        f"project_owner = {_toml(provision.owner)}  # board owner, written by korapy github setup"
+        f"project_owner = {settings.toml_scalar(provision.owner)}  # board owner, written by korapy github setup"
     )
     if provision.number is not None:
         lines.append(f"project_number = {provision.number}")
     else:
-        lines.append(f"project_id = {_toml(provision.project_id)}")
+        lines.append(f"project_id = {settings.toml_scalar(provision.project_id)}")
     for concept, attr in tracker.BOARD_CONCEPT_ATTRS:
         name = live.get(concept)
         if concept in asked and name:
-            lines.append(f"{attr} = {_toml(name)}")
+            lines.append(f"{attr} = {settings.toml_scalar(name)}")
     if provision.priority_map:
         lines.append("")
         lines.append("[repo.board.priority_map]  # live option id to rank; names are comments only")
         for option_id, rank in _ordered_board_map(provision.priority_map):
             comment = rank.title() if rank in tracker.PRIORITIES else rank
-            lines.append(f"{_toml(option_id)} = {_toml(rank)}  # {comment}")
+            lines.append(
+                f"{settings.toml_scalar(option_id)} = {settings.toml_scalar(rank)}  # {comment}"
+            )
     return "\n".join(lines) + "\n"
 
 

@@ -21,10 +21,6 @@ is still 0: saturation is routine dispatch state, not an error.
 """
 
 import argparse
-import contextlib
-import datetime
-import errno
-import fcntl
 import hashlib
 import io
 import json
@@ -35,7 +31,7 @@ import sqlite3
 import sys
 import time
 import unicodedata
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 
 from korapy import (
@@ -43,6 +39,7 @@ from korapy import (
     admission,
     board,
     boardsweep,
+    boardstatus,
     disk,
     eligibility,
     freeze,
@@ -67,18 +64,53 @@ from korapy import (
     units,
     worktrees,
 )
-from korapy import syncli
+from korapy import drivestate, repomaps, syncli
 from korapy import tracker as iface
-from korapy.eligibility import LinkedPull, StartRequest, TicketRow
+from korapy.eligibility import LinkedPull
+from korapy.ordering import GateInput, milestone_suffix, order
 
 OK, NO, RACE, UNREACHABLE, USAGE = 0, 1, 2, 3, 4
 
-settings.register(
-    "drive.max_starts_per_day",
-    int,
-    50,
-    "real starts one dispatch pass may launch per calendar day (plans never count)",
-)
+#: Stages 1 and 2 of the drive split: the host-state helpers live in
+#: `korapy.drivestate` and the repo-map helpers in `korapy.repomaps`.
+#: `drive` re-exports the same objects, so existing readers keep
+#: working while importers move to the new homes.
+LOCK_NAME = drivestate.LOCK_NAME
+LockHeld = drivestate.LockHeld
+LockError = drivestate.LockError
+lock_path = drivestate.lock_path
+check_lock = drivestate.check_lock
+drive_lock = drivestate.drive_lock
+DRIVE_DIRNAME = drivestate.DRIVE_DIRNAME
+JOURNAL_NAME = drivestate.JOURNAL_NAME
+JOURNAL_ARCHIVE_PREFIX = drivestate.JOURNAL_ARCHIVE_PREFIX
+JOURNAL_MAX = drivestate.JOURNAL_MAX
+ARCHIVE_KEEP_DAYS = drivestate.ARCHIVE_KEEP_DAYS
+PAUSE_NAME = drivestate.PAUSE_NAME
+DAY_NAME = drivestate.DAY_NAME
+JournalError = drivestate.JournalError
+drive_dir = drivestate.drive_dir
+journal_path = drivestate.journal_path
+pause_path = drivestate.pause_path
+day_path = drivestate.day_path
+log_event = drivestate.log_event
+pause_reason = drivestate.pause_reason
+read_day_count = drivestate.read_day_count
+write_day_count = drivestate.write_day_count
+drive_status = drivestate.drive_status
+TIMER_NAME = drivestate.TIMER_NAME
+SERVICE_NAME = drivestate.SERVICE_NAME
+TIMER_TIMEOUT_S = drivestate.TIMER_TIMEOUT_S
+timer_state = drivestate.timer_state
+_day_string = drivestate._day_string
+production_repo_maps = repomaps.production_repo_maps
+is_project_maps = repomaps.is_project_maps
+tracker_key = repomaps.tracker_key
+project_tracker_key = repomaps.project_tracker_key
+area_configs_for = repomaps.area_configs_for
+_is_project_maps = repomaps.is_project_maps
+_tracker_key = repomaps.tracker_key
+_project_tracker_key = repomaps.project_tracker_key
 
 settings.register(
     "drive.agent_host",
@@ -125,6 +157,24 @@ settings.register(
     check=_positive_calls,
 )
 
+#: Default cap on the REST calls one pass spends through its trackers:
+#: twelve passes an hour (the 5-minute period) may spend 3600 calls an
+#: hour between them, which is what refills between passes (60
+#: points a minute). A pass past its budget stops its loop reads early
+#: and leaves the rest for the next pass, while agent and forge-action
+#: calls keep spending the bucket's reserved share.
+DEFAULT_REST_MAX_CALLS = 300
+
+settings.register(
+    "drive.rest_max_calls",
+    int,
+    DEFAULT_REST_MAX_CALLS,
+    "max REST calls one pass spends through its trackers (loop reads "
+    "and writes; agent and forge-action calls draw the reserved share "
+    "instead; the rest carries to the next pass)",
+    check=_positive_calls,
+)
+
 settings.register(
     "drive.area_prefix",
     str,
@@ -157,21 +207,12 @@ settings.register(
     "last) instead of by priority alone",
 )
 
-#: The lock file inside the state dir.
-LOCK_NAME = "drive.lock"
-
 #: The agent id prefix the loop mints. Claim routing trusts only this
 #: prefix to tell a managed holder (an id this loop minted) from a
 #: foreign one (an operator or another host, adopted through resync).
 #: The only parser for it; the minter lands with the claims pass,
 #: reusing this prefix.
 MANAGED_PREFIX = "drive-"
-
-#: Required kinds first: resume and fix rounds for already-claimed
-#: tickets before new starts, so in-flight work is not starved by new
-#: tickets. Review waits its turn with the starts, and research with
-#: the starts too: it claims and launches exactly like one.
-KIND_GROUP = {"resume": 0, "fix": 0, "start": 1, "review": 1, "research": 1}
 
 
 def is_managed_agent(agent) -> bool:
@@ -213,17 +254,6 @@ def mint_agent(repo, number, *, host, now) -> str:
     return f"{MANAGED_PREFIX}{digest}-{int(number)}"
 
 
-def priority_rank(priority) -> int:
-    """The board priority's rank, higher first. Pure.
-
-    Follows the tracker's highest-first priority order; anything outside
-    it (including no priority) ranks zero and sorts last.
-    """
-    if priority in iface.PRIORITIES:
-        return len(iface.PRIORITIES) - iface.PRIORITIES.index(priority)
-    return 0
-
-
 def route_kind(kind, holder) -> str:
     """The effective kind for `kind` against the row's holder. Pure.
 
@@ -234,225 +264,6 @@ def route_kind(kind, holder) -> str:
     if not holder and kind in ("resume", "fix"):
         return "start"
     return kind
-
-
-@dataclass(frozen=True)
-class GateInput:
-    """One candidate entering the gate order: who wants it, and the row.
-
-    `request` is None for an open claimed row no project requested this
-    pass: withdrawn by this pass's eligibility, which the first gate
-    skips. `row` is None when the request names a ticket with no store
-    row, which the first gate also skips. `wait` is the board row's
-    `tracker_updated_at`, annotating the candidate with how long the
-    ticket has waited.
-    """
-
-    project: str
-    request: StartRequest | None
-    row: TicketRow | None
-    wait: float = 0.0
-
-
-#: The milestone sort component for a row without an open milestone:
-#: closed or missing milestones sort last, where priority decides.
-_MILESTONE_LAST: tuple = (2, "", ())
-
-#: A stored milestone due date counts as dated only in this shape: the
-#: full UTC timestamp the tracker sync writes. Anything else fails
-#: closed to dateless, so string compare always orders chronologically.
-_DUE_RE = re.compile(r"(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})Z")
-
-
-def _due_is_iso(due) -> bool:
-    """Whether a stored milestone due date is a real UTC timestamp. Pure.
-
-    The one check for the shape `row_milestone` normalizes on, shared
-    with the plan reasons that name a stored value failing it.
-    """
-    if not isinstance(due, str):
-        return False
-    match = _DUE_RE.fullmatch(due)
-    if match is None:
-        return False
-    year, month, day, hour, minute, second = map(int, match.groups())
-    try:
-        datetime.datetime(year, month, day, hour, minute, second)
-    except ValueError:
-        return False
-    return True
-
-
-def row_milestone(row) -> tuple[str | None, str | None, bool]:
-    """``(title, due_on, closed)`` for a policy row. Pure.
-
-    The one reader for the milestone the tracker carried on the row's
-    extra, shared by the milestone sort and the plan reasons. Only a
-    non-blank title counts, and only a full ISO UTC timestamp counts
-    as dated; a missing concept, odd data, an empty title, or a due
-    date outside that shape reads as no milestone (or no due date),
-    so ordering never raises.
-    """
-    extra = getattr(row, "extra", None)
-    if not isinstance(extra, dict):
-        return None, None, False
-    title = extra.get("milestone")
-    if not isinstance(title, str) or not title.strip():
-        return None, None, False
-    due = extra.get("milestone_due")
-    if not _due_is_iso(due):
-        due = None
-    return title, due, bool(extra.get("milestone_closed"))
-
-
-def _stored_due(row):
-    """The raw stored milestone due value, even when outside ISO shape. Pure.
-
-    A diagnostic for the plan reasons: `row_milestone` normalizes a
-    bad value to no due date for the sort, and the reason names the
-    stored value through here. Missing stays missing (``None``).
-    """
-    extra = getattr(row, "extra", None)
-    if not isinstance(extra, dict):
-        return None
-    return extra.get("milestone_due")
-
-
-def _natural_key(title: str) -> tuple:
-    """A version-aware sort key for a milestone title. Pure.
-
-    Digit runs compare numerically (``v2`` before ``v10``), the rest
-    case-insensitively, so version titles order lowest first and every
-    title still orders deterministically.
-    """
-    key = []
-    for part in re.split(r"(\d+)", title, flags=re.ASCII):
-        if part.isdigit():
-            try:
-                key.append((0, int(part)))
-                continue
-            except ValueError:
-                pass
-        key.append((1, part.lower()))
-    return tuple(key)
-
-
-def milestone_sort_key(row) -> tuple:
-    """The milestone-first component for a policy row: lower orders earlier. Pure.
-
-    Open milestones with a due date come first (earliest due date,
-    ties by version title), then open milestones without one (lowest
-    version title), then closed or missing milestones last (priority
-    decides among them). `row_milestone` admits only full ISO UTC
-    timestamps as dated, so the string compare orders chronologically;
-    only a non-blank title counts, and odd data reads as no milestone,
-    so ordering never raises.
-    """
-    title, due, closed = row_milestone(row)
-    if title is None or closed:
-        return _MILESTONE_LAST
-    if due is None:
-        return (1, "", _natural_key(title))
-    return (0, due, _natural_key(title))
-
-
-def _section3_key(item, before=(), after=()) -> tuple:
-    """The shared section 3 key, with `before` and `after` slotted in. Pure.
-
-    The one composition behind both orders: the required-kind group,
-    then `before` (the milestone component for the milestone-first
-    re-sort), then the priority rank and the wait, then `after` (the
-    project for today's order), then the repo and number for
-    determinism. Withdrawn rows (no request) sort after every
-    requested kind; missing rows sort with unknown priority and zero
-    wait.
-    """
-    return (
-        KIND_GROUP.get(item.request.kind, 2) if item.request is not None else 2,
-        *before,
-        -priority_rank(item.row.priority if item.row is not None else ""),
-        item.wait,
-        *after,
-        item.request.repo
-        if item.request is not None
-        else (item.row.repo if item.row is not None else ""),
-        item.request.number
-        if item.request is not None
-        else (item.row.number if item.row is not None else 0),
-    )
-
-
-def _today_key(item) -> tuple:
-    """Today's section 3 key for one candidate. Pure.
-
-    The project, not the milestone, follows the wait, so other
-    projects keep today's order byte-for-byte.
-    """
-    return _section3_key(item, after=(item.project,))
-
-
-def _milestone_key(item) -> tuple:
-    """The milestone-first key for one opted-in candidate. Pure.
-
-    Required kinds still group first; then the milestone component
-    (earliest due date, then version title, unmilestoned and
-    closed-milestone last), then the priority rank, the wait, and the
-    repo and number for determinism. The project is constant inside
-    one project's re-sort, so it stays out of the key.
-    """
-    return _section3_key(
-        item,
-        before=(milestone_sort_key(item.row) if item.row is not None else _MILESTONE_LAST,),
-    )
-
-
-def _milestone_suffix(row) -> str:
-    """The plan-reason tail naming the row's milestone. Pure.
-
-    The one computation for the milestone reason suffix, shared by
-    the gated verdicts and the host-full shortcut: `; milestone none`
-    for unmilestoned rows, `; milestone <title>` (with ` (closed)`
-    for a closed milestone), and a bad-due note when the stored due
-    date is outside ISO shape.
-    """
-    title, _, closed = row_milestone(row)
-    if title is None:
-        return "; milestone none"
-    suffix = f"; milestone {title}"
-    if closed:
-        suffix += " (closed)"
-    raw_due = _stored_due(row)
-    if raw_due is not None and raw_due != "" and not _due_is_iso(raw_due):
-        suffix += f" (bad due {raw_due})"
-    return suffix
-
-
-def order(entries: Sequence[GateInput], *, milestone_first=frozenset()) -> list[GateInput]:
-    """The candidates in section 3 order. Pure.
-
-    Required kinds first, then board priority higher first, then longest
-    wait oldest first, then the project, repo and number for
-    determinism. Withdrawn rows (no request) sort after every requested
-    kind; missing rows sort with unknown priority and zero wait.
-    `milestone_first` names the projects whose candidates instead
-    order by milestone first (earliest due date, then version title,
-    unmilestoned and closed-milestone last) ahead of the priority rank,
-    but only among that project's own candidates: each opted-in
-    project's entries re-sort by the milestone key into the slots
-    today's order gives them, and every other candidate stays exactly
-    where today puts it. With the setting off the order is byte-identical
-    to the plain call.
-    """
-    opted = set(milestone_first or ())
-    ranked = sorted(entries, key=_today_key)
-    staged = {}
-    for project in opted:
-        group = [item for item in ranked if item.project == project]
-        if group:
-            staged[project] = iter(sorted(group, key=_milestone_key))
-    if not staged:
-        return ranked
-    return [next(staged[item.project]) if item.project in staged else item for item in ranked]
 
 
 @dataclass(frozen=True)
@@ -676,11 +487,13 @@ def gate(
     verdict the real pass would print. Every input is plain data or an
     injected seam (`read_labels`); nothing is launched,
     claimed or written. With no pulls on the row the linked-pull check
-    is skipped, which is what `--plan` builds: it never contacts the
-    tracker. Unreadable pulls (None) refuse every kind instead, failing
-    closed like the hold labels, so a hold label sitting only on a
-    linked pull is never missed; the first read error rides the row and
-    names the cause in the skip.
+    reads the recorded board review instead, which is what `--plan`
+    builds: it never contacts the tracker, so a card the board shows
+    in review at last sync still refuses a fresh start. Unreadable
+    pulls (None) refuse every kind instead, failing closed like the
+    hold labels, so a hold label sitting only on a linked pull is
+    never missed; the first read error rides the row and names the
+    cause in the skip.
     """
     if candidate.request is None:
         row = candidate.row
@@ -829,6 +642,13 @@ def gate(
                 "row",
                 f"{ref}: pull #{opened[0].number} is open, not a fresh start, skipped",
             )
+        if row.board_review:
+            return _skip(
+                candidate,
+                kind,
+                "row",
+                f"{ref}: board shows in review at last sync, not a fresh start, skipped",
+            )
 
     if kind == "start" and area_prefix:
         refusal = area_refusal(
@@ -926,18 +746,6 @@ def gate(
     )
 
 
-class LockHeld(Exception):
-    """Another pass holds the drive lock (exit 2)."""
-
-    exit_code = 2
-
-
-class LockError(Exception):
-    """The lock could not be set up: bad directory or file (exit 4)."""
-
-    exit_code = 4
-
-
 class ForeignRepoError(Exception):
     """A gated candidate names a repo its project does not drive (exit 4)."""
 
@@ -954,152 +762,6 @@ class Candidate:
     kind: str
     verdict: str
     reason: str
-
-
-def lock_path():
-    """The single-instance lock file: inside the state dir.
-
-    The only path join for it (AGENTS.md, "One fact, one place").
-    """
-    return os.path.join(paths.state_dir(), LOCK_NAME)
-
-
-#: Safety and observability state. The journal lives in its own
-#: directory; the pause file and the day counter sit beside the lock in
-#: the state dir, each resolved here and nowhere else.
-DRIVE_DIRNAME = "drive"
-JOURNAL_NAME = "journal.jsonl"
-JOURNAL_ARCHIVE_PREFIX = "journal-"
-JOURNAL_MAX = 500
-ARCHIVE_KEEP_DAYS = 14
-PAUSE_NAME = "drive.pause"
-DAY_NAME = "drive.starts.json"
-
-
-class JournalError(Exception):
-    """Drive safety state is missing or unreadable (exit 4 at the loop)."""
-
-
-def drive_dir():
-    """The drive journal directory: inside the state dir."""
-    return os.path.join(paths.state_dir(), DRIVE_DIRNAME)
-
-
-def journal_path(base=None):
-    """The live drive journal file, under `base` or the drive dir."""
-    return os.path.join(base if base is not None else drive_dir(), JOURNAL_NAME)
-
-
-def pause_path():
-    """The pause file: inside the state dir."""
-    return os.path.join(paths.state_dir(), PAUSE_NAME)
-
-
-def day_path():
-    """The day counter file: inside the state dir."""
-    return os.path.join(paths.state_dir(), DAY_NAME)
-
-
-def _day_string(now):
-    """The UTC calendar date of `now`, the day counter's key."""
-    return datetime.datetime.fromtimestamp(now, datetime.timezone.utc).date().isoformat()
-
-
-def _archive_stamp(entry_at, today):
-    """The archive date for one journal line: its own date, else today."""
-    if isinstance(entry_at, bool):
-        return today
-    if isinstance(entry_at, (int, float)):
-        try:
-            return (
-                datetime.datetime.fromtimestamp(entry_at, datetime.timezone.utc).date().isoformat()
-            )
-        except (OverflowError, OSError, ValueError):
-            return today
-    return today
-
-
-def _rotate_journal(live, directory, today):
-    """Rotation inside the append: past the max, oldest move to archives.
-
-    Archives are `journal-YYYY-MM-DD.jsonl` by entry date; archives older
-    than two weeks are deleted. Unparseable lines keep today's date, so
-    rotation never drops what it cannot read.
-    """
-    pruned: list[str] = []
-    if len(live) <= JOURNAL_MAX:
-        return live, pruned
-    rest = live[: len(live) - JOURNAL_MAX]
-    kept = live[len(live) - JOURNAL_MAX :]
-    by_date: dict[str, list[str]] = {}
-    for line in rest:
-        try:
-            entry = json.loads(line)
-        except ValueError:
-            entry = None
-        stamp = _archive_stamp(entry.get("at"), today) if isinstance(entry, dict) else today
-        by_date.setdefault(stamp, []).append(line)
-    for stamp, rows in sorted(by_date.items()):
-        path = os.path.join(directory, f"{JOURNAL_ARCHIVE_PREFIX}{stamp}.jsonl")
-        with open(path, "a", encoding="utf-8") as handle:
-            for row in rows:
-                handle.write(row + "\n")
-        pruned.append(os.path.basename(path))
-    try:
-        names = os.listdir(directory)
-    except OSError:
-        names = []
-    for name in names:
-        if not (name.startswith(JOURNAL_ARCHIVE_PREFIX) and name.endswith(".jsonl")):
-            continue
-        stamp = name[len(JOURNAL_ARCHIVE_PREFIX) : -len(".jsonl")]
-        try:
-            file_day = datetime.date.fromisoformat(stamp)
-        except ValueError:
-            continue
-        if (datetime.date.fromisoformat(today) - file_day).days > ARCHIVE_KEEP_DAYS:
-            try:
-                os.remove(os.path.join(directory, name))
-            except OSError:
-                continue
-            pruned.append(name)
-    return kept, pruned
-
-
-def log_event(path, event):
-    """Append one JSON object line to the drive journal, rotating as needed."""
-    directory = os.path.dirname(path)
-    if directory:
-        os.makedirs(directory, exist_ok=True)
-    try:
-        with open(path, encoding="utf-8") as handle:
-            live = [line for line in handle.read().splitlines() if line.strip()]
-    except FileNotFoundError:
-        live = []
-    today = _archive_stamp(event.get("at"), _day_string(time.time()))
-    live.append(json.dumps(event, sort_keys=True))
-    live, _ = _rotate_journal(live, directory or ".", today)
-    paths.atomic_write_text(path, "".join(line + "\n" for line in live))
-
-
-def pause_reason(path, freeze_path=None):
-    """The effective pause reason: the pause file, else the freeze, else None.
-
-    One resolver for every reader: the dispatch pass, the snapshot and
-    the dashboard all ask here, so a freeze holds the same pause with
-    no second flag. The operator pause wins when both stand.
-    """
-    try:
-        with open(path, encoding="utf-8") as handle:
-            text = handle.read()
-    except FileNotFoundError:
-        pass
-    else:
-        first = text.splitlines()[0].strip() if text.splitlines() else ""
-        return first if first else "paused by operator"
-    if freeze_path is not None:
-        return freeze.active_reason(freeze_path)
-    return None
 
 
 def _freeze_item_state(tracker_factory):
@@ -1134,228 +796,55 @@ def _release_freeze(freeze_path, pause_path, tracker_factory, out):
     return True
 
 
-def read_day_count(path, today):
-    """Starts already launched on `today`: 0 when absent or a prior date."""
-    try:
-        with open(path, encoding="utf-8") as handle:
-            data = json.load(handle)
-    except FileNotFoundError:
-        return 0
-    except (OSError, ValueError) as err:
-        raise JournalError(f"day counter {path} is unreadable: {err}") from None
-    if not isinstance(data, dict) or data.get("date") != today:
-        return 0
-    starts = data.get("starts")
-    if isinstance(starts, bool) or not isinstance(starts, int) or starts < 0:
-        raise JournalError(f"day counter {path} is corrupt")
-    return starts
+#: How long the installed timer waits after one pass ends before it
+#: starts the next: the default `drive.period`, baked into the unit at
+#: install time. Changing the setting takes a reinstall; a hand-edited
+#: unit keeps working until one overwrites it.
+TIMER_GAP = "5min"
 
-
-def write_day_count(path, today, count):
-    """Record `count` starts launched on `today`, atomically."""
-    directory = os.path.dirname(path)
-    if directory:
-        os.makedirs(directory, exist_ok=True)
-    payload = json.dumps({"date": today, "starts": count}, sort_keys=True) + "\n"
-    paths.atomic_write_text(path, payload)
-
-
-def check_lock(path):
-    """Whether another pass holds the drive lock now: read-only.
-
-    A missing lock file means no holder. Only contention reads held;
-    any other lock failure raises.
-    """
-    try:
-        fd = os.open(path, os.O_RDONLY)
-    except FileNotFoundError:
-        return False
-    try:
-        try:
-            _flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as err:
-            if err.errno in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES):
-                return True
-            raise
-    finally:
-        os.close(fd)
-    return False
-
-
-def drive_status(
-    *, now, max_starts, journal_path, pause_path, freeze_path=None, day_path, lock_path
-):
-    """The `snapshot` drive section from host state (pure reads).
-
-    Raises JournalError when the journal is missing or corrupt, so the
-    section reports a section error instead of crashing. A missing day
-    counter reads as zero starts; a corrupt one raises too. A corrupt
-    freeze file never raises here: the section reports it as an
-    unreadable freeze holding the pause, so the dashboard names it.
-    """
-    try:
-        with open(journal_path, encoding="utf-8") as handle:
-            raw = handle.read().splitlines()
-    except FileNotFoundError:
-        raise JournalError(f"no drive passes recorded yet ({journal_path})") from None
-    entries = []
-    for lineno, line in enumerate(raw, 1):
-        if not line.strip():
-            continue
-        try:
-            data = json.loads(line)
-        except ValueError:
-            raise JournalError(f"drive journal {journal_path} line {lineno} is not JSON") from None
-        if (
-            not isinstance(data, dict)
-            or not isinstance(data.get("event"), str)
-            or isinstance(data.get("at"), bool)
-            or not isinstance(data.get("at"), (int, float))
-        ):
-            raise JournalError(
-                f"drive journal {journal_path} line {lineno} is not a drive entry"
-            ) from None
-        if data["event"] == "pass_end":
-            exit_code = data.get("exit")
-            if isinstance(exit_code, bool) or not isinstance(exit_code, int):
-                raise JournalError(
-                    f"drive journal {journal_path} line {lineno} pass_end has no exit"
-                ) from None
-        entries.append(data)
-    starts = [index for index, item in enumerate(entries) if item["event"] == "pass_start"]
-    if not starts:
-        raise JournalError(f"drive journal {journal_path} records no pass")
-    tail = entries[starts[-1] :]
-    ends = [item for item in tail if item["event"] == "pass_end"]
-    end = ends[-1] if ends else None
-    skipped: dict[str, int] = {}
-    waits: list[dict[str, str]] = []
-    for item in tail:
-        if item["event"] == "skip":
-            code = item.get("code") or "skip"
-            skipped[str(code)] = skipped.get(str(code), 0) + 1
-            # One named wait per skipped ticket, in journal order: the
-            # plan band names the ticket and the reason instead of a
-            # bare count. Entries keep the journal's own words; the
-            # dashboard strips the ticket prefix when it renders.
-            waits.append(
-                {
-                    "ticket": item.get("ticket"),
-                    "code": str(code),
-                    "reason": item.get("reason"),
-                }
-            )
-    today = _day_string(now)
-    used = read_day_count(day_path, today)
-    frozen = False
-    freeze_until: list = []
-    freeze_error = None
-    try:
-        reason = pause_reason(pause_path, freeze_path)
-        if freeze_path is not None:
-            record = freeze.read_freeze(freeze_path)
-            if record is not None:
-                frozen = True
-                freeze_until = list(record["until"])
-    except freeze.FreezeError as err:
-        frozen = True
-        freeze_error = str(err)
-        try:
-            reason = pause_reason(pause_path)
-        except OSError:
-            reason = None
-        if reason is None:
-            reason = f"freeze unreadable: {err}"
-    return {
-        "last_pass_at": tail[0]["at"],
-        "last_exit": end["exit"] if end is not None else None,
-        "lock_held": check_lock(lock_path),
-        "paused": reason is not None,
-        "pause_reason": reason,
-        "pause_file": PAUSE_NAME,
-        "frozen": frozen,
-        "freeze_until": freeze_until,
-        "freeze_file": freeze.FREEZE_NAME,
-        "freeze_error": freeze_error,
-        "starts_today": used,
-        "starts_remaining": max(0, max_starts - used),
-        "max_starts_per_day": max_starts,
-        "started": sum(1 for item in tail if item["event"] == "start"),
-        "skipped_by_reason": skipped,
-        "waits": waits,
-        "released": sum(1 for item in tail if item["event"] == "release"),
-        "gave_up": sum(1 for item in tail if item["event"] == "give_up"),
-    }
-
-
-#: The flock seam: production locks with fcntl, tests assign a fake.
-_flock: Callable[[int, int], None] = fcntl.flock
-
-
-@contextlib.contextmanager
-def drive_lock(path):
-    """Hold a non-blocking exclusive flock on `path` for the pass.
-
-    Creates the lock file when missing. Raises `LockHeld` only for
-    lock contention (`EWOULDBLOCK`, `EAGAIN`, `EACCES`); setup, open
-    and other lock failures raise `LockError`. The lock releases when
-    the context exits.
-    """
-    parent = os.path.dirname(path)
-    if parent:
-        try:
-            os.makedirs(parent, exist_ok=True)
-        except OSError as err:
-            raise LockError(f"cannot set up the drive lock: {err}")
-    try:
-        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
-    except OSError as err:
-        raise LockError(f"cannot open the drive lock {path}: {err}")
-    try:
-        _flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError as err:
-        os.close(fd)
-        if err.errno in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES):
-            raise LockHeld(f"another drive pass is already running (lock {path})")
-        raise LockError(f"cannot lock {path}: {err}")
-    try:
-        yield
-    finally:
-        os.close(fd)
-
-
-#: The user timer that repeats the dispatch pass, and the service it
-#: starts. One fact, one place: the doctor names the same timer, and the
-#: install step writes these exact file names.
-TIMER_NAME = "korapy-drive.timer"
-SERVICE_NAME = "korapy-drive.service"
-
-#: How often the installed timer wakes a pass: the default `drive.period`,
-#: baked into the unit at install time. Changing the setting takes a
-#: reinstall; a hand-edited unit keeps working until one overwrites it.
-TIMER_ON_CALENDAR = "*:0/5"
+#: One systemd timespan token: a number with an optional unit, the
+#: grammar `OnUnitInactiveSec=` parses. A bare number reads as seconds.
+_TIMESPAN_TOKEN = re.compile(
+    r"\d+(?:\.\d+)?"
+    r"(?:us|usec|µs|ms|msec|s|sec|secs|second|seconds"
+    r"|m|min|mins|minute|minutes"
+    r"|h|hr|hrs|hour|hours|d|day|days|w|week|weeks"
+    r"|M|month|months|y|year|years)?"
+)
 
 
 def _nonblank_period(value):
-    """One timer cadence's shape, for the settings layer: a non-blank string.
+    """One timer gap's shape, for the settings layer: a non-blank string.
 
     The settings layer names the file and key around this rule. The
-    value renders verbatim into the installed `OnCalendar=` line, so a
-    blank cadence would install a timer that never wakes, and a control
-    character would bake a malformed unit that fails only later at
-    daemon-reload: both fail here, exit 4, before anything is written.
+    value renders verbatim into the installed `OnUnitInactiveSec=`
+    line, so a blank gap would install a timer that never wakes, and a
+    control character would bake a malformed unit that fails only later
+    at daemon-reload: both fail here, exit 4, before anything is
+    written. Every whitespace-separated token must be a systemd
+    timespan (a number with an optional unit like `5min`), so a typo
+    such as `5 bananas` or `-5min` fails here too instead of at
+    daemon-reload.
     """
     if not isinstance(value, str) or not value.strip():
-        raise ValueError(f"must be a non-blank OnCalendar cadence, not {value!r}")
+        raise ValueError(f"must be a non-blank timer gap, not {value!r}")
     if any(_is_control_or_separator(ch) for ch in value):
+        raise ValueError(f"must be a non-blank timer gap without control characters, not {value!r}")
+    if any(ch in value for ch in "*?:/,") or not any(ch.isdigit() for ch in value):
         raise ValueError(
-            f"must be a non-blank OnCalendar cadence without control characters, not {value!r}"
+            f"must be a systemd timespan gap like '5min', not {value!r} "
+            "(OnCalendar cadences such as '*:0/5' are no longer accepted)"
+        )
+    if any(_TIMESPAN_TOKEN.fullmatch(token) is None for token in value.split()):
+        raise ValueError(
+            f"must be a systemd timespan gap like '5min', not {value!r} "
+            "(OnCalendar cadences such as '*:0/5' are no longer accepted)"
         )
     return value
 
 
 def _is_control_or_separator(char):
-    """Whether `char` could break the single `OnCalendar=` line it renders into.
+    """Whether `char` could break the single `OnUnitInactiveSec=` line it renders into.
 
     Every Unicode control or format character (category C) is refused,
     and so are the line and paragraph separators (U+2028 is Zl, not C,
@@ -1369,8 +858,8 @@ def _is_control_or_separator(char):
 settings.register(
     "drive.period",
     str,
-    TIMER_ON_CALENDAR,
-    "systemd OnCalendar cadence at which the installed timer wakes a pass",
+    TIMER_GAP,
+    "systemd timespan the installed timer waits after one pass ends before it starts the next",
     check=_nonblank_period,
 )
 
@@ -1379,9 +868,7 @@ settings.register(
 #: installed unit, never this default.
 TIMER_KORAPY_BIN = "%h/.local/bin/korapy"
 
-#: Timeout for the read-only `systemctl is-enabled` query and for the
-#: install step's `daemon-reload` and `enable` calls.
-TIMER_TIMEOUT_S = 30
+SERVICE_TIMEOUT_START_SEC = drivestate.SERVICE_TIMEOUT_START_SEC
 
 
 class TimerError(ValueError):
@@ -1395,7 +882,8 @@ def service_text(korapy_bin=TIMER_KORAPY_BIN) -> str:
 
     `korapy_bin` is the binary the unit starts; the default is the
     `make install` location. The pass itself never installs or enables
-    anything: only the explicit `install-timer` step writes units.
+    anything: only the explicit `install-timer` step writes units. The
+    start timeout kills a hung pass instead of freezing dispatch.
     """
     return (
         "[Unit]\n"
@@ -1404,16 +892,19 @@ def service_text(korapy_bin=TIMER_KORAPY_BIN) -> str:
         "[Service]\n"
         "Type=oneshot\n"
         f"ExecStart={korapy_bin} drive\n"
+        f"TimeoutStartSec={SERVICE_TIMEOUT_START_SEC}\n"
     )
 
 
 def timer_text(period=None) -> str:
-    """The shipped timer unit: wake the pass, catching up one missed tick. Pure.
+    """The shipped timer unit: start a pass once the gap after the last one ends. Pure.
 
-    `period` is the `OnCalendar=` cadence; None renders the shipped
-    default. A blank period, or one with control characters, raises
-    `TimerError` (exit 4): the seam fails closed no matter which caller
-    passes it.
+    `period` is the `OnUnitInactiveSec=` gap; None renders the shipped
+    default. A blank period, one with control characters, or an old
+    `OnCalendar` cadence raises `TimerError` (exit 4): the seam fails
+    closed no matter which caller passes it. There is no catch-up: a
+    pass that outlasts the gap delays the next one instead of stacking
+    behind it.
     """
     if period is not None:
         try:
@@ -1425,8 +916,7 @@ def timer_text(period=None) -> str:
         "Description=run the korapy dispatch pass on its schedule\n"
         "\n"
         "[Timer]\n"
-        f"OnCalendar={TIMER_ON_CALENDAR if period is None else period}\n"
-        "Persistent=true\n"
+        f"OnUnitInactiveSec={TIMER_GAP if period is None else period}\n"
         "\n"
         "[Install]\n"
         "WantedBy=timers.target\n"
@@ -1448,55 +938,6 @@ def unit_paths(env=None) -> tuple:
     """(service path, timer path) the install step writes. Pure."""
     directory = timer_dir(env)
     return os.path.join(directory, SERVICE_NAME), os.path.join(directory, TIMER_NAME)
-
-
-def timer_state(run=units.default_run) -> str:
-    """Whether the user timer is enabled: one of "enabled", "disabled",
-    "masked" or "missing". Pure over the `run` seam.
-
-    The enabled words read as "enabled" and the masked words as
-    "masked"; "disabled", "static", "indirect", "generated" and
-    "transient" read as "disabled"; the known not-installed answers
-    read as "missing". A manager that cannot be asked raises
-    `units.Unreachable` (exit 3): a missing `systemctl`, a dead bus,
-    or an answered state outside those known words, success or not.
-    An unknown answer is never guessed at.
-    """
-    import subprocess
-
-    try:
-        proc = run(["systemctl", "--user", "is-enabled", TIMER_NAME], timeout=TIMER_TIMEOUT_S)
-    except (OSError, subprocess.SubprocessError) as err:
-        raise units.Unreachable(f"cannot ask whether {TIMER_NAME} is enabled: {err}") from err
-    if proc.returncode == 127:
-        detail = (proc.stderr or "").strip() or "systemctl not found (exit 127)"
-        raise units.Unreachable(f"cannot ask whether {TIMER_NAME} is enabled: {detail}")
-    out = ((proc.stdout or "").strip().split() or [""])[0]
-    err_text = (proc.stderr or "").strip()
-    if proc.returncode == 0 and out in ("enabled", "enabled-runtime"):
-        return "enabled"
-    low = f"{out} {err_text}".lower()
-    if "failed to connect to bus" in low or "no medium found" in low:
-        raise units.Unreachable(f"cannot ask whether {TIMER_NAME} is enabled: {err_text or out}")
-    if out in ("masked", "masked-runtime"):
-        return "masked"
-    if out in (
-        "disabled",
-        "static",
-        "indirect",
-        "generated",
-        "transient",
-    ):
-        return "disabled"
-    if (
-        "failed to get unit file state" in low
-        or "could not be found" in low
-        or "no such file" in low
-    ):
-        return "missing"
-    raise units.Unreachable(
-        f"cannot read the {TIMER_NAME} state: {(err_text or out or proc.returncode)}"
-    )
 
 
 def _timer_systemctl(args, run):
@@ -1531,10 +972,11 @@ def install_timer(
     `enable --now` the timer. Returns the (service, timer) paths. Only
     this function writes or enables units: passes never call it, and the
     CLI reaches it only through `korapy drive install-timer`. `period`
-    is the `OnCalendar=` cadence baked into the timer unit (None keeps
-    the shipped default); the install-timer step resolves it from the
-    `drive.period` setting. A blank period raises `TimerError` before
-    anything is written.
+    is the `OnUnitInactiveSec=` gap baked into the timer unit (None
+    keeps the shipped default); the install-timer step resolves it from
+    the `drive.period` setting. A blank, control-character, or
+    calendar-shaped period raises `TimerError` before anything is
+    written.
     """
     timer = timer_text(period)
     directory = timer_dir(env)
@@ -1568,7 +1010,7 @@ def _default_live(registered, *, mapping=None, git=None):
     """
     mapping = _resolved_maps(registered, mapping, syncli._git if git is None else git)
     return {
-        (project, *_project_tracker_key(project, (repo, number), mapping))
+        (project, *project_tracker_key(project, (repo, number), mapping))
         for project, repo, number in launch.admission_state(
             registered, units.list_units, registry.config(), ""
         )
@@ -1789,10 +1231,28 @@ def production_review_reader(registered, *, git, mapping=None):
     short name another project also names still finds its record
     under that short name. Raises SettingsError for bad registry
     or project settings, like the sibling production builders: the
-    pass refuses instead of gating blind.
+    pass refuses instead of gating blind. A record the drive cannot
+    prove (no drive-started reviewer session behind it, via
+    `reviewrecord.proving_leaf`) reads as no record: the loop only
+    ever sees what a reviewer it started wrote, so a forged record
+    lands the ticket back in `review-missing` (and one reprompt)
+    instead of wedging it as merge-ready.
     """
     mapping = _resolved_maps(registered, mapping, git)
-    return reviewrecord.store_reader(_local_pairs(mapping))
+    pairs = _local_pairs(mapping)
+    read = reviewrecord.store_reader(pairs)
+
+    def proven(repo, number):
+        # An unresolvable key raises naming it, like the reader itself.
+        short = reviewrecord.local_repo(repo, pairs)
+        record = read(repo, number)
+        if record is None:
+            return None
+        if reviewrecord.proving_leaf(record, short, number) is None:
+            return None
+        return record
+
+    return proven
 
 
 def _review_missing(holder, newest, reviews, key) -> bool:
@@ -1831,9 +1291,9 @@ def needs_reprompt(holder, newest, reviews, key, reprompted) -> bool:
 
 
 #: The empty resume mark inside one reviewer session leaf. A file
-#: directly under the ticket root is refused: `paths._legacy_session`
-#: reads any direct child file as a legacy generation-0 session, so
-#: the mark lives inside the reviewer leaf, where neither half of
+#: directly under the ticket root is refused: `prompts` reads any
+#: direct child file as a legacy generation-0 session, so the mark
+#: lives inside the reviewer leaf, where neither half of
 #: `ticket_sessions` nor `latest_record` ever sees it.
 REPROMPT_MARK = ".reprompted"
 
@@ -1878,14 +1338,6 @@ def reprompt_message(repo, number, commit, author) -> str:
     )
 
 
-def _reprompt_mark(repo, number, gen, *, sessions_root=None):
-    """The resume mark path inside one reviewer session leaf."""
-    return os.path.join(
-        paths.role_session_dir(repo, number, "reviewer", gen, root=sessions_root),
-        REPROMPT_MARK,
-    )
-
-
 def _write_reprompt_mark(mark) -> bool:
     """Write the resume mark; False when it cannot be written.
 
@@ -1916,8 +1368,9 @@ def _remote_tip(clone, branch, run):
 def _reprompt_mark_for(repo, number, reviewer, *, tgt, sessions_root):
     """(mark, None) for the finished reviewer session leaf, or (None, refusal).
 
-    Resolves the owning target, the unit prefix and the generation of
-    the finished reviewer session to the resume mark path. Any failure
+    Confirms that the newest reviewer session, which resume will open,
+    started the finished unit. Unit generations count across roles;
+    session generations count only within a role. Any failure
     is a `(outcome, reason)` refusal and the skip stands.
     """
     if tgt is None:
@@ -1938,12 +1391,16 @@ def _reprompt_mark_for(repo, number, reviewer, *, tgt, sessions_root):
             "refused: the reviewer session is unknown",
             "the reviewer session is unknown",
         )
-    _short, _num, gen = parsed
     try:
-        mark = _reprompt_mark(tgt.repo, number, gen, sessions_root=sessions_root)
-    except paths.PathError as err:
+        session_dir = prompts.newest_session(tgt.repo, number, "reviewer", root=sessions_root)
+        if session_dir is not None and reviewer in units.started_units(session_dir):
+            return os.path.join(session_dir, REPROMPT_MARK), None
+    except (paths.PathError, units.UnitsError) as err:
         return None, (f"refused: {err}", "the reviewer session is unknown")
-    return mark, None
+    return None, (
+        "refused: the reviewer session is unknown",
+        "the reviewer session is unknown",
+    )
 
 
 def _reprompt_one(repo, number, reviewer, *, title, tgt, mark, run):
@@ -1974,7 +1431,7 @@ def _reprompt_one(repo, number, reviewer, *, title, tgt, mark, run):
             "refused: the reviewer prompt names no author",
             "the reviewer prompt names no author",
         )
-    if author == reviewer:
+    if reviewrecord.is_self_review({"reviewer": reviewer, "author": author}):
         return (
             "refused: the author is the reviewer itself",
             "the author is the reviewer itself",
@@ -2262,13 +1719,26 @@ def pulls_check_needed(row, *, hold_label) -> bool:
     return is_managed_agent(holder)
 
 
-def merged_since_for(repo, numbers, claims_by_key) -> float | None:
+#: How far back the merged-pull listing ever pages, in days. The
+#: oldest live claim bounds the listing, but a claim older than this
+#: would page through history every pass: the cutoff reads as the
+#: claim start capped at this horizon behind the pass's ``now``.
+MERGED_SINCE_HORIZON_DAYS = 30
+
+
+def merged_since_for(repo, numbers, claims_by_key, *, now: float | None) -> float | None:
     """The oldest live claim start behind these tickets, else None. Pure.
 
     Only claimed tickets bound the closed-pull listing: a merge older
     than every live claim predates them all, so the merged-pull scope
     could never fire on it. A repo with no live claim lists no closed
-    pull requests and costs no extra call.
+    pull requests and costs no extra call. The cutoff never reaches
+    past the horizon behind the pass: history older than that costs
+    pages every pass without changing a verdict. ``now`` has no
+    default: every caller passes the pass time, or an explicit None
+    when no ticket carries a live claim. A missing pass time behind
+    live claims raises ``TypeError`` instead of paging history without
+    a bound.
     """
     starts = []
     for number in numbers:
@@ -2277,10 +1747,15 @@ def merged_since_for(repo, numbers, claims_by_key) -> float | None:
         claimed_at = claims_by_key.get((repo, number))
         if isinstance(claimed_at, (int, float)) and not isinstance(claimed_at, bool):
             starts.append(claimed_at)
-    return min(starts) if starts else None
+    if not starts:
+        return None
+    if now is None:
+        raise TypeError("merged_since_for needs the pass time: no bound without now")
+    oldest = min(starts)
+    return max(oldest, now - MERGED_SINCE_HORIZON_DAYS * 86400)
 
 
-def linked_pulls_map(keys, index_for, *, max_calls, errors=None, claims_by_key=None):
+def linked_pulls_map(keys, index_for, *, max_calls, errors=None, claims_by_key=None, now=None):
     """{(repo, number): linked pulls} for these tickets, one listing per repo.
 
     The pass's one linked-pull source: the row builders (eligibility
@@ -2288,7 +1763,8 @@ def linked_pulls_map(keys, index_for, *, max_calls, errors=None, claims_by_key=N
     the same pulls with no second lookup. Each repo lists its open
     pull requests plus its merged pull requests updated since the
     oldest live claim behind its tickets (`merged_since_for`, None
-    when nothing is claimed) once, and every ticket looks itself up
+    when nothing is claimed, capped at the horizon behind `now`) once,
+    and every ticket looks itself up
     in that listing; a ticket in no listing reads as carrying no
     pulls. An unreadable repo maps its tickets to None, and readers
     fail those tickets closed; a ticket the listing reads as empty
@@ -2296,7 +1772,10 @@ def linked_pulls_map(keys, index_for, *, max_calls, errors=None, claims_by_key=N
     unreadable ticket is recorded there, so the rows built from the
     map can name the cause. `max_calls` caps the listing calls for the
     pass: repos past the cap map to None with a "pulls lookup
-    limited" cause. Returns (found, calls, limited).
+    limited" cause. `now` may stay omitted only when no ticket
+    carries a live claim; with live claims the pass time is required,
+    and an omitted one fails instead of paging history unbounded.
+    Returns (found, calls, limited).
     """
     by_repo: dict = {}
     for key in dict.fromkeys(keys):
@@ -2317,12 +1796,12 @@ def linked_pulls_map(keys, index_for, *, max_calls, errors=None, claims_by_key=N
             limited = True
             refuse(f"pulls lookup limited at {max_calls} call(s)")
             continue
+        # The cutoff computes outside the listing's try: a missing pass
+        # time fails the map instead of dissolving into one repo's
+        # refusal with a confusing cause.
+        cutoff = merged_since_for(repo, by_repo[repo], claims_by_key, now=now)
         try:
-            by_issue, used, complete = index_for(
-                repo,
-                remaining,
-                merged_since=merged_since_for(repo, by_repo[repo], claims_by_key),
-            )
+            by_issue, used, complete = index_for(repo, remaining, merged_since=cutoff)
         except Exception as exc:
             refuse(str(exc) or type(exc).__name__)
             continue
@@ -2546,6 +2025,37 @@ def render(rows, *, label, plan=True, pulls_calls=0, pulls_limited=False):
     return "\n".join(lines) + "\n"
 
 
+def render_json(rows, *, label, pulls_calls=0, pulls_limited=False):
+    """The candidate table as a JSON document, same rows as `render`.
+
+    One object per row in table order, plus the pulls accounting the
+    summary line carries, so a coordinator parses one shape instead
+    of the table text. Pure.
+    """
+    return (
+        json.dumps(
+            {
+                "label": label,
+                "candidates": [
+                    {
+                        "project": row.project,
+                        "repo": row.repo,
+                        "number": row.number,
+                        "kind": row.kind,
+                        "verdict": row.verdict,
+                        "reason": row.reason,
+                    }
+                    for row in rows
+                ],
+                "pulls_calls": pulls_calls,
+                "pulls_limited": pulls_limited,
+            },
+            sort_keys=True,
+        )
+        + "\n"
+    )
+
+
 def _read_inputs(
     store,
     out,
@@ -2646,7 +2156,31 @@ def claim_starts(store, items):
     return starts
 
 
-def _released_rows(items, released, *, pulls_by_key=None, pulls_errors=None, claims_by_key=None):
+def board_review_keys(store, items):
+    """{(repo, number): recorded in review} for the items. One query each.
+
+    The one builder of the board-review map the rows carry: the store
+    keeps the recorded Status verdict outside the items, and
+    `status_set_of` is its one resolver for it. A card whose recorded
+    derived state is `review` carried an open linked pull at the last
+    sync, so a pulls-less pass (a plan, which never contacts the
+    tracker) still refuses a fresh start on it instead of starting
+    blind. Any other recorded state, or no record, maps to False. A
+    store failure raises, and the caller fails the pass instead of
+    gating blind.
+    """
+    found = {}
+    for item in items:
+        record = store.status_set_of(item.repo, item.number)
+        found[(item.repo, item.number)] = (
+            record is not None and record.derived == boardstatus.REVIEW
+        )
+    return found
+
+
+def _released_rows(
+    items, released, *, pulls_by_key=None, pulls_errors=None, claims_by_key=None, review_by_key=None
+):
     """{(repo, number): row} with this pass's releases applied. Pure.
 
     The gate and the missing-record log read the same map, so a freed
@@ -2659,6 +2193,8 @@ def _released_rows(items, released, *, pulls_by_key=None, pulls_errors=None, cla
     claimed ticket's claim start for the merged-pull scope; a released
     row reads as unclaimed, like a row missing from the map. The gate
     reads the same row pulls, so the two never disagree.
+    `review_by_key` carries each ticket's recorded board review verdict;
+    a released row keeps its record, like a row missing from the map.
     """
     by_key = {
         (row.repo, row.number): row
@@ -2667,6 +2203,7 @@ def _released_rows(items, released, *, pulls_by_key=None, pulls_errors=None, cla
             pulls_by_key=pulls_by_key,
             pulls_errors=pulls_errors,
             claims_by_key=claims_by_key,
+            review_by_key=review_by_key,
         )
     }
     for key in released or ():
@@ -2697,30 +2234,104 @@ def milestone_first_for(registered):
     return opted
 
 
-def area_configs_for(registered):
-    """Per-project (prefix, hold_until_merged, fail_open). Pure lookup.
+def ready_labels_for(registered):
+    """Per-project `board.ready` label: `{name: label}`. Pure lookup.
 
-    The one resolver for a pass: `_launching_pass` resolves once and
-    threads the map into `_gate_all` (gate params, extended fetch
-    set) and the claiming pass (in-pass re-check), so a project
-    setting never resolves twice two ways in one pass. A project whose
-    settings fail to load is left out of the map and reads as opted
-    out: the same broken file already fails the pass through the quota
-    settings the main loop resolves for that project, so this reader
-    adds no second problem for the same file.
+    The one resolver for a pass: `_gate_all` resolves once and passes
+    each project's value to its policy, so the setting never resolves
+    twice two ways in one pass. An empty label reads as opted out: the
+    policy selects as before. A project whose settings fail to load is
+    left out of the map, like the area configs: the pre-pass skips it
+    instead of reading it as opted out and spending pulls lookups its
+    rows never use, and the main loop reports the quota problem for the
+    same file, so this reader adds no second problem for it.
     """
-    configs = {}
+    labels = {}
     for project in registered:
         try:
             resolved = settings.load(root=project.root)
         except settings.SettingsError:
             continue
-        configs[project.name] = (
-            resolved["drive.area_prefix"],
-            resolved["drive.area_hold_until_merged"],
-            resolved["drive.area_fail_open"],
-        )
-    return configs
+        labels[project.name] = resolved["board.ready"]
+    return labels
+
+
+def hold_labels_for(registered):
+    """Per-project `board.hold_label`: `({name: label}, {name: [labels]})`. Pure lookup.
+
+    The one resolver for a pass: the plan and claiming passes resolve
+    once and pass each project's value to its policy and gate, so the
+    setting never resolves twice two ways in one pass. Each entry
+    resolves through the REPO layer (the same layer setup, `new` and
+    `doctor` read), so an entry's `[repo.board] hold_label` reaches the
+    policy and the gate; a project with no entries reads the top-level
+    value. A project whose settings fail to load is left out of both
+    maps like the area configs: the caller falls back to the shared
+    hold label for it, and the quota read the main loop already does
+    reports the same file, so this reader adds no second problem for
+    it. A project whose entries disagree has no single label: it stays
+    out of the labels map and is named in the disagreements map (`{name:
+    sorted labels}`), so the pass skips its rows with one loud problem
+    instead of driving them under the wrong label.
+    """
+    labels = {}
+    disagreed = {}
+    for project in registered:
+        try:
+            names = settings.repo_names(project.root)
+        except settings.SettingsError:
+            continue
+        try:
+            if names:
+                found = {
+                    settings.load(root=project.root, repo=name)["board.hold_label"]
+                    for name in names
+                }
+                if len(found) != 1:
+                    disagreed[project.name] = sorted(found)
+                    continue
+                labels[project.name] = found.pop()
+            else:
+                labels[project.name] = settings.load(root=project.root)["board.hold_label"]
+        except settings.SettingsError:
+            continue
+    return labels, disagreed
+
+
+def shared_hold_label_problem(registered, git, *, resolved=None) -> str | None:
+    """The cross-project hold-label disagreement, or None when every shared repo agrees.
+
+    One claim per `[[repo]]` entry: the entry's tracker repo (through
+    the shared `syncli.repo_operators` mapping, the same mapping the
+    operator check reads) with the entry's resolved `board.hold_label`
+    (the same REPO-layer read `hold_labels_for`, setup, `new` and the
+    doctor use). Judged through the shared `syncli.hold_label_disagreement`,
+    the same judge the doctor report reads, so the pass and the report
+    never disagree. A repo entry that does not resolve, or whose label
+    does not load, contributes no claim: the project, repo and quota
+    rows already carry those failures. `resolved` maps each registered
+    root to its already-resolved entries (every root in `registered`
+    must have one); with none, the builder resolves its own.
+    """
+    claims = []
+    for project in registered:
+        if resolved is None:
+            try:
+                names = settings.repo_names(project.root)
+            except settings.SettingsError:
+                return None
+            entries, problem = syncli.repo_operators(project.root, names, git)
+            if problem is not None or entries is None:
+                return None
+        else:
+            entries = resolved[project.root]
+        for name, (tracker_repo, _ops) in entries.items():
+            try:
+                label = settings.load(root=project.root, repo=name)["board.hold_label"]
+            except settings.SettingsError:
+                continue
+            claims.append((project.name, tracker_repo, label))
+    return syncli.hold_label_disagreement(claims)
 
 
 def _gate_all(
@@ -2746,8 +2357,12 @@ def _gate_all(
     index_for=None,
     pulls_max_calls=None,
     claims_by_key=None,
+    review_by_key=None,
     driven,
     area_configs=None,
+    ready_labels=None,
+    hold_labels=None,
+    hold_disagreements=None,
 ):
     """Eligibility plus the section 3 gate order over every candidate.
 
@@ -2783,7 +2398,12 @@ def _gate_all(
     None reads every row as unclaimed) scopes the merged-pull check to
     merges newer than the claim start, and bounds the closed-pull
     listing to the same cutoff, so every merge the scope could fire
-    on is listed. The dependency block resolves every stored
+    on is listed. `review_by_key` ({(repo, number): recorded in review}
+    from `board_review_keys`, None reads every row as no recorded
+    review) carries the board's stored Status verdict onto the rows,
+    so a pulls-less pass (a plan, which never contacts the tracker)
+    still refuses a fresh start on a card the board shows in review.
+    The dependency block resolves every stored
     `blocked_by` ref against the same rows the gate reads, so a
     blocked ticket skips with its blocker named and `--plan` shows
     why with no tracker contact. `pulls_max_calls` (None reads
@@ -2820,6 +2440,12 @@ def _gate_all(
     for the opted-in project names its milestone in the reason
     (`milestone none` for unmilestoned rows, and a bad-due note when
     the stored due date is outside ISO shape), so `--plan` shows it.
+    `hold_disagreements` ({project name: its conflicting
+    `board.hold_label` values}, resolved once per pass beside the
+    labels) fails a project closed: the pre-pass spends no pulls
+    lookups on its rows, and the main loop reports the conflict and
+    skips the project, so no row is selected or gated under the
+    shared fallback label. None reads as no disputes.
     Nothing is written.
     """
     if driven is None:
@@ -2852,24 +2478,54 @@ def _gate_all(
             policy_errors[project.name] = problem
     if area_configs is None:
         area_configs = area_configs_for(registered)
+    if ready_labels is None:
+        ready_labels = ready_labels_for(registered)
+    if hold_labels is None:
+        hold_labels, resolved = hold_labels_for(registered)
+        if hold_disagreements is None:
+            hold_disagreements = resolved
+    if hold_disagreements is None:
+        hold_disagreements = {}
+    hold_for = hold_labels.get
     milestone_projects = {name for name, on in milestone_first_for(registered).items() if on}
     if index_for is not None:
-        wanted: set = set()
+        wanted: dict = {}
         for project in registered:
             policy = policies.get(project.name)
             if policy is None:
                 continue
+            if project.name not in ready_labels:
+                # Settings failed to load: the main loop reports the
+                # quota problem and skips the project, so the pre-pass
+                # skips it too instead of reading it as opted out and
+                # spending pulls lookups its rows never use.
+                continue
+            if project.name in hold_disagreements:
+                # Entries disagree on the hold label: the main loop
+                # reports the conflict and skips the project, so the
+                # pre-pass spends no pulls lookups on rows the pass
+                # never uses.
+                continue
+            label = hold_for(project.name, hold_label)
             try:
-                requests = policy.eligible(eligibility.rows_from_items(items), now=now)
+                requests = policy.eligible(
+                    eligibility.rows_from_items(items, review_by_key=review_by_key),
+                    now=now,
+                    ready=ready_labels[project.name],
+                    hold_label=label,
+                )
             except eligibility.EligibilityError:
                 continue
             for request in requests:
-                wanted.add((request.repo, request.number))
-        pre_by_key = _released_rows(items, released, claims_by_key=claims_by_key)
+                wanted.setdefault((request.repo, request.number), []).append(label)
+        pre_by_key = _released_rows(
+            items, released, claims_by_key=claims_by_key, review_by_key=review_by_key
+        )
         fetch_keys = {
             key
-            for key in wanted
-            if key[0] in union and pulls_check_needed(pre_by_key.get(key), hold_label=hold_label)
+            for key, labels in wanted.items()
+            if key[0] in union
+            and any(pulls_check_needed(pre_by_key.get(key), hold_label=label) for label in labels)
         }
         if any(prefix for prefix, _, _ in area_configs.values()):
             for project in registered:
@@ -2897,6 +2553,7 @@ def _gate_all(
                 max_calls=pulls_max_calls,
                 errors=pull_errors,
                 claims_by_key=claims_by_key,
+                now=now,
             )
             if pulls_limited:
                 unchecked = sum(1 for key in fetch_keys if pulls_by_key.get(key) is None)
@@ -2911,6 +2568,7 @@ def _gate_all(
         pulls_by_key=pulls_by_key,
         pulls_errors=pull_errors,
         claims_by_key=claims_by_key,
+        review_by_key=review_by_key,
     )
     waits = {(item.repo, item.number): item.tracker_updated_at for item in items}
     area_rows_by_project: dict = {}
@@ -2932,6 +2590,13 @@ def _gate_all(
         if project.name in policy_errors:
             problems.append(f"korapy drive: {policy_errors[project.name]}")
             continue
+        if project.name in hold_disagreements:
+            values = ", ".join(repr(value) for value in hold_disagreements[project.name])
+            problems.append(
+                f"korapy drive: project {project.name}: conflicting board.hold_label "
+                f"entries ({values}), skipping its rows until they agree"
+            )
+            continue
         policy = policies.get(project.name)
         if policy is None:
             print(
@@ -2940,13 +2605,18 @@ def _gate_all(
             )
             continue
         project_rows = eligibility.rows_from_items(
-            shown, pulls_by_key=pulls_by_key, pulls_errors=pull_errors
+            shown,
+            pulls_by_key=pulls_by_key,
+            pulls_errors=pull_errors,
+            review_by_key=review_by_key,
         )
         area_rows_by_project[project.name] = project_rows
         try:
             requests = policy.eligible(
                 project_rows,
                 now=now,
+                ready=ready_labels.get(project.name, ""),
+                hold_label=hold_for(project.name, hold_label),
             )
         except eligibility.EligibilityError as problem:
             problems.append(f"korapy drive: {problem}")
@@ -2996,7 +2666,7 @@ def _gate_all(
     for candidate in order(candidates, milestone_first=milestone_projects):
         suffix = ""
         if candidate.project in milestone_projects and candidate.row is not None:
-            suffix = _milestone_suffix(candidate.row)
+            suffix = milestone_suffix(candidate.row)
         if candidate.request is not None and candidate.row is not None:
             holder_now = candidate.row.agent if candidate.row is not None else ""
             effective_kind = route_kind(candidate.request.kind, holder_now)
@@ -3024,7 +2694,7 @@ def _gate_all(
         verdict = gate(
             candidate,
             read_labels=read_labels,
-            hold_label=hold_label,
+            hold_label=hold_for(candidate.project, hold_label),
             live=live_set,
             limits=limits,
             quota_source=quota_for.get(candidate.project, EMPTY_QUOTA),
@@ -3058,7 +2728,7 @@ def _gate_all(
     )
 
 
-def _pass(
+def plan_rows(
     store,
     out,
     err,
@@ -3081,36 +2751,15 @@ def _pass(
     repo_map=None,
     review_reader=None,
     driven,
-) -> int:
-    """One read-only pass: join eligibility to store rows, gate, print.
+):
+    """The read-only plan's candidate table, without printing it.
 
-    Nothing is synced, claimed, enqueued, started, mirrored or journaled.
-    A project whose policy or quota settings fail is skipped with one
-    error line; the pass still gates every other project and exits 4.
-    `agent_states`, `agent_tickets`, `finished_for` and `agent_roles`
-    feed the reviewer and fix-round readiness exactly like the claiming
-    pass, so the plan shows the verdicts the real pass would print;
-    all are reads only. `live_units` filters the finished-reviewer
-    simulation the same way the claiming pass filters its release, so
-    a live unit's row gates as still claimed here too; without it every
-    finished reviewer row simulates as released. The production CLI
-    supplies the host units. `repo_map` is the pass's one
-    per-project short-to-tracker map, threaded to the admission live set.
-    `review_reader` feeds the gate's fix-round threshold from the
-    session dirs (reads only, like the registry); with none the
-    threshold sees no records, exactly as before. Only rows in a
-    repository the pass drives are read, so a foreign row never
-    reaches the lookup and prints no error line. Both passes also
-    log each unheld finished reviewer (outcome `ok`) with no record
-    once, naming the ticket and the reviewer, before the table, so a
-    kept claim never logs a line the gate did not skip on. The plan
-    never lists pull requests: every row reads empty pulls and the
-    summary counts zero pulls calls, so a dry run contacts no tracker.
-    `driven` ({project name: tracker repos it drives}, through the one
-    `driven_repos` resolver; required, and an empty mapping drives
-    nothing) keeps each project on its own repositories, and each
-    project with a dropped row prints how many foreign rows it
-    ignored.
+    The same join and gate `_pass` prints: `(table, problems,
+    pulls_calls, pulls_limited, None)`, or `(None, [], 0, False,
+    fatal)` when the pass cannot proceed. `out` carries the
+    missing-record log lines callers discard or keep; the table
+    itself is returned, so `korapy why` can pick one ticket's row
+    while the pass prints the whole table.
     """
     ctx, fatal = _read_inputs(
         store,
@@ -3128,7 +2777,7 @@ def _pass(
         repo_map=repo_map,
     )
     if fatal is not None:
-        return fatal
+        return None, [], 0, False, fatal
     (
         items,
         registered,
@@ -3158,6 +2807,12 @@ def _pass(
         else None
     )
     released = reviewed_claims(authors, finished, live_units=plan_live)
+    try:
+        review_by_key = board_review_keys(store, items)
+    except (board.StoreError, sqlite3.Error) as problem:
+        print(f"korapy drive: cannot read Status records: {problem}", file=err)
+        return None, [], 0, False, USAGE
+    hold_labels, hold_disagreements = hold_labels_for(registered)
     gated_rows, problems, _, pulls_calls, pulls_limited, _, _ = _gate_all(
         items,
         registered,
@@ -3170,12 +2825,15 @@ def _pass(
         ledger_data=ledger_data,
         read_labels=read_labels,
         hold_label=hold_label,
+        hold_labels=hold_labels,
+        hold_disagreements=hold_disagreements,
         released=released,
         finished=finished,
         agent_roles=agent_roles,
         agent_states=agent_states,
         agent_tickets=agent_tickets,
         reviews=reviews,
+        review_by_key=review_by_key,
         driven=driven,
     )
     log_missing_reviews(out, finished, reviews, _released_rows(items, released), driven=driven)
@@ -3190,7 +2848,95 @@ def _pass(
         )
         for gated in gated_rows
     ]
-    out.write(render(table, label=label, pulls_calls=pulls_calls, pulls_limited=pulls_limited))
+    return table, problems, pulls_calls, pulls_limited, None
+
+
+def _pass(
+    store,
+    out,
+    err,
+    *,
+    label,
+    now,
+    projects_fn,
+    live,
+    limits,
+    quotas,
+    ledger,
+    read_labels,
+    hold_label,
+    pool,
+    agent_states=None,
+    finished_for=None,
+    agent_roles=None,
+    agent_tickets=None,
+    live_units=None,
+    repo_map=None,
+    review_reader=None,
+    driven,
+    as_json=False,
+) -> int:
+    """One read-only pass: join eligibility to store rows, gate, print.
+
+    Nothing is synced, claimed, enqueued, started, mirrored or journaled.
+    A project whose policy or quota settings fail is skipped with one
+    error line; the pass still gates every other project and exits 4.
+    `agent_states`, `agent_tickets`, `finished_for` and `agent_roles`
+    feed the reviewer and fix-round readiness exactly like the claiming
+    pass, so the plan shows the verdicts the real pass would print;
+    all are reads only. `live_units` filters the finished-reviewer
+    simulation the same way the claiming pass filters its release, so
+    a live unit's row gates as still claimed here too; without it every
+    finished reviewer row simulates as released. The production CLI
+    supplies the host units. `repo_map` is the pass's one
+    per-project short-to-tracker map, threaded to the admission live set.
+    `review_reader` feeds the gate's fix-round threshold from the
+    session dirs (reads only, like the registry); with none the
+    threshold sees no records, exactly as before. Only rows in a
+    repository the pass drives are read, so a foreign row never
+    reaches the lookup and prints no error line. Both passes also
+    log each unheld finished reviewer (outcome `ok`) with no record
+    once, naming the ticket and the reviewer, before the table, so a
+    kept claim never logs a line the gate did not skip on. The plan
+    never lists pull requests: every row reads empty pulls and the
+    summary counts zero pulls calls, so a dry run contacts no tracker.
+    `driven` ({project name: tracker repos it drives}, through the one
+    `driven_repos` resolver; required, and an empty mapping drives
+    nothing) keeps each project on its own repositories, and each
+    project with a dropped row prints how many foreign rows it
+    ignored. `as_json` prints the JSON document instead of the table.
+    """
+    table, problems, pulls_calls, pulls_limited, fatal = plan_rows(
+        store,
+        out,
+        err,
+        label=label,
+        now=now,
+        projects_fn=projects_fn,
+        live=live,
+        limits=limits,
+        quotas=quotas,
+        ledger=ledger,
+        read_labels=read_labels,
+        hold_label=hold_label,
+        pool=pool,
+        agent_states=agent_states,
+        finished_for=finished_for,
+        agent_roles=agent_roles,
+        agent_tickets=agent_tickets,
+        live_units=live_units,
+        repo_map=repo_map,
+        review_reader=review_reader,
+        driven=driven,
+    )
+    if fatal is not None:
+        return fatal
+    if as_json:
+        out.write(
+            render_json(table, label=label, pulls_calls=pulls_calls, pulls_limited=pulls_limited)
+        )
+    else:
+        out.write(render(table, label=label, pulls_calls=pulls_calls, pulls_limited=pulls_limited))
     for problem in problems:
         print(problem, file=err)
     return USAGE if problems else OK
@@ -3207,9 +2953,15 @@ def production_operators(registered, git, *, resolved=None):
     instead of resolving again (every root in `registered` must have
     an entry); with none, the builder resolves its own. Returns
     (mapping, None), or (None, problem) on the first configuration
-    error.
+    error: a root that does not resolve, or two projects mapping one
+    tracker repo with different operator lists (judged through the
+    shared `syncli.operator_disagreement`, the same judge the doctor
+    report reads). A shared tracker repo with the same operators
+    everywhere keeps the first list; a disagreement names both projects
+    and the repo, so the second registration never silently loses.
     """
     mapping = {}
+    claims = []
     for project in registered:
         if resolved is None:
             try:
@@ -3222,30 +2974,143 @@ def production_operators(registered, git, *, resolved=None):
         else:
             entries = resolved[project.root]
         for _name, (tracker_repo, ops) in entries.items():
-            mapping.setdefault(tracker_repo, ops)
+            claims.append((project.name, tracker_repo, ops))
+            if tracker_repo not in mapping:
+                mapping[tracker_repo] = ops
+    problem = syncli.operator_disagreement(claims)
+    if problem is not None:
+        return None, problem
     return mapping, None
 
 
-def sync_all(store, tracker_factory, *, operators, now, pulls_max_calls=None):
+def production_plan_inputs(*, now, git=None):
+    """The read-only plan's host inputs, shared by `drive --plan` and `why`.
+
+    `(inputs, note, None)` on success, `(None, None, message)` when the
+    pass cannot proceed. `inputs` carries `registered`, `resolved`,
+    `repo_map`, `agent_states`, `agent_tickets`, `finished_for`,
+    `agent_roles`, `review_reader`, `live_units` and `driven`: the same
+    assembly the plan branch ran inline, so the table and the
+    per-ticket answer gate the same rows. `note` names a degraded
+    live-units read the caller reports without failing (the plan
+    treats finished rows as released); `git` is the local git seam
+    (None reads the host default). Reads only: no sync, no lock, no
+    tracker contact.
+    """
+    run = syncli._git if git is None else git
+    try:
+        registered = projects.load_all()
+    except projects.ProjectsError as problem:
+        return None, None, str(problem)
+    resolved = {}
+    for project in registered:
+        try:
+            names = settings.repo_names(project.root)
+        except settings.SettingsError as err:
+            return None, None, str(err)
+        entries, problem = syncli.repo_operators(project.root, names, run)
+        if problem is not None:
+            return None, None, problem
+        resolved[project.root] = entries
+    _, problem = production_operators(registered, run, resolved=resolved)
+    if problem is not None:
+        return None, None, problem
+    problem = shared_hold_label_problem(registered, run, resolved=resolved)
+    if problem is not None:
+        return None, None, problem
+    try:
+        repo_map = production_repo_maps(registered, resolved=resolved)
+        agent_states, _, agent_tickets = production_stuck_inputs(
+            registered, now=now, mapping=repo_map
+        )
+        finished_for = production_finished_for(registered, now=now, mapping=repo_map)
+        agent_roles = production_agent_roles(now=now)
+        review_reader = production_review_reader(registered, git=run, mapping=repo_map)
+        driven = {project.name: driven_repos(project, resolved=resolved) for project in registered}
+    except settings.SettingsError as problem:
+        return None, None, str(problem)
+    try:
+        _, live_units, _ = production_orphan_inputs(registered, now=now, mapping=repo_map)
+    except settings.SettingsError as problem:
+        return None, None, str(problem)
+    except units.Unreachable as problem:
+        return (
+            {
+                "registered": registered,
+                "resolved": resolved,
+                "repo_map": repo_map,
+                "agent_states": agent_states,
+                "agent_tickets": agent_tickets,
+                "finished_for": finished_for,
+                "agent_roles": agent_roles,
+                "review_reader": review_reader,
+                "live_units": frozenset(),
+                "driven": driven,
+            },
+            f"cannot read live units, plan treats finished rows as released ({problem})",
+            None,
+        )
+    return (
+        {
+            "registered": registered,
+            "resolved": resolved,
+            "repo_map": repo_map,
+            "agent_states": agent_states,
+            "agent_tickets": agent_tickets,
+            "finished_for": finished_for,
+            "agent_roles": agent_roles,
+            "review_reader": review_reader,
+            "live_units": live_units,
+            "driven": driven,
+        },
+        None,
+        None,
+    )
+
+
+def sync_all(
+    store,
+    tracker_factory,
+    *,
+    operators,
+    now,
+    pulls_max_calls=None,
+    audit_per_pass=None,
+    rest_budget=None,
+):
     """Sync every repo with cached rows, each through its own tracker.
 
     ``tracker_factory`` maps a tracker repo to its tracker (labels or
     board, built by the one factory); board repos run the feed step then
     the board step, and a complete board poll also adopts the tracker's
     missing issues onto the board through the same reader, while every
-    poll also syncs the Status column from the derived state. Linked
-    pulls for the Status step resolve once per repo through each
+    poll also syncs the Status column from the derived state. After a
+    clean feed step every repo also runs the rolling audit over the
+    least-recently-verified rows, so an item the offset-paged feed
+    skipped heals without a manual audit run. Linked pulls
+    for the Status step resolve once per repo through each
     reader's ``pulls_index`` seam, capped by ``pulls_max_calls`` (None
     reads the ``drive.pulls_max_calls`` host setting, the same budget
-    the gate's linked-pull map spends). Returns
+    the gate's linked-pull map spends); ``audit_per_pass`` caps the
+    rolling audit's re-reads per repo (None reads the
+    ``sync.audit_per_pass`` host setting, 0 or less disables the
+    audit). ``rest_budget`` (None spends uncapped) stops the walk
+    between repos once the pass spent its ``drive.rest_max_calls``
+    budget: skipped repos keep their rows and their cursors, so the
+    rest carries to the next pass. Returns
     (seen, errors, store_errors, refused, adopt_errors, status_errors,
-    adopted, written): the rows applied, one line per tracker/outage
+    adopted, written, audit_errors): the rows the feed and board steps
+    applied (audit re-reads never count, so an idle pass over a seeded
+    store still reads as nothing synced), one line per tracker/outage
     failure, one line per corrupt stored row, one line per refused read
     (a validation rejection the tracker answered, toward exit 1, never
     3), one line per failed board add and one per failed Status write
     (both retried next pass, never counted toward an exit), the
-    ``repo#N`` names the adopt step added, and the ``repo#N`` names the
-    Status step set. A failed repo keeps its rows and its cursor (that
+    ``repo#N`` names the adopt step added, the ``repo#N`` names the
+    Status step set, and the rolling audit's failure lines (tracker,
+    store and refused kinds alike, printed but never counted toward an
+    exit, like adopt and status errors). A failed repo keeps its rows
+    and its cursor (that
     is `sync_repo`'s contract) and the pass moves on to the next repo;
     a repo the factory does not know is an error line, never a silent
     skip. With no factory there is nothing to sync from: no rows move
@@ -3261,7 +3126,7 @@ def sync_all(store, tracker_factory, *, operators, now, pulls_max_calls=None):
     read setup aborts earlier with exit 4 on a corrupt row anyway.
     """
     if tracker_factory is None:
-        return 0, [], [], [], [], [], (), ()
+        return 0, [], [], [], [], [], (), (), ()
     seen = 0
     errors = []
     store_errors = []
@@ -3270,11 +3135,22 @@ def sync_all(store, tracker_factory, *, operators, now, pulls_max_calls=None):
     status_errors: list = []
     adopted: list = []
     written: list = []
+    audit_errors: list = []
     try:
         repos = store.repos()
     except (board.StoreError, sqlite3.Error) as err:
-        return 0, [], [f"store repo listing unreadable: {err}"], [], [], [], (), ()
+        return 0, [], [f"store repo listing unreadable: {err}"], [], [], [], (), (), ()
+    if audit_per_pass is None:
+        try:
+            audit_per_pass = sync.rolling_audit_limit()
+        except settings.SettingsError as err:
+            # The host setting is unreadable, so no repo can audit:
+            # report it as the pass's store line (exit 4 with nothing
+            # synced) instead of raising past the caller.
+            return 0, [], [str(err)], [], [], [], (), (), ()
     for repo in sorted(repos):
+        if rest_budget is not None and rest_budget.exhausted:
+            break
         try:
             tracker = tracker_factory(repo)
         except KeyError:
@@ -3298,14 +3174,29 @@ def sync_all(store, tracker_factory, *, operators, now, pulls_max_calls=None):
         errors.extend(result.errors)
         refused.extend(result.refused)
         store_errors.extend(result.store_errors)
+        if not result.errors and not result.refused and not result.store_errors:
+            rolling = sync.audit_repo(
+                store,
+                tracker,
+                repo,
+                operators=ops,
+                now=now,
+                limit=audit_per_pass,
+            )
+            audit_errors.extend(rolling.errors)
+            audit_errors.extend(rolling.refused)
+            audit_errors.extend(rolling.store_errors)
         if not trackers.is_board_tracker(tracker):
             continue
         try:
-            schema = tracker.board_schema()
+            schema = sync.cached_board_schema(store, tracker, repo, now=now)
         except iface.TrackerRejected as err:
             refused.append(f"{repo}: {err}")
             continue
-        except (iface.TrackerError, settings.SettingsError) as err:
+        except settings.SettingsError as err:
+            store_errors.append(f"{repo}: {err}")
+            continue
+        except iface.TrackerError as err:
             errors.append(f"{repo}: {err}")
             continue
         board_result = sync.sync_board_repo(
@@ -3335,6 +3226,7 @@ def sync_all(store, tracker_factory, *, operators, now, pulls_max_calls=None):
         status_errors,
         tuple(adopted),
         tuple(written),
+        tuple(audit_errors),
     )
 
 
@@ -3733,7 +3625,7 @@ def save_restarts(path, budgets):
     """Persist the budget stamps, atomically. Raises OSError."""
     parent = os.path.dirname(path)
     if parent:
-        os.makedirs(parent, exist_ok=True)
+        paths.ensure_dir(parent)
     paths.atomic_write_text(path, json.dumps(budgets, sort_keys=True))
 
 
@@ -4158,7 +4050,7 @@ def production_finished_for(
         ticket = registry.ticket_of(entry)
         if ticket is None:
             continue
-        key = _project_tracker_key(_entry_project(entry), ticket, mapping)
+        key = project_tracker_key(_entry_project(entry), ticket, mapping)
         at = entry.get("ended_at") or entry.get("last_seen") or 0
         prior = found.get(key)
         if prior is not None and prior[3] >= at:
@@ -4233,11 +4125,11 @@ def handle_stuck(
     out,
     err,
     events=None,
-    start_budget=None,
-    day_cap=None,
     hub_epoch_of=None,
     read_labels=None,
     hold_label=hold.HOLD_LABEL,
+    hold_labels=None,
+    hold_disagreements=None,
     requested=None,
     agent_tickets=None,
     driven,
@@ -4262,6 +4154,11 @@ def handle_stuck(
     claim fences correctly), except unreadable labels, which fail
     closed with the claim kept, and except rows with a live unit, which
     keep their claim with a logbook line whatever the eligibility says.
+    A claim whose owning project's entries disagree on `board.hold_label`
+    (`hold_disagreements`, resolved once per pass beside the labels)
+    keeps its claim with a logbook line: the re-check cannot name the
+    owning entry's label, so it refuses to judge instead of restarting
+    under the wrong one.
     A ticket with a finished registry entry (from `entry_for_claim`,
     by ticket with `agent_tickets`, never by holder id) is never
     restarted: the claim is kept for the reviewer takeover. Finished
@@ -4293,15 +4190,10 @@ def handle_stuck(
     deferred and the claim is kept. A failed decision write keeps the
     claim for a later pass, and only stop-plus-launch restarts (plus
     fresh fix rounds in the claim path) are recorded, so resumes never
-    consume the budget. `start_budget` is the day's remaining starts
-    (None means no day cap): each stop-plus-launch restart spends one.
-    The day cap gates after the restart budget, the project gate and
-    the seam gates: a row past its restart budget still gives up and
-    releases at the cap, and only a row that would actually have
-    restarted is left held with a day-cap line. `day_cap` names the
-    cap in that line (`cap_label` renders it when it is None).
-    `capped` is True when at least one would-be restart was refused
-    by the day cap. When `events` is a
+    consume the budget. Restarts never spend the daily start cap: only
+    fresh `start` and `research` launches in the claim path count, so
+    the sweep restarts whatever the cap says. `capped` is always False,
+    kept so callers keep unpacking the pair. When `events` is a
     list, each restart and give-up appends its journal entry through
     the pass journal writer. The loop-head listing retries transient
     sqlite locks and a single unreadable claim is left held with a
@@ -4338,17 +4230,16 @@ def handle_stuck(
                     file=out,
                 )
                 continue
-        if stuck_project is not None:
-            owner = stuck_project(claim.repo, claim.number)
-            if owner is not None:
-                allowed = driven.get(owner)
-                if allowed is None or claim.repo not in allowed:
-                    print(
-                        f"{ref}: repository {claim.repo!r} "
-                        f"is not driven by project {owner!r}, left held",
-                        file=out,
-                    )
-                    continue
+        owner = stuck_project(claim.repo, claim.number) if stuck_project is not None else None
+        if owner is not None:
+            allowed = driven.get(owner)
+            if allowed is None or claim.repo not in allowed:
+                print(
+                    f"{ref}: repository {claim.repo!r} "
+                    f"is not driven by project {owner!r}, left held",
+                    file=out,
+                )
+                continue
         seen = entry_for_claim(claim, agent_states=agent_states, agent_tickets=agent_tickets)
         if seen is None or not isinstance(seen[2], (int, float)):
             known, age = False, float("inf")
@@ -4366,10 +4257,16 @@ def handle_stuck(
         if verdict == "watch":
             print(f"{ref}: {observed}, watching once more", file=out)
             continue
+        if owner is not None and owner in (hold_disagreements or {}):
+            print(
+                f"{ref}: project {owner!r} has conflicting board.hold_label entries, left held",
+                file=out,
+            )
+            continue
         refusal = restart_refusal(
             item,
             read_labels=read_labels,
-            hold_label=hold_label,
+            hold_label=(hold_labels or {}).get(owner, hold_label) if owner else hold_label,
             requested=requested,
             linked=[(item.repo, pull.number) for pull in getattr(item, "pulls", None) or ()],
         )
@@ -4430,10 +4327,6 @@ def handle_stuck(
         launch = restarter
         if stop_unit is None or launch is None:
             print(f"{ref}: stuck but the stop or launch seam is missing, left held", file=out)
-            continue
-        if start_budget is not None and start_budget - restarted <= 0:
-            print(f"{ref}: day cap reached {cap_label(day_cap)}, not restarted", file=out)
-            capped = True
             continue
         try:
             claim = store.refresh_claim(claim.repo, claim.number, claim.agent, claim.epoch, now=now)
@@ -4556,45 +4449,6 @@ def give_up(store, claim, tracker, *, observed, restarts, now, out, events=None)
         events.append({"event": "give_up", "at": now, "ticket": ref, "agent": claim.agent})
 
 
-def production_repo_maps(registered, *, git=None, resolved=None):
-    """`{project name: {short [[repo]] name: tracker repo}}` over the roots.
-
-    The one resolver for the tracker repo behind a registry entry's
-    short ticket repo: each root resolves through the shared
-    `syncli.root_short_map`, and each project keeps its own entries,
-    so two projects naming the same short name for different tracker
-    repos never collapse onto the first project's repo.
-    A configuration problem raises SettingsError, so the pass refuses
-    with exit 4 instead of joining against a guess. `resolved` maps
-    each registered root to its already-resolved `{name: (tracker
-    repo, operators)}` entries: with it the pass shares its one
-    resolution instead of resolving again (a root with no entry is a
-    SettingsError, never a silent empty map); with none, the builder
-    resolves its own. The CLI builds it once per pass and threads it
-    into the admission live set, the stuck, finished and orphan
-    builders and `run_pass`, so a `korapy.toml` edit between two of
-    them cannot make two joins disagree, and each repo lacking an
-    explicit `tracker.repo` shells git once per pass. `git` names
-    the origin-lookup seam; None is the real runner. A builder given
-    no map builds its own, which is the seam tests fake.
-    """
-    git = syncli._git if git is None else git
-    maps = {}
-    for project in registered:
-        if resolved is None:
-            shorts = syncli.root_short_map(project.root, git)
-        else:
-            try:
-                entries = resolved[project.root]
-            except KeyError:
-                raise settings.SettingsError(
-                    f"{project.root}: no resolved [[repo]] entries for this root"
-                ) from None
-            shorts = {name: tracker_repo for name, (tracker_repo, _ops) in entries.items()}
-        maps[project.name] = shorts
-    return maps
-
-
 def production_repo_map(registered, *, git=None, resolved=None):
     """`{short [[repo]] name: tracker repo}` across registered roots.
 
@@ -4652,55 +4506,6 @@ def _resolved_maps(registered, mapping, git):
     return production_repo_maps(registered, git=git)
 
 
-def _is_project_maps(mapping) -> bool:
-    """Whether `mapping` is `{project: {short: tracker}}`, not a flat map."""
-    return (
-        isinstance(mapping, Mapping)
-        and bool(mapping)
-        and all(isinstance(value, Mapping) for value in mapping.values())
-    )
-
-
-def _tracker_key(ticket, mapping):
-    """The store key `(tracker repo, number)` for one registry ticket. Pure.
-
-    A ticket the mapping knows takes its tracker repo; an unknown
-    short name keeps itself, so entries from a removed project behave
-    exactly as before (they never match a store row either way). Every
-    registry-to-store join builds its keys through here, never a raw
-    `(ticket, (claim.repo, claim.number))` comparison elsewhere.
-    """
-    repo, number = ticket
-    return (mapping.get(repo, repo), number)
-
-
-def _project_tracker_key(project, ticket, mapping):
-    """The store key for `ticket` under `project`'s own short map. Pure.
-
-    `mapping` is the pass's per-project maps
-    (`production_repo_maps`); a flat `{short: tracker}` map reads as
-    the project-less fallback for callers that have no project. A
-    ticket whose project the maps know takes that project's tracker
-    repo, so two projects naming the same short name never key under
-    each other's repo. A ticket with no project (or an unregistered
-    one) takes the tracker only when every project naming the short
-    agrees on it; an ambiguous short keeps itself, so it never
-    matches a store row under a guessed repo. An unknown short name
-    keeps itself, exactly as in `_tracker_key`.
-    """
-    if _is_project_maps(mapping):
-        if project and project in mapping:
-            return _tracker_key(ticket, mapping[project])
-        repo, _number = ticket
-        trackers = {shorts[repo] for shorts in mapping.values() if repo in shorts}
-        if len(trackers) == 1:
-            return _tracker_key(ticket, {repo: trackers.pop()})
-        return _tracker_key(ticket, {})
-    if isinstance(mapping, Mapping):
-        return _tracker_key(ticket, mapping)
-    return _tracker_key(ticket, dict(mapping or ()))
-
-
 def _entry_project(entry):
     """The project a registry entry's ticket names, or None. Pure."""
     ticket = entry.get("ticket") if isinstance(entry, Mapping) else None
@@ -4716,7 +4521,7 @@ def _local_pairs(mapping):
     short, which a flat map keyed by the short name cannot hold; the
     review-record spelling reads them through `local_repo`.
     """
-    if _is_project_maps(mapping):
+    if is_project_maps(mapping):
         return [
             (short, tracker) for shorts in mapping.values() for short, tracker in shorts.items()
         ]
@@ -4753,7 +4558,7 @@ def production_stuck_inputs(registered, *, now, path=None, git=None, mapping=Non
         states[entry["id"]] = (state, float(last))
         ticket = registry.ticket_of(entry)
         if ticket is not None:
-            tickets[entry["id"]] = _project_tracker_key(_entry_project(entry), ticket, mapping)
+            tickets[entry["id"]] = project_tracker_key(_entry_project(entry), ticket, mapping)
     return states, cfg["stale_s"], tickets
 
 
@@ -5052,6 +4857,7 @@ def _claim_and_launch(
     out=None,
     err=None,
     events=None,
+    day_units=None,
     hub=None,
     driven,
     area_rows=None,
@@ -5079,11 +4885,11 @@ def _claim_and_launch(
     registry entry by ticket through the one resolver) is a reviewer,
     the row is skipped with the claim kept, and the fix is scheduled
     on a later pass after the reviewer finishes and is released. A fresh
-    restart first gates on the day cap, then on the restart budget:
+    fix round first gates on the restart budget:
     past the budget the row routes to the give-up path exactly as the
     stuck sweep does (decision writes through `tracker_factory`, then
     release; a failed write or a missing tracker keeps the claim). A
-    fresh restart that fits the budget persists one stamp before it
+    fresh fix round that fits the budget persists one stamp before it
     releases, reclaims or launches anything, exactly as the stuck
     sweep does: a stamp the pass cannot persist skips the row with
     the claim kept and never launches, and a release, reclaim or
@@ -5091,7 +4897,12 @@ def _claim_and_launch(
     budget. A resume reuses the session and never touches either
     budget. `restarts_path` persists those stamps (in memory when
     None); `out`, `err` and `events` carry the give-up lines,
-    budget warnings and journal entries. A lost race (exit 2 from the
+    budget warnings and journal entries. Every start and skip lands in
+    `events` as it is decided (the pass hands a write-through list, so
+    a later crash keeps them). When `day_units` is set, each fresh
+    launch that spends the day budget takes its unit just before it
+    runs and gives it back when the launch fails; with none the local
+    `start_budget` alone is spent, exactly as before. A lost race (exit 2 from the
     store) becomes a skip naming the holder and the pass moves on; a
     launch through `launcher` appends the unit or the failure to the
     row's reason. A failed fresh `start` launch releases the fresh
@@ -5104,9 +4915,11 @@ def _claim_and_launch(
     feed the reviewer author. With no `launcher` the pass stops after
     claiming and records that, releasing a reviewer claim again like a
     failed launch, so no row counts as launched. The day
-    cap counts `start`, `research`, `review` and fresh `fix` launches:
-    each one starts a new agent. A `resume` reuses the holder's claim
-    and stays exempt. When `start_budget` is not None, at most that many launch;
+    cap counts only fresh `start` and `research` launches. A `resume`
+    reuses the holder's claim, a `fix` sends back work already in
+    flight, a `review` follows a finished worker, and a stuck restart
+    reuses its agent id: all four stay exempt. When `start_budget`
+    is not None, at most that many fresh launches run;
     further ones become `cap` skips naming `day_cap`, and each launch
     spends one from the local budget. In hub mode (`hub` given) every
     fresh claim is proposed to the hub first and the local store
@@ -5131,10 +4944,51 @@ def _claim_and_launch(
     fail-closed instead of claiming blind. With none the loop claims
     as before.
     """
-    rows: list = []
     started = 0
     blocked = False
     launched: set = set()
+
+    class _DecidedRows(list):
+        """Verdict rows that journal themselves as decided. Internal.
+
+        Every append lands a `start` event (a proceeded row already in
+        `launched`) or a `skip` event (anything else, with the row's
+        own code and reason) in the pass journal, exactly as the old
+        end-of-pass loop journaled them. Success paths add to
+        `launched` before appending, so the entry classifies
+        correctly. With `events` None appending is a plain append;
+        with the pass's write-through list each entry hits the file at
+        once, so a later crash keeps it.
+        """
+
+        def append(self, row):
+            super().append(row)
+            if events is None:
+                return
+            ref = f"{row.repo}#{row.number}"
+            if row.verdict != "skip" and (row.project, row.repo, row.number) in launched:
+                events.append(
+                    {
+                        "event": "start",
+                        "at": now,
+                        "project": row.project,
+                        "ticket": ref,
+                        "kind": row.kind,
+                    }
+                )
+            else:
+                events.append(
+                    {
+                        "event": "skip",
+                        "at": now,
+                        "project": row.project,
+                        "ticket": ref,
+                        "code": row.code,
+                        "reason": row.reason,
+                    }
+                )
+
+    rows: list = _DecidedRows()
     claimed_areas: list = []
     if driven is None:
         driven = {}
@@ -5168,19 +5022,6 @@ def _claim_and_launch(
                         verdict="skip",
                         reason=f"{ref}: finished worker id lost, review skipped",
                         code="claim",
-                    )
-                )
-                continue
-            if start_budget is not None and start_budget <= 0:
-                rows.append(
-                    Gated(
-                        project=gated.project,
-                        repo=gated.repo,
-                        number=gated.number,
-                        kind=gated.kind,
-                        verdict="skip",
-                        reason=f"{ref}: day cap reached {cap_label(day_cap)}, not started",
-                        code="cap",
                     )
                 )
                 continue
@@ -5297,6 +5138,7 @@ def _claim_and_launch(
                     )
                 )
                 continue
+            launched.add((gated.project, gated.repo, gated.number))
             rows.append(
                 Gated(
                     project=gated.project,
@@ -5308,10 +5150,7 @@ def _claim_and_launch(
                     code="",
                 )
             )
-            launched.add((gated.project, gated.repo, gated.number))
             started += 1
-            if start_budget is not None:
-                start_budget -= 1
             continue
         if gated.kind in ("resume", "fix"):
             try:
@@ -5417,19 +5256,6 @@ def _claim_and_launch(
                 title = current.title if current is not None and current.title else ref
                 agent = holder
             else:
-                if start_budget is not None and start_budget <= 0:
-                    rows.append(
-                        Gated(
-                            project=gated.project,
-                            repo=gated.repo,
-                            number=gated.number,
-                            kind=effective,
-                            verdict="skip",
-                            reason=f"{ref}: day cap reached {cap_label(day_cap)}, not started",
-                            code="cap",
-                        )
-                    )
-                    continue
                 if not restart_allowed(stamps, now=now):
                     tracker = None
                     if tracker_factory is not None:
@@ -5629,6 +5455,7 @@ def _claim_and_launch(
                     )
                 )
                 continue
+            launched.add((gated.project, gated.repo, gated.number))
             rows.append(
                 Gated(
                     project=gated.project,
@@ -5640,11 +5467,8 @@ def _claim_and_launch(
                     code="",
                 )
             )
-            launched.add((gated.project, gated.repo, gated.number))
             if effective == "fix":
                 started += 1
-                if start_budget is not None:
-                    start_budget -= 1
             continue
         if start_budget is not None and start_budget <= 0:
             rows.append(
@@ -5738,6 +5562,8 @@ def _claim_and_launch(
                 )
             )
             continue
+        if day_units is not None:
+            day_units.take()
         unit, note, code, unreachable, race = _start_unit(
             launcher,
             project=gated.project,
@@ -5750,6 +5576,8 @@ def _claim_and_launch(
         )
         blocked = blocked or unreachable
         if unit is None:
+            if day_units is not None:
+                day_units.give_back()
             # A refusal after the claim (admission, quota, a launch
             # error) releases the fresh claim in the same pass, so the
             # ticket is pickable again; the release keeps the epoch so
@@ -5789,6 +5617,7 @@ def _claim_and_launch(
                 )
             )
             continue
+        launched.add((gated.project, gated.repo, gated.number))
         rows.append(
             Gated(
                 project=gated.project,
@@ -5800,7 +5629,6 @@ def _claim_and_launch(
                 code="",
             )
         )
-        launched.add((gated.project, gated.repo, gated.number))
         started += 1
         if start_budget is not None:
             start_budget -= 1
@@ -5910,7 +5738,7 @@ def production_orphan_inputs(registered, *, now, path=None, git=None, mapping=No
     for project in registered:
         listed = units.list_units(project.unit_prefix, run=units.default_run)
         for ticket in units.live_tickets(project.unit_prefix, listed):
-            live.add(_project_tracker_key(project.name, ticket, mapping))
+            live.add(project_tracker_key(project.name, ticket, mapping))
     return present, live, cfg["gone_s"]
 
 
@@ -5993,7 +5821,9 @@ def _reprompt_target(registered, driven, stuck_project):
     return resolve
 
 
-def production_reprompt_resume(registered, *, store, hold_label, now):
+def production_reprompt_resume(
+    registered, *, store, hold_label, now, hold_labels=None, hold_disagreements=None
+):
     """A `reprompt_missing_reviews` resume over the existing launch path.
 
     Returns `resume_one(repo, number, tgt, message)`: the unit name of
@@ -6002,17 +5832,31 @@ def production_reprompt_resume(registered, *, store, hold_label, now):
     resume), the store-backed hold check, and the production seams;
     a held ticket or a missing session raises before anything is
     made, and the caller keeps the skip. `tgt` is the already-resolved
-    launch target, so this never resolves settings twice.
+    launch target, so this never resolves settings twice. `hold_labels`
+    maps a project name to its resolved `board.hold_label` (the claiming
+    pass resolves it once); the check uses the owning project's label,
+    falling back to `hold_label`. A project in `hold_disagreements`
+    (its entries disagree, resolved once per pass beside the labels)
+    raises instead of resuming: the check cannot name the owning
+    entry's label.
     """
 
     def resume_one(repo, number, tgt, message):
         project = projects.for_root(tgt.root, registered)
         if project is None:
             raise launch.LaunchError(f"{repo}#{number}: unknown project for ops root {tgt.root!r}")
+        if project.name in (hold_disagreements or {}):
+            raise launch.LaunchError(
+                f"{repo}#{number}: project {project.name!r} has conflicting "
+                "board.hold_label entries, no resume"
+            )
+        project_label = (hold_labels or {}).get(project.name, hold_label)
 
         def hold_reason_fn(resume_tgt, resume_number):
             _ = (resume_tgt, resume_number)
-            return hold.reason(_store_labels(store, now), (repo, number), (), hold_label=hold_label)
+            return hold.reason(
+                _store_labels(store, now), (repo, number), (), hold_label=project_label
+            )
 
         def list_fn(prefix):
             return units.list_units(prefix, run=units.default_run)
@@ -6034,7 +5878,9 @@ def production_reprompt_resume(registered, *, store, hold_label, now):
     return resume_one
 
 
-def production_launcher(registered, *, store=None, hold_label=None):
+def production_launcher(
+    registered, *, store=None, hold_label=None, hold_labels=None, hold_disagreements=None
+):
     """The launch handoff over the existing launch path.
 
     Returns `launch_one(project, repo, number, kind, agent, title, *,
@@ -6049,7 +5895,13 @@ def production_launcher(registered, *, store=None, hold_label=None):
     through `launch.launch` (or `launch.resume`) with the production
     seams. A review without an author, a resume without the store-backed
     hold check, and an unknown project all raise `LaunchError` before
-    anything is made. Failures raise with the public exit code.
+    anything is made. `hold_labels` maps a project name to its resolved
+    `board.hold_label` (the claiming pass resolves it once); a resume
+    checks the launching project's label, falling back to `hold_label`.
+    A resume for a project in `hold_disagreements` (its entries
+    disagree, resolved once per pass beside the labels) raises instead
+    of resuming: the check cannot name the owning entry's label.
+    Failures raise with the public exit code.
     """
 
     def launch_one(project, repo, number, kind, agent, title, *, now, author=None):
@@ -6062,6 +5914,11 @@ def production_launcher(registered, *, store=None, hold_label=None):
             )
         if kind == "resume" and (store is None or hold_label is None):
             raise launch.LaunchError(f"{repo}#{number}: a resume needs the store hold check")
+        if kind == "resume" and project in (hold_disagreements or {}):
+            raise launch.LaunchError(
+                f"{repo}#{number}: project {project!r} has conflicting "
+                "board.hold_label entries, no resume"
+            )
         entry = next((item for item in registered if item.name == project), None)
         if entry is None:
             raise launch.LaunchError(f"unknown project {project!r} for {repo}#{number}")
@@ -6087,11 +5944,12 @@ def production_launcher(registered, *, store=None, hold_label=None):
             return unit
         if kind == "resume":
             # Validated above: a resume always has the store hold check.
+            project_label = (hold_labels or {}).get(project, hold_label)
 
             def hold_reason_fn(resume_tgt, resume_number):
                 _ = (resume_tgt, resume_number)
                 return hold.reason(
-                    _store_labels(store, now), (repo, number), (), hold_label=hold_label
+                    _store_labels(store, now), (repo, number), (), hold_label=project_label
                 )
 
             unit, _ = launch.resume(
@@ -6251,6 +6109,77 @@ def _attempt_auto_merge(merge_run, candidate, err) -> None:
     print(f"korapy drive: not merged {ref} for {ticket}: {blocking or 'no blocking row'}", file=err)
 
 
+class _LiveEvents(list):
+    """Journal events that hit the file on every append. Internal to the pass.
+
+    The pass used to buffer every decision event and flush them only
+    in `finish`, so a crash after a launch lost the start journal. The
+    list still buffers (for the `pass_end` counts) but every append
+    also appends to the journal file at once, warning and continuing
+    when the file is unwritable, exactly as the old flush did.
+    """
+
+    def __init__(self, path, err):
+        super().__init__()
+        self._path = path
+        self._err = err
+
+    def append(self, entry):
+        super().append(entry)
+        try:
+            log_event(self._path, entry)
+        except OSError as problem:
+            print(f"korapy drive: cannot write the journal: {problem}", file=self._err)
+
+
+class _DayUnits:
+    """The day counter, charged per launch. Internal to the pass.
+
+    The pass used to write the day counter once at the end, so a
+    crash after a launch left the starts uncounted. Each launch takes
+    one unit just before it runs (persisted at once, warning and
+    continuing when the file is unwritable, exactly as the old final
+    write did) and a failed launch gives its unit back, so the file
+    always shows the launches that actually happened.
+    """
+
+    def __init__(self, path, today, used, err):
+        self._path = path
+        self._today = today
+        self.total = used
+        self._err = err
+
+    def take(self):
+        """Persist one more launched start, just before its launch."""
+        self.total += 1
+        self._sync()
+
+    def give_back(self):
+        """Return a unit whose launch failed, persisting at once."""
+        self.total = max(0, self.total - 1)
+        self._sync()
+
+    def _sync(self):
+        try:
+            write_day_count(self._path, self._today, self.total)
+        except OSError as problem:
+            print(f"korapy drive: cannot write the day counter: {problem}", file=self._err)
+
+
+def _pass_end_entry(events, *, at, code, started, skipped, released, start_wall) -> dict:
+    """One `pass_end` journal entry from the buffered events. Pure."""
+    return {
+        "event": "pass_end",
+        "at": at,
+        "exit": code,
+        "started": started,
+        "skipped_by_reason": skipped,
+        "released": released,
+        "gave_up": sum(1 for entry in events if entry.get("event") == "give_up"),
+        "duration_s": round(at - start_wall, 3),
+    }
+
+
 def _launching_pass(
     store,
     out,
@@ -6291,6 +6220,163 @@ def _launching_pass(
     review_reader=None,
     index_for=None,
     pulls_max_calls=None,
+    rest_budget=None,
+    driven,
+    quota_refresh_after_s=None,
+    quota_load_reader=None,
+    merge_run=None,
+    merge_auto=None,
+    reprompt_resume=None,
+    reprompt_run=None,
+    reprompt_resolve=None,
+    reprompt_sessions_root=None,
+    comments_for=None,
+    record_event=None,
+    clock=None,
+) -> int:
+    """One claiming pass: sync, release, gate, claim, launch, merge, mirror, print.
+
+    Journal and day-count writes are crash-safe: every journal event
+    hits the file as it happens, each launch takes its day-count unit
+    just before it runs (returned when the launch fails), and an
+    unexpected exception still closes the pass with a `pass_end`
+    carrying the usage error (exit 4), so a pass cut at any point is
+    safe to re-run.
+    """
+    wall = time.time if clock is None else clock
+    start_wall = wall()
+    journal = _LiveEvents(journal_path, err) if journal_path is not None else None
+    if journal is not None:
+        try:
+            log_event(journal_path, {"event": "pass_start", "at": now, "host": host or ""})
+        except OSError as problem:
+            print(f"korapy drive: cannot write the journal: {problem}", file=err)
+    try:
+        return _launching_pass_body(
+            store,
+            out,
+            err,
+            now=now,
+            projects_fn=projects_fn,
+            live=live,
+            limits=limits,
+            quotas=quotas,
+            ledger=ledger,
+            read_labels=read_labels,
+            hold_label=hold_label,
+            pool=pool,
+            tracker_factory=tracker_factory,
+            operators=operators,
+            launcher=launcher,
+            host=host,
+            stale_after=stale_after,
+            present_agents=present_agents,
+            live_units=live_units,
+            gone_s=gone_s,
+            agent_states=agent_states,
+            stale_s=stale_s,
+            stop_unit=stop_unit,
+            restarter=restarter,
+            restarts_path=restarts_path,
+            stuck_project=stuck_project,
+            agent_roles=agent_roles,
+            agent_tickets=agent_tickets,
+            finished_for=finished_for,
+            journal=journal,
+            wall=wall,
+            start_wall=start_wall,
+            day_path=day_path,
+            max_starts=max_starts,
+            hub_epoch_of=hub_epoch_of,
+            hub=hub,
+            repo_map=repo_map,
+            review_reader=review_reader,
+            index_for=index_for,
+            pulls_max_calls=pulls_max_calls,
+            rest_budget=rest_budget,
+            driven=driven,
+            quota_refresh_after_s=quota_refresh_after_s,
+            quota_load_reader=quota_load_reader,
+            merge_run=merge_run,
+            merge_auto=merge_auto,
+            reprompt_resume=reprompt_resume,
+            reprompt_run=reprompt_run,
+            reprompt_resolve=reprompt_resolve,
+            reprompt_sessions_root=reprompt_sessions_root,
+            comments_for=comments_for,
+            record_event=record_event,
+        )
+    except Exception as problem:
+        print(f"korapy drive: pass failed: {problem}", file=err)
+        if journal is None:
+            return USAGE
+        skipped: dict[str, int] = {}
+        for entry in journal:
+            if entry.get("event") == "skip":
+                key = entry.get("code") or "skip"
+                skipped[key] = skipped.get(key, 0) + 1
+        journal.append(
+            _pass_end_entry(
+                journal,
+                at=wall(),
+                code=USAGE,
+                started=sum(
+                    1
+                    for entry in journal
+                    if entry.get("event") == "restart"
+                    or (entry.get("event") == "start" and entry.get("kind") != "resume")
+                ),
+                skipped=skipped,
+                released=sum(1 for entry in journal if entry.get("event") == "release"),
+                start_wall=start_wall,
+            )
+        )
+        return USAGE
+
+
+def _launching_pass_body(
+    store,
+    out,
+    err,
+    *,
+    now,
+    projects_fn,
+    live,
+    limits,
+    quotas,
+    ledger,
+    read_labels,
+    hold_label,
+    pool,
+    tracker_factory,
+    operators,
+    launcher,
+    host,
+    stale_after,
+    present_agents,
+    live_units,
+    gone_s,
+    agent_states,
+    stale_s,
+    stop_unit,
+    restarter,
+    restarts_path,
+    stuck_project,
+    agent_roles=None,
+    agent_tickets=None,
+    finished_for=None,
+    journal=None,
+    wall,
+    start_wall,
+    day_path=None,
+    max_starts=None,
+    hub_epoch_of=None,
+    hub=None,
+    repo_map=None,
+    review_reader=None,
+    index_for=None,
+    pulls_max_calls=None,
+    rest_budget=None,
     driven,
     quota_refresh_after_s=None,
     quota_load_reader=None,
@@ -6321,10 +6407,8 @@ def _launching_pass(
     data. A claim whose stale row cannot be re-read live fails closed
     instead. The stuck
     sweep restarts or gives up on managed claims the registry has lost,
-    after the fresh claims launch, spending the day budget the fresh
-    claims leave over (floored at zero): each
-    restart counts toward the cap and an exhausted cap leaves the row
-    held. The mirror drains whatever the
+    after the fresh claims launch; restarts never spend the day budget.
+    The mirror drains whatever the
     outbox holds, old backlog and new claims alike; what it cannot push
     stays queued for the next healthy pass. A pass that synced nothing
     at all exits 3 on tracker failures, 1 when the only failures are
@@ -6333,12 +6417,22 @@ def _launching_pass(
     manager was unreachable exits 3 too. The stuck sweep re-checks
     row eligibility before restarting (a held, closed, externally owned,
     needs-decision or withdrawn row is released, never restarted).
-    When `journal_path` is set, the
+    When `journal` is set, the
     pass appends its start, every start, skip, release, restart and
-    give-up, and its end with verdict counts; a journal write failure
-    warns and the pass continues. When `day_path` and `max_starts` are
-    set, at most the remaining starts launch and the pass ends with exit
-    1 once the cap stops a start. `hub` is the injected hub facade
+    give-up, and its end with verdict counts, each hitting the file as
+    it happens; a journal write failure
+    warns and the pass continues. `wall` (never None: the wrapper
+    resolves `clock`) stamps `pass_end` and measures its `duration_s`
+    off the same clock; every other journal stamp stays on `now`, the
+    pass's frozen clock. When `day_path` and `max_starts` are
+    set, at most the remaining fresh starts launch and the pass ends
+    with exit 1 once the cap stops a start; only `start` and `research`
+    launches count (resumes, fixes, reviews and restarts stay exempt),
+    0 disables the cap, and a negative value is a usage error (exit 4).
+    Each counted launch takes its day-count unit just before it runs
+    and a failed launch gives its unit back, so a crash still leaves
+    the starts counted; a capped pass also prints one summary line
+    naming the held count, the count and the cap. `hub` is the injected hub facade
     (built CLI-side: `drive` never names the hub module); None means
     single-host, zero hub calls. A facade with an empty host id is
     refused with the usage error (exit 4): a host that cannot name
@@ -6366,7 +6460,11 @@ def _launching_pass(
     `pulls_max_calls` (None reads the `drive.pulls_max_calls` host
     setting) caps the listing calls. A capped pass prints "pulls
     lookup limited" and refuses the unchecked starts; the summary line
-    counts the listing calls. `merge_run` (None merges nothing) feeds
+    counts the listing calls. `rest_budget` (None spends uncapped and
+    prints nothing) caps the pass's REST calls through its trackers;
+    the pass prints its spend, and a pass past its budget stops its
+    loop reads early while the rest carries to the next pass.
+    `merge_run` (None merges nothing) feeds
     the auto-merge step: after the mirror drain, the pass attempts at
     most one merge for the first candidate the gate's rows already
     name (an open row with exactly one open linked pull and an
@@ -6389,40 +6487,41 @@ def _launching_pass(
     attention; with none the finding still lands as a comment and a
     label, only the event is missing.
     """
-    events: list[dict] = []
+    # `journal` is None or the live list: every append hits the file at
+    # once, so a crash keeps whatever the pass journaled so far.
     released = 0
 
     def note(entry):
-        if journal_path is not None:
-            events.append(entry)
-
-    def journal_write(entry):
-        if journal_path is None:
-            return
-        try:
-            log_event(journal_path, entry)
-        except OSError as problem:
-            print(f"korapy drive: cannot write the journal: {problem}", file=err)
+        if journal is not None:
+            journal.append(entry)
 
     def finish(code, started=0, skipped=None):
-        if journal_path is not None:
-            for entry in events:
-                journal_write(entry)
-            journal_write(
-                {
-                    "event": "pass_end",
-                    "at": now,
-                    "exit": code,
-                    "started": started,
-                    "skipped_by_reason": skipped or {},
-                    "released": released,
-                    "gave_up": sum(1 for entry in events if entry.get("event") == "give_up"),
-                }
+        if rest_budget is not None:
+            print(
+                f"korapy drive: REST spend {rest_budget.spent} call(s) "
+                f"(cap {rest_budget.max_calls})",
+                file=err,
+            )
+            if rest_budget.exhausted:
+                print(
+                    "korapy drive: rest budget spent, stopping early; "
+                    "the rest carries to the next pass",
+                    file=err,
+                )
+        if journal is not None:
+            journal.append(
+                _pass_end_entry(
+                    journal,
+                    at=wall(),
+                    code=code,
+                    started=started,
+                    skipped=skipped or {},
+                    released=released,
+                    start_wall=start_wall,
+                )
             )
         return code
 
-    if journal_path is not None:
-        journal_write({"event": "pass_start", "at": now, "host": host or ""})
     if quota_refresh_after_s is not None:
         if pool is None:
             try:
@@ -6476,8 +6575,14 @@ def _launching_pass(
             sync_status_errors,
             sync_adopted,
             sync_written,
+            sync_audit_errors,
         ) = sync_all(
-            store, tracker_factory, operators=operators, now=now, pulls_max_calls=pulls_max_calls
+            store,
+            tracker_factory,
+            operators=operators,
+            now=now,
+            pulls_max_calls=pulls_max_calls,
+            rest_budget=rest_budget,
         )
     except board.StoreError as problem:
         print(f"korapy drive: {problem}", file=err)
@@ -6486,7 +6591,12 @@ def _launching_pass(
         print(f"korapy drive: cannot read the store: {problem}", file=err)
         return finish(USAGE)
     for line in (
-        sync_errors + sync_store_errors + sync_refused + sync_adopt_errors + sync_status_errors
+        sync_errors
+        + sync_store_errors
+        + sync_refused
+        + sync_adopt_errors
+        + sync_status_errors
+        + list(sync_audit_errors)
     ):
         print(f"korapy drive: {line}", file=err)
     try:
@@ -6540,17 +6650,25 @@ def _launching_pass(
     day_today = None
     day_used = 0
     start_budget = None
+    day_units = None
+    day_cap = None
     if day_path is not None and max_starts is not None:
-        if max_starts < 0:
-            print("korapy drive: drive.max_starts_per_day must not be negative", file=err)
-            return finish(USAGE)
-        day_today = _day_string(now)
         try:
-            day_used = read_day_count(day_path, day_today)
-        except JournalError as problem:
+            day_cap = drivestate.resolve_max_starts(max_starts)
+        except ValueError as problem:
             print(f"korapy drive: {problem}", file=err)
             return finish(USAGE)
-        start_budget = max_starts - day_used
+        if day_cap is None:
+            day_today = None
+        else:
+            day_today = drivestate._day_string(now)
+            try:
+                day_used = read_day_count(day_path, day_today)
+            except JournalError as problem:
+                print(f"korapy drive: {problem}", file=err)
+                return finish(USAGE)
+            day_units = _DayUnits(day_path, day_today, day_used, err)
+            start_budget = day_cap - day_used
     skip_orphans = False
     if gone_s is None:
         try:
@@ -6584,7 +6702,7 @@ def _launching_pass(
                 live_units=live_units,
                 now=now,
                 out=out,
-                events=events if journal_path is not None else None,
+                events=journal,
             )
         except (board.StoreError, sqlite3.Error) as problem:
             print(f"korapy drive: finished reconciliation skipped ({problem})", file=err)
@@ -6592,10 +6710,10 @@ def _launching_pass(
             _items = store.items()
         except board.StoreError as problem:
             print(f"korapy drive: {problem}", file=err)
-            return USAGE
+            return finish(USAGE)
         except sqlite3.Error as problem:
             print(f"korapy drive: cannot read the store: {problem}", file=err)
-            return USAGE
+            return finish(USAGE)
     if not skip_orphans:
         try:
             released = release_orphans(
@@ -6605,7 +6723,7 @@ def _launching_pass(
                 present_agents=present_agents,
                 live_units=live_units,
                 out=out,
-                events=events if journal_path is not None else None,
+                events=journal,
                 agent_states=agent_states,
                 agent_tickets=agent_tickets,
                 finished=finished,
@@ -6668,7 +6786,7 @@ def _launching_pass(
                 live_units=live_units,
                 now=now,
                 out=out,
-                events=events if journal_path is not None else None,
+                events=journal,
                 record_event=record_event,
             )
         except (board.StoreError, sqlite3.Error) as problem:
@@ -6697,7 +6815,13 @@ def _launching_pass(
     except (board.StoreError, sqlite3.Error) as problem:
         print(f"korapy drive: cannot read claims: {problem}", file=err)
         return finish(USAGE)
+    try:
+        review_by_key = board_review_keys(store, _items)
+    except (board.StoreError, sqlite3.Error) as problem:
+        print(f"korapy drive: cannot read Status records: {problem}", file=err)
+        return finish(USAGE)
     area_configs = area_configs_for(registered)
+    hold_labels, hold_disagreements = hold_labels_for(registered)
     gated_rows, problems, eligible_keys, pulls_calls, pulls_limited, pulls_by_key, pull_errors = (
         _gate_all(
             _items,
@@ -6711,6 +6835,8 @@ def _launching_pass(
             ledger_data=ledger_data,
             read_labels=read_labels,
             hold_label=hold_label,
+            hold_labels=hold_labels,
+            hold_disagreements=hold_disagreements,
             released=freed,
             finished=finished,
             agent_roles=agent_roles,
@@ -6720,14 +6846,25 @@ def _launching_pass(
             index_for=index_for,
             pulls_max_calls=pulls_max_calls,
             claims_by_key=claims_by_key,
+            review_by_key=review_by_key,
             driven=driven,
             area_configs=area_configs,
         )
     )
     log_missing_reviews(out, finished, reviews, _released_rows(_items, freed), driven=driven)
     if reprompt_resume is not None:
+        missing = missing_review_records(
+            finished, reviews, _released_rows(_items, freed), driven=driven
+        )
+        # A same-pass release keeps the claim ID in `finished`. The role and
+        # outcome carry over only after resolve_finished matches the registry
+        # entry. Reprompt needs that entry's unit name to prove session ownership.
+        finished_units = finished_for or {}
         reprompt_missing_reviews(
-            missing_review_records(finished, reviews, _released_rows(_items, freed), driven=driven),
+            [
+                (repo, number, _finished_agent(finished_units.get((repo, number))) or reviewer)
+                for repo, number, reviewer in missing
+            ],
             finished=finished,
             reviews=reviews,
             titles={(item.repo, item.number): item.title for item in _items},
@@ -6779,7 +6916,7 @@ def _launching_pass(
             now=now,
             stale_after=stale_after,
             start_budget=start_budget,
-            day_cap=max_starts,
+            day_cap=day_cap,
             released=authors,
             finished=finished,
             agent_states=agent_states,
@@ -6789,7 +6926,8 @@ def _launching_pass(
             agent_roles=agent_roles,
             out=out,
             err=err,
-            events=events if journal_path is not None else None,
+            events=journal,
+            day_units=day_units,
             hub=hub,
             driven=driven,
             area_rows=area_rows,
@@ -6801,17 +6939,13 @@ def _launching_pass(
     except ForeignRepoError as problem:
         print(f"korapy drive: {problem}", file=err)
         return finish(USAGE)
-    stuck_capped = False
     if agent_states is not None:
         defaults = registry.default_config()
         stale = stale_s if stale_s is not None else defaults["stale_s"]
         gone = gone_s if gone_s is not None else defaults["gone_s"]
         launch = restarter if restarter is not None else launcher
-        stuck_budget = None
-        if start_budget is not None:
-            stuck_budget = max(0, start_budget - started)
         try:
-            stuck_restarted, stuck_capped = handle_stuck(
+            stuck_restarted, _ = handle_stuck(
                 store,
                 agent_states=agent_states,
                 stale_s=stale,
@@ -6826,12 +6960,12 @@ def _launching_pass(
                 restarts_path=restarts_path,
                 out=out,
                 err=err,
-                events=events if journal_path is not None else None,
-                start_budget=stuck_budget,
-                day_cap=max_starts,
+                events=journal,
                 hub_epoch_of=hub_epoch_of,
                 read_labels=read_labels,
                 hold_label=hold_label,
+                hold_labels=hold_labels,
+                hold_disagreements=hold_disagreements,
                 requested=eligible_keys,
                 agent_tickets=agent_tickets,
                 driven=driven,
@@ -6839,38 +6973,24 @@ def _launching_pass(
             started += stuck_restarted
         except (board.StoreError, sqlite3.Error) as problem:
             print(f"korapy drive: stuck handling skipped ({problem})", file=err)
-    for row in final_rows:
-        ref = f"{row.repo}#{row.number}"
-        key = (row.project, row.repo, row.number)
-        if row.verdict == "skip" or key not in launched:
-            note(
-                {
-                    "event": "skip",
-                    "at": now,
-                    "project": row.project,
-                    "ticket": ref,
-                    "code": row.code,
-                    "reason": row.reason,
-                }
-            )
-        else:
-            note(
-                {
-                    "event": "start",
-                    "at": now,
-                    "project": row.project,
-                    "ticket": ref,
-                    "kind": row.kind,
-                }
-            )
-    capped = any(row.code == "cap" for row in final_rows) or stuck_capped
-    if capped:
-        note({"event": "cap", "at": now, "max": max_starts})
     if day_today is not None and day_path is not None:
+        total = day_units.total if day_units is not None else day_used + started
         try:
-            write_day_count(day_path, day_today, day_used + started)
+            write_day_count(day_path, day_today, total)
         except OSError as problem:
             print(f"korapy drive: cannot write the day counter: {problem}", file=err)
+    # Starts and skips already hit the journal as the claim path decided
+    # them, so a later crash keeps them; only the pass-level cap note
+    # lands here. A capped pass names the setting, the count and the
+    # UTC-midnight reset in one summary line, so the block is visible
+    # without digging through per-candidate journal lines.
+    capped = any(row.code == "cap" for row in final_rows)
+    if capped:
+        note({"event": "cap", "at": now, "max": max_starts})
+        held = sum(1 for row in final_rows if row.code == "cap")
+        attention = drivestate.day_cap_attention(used=total, cap=day_cap, held=held)
+        if attention is not None:
+            print(f"korapy drive: {attention['detail']}", file=err)
     skipped: dict[str, int] = {}
     for row in final_rows:
         if row.verdict == "skip":
@@ -6881,7 +7001,7 @@ def _launching_pass(
             queued_repos = sorted({row.repo for row in store.queued_writes()})
         except (board.StoreError, sqlite3.Error) as problem:
             print(f"korapy drive: {problem}", file=err)
-            return USAGE
+            return finish(USAGE, started=started, skipped=skipped)
         pairs = []
         for repo in queued_repos:
             try:
@@ -6991,6 +7111,7 @@ def run_pass(
     review_reader=None,
     index_for=None,
     pulls_max_calls=None,
+    rest_budget=None,
     driven,
     quota_refresh_after_s=None,
     quota_load_reader=None,
@@ -7002,6 +7123,8 @@ def run_pass(
     reprompt_sessions_root=None,
     comments_for=None,
     record_event=None,
+    clock=None,
+    as_json=False,
 ) -> int:
     """One pass: gate and print, or sync, claim, launch, merge, mirror and print.
 
@@ -7058,8 +7181,11 @@ def run_pass(
     own still holds the pass. A plan never releases, so a dry
     run changes nothing. When `journal_path` is set, the non-plan pass journals its
     decisions, restarts and give-ups included; when `day_path` and
-    `max_starts` are set, starts beyond the day's budget become `cap`
-    skips and the pass ends with exit 1. `review_reader`
+    `max_starts` are set, fresh starts beyond the day's budget become
+    `cap` skips, only `start` and `research` launches count (resumes,
+    fixes, reviews and restarts stay exempt, and 0 disables the cap),
+    and the pass ends with exit 1 plus one summary line naming the
+    held count, the count and the cap. `review_reader`
     feeds the gate's fix-round threshold from the ticket session dirs
     (reads only, like the registry); with none the threshold sees no
     records, exactly as before. Only rows in a repository the pass
@@ -7070,7 +7196,11 @@ def run_pass(
     so a dry run contacts no tracker. `pulls_max_calls` caps the
     listing calls (None reads the `drive.pulls_max_calls` host
     setting); a capped pass prints "pulls lookup limited" and refuses
-    the unchecked starts. `comments_for` reads one finished research
+    the unchecked starts. `rest_budget` (None spends uncapped and
+    prints nothing) caps the pass's REST calls through its trackers;
+    the pass prints its spend, and a pass past its budget stops its
+    loop reads early while the rest carries to the next pass.
+    `comments_for` reads one finished research
     ticket's comment bodies for the research finish (None settles no
     research row); `record_event` reports each answered finding as
     `(project, repo, number, findings)` for the dashboard attention.
@@ -7097,7 +7227,9 @@ def run_pass(
     marks (None reads the host default). `now` defaults to the wall
     clock; every other None means the host default, so tests inject
     plain data or fakes at those seams and
-    production reads the host. `repo_map` is the pass's one
+    production reads the host. `clock` (None reads the wall clock)
+    stamps the claiming pass's `pass_end` and measures its `duration_s`.
+    `repo_map` is the pass's one
     per-project short-to-tracker map ({project name: {short [[repo]]
     name: tracker repo}}), built by `production_repo_maps` once per
     production pass; with none, the readers that need it resolve
@@ -7105,7 +7237,9 @@ def run_pass(
     tracker repos it drives}, through the one `driven_repos`
     resolver; required, and an empty mapping drives nothing) keeps
     candidate selection, the claim path and the stuck sweep on each
-    project's own repositories; production always passes it. Returns
+    project's own repositories; production always passes it.
+    `as_json` prints the plan as the `render_json` document instead of
+    the table (plan only; the claiming pass ignores it). Returns
     the exit code.
     """
     moment = time.time() if now is None else now
@@ -7154,6 +7288,7 @@ def run_pass(
             repo_map=repo_map,
             review_reader=review_reader,
             driven=driven,
+            as_json=as_json,
             **args,
         )
     try:
@@ -7188,6 +7323,7 @@ def run_pass(
                 review_reader=review_reader,
                 index_for=index_for,
                 pulls_max_calls=pulls_max_calls,
+                rest_budget=rest_budget,
                 driven=driven,
                 quota_refresh_after_s=quota_refresh_after_s,
                 quota_load_reader=quota_load_reader,
@@ -7199,6 +7335,7 @@ def run_pass(
                 reprompt_sessions_root=reprompt_sessions_root,
                 comments_for=comments_for,
                 record_event=record_event,
+                clock=clock,
                 **args,
             )
     except LockHeld as held:

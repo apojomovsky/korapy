@@ -24,9 +24,16 @@ def ops_golden(name, clone_root, test_cmd="make check", branch="main"):
     """The fresh-ops `korapy.toml` text, as an independent copy."""
     return (
         "# korapy.toml, written by `korapy init`. Settings that differ\n"
-        "# from the defaults live in [[repo]]; everything else is\n"
-        "# commented out below with its default.\n"
+        "# from the defaults live in [[repo]] (and `[board]`); everything\n"
+        "# else is commented out below with its default.\n"
         '[profile]\ndefault = "default"\n\n[profiles.default]\nruntime = "muse"\n\n'
+        "# No [models.default] chain is declared, so every run uses the\n"
+        "# runtime's own default model. Declare a chain to pin one:\n"
+        "# [profiles.default.models.default]\n"
+        '# chain = ["provider-a/model-x", "provider-b/model-y"]\n'
+        "\n"
+        '[board]\nready = "ready"\n'
+        "\n"
         "[[repo]]\n"
         f'name = "{name}"\n'
         "\n"

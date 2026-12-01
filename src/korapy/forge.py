@@ -203,3 +203,23 @@ class Forge(Protocol):
         (``ForgeError``), never returned.
         """
         ...
+
+    def linked_issues(self, body: str) -> list[int]:
+        """Ticket numbers a PR body links: closes first, then refs. Pure.
+
+        The forge's reading of korapy's PR-body convention: close
+        keywords (`Closes #N`) name the acceptance ticket, `Refs #N`
+        lines a partial win; both count as links. Merge and takeoff
+        read the link through here, never through a provider helper,
+        so only the adapters know the reference syntax.
+        """
+        ...
+
+    def has_review_section(self, body: str) -> bool:
+        """Whether a PR body carries a non-empty review-gate record. Pure.
+
+        The forge's reading of korapy's `## Review` convention: a
+        review heading with non-blank text after it. Merge and takeoff
+        read the record through here, never through a provider helper.
+        """
+        ...

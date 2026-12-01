@@ -21,7 +21,6 @@ import errno
 import hashlib
 import hmac
 import io
-import ipaddress
 import json
 import math
 import os
@@ -38,8 +37,18 @@ from email.utils import formatdate
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qsl, urlsplit
 
-from korapy import board, coord, coordevents, launch, projects, settings, snapshot, webui
-from korapy.netbind import server_family
+from korapy import (
+    board,
+    coord,
+    coordevents,
+    launch,
+    projects,
+    reviewrecord,
+    settings,
+    snapshot,
+    webui,
+)
+from korapy.netbind import is_loopback, is_loopback_host, server_family
 
 OK, RACE, UNREACHABLE, USAGE = 0, 2, 3, 4
 
@@ -119,6 +128,15 @@ JOURNAL_LIMIT_DEFAULT = 100
 #: Journal entries one page never returns more than; a larger `?limit=` clamps.
 JOURNAL_LIMIT_MAX = 1000
 
+#: Activity entries one listing returns unless `?limit=` says otherwise.
+#: The same bounds style as the board route: the default and the max
+#: agree with `BOARD_LIMIT_DEFAULT` and `BOARD_LIMIT_MAX` on purpose,
+#: so one rule paces every list view.
+ACTIVITY_LIMIT_DEFAULT = 100
+
+#: Activity entries one listing never returns more than; a larger `?limit=` clamps.
+ACTIVITY_LIMIT_MAX = 1000
+
 #: Stream topics: the snapshot digest, one project's event queue, and
 #: one project's logbook. `?topics=` names a comma-separated subset.
 STREAM_TOPICS = ("snapshot", "events", "journal")
@@ -147,23 +165,14 @@ UI_UNAVAILABLE = "dashboard unavailable"
 #: The generic 401 body: the presented value is never logged.
 UNAUTHORIZED = "unauthorized"
 
+#: The generic 421 body for a non-loopback Host header on a bind
+#: with no token: the value is echoed to stderr (it is routing data,
+#: never a secret) and never reaches the wire beyond this fixed body.
+MISDIRECTED = "misdirected"
+
 
 def _err(text: str) -> None:
     print(f"korapy serve: {text}", file=sys.stderr)
-
-
-def is_loopback(bind: str) -> bool:
-    """Whether `bind` stays on this host: a loopback literal or `localhost`.
-
-    Any other name reads as remote: without resolving it (no DNS from this
-    check) privacy cannot be proved, so it takes the token rules.
-    """
-    if str(bind or "") == "localhost":
-        return True
-    try:
-        return ipaddress.ip_address(str(bind or "")).is_loopback
-    except ValueError:
-        return False
 
 
 def check_bind(bind: str, port: int, *, allow_remote: bool, has_token: bool) -> str | None:
@@ -171,6 +180,8 @@ def check_bind(bind: str, port: int, *, allow_remote: bool, has_token: bool) -> 
 
     Section 3 refusal order: a bad port, then a non-loopback bind without
     `--allow-remote`, then a non-loopback bind without a token file.
+    A loopback bind needs no token file: every request must instead
+    carry a loopback Host, or it answers 421 before routing or auth.
     """
     if isinstance(port, bool) or not isinstance(port, int) or port < 0 or port > 65535:
         return f"serve port {port!r} must be 0-65535"
@@ -252,14 +263,16 @@ def mint_token(path: str) -> None:
     file already exists: replacing a live credential must be explicit.
     The token is returned to no one; the caller never prints it.
     """
+    from korapy import paths as paths_mod
+
     parent = os.path.dirname(path)
     if parent:
         try:
-            os.makedirs(parent, exist_ok=True)
+            paths_mod.ensure_dir(parent)
         except OSError as err:
             raise ServeError(f"cannot create token dir {parent}: {err}") from None
     try:
-        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, paths_mod.FILE_MODE)
     except FileExistsError:
         raise ServeError(f"token file {path} already exists") from None
     except OSError as err:
@@ -267,7 +280,7 @@ def mint_token(path: str) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(secrets.token_hex(32) + "\n")
-        os.chmod(path, 0o600)
+        os.chmod(path, paths_mod.FILE_MODE)
     except OSError as err:
         try:
             os.unlink(path)
@@ -389,6 +402,184 @@ def _event_row(row: dict) -> dict:
         "state": row.get("state"),
         "first_seen": row.get("first_seen"),
         "resolved_at": row.get("resolved_at"),
+    }
+
+
+def _activity_epoch(value) -> float | None:
+    """Epoch seconds of an activity `at` stamp, or None when absent or unparseable.
+
+    Reads through `coordevents.resolved_at_epoch`, the one parser for
+    resolved stamps, so the merged feed, the served filter, and queue
+    pruning agree on time. Journal `at` stamps share the same ISO
+    shape, so one parser serves both sources.
+    """
+    return coordevents.resolved_at_epoch(value)
+
+
+def _journal_activity_row(project: str, entry: dict) -> dict:
+    """One logbook entry as the merged feed shows it: the entry plus its project."""
+    return {
+        "project": project,
+        "source": "journal",
+        "at": entry.get("at"),
+        "holder": entry.get("holder"),
+        "generation": entry.get("generation"),
+        "kind": entry.get("kind"),
+        "refs": entry.get("refs"),
+        "text": entry.get("text"),
+    }
+
+
+def _event_activity_row(project: str, row: dict) -> dict:
+    """One resolved queue row as the merged feed shows it: the row plus its project."""
+    resolved = row.get("resolved_at")
+    return {
+        "project": project,
+        "source": "event",
+        "at": resolved,
+        "id": row.get("id"),
+        "kind": row.get("kind"),
+        "ref": row.get("ref"),
+        "evidence": row.get("evidence"),
+        "state": row.get("state"),
+        "first_seen": row.get("first_seen"),
+        "resolved_at": resolved,
+    }
+
+
+def _activity_sort_key(row: dict) -> tuple:
+    """The merged-feed order: newest first, timeless last, then a stable tie-break."""
+    epoch = _activity_epoch(row.get("at"))
+    return (
+        epoch is None,
+        -(epoch or 0.0),
+        str(row.get("project") or ""),
+        str(row.get("source") or ""),
+        str(row.get("kind") or ""),
+        str(row.get("text") or row.get("id") or ""),
+    )
+
+
+def merge_activity(
+    journal_by_project: dict,
+    events_by_project: dict,
+    since: float | None,
+) -> list:
+    """The merged feed over every registered project, newest first. Pure.
+
+    `journal_by_project` maps each project to its logbook entries
+    (oldest first); `events_by_project` maps each project to its full
+    queue rows. Only resolved events join the feed: unresolved rows
+    stay on `/v1/events` until they resolve. Entries with an
+    unparseable time sort last and survive `since`, the served-filter
+    rule that an unreadable time never hides a row. Malformed rows
+    (non-dicts) drop out, like the journal and stream readers.
+    """
+    rows = []
+    for project in sorted(journal_by_project or {}):
+        for entry in journal_by_project[project] or ():
+            if not isinstance(entry, dict):
+                continue
+            rows.append(_journal_activity_row(project, entry))
+    for project in sorted(events_by_project or {}):
+        for row in events_by_project[project] or ():
+            if not isinstance(row, dict):
+                continue
+            if not row.get("resolved_at"):
+                continue
+            rows.append(_event_activity_row(project, row))
+    if since is not None:
+        kept = []
+        for row in rows:
+            epoch = _activity_epoch(row.get("at"))
+            if epoch is not None and epoch < since:
+                continue
+            kept.append(row)
+        rows = kept
+    return sorted(rows, key=_activity_sort_key)
+
+
+def _sort_shipped(rows: list) -> list:
+    """Shipped rows newest first, then a stable repo/number tie-break. Pure."""
+    return sorted(
+        [row for row in rows or () if isinstance(row, dict)],
+        key=lambda row: (
+            -(row.get("merged_at") if isinstance(row.get("merged_at"), (int, float)) else 0.0),
+            str(row.get("repo") or ""),
+            row.get("number") if isinstance(row.get("number"), int) else 0,
+        ),
+    )
+
+
+def count_review_rounds(repo: str, number: int, sessions_root=None) -> int:
+    """How many valid review records back one ticket: its shipped rounds.
+
+    Reads through `reviewrecord.all_records`, the one public scan for
+    record validity, so the shipped count and the merge gate grade the
+    same files. This is the valid-record count, not the ticket attempt
+    `round` (`tickets._round`: 1 plus the fix rounds the reviews asked
+    for). An unreadable or missing reviews dir reads as zero rounds.
+    """
+    try:
+        return len(reviewrecord.all_records(repo, number, sessions_root))
+    except (ValueError, OSError):
+        return 0
+
+
+def read_shipped() -> list:
+    """Merged tickets with merge time and review rounds, newest first.
+
+    The production shipped reader, local records only: closed board
+    rows for the merge (merge time is `tracker_updated_at`, falling
+    back to `fetched_at` when the listing carries no merge time) plus
+    the review-record count for rounds. No tracker or forge call, so a
+    dashboard that polls forever never touches the GitHub budget.
+    """
+    with board.open_store() as store:
+        items = store.items()
+    rows = []
+    for item in items or ():
+        if getattr(item, "state", None) != "closed":
+            continue
+        merged_at = getattr(item, "tracker_updated_at", 0.0)
+        if not isinstance(merged_at, (int, float)) or merged_at <= 0:
+            merged_at = getattr(item, "fetched_at", 0.0)
+        if not isinstance(merged_at, (int, float)):
+            merged_at = 0.0
+        rows.append(
+            {
+                "repo": getattr(item, "repo", ""),
+                "number": getattr(item, "number", 0),
+                "title": getattr(item, "title", "") or "",
+                "merged_at": merged_at,
+                "rounds": count_review_rounds(
+                    getattr(item, "repo", ""), getattr(item, "number", 0)
+                ),
+            }
+        )
+    return _sort_shipped(rows)
+
+
+def fixture_activity(path: str) -> dict:
+    """The fixture file's `activity` entry: canned feed plus shipped list.
+
+    Fixture mode: the activity route answers this instead of the live
+    host, so the page can be developed, tested, and screenshotted
+    without a running fleet. A missing `activity` object reads as
+    empty lists, like a fixture without a `peek` object answers every
+    ticket as not-available. The file loads once here through
+    `_read_fixture_object`, the one fail-closed fixture read, never
+    per request.
+    """
+    doc = _read_fixture_object(path)
+    table = doc.get("activity")
+    if not isinstance(table, dict):
+        table = {}
+    entries = table.get("entries")
+    shipped = table.get("shipped")
+    return {
+        "entries": list(entries) if isinstance(entries, list) else [],
+        "shipped": list(shipped) if isinstance(shipped, list) else [],
     }
 
 
@@ -569,6 +760,8 @@ class _State:
         peek_fn: Callable[[str, int, int, "str | None"], dict] | None = None,
         events_fn: Callable[[str], list] | None = None,
         journal_fn: Callable[[str], list] | None = None,
+        shipped_fn: Callable[[], list] | None = None,
+        activity_fixture: dict | None = None,
         max_streams: int = MAX_STREAMS_DEFAULT,
         stream_poll_s: float = STREAM_POLL_S,
         stream_heartbeat_s: float = STREAM_HEARTBEAT_S,
@@ -592,6 +785,8 @@ class _State:
         self.peek_fn = peek_fn
         self.events_fn = events_fn
         self.journal_fn = journal_fn
+        self.shipped_fn = shipped_fn
+        self.activity_fixture = dict(activity_fixture) if activity_fixture is not None else None
         self.max_streams = max_streams
         self.live_streams = 0
         self.stream_poll_s = stream_poll_s
@@ -674,6 +869,27 @@ class _Handler(BaseHTTPRequestHandler):
     def _query(self) -> dict:
         return dict(parse_qsl(urlsplit(self.path).query, keep_blank_values=True))
 
+    def _denied_host(self) -> bool:
+        """Whether the Host header fails the loopback rule: 421 when it does.
+
+        Runs before routing and auth, on UI paths too, but only when
+        no token is required (a loopback bind): a rebinding page
+        reaches the loopback socket with the attacker's Host, and must
+        never reach the shell or a data route. Remote binds keep their
+        token rule unchanged and skip this check. The presented Host
+        is routing data, never a secret, so it is safe to log; the
+        wire still carries only the fixed body.
+        """
+        state = self.server_state
+        if state.token_required:
+            return False
+        presented = self.headers.get("Host")
+        if is_loopback_host(presented):
+            return False
+        print(f"korapy serve: rejected request for foreign host {presented!r}", file=sys.stderr)
+        self._send_json(421, {"error": MISDIRECTED})
+        return True
+
     def _authorized(self) -> bool:
         state = self.server_state
         if not state.token_required:
@@ -749,11 +965,13 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_empty(304, (("ETag", etag), ("Access-Control-Allow-Origin", echo)))
 
     def _serve_ui(self) -> None:
-        """The dashboard shell: the asset table, exempt from auth.
+        """The dashboard shell: the asset table, exempt from auth but not from Host.
 
-        Exact table-key lookup only, so traversal shapes 404. An empty
-        table (the assets failed to load) degrades to the dashboard
-        500 while the API routes keep serving.
+        The loopback Host rule runs before routing, so this exemption
+        never serves a rebinding page. Exact table-key lookup only, so
+        traversal shapes 404. An empty table (the assets failed to
+        load) degrades to the dashboard 500 while the API routes keep
+        serving.
         """
         state = self.server_state
         if not state.web_assets:
@@ -1145,6 +1363,92 @@ class _Handler(BaseHTTPRequestHandler):
             },
         )
 
+    def _serve_activity(self) -> None:
+        """The merged feed: every project's journal and resolved events, newest first.
+
+        `?since=` keeps entries at or after that epoch (timeless rows
+        survive, the served-filter rule); `?limit=` pages newest first
+        with the board route's bounds. `shipped` lists merged tickets
+        with merge time and review rounds from local records only,
+        newest first, capped to the same limit. In fixture mode the
+        route answers the fixture file's `activity` entry instead of
+        the live host.
+        """
+        query = self._query()
+        since, since_problem = _page_float(query.get("since"), "since")
+        if since_problem is not None:
+            self._send_json(400, {"error": since_problem})
+            return
+        limit, problem = _page_int(query.get("limit"), "limit", ACTIVITY_LIMIT_DEFAULT)
+        if problem is not None:
+            self._send_json(400, {"error": problem})
+            return
+        limit = min(limit, ACTIVITY_LIMIT_MAX)
+        now = self.server_state.clock()
+        fixture = self.server_state.activity_fixture
+        if fixture is not None:
+            try:
+                raw_entries = list(fixture.get("entries") or [])
+                raw_shipped = list(fixture.get("shipped") or [])
+            except Exception as exc:  # noqa: BLE001 - a request never drops the connection
+                print(f"korapy serve: {snapshot.error_text(exc)}", file=sys.stderr)
+                self._send_json(500, {"error": "activity unavailable"})
+                return
+            rows = []
+            for row in raw_entries:
+                if not isinstance(row, dict):
+                    continue
+                epoch = _activity_epoch(row.get("at"))
+                if since is not None and epoch is not None and epoch < since:
+                    continue
+                rows.append(row)
+            merged = sorted(rows, key=_activity_sort_key)
+            shipped = _sort_shipped(raw_shipped)[:limit]
+            self._send_json(
+                200,
+                {
+                    "now": now,
+                    "entries": merged[:limit],
+                    "total": len(merged),
+                    "limit": limit,
+                    "since": since,
+                    "shipped": shipped,
+                },
+            )
+            return
+        projects_reader = self.server_state.projects_fn or projects.load_all
+        journal_reader = self.server_state.journal_fn or read_project_journal
+        events_reader = self.server_state.events_fn or read_project_events
+        shipped_reader = self.server_state.shipped_fn or read_shipped
+        try:
+            found = projects_reader()
+            journals: dict[str, list] = {}
+            events: dict[str, list] = {}
+            for project in found or ():
+                name = getattr(project, "name", None)
+                if not isinstance(name, str) or not name:
+                    name = str(project)
+                journals[name] = journal_reader(name)
+                events[name] = events_reader(name)
+            shipped_rows = shipped_reader()
+        except Exception as exc:  # noqa: BLE001 - a request never drops the connection
+            print(f"korapy serve: {snapshot.error_text(exc)}", file=sys.stderr)
+            self._send_json(500, {"error": "activity unavailable"})
+            return
+        merged = merge_activity(journals, events, since)
+        shipped = _sort_shipped(shipped_rows)[:limit]
+        self._send_json(
+            200,
+            {
+                "now": now,
+                "entries": merged[:limit],
+                "total": len(merged),
+                "limit": limit,
+                "since": since,
+                "shipped": shipped,
+            },
+        )
+
     def _serve_stream(self) -> None:
         state = self.server_state
         query = self._query()
@@ -1408,6 +1712,8 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         self._count()
+        if self._denied_host():
+            return
         if webui.is_ui_path(urlsplit(self.path).path):
             self._serve_ui()
             return
@@ -1436,6 +1742,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._serve_events()
         elif path == "/v1/journal":
             self._serve_journal()
+        elif path == "/v1/activity":
+            self._serve_activity()
         elif path == "/v1/stream":
             self._serve_stream()
         elif path == "/v1/version":
@@ -1447,6 +1755,8 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_OPTIONS(self) -> None:
         self._count()
+        if self._denied_host():
+            return
         if webui.is_ui_path(urlsplit(self.path).path):
             self._send_json(405, {"error": f"method {self.command} not allowed"})
             return
@@ -1468,6 +1778,8 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _method_not_allowed(self) -> None:
         self._count()
+        if self._denied_host():
+            return
         if webui.is_ui_path(urlsplit(self.path).path):
             self._send_json(405, {"error": f"method {self.command} not allowed"})
             return
@@ -1505,6 +1817,8 @@ def make_server(
     peek_fn: Callable[[str, int, int, "str | None"], dict] | None = None,
     events_fn: Callable[[str], list] | None = None,
     journal_fn: Callable[[str], list] | None = None,
+    shipped_fn: Callable[[], list] | None = None,
+    activity_fixture: dict | None = None,
     max_streams: int = MAX_STREAMS_DEFAULT,
     stream_poll_s: float = STREAM_POLL_S,
     stream_heartbeat_s: float = STREAM_HEARTBEAT_S,
@@ -1519,7 +1833,14 @@ def make_server(
     binds an ephemeral one (the `serve.port` setting defaults to the
     fixed `SERVE_PORT_DEFAULT` instead); the bound address reads as
     `server.server_address`.
-    `board_open` opens the board store per board request (`board.open_store`
+    `bind` names the listening address. When no token is required (a
+    loopback bind) every request must carry a loopback Host
+    (`127.0.0.1`, `localhost`, or `::1`, with any port); any other,
+    missing, or malformed Host answers 421 before routing or auth, on
+    the dashboard shell too, so a rebinding page never reaches a data
+    route. Remote binds keep their token rule unchanged. `board_open`
+    opens the board store per
+    board request (`board.open_store`
     by default); `projects_fn` lists the registered projects
     (`projects.load_all` by default); `tail_fn` renders tail output
     (`read_tail` by default),
@@ -1527,7 +1848,11 @@ def make_server(
     document (`read_peek` by default), bounded by the peek reader;
     `events_fn` reads one project's event
     rows (`read_project_events` by default); `journal_fn` reads one
-    project's logbook (`read_project_journal` by default). Past
+    project's logbook (`read_project_journal` by default); `shipped_fn`
+    lists merged tickets with rounds (`read_shipped` by default);
+    `activity_fixture` answers `/v1/activity` from a fixture file
+    (`fixture_activity` by default in fixture mode) instead of the live
+    host. Past
     `max_streams` concurrent streams the next is shed with a 503; the
     stream polls the stores every `stream_poll_s` and heartbeats every
     `stream_heartbeat_s`. Snapshot builds are shared between
@@ -1561,6 +1886,8 @@ def make_server(
         peek_fn=peek_fn,
         events_fn=events_fn,
         journal_fn=journal_fn,
+        shipped_fn=shipped_fn,
+        activity_fixture=activity_fixture,
         max_streams=max_streams,
         stream_poll_s=stream_poll_s,
         stream_heartbeat_s=stream_heartbeat_s,
@@ -1591,16 +1918,14 @@ def collect() -> dict:
     return snapshot.build(**snapshot.collect_kwargs())
 
 
-def fixture_build(path: str) -> Callable[[], dict]:
-    """A snapshot builder reading a saved document from `path`.
+def _read_fixture_object(path: str) -> dict:
+    """The JSON object in fixture file `path`, or a `ServeError`.
 
-    Fixture mode: the snapshot-derived routes answer the file instead
-    of the live host, so the page can be developed, tested and
-    screenshotted without a running fleet. The peek route answers the
-    file's `peek` entry through `fixture_peek` as well; board, tail,
-    events and journal still read the live host. A missing, corrupt or non-object
-    file raises `ServeError`, so a bad fixture fails closed at startup
-    (exit 4) instead of serving half a page.
+    The one fail-closed fixture read: a missing, corrupt, or
+    non-object file raises, so a bad fixture refuses startup (exit 4)
+    instead of serving half a page. Every fixture consumer
+    (`fixture_build`, `fixture_peek`, `fixture_activity`) reads
+    through here, so the three agree on what a bad file means.
     """
     try:
         with open(path, encoding="utf-8") as handle:
@@ -1611,6 +1936,22 @@ def fixture_build(path: str) -> Callable[[], dict]:
         raise ServeError(f"snapshot fixture {path} is not JSON: {exc}") from exc
     if not isinstance(doc, dict):
         raise ServeError(f"snapshot fixture {path} is not a JSON object")
+    return doc
+
+
+def fixture_build(path: str) -> Callable[[], dict]:
+    """A snapshot builder reading a saved document from `path`.
+
+    Fixture mode: the snapshot-derived routes answer the file instead
+    of the live host, so the page can be developed, tested and
+    screenshotted without a running fleet. The peek route answers the
+    file's `peek` entry through `fixture_peek` and its `activity`
+    entry through `fixture_activity` as well; board, tail, events and
+    journal still read the live host. The file loads once here through
+    `_read_fixture_object`, the one fail-closed fixture read, never
+    per request.
+    """
+    doc = _read_fixture_object(path)
     return lambda: doc
 
 
@@ -1625,14 +1966,8 @@ def fixture_peek(path: str) -> Callable[[str, int, int, "str | None"], dict]:
     """
     from korapy import peek as peek_module
 
-    try:
-        with open(path, encoding="utf-8") as handle:
-            doc = json.load(handle)
-    except OSError as exc:
-        raise ServeError(f"cannot read snapshot fixture {path}: {exc}") from exc
-    except ValueError as exc:
-        raise ServeError(f"snapshot fixture {path} is not JSON: {exc}") from exc
-    table = doc.get("peek") if isinstance(doc, dict) else None
+    doc = _read_fixture_object(path)
+    table = doc.get("peek")
     if not isinstance(table, dict):
         table = {}
 
@@ -1709,10 +2044,12 @@ def cmd_serve(args: argparse.Namespace) -> int:
         _err(f"cannot read state dir {state_dir}: {err}")
         return UNREACHABLE
     peek_reader = None
+    activity_fixture = None
     if args.snapshot_file is not None:
         try:
             build = fixture_build(args.snapshot_file)
             peek_reader = fixture_peek(args.snapshot_file)
+            activity_fixture = fixture_activity(args.snapshot_file)
         except ServeError as err:
             _err(str(err))
             return USAGE
@@ -1727,6 +2064,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
             token_required=remote,
             token_reader=lambda: read_token(token_path),
             peek_fn=peek_reader,
+            activity_fixture=activity_fixture,
             tail_max=resolved["serve.tail_max"],
             max_streams=resolved["serve.max_streams"],
             snapshot_ttl_s=resolved["serve.snapshot_ttl_s"],

@@ -733,7 +733,7 @@ class OpenTest(unittest.TestCase):
             conn.commit()
             conn.close()
             with board.open_store(path) as store:
-                self.assertEqual(board.SCHEMA_VERSION, 4)
+                self.assertEqual(board.SCHEMA_VERSION, 7)
                 row, _ = store.item("app", 7, now=1000.0)
                 self.assertEqual(row.title, "Kept")
                 self.assertIsNone(store.get_cursor("app", "tracker"))
@@ -759,6 +759,7 @@ class OpenTest(unittest.TestCase):
             board.open_store(migrated).close()
             conn = sqlite3.connect(migrated)
             conn.execute("DROP TABLE cursors")
+            conn.execute("ALTER TABLE items DROP COLUMN from_fork")
             conn.execute("PRAGMA user_version=1")
             conn.commit()
             conn.close()
@@ -770,7 +771,7 @@ class OpenTest(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="korapy-board-") as tmp:
             path = os.path.join(tmp, "board.sqlite")
             conn = sqlite3.connect(path)
-            conn.execute("PRAGMA user_version=5")
+            conn.execute("PRAGMA user_version=8")
             conn.commit()
             conn.close()
             with self.assertRaises(board.StoreError):
@@ -780,6 +781,10 @@ class OpenTest(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="korapy-board-") as tmp:
             path = os.path.join(tmp, "board.sqlite")
             conn = sqlite3.connect(path)
+            conn.execute(
+                "CREATE TABLE items(repo TEXT NOT NULL, number INTEGER NOT NULL,"
+                " PRIMARY KEY(repo, number))"
+            )
             try:
                 board._migrate_1_to_2(conn)
                 version = conn.execute("PRAGMA user_version").fetchone()[0]
@@ -789,9 +794,69 @@ class OpenTest(unittest.TestCase):
                 self.assertEqual(version, 3)
                 board._migrate_3_to_4(conn)
                 version = conn.execute("PRAGMA user_version").fetchone()[0]
+                self.assertEqual(version, 4)
+                board._migrate_4_to_5(conn)
+                version = conn.execute("PRAGMA user_version").fetchone()[0]
+                self.assertEqual(version, 5)
+                board._migrate_5_to_6(conn)
+                version = conn.execute("PRAGMA user_version").fetchone()[0]
+                self.assertEqual(version, 6)
+                board._migrate_6_to_7(conn)
+                version = conn.execute("PRAGMA user_version").fetchone()[0]
                 self.assertEqual(version, board.SCHEMA_VERSION)
             finally:
                 conn.close()
+
+    def test_version_4_migrates_forward_keeping_fork_flags(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-board-") as tmp:
+            path = os.path.join(tmp, "board.sqlite")
+            conn = sqlite3.connect(path)
+            conn.executescript(
+                """
+                CREATE TABLE items(
+                    repo TEXT NOT NULL, number INTEGER NOT NULL,
+                    kind TEXT NOT NULL DEFAULT 'issue',
+                    title TEXT NOT NULL DEFAULT '',
+                    body TEXT NOT NULL DEFAULT '',
+                    state TEXT NOT NULL DEFAULT 'open',
+                    author TEXT NOT NULL DEFAULT '',
+                    labels TEXT NOT NULL DEFAULT '[]',
+                    priority TEXT NOT NULL DEFAULT '',
+                    assignees TEXT NOT NULL DEFAULT '[]',
+                    url TEXT NOT NULL DEFAULT '',
+                    tracker_updated_at REAL NOT NULL DEFAULT 0,
+                    fetched_at REAL NOT NULL DEFAULT 0,
+                    confidence TEXT NOT NULL DEFAULT 'confirmed',
+                    external INTEGER NOT NULL DEFAULT 0,
+                    extra TEXT NOT NULL DEFAULT '{}',
+                    PRIMARY KEY(repo, number));
+                CREATE TABLE claims(
+                    repo TEXT NOT NULL, number INTEGER NOT NULL,
+                    agent TEXT NOT NULL, host TEXT NOT NULL,
+                    epoch INTEGER NOT NULL, claimed_at REAL NOT NULL,
+                    PRIMARY KEY(repo, number));
+                CREATE TABLE outbox(
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    repo TEXT NOT NULL, number INTEGER NOT NULL,
+                    field TEXT NOT NULL, value TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    state TEXT NOT NULL DEFAULT 'queued',
+                    reason TEXT NOT NULL DEFAULT '');
+                """
+            )
+            conn.execute("PRAGMA user_version=4")
+            conn.commit()
+            conn.close()
+            with board.open_store(path) as store:
+                self.assertEqual(board.SCHEMA_VERSION, 7)
+                store.upsert_item(
+                    reading(kind="pr", from_fork=True),
+                    operators=["alice"],
+                    now=1000.0,
+                )
+                snapshot = {(row.repo, row.number): row for row in store.poll_snapshot()}
+                self.assertTrue(snapshot[("app", 7)].from_fork)
 
     def test_version_2_migrates_forward_adding_status_sets(self):
         with tempfile.TemporaryDirectory(prefix="korapy-board-") as tmp:
@@ -838,6 +903,265 @@ class OpenTest(unittest.TestCase):
             with board.open_store(path) as store:
                 store.note_drift("app", 7, now=1000.0)
                 self.assertEqual(store.drift_flags(), [("app", 7, 1000.0)])
+
+    def test_version_4_migrates_forward_adding_etags(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-board-") as tmp:
+            path = os.path.join(tmp, "board.sqlite")
+            conn = sqlite3.connect(path)
+            conn.execute(
+                "CREATE TABLE items(repo TEXT NOT NULL, number INTEGER NOT NULL,"
+                " PRIMARY KEY(repo, number))"
+            )
+            conn.execute("PRAGMA user_version=4")
+            conn.commit()
+            conn.close()
+            with board.open_store(path) as store:
+                self.assertEqual(store.get_etag("app", "repos/app/issues"), (None, None, ""))
+                store.set_etag("app", "repos/app/issues", '"v1"', "[]", "repos/app/issues")
+                self.assertEqual(
+                    store.get_etag("app", "repos/app/issues"),
+                    ('"v1"', "[]", "repos/app/issues"),
+                )
+
+    def test_migrating_v3_leaves_an_owner_only_backup_at_the_old_version(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-board-") as tmp:
+            path = os.path.join(tmp, "board.sqlite")
+            conn = sqlite3.connect(path)
+            conn.execute(
+                "CREATE TABLE items(repo TEXT NOT NULL, number INTEGER NOT NULL,"
+                " PRIMARY KEY(repo, number))"
+            )
+            conn.execute("PRAGMA user_version=3")
+            conn.commit()
+            conn.close()
+            before = set(os.listdir(tmp))
+            with board.open_store(path) as store:
+                self.assertEqual(store.get_etag("app", "repos/app/issues"), (None, None, ""))
+            added = [
+                name
+                for name in os.listdir(tmp)
+                if name not in before and not name.endswith(("-wal", "-shm", "-journal"))
+            ]
+            self.assertEqual(len(added), 1)
+            backup = os.path.join(tmp, added[0])
+            self.assertEqual(stat.S_IMODE(os.stat(backup).st_mode), 0o600)
+            probe = sqlite3.connect(backup)
+            try:
+                version = probe.execute("PRAGMA user_version").fetchone()[0]
+            finally:
+                probe.close()
+            self.assertEqual(version, 3)
+
+    def test_open_takes_one_owner_only_backup_per_day(self):
+        from korapy import reponame
+
+        def backups(directory):
+            return sorted(
+                name for name in os.listdir(directory) if name.startswith(reponame.BACKUP_PREFIX)
+            )
+
+        with tempfile.TemporaryDirectory(prefix="korapy-board-") as tmp:
+            path = os.path.join(tmp, "board.sqlite")
+            with board.open_store(path):
+                pass
+            with open(
+                os.path.join(tmp, reponame.backup_name(1000.0)), "w", encoding="utf-8"
+            ) as handle:
+                handle.write("x")
+            with board.open_store(path):
+                pass
+            todays = [name for name in backups(tmp) if name != reponame.backup_name(1000.0)]
+            self.assertEqual(len(todays), 1)
+            fresh = os.path.join(tmp, todays[0])
+            self.assertEqual(stat.S_IMODE(os.stat(fresh).st_mode), 0o600)
+            probe = sqlite3.connect(fresh)
+            try:
+                version = probe.execute("PRAGMA user_version").fetchone()[0]
+            finally:
+                probe.close()
+            self.assertEqual(version, board.SCHEMA_VERSION)
+            with board.open_store(path):
+                pass
+            self.assertEqual(backups(tmp), sorted([reponame.backup_name(1000.0)] + todays))
+
+    def test_open_prunes_routine_backups_to_five(self):
+        from korapy import reponame
+
+        with tempfile.TemporaryDirectory(prefix="korapy-board-") as tmp:
+            path = os.path.join(tmp, "board.sqlite")
+            with board.open_store(path):
+                pass
+            for index in range(6):
+                name = reponame.backup_name(1000.0 + index)
+                with open(os.path.join(tmp, name), "w", encoding="utf-8") as handle:
+                    handle.write("x")
+            with board.open_store(path):
+                pass
+            kept = sorted(
+                name for name in os.listdir(tmp) if name.startswith(reponame.BACKUP_PREFIX)
+            )
+            self.assertEqual(len(kept), 5)
+            self.assertNotIn(reponame.backup_name(1000.0), kept)
+            self.assertNotIn(reponame.backup_name(1001.0), kept)
+
+    def test_newer_schema_error_names_resync_and_newest_backup(self):
+        from korapy import reponame
+
+        with tempfile.TemporaryDirectory(prefix="korapy-board-") as tmp:
+            path = os.path.join(tmp, "board.sqlite")
+            conn = sqlite3.connect(path)
+            conn.execute("PRAGMA user_version=999")
+            conn.commit()
+            conn.close()
+            backup = reponame.backup_name(1000.0)
+            with open(os.path.join(tmp, backup), "w", encoding="utf-8") as handle:
+                handle.write("x")
+            with self.assertRaises(board.StoreError) as raised:
+                board.open_store(path)
+            self.assertIn("sync --resync", str(raised.exception))
+            self.assertIn(backup, str(raised.exception))
+
+    def test_open_skips_a_failing_routine_backup(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-board-") as tmp:
+            path = os.path.join(tmp, "board.sqlite")
+            with board.open_store(path):
+                pass
+            with mock.patch.object(
+                board.Store, "backup_into", side_effect=board.StoreError("no room")
+            ):
+                with board.open_store(path) as store:
+                    store.upsert_item(reading(), operators=["alice"], now=1000.0)
+                    row, _ = store.item("app", 7, now=1000.0)
+                    self.assertEqual(row.title, "Title")
+
+    def test_backup_into_removes_a_copy_it_cannot_protect(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-board-") as tmp:
+            path = os.path.join(tmp, "board.sqlite")
+            with board.open_store(path) as store:
+                candidate = os.path.join(tmp, "board-backup-unprotected.sqlite")
+                with mock.patch("os.chmod", side_effect=OSError("denied")):
+                    with self.assertRaises(board.StoreError):
+                        store.backup_into(candidate)
+                self.assertFalse(os.path.exists(candidate))
+
+    def test_backup_into_removes_a_partial_copy_on_write_failure(self):
+        class _FailingConn:
+            def __init__(self, candidate):
+                self._candidate = candidate
+
+            def execute(self, *args):
+                with open(self._candidate, "wb") as handle:
+                    handle.write(b"partial")
+                raise sqlite3.OperationalError("disk full")
+
+        with tempfile.TemporaryDirectory(prefix="korapy-board-") as tmp:
+            candidate = os.path.join(tmp, "board-backup-partial.sqlite")
+            with self.assertRaises(board.StoreError):
+                board.Store(_FailingConn(candidate)).backup_into(candidate)
+            self.assertFalse(os.path.exists(candidate))
+
+    def test_backup_into_keeps_a_pre_existing_file_on_write_failure(self):
+        class _FailingConn:
+            def execute(self, *args):
+                raise sqlite3.OperationalError("disk full")
+
+        with tempfile.TemporaryDirectory(prefix="korapy-board-") as tmp:
+            candidate = os.path.join(tmp, "board-backup-partial.sqlite")
+            with open(candidate, "wb") as handle:
+                handle.write(b"partial")
+            with self.assertRaises(board.StoreError):
+                board.Store(_FailingConn()).backup_into(candidate)
+            with open(candidate, "rb") as handle:
+                self.assertEqual(handle.read(), b"partial")
+
+    def test_backup_into_keeps_the_winners_backup_on_a_lost_name_race(self):
+        class _RacingConn:
+            def execute(self, *args):
+                raise sqlite3.OperationalError("output file already exists")
+
+        with tempfile.TemporaryDirectory(prefix="korapy-board-") as tmp:
+            candidate = os.path.join(tmp, "board-backup-racy.sqlite")
+            with open(candidate, "wb") as handle:
+                handle.write(b"winner")
+            with mock.patch("os.path.exists", return_value=False):
+                with self.assertRaises(board.StoreError):
+                    board.Store(_RacingConn()).backup_into(candidate)
+            with open(candidate, "rb") as handle:
+                self.assertEqual(handle.read(), b"winner")
+
+    def test_failed_migration_backup_leaves_the_old_version(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-board-") as tmp:
+            path = os.path.join(tmp, "board.sqlite")
+            conn = sqlite3.connect(path)
+            conn.execute(
+                "CREATE TABLE items(repo TEXT NOT NULL, number INTEGER NOT NULL,"
+                " PRIMARY KEY(repo, number))"
+            )
+            conn.execute("PRAGMA user_version=3")
+            conn.commit()
+            conn.close()
+            with mock.patch.object(
+                board.Store, "backup_into", side_effect=board.StoreError("no room")
+            ):
+                with self.assertRaises(board.StoreError):
+                    board.open_store(path)
+            probe = sqlite3.connect(path)
+            try:
+                version = probe.execute("PRAGMA user_version").fetchone()[0]
+            finally:
+                probe.close()
+            self.assertEqual(version, 3)
+
+    def test_corrupt_store_error_names_resync_without_a_backup(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-board-") as tmp:
+            path = os.path.join(tmp, "board.sqlite")
+            with open(path, "wb") as handle:
+                handle.write(b"not a database at all")
+            with self.assertRaises(board.StoreError) as raised:
+                board.open_store(path)
+            self.assertIn("sync --resync", str(raised.exception))
+
+    def test_migration_writes_a_backup_beside_the_store(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-board-") as tmp:
+            path = os.path.join(tmp, "board.sqlite")
+            conn = sqlite3.connect(path)
+            conn.execute(
+                "CREATE TABLE items(repo TEXT NOT NULL, number INTEGER NOT NULL,"
+                " PRIMARY KEY(repo, number))"
+            )
+            conn.execute("PRAGMA user_version=4")
+            conn.commit()
+            conn.close()
+            before = set(os.listdir(tmp))
+            with board.open_store(path):
+                pass
+            added = [
+                name
+                for name in os.listdir(tmp)
+                if name not in before and not name.endswith(("-wal", "-shm", "-journal"))
+            ]
+            self.assertEqual(len(added), 1)
+            backup = os.path.join(tmp, added[0])
+            probe = sqlite3.connect(backup)
+            try:
+                version = probe.execute("PRAGMA user_version").fetchone()[0]
+            finally:
+                probe.close()
+            self.assertEqual(version, 4)
+
+    def test_fresh_store_holds_etags(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-board-") as tmp:
+            path = os.path.join(tmp, "board.sqlite")
+            with board.open_store(path) as store:
+                self.assertEqual(store.get_etag("app", "repos/app/issues"), (None, None, ""))
+                with self.assertRaises(ValueError):
+                    store.set_etag("app", "repos/app/issues", "", "[]", "repos/app/issues")
+                store.set_etag("app", "repos/app/issues", '"v1"', "[]", "repos/app/issues")
+                store.set_etag("app", "repos/app/issues", '"v2"', None, "repos/app/issues")
+                self.assertEqual(
+                    store.get_etag("app", "repos/app/issues"),
+                    ('"v2"', None, "repos/app/issues"),
+                )
 
 
 class DriftFlagsTest(TempStoreTest):
@@ -892,10 +1216,36 @@ class ReposTest(TempStoreTest):
             raw.close()
         self.assertEqual(store.repos(), ["acme/api", "acme/app"])
 
+    def test_repos_skips_a_repo_holding_only_pull_request_rows(self):
+        store = self.open()
+        store.upsert_item(reading("acme/app", 1), operators=["alice"], now=1000.0)
+        store.upsert_item(
+            reading("acme/other", 9, kind="pr", from_fork=True),
+            operators=["alice"],
+            now=1000.0,
+        )
+        # The pull-request row stays stored for the poll snapshot, but
+        # the repo holds no ticket, so the sync fan-out skips it
+        # instead of spending a feed listing or an error line on it.
+        self.assertEqual(store.repos(), ["acme/app"])
+        snapshot = {(row.repo, row.number): row for row in store.poll_snapshot()}
+        self.assertEqual(snapshot[("acme/other", 9)].kind, "pr")
+
+    def test_repos_keeps_a_repo_with_issues_beside_pull_requests(self):
+        store = self.open()
+        store.upsert_item(reading("acme/app", 1), operators=["alice"], now=1000.0)
+        store.upsert_item(
+            reading("acme/app", 9, kind="pr", from_fork=True),
+            operators=["alice"],
+            now=1000.0,
+        )
+        self.assertEqual(store.repos(), ["acme/app"])
+
 
 class PullRequestRowTest(TempStoreTest):
-    """A pull request is never a ticket row: readings are dropped and
-    legacy rows stay hidden from every reader."""
+    """A pull request is a snapshot row, never a ticket: readings are
+    stored (fork flag included) so the board poll reuses them, while
+    ticket readers, claims and writes still refuse them."""
 
     def seed_legacy_pr(self, store, number=9, **over):
         """One pre-fix row for a pull request, straight into the table.
@@ -920,13 +1270,15 @@ class PullRequestRowTest(TempStoreTest):
             "confidence": board.CONFIRMED,
             "external": 0,
             "extra": "{}",
+            "from_fork": 0,
         }
         values.update(over)
         store._conn.execute(
             "INSERT INTO items(repo, number, kind, title, body, state,"
             " author, labels, priority, assignees, url,"
-            " tracker_updated_at, fetched_at, confidence, external, extra)"
-            " VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " tracker_updated_at, fetched_at, confidence, external, extra,"
+            " from_fork)"
+            " VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 values["repo"],
                 values["number"],
@@ -944,6 +1296,7 @@ class PullRequestRowTest(TempStoreTest):
                 values["confidence"],
                 values["external"],
                 values["extra"],
+                values["from_fork"],
             ),
         )
         return store
@@ -951,15 +1304,35 @@ class PullRequestRowTest(TempStoreTest):
     def row_count(self, store):
         return store._conn.execute("SELECT COUNT(*) FROM items").fetchone()[0]
 
-    def test_pr_reading_is_never_stored(self):
+    def test_pr_reading_is_stored_but_hidden_from_tickets(self):
         store = self.open()
         store.upsert_item(
             reading(kind="pr", state="open", author="alice", labels=["ready"]),
             operators=["alice"],
             now=1000.0,
         )
+        # Ticket readers still skip it: only issues are tickets.
         self.assertIsNone(store.item("app", 7, now=1000.0)[0])
         self.assertEqual(store.items(), [])
+        # But the raw row is there for the poll snapshot.
+        self.assertEqual(self.row_count(store), 1)
+        snapshot = {(row.repo, row.number): row for row in store.poll_snapshot()}
+        self.assertEqual(snapshot[("app", 7)].kind, "pr")
+        self.assertEqual(snapshot[("app", 7)].title, "Title")
+
+    def test_pr_reading_persists_the_fork_flag(self):
+        store = self.open()
+        store.upsert_item(
+            reading(kind="pr", from_fork=True, tracker_updated_at=1000.0),
+            operators=["alice"],
+            now=1000.0,
+        )
+        snapshot = {(row.repo, row.number): row for row in store.poll_snapshot()}
+        self.assertTrue(snapshot[("app", 7)].from_fork)
+        reopened = board.open_store(self.path)
+        self.addCleanup(reopened.close)
+        again = {(row.repo, row.number): row for row in reopened.poll_snapshot()}
+        self.assertTrue(again[("app", 7)].from_fork)
 
     def test_legacy_pr_row_is_hidden_from_item_and_items(self):
         store = self.open()
@@ -968,7 +1341,7 @@ class PullRequestRowTest(TempStoreTest):
         self.assertIsNone(store.item("app", 9, now=1000.0)[0])
         self.assertEqual([(row.repo, row.number) for row in store.items()], [("app", 7)])
 
-    def test_pr_reading_drops_the_legacy_row_and_keeps_issues(self):
+    def test_pr_reading_replaces_the_legacy_row_and_keeps_issues(self):
         store = self.open()
         store.upsert_item(reading(number=7), operators=["alice"], now=1000.0)
         self.seed_legacy_pr(store)
@@ -977,10 +1350,12 @@ class PullRequestRowTest(TempStoreTest):
             operators=["alice"],
             now=2000.0,
         )
-        self.assertEqual(self.row_count(store), 1)
+        self.assertEqual(self.row_count(store), 2)
         self.assertIsNone(store.item("app", 9, now=2000.0)[0])
         row, _ = store.item("app", 7, now=2000.0)
         self.assertEqual(row.title, "Title")
+        snapshot = {(row.repo, row.number): row for row in store.poll_snapshot()}
+        self.assertEqual(sorted(snapshot), [("app", 7), ("app", 9)])
 
     def test_pr_reading_drops_the_claim_and_queued_writes(self):
         store = self.open()

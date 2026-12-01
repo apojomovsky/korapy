@@ -22,7 +22,7 @@ from unittest import mock
 
 from korapy import forge, merge, mergecli, paths, reviewcli, reviewrecord, settings
 from tests.test_forge import MERGE_SHA, FakeForge, make_pr
-from tests.test_reviewrecord import git_in
+from tests.test_reviewrecord import git_in, prove_reviewer
 
 REPO = "lib"
 TICKET = 1
@@ -192,6 +192,8 @@ class MergeCase(unittest.TestCase):
         self.git("commit", "-q", "-m", message)
 
     def approve(self, commit, verdict="approve"):
+        root = os.environ["KORAPY_SESSIONS"]
+        leaf = prove_reviewer(REPO, TICKET, "reviewer-1", root)
         reviewrecord.write_record(
             REPO,
             TICKET,
@@ -199,8 +201,30 @@ class MergeCase(unittest.TestCase):
             reviewer="reviewer-1",
             author="author-1",
             verdict=verdict,
-            sessions_root=os.environ["KORAPY_SESSIONS"],
+            session=leaf,
+            sessions_root=root,
         )
+
+    def write_self_review(self, commit, verdict="approve"):
+        """A self-review record as a hand-placed file: `write_record` refuses these."""
+        root = os.environ["KORAPY_SESSIONS"]
+        leaf = prove_reviewer(REPO, TICKET, "agent-1", root)
+        path = reviewrecord.record_path(REPO, TICKET, commit, sessions_root=root)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        payload = {
+            "repo": REPO,
+            "number": TICKET,
+            "commit": str(commit).strip().lower(),
+            "reviewer": "agent-1",
+            "author": "agent-1",
+            "verdict": verdict,
+            "findings": [],
+            "question": "",
+            "session": leaf,
+            "at": 1.0,
+        }
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(payload, sort_keys=True) + "\n")
 
     def fake(self, threads=None, files=None, **overrides):
         """A fake forge whose PR links the ticket and touches a test.
@@ -373,6 +397,19 @@ class CoreTest(MergeCase):
         self.assertIn("block", self.row(result, "review").detail)
         self.assertFalse(result.merged)
 
+    def test_self_review_refuses(self):
+        self.write("more.txt", "more\n")
+        self.commit("more work")
+        head = self.rev("HEAD")
+        self.write_self_review(head)
+        fake = self.fake(head_sha=head)
+        result = self.do_merge(fake, head_sha=head)
+        self.assertEqual(result.exit_code, 1)
+        self.assertEqual(self.row(result, "review").status, "fail")
+        self.assertIn("self-review", self.row(result, "review").detail)
+        self.assertFalse(result.merged)
+        self.assertEqual([call for call in fake.calls if call[0] == "merge"], [])
+
     def test_inherited_review_across_a_clean_merge_up_passes(self):
         self.git("checkout", "-q", "master")
         self.write("master.txt", "master\n")
@@ -385,6 +422,23 @@ class CoreTest(MergeCase):
         self.assertEqual(result.exit_code, 0)
         self.assertIn("inherited from", self.row(result, "review").detail)
         self.assertTrue(result.merged)
+
+    def test_inherited_self_review_refuses(self):
+        self.write_self_review(self.head)
+        self.git("checkout", "-q", "master")
+        self.write("master.txt", "master\n")
+        self.commit("master work")
+        master = self.rev("master")
+        self.git("checkout", "-q", "feat/1-x")
+        self.git("merge", "-q", "--no-ff", "-m", "merge up", "master")
+        head = self.rev("HEAD")
+        fake = self.fake(base_sha=master, head_sha=head)
+        result = self.do_merge(fake, head_sha=head)
+        self.assertEqual(result.exit_code, 1)
+        self.assertEqual(self.row(result, "review").status, "fail")
+        self.assertIn("self-review", self.row(result, "review").detail)
+        self.assertFalse(result.merged)
+        self.assertEqual([call for call in fake.calls if call[0] == "merge"], [])
 
     def test_pending_and_failing_checks_refuse(self):
         for state, status in (("pending", "pending"), ("failing", "fail")):
@@ -473,6 +527,38 @@ class CoreTest(MergeCase):
         self.assertFalse(result.merged)
         self.assertEqual(self.row(result, "open").status, "fail")
         self.assertEqual(len(fake.calls), 1)
+
+
+class BodyReadsTest(unittest.TestCase):
+    """The body link and review record live on the forge interface.
+
+    Merge reads both through its forge object, never through a
+    provider helper; the reference syntax stays in ``gh`` behind the
+    adapter, so the gates can never disagree on a link.
+    """
+
+    def test_objectives_reads_the_link_through_the_forge(self):
+        source = inspect.getsource(merge)
+        self.assertIn("forge.linked_issues", source)
+        self.assertNotIn("body_linked_issue_numbers", source)
+        self.assertNotIn("from korapy.github import gh", source)
+
+    def test_adapter_and_fake_agree_on_links(self):
+        from korapy.github import forge as ghforge
+
+        run = lambda args: (_ for _ in ()).throw(AssertionError("no network reads here"))
+        adapter = ghforge.GithubForge(run)
+        fake = FakeForge()
+        bodies = [
+            "Fix.\n\nCloses #7\n\n## Review\n\nNo findings\n",
+            "Partial.\n\nRefs #8\n",
+            "No link here.\n",
+            "",
+        ]
+        for body in bodies:
+            with self.subTest(body=body):
+                self.assertEqual(adapter.linked_issues(body), fake.linked_issues(body))
+                self.assertEqual(adapter.has_review_section(body), fake.has_review_section(body))
 
 
 class MethodSettingTest(unittest.TestCase):
@@ -1113,6 +1199,7 @@ class CliTest(MergeCase):
             reviewer="reviewer-1",
             author="author-1",
             verdict="approve",
+            session=prove_reviewer("other", TICKET, "reviewer-1", os.environ["KORAPY_SESSIONS"]),
             sessions_root=os.environ["KORAPY_SESSIONS"],
         )
         fake = self.fake()
@@ -1458,6 +1545,7 @@ class ObjectivesRowTest(ReadinessCase):
             author="author-1",
             verdict="approve-with-findings",
             findings=[{"severity": "low", "text": "polish"}],
+            session=prove_reviewer(REPO, TICKET, "reviewer-1", os.environ["KORAPY_SESSIONS"]),
             sessions_root=os.environ["KORAPY_SESSIONS"],
         )
         pr = make_pr(
@@ -1507,6 +1595,7 @@ class ObjectivesRowTest(ReadinessCase):
             author="author-1",
             verdict="approve-with-findings",
             findings=[{"severity": "normal", "text": "must fix"}],
+            session=prove_reviewer(REPO, TICKET, "reviewer-9", os.environ["KORAPY_SESSIONS"]),
             sessions_root=os.environ["KORAPY_SESSIONS"],
         )
         pr = make_pr(
@@ -1536,6 +1625,7 @@ class ObjectivesRowTest(ReadinessCase):
             author="author-1",
             verdict="approve-with-findings",
             findings=[{"severity": "bogus", "text": "ungradable"}],
+            session=prove_reviewer(REPO, TICKET, "reviewer-1", os.environ["KORAPY_SESSIONS"]),
             sessions_root=os.environ["KORAPY_SESSIONS"],
         )
         pr = make_pr(
@@ -1577,6 +1667,48 @@ class ObjectivesRowTest(ReadinessCase):
                 self.assertEqual(result.exit_code, 1)
                 self.assertEqual(self.row(result, "objectives").status, "fail")
                 self.assertFalse(result.merged)
+
+
+class ReviewRowTest(ReadinessCase):
+    def unproven_head(self, reviewer, session=None):
+        self.write("more.txt", "more\n")
+        self.commit("more work")
+        head = self.rev("HEAD")
+        reviewrecord.write_record(
+            REPO,
+            TICKET,
+            head,
+            reviewer=reviewer,
+            author="author-1",
+            verdict="approve",
+            **({"session": session} if session is not None else {}),
+            sessions_root=os.environ["KORAPY_SESSIONS"],
+        )
+        return head
+
+    def test_a_record_from_a_non_reviewer_session_fails(self):
+        head = self.unproven_head("reviewer-1")
+        result = self.do_staged(self.staged(pr={"head_sha": head}), head_sha=head)
+        self.assertEqual(result.exit_code, 1)
+        self.assertEqual(self.row(result, "review").status, "fail")
+        self.assertIn("unproven", self.row(result, "review").detail)
+        self.assertEqual(self.row(result, "objectives").status, "fail")
+        self.assertFalse(result.merged)
+
+    def test_a_record_naming_an_unstarted_reviewer_fails(self):
+        leaf = prove_reviewer(REPO, TICKET, "reviewer-1", os.environ["KORAPY_SESSIONS"])
+        head = self.unproven_head("reviewer-9", session=leaf)
+        result = self.do_staged(self.staged(pr={"head_sha": head}), head_sha=head)
+        self.assertEqual(result.exit_code, 1)
+        self.assertEqual(self.row(result, "review").status, "fail")
+        self.assertIn("unproven", self.row(result, "review").detail)
+        self.assertFalse(result.merged)
+
+    def test_a_proven_record_passes(self):
+        result = self.do_staged(self.staged())
+        self.assertEqual(result.exit_code, 0)
+        self.assertEqual(self.row(result, "review").status, "ok")
+        self.assertTrue(result.merged)
 
 
 class TestsRowTest(ReadinessCase):
@@ -1701,9 +1833,9 @@ class MergeAutoSettingTest(unittest.TestCase):
 
         self.assertEqual(drive.MERGE_AUTO_SETTING, merge.AUTO_SETTING)
 
-    def test_default_is_true(self):
-        self.assertTrue(settings.REGISTRY["merge.auto"].default)
-        self.assertTrue(self.resolve()["merge.auto"])
+    def test_default_is_false(self):
+        self.assertFalse(settings.REGISTRY["merge.auto"].default)
+        self.assertFalse(self.resolve()["merge.auto"])
 
     def test_env_disables(self):
         resolved = self.resolve(env={"KORAPY_MERGE_AUTO": "false"})

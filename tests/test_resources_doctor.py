@@ -108,18 +108,24 @@ class NoReadings(unittest.TestCase):
 
 
 class UnsetBudget(unittest.TestCase):
-    def test_unset_host_warns_and_skips_slices(self):
-        rows = by_name(resourcedoctor.check(readings(host=None)))
+    def two_shares(self):
+        return {"web": R.Share(weight=1.0), "other": R.Share(weight=1.0)}
+
+    def test_unset_host_with_two_projects_warns_and_skips_slices(self):
+        rows = by_name(resourcedoctor.check(readings(host=None, shares=self.two_shares())))
         self.assertEqual(rows["resources"].status, "warn")
         self.assertIn("passes everything", rows["resources"].detail)
+        self.assertIn("contend", rows["resources"].detail)
         self.assertIn("/config/config.toml", rows["resources"].fix)
+        self.assertIn("docs/configuration.md", rows["resources"].fix)
         self.assertNotIn("resources-slices", rows)
 
-    def test_unset_host_ignores_controllers_and_roles(self):
+    def test_unset_host_with_two_projects_ignores_controllers_and_roles(self):
         rows = by_name(
             resourcedoctor.check(
                 readings(
                     host=None,
+                    shares=self.two_shares(),
                     controllers=None,
                     controllers_error="cannot read delegation",
                     live_roles=("triage",),
@@ -127,6 +133,21 @@ class UnsetBudget(unittest.TestCase):
             )
         )
         self.assertEqual(rows["resources"].status, "warn")
+
+    def test_unset_host_with_one_project_stays_ok(self):
+        rows = by_name(resourcedoctor.check(readings(host=None)))
+        self.assertEqual(rows["resources"].status, "ok")
+        self.assertIn("passes everything", rows["resources"].detail)
+        self.assertNotIn("resources-slices", rows)
+
+    def test_unset_host_with_no_projects_stays_ok(self):
+        rows = by_name(resourcedoctor.check(readings(host=None, shares={})))
+        self.assertEqual(rows["resources"].status, "ok")
+        self.assertNotIn("resources-slices", rows)
+
+    def test_set_host_with_one_project_stays_ok(self):
+        rows = by_name(resourcedoctor.check(readings()))
+        self.assertEqual(rows["resources"].status, "ok")
 
 
 class Delegation(unittest.TestCase):

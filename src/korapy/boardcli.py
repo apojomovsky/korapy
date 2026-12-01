@@ -86,19 +86,22 @@ def _tracker_for(entry, tracker_factory):
     return entry_tracker, None
 
 
-def _plan_repo(entry, entry_tracker, *, store, now, pulls_max_calls):
+def _plan_repo(entry, entry_tracker, *, store, now, pulls_max_calls, root=None):
     """List the repo's drift moves without writing.
 
     Returns ``(moves, notes, blocked, kind)``: ``blocked`` is the
-    outage or rejection line when the sweep cannot run for this repo
-    at all (``moves`` and ``notes`` are empty then), and ``kind`` is
-    ``"outage"``, ``"refused"`` or ``""``.
+    outage, rejection or usage line when the sweep cannot run for this
+    repo at all (``moves`` and ``notes`` are empty then), and ``kind``
+    is ``"outage"``, ``"refused"``, ``"usage"`` or ``""``. ``root``
+    adds the ops root's project file to the schema-age setting.
     """
     repo = entry.tracker_repo
     try:
-        schema = entry_tracker.board_schema()
+        schema = sync.cached_board_schema(store, entry_tracker, repo, now=now, root=root)
     except iface.TrackerRejected as err:
         return (), (), f"{repo}: {err}", "refused"
+    except settings.SettingsError as err:
+        return (), (), f"{repo}: {err}", "usage"
     except (iface.TrackerError, ValueError) as err:
         return (), (), f"{repo}: {err}", "outage"
     cards = []
@@ -157,7 +160,16 @@ def _plan_repo(entry, entry_tracker, *, store, now, pulls_max_calls):
 
 
 def _apply_repo(
-    entry, entry_tracker, *, store, out, err, now, pulls_max_calls, max_rounds=MAX_APPLY_ROUNDS
+    entry,
+    entry_tracker,
+    *,
+    store,
+    out,
+    err,
+    now,
+    pulls_max_calls,
+    max_rounds=MAX_APPLY_ROUNDS,
+    root=None,
 ):
     """Sweep one repo to completion. Returns ``(applied, problem)``.
 
@@ -165,18 +177,23 @@ def _apply_repo(
     recorded drift flags reconcile every round, so the last round
     proves the repo clean. ``applied`` counts the cards fixed;
     ``problem`` is ``"outage"``, ``"refused"``, ``"failed"`` (only
-    per-card failures, retried next pass) or ``""`` after the printed
-    lines. At most ``max_rounds`` rounds run: a tracker whose adds
-    never appear in the next poll makes every round look like
-    progress, so the cap stops the sweep and the leftover moves are
-    reported as lines instead of hammering the tracker.
+    per-card failures, retried next pass), ``"usage"`` (a broken
+    setting) or ``""`` after the printed lines. At most ``max_rounds``
+    rounds run: a tracker whose adds never appear in the next poll
+    makes every round look like progress, so the cap stops the sweep
+    and the leftover moves are reported as lines instead of hammering
+    the tracker. ``root`` adds the ops root's project file to the
+    schema-age setting.
     """
     repo = entry.tracker_repo
     try:
-        schema = entry_tracker.board_schema()
+        schema = sync.cached_board_schema(store, entry_tracker, repo, now=now, root=root)
     except iface.TrackerRejected as problem:
         _err(f"{repo}: {problem}", err)
         return 0, "refused"
+    except settings.SettingsError as problem:
+        _err(f"{repo}: {problem}", err)
+        return 0, "usage"
     except (iface.TrackerError, ValueError) as problem:
         _err(f"{repo}: {problem}", err)
         return 0, "outage"
@@ -223,7 +240,12 @@ def _apply_repo(
             break
     else:
         leftover, notes, blocked, _ = _plan_repo(
-            entry, entry_tracker, store=store, now=now, pulls_max_calls=pulls_max_calls
+            entry,
+            entry_tracker,
+            store=store,
+            now=now,
+            pulls_max_calls=pulls_max_calls,
+            root=root,
         )
         if blocked:
             _err(blocked, err)
@@ -259,8 +281,8 @@ def sweep_root(
     ``SetupEntry`` (``ValueError`` names the entry's usage error),
     ``tracker_factory`` builds its board tracker, and ``open_store``
     opens the board store once for the whole run. ``lock`` is the
-    drive-lock seam (``drive.drive_lock``, taking ``lock_path`` from
-    the one resolver ``drive.lock_path``), required for ``--apply``:
+    drive-lock seam (``drivestate.drive_lock``, taking ``lock_path`` from
+    the one resolver ``drivestate.lock_path``), required for ``--apply``:
     the whole apply pass runs under it, so a timer drive pass running
     the board step cannot adopt and write against the same partial
     view; a held lock refuses with exit 2 naming the holder, and a
@@ -289,7 +311,7 @@ def sweep_root(
     if lock is None:
         _err("cannot sweep without the drive lock: refusing unguarded", err)
         return USAGE
-    from korapy import drive
+    from korapy import drivestate
 
     try:
         with lock(lock_path):
@@ -306,10 +328,10 @@ def sweep_root(
                 pulls_max_calls=pulls_max_calls,
                 git=git,
             )
-    except drive.LockHeld as held:
+    except drivestate.LockHeld as held:
         _err(str(held), err)
         return RACE
-    except drive.LockError as problem:
+    except drivestate.LockError as problem:
         _err(str(problem), err)
         return USAGE
 
@@ -365,11 +387,14 @@ def _sweep_body(
                         store=store,
                         now=now,
                         pulls_max_calls=pulls_max_calls,
+                        root=root,
                     )
                     if blocked:
                         _err(blocked, err)
                         if kind == "refused":
                             refused = True
+                        elif kind == "usage":
+                            usage = True
                         else:
                             outage = True
                         continue
@@ -388,12 +413,15 @@ def _sweep_body(
                         err=err,
                         now=now,
                         pulls_max_calls=pulls_max_calls,
+                        root=root,
                     )
                     applied_total += applied
                     if problem == "outage":
                         outage = True
                     elif problem == "refused":
                         refused = True
+                    elif problem == "usage":
+                        usage = True
                     elif problem == "failed":
                         failed = True
             except (board.StoreError, sqlite3.Error) as exc:
@@ -410,7 +438,7 @@ def _sweep_body(
 
 
 def cmd_sweep(args: argparse.Namespace) -> int:
-    from korapy import drive
+    from korapy import drivestate
 
     root = settings.find_root(os.getcwd())
     if root is None:
@@ -427,8 +455,8 @@ def cmd_sweep(args: argparse.Namespace) -> int:
         now=time.time(),
         plan=not args.apply,
         git=syncli._git,
-        lock=drive.drive_lock,
-        lock_path=drive.lock_path(),
+        lock=drivestate.drive_lock,
+        lock_path=drivestate.lock_path(),
     )
 
 

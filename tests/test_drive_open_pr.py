@@ -24,6 +24,7 @@ from korapy import drive, drivehub, reviewrecord
 from tests.test_drive import project_named, stored
 from tests.test_drive_claims import FakeLauncher, drive_pass
 from tests.test_forge import FakeForge, make_pr
+from tests.test_reviewrecord import prove_reviewer
 from tests.test_tracker import FakeTracker, reading
 
 NOW = 2000.0
@@ -132,6 +133,7 @@ class FinishedWorkerOpenPrTest(unittest.TestCase):
             author=WORKER,
             verdict="approve",
             findings=[],
+            session=prove_reviewer("app", 7, REVIEWER, self.sessions),
             sessions_root=self.sessions,
         )
         record = approving_record()

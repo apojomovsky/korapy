@@ -15,7 +15,18 @@ import tempfile
 import unittest
 from unittest import mock
 
-from korapy import accounts, admission, board, drive, eligibility, policies, projects, registry
+from korapy import (
+    accounts,
+    admission,
+    board,
+    drive,
+    eligibility,
+    ordering,
+    policies,
+    projects,
+    registry,
+)
+from korapy import tracker as iface
 from korapy.eligibility import LinkedPull, StartRequest, TicketRow
 from korapy.github import tracker as ghtracker
 from tests.test_drive import driven_for, policy_source, stored
@@ -94,15 +105,26 @@ class ManagedAgentTest(unittest.TestCase):
 
 
 class PriorityRankTest(unittest.TestCase):
+    """The priority rank lives in one place: `tracker.priority_rank`.
+
+    The dispatch sort and the policy weights both read it, so the two
+    can never disagree; `drive` keeps no second formula.
+    """
+
     def test_higher_first_following_the_tracker_order(self):
-        ranks = [drive.priority_rank(name) for name in ("urgent", "high", "normal", "low")]
+        ranks = [iface.priority_rank(name) for name in ("urgent", "high", "normal", "low")]
         self.assertEqual(ranks, sorted(ranks, reverse=True))
         self.assertEqual(len(set(ranks)), 4)
 
     def test_unknown_priorities_sort_last(self):
-        self.assertEqual(drive.priority_rank(""), 0)
-        self.assertEqual(drive.priority_rank("someday"), 0)
-        self.assertGreater(drive.priority_rank("low"), 0)
+        self.assertEqual(iface.priority_rank(""), 0)
+        self.assertEqual(iface.priority_rank("someday"), 0)
+        self.assertGreater(iface.priority_rank("low"), 0)
+
+    def test_drive_keeps_no_second_formula(self):
+        self.assertFalse(hasattr(drive, "priority_rank"))
+        self.assertFalse(hasattr(ordering, "priority_rank"))
+        self.assertIn("tracker.priority_rank", inspect.getsource(ordering._section3_key))
 
 
 class RouteKindTest(unittest.TestCase):
@@ -876,11 +898,21 @@ class PassWiringTest(unittest.TestCase):
 
 
 def lows_record():
-    return {"verdict": "approve-with-findings", "findings": [{"severity": "low", "text": "t"}]}
+    return {
+        "verdict": "approve-with-findings",
+        "reviewer": "reviewer-1",
+        "author": "author-1",
+        "findings": [{"severity": "low", "text": "t"}],
+    }
 
 
 def normal_record():
-    return {"verdict": "approve-with-findings", "findings": [{"severity": "normal", "text": "t"}]}
+    return {
+        "verdict": "approve-with-findings",
+        "reviewer": "reviewer-1",
+        "author": "author-1",
+        "findings": [{"severity": "normal", "text": "t"}],
+    }
 
 
 class OpenPullGateTest(unittest.TestCase):
@@ -1165,6 +1197,7 @@ class MergedSinceTest(unittest.TestCase):
             self.listing(seen),
             max_calls=20,
             claims_by_key={("app", 7): 3000.0, ("app", 8): 2000.0},
+            now=2000.0 + 86400,
         )
         self.assertEqual(seen, {"app": 2000.0})
         self.assertEqual(found[("app", 7)], ())
@@ -1178,6 +1211,7 @@ class MergedSinceTest(unittest.TestCase):
             self.listing(seen),
             max_calls=20,
             claims_by_key={("app", 7): 3000.0, ("api", 2): 1000.0},
+            now=1000.0 + 86400,
         )
         self.assertEqual(seen, {"app": 3000.0, "api": 1000.0})
 
@@ -1195,6 +1229,42 @@ class MergedSinceTest(unittest.TestCase):
         seen: dict = {}
         drive.linked_pulls_map([("app", 7)], self.listing(seen), max_calls=20)
         self.assertEqual(seen, {"app": None})
+
+    def test_a_claim_older_than_the_horizon_is_capped(self):
+        seen: dict = {}
+        now = 9_000_000.0
+        drive.linked_pulls_map(
+            [("app", 7)],
+            self.listing(seen),
+            max_calls=20,
+            claims_by_key={("app", 7): now - 60 * 86400},
+            now=now,
+        )
+        self.assertEqual(seen, {"app": now - drive.MERGED_SINCE_HORIZON_DAYS * 86400})
+
+    def test_a_recent_claim_keeps_its_own_cutoff(self):
+        seen: dict = {}
+        now = 9_000_000.0
+        drive.linked_pulls_map(
+            [("app", 7)],
+            self.listing(seen),
+            max_calls=20,
+            claims_by_key={("app", 7): now - 86400},
+            now=now,
+        )
+        self.assertEqual(seen, {"app": now - 86400})
+
+    def test_an_omitted_now_fails_instead_of_paging_history(self):
+        seen: dict = {}
+        with self.assertRaises(TypeError):
+            drive.linked_pulls_map(
+                [("app", 7)],
+                self.listing(seen),
+                max_calls=20,
+                claims_by_key={("app", 7): 2000.0},
+            )
+        # The cutoff never computed, so the listing never ran.
+        self.assertEqual(seen, {})
 
 
 class PullsCheckNeededTest(unittest.TestCase):
@@ -1328,7 +1398,7 @@ class RealPullsChainTest(unittest.TestCase):
         index_for = drive.pulls_index_for(lambda repo: adapter)
         keys = [("app", 6), ("app", 7), ("app", 8)]
         found, calls, limited = drive.linked_pulls_map(
-            keys, index_for, max_calls=20, claims_by_key=claims
+            keys, index_for, max_calls=20, claims_by_key=claims, now=self.MERGE_AT
         )
         items = [board_item(number=number) for _, number in keys]
         rows = eligibility.rows_from_items(items, pulls_by_key=found, claims_by_key=claims)
@@ -1425,6 +1495,7 @@ class MergedScopeTest(unittest.TestCase):
             index_for,
             max_calls=20,
             claims_by_key={("app", 7): claimed_at} if claimed_at is not None else None,
+            now=self.CLAIM_AT + 86400.0,
         )
         items = [board_item(number=7, agent=agent)]
         claims = {("app", 7): claimed_at} if claimed_at is not None else None
@@ -1516,6 +1587,7 @@ class MergedScopeRealListingTest(unittest.TestCase):
             index_for,
             max_calls=20,
             claims_by_key={("app", 7): claimed_at},
+            now=claimed_at + 100.0,
         )
         items = [board_item(number=7, agent="drive-host-1-x")]
         (row_,) = eligibility.rows_from_items(
@@ -1587,7 +1659,14 @@ class ReviewThresholdGateTest(unittest.TestCase):
         gated = gate(
             entry(kind="fix"),
             finished=self.reviewed(),
-            reviews={("app", 7): {"verdict": "approve", "findings": []}},
+            reviews={
+                ("app", 7): {
+                    "verdict": "approve",
+                    "reviewer": "reviewer-1",
+                    "author": "author-1",
+                    "findings": [],
+                }
+            },
         )
         self.assertEqual((gated.verdict, gated.code), ("skip", "row"))
         self.assertIn("merge-ready", gated.reason)

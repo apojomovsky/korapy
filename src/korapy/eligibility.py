@@ -30,6 +30,7 @@ blocking only that project.
 
 import importlib
 import importlib.util
+import inspect
 import math
 import os
 import sys
@@ -84,7 +85,11 @@ class TicketRow:
     ticket, so skips can name the cause; it defaults to empty.
     `claimed_at` is the current claim's start time as epoch seconds,
     None when the ticket is unclaimed or the pass did not read claims;
-    the merged-pull check scopes old merges against it.
+    the merged-pull check scopes old merges against it. `board_review`
+    is whether the board's recorded Status verdict says in review: the
+    card carried an open linked pull at the last sync, so a pulls-less
+    pass (a plan, which never contacts the tracker) still refuses a
+    fresh start on it instead of starting blind; it defaults to False.
     """
 
     repo: str
@@ -99,6 +104,7 @@ class TicketRow:
     pulls: tuple | None = ()
     pulls_error: str = ""
     claimed_at: float | None = None
+    board_review: bool = False
     extra: Mapping[str, object] | None = None
 
     def __post_init__(self) -> None:
@@ -238,6 +244,7 @@ def row_from_item(
     pulls: tuple | None = (),
     pulls_error: str = "",
     claimed_at: float | None = None,
+    board_review: bool = False,
 ) -> TicketRow:
     """The policy view of one board store item. Pure.
 
@@ -247,9 +254,12 @@ def row_from_item(
     the first error that read reported for the ticket, so skips can name
     the cause. `claimed_at` is the current claim's start time, passed
     beside the item because the store keeps claims outside the item;
-    None reads as unclaimed. Board concepts ride along in extra, copied
-    on read so no two rows share one dict; a missing value reads as
-    carrying nothing.
+    None reads as unclaimed. `board_review` is the recorded Status
+    verdict beside the item (the store keeps Status records outside the
+    item too); True reads as an open linked pull at the last sync, so
+    pulls-less rows still refuse a fresh start. Board concepts ride
+    along in extra, copied on read so no two rows share one dict; a
+    missing value reads as carrying nothing.
     """
     return TicketRow(
         repo=item.repo,
@@ -264,6 +274,7 @@ def row_from_item(
         pulls=pulls,
         pulls_error=pulls_error,
         claimed_at=claimed_at,
+        board_review=board_review,
         extra=dict(item.extra) if isinstance(item.extra, dict) else {},
     )
 
@@ -274,6 +285,7 @@ def rows_from_items(
     pulls_by_key: Mapping[tuple[str, int], tuple | None] | None = None,
     pulls_errors: Mapping[tuple[str, int], str] | None = None,
     claims_by_key: Mapping[tuple[str, int], float | None] | None = None,
+    review_by_key: Mapping[tuple[str, int], bool] | None = None,
 ) -> list[TicketRow]:
     """The policy view of every given item, in the given order. Pure.
 
@@ -285,21 +297,32 @@ def rows_from_items(
     first error that read reported, so skips can name the cause; a
     ticket missing from it reads as reporting none. `claims_by_key`
     maps (repo, number) to the current claim's start time; a ticket
-    missing from it reads as unclaimed.
+    missing from it reads as unclaimed. `review_by_key` maps (repo,
+    number) to the recorded board review verdict; a ticket missing
+    from it, or no map at all, reads as no recorded review.
     """
     rows = []
     for item in items:
         pulls: tuple | None = ()
         pulls_error = ""
         claimed_at: float | None = None
+        board_review = False
         if pulls_by_key is not None:
             pulls = pulls_by_key.get((item.repo, item.number), ())
         if pulls_errors is not None:
             pulls_error = pulls_errors.get((item.repo, item.number), "")
         if claims_by_key is not None:
             claimed_at = claims_by_key.get((item.repo, item.number))
+        if review_by_key is not None:
+            board_review = bool(review_by_key.get((item.repo, item.number), False))
         rows.append(
-            row_from_item(item, pulls=pulls, pulls_error=pulls_error, claimed_at=claimed_at)
+            row_from_item(
+                item,
+                pulls=pulls,
+                pulls_error=pulls_error,
+                claimed_at=claimed_at,
+                board_review=board_review,
+            )
         )
     return rows
 
@@ -478,6 +501,29 @@ def _load_file(path: str, *, entry: str, project: str, base: str | None = None) 
     return module, os.path.abspath(path)
 
 
+def _accepts(func: Callable[..., Any], name: str) -> bool:
+    """Whether the policy entry declares the `name` keyword. Pure.
+
+    Policies keep the `(rows, *, now)` contract: only an entry that
+    declares the keyword (like `korapy.policies:basic` declares `ready`
+    and `hold_label`) receives the resolved value, so existing custom
+    policies keep working and never see it. An entry declaring
+    `**kwargs` accepts it the same way. An unsignaturable entry reads
+    as not accepting, so it is called as before.
+    """
+    try:
+        params = inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return False
+    if name in params and params[name].kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+        inspect.Parameter.VAR_KEYWORD,
+    ):
+        return True
+    return any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values())
+
+
 @dataclass(frozen=True)
 class LoadedPolicy:
     """One project's policy: the loaded entry plus who named it.
@@ -487,6 +533,11 @@ class LoadedPolicy:
     answer is an EligibilityError naming the project and the entry.
     `source` is the file the entry's module loaded from (None when the
     module reports none), so a shadowed name shows which copy won.
+    `ready` carries the project's resolved `board.ready` label and
+    reaches only entries that declare it; the rest run as before.
+    `hold_label` carries the resolved `board.hold_label`, or None when
+    the caller resolved nothing: it reaches only entries that declare
+    it, and None never reaches an entry (the policy default applies).
     """
 
     project: str
@@ -494,9 +545,21 @@ class LoadedPolicy:
     func: Callable[..., Any] = field(compare=False)
     source: str | None = None
 
-    def eligible(self, rows: Sequence[TicketRow], *, now: float) -> list[StartRequest]:
+    def eligible(
+        self,
+        rows: Sequence[TicketRow],
+        *,
+        now: float,
+        ready: str = "",
+        hold_label: str | None = None,
+    ) -> list[StartRequest]:
         try:
-            found = self.func(list(rows), now=now)
+            kwargs: dict[str, Any] = {}
+            if _accepts(self.func, "ready"):
+                kwargs["ready"] = ready
+            if hold_label is not None and _accepts(self.func, "hold_label"):
+                kwargs["hold_label"] = hold_label
+            found = self.func(list(rows), now=now, **kwargs)
         except EligibilityError as err:
             raise EligibilityError(
                 f"project {self.project}: eligibility {self.entry!r} failed: {err}"
@@ -605,6 +668,8 @@ def for_project(
     now: float,
     pulls_by_key: Mapping[tuple[str, int], tuple | None] | None = None,
     pulls_errors: Mapping[tuple[str, int], str] | None = None,
+    ready: str = "",
+    hold_label: str | None = None,
 ) -> Outcome:
     """One project's ordered requests over these store items.
 
@@ -612,10 +677,13 @@ def for_project(
     read through the tracker, so the policy and the gate read the
     same row pulls; with none every row reads empty. `pulls_errors`
     maps (repo, number) to the first error that read reported, so the
-    rows carry the cause with them. Raises EligibilityError (exit 4,
-    naming the project and the entry) when the entry does not load or
-    the answer is invalid. Blocks only this project: the caller moves
-    on to the next one.
+    rows carry the cause with them. `ready` is the project's resolved
+    `board.ready` label, forwarded only to entries that declare it.
+    `hold_label` is the resolved `board.hold_label`, or None when the
+    caller resolved nothing, forwarded only to entries that declare
+    it. Raises EligibilityError (exit 4, naming the project and the
+    entry) when the entry does not load or the answer is invalid.
+    Blocks only this project: the caller moves on to the next one.
     """
     if not project.eligibility:
         return Outcome([], no_entry_line(project.name))
@@ -624,6 +692,8 @@ def for_project(
         policy.eligible(
             rows_from_items(items, pulls_by_key=pulls_by_key, pulls_errors=pulls_errors),
             now=now,
+            ready=ready,
+            hold_label=hold_label,
         ),
         None,
     )

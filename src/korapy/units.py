@@ -40,12 +40,14 @@ settings.register(
     "agents.unit_prefix", str, "korapy-agent-", "prefix of transient agent unit names"
 )
 
-_PREFIX = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
+#: The unit prefix and project grammar: the shared `paths.REPO_NAME`
+#: pattern, never a second literal.
+_PREFIX = paths.REPO_NAME
 _TAIL = re.compile(
     rf"(?P<repo>{paths.REPO_NAME.pattern})-(?P<number>[1-9][0-9]*)"
     r"(?:-r(?P<gen>[1-9][0-9]*))?"
 )
-_WELL_FORMED = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*-[1-9][0-9]*(?:-r[1-9][0-9]*)?")
+_WELL_FORMED = re.compile(rf"{paths.REPO_NAME.pattern}-[1-9][0-9]*(?:-r[1-9][0-9]*)?")
 _GEN = re.compile(r"-r([1-9][0-9]*)$")
 
 
@@ -195,7 +197,7 @@ def spawn_lock():
     Not reentrant: nesting it in the same process deadlocks.
     """
     state = paths.state_dir()
-    os.makedirs(state, exist_ok=True)
+    paths.ensure_dir(state)
     with open(os.path.join(state, SPAWN_LOCK), "a", encoding="utf-8") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX)
         try:

@@ -216,6 +216,20 @@ class SpawnLockTest(Dirs):
                 fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 fcntl.flock(other, fcntl.LOCK_UN)
 
+    def test_lock_creates_an_owner_only_state_dir_under_a_permissive_umask(self):
+        import stat
+
+        state = os.path.join(self.tmp, "state")
+        previous = os.umask(0o022)
+        try:
+            with mock.patch.dict(os.environ, {"KORAPY_STATE": state}):
+                with units.spawn_lock():
+                    pass
+        finally:
+            os.umask(previous)
+        mode = stat.S_IMODE(os.stat(state).st_mode)
+        self.assertEqual(oct(mode), oct(0o700), state)
+
 
 class UnitArgvTest(unittest.TestCase):
     def test_exact_argv_with_env_items_and_passthrough(self):
@@ -890,8 +904,9 @@ class SealTest(unittest.TestCase):
                 ("heavy.py", "systemctl", "scope_exists"),
                 ("heavy.py", "systemctl", "stop_scope"),
                 ("heavy.py", "systemd-run", "scope_argv"),
-                ("drive.py", "systemctl", "timer_state"),
+                ("drivestate.py", "systemctl", "timer_state"),
                 ("drive.py", "systemctl", "_timer_systemctl"),
+                ("hubcli.py", "systemctl", "_heartbeat_systemctl"),
                 ("doctor.py", "systemctl", "_check_drive_timer"),
                 ("resourcedoctor.py", "systemctl", "load_slice_actual"),
                 ("resourcedoctor.py", "systemctl", "_check_slices"),
@@ -935,6 +950,7 @@ class SealTest(unittest.TestCase):
             ("heavy", "stop_scope"): ("run",),
             ("resourcedoctor", "load_slice_actual"): ("run",),
             ("drive", "_timer_systemctl"): ("run",),
+            ("hubcli", "install_heartbeat_timer"): ("run",),
         }
         offenders = []
         for name, tree in self._modules("tests"):

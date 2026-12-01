@@ -465,20 +465,25 @@ def _check_em_dash(enabled, toplevel, base, body_text, scrub):
     return Check("em-dash", OK, "", "")
 
 
-def _check_body(text, number):
-    """The PR body: real newlines, a link to the ticket, a review record."""
+def _check_body(forge, text, number):
+    """The PR body: real newlines, a link to the ticket, a review record.
+
+    The link and the review record read through the forge object, the
+    way merge reads them: only the forge adapters know the reference
+    syntax.
+    """
     prose = gh.body_text_outside_code(text)
     found = []
     if "\\n" in prose or "\\r" in prose:
         found.append("literal \\n in the PR body: write it to a file with real newlines")
     if number is None:
         found.append("cannot parse the ticket number from the branch: no link to check")
-    elif number not in set(gh.body_linked_issue_numbers(text)):
+    elif number not in set(forge.linked_issues(text)):
         found.append(
             f"the body does not link #{number}: start it with `Closes #{number}` "
             "(or `Refs` for a partial win)"
         )
-    if not gh.has_review_record(text):
+    if not forge.has_review_section(text):
         found.append("no `## Review` section, or it is empty")
     if found:
         return Check(
@@ -543,6 +548,24 @@ def _check_review(required, repo, number, toplevel, base):
     fix = f"ask a reviewer for a verdict on {short}, then record it: `{command} --reviewer <reviewer-id>`"
     if record is None:
         return Check("review", FAIL, f"no approving review record for commit {short}", fix)
+    if reviewrecord.proving_leaf(record, repo, number) is None:
+        return Check(
+            "review",
+            FAIL,
+            f"the review record for commit {short} is unproven: "
+            f"`{record.get('reviewer') or 'a reviewer'}` was not started by the drive "
+            "as a reviewer for this ticket, or the record names no session under "
+            "its leaf",
+            fix,
+        )
+    if reviewrecord.is_self_review(record):
+        return Check(
+            "review",
+            FAIL,
+            f"the review record for commit {short} is a self-review: "
+            "the author cannot approve its own change",
+            fix,
+        )
     if not reviewrecord.approves(record):
         return Check(
             "review",
@@ -712,14 +735,18 @@ def run_takeoff(
     ls_remote,
     run_cmd,
     heavy_run,
+    forge,
 ):
     """Run the takeoff gate over `path`; returns a Result.
 
     `ls_remote(branch, cwd)` returns the remote base SHA or raises
     LsRemoteError; `run_cmd(cmd, cwd)` runs one takeoff command;
     `heavy_run(argv, cwd, env, ...)` runs one listed heavy command
-    through the lane with role `takeoff`. All three are required: no
-    default may silently answer for the remote, the suite or the lane.
+    through the lane with role `takeoff`. `forge` carries the PR-body
+    readers (`linked_issues`, `has_review_section`) for the body
+    check; only it is used, so it never makes a network call here.
+    All four are required: no default may silently answer for the
+    remote, the suite, the lane or the body convention.
     `skips` names policy checks `--skip` waives; an unknown or identity
     name raises TakeoffError before anything runs. With `plan` every check
     that needs no execution still resolves, and each configured command is
@@ -729,8 +756,8 @@ def run_takeoff(
     remote is unreadable; exit 3 also returns the rows so far with a
     failing checks row, when a lane scope cannot be created.
     """
-    if ls_remote is None or run_cmd is None or heavy_run is None:
-        raise TypeError("run_takeoff needs ls_remote, run_cmd and heavy_run seams")
+    if ls_remote is None or run_cmd is None or heavy_run is None or forge is None:
+        raise TypeError("run_takeoff needs ls_remote, run_cmd, heavy_run and forge seams")
     skip_set = _resolve_skips(skips)
     if not path or not os.path.isdir(path):
         raise TakeoffError(f"{path}: not a directory")
@@ -798,7 +825,7 @@ def run_takeoff(
     elif body_text is None:
         checks.append(Check("body", SKIPPED, "no --body file given", "", SKIPPED_BY_CONFIG))
     else:
-        checks.append(_check_body(body_text, number))
+        checks.append(_check_body(forge, body_text, number))
     if "leak" in skip_set:
         checks.append(_flag_skip("leak"))
     else:

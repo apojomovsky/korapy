@@ -188,6 +188,7 @@ def doc_of(**overrides):
         "settings": config(),
         "usage_fn": usage,
         "resources_view": resources_view,
+        "tickets_view": [],
     }
     params.update(overrides)
     return snapshot.build(**params)
@@ -204,7 +205,7 @@ class FullDocument(unittest.TestCase):
         self.assertEqual(
             doc,
             {
-                "schema_version": 4,
+                "schema_version": 8,
                 "fleet_header": {
                     "host": HOST,
                     "now": T0,
@@ -222,6 +223,7 @@ class FullDocument(unittest.TestCase):
                         "role": None,
                         "profile": "default",
                         "model": "m1",
+                        "title": None,
                         "state": "stale",
                         "derived": "stalled",
                         "idle_s": 700,
@@ -239,6 +241,7 @@ class FullDocument(unittest.TestCase):
                         "role": None,
                         "profile": "default",
                         "model": "m1",
+                        "title": None,
                         "state": "live",
                         "derived": "working",
                         "idle_s": 10,
@@ -256,6 +259,7 @@ class FullDocument(unittest.TestCase):
                         "role": None,
                         "profile": "default",
                         "model": "m1",
+                        "title": None,
                         "state": "finished",
                         "derived": "finished",
                         "idle_s": 10,
@@ -302,6 +306,28 @@ class FullDocument(unittest.TestCase):
                     ]
                 },
                 "drive": {"error": "drive section not collected"},
+                "tickets": [],
+                "needs_you": {
+                    "items": [
+                        {
+                            "kind": "agent-lost",
+                            "project": "proj-a",
+                            "ref": "repo-b#2",
+                            "title": "working",
+                            "why": "The process is gone and no exit was recorded.",
+                            "do": "Resume it, or release the claim.",
+                            "since": T0 - 700,
+                            "link": "#/a/a2",
+                        }
+                    ],
+                    "verdict": {
+                        "needs_you": 1,
+                        "running": 1,
+                        "waiting": 0,
+                        "held": 0,
+                        "sentence": "1 thing needs you (1 running, 0 waiting, 0 held).",
+                    },
+                },
                 "attention": {
                     "state": "unknown",
                     "needs_decision": "unknown",
@@ -309,6 +335,7 @@ class FullDocument(unittest.TestCase):
                     "research": "unknown",
                     "coordinator_handled": "unknown",
                     "doctor_failing": "unknown",
+                    "held_attention": "unknown",
                     "items": "unknown",
                 },
                 "plan": {
@@ -317,6 +344,33 @@ class FullDocument(unittest.TestCase):
                     "waits": "unknown",
                     "next_pass_in_s": "unknown",
                     "starts_remaining": "unknown",
+                },
+                "github": {
+                    "buckets": {"rest": None, "graphql": None},
+                    "read_at": None,
+                    "pacing": {"cooldown_remaining_s": 0.0, "limited": False},
+                },
+                "holds": {
+                    "loop": {
+                        "paused": "unknown",
+                        "frozen": "unknown",
+                        "reason": "unknown",
+                        "since": "unknown",
+                    },
+                    "tickets": "unknown",
+                    "area_locks": "unknown",
+                },
+                "limits": {
+                    "verdict": [],
+                    "provider": {
+                        "so_what": "New starts use provider-a. The tick marks the 90% line where a provider reads low.",
+                        "low_pct": 90,
+                    },
+                    "github": {
+                        "so_what": "No reading yet; the first GitHub call records the budget."
+                    },
+                    "slots": {"so_what": None},
+                    "disk": {"so_what": "The " + state + " disk is 40% full."},
                 },
                 "resources": {
                     "schema_version": 1,
@@ -378,8 +432,13 @@ class FullDocument(unittest.TestCase):
                 "resources",
                 "disk",
                 "drive",
+                "tickets",
+                "needs_you",
                 "attention",
                 "plan",
+                "github",
+                "holds",
+                "limits",
             ],
         )
 
@@ -397,6 +456,7 @@ class FullDocument(unittest.TestCase):
                     "role": None,
                     "profile": "default",
                     "model": "m1",
+                    "title": None,
                     "state": "live",
                     "derived": "working",
                     "idle_s": 10,
@@ -410,7 +470,7 @@ class FullDocument(unittest.TestCase):
         self.assertEqual(doc["capacity"]["live"], 0)
         self.assertEqual(doc["capacity"]["by_project"], {})
 
-    def test_schema_four_carries_the_host_facts(self):
+    def test_schema_five_carries_the_host_facts(self):
         made = snapshot.resources_section(
             view((entry("a1"), "live")),
             HOST,
@@ -434,7 +494,7 @@ class FullDocument(unittest.TestCase):
             resources_view=made,
             drive_view={"last_exit": 0},
         )
-        self.assertEqual(doc["schema_version"], 4)
+        self.assertEqual(doc["schema_version"], 8)
         self.assertEqual(
             doc["resources"]["pressure"],
             {
@@ -488,6 +548,7 @@ class FullDocument(unittest.TestCase):
                 "role": None,
                 "profile": "default",
                 "model": None,
+                "title": None,
                 "state": "live",
                 "derived": "idle",
                 "idle_s": "unknown",
@@ -561,6 +622,110 @@ class SectionErrors(unittest.TestCase):
         doc = doc_of(registry_view=rows, settings=config(count=False))
         self.assertEqual(doc["capacity"]["live"], 0)
         self.assertEqual(doc["capacity"]["by_project"], {})
+
+
+class CapacityShares(unittest.TestCase):
+    """Ticket 793: the capacity section carries the fleet shares.
+
+    `project_shares` rides the snapshot from the registry so the
+    dashboard names each project's configured and effective share
+    beside its live agents. Without registrations the key stays
+    absent, so older collectors keep their shape.
+    """
+
+    def shares(self):
+        return [
+            {
+                "name": "project-a",
+                "weight": 80,
+                "configured": 80.0,
+                "effective": 100.0,
+                "ceiling": 3,
+            },
+            {
+                "name": "project-b",
+                "weight": 20,
+                "configured": 20.0,
+                "effective": 0.0,
+                "ceiling": 0,
+            },
+        ]
+
+    def test_shares_ride_the_capacity_section(self):
+        doc = doc_of(project_shares=self.shares())
+        self.assertEqual(doc["capacity"]["shares"], self.shares())
+        self.assertIn("by_project", doc["capacity"])
+
+    def test_no_shares_means_no_key(self):
+        doc = doc_of()
+        self.assertNotIn("shares", doc["capacity"])
+
+    def test_an_empty_registry_collects_no_shares(self):
+        with (
+            mock.patch("korapy.snapshot._settings_root", return_value=None),
+            mock.patch("korapy.settings.load", return_value=resolved_settings()),
+            mock.patch("korapy.projects.load_all", return_value=[]),
+            mock.patch("korapy.units.list_units", return_value=[]),
+            mock.patch("korapy.registry.config", return_value={"count_toward_cap": True}),
+            mock.patch("korapy.registry.visible", return_value=default_rows()),
+            mock.patch("korapy.accounts.providers", return_value=[]),
+            mock.patch("korapy.quota_ledger.load", return_value={}),
+            mock.patch("korapy.quotacli.snapshot", return_value=quota_view()),
+            mock.patch("korapy.drivestate.drive_status", return_value={}),
+            mock.patch("korapy.coordevents.unresolved", return_value=[]),
+            mock.patch("korapy.doctorrecord.load_last_checks", return_value=None),
+            mock.patch("korapy.resources.read_pressure", return_value=(doc_pressure(), [])),
+            mock.patch("korapy.snapshot.default_measured", return_value=None),
+            mock.patch("korapy.snapshot.default_board_titles", return_value={}),
+            mock.patch("korapy.snapshot.default_repo_maps", return_value={}),
+        ):
+            kwargs = snapshot.collect_kwargs()
+        self.assertIsNone(kwargs["project_shares"])
+
+
+class AgentTitleTest(unittest.TestCase):
+    """Ticket 847: agent rows carry the board title; null when unknown.
+
+    The title comes from the board store, joined through the one
+    short-to-tracker resolver, so rows key under the entry ticket's
+    short repo but read the store's tracker spelling.
+    """
+
+    TITLES = {("owner/repo-a", 1): "Fix the flaky board sync"}
+    MAPS = {"proj-a": {"repo-a": "owner/repo-a"}}
+
+    def doc(self, rows, board_titles=TITLES, repo_maps=MAPS):
+        return doc_of(registry_view=rows, board_titles=board_titles, repo_maps=repo_maps)
+
+    def test_a_reviewer_row_for_a_known_ticket_has_role_project_and_title(self):
+        rows = view(
+            (entry("r1", project="proj-a", repo="repo-a", number=1, role="reviewer"), "live")
+        )
+        (row,) = self.doc(rows)["agents"]
+        self.assertEqual(row["role"], "reviewer")
+        self.assertEqual(row["project"], "proj-a")
+        self.assertEqual(row["title"], "Fix the flaky board sync")
+
+    def test_title_is_null_when_the_ticket_is_unknown(self):
+        rows = view((entry("w1", project="proj-a", repo="repo-a", number=2), "live"))
+        (row,) = self.doc(rows)["agents"]
+        self.assertEqual(row["project"], "proj-a")
+        self.assertIsNone(row["title"])
+
+    def test_title_is_null_without_a_ticket(self):
+        rows = view((entry("t1", repo=None), "live"))
+        (row,) = self.doc(rows)["agents"]
+        self.assertIsNone(row["title"])
+
+    def test_title_is_null_when_the_board_is_unreadable(self):
+        rows = view((entry("r1", project="proj-a", repo="repo-a", number=1), "live"))
+        (row,) = self.doc(rows, board_titles=ValueError("store unreadable"))["agents"]
+        self.assertIsNone(row["title"])
+
+    def test_a_short_spelling_without_a_map_never_guesses(self):
+        rows = view((entry("r1", project="proj-a", repo="repo-a", number=1), "live"))
+        (row,) = self.doc(rows, repo_maps=None)["agents"]
+        self.assertIsNone(row["title"])
 
 
 class ErrorHelpers(unittest.TestCase):
@@ -1244,7 +1409,7 @@ class CliExits(unittest.TestCase):
             mock.patch("korapy.settings.load", return_value=resolved),
             mock.patch("korapy.projects.load_all", return_value=[]),
             mock.patch("korapy.units.list_units", return_value=[]),
-            mock.patch("korapy.drive.drive_status", return_value={"last_exit": 0}),
+            mock.patch("korapy.drivestate.drive_status", return_value={"last_exit": 0}),
             mock.patch(
                 "korapy.resources.read_pressure",
                 return_value=(R.Pressure(load_per_cpu=0.4), []),
@@ -1277,11 +1442,16 @@ class CliExits(unittest.TestCase):
                 "resources",
                 "disk",
                 "drive",
+                "tickets",
+                "needs_you",
                 "attention",
                 "plan",
+                "github",
+                "holds",
+                "limits",
             ],
         )
-        self.assertEqual(doc["schema_version"], 4)
+        self.assertEqual(doc["schema_version"], 8)
         self.assertEqual(len(doc["agents"]), 1)
         self.assertEqual(doc["drive"], {"last_exit": 0})
         self.assertEqual(doc["resources"]["schema_version"], 1)
@@ -1350,7 +1520,7 @@ class CliExits(unittest.TestCase):
             mock.patch("korapy.settings.load", return_value=resolved_settings()),
             mock.patch("korapy.projects.load_all", return_value=[]),
             mock.patch("korapy.units.list_units", return_value=[]),
-            mock.patch("korapy.drive.drive_status", return_value={"last_exit": 0}),
+            mock.patch("korapy.drivestate.drive_status", return_value={"last_exit": 0}),
             mock.patch("korapy.paths.cache_dir", side_effect=OSError("gone")),
             mock.patch(
                 "korapy.resources.read_pressure",

@@ -5,6 +5,7 @@ and the remote read (`ls_remote`) and the check commands (`run_cmd`)
 are injected fakes. No `gh`, no network, no real state dirs.
 """
 
+import inspect
 import io
 import json
 import os
@@ -18,6 +19,8 @@ from unittest import mock
 
 from korapy import heavy, leakcli, reviewrecord, settings, takeoff
 from korapy.gitenv import clean_env
+from tests.test_forge import FakeForge
+from tests.test_reviewrecord import prove_reviewer
 
 REPO = "myrepo"
 NUMBER = 79
@@ -141,8 +144,16 @@ class TakeoffCase(unittest.TestCase):
             handle.write(text)
 
     def write_record(self, commit, verdict="approve"):
+        root = os.environ["KORAPY_SESSIONS"]
         reviewrecord.write_record(
-            REPO, NUMBER, commit, reviewer="reviewer-1", author="author-1", verdict=verdict
+            REPO,
+            NUMBER,
+            commit,
+            reviewer="reviewer-1",
+            author="author-1",
+            verdict=verdict,
+            session=prove_reviewer(REPO, NUMBER, "reviewer-1", root),
+            sessions_root=root,
         )
 
     def ls_remote(self, branch, cwd):
@@ -195,6 +206,7 @@ class TakeoffCase(unittest.TestCase):
             "ls_remote": self.ls_remote,
             "run_cmd": self.run_cmd,
             "heavy_run": self.heavy_run,
+            "forge": FakeForge(),
         }
         params.update(kwargs)
         return takeoff.run_takeoff(self.work, **params)
@@ -271,6 +283,7 @@ class TakeoffCase(unittest.TestCase):
             ls_remote=self.ls_remote,
             run_cmd=self.run_cmd,
             heavy_run=self.heavy_run,
+            forge=FakeForge(),
         )
         self.assertEqual(result.exit_code, 1)
         self.assertEqual(self.status(result, "worktree"), "fail")
@@ -501,6 +514,51 @@ class TakeoffCase(unittest.TestCase):
         self.assertEqual(found.status, "fail")
         self.assertIn(reviewrecord.commit_id(self.head), found.detail)
 
+    def test_inherited_self_review_fails(self):
+        shutil.rmtree(os.environ["KORAPY_SESSIONS"], ignore_errors=True)
+        self.write("r.txt", "reviewed\n", root=self.work)
+        self.git("add", "-A", cwd=self.work)
+        self.commit("feat(thing): the reviewed part", cwd=self.work)
+        reviewed = self.rev("HEAD", cwd=self.work)
+        path = reviewrecord.record_path(REPO, NUMBER, reviewed)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        payload = {
+            "repo": REPO,
+            "number": NUMBER,
+            "commit": reviewed.lower(),
+            "reviewer": "agent-1",
+            "author": "agent-1",
+            "verdict": "approve",
+            "findings": [],
+            "question": "",
+            "session": prove_reviewer(REPO, NUMBER, "agent-1", os.environ["KORAPY_SESSIONS"]),
+            "at": 1.0,
+        }
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(payload, sort_keys=True) + "\n")
+        self.write("next.txt", "next\n", root=self.main)
+        self.git("add", "-A", cwd=self.main)
+        self.commit("chore: advance the base", cwd=self.main)
+        self.remote_sha = self.rev("HEAD", cwd=self.main)
+        self.git(
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "merge",
+            "--no-ff",
+            "-q",
+            "-m",
+            "Merge the base",
+            self.remote_sha,
+            cwd=self.work,
+        )
+        result = self.gate()
+        self.assertEqual(result.exit_code, 1)
+        found = [c for c in result.checks if c.name == "review"][0]
+        self.assertEqual(found.status, "fail")
+        self.assertIn("self-review", found.detail)
+
     def test_missing_record_fails_and_names_the_commit(self):
         shutil.rmtree(os.environ["KORAPY_SESSIONS"], ignore_errors=True)
         result = self.gate()
@@ -508,6 +566,71 @@ class TakeoffCase(unittest.TestCase):
         found = [c for c in result.checks if c.name == "review"][0]
         self.assertEqual(found.status, "fail")
         self.assertIn(reviewrecord.commit_id(self.head), found.detail)
+
+    def test_self_review_fails(self):
+        shutil.rmtree(os.environ["KORAPY_SESSIONS"], ignore_errors=True)
+        path = reviewrecord.record_path(REPO, NUMBER, self.head)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        payload = {
+            "repo": REPO,
+            "number": NUMBER,
+            "commit": self.head.lower(),
+            "reviewer": "agent-1",
+            "author": "agent-1",
+            "verdict": "approve",
+            "findings": [],
+            "question": "",
+            "session": prove_reviewer(REPO, NUMBER, "agent-1", os.environ["KORAPY_SESSIONS"]),
+            "at": 1.0,
+        }
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(payload, sort_keys=True) + "\n")
+        result = self.gate()
+        self.assertEqual(result.exit_code, 1)
+        found = [c for c in result.checks if c.name == "review"][0]
+        self.assertEqual(found.status, "fail")
+        self.assertIn("self-review", found.detail)
+
+    def test_a_record_from_a_non_reviewer_session_fails(self):
+        shutil.rmtree(os.environ["KORAPY_SESSIONS"], ignore_errors=True)
+        reviewrecord.write_record(
+            REPO,
+            NUMBER,
+            self.head,
+            reviewer="reviewer-1",
+            author="author-1",
+            verdict="approve",
+        )
+        result = self.gate()
+        self.assertEqual(result.exit_code, 1)
+        found = [c for c in result.checks if c.name == "review"][0]
+        self.assertEqual(found.status, "fail")
+        self.assertIn("unproven", found.detail)
+
+    def test_a_record_naming_an_unstarted_reviewer_fails(self):
+        shutil.rmtree(os.environ["KORAPY_SESSIONS"], ignore_errors=True)
+        leaf = prove_reviewer(REPO, NUMBER, "reviewer-1", os.environ["KORAPY_SESSIONS"])
+        reviewrecord.write_record(
+            REPO,
+            NUMBER,
+            self.head,
+            reviewer="reviewer-9",
+            author="author-1",
+            verdict="approve",
+            session=leaf,
+        )
+        result = self.gate()
+        self.assertEqual(result.exit_code, 1)
+        found = [c for c in result.checks if c.name == "review"][0]
+        self.assertEqual(found.status, "fail")
+        self.assertIn("unproven", found.detail)
+
+    def test_a_proven_record_passes(self):
+        shutil.rmtree(os.environ["KORAPY_SESSIONS"], ignore_errors=True)
+        self.write_record(self.head)
+        result = self.gate()
+        found = [c for c in result.checks if c.name == "review"][0]
+        self.assertEqual(found.status, "ok")
 
     def test_body_with_a_literal_newline_fails(self):
         self.write_body(f"Closes #{NUMBER} with a literal \\n escape\n\n## Review\nok\n")
@@ -679,6 +802,7 @@ class TakeoffCase(unittest.TestCase):
         self.assertIn("[redacted]", found.detail)
 
     def test_fallback_repo_uses_the_clone_name(self):
+        root = os.environ["KORAPY_SESSIONS"]
         reviewrecord.write_record(
             "main",
             NUMBER,
@@ -686,6 +810,8 @@ class TakeoffCase(unittest.TestCase):
             reviewer="reviewer-1",
             author="author-1",
             verdict="approve",
+            session=prove_reviewer("main", NUMBER, "reviewer-1", root),
+            sessions_root=root,
         )
         result = self.gate(ops_dir=None, body_file=None)
         self.assertEqual(self.status(result, "review"), "ok")
@@ -757,6 +883,7 @@ class TakeoffCase(unittest.TestCase):
         )
         # The record lookup still resolves the shared tracker spelling to
         # the first entry, so the approving record lives under "app".
+        root = os.environ["KORAPY_SESSIONS"]
         reviewrecord.write_record(
             "app",
             NUMBER,
@@ -764,6 +891,8 @@ class TakeoffCase(unittest.TestCase):
             reviewer="reviewer-1",
             author="author-1",
             verdict="approve",
+            session=prove_reviewer("app", NUMBER, "reviewer-1", root),
+            sessions_root=root,
         )
         result = self.gate()
         self.assertEqual(self.cmd_calls, [("make second", self.work)])
@@ -1151,12 +1280,20 @@ class TakeoffCase(unittest.TestCase):
                 ls_remote=self.ls_remote,
                 run_cmd=self.run_cmd,
                 heavy_run=self.heavy_run,
+                forge=FakeForge(),
             )
 
     def test_seams_have_no_default(self):
         run = getattr(takeoff, "run_takeoff")
         with self.assertRaises(TypeError):
             run(self.work)
+
+    def test_body_reads_the_link_and_record_through_the_forge(self):
+        source = inspect.getsource(takeoff)
+        self.assertIn("forge.linked_issues", source)
+        self.assertIn("forge.has_review_section", source)
+        self.assertNotIn("gh.body_linked_issue_numbers", source)
+        self.assertNotIn("gh.has_review_record", source)
 
     def test_settings_are_registered(self):
         self.assertEqual(settings.REGISTRY["checks.takeoff"].default, [])

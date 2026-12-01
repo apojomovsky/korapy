@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Limits - korapy</title>
+<link rel="stylesheet" href="tokens.css">
+<link rel="stylesheet" href="components.css">
+<script src="theme.js"></script>
+</head>
+<body>
+<svg hidden aria-hidden="true">
+  <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M4.6 4.6l1.4 1.4M18 18l1.4 1.4M2.5 12h2M19.5 12h2M4.6 19.4L6 18M18 6l1.4-1.4"/></symbol>
+  <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z"/></symbol>
+  <symbol id="i-monitor" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></symbol>
+  <symbol id="i-home" viewBox="0 0 24 24"><path d="M3.5 10.5 12 3.5l8.5 7V20a1 1 0 0 1-1 1H15v-6H9v6H4.5a1 1 0 0 1-1-1z"/></symbol>
+  <symbol id="i-columns" viewBox="0 0 24 24"><rect x="3" y="4" width="5" height="16" rx="1.5"/><rect x="10" y="4" width="5" height="11" rx="1.5"/><rect x="17" y="4" width="4" height="7" rx="1.5"/></symbol>
+  <symbol id="i-gauge" viewBox="0 0 24 24"><path d="M4 18a8 8 0 1 1 16 0M12 14l3.5-3.5"/></symbol>
+  <symbol id="i-list" viewBox="0 0 24 24"><path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.2-4.2"/></symbol>
+  <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></symbol>
+  <symbol id="i-pause" viewBox="0 0 24 24"><path d="M9 5v14M15 5v14"/></symbol>
+  <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 14a4.5 4.5 0 0 0 6.4 0l3-3a4.5 4.5 0 0 0-6.4-6.4l-1 1M14 10a4.5 4.5 0 0 0-6.4 0l-3 3a4.5 4.5 0 0 0 6.4 6.4l1-1"/></symbol>
+  <symbol id="i-external" viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9M19 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5"/></symbol>
+  <symbol id="i-back" viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></symbol>
+  <symbol id="i-help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.6 9.2a2.5 2.5 0 1 1 3.4 2.3c-.6.3-1 .8-1 1.5v.5M12 17h.01"/></symbol>
+</svg>
+
+<header class="topbar">
+  <div class="topbar__inner">
+    <a class="brand" href="home.html">
+      <svg class="brand__mark" viewBox="0 0 24 24" aria-hidden="true"><rect class="mark-bg" width="24" height="24" rx="6"/><circle class="mark-dot" cx="8.5" cy="8.5" r="2.25"/><circle class="mark-dot" cx="15.5" cy="8.5" r="2.25"/><circle class="mark-dot" cx="8.5" cy="15.5" r="2.25"/><circle class="mark-live" cx="15.5" cy="15.5" r="2.25"/></svg>
+      korapy
+    </a>
+    <nav class="nav" aria-label="Views">
+      <a href="home.html">Home</a>
+      <a href="tickets.html">Tickets</a>
+      <a href="limits.html" aria-current="page">Limits</a>
+      <a href="#log">Log</a>
+    </nav>
+    <div class="topbar__end">
+      <span class="freshness" role="status">Data as of <b>19:42:16</b>, 8 s old</span>
+      <button class="btn btn--ghost hide-phone" type="button"><svg class="icon"><use href="#i-search"/></svg>Go to<kbd>:</kbd></button>
+      <button class="btn btn--ghost btn--icon hide-phone" type="button" aria-label="Keyboard shortcuts"><svg class="icon"><use href="#i-help"/></svg></button>
+      <div class="seg theme-toggle" data-theme-toggle role="group" aria-label="Theme">
+        <button type="button" data-theme-set="light" aria-pressed="true"><svg class="icon"><use href="#i-sun"/></svg><span class="visually-hidden">Light</span></button>
+        <button type="button" data-theme-set="dark" aria-pressed="false"><svg class="icon"><use href="#i-moon"/></svg><span class="visually-hidden">Dark</span></button>
+        <button type="button" data-theme-set="system" aria-pressed="false"><svg class="icon"><use href="#i-monitor"/></svg><span class="visually-hidden">System</span></button>
+      </div>
+    </div>
+  </div>
+</header>
+
+<main class="page" id="main">
+  <div class="view-head">
+    <h1 class="view-title">Limits</h1>
+    <span class="t3 small">Every allowance and cap that can make work wait, and what it means now.</span>
+  </div>
+  <section class="verdict" role="status" aria-label="Limits verdict">
+    <ul class="verdict__chips">
+      <li><span class="pill status" data-status="ok">Nothing waits on a limit</span></li>
+      <li><span class="pill status" data-status="warn">1 reading too old to trust</span></li>
+      <li><span class="pill status" data-status="held">1 ticket held</span></li>
+    </ul>
+  </section>
+
+  <div class="limit-grid">
+    <section class="card limit-card" aria-labelledby="prov-h">
+      <div class="card__head"><h2 class="card__title" id="prov-h">Agent provider allowance</h2></div>
+      <p class="card__sub">What the providers allow before the gate stops new starts.</p>
+      <ul class="rows">
+        <li class="row">
+          <span class="row__label">provider-a<small>weekly</small></span>
+          <svg class="meter" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect class="meter__track" width="100" height="6" rx="3"/><rect class="meter__fill" width="42" height="6" rx="3"/><rect class="meter__tick" x="85" width="1" height="6"/></svg>
+          <span class="row__value">42% used</span>
+          <span class="row__note">Resets Thu 21:00, in 3 d 4 h. Read 40 s ago.</span>
+        </li>
+        <li class="row">
+          <span class="row__label">provider-b<small>daily</small></span>
+          <svg class="meter" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect class="meter__track" width="100" height="6" rx="3"/><rect class="meter__fill" data-tone="idle" width="88" height="6" rx="3"/><rect class="meter__tick" x="85" width="1" height="6"/></svg>
+          <span class="row__value"><span class="status" data-status="warn">too old</span></span>
+          <span class="row__note">Read 22 d ago (88% then). The gate treats it as unknown and skips this provider. Run <code>korapy quota refresh</code>.</span>
+        </li>
+      </ul>
+      <p class="sowhat">New starts use provider-a. The tick marks the stop line at 85%.</p>
+    </section>
+
+    <section class="card limit-card" aria-labelledby="gh-h">
+      <div class="card__head"><h2 class="card__title" id="gh-h">GitHub request budget</h2></div>
+      <p class="card__sub">Shared by every project on this host; the pacer slows calls before it runs out.</p>
+      <p class="big-num">1,240 <small>of 5,000 left this hour</small></p>
+      <ul class="rows">
+        <li class="row"><span class="row__label">REST</span><svg class="meter" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect class="meter__track" width="100" height="6" rx="3"/><rect class="meter__fill" width="75" height="6" rx="3"/></svg><span class="row__value">resets 20:10</span></li>
+        <li class="row"><span class="row__label">GraphQL</span><svg class="meter" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect class="meter__track" width="100" height="6" rx="3"/><rect class="meter__fill" width="39" height="6" rx="3"/></svg><span class="row__value">resets 20:25</span></li>
+      </ul>
+      <p class="sowhat">Pacing is normal. At the last hour's rate the budget lasts until the reset.</p>
+    </section>
+
+    <section class="card limit-card" aria-labelledby="host-h">
+      <div class="card__head"><h2 class="card__title" id="host-h">Slots and host</h2></div>
+      <p class="card__sub">How many agents may run, and what the host can take.</p>
+      <ul class="rows">
+        <li class="row"><span class="row__label">Agent slots</span><svg class="meter" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect class="meter__track" width="100" height="6" rx="3"/><rect class="meter__fill" width="50" height="6" rx="3"/></svg><span class="row__value">3 of 6</span></li>
+        <li class="row"><span class="row__label">Daily starts</span><svg class="meter" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect class="meter__track" width="100" height="6" rx="3"/><rect class="meter__fill" width="8" height="6" rx="3"/></svg><span class="row__value">4 of 50</span></li>
+        <li class="row"><span class="row__label">CPU</span><svg class="meter" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect class="meter__track" width="100" height="6" rx="3"/><rect class="meter__fill" width="40" height="6" rx="3"/><rect class="meter__tick" x="80" width="1" height="6"/></svg><span class="row__value">40% busy</span></li>
+        <li class="row"><span class="row__label">Memory</span><svg class="meter" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect class="meter__track" width="100" height="6" rx="3"/><rect class="meter__fill" width="55" height="6" rx="3"/><rect class="meter__tick" x="80" width="1" height="6"/></svg><span class="row__value">55% used</span></li>
+        <li class="row"><span class="row__label">Shares</span><span class="row__text small">proj-a 2 of 3, proj-b 1 of 3</span><span class="row__value"></span></li>
+      </ul>
+      <p class="sowhat">Room for 3 more agents. The tick is the host load the loop stops at.</p>
+    </section>
+
+    <section class="card limit-card" aria-labelledby="disk-h">
+      <div class="card__head"><h2 class="card__title" id="disk-h">Disk</h2></div>
+      <p class="card__sub">The state and cache disks korapy writes to.</p>
+      <ul class="rows">
+        <li class="row"><span class="row__label mono">/state</span><svg class="meter" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect class="meter__track" width="100" height="6" rx="3"/><rect class="meter__fill" width="45" height="6" rx="3"/></svg><span class="row__value">55 GB free</span></li>
+        <li class="row"><span class="row__label mono">/cache</span><svg class="meter" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect class="meter__track" width="100" height="6" rx="3"/><rect class="meter__fill" data-tone="warn" width="91" height="6" rx="3"/></svg><span class="row__value"><span class="status" data-status="warn">9 GB free</span></span></li>
+      </ul>
+      <p class="sowhat">The cache disk is 91% full; gc removes old images on its next run, in 40 min.</p>
+    </section>
+
+    <section class="card limit-card" aria-labelledby="held-h">
+      <div class="card__head"><h2 class="card__title" id="held-h">Held and paused</h2></div>
+      <p class="card__sub">Everything a person stopped on purpose, and why.</p>
+      <ul class="rows">
+        <li class="row"><span class="row__label">Loop</span><span class="row__text">last pass 1 min ago, finished cleanly</span><span class="row__value"><span class="status" data-status="ok">running</span></span></li>
+        <li class="row"><span class="row__label mono">repo-a#50</span><span class="row__text">hold label, 2 d ago: "wait for the hub design"</span><span class="row__value"><span class="status" data-status="held">held</span></span></li>
+        <li class="row"><span class="row__label">Area locks</span><span class="row__text"><span class="mono">web/</span> locked by repo-a#42</span><span class="row__value t3">1 lock</span></li>
+      </ul>
+    </section>
+
+    <section class="card limit-card" aria-labelledby="wait-h">
+      <div class="card__head"><h2 class="card__title" id="wait-h">Waiting on a limit</h2></div>
+      <p class="card__sub">Tickets the loop wanted to start but did not, with the limit that said no.</p>
+      <div class="empty">
+        <span class="empty__mark"></span>
+        <p class="empty__title">Nothing waits on a limit</p>
+        <p class="small">Next pass in 3 min. A ticket that waits shows here with the limit that stopped it.</p>
+      </div>
+    </section>
+  </div>
+</main>
+
+
+<nav class="bottom-nav" aria-label="Views">
+  <a href="home.html"><svg class="icon"><use href="#i-home"/></svg>Home</a>
+  <a href="tickets.html"><svg class="icon"><use href="#i-columns"/></svg>Tickets</a>
+  <a href="limits.html" aria-current="page"><svg class="icon"><use href="#i-gauge"/></svg>Limits</a>
+  <a href="#log"><svg class="icon"><use href="#i-list"/></svg>Log</a>
+</nav>
+</body>
+</html>

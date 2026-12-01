@@ -20,9 +20,60 @@ from korapy import forge as forgeiface
 from korapy import freeze
 from korapy import hub as hubmod
 from korapy import merge
-from korapy import paths, projects, quota, settings, syncli, trackers, units
+from korapy import paths, projects, quota, settings, syncli, trackers
 from korapy.github import forge as ghforge
+from korapy.github import gh
 from korapy.github.gh import paced_run_with_reset_wait
+
+#: The reset-wait bound for the pass's own forge: zero, so a merge
+#: that trips a rate limit gives up at once and waits for the next
+#: pass instead of holding the drive lock until the reset.
+DRIVE_MERGE_BUDGET_S = 0
+
+
+def in_pass_gh_run(args, *, run=None, pacer=None, now=None, sleep=None, stop=None):
+    """One `gh` call for the pass's own forge, with no reset wait.
+
+    The same `paced_run_with_reset_wait` the other callers use, but
+    with `DRIVE_MERGE_BUDGET_S`: a rate-limited merge is left for the
+    next pass. Merges are forge actions, so they draw the agent class,
+    spending the reserve the loop's own reads stop at. `run`, `pacer`,
+    `now`, `sleep` and `stop` are injected for tests and default to
+    the real ones.
+    """
+    return paced_run_with_reset_wait(
+        args,
+        run=run,
+        pacer=pacer,
+        budget_s=DRIVE_MERGE_BUDGET_S,
+        now=now,
+        sleep=sleep,
+        stop=stop,
+        priority=gh.AGENT_PRIORITY,
+    )
+
+
+def in_pass_forge(resolved=None, carried=None):
+    """The pass's own forge: merges through `in_pass_gh_run`.
+
+    The one forge the dispatch pass merges with, so a rate-limited
+    merge defers to the next pass instead of sleeping out the reset
+    while holding the drive lock. `resolved` is the pass's already
+    resolved host settings (None resolves live): the transport choice
+    never costs the pass a second settings load. `carried` is the
+    pass's shared transport; with one, the forge shares the entries'
+    token subprocess and keep-alive set instead of building its own.
+    """
+    from korapy.github import transport as ghtransport
+
+    if ghtransport.http_selected(resolved):
+        if carried is None:
+            carried = ghtransport.HttpTransport()
+        return ghforge.GithubForge(
+            lambda args: in_pass_gh_run(args, run=carried),
+            graphql_run=carried,
+        )
+    return ghforge.GithubForge(in_pass_gh_run)
 
 
 class HubMode:
@@ -79,8 +130,13 @@ class HubMode:
             raise drive.HubConflict(err.holder) from None
 
     def fetch(self):
-        """Every hub claim row, for the reconnect compare."""
-        return self._call(lambda: self.client.claims())
+        """Every hub claim row plus the hub clock, for the reconnect compare.
+
+        Returns ``(rows, hub_now)``: ``hub_now`` is the hub's clock, or
+        None when an older hub answers without one. The verdict compares
+        ``lease_expires`` (hub clock) against it, never the local clock.
+        """
+        return self._call(lambda: self.client.claims_with_now())
 
     def propose(self, repo, number, agent):
         """Grant or refuse one claim: the receipt, or `HubConflict`."""
@@ -94,11 +150,109 @@ class HubMode:
         """Release a hub row the host holds nothing for. Returns the kept epoch."""
         return self._proposing(lambda: self.client.release(repo, number, agent, epoch))
 
+    def heartbeat(self, store, *, stop_unit, out, err, now):
+        """One beat: renew every locally held managed claim.
+
+        Builds one renewal entry per locally held managed claim and
+        posts the batch through the client, so a lease never lapses
+        while its agent runs even when passes run minutes apart. A
+        refused entry naming a live other holder fences through
+        `drive.drop_stale_claim` (stop, drop locally, never touch the
+        hub row), exactly like the reconnect rule: either the foreign
+        refusal with no holder key, or a holder naming another owner.
+        A refusal with an empty holder (the hub shows no row) or
+        naming this host (a lapsed self lease the pass re-grants) is
+        kept with a log line, matching the reconnect rule. A beat
+        racing a concurrent pass re-reads the local claim first and
+        leaves a claim whose epoch moved past the refused entry
+        held: the refusal answers an older epoch, not the live one. A
+        reply without a renewals list is `drive.HubConfigError` (exit
+        4); a down hub is `drive.HubGone` (exit 3, retry later).
+        Returns the hub clock from the reply, or None when an older
+        hub answers without one. Steps are idempotent, so a beat cut
+        mid-loop is safe to re-run.
+        """
+        try:
+            items = store.items()
+        except (board.StoreError, sqlite3.Error) as problem:
+            print(f"korapy heartbeat: hub renewals unreadable ({problem}), skipped", file=err)
+            return None
+        entries = []
+        for item in items:
+            try:
+                claim = store.claim_of(item.repo, item.number)
+            except (board.StoreError, sqlite3.Error):
+                continue
+            if claim is None or not claim.agent:
+                continue
+            if not drive.is_managed_agent(claim.agent):
+                continue
+            entries.append(hubmod.renewal_entry(claim.repo, claim.number, claim.agent, claim.epoch))
+        reply = self._call(lambda: self.client.heartbeat(entries))
+        if not isinstance(reply, dict) or not isinstance(reply.get("renewals"), list):
+            raise drive.HubConfigError("hub heartbeat answered without a renewals list")
+        hub_now = hubmod.as_hub_now(reply.get("now"))
+        answers = reply["renewals"]
+        by_ticket = {}
+        for answer in answers:
+            if not isinstance(answer, dict):
+                continue
+            try:
+                by_ticket[(answer["repo"], answer["number"])] = answer
+            except KeyError:
+                continue
+        for entry in entries:
+            answer = by_ticket.get((entry["repo"], entry["number"]))
+            if answer is None:
+                print(
+                    f"{entry['repo']}#{entry['number']}: heartbeat answered nothing, left held",
+                    file=out,
+                )
+                continue
+            if answer.get("ok"):
+                continue
+            ref = f"{entry['repo']}#{entry['number']}"
+            try:
+                current = store.claim_of(entry["repo"], entry["number"])
+            except (board.StoreError, sqlite3.Error) as problem:
+                print(f"{ref}: heartbeat re-read unreadable ({problem}), left held", file=out)
+                continue
+            if current is None or current.epoch != entry["epoch"]:
+                print(
+                    f"{ref}: local claim moved past the refused beat entry, left held",
+                    file=out,
+                )
+                continue
+            holder = answer.get("holder")
+            if isinstance(holder, dict) and holder.get("agent"):
+                if holder.get("host_id") == self.host_id and holder.get("agent") == entry["agent"]:
+                    print(
+                        f"{ref}: hub holder is this host, left held for the pass to re-grant",
+                        file=out,
+                    )
+                    continue
+            elif answer.get("status") != 409 or "holder" in answer:
+                print(f"{ref}: hub shows no live holder, claim kept", file=out)
+                continue
+            drive.drop_stale_claim(
+                store,
+                entry["repo"],
+                entry["number"],
+                stop_unit=stop_unit,
+                out=out,
+                now=now,
+            )
+        return hub_now
+
     def reconcile(self, store, *, stop_unit, out, err, now):
         """Section-3 steps 2-4: fetch, fence the stale, re-adopt the live.
 
         Compares the hub claims table against locally held claims,
-        ticket by ticket, in store order. A local claim the hub shows
+        ticket by ticket, in store order. The live-or-lapsed verdict
+        compares `lease_expires` (hub clock) against the hub clock
+        from the fetch, never the local clock, so a skewed local clock
+        changes nothing; with no hub clock (an older hub) the verdict
+        falls back to `now`. A local claim the hub shows
         under a newer epoch or a different holder is fenced through
         `drive.drop_stale_claim` (stop, drop locally, never touch the
         hub row). A live row renews a live lease or re-grants a lapsed
@@ -114,7 +268,9 @@ class HubMode:
         row defers that ticket instead of aborting the loop. Steps are
         idempotent, so a pass cut mid-reconcile is safe to re-run.
         """
-        remote = self.fetch()
+        remote, hub_now = self.fetch()
+        if hub_now is None:
+            hub_now = now
         by_ticket = {(row["repo"], row["number"]): row for row in remote}
         table = {key: row["epoch"] for key, row in by_ticket.items()}
         self.table = table
@@ -146,7 +302,7 @@ class HubMode:
                 and row["agent"] == claim.agent
                 and row["epoch"] == claim.epoch
             ):
-                if row["lease_expires"] > now:
+                if row["lease_expires"] > hub_now:
                     try:
                         self.renew(claim.repo, claim.number, claim.agent, claim.epoch)
                     except drive.HubConflict:
@@ -278,6 +434,9 @@ def merge_candidate_run(candidate, forge) -> drive.MergeOutcome:
 
 def cmd_drive(args: argparse.Namespace) -> int:
     """Run one dispatch pass over the board store (the `drive` verb)."""
+    if getattr(args, "json", False) and not getattr(args, "plan", False):
+        print("korapy drive: --json prints the plan as JSON; use it with --plan", file=sys.stderr)
+        return drive.USAGE
     if getattr(args, "drive_verb", None) == "install-timer":
         if getattr(args, "plan", False):
             print(
@@ -309,57 +468,14 @@ def cmd_drive(args: argparse.Namespace) -> int:
                 print(f"korapy drive: {problem}", file=sys.stderr)
                 return drive.USAGE
         if args.plan:
-            try:
-                registered = projects.load_all()
-            except projects.ProjectsError as problem:
-                print(f"korapy drive: {problem}", file=sys.stderr)
-                return drive.USAGE
-            resolved = {}
-            for project in registered:
-                try:
-                    names = settings.repo_names(project.root)
-                except settings.SettingsError as err:
-                    print(f"korapy drive: {err}", file=sys.stderr)
-                    return drive.USAGE
-                entries, problem = syncli.repo_operators(project.root, names, syncli._git)
-                if problem is not None:
-                    print(f"korapy drive: {problem}", file=sys.stderr)
-                    return drive.USAGE
-                resolved[project.root] = entries
             moment = time.time()
-            try:
-                repo_map = drive.production_repo_maps(registered, resolved=resolved)
-                planned_states, _, planned_tickets = drive.production_stuck_inputs(
-                    registered, now=moment, mapping=repo_map
-                )
-                planned_finished = drive.production_finished_for(
-                    registered, now=moment, mapping=repo_map
-                )
-                planned_roles = drive.production_agent_roles(now=moment)
-                planned_reviews = drive.production_review_reader(
-                    registered, git=syncli._git, mapping=repo_map
-                )
-                driven = {
-                    project.name: drive.driven_repos(project, resolved=resolved)
-                    for project in registered
-                }
-            except settings.SettingsError as problem:
+            inputs, note, problem = drive.production_plan_inputs(now=moment, git=syncli._git)
+            if problem is not None:
                 print(f"korapy drive: {problem}", file=sys.stderr)
                 return drive.USAGE
-            try:
-                _, planned_live, _ = drive.production_orphan_inputs(
-                    registered, now=moment, mapping=repo_map
-                )
-            except settings.SettingsError as problem:
-                print(f"korapy drive: {problem}", file=sys.stderr)
-                return drive.USAGE
-            except units.Unreachable as problem:
-                print(
-                    f"korapy drive: cannot read live units,"
-                    f" plan treats finished rows as released ({problem})",
-                    file=sys.stderr,
-                )
-                planned_live = frozenset()
+            if note is not None:
+                print(f"korapy drive: {note}", file=sys.stderr)
+            registered = inputs["registered"]
             return drive.run_pass(
                 plan=True,
                 store=store,
@@ -370,14 +486,15 @@ def cmd_drive(args: argparse.Namespace) -> int:
                 pause_path=drive.pause_path(),
                 freeze_path=freeze.freeze_path(),
                 projects_fn=lambda: registered,
-                agent_states=planned_states,
-                finished_for=planned_finished,
-                agent_roles=planned_roles,
-                agent_tickets=planned_tickets,
-                live_units=planned_live,
-                repo_map=repo_map,
-                review_reader=planned_reviews,
-                driven=driven,
+                agent_states=inputs["agent_states"],
+                finished_for=inputs["finished_for"],
+                agent_roles=inputs["agent_roles"],
+                agent_tickets=inputs["agent_tickets"],
+                live_units=inputs["live_units"],
+                repo_map=inputs["repo_map"],
+                review_reader=inputs["review_reader"],
+                driven=inputs["driven"],
+                as_json=getattr(args, "json", False),
             )
         try:
             registered = projects.load_all()
@@ -400,11 +517,39 @@ def cmd_drive(args: argparse.Namespace) -> int:
         if problem is not None:
             print(f"korapy drive: {problem}", file=sys.stderr)
             return drive.USAGE
+        problem = drive.shared_hold_label_problem(registered, syncli._git, resolved=resolved)
+        if problem is not None:
+            print(f"korapy drive: {problem}", file=sys.stderr)
+            return drive.USAGE
+        from korapy.github import transport as ghtransport
+
+        # One shared transport for the whole pass: every entry and the
+        # pass forge read through it, so the pass costs one token
+        # subprocess and one keep-alive set. The host settings already
+        # resolve the transport choice, so building it costs no extra
+        # load; on the `gh` fallback there is nothing to share.
+        # `spent`/`revalidated` aggregate on it for the pass.
+        pass_transport = (
+            ghtransport.HttpTransport(etags=store)
+            if ghtransport.http_selected(host_settings)
+            else None
+        )
+        # One REST budget for the whole pass: every entry's runner
+        # spends it, so loop reads stop early once the pass spent
+        # `drive.rest_max_calls` calls. The pass's own forge stays
+        # outside it: merges are forge actions on the reserved share.
+        rest_budget = trackers.RestBudget(host_settings["drive.rest_max_calls"])
         by_repo: dict = {}
         for project in registered:
             root_entries = resolved[project.root]
             mapping, problem = trackers.production_trackers(
-                project.root, list(root_entries), git=syncli._git, entries=root_entries
+                project.root,
+                list(root_entries),
+                git=syncli._git,
+                entries=root_entries,
+                etags=store,
+                carried=pass_transport,
+                rest_budget=rest_budget,
             )
             if problem is not None:
                 print(f"korapy drive: {problem}", file=sys.stderr)
@@ -442,7 +587,8 @@ def cmd_drive(args: argparse.Namespace) -> int:
             quota_pool,
             override=quota_refresh_override,
         )
-        forge = ghforge.GithubForge(paced_run_with_reset_wait)
+        forge = in_pass_forge(resolved=host_settings, carried=pass_transport)
+        hold_labels, hold_disagreements = drive.hold_labels_for(registered)
 
         def record_research_event(project, repo, number, findings_body):
             from korapy import coordevents
@@ -462,7 +608,7 @@ def cmd_drive(args: argparse.Namespace) -> int:
                 now=moment,
             )
 
-        return drive.run_pass(
+        code = drive.run_pass(
             plan=False,
             store=store,
             lock_path=drive.lock_path(),
@@ -472,7 +618,13 @@ def cmd_drive(args: argparse.Namespace) -> int:
             projects_fn=lambda: registered,
             tracker_factory=tracker_factory,
             operators=operators,
-            launcher=drive.production_launcher(registered, store=store, hold_label=hold_label),
+            launcher=drive.production_launcher(
+                registered,
+                store=store,
+                hold_label=hold_label,
+                hold_labels=hold_labels,
+                hold_disagreements=hold_disagreements,
+            ),
             agent_states=stuck_states,
             stale_s=stuck_stale,
             stop_unit=drive.production_stopper(registered, mapping=repo_map),
@@ -497,11 +649,23 @@ def cmd_drive(args: argparse.Namespace) -> int:
             quota_refresh_after_s=quota_refresh_after_s,
             merge_run=lambda candidate: merge_candidate_run(candidate, forge),
             reprompt_resume=drive.production_reprompt_resume(
-                registered, store=store, hold_label=hold_label, now=moment
+                registered,
+                store=store,
+                hold_label=hold_label,
+                now=moment,
+                hold_labels=hold_labels,
+                hold_disagreements=hold_disagreements,
             ),
             comments_for=drive.research_comments_for(tracker_factory),
             record_event=record_research_event,
+            rest_budget=rest_budget,
         )
+        if pass_transport is not None:
+            # The pass owned its keep-alive set; drop it now rather
+            # than leaving the sockets for the collector. The
+            # spent/revalidated split stays readable on the instance.
+            pass_transport.close()
+        return code
 
 
 def add_parser(sub) -> None:
@@ -511,6 +675,11 @@ def add_parser(sub) -> None:
         "--plan",
         action="store_true",
         help="print the candidate table and change nothing",
+    )
+    p.add_argument(
+        "--json",
+        action="store_true",
+        help="print the plan as JSON (with --plan only)",
     )
     verbs = p.add_subparsers(dest="drive_verb", required=False)
     install = verbs.add_parser(

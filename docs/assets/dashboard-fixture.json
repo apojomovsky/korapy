@@ -1,11 +1,11 @@
 {
- "schema_version": 4,
+ "schema_version": 8,
  "fleet_header": {
   "host": "host-1",
   "now": 1794091336.6496754,
   "agents_live": 2,
   "agents_stale": 1,
-  "agents_finished": 1,
+  "agents_finished": 2,
   "tz_offset_s": -10800,
   "now_iso": "2026-11-07T19:42:16.649675-03:00"
  },
@@ -19,6 +19,7 @@
    "role": "worker",
    "profile": "default",
    "model": "m1",
+   "title": "Fix the board sync retry",
    "state": "stale",
    "derived": "stalled",
    "idle_s": 1000,
@@ -36,6 +37,7 @@
    "role": "worker",
    "profile": "default",
    "model": "m1",
+   "title": "Add the capacity meter",
    "state": "live",
    "derived": "working",
    "idle_s": 30,
@@ -53,6 +55,7 @@
    "role": "reviewer",
    "profile": "default",
    "model": "m1",
+   "title": "Rework the overview cards",
    "state": "live",
    "derived": "review",
    "idle_s": 100,
@@ -70,6 +73,7 @@
    "role": "worker",
    "profile": "default",
    "model": "m1",
+   "title": "Stop misreading quiet agents",
    "state": "finished",
    "derived": "finished",
    "idle_s": 500,
@@ -77,6 +81,24 @@
    "started_at": 1794087336.6496754,
    "last_seen": 1794090836.6496754,
    "note": "landed the fix"
+  },
+  {
+   "id": "agent-a8",
+   "project": "proj-a",
+   "repo": "repo-a",
+   "number": 40,
+   "runtime": "omp",
+   "role": "worker",
+   "profile": "default",
+   "model": "m1",
+   "title": "Land the dashboard fix",
+   "state": "finished",
+   "derived": "failed",
+   "idle_s": 500,
+   "doing": "running the checks",
+   "started_at": 1794087336.6496754,
+   "last_seen": 1794091036.6496754,
+   "note": "running the checks"
   }
  ],
  "quota": {
@@ -223,6 +245,215 @@
    }
   ]
  },
+ "tickets": [
+  {
+   "repo": "repo-a",
+   "number": 40,
+   "title": "Land the dashboard fix",
+   "project": "proj-a",
+   "stage": "merged",
+   "round": 2,
+   "blocked_by": [],
+   "pull": 88,
+   "since": 1794086336.6496754,
+   "wait": null,
+   "board_status": "Done",
+   "board_matches": true
+  },
+  {
+   "repo": "repo-a",
+   "number": 41,
+   "title": "Sync the board twice",
+   "project": "proj-a",
+   "stage": "working",
+   "round": 1,
+   "blocked_by": [],
+   "pull": null,
+   "since": 1794090336.6496754,
+   "wait": "repo-a#41: day cap reached (4 of 50 today), not started",
+   "board_status": "In progress",
+   "board_matches": true
+  },
+  {
+   "repo": "repo-a",
+   "number": 42,
+   "title": "Review the dashboard patch",
+   "project": "proj-a",
+   "stage": "in review",
+   "round": 2,
+   "blocked_by": [],
+   "pull": 91,
+   "since": 1794091236.6496754,
+   "wait": null,
+   "board_status": "In review",
+   "board_matches": true
+  },
+  {
+   "repo": "repo-a",
+   "number": 43,
+   "title": "Fix the review findings",
+   "project": "proj-a",
+   "stage": "fixing",
+   "round": 2,
+   "blocked_by": [],
+   "pull": 92,
+   "since": 1794091136.6496754,
+   "wait": "repo-a#43: day cap reached (4 of 50 today), not started",
+   "board_status": "In review",
+   "board_matches": true
+  },
+  {
+   "repo": "repo-a",
+   "number": 44,
+   "title": "Board says review, no pull open",
+   "project": "proj-a",
+   "stage": "queued",
+   "round": 0,
+   "blocked_by": [],
+   "pull": null,
+   "since": 1793983336.6496754,
+   "wait": null,
+   "board_status": "In review",
+   "board_matches": false
+  },
+  {
+   "repo": "repo-a",
+   "number": 45,
+   "title": "Wait on the review round",
+   "project": "proj-a",
+   "stage": "queued",
+   "round": 0,
+   "blocked_by": [],
+   "pull": null,
+   "since": 1794090536.6496754,
+   "wait": null,
+   "board_status": null,
+   "board_matches": true
+  },
+  {
+   "repo": "repo-b",
+   "number": 5,
+   "title": "Ship the quota tile",
+   "project": "proj-b",
+   "stage": "shipping",
+   "round": 1,
+   "blocked_by": [],
+   "pull": 77,
+   "since": 1794088336.6496754,
+   "wait": null,
+   "board_status": "In review",
+   "board_matches": true
+  },
+  {
+   "repo": "repo-b",
+   "number": 7,
+   "title": "Run the board sync",
+   "project": "proj-b",
+   "stage": "working",
+   "round": 1,
+   "blocked_by": [],
+   "pull": null,
+   "since": 1794091306.6496754,
+   "wait": null,
+   "board_status": null,
+   "board_matches": true
+  },
+  {
+   "repo": "repo-b",
+   "number": 12,
+   "title": "Follow the dashboard review",
+   "project": "proj-b",
+   "stage": "blocked",
+   "round": 0,
+   "blocked_by": ["repo-a#42"],
+   "pull": null,
+   "since": 1794090636.6496754,
+   "wait": null,
+   "board_status": null,
+   "board_matches": true
+  }
+ ],
+ "needs_you": {
+  "items": [
+  {
+    "kind": "decision",
+    "project": "proj-a",
+    "ref": "repo-a#38",
+    "title": "Choose a cache layout",
+    "why": "An Options block asks for a decision: 3 options, one recommended.",
+    "do": "Answer on the ticket.",
+    "since": null,
+    "link": "#/t/repo-a/38"
+  },
+  {
+    "kind": "agent-lost",
+    "project": "proj-a",
+    "ref": "repo-a#41",
+    "title": "Sync the board twice",
+    "why": "The process is gone and no exit was recorded.",
+    "do": "Resume it, or release the claim.",
+    "since": 1794090336.6496754,
+    "link": "#/a/agent-a9"
+  },
+  {
+    "kind": "agent-failed",
+    "project": "proj-a",
+    "ref": "repo-a#40",
+    "title": "Land the dashboard fix",
+    "why": "The worker exited with an error.",
+    "do": "Fix the cause and resume, or release the claim.",
+    "since": 1794091036.6496754,
+    "link": "#/a/agent-a8"
+  },
+  {
+    "kind": "stuck",
+    "project": "proj-a",
+    "ref": "repo-a#44",
+    "title": "Board says review, no pull open",
+    "why": "In 'queued' for 30 h; tickets usually leave 'queued' in under 24 h.",
+    "do": "Open the ticket's timeline for the cause.",
+    "since": 1793983336.6496754,
+    "link": "#/t/repo-a/44"
+  },
+  {
+    "kind": "ci-failed",
+    "project": "proj-b",
+    "ref": "repo-b#5",
+    "title": "Ship the quota tile",
+    "why": "Its checks failed and no agent is on the ticket.",
+    "do": "Fix the failing checks, then merge the pull request.",
+    "since": 1794088336.6496754,
+    "link": "#/t/repo-b/5"
+  },
+  {
+    "kind": "limit-blocked",
+    "project": "proj-a",
+    "ref": "repo-a#41",
+    "title": "Sync the board twice",
+    "why": "A limit said no: day cap reached (4 of 50 today), not started (the daily start cap).",
+    "do": "Free the limit or wait for the reset.",
+    "since": null,
+    "link": "#/limits"
+  },
+  {
+    "kind": "doctor",
+    "project": null,
+    "ref": "deps:example-tool",
+    "title": "deps:example-tool",
+    "why": "example-tool is not installed",
+    "do": "install example-tool, then run `korapy doctor` again",
+    "since": null,
+    "link": "#/limits"
+  }
+  ],
+  "verdict": {
+   "needs_you": 7,
+   "running": 2,
+   "waiting": 1,
+   "held": 1,
+   "sentence": "7 things need you (2 running, 1 waiting, 1 held)."
+  }
+ },
  "attention": {
   "state": "ready",
   "needs_decision": [],
@@ -236,6 +467,7 @@
     "fix": "install example-tool, then run `korapy doctor` again"
    }
   ],
+  "held_attention": [],
   "items": []
  },
  "peek": {
@@ -252,6 +484,25 @@
     }
    ],
    "truncated": false
+  }
+ },
+ "github": {
+  "buckets": {
+   "rest": {
+    "remaining": 1240,
+    "limit": 5000,
+    "resets_at": 1794094800.0
+   },
+   "graphql": {
+    "remaining": 4990,
+    "limit": 5000,
+    "resets_at": 1794094800.0
+   }
+  },
+  "read_at": 1794091336.6496754,
+  "pacing": {
+   "cooldown_remaining_s": 0.0,
+   "limited": false
   }
  },
  "plan": {
@@ -275,5 +526,102 @@
   ],
   "next_pass_in_s": 180,
   "starts_remaining": 46
+ },
+ "holds": {
+  "loop": {
+   "paused": false,
+   "frozen": false,
+   "reason": null,
+   "since": null
+  },
+  "tickets": [
+   {
+    "ref": "repo-a#43",
+    "project": "proj-a",
+    "by": null,
+    "since": null,
+    "reason": null
+   }
+  ],
+  "area_locks": [
+   {
+    "area": "ci",
+    "holder": "repo-b#7"
+   }
+  ]
+ },
+ "limits": {
+  "verdict": [
+   {
+    "tone": "warn",
+    "text": "2 tickets wait on a limit"
+   },
+   {
+    "tone": "warn",
+    "text": "1 reading too old to trust"
+   },
+   {
+    "tone": "held",
+    "text": "1 ticket held"
+   }
+  ],
+  "provider": {
+   "so_what": "New starts use provider-a. The tick marks the 90% line where a provider reads low.",
+   "low_pct": 90
+  },
+  "github": {
+   "so_what": "Pacing is normal."
+  },
+  "slots": {
+   "so_what": "Room for 4 more agents. The tick is the share the loop reserved for its agents."
+  },
+  "disk": {
+   "so_what": "The /state disk is 45% full."
+  }
+ },
+ "activity": {
+  "entries": [
+   {
+    "project": "proj-a",
+    "source": "journal",
+    "at": "2026-11-07T19:30:00-03:00",
+    "holder": "agent-a9",
+    "generation": 1,
+    "kind": "action",
+    "refs": [],
+    "text": "running the board sync"
+   },
+   {
+    "project": "proj-b",
+    "source": "journal",
+    "at": "2026-11-07T19:25:00-03:00",
+    "holder": "agent-b2",
+    "generation": 1,
+    "kind": "note",
+    "refs": ["repo-b#7"],
+    "text": "waiting on the review slot"
+   },
+   {
+    "project": "proj-a",
+    "source": "event",
+    "at": "2026-11-07T19:20:00-03:00",
+    "id": "e5f6a7b8",
+    "kind": "held-merge",
+    "ref": "repo-a#42",
+    "evidence": "waiting on checks",
+    "state": "9:abc123 checks-failing",
+    "first_seen": "2026-11-07T19:10:00-03:00",
+    "resolved_at": "2026-11-07T19:20:00-03:00"
+   }
+  ],
+  "shipped": [
+   {
+    "repo": "repo-a",
+    "number": 36,
+    "title": "Fix the board sync",
+    "merged_at": 1794089536.6496754,
+    "rounds": 2
+   }
+  ]
  }
 }

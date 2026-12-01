@@ -5,6 +5,7 @@ seam, ``FakePacer`` stands in for the shared bucket, and the store is a
 temporary file. No ``gh``, GraphQL, network, or real state dir.
 """
 
+import json
 import os
 import tempfile
 import unittest
@@ -357,7 +358,7 @@ class BoardWriteTest(unittest.TestCase):
         write_tracker(run).write(REPO, 7, "agent", "agent-1")
         self.assertEqual(len(mutations(run)), 1)
 
-    def test_rate_limit_text_maps_to_tracker_rate_limited(self):
+    def test_rate_limit_gives_up_naming_the_bound_when_the_reset_is_unreadable(self):
         run = BoardFakeRun()
         script_schema(run, *full_schema_fields())
         script_item(run, 7)
@@ -368,8 +369,68 @@ class BoardWriteTest(unittest.TestCase):
         adapter = boardmod.BoardTracker(config(), run, pacer=pacer, max_pages=5)
         with self.assertRaises(tracker.TrackerRateLimited) as caught:
             adapter.write(REPO, 7, "agent", "agent-1")
-        self.assertEqual(caught.exception.retry_after, 45.0)
-        self.assertEqual(len(pacer.cooldowns), 1)
+        # No rate_limit route on the fake: the reset cannot be read, so the
+        # write gives up naming the bound instead of stopping on the guess.
+        self.assertEqual(caught.exception.retry_after, 60.0)
+        self.assertIn("giving up after", str(caught.exception))
+        self.assertEqual(pacer.cooldowns, [])
+
+    def test_rate_limited_body_on_a_failed_run_retries(self):
+        run = BoardFakeRun()
+        script_schema(run, *full_schema_fields())
+        script_item(run, 7)
+        body = {"data": None, "errors": [{"type": "RATE_LIMITED", "message": "slow down"}]}
+        run.script(
+            WRITE_MARKER,
+            [
+                gh.GhError("other", "generic failure", output=json.dumps(body)),
+                {"updateProjectV2ItemFieldValue": {"projectV2Item": {"id": "PVTI-7"}}},
+            ],
+        )
+        run.add_rest(
+            "rate_limit",
+            {"resources": {"core": {"reset": 0}, "graphql": {"reset": 1000}}},
+        )
+        pacer = FakePacer()
+        boardmod.BoardTracker(config(), run, pacer=pacer, max_pages=5).write(
+            REPO, 7, "agent", "agent-1"
+        )
+        # The failure's body carries the rate limit, so the write waits
+        # out the reported reset and sends the same mutation again.
+        sent = mutations(run)
+        self.assertEqual(len(sent), 2)
+        self.assertEqual(sent[0], sent[1])
+        self.assertEqual(pacer.cooldowns, [])
+
+    def test_rate_limit_retries_the_mutation_after_the_reset(self):
+        run = BoardFakeRun()
+        script_schema(run, *full_schema_fields())
+        script_item(run, 7)
+        run.script(
+            WRITE_MARKER,
+            [
+                gh.GhError("unavailable", "API rate limit exceeded, retry after 45"),
+                {"updateProjectV2ItemFieldValue": {"projectV2Item": {"id": "PVTI-7"}}},
+            ],
+        )
+        run.add_rest(
+            "rate_limit",
+            {"resources": {"core": {"reset": 0}, "graphql": {"reset": 1000}}},
+        )
+        pacer = FakePacer()
+        boardmod.BoardTracker(config(), run, pacer=pacer, max_pages=5).write(
+            REPO, 7, "agent", "agent-1"
+        )
+        # The reset already passed, so the attempt and its retry ran at
+        # once, sending the same mutation twice: the retry converges.
+        sent = mutations(run)
+        self.assertEqual(len(sent), 2)
+        self.assertEqual(sent[0], sent[1])
+        self.assertEqual(
+            sent[0],
+            {"project": "PVT_1", "item": "PVTI_Issue-7", "field": "F_agent", "text": "agent-1"},
+        )
+        self.assertEqual(pacer.cooldowns, [])
 
     def test_rate_limited_error_payload_maps_to_tracker_rate_limited(self):
         run = BoardFakeRun()
@@ -453,7 +514,7 @@ class BoardStatusWriteTest(unittest.TestCase):
             write_tracker(run).write_option(REPO, 7, "")
         self.assertEqual(run.calls, [])
 
-    def test_rate_limit_select_maps_to_tracker_rate_limited(self):
+    def test_rate_limit_select_gives_up_naming_the_bound_when_unreadable(self):
         run = BoardFakeRun()
         script_status_schema(run)
         script_item(run, 7)
@@ -464,8 +525,9 @@ class BoardStatusWriteTest(unittest.TestCase):
         adapter = boardmod.BoardTracker(config(), run, pacer=pacer, max_pages=5)
         with self.assertRaises(tracker.TrackerRateLimited) as caught:
             adapter.write_option(REPO, 7, "opt-c")
-        self.assertEqual(caught.exception.retry_after, 45.0)
-        self.assertEqual(len(pacer.cooldowns), 1)
+        self.assertEqual(caught.exception.retry_after, 60.0)
+        self.assertIn("giving up after", str(caught.exception))
+        self.assertEqual(pacer.cooldowns, [])
 
 
 class FieldWriteTracker(FakeTracker):
@@ -608,7 +670,9 @@ class BoardMirrorTest(unittest.TestCase):
         result = mirror.push(store, adapter, operators=["alice"], now=T0)  # ty: ignore[invalid-argument-type]
         self.assertEqual(result.sent, 0)
         self.assertEqual(result.dirty, 1)
-        self.assertEqual(result.stopped, 45.0)
+        # No rate_limit route on the fake: the reset cannot be read, so the
+        # write gives up and the drain stops on the default floor.
+        self.assertEqual(result.stopped, 60.0)
         self.assertEqual(len(result.errors), 1)
         queued = {row.number: row for row in store.queued_writes()}
         self.assertEqual(set(queued), {7, 8})
