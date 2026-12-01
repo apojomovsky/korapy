@@ -21,7 +21,6 @@ is still 0: saturation is routine dispatch state, not an error.
 """
 
 import argparse
-import datetime
 import hashlib
 import io
 import json
@@ -32,7 +31,7 @@ import sqlite3
 import sys
 import time
 import unicodedata
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 
 from korapy import (
@@ -67,7 +66,8 @@ from korapy import (
 )
 from korapy import drivestate, repomaps, syncli
 from korapy import tracker as iface
-from korapy.eligibility import LinkedPull, StartRequest, TicketRow
+from korapy.eligibility import LinkedPull
+from korapy.ordering import GateInput, milestone_suffix, order, priority_rank
 
 OK, NO, RACE, UNREACHABLE, USAGE = 0, 1, 2, 3, 4
 
@@ -157,6 +157,24 @@ settings.register(
     check=_positive_calls,
 )
 
+#: Default cap on the REST calls one pass spends through its trackers:
+#: twelve passes an hour (the 5-minute period) may spend 3600 calls an
+#: hour between them, which is what refills between passes (60
+#: points a minute). A pass past its budget stops its loop reads early
+#: and leaves the rest for the next pass, while agent and forge-action
+#: calls keep spending the bucket's reserved share.
+DEFAULT_REST_MAX_CALLS = 300
+
+settings.register(
+    "drive.rest_max_calls",
+    int,
+    DEFAULT_REST_MAX_CALLS,
+    "max REST calls one pass spends through its trackers (loop reads "
+    "and writes; agent and forge-action calls draw the reserved share "
+    "instead; the rest carries to the next pass)",
+    check=_positive_calls,
+)
+
 settings.register(
     "drive.area_prefix",
     str,
@@ -195,12 +213,6 @@ settings.register(
 #: The only parser for it; the minter lands with the claims pass,
 #: reusing this prefix.
 MANAGED_PREFIX = "drive-"
-
-#: Required kinds first: resume and fix rounds for already-claimed
-#: tickets before new starts, so in-flight work is not starved by new
-#: tickets. Review waits its turn with the starts, and research with
-#: the starts too: it claims and launches exactly like one.
-KIND_GROUP = {"resume": 0, "fix": 0, "start": 1, "review": 1, "research": 1}
 
 
 def is_managed_agent(agent) -> bool:
@@ -242,17 +254,6 @@ def mint_agent(repo, number, *, host, now) -> str:
     return f"{MANAGED_PREFIX}{digest}-{int(number)}"
 
 
-def priority_rank(priority) -> int:
-    """The board priority's rank, higher first. Pure.
-
-    Follows the tracker's highest-first priority order; anything outside
-    it (including no priority) ranks zero and sorts last.
-    """
-    if priority in iface.PRIORITIES:
-        return len(iface.PRIORITIES) - iface.PRIORITIES.index(priority)
-    return 0
-
-
 def route_kind(kind, holder) -> str:
     """The effective kind for `kind` against the row's holder. Pure.
 
@@ -263,225 +264,6 @@ def route_kind(kind, holder) -> str:
     if not holder and kind in ("resume", "fix"):
         return "start"
     return kind
-
-
-@dataclass(frozen=True)
-class GateInput:
-    """One candidate entering the gate order: who wants it, and the row.
-
-    `request` is None for an open claimed row no project requested this
-    pass: withdrawn by this pass's eligibility, which the first gate
-    skips. `row` is None when the request names a ticket with no store
-    row, which the first gate also skips. `wait` is the board row's
-    `tracker_updated_at`, annotating the candidate with how long the
-    ticket has waited.
-    """
-
-    project: str
-    request: StartRequest | None
-    row: TicketRow | None
-    wait: float = 0.0
-
-
-#: The milestone sort component for a row without an open milestone:
-#: closed or missing milestones sort last, where priority decides.
-_MILESTONE_LAST: tuple = (2, "", ())
-
-#: A stored milestone due date counts as dated only in this shape: the
-#: full UTC timestamp the tracker sync writes. Anything else fails
-#: closed to dateless, so string compare always orders chronologically.
-_DUE_RE = re.compile(r"(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})Z")
-
-
-def _due_is_iso(due) -> bool:
-    """Whether a stored milestone due date is a real UTC timestamp. Pure.
-
-    The one check for the shape `row_milestone` normalizes on, shared
-    with the plan reasons that name a stored value failing it.
-    """
-    if not isinstance(due, str):
-        return False
-    match = _DUE_RE.fullmatch(due)
-    if match is None:
-        return False
-    year, month, day, hour, minute, second = map(int, match.groups())
-    try:
-        datetime.datetime(year, month, day, hour, minute, second)
-    except ValueError:
-        return False
-    return True
-
-
-def row_milestone(row) -> tuple[str | None, str | None, bool]:
-    """``(title, due_on, closed)`` for a policy row. Pure.
-
-    The one reader for the milestone the tracker carried on the row's
-    extra, shared by the milestone sort and the plan reasons. Only a
-    non-blank title counts, and only a full ISO UTC timestamp counts
-    as dated; a missing concept, odd data, an empty title, or a due
-    date outside that shape reads as no milestone (or no due date),
-    so ordering never raises.
-    """
-    extra = getattr(row, "extra", None)
-    if not isinstance(extra, dict):
-        return None, None, False
-    title = extra.get("milestone")
-    if not isinstance(title, str) or not title.strip():
-        return None, None, False
-    due = extra.get("milestone_due")
-    if not _due_is_iso(due):
-        due = None
-    return title, due, bool(extra.get("milestone_closed"))
-
-
-def _stored_due(row):
-    """The raw stored milestone due value, even when outside ISO shape. Pure.
-
-    A diagnostic for the plan reasons: `row_milestone` normalizes a
-    bad value to no due date for the sort, and the reason names the
-    stored value through here. Missing stays missing (``None``).
-    """
-    extra = getattr(row, "extra", None)
-    if not isinstance(extra, dict):
-        return None
-    return extra.get("milestone_due")
-
-
-def _natural_key(title: str) -> tuple:
-    """A version-aware sort key for a milestone title. Pure.
-
-    Digit runs compare numerically (``v2`` before ``v10``), the rest
-    case-insensitively, so version titles order lowest first and every
-    title still orders deterministically.
-    """
-    key = []
-    for part in re.split(r"(\d+)", title, flags=re.ASCII):
-        if part.isdigit():
-            try:
-                key.append((0, int(part)))
-                continue
-            except ValueError:
-                pass
-        key.append((1, part.lower()))
-    return tuple(key)
-
-
-def milestone_sort_key(row) -> tuple:
-    """The milestone-first component for a policy row: lower orders earlier. Pure.
-
-    Open milestones with a due date come first (earliest due date,
-    ties by version title), then open milestones without one (lowest
-    version title), then closed or missing milestones last (priority
-    decides among them). `row_milestone` admits only full ISO UTC
-    timestamps as dated, so the string compare orders chronologically;
-    only a non-blank title counts, and odd data reads as no milestone,
-    so ordering never raises.
-    """
-    title, due, closed = row_milestone(row)
-    if title is None or closed:
-        return _MILESTONE_LAST
-    if due is None:
-        return (1, "", _natural_key(title))
-    return (0, due, _natural_key(title))
-
-
-def _section3_key(item, before=(), after=()) -> tuple:
-    """The shared section 3 key, with `before` and `after` slotted in. Pure.
-
-    The one composition behind both orders: the required-kind group,
-    then `before` (the milestone component for the milestone-first
-    re-sort), then the priority rank and the wait, then `after` (the
-    project for today's order), then the repo and number for
-    determinism. Withdrawn rows (no request) sort after every
-    requested kind; missing rows sort with unknown priority and zero
-    wait.
-    """
-    return (
-        KIND_GROUP.get(item.request.kind, 2) if item.request is not None else 2,
-        *before,
-        -priority_rank(item.row.priority if item.row is not None else ""),
-        item.wait,
-        *after,
-        item.request.repo
-        if item.request is not None
-        else (item.row.repo if item.row is not None else ""),
-        item.request.number
-        if item.request is not None
-        else (item.row.number if item.row is not None else 0),
-    )
-
-
-def _today_key(item) -> tuple:
-    """Today's section 3 key for one candidate. Pure.
-
-    The project, not the milestone, follows the wait, so other
-    projects keep today's order byte-for-byte.
-    """
-    return _section3_key(item, after=(item.project,))
-
-
-def _milestone_key(item) -> tuple:
-    """The milestone-first key for one opted-in candidate. Pure.
-
-    Required kinds still group first; then the milestone component
-    (earliest due date, then version title, unmilestoned and
-    closed-milestone last), then the priority rank, the wait, and the
-    repo and number for determinism. The project is constant inside
-    one project's re-sort, so it stays out of the key.
-    """
-    return _section3_key(
-        item,
-        before=(milestone_sort_key(item.row) if item.row is not None else _MILESTONE_LAST,),
-    )
-
-
-def _milestone_suffix(row) -> str:
-    """The plan-reason tail naming the row's milestone. Pure.
-
-    The one computation for the milestone reason suffix, shared by
-    the gated verdicts and the host-full shortcut: `; milestone none`
-    for unmilestoned rows, `; milestone <title>` (with ` (closed)`
-    for a closed milestone), and a bad-due note when the stored due
-    date is outside ISO shape.
-    """
-    title, _, closed = row_milestone(row)
-    if title is None:
-        return "; milestone none"
-    suffix = f"; milestone {title}"
-    if closed:
-        suffix += " (closed)"
-    raw_due = _stored_due(row)
-    if raw_due is not None and raw_due != "" and not _due_is_iso(raw_due):
-        suffix += f" (bad due {raw_due})"
-    return suffix
-
-
-def order(entries: Sequence[GateInput], *, milestone_first=frozenset()) -> list[GateInput]:
-    """The candidates in section 3 order. Pure.
-
-    Required kinds first, then board priority higher first, then longest
-    wait oldest first, then the project, repo and number for
-    determinism. Withdrawn rows (no request) sort after every requested
-    kind; missing rows sort with unknown priority and zero wait.
-    `milestone_first` names the projects whose candidates instead
-    order by milestone first (earliest due date, then version title,
-    unmilestoned and closed-milestone last) ahead of the priority rank,
-    but only among that project's own candidates: each opted-in
-    project's entries re-sort by the milestone key into the slots
-    today's order gives them, and every other candidate stays exactly
-    where today puts it. With the setting off the order is byte-identical
-    to the plain call.
-    """
-    opted = set(milestone_first or ())
-    ranked = sorted(entries, key=_today_key)
-    staged = {}
-    for project in opted:
-        group = [item for item in ranked if item.project == project]
-        if group:
-            staged[project] = iter(sorted(group, key=_milestone_key))
-    if not staged:
-        return ranked
-    return [next(staged[item.project]) if item.project in staged else item for item in ranked]
 
 
 @dataclass(frozen=True)
@@ -1509,9 +1291,9 @@ def needs_reprompt(holder, newest, reviews, key, reprompted) -> bool:
 
 
 #: The empty resume mark inside one reviewer session leaf. A file
-#: directly under the ticket root is refused: `paths._legacy_session`
-#: reads any direct child file as a legacy generation-0 session, so
-#: the mark lives inside the reviewer leaf, where neither half of
+#: directly under the ticket root is refused: `prompts` reads any
+#: direct child file as a legacy generation-0 session, so the mark
+#: lives inside the reviewer leaf, where neither half of
 #: `ticket_sessions` nor `latest_record` ever sees it.
 REPROMPT_MARK = ".reprompted"
 
@@ -2246,6 +2028,37 @@ def render(rows, *, label, plan=True, pulls_calls=0, pulls_limited=False):
     return "\n".join(lines) + "\n"
 
 
+def render_json(rows, *, label, pulls_calls=0, pulls_limited=False):
+    """The candidate table as a JSON document, same rows as `render`.
+
+    One object per row in table order, plus the pulls accounting the
+    summary line carries, so a coordinator parses one shape instead
+    of the table text. Pure.
+    """
+    return (
+        json.dumps(
+            {
+                "label": label,
+                "candidates": [
+                    {
+                        "project": row.project,
+                        "repo": row.repo,
+                        "number": row.number,
+                        "kind": row.kind,
+                        "verdict": row.verdict,
+                        "reason": row.reason,
+                    }
+                    for row in rows
+                ],
+                "pulls_calls": pulls_calls,
+                "pulls_limited": pulls_limited,
+            },
+            sort_keys=True,
+        )
+        + "\n"
+    )
+
+
 def _read_inputs(
     store,
     out,
@@ -2746,7 +2559,7 @@ def _gate_all(
     for candidate in order(candidates, milestone_first=milestone_projects):
         suffix = ""
         if candidate.project in milestone_projects and candidate.row is not None:
-            suffix = _milestone_suffix(candidate.row)
+            suffix = milestone_suffix(candidate.row)
         if candidate.request is not None and candidate.row is not None:
             holder_now = candidate.row.agent if candidate.row is not None else ""
             effective_kind = route_kind(candidate.request.kind, holder_now)
@@ -2808,7 +2621,7 @@ def _gate_all(
     )
 
 
-def _pass(
+def plan_rows(
     store,
     out,
     err,
@@ -2831,36 +2644,15 @@ def _pass(
     repo_map=None,
     review_reader=None,
     driven,
-) -> int:
-    """One read-only pass: join eligibility to store rows, gate, print.
+):
+    """The read-only plan's candidate table, without printing it.
 
-    Nothing is synced, claimed, enqueued, started, mirrored or journaled.
-    A project whose policy or quota settings fail is skipped with one
-    error line; the pass still gates every other project and exits 4.
-    `agent_states`, `agent_tickets`, `finished_for` and `agent_roles`
-    feed the reviewer and fix-round readiness exactly like the claiming
-    pass, so the plan shows the verdicts the real pass would print;
-    all are reads only. `live_units` filters the finished-reviewer
-    simulation the same way the claiming pass filters its release, so
-    a live unit's row gates as still claimed here too; without it every
-    finished reviewer row simulates as released. The production CLI
-    supplies the host units. `repo_map` is the pass's one
-    per-project short-to-tracker map, threaded to the admission live set.
-    `review_reader` feeds the gate's fix-round threshold from the
-    session dirs (reads only, like the registry); with none the
-    threshold sees no records, exactly as before. Only rows in a
-    repository the pass drives are read, so a foreign row never
-    reaches the lookup and prints no error line. Both passes also
-    log each unheld finished reviewer (outcome `ok`) with no record
-    once, naming the ticket and the reviewer, before the table, so a
-    kept claim never logs a line the gate did not skip on. The plan
-    never lists pull requests: every row reads empty pulls and the
-    summary counts zero pulls calls, so a dry run contacts no tracker.
-    `driven` ({project name: tracker repos it drives}, through the one
-    `driven_repos` resolver; required, and an empty mapping drives
-    nothing) keeps each project on its own repositories, and each
-    project with a dropped row prints how many foreign rows it
-    ignored.
+    The same join and gate `_pass` prints: `(table, problems,
+    pulls_calls, pulls_limited, None)`, or `(None, [], 0, False,
+    fatal)` when the pass cannot proceed. `out` carries the
+    missing-record log lines callers discard or keep; the table
+    itself is returned, so `korapy why` can pick one ticket's row
+    while the pass prints the whole table.
     """
     ctx, fatal = _read_inputs(
         store,
@@ -2878,7 +2670,7 @@ def _pass(
         repo_map=repo_map,
     )
     if fatal is not None:
-        return fatal
+        return None, [], 0, False, fatal
     (
         items,
         registered,
@@ -2912,7 +2704,7 @@ def _pass(
         review_by_key = board_review_keys(store, items)
     except (board.StoreError, sqlite3.Error) as problem:
         print(f"korapy drive: cannot read Status records: {problem}", file=err)
-        return USAGE
+        return None, [], 0, False, USAGE
     gated_rows, problems, _, pulls_calls, pulls_limited, _, _ = _gate_all(
         items,
         registered,
@@ -2946,7 +2738,95 @@ def _pass(
         )
         for gated in gated_rows
     ]
-    out.write(render(table, label=label, pulls_calls=pulls_calls, pulls_limited=pulls_limited))
+    return table, problems, pulls_calls, pulls_limited, None
+
+
+def _pass(
+    store,
+    out,
+    err,
+    *,
+    label,
+    now,
+    projects_fn,
+    live,
+    limits,
+    quotas,
+    ledger,
+    read_labels,
+    hold_label,
+    pool,
+    agent_states=None,
+    finished_for=None,
+    agent_roles=None,
+    agent_tickets=None,
+    live_units=None,
+    repo_map=None,
+    review_reader=None,
+    driven,
+    as_json=False,
+) -> int:
+    """One read-only pass: join eligibility to store rows, gate, print.
+
+    Nothing is synced, claimed, enqueued, started, mirrored or journaled.
+    A project whose policy or quota settings fail is skipped with one
+    error line; the pass still gates every other project and exits 4.
+    `agent_states`, `agent_tickets`, `finished_for` and `agent_roles`
+    feed the reviewer and fix-round readiness exactly like the claiming
+    pass, so the plan shows the verdicts the real pass would print;
+    all are reads only. `live_units` filters the finished-reviewer
+    simulation the same way the claiming pass filters its release, so
+    a live unit's row gates as still claimed here too; without it every
+    finished reviewer row simulates as released. The production CLI
+    supplies the host units. `repo_map` is the pass's one
+    per-project short-to-tracker map, threaded to the admission live set.
+    `review_reader` feeds the gate's fix-round threshold from the
+    session dirs (reads only, like the registry); with none the
+    threshold sees no records, exactly as before. Only rows in a
+    repository the pass drives are read, so a foreign row never
+    reaches the lookup and prints no error line. Both passes also
+    log each unheld finished reviewer (outcome `ok`) with no record
+    once, naming the ticket and the reviewer, before the table, so a
+    kept claim never logs a line the gate did not skip on. The plan
+    never lists pull requests: every row reads empty pulls and the
+    summary counts zero pulls calls, so a dry run contacts no tracker.
+    `driven` ({project name: tracker repos it drives}, through the one
+    `driven_repos` resolver; required, and an empty mapping drives
+    nothing) keeps each project on its own repositories, and each
+    project with a dropped row prints how many foreign rows it
+    ignored. `as_json` prints the JSON document instead of the table.
+    """
+    table, problems, pulls_calls, pulls_limited, fatal = plan_rows(
+        store,
+        out,
+        err,
+        label=label,
+        now=now,
+        projects_fn=projects_fn,
+        live=live,
+        limits=limits,
+        quotas=quotas,
+        ledger=ledger,
+        read_labels=read_labels,
+        hold_label=hold_label,
+        pool=pool,
+        agent_states=agent_states,
+        finished_for=finished_for,
+        agent_roles=agent_roles,
+        agent_tickets=agent_tickets,
+        live_units=live_units,
+        repo_map=repo_map,
+        review_reader=review_reader,
+        driven=driven,
+    )
+    if fatal is not None:
+        return fatal
+    if as_json:
+        out.write(
+            render_json(table, label=label, pulls_calls=pulls_calls, pulls_limited=pulls_limited)
+        )
+    else:
+        out.write(render(table, label=label, pulls_calls=pulls_calls, pulls_limited=pulls_limited))
     for problem in problems:
         print(problem, file=err)
     return USAGE if problems else OK
@@ -2993,26 +2873,131 @@ def production_operators(registered, git, *, resolved=None):
     return mapping, None
 
 
-def sync_all(store, tracker_factory, *, operators, now, pulls_max_calls=None):
+def production_plan_inputs(*, now, git=None):
+    """The read-only plan's host inputs, shared by `drive --plan` and `why`.
+
+    `(inputs, note, None)` on success, `(None, None, message)` when the
+    pass cannot proceed. `inputs` carries `registered`, `resolved`,
+    `repo_map`, `agent_states`, `agent_tickets`, `finished_for`,
+    `agent_roles`, `review_reader`, `live_units` and `driven`: the same
+    assembly the plan branch ran inline, so the table and the
+    per-ticket answer gate the same rows. `note` names a degraded
+    live-units read the caller reports without failing (the plan
+    treats finished rows as released); `git` is the local git seam
+    (None reads the host default). Reads only: no sync, no lock, no
+    tracker contact.
+    """
+    run = syncli._git if git is None else git
+    try:
+        registered = projects.load_all()
+    except projects.ProjectsError as problem:
+        return None, None, str(problem)
+    resolved = {}
+    for project in registered:
+        try:
+            names = settings.repo_names(project.root)
+        except settings.SettingsError as err:
+            return None, None, str(err)
+        entries, problem = syncli.repo_operators(project.root, names, run)
+        if problem is not None:
+            return None, None, problem
+        resolved[project.root] = entries
+    _, problem = production_operators(registered, run, resolved=resolved)
+    if problem is not None:
+        return None, None, problem
+    try:
+        repo_map = production_repo_maps(registered, resolved=resolved)
+        agent_states, _, agent_tickets = production_stuck_inputs(
+            registered, now=now, mapping=repo_map
+        )
+        finished_for = production_finished_for(registered, now=now, mapping=repo_map)
+        agent_roles = production_agent_roles(now=now)
+        review_reader = production_review_reader(registered, git=run, mapping=repo_map)
+        driven = {project.name: driven_repos(project, resolved=resolved) for project in registered}
+    except settings.SettingsError as problem:
+        return None, None, str(problem)
+    try:
+        _, live_units, _ = production_orphan_inputs(registered, now=now, mapping=repo_map)
+    except settings.SettingsError as problem:
+        return None, None, str(problem)
+    except units.Unreachable as problem:
+        return (
+            {
+                "registered": registered,
+                "resolved": resolved,
+                "repo_map": repo_map,
+                "agent_states": agent_states,
+                "agent_tickets": agent_tickets,
+                "finished_for": finished_for,
+                "agent_roles": agent_roles,
+                "review_reader": review_reader,
+                "live_units": frozenset(),
+                "driven": driven,
+            },
+            f"cannot read live units, plan treats finished rows as released ({problem})",
+            None,
+        )
+    return (
+        {
+            "registered": registered,
+            "resolved": resolved,
+            "repo_map": repo_map,
+            "agent_states": agent_states,
+            "agent_tickets": agent_tickets,
+            "finished_for": finished_for,
+            "agent_roles": agent_roles,
+            "review_reader": review_reader,
+            "live_units": live_units,
+            "driven": driven,
+        },
+        None,
+        None,
+    )
+
+
+def sync_all(
+    store,
+    tracker_factory,
+    *,
+    operators,
+    now,
+    pulls_max_calls=None,
+    audit_per_pass=None,
+    rest_budget=None,
+):
     """Sync every repo with cached rows, each through its own tracker.
 
     ``tracker_factory`` maps a tracker repo to its tracker (labels or
     board, built by the one factory); board repos run the feed step then
     the board step, and a complete board poll also adopts the tracker's
     missing issues onto the board through the same reader, while every
-    poll also syncs the Status column from the derived state. Linked
-    pulls for the Status step resolve once per repo through each
+    poll also syncs the Status column from the derived state. After a
+    clean feed step every repo also runs the rolling audit over the
+    least-recently-verified rows, so an item the offset-paged feed
+    skipped heals without a manual audit run. Linked pulls
+    for the Status step resolve once per repo through each
     reader's ``pulls_index`` seam, capped by ``pulls_max_calls`` (None
     reads the ``drive.pulls_max_calls`` host setting, the same budget
-    the gate's linked-pull map spends). Returns
+    the gate's linked-pull map spends); ``audit_per_pass`` caps the
+    rolling audit's re-reads per repo (None reads the
+    ``sync.audit_per_pass`` host setting, 0 or less disables the
+    audit). ``rest_budget`` (None spends uncapped) stops the walk
+    between repos once the pass spent its ``drive.rest_max_calls``
+    budget: skipped repos keep their rows and their cursors, so the
+    rest carries to the next pass. Returns
     (seen, errors, store_errors, refused, adopt_errors, status_errors,
-    adopted, written): the rows applied, one line per tracker/outage
+    adopted, written, audit_errors): the rows the feed and board steps
+    applied (audit re-reads never count, so an idle pass over a seeded
+    store still reads as nothing synced), one line per tracker/outage
     failure, one line per corrupt stored row, one line per refused read
     (a validation rejection the tracker answered, toward exit 1, never
     3), one line per failed board add and one per failed Status write
     (both retried next pass, never counted toward an exit), the
-    ``repo#N`` names the adopt step added, and the ``repo#N`` names the
-    Status step set. A failed repo keeps its rows and its cursor (that
+    ``repo#N`` names the adopt step added, the ``repo#N`` names the
+    Status step set, and the rolling audit's failure lines (tracker,
+    store and refused kinds alike, printed but never counted toward an
+    exit, like adopt and status errors). A failed repo keeps its rows
+    and its cursor (that
     is `sync_repo`'s contract) and the pass moves on to the next repo;
     a repo the factory does not know is an error line, never a silent
     skip. With no factory there is nothing to sync from: no rows move
@@ -3028,7 +3013,7 @@ def sync_all(store, tracker_factory, *, operators, now, pulls_max_calls=None):
     read setup aborts earlier with exit 4 on a corrupt row anyway.
     """
     if tracker_factory is None:
-        return 0, [], [], [], [], [], (), ()
+        return 0, [], [], [], [], [], (), (), ()
     seen = 0
     errors = []
     store_errors = []
@@ -3037,11 +3022,16 @@ def sync_all(store, tracker_factory, *, operators, now, pulls_max_calls=None):
     status_errors: list = []
     adopted: list = []
     written: list = []
+    audit_errors: list = []
     try:
         repos = store.repos()
     except (board.StoreError, sqlite3.Error) as err:
-        return 0, [], [f"store repo listing unreadable: {err}"], [], [], [], (), ()
+        return 0, [], [f"store repo listing unreadable: {err}"], [], [], [], (), (), ()
+    if audit_per_pass is None:
+        audit_per_pass = sync.rolling_audit_limit()
     for repo in sorted(repos):
+        if rest_budget is not None and rest_budget.exhausted:
+            break
         try:
             tracker = tracker_factory(repo)
         except KeyError:
@@ -3065,6 +3055,18 @@ def sync_all(store, tracker_factory, *, operators, now, pulls_max_calls=None):
         errors.extend(result.errors)
         refused.extend(result.refused)
         store_errors.extend(result.store_errors)
+        if not result.errors and not result.refused and not result.store_errors:
+            rolling = sync.audit_repo(
+                store,
+                tracker,
+                repo,
+                operators=ops,
+                now=now,
+                limit=audit_per_pass,
+            )
+            audit_errors.extend(rolling.errors)
+            audit_errors.extend(rolling.refused)
+            audit_errors.extend(rolling.store_errors)
         if not trackers.is_board_tracker(tracker):
             continue
         try:
@@ -3102,6 +3104,7 @@ def sync_all(store, tracker_factory, *, operators, now, pulls_max_calls=None):
         status_errors,
         tuple(adopted),
         tuple(written),
+        tuple(audit_errors),
     )
 
 
@@ -3500,7 +3503,7 @@ def save_restarts(path, budgets):
     """Persist the budget stamps, atomically. Raises OSError."""
     parent = os.path.dirname(path)
     if parent:
-        os.makedirs(parent, exist_ok=True)
+        paths.ensure_dir(parent)
     paths.atomic_write_text(path, json.dumps(budgets, sort_keys=True))
 
 
@@ -6109,6 +6112,7 @@ def _launching_pass(
     review_reader=None,
     index_for=None,
     pulls_max_calls=None,
+    rest_budget=None,
     driven,
     quota_refresh_after_s=None,
     quota_load_reader=None,
@@ -6181,6 +6185,7 @@ def _launching_pass(
             review_reader=review_reader,
             index_for=index_for,
             pulls_max_calls=pulls_max_calls,
+            rest_budget=rest_budget,
             driven=driven,
             quota_refresh_after_s=quota_refresh_after_s,
             quota_load_reader=quota_load_reader,
@@ -6263,6 +6268,7 @@ def _launching_pass_body(
     review_reader=None,
     index_for=None,
     pulls_max_calls=None,
+    rest_budget=None,
     driven,
     quota_refresh_after_s=None,
     quota_load_reader=None,
@@ -6344,7 +6350,11 @@ def _launching_pass_body(
     `pulls_max_calls` (None reads the `drive.pulls_max_calls` host
     setting) caps the listing calls. A capped pass prints "pulls
     lookup limited" and refuses the unchecked starts; the summary line
-    counts the listing calls. `merge_run` (None merges nothing) feeds
+    counts the listing calls. `rest_budget` (None spends uncapped and
+    prints nothing) caps the pass's REST calls through its trackers;
+    the pass prints its spend, and a pass past its budget stops its
+    loop reads early while the rest carries to the next pass.
+    `merge_run` (None merges nothing) feeds
     the auto-merge step: after the mirror drain, the pass attempts at
     most one merge for the first candidate the gate's rows already
     name (an open row with exactly one open linked pull and an
@@ -6376,6 +6386,18 @@ def _launching_pass_body(
             journal.append(entry)
 
     def finish(code, started=0, skipped=None):
+        if rest_budget is not None:
+            print(
+                f"korapy drive: REST spend {rest_budget.spent} call(s) "
+                f"(cap {rest_budget.max_calls})",
+                file=err,
+            )
+            if rest_budget.exhausted:
+                print(
+                    "korapy drive: rest budget spent, stopping early; "
+                    "the rest carries to the next pass",
+                    file=err,
+                )
         if journal is not None:
             journal.append(
                 _pass_end_entry(
@@ -6443,8 +6465,14 @@ def _launching_pass_body(
             sync_status_errors,
             sync_adopted,
             sync_written,
+            sync_audit_errors,
         ) = sync_all(
-            store, tracker_factory, operators=operators, now=now, pulls_max_calls=pulls_max_calls
+            store,
+            tracker_factory,
+            operators=operators,
+            now=now,
+            pulls_max_calls=pulls_max_calls,
+            rest_budget=rest_budget,
         )
     except board.StoreError as problem:
         print(f"korapy drive: {problem}", file=err)
@@ -6453,7 +6481,12 @@ def _launching_pass_body(
         print(f"korapy drive: cannot read the store: {problem}", file=err)
         return finish(USAGE)
     for line in (
-        sync_errors + sync_store_errors + sync_refused + sync_adopt_errors + sync_status_errors
+        sync_errors
+        + sync_store_errors
+        + sync_refused
+        + sync_adopt_errors
+        + sync_status_errors
+        + list(sync_audit_errors)
     ):
         print(f"korapy drive: {line}", file=err)
     try:
@@ -6948,6 +6981,7 @@ def run_pass(
     review_reader=None,
     index_for=None,
     pulls_max_calls=None,
+    rest_budget=None,
     driven,
     quota_refresh_after_s=None,
     quota_load_reader=None,
@@ -6960,6 +6994,7 @@ def run_pass(
     comments_for=None,
     record_event=None,
     clock=None,
+    as_json=False,
 ) -> int:
     """One pass: gate and print, or sync, claim, launch, merge, mirror and print.
 
@@ -7028,7 +7063,11 @@ def run_pass(
     so a dry run contacts no tracker. `pulls_max_calls` caps the
     listing calls (None reads the `drive.pulls_max_calls` host
     setting); a capped pass prints "pulls lookup limited" and refuses
-    the unchecked starts. `comments_for` reads one finished research
+    the unchecked starts. `rest_budget` (None spends uncapped and
+    prints nothing) caps the pass's REST calls through its trackers;
+    the pass prints its spend, and a pass past its budget stops its
+    loop reads early while the rest carries to the next pass.
+    `comments_for` reads one finished research
     ticket's comment bodies for the research finish (None settles no
     research row); `record_event` reports each answered finding as
     `(project, repo, number, findings)` for the dashboard attention.
@@ -7065,7 +7104,9 @@ def run_pass(
     tracker repos it drives}, through the one `driven_repos`
     resolver; required, and an empty mapping drives nothing) keeps
     candidate selection, the claim path and the stuck sweep on each
-    project's own repositories; production always passes it. Returns
+    project's own repositories; production always passes it.
+    `as_json` prints the plan as the `render_json` document instead of
+    the table (plan only; the claiming pass ignores it). Returns
     the exit code.
     """
     moment = time.time() if now is None else now
@@ -7114,6 +7155,7 @@ def run_pass(
             repo_map=repo_map,
             review_reader=review_reader,
             driven=driven,
+            as_json=as_json,
             **args,
         )
     try:
@@ -7148,6 +7190,7 @@ def run_pass(
                 review_reader=review_reader,
                 index_for=index_for,
                 pulls_max_calls=pulls_max_calls,
+                rest_budget=rest_budget,
                 driven=driven,
                 quota_refresh_after_s=quota_refresh_after_s,
                 quota_load_reader=quota_load_reader,

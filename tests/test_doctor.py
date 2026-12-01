@@ -408,6 +408,109 @@ class StateDirs(unittest.TestCase):
         with mock.patch.object(doctor.os, "unlink", side_effect=FileNotFoundError("gone")):
             self.assertIsNone(doctor.check_state_dirs(env_map))
 
+    def test_new_state_and_config_dirs_are_owner_only(self):
+        import stat
+
+        root = tempfile.mkdtemp(prefix="korapy-doctor-")
+        env_map = {
+            "KORAPY_STATE": os.path.join(root, "state"),
+            "KORAPY_CONFIG": os.path.join(root, "config"),
+        }
+        self.assertIsNone(doctor.check_state_dirs(env_map))
+        for base in (env_map["KORAPY_STATE"], env_map["KORAPY_CONFIG"]):
+            mode = stat.S_IMODE(os.stat(base).st_mode)
+            self.assertEqual(oct(mode), oct(0o700), base)
+
+    def test_a_group_writable_state_dir_fails(self):
+        root = tempfile.mkdtemp(prefix="korapy-doctor-")
+        state = os.path.join(root, "state")
+        config = os.path.join(root, "config")
+        os.makedirs(state)
+        os.makedirs(config)
+        os.chmod(state, 0o775)
+        os.chmod(config, 0o700)
+        error = doctor.check_state_dirs({"KORAPY_STATE": state, "KORAPY_CONFIG": config})
+        self.assertIsNotNone(error)
+        self.assertIn(state, error or "")
+
+    def test_an_owner_only_state_dir_passes(self):
+        root = tempfile.mkdtemp(prefix="korapy-doctor-")
+        state = os.path.join(root, "state")
+        config = os.path.join(root, "config")
+        os.makedirs(state)
+        os.makedirs(config)
+        os.chmod(state, 0o700)
+        os.chmod(config, 0o700)
+        self.assertIsNone(doctor.check_state_dirs({"KORAPY_STATE": state, "KORAPY_CONFIG": config}))
+
+    def test_a_group_writable_shim_fails(self):
+        root = tempfile.mkdtemp(prefix="korapy-doctor-")
+        state = os.path.join(root, "state")
+        config = os.path.join(root, "config")
+        os.makedirs(os.path.join(state, "dispatch"))
+        shim = os.path.join(state, "dispatch", "gh")
+        with open(shim, "w", encoding="utf-8") as handle:
+            handle.write("#!/bin/sh\n")
+        os.chmod(state, 0o700)
+        os.chmod(os.path.join(state, "dispatch"), 0o700)
+        os.chmod(config, 0o700) if os.path.exists(config) else None
+        os.makedirs(config, exist_ok=True)
+        os.chmod(config, 0o700)
+        os.chmod(shim, 0o664)
+        error = doctor.check_state_dirs({"KORAPY_STATE": state, "KORAPY_CONFIG": config})
+        self.assertIsNotNone(error)
+        self.assertIn("gh", error or "")
+
+    def test_a_broken_policy_registry_fails_instead_of_passing(self):
+        root = tempfile.mkdtemp(prefix="korapy-doctor-")
+        state = os.path.join(root, "state")
+        config = os.path.join(root, "config")
+        os.makedirs(state)
+        os.makedirs(config)
+        os.chmod(state, 0o700)
+        os.chmod(config, 0o700)
+        env_map = {"KORAPY_STATE": state, "KORAPY_CONFIG": config}
+        with mock.patch.object(
+            doctor.projects, "policy_sources", side_effect=RuntimeError("corrupt")
+        ):
+            error = doctor.check_state_dirs(env_map)
+        self.assertIsNotNone(error)
+        self.assertIn("policy", error or "")
+
+    def test_a_group_writable_policy_file_fails(self):
+        root = tempfile.mkdtemp(prefix="korapy-doctor-")
+        state = os.path.join(root, "state")
+        config = os.path.join(root, "config")
+        os.makedirs(state)
+        os.makedirs(config)
+        os.chmod(state, 0o700)
+        os.chmod(config, 0o700)
+        policy = os.path.join(root, "policy.py")
+        with open(policy, "w", encoding="utf-8") as handle:
+            handle.write("POLICY = True\n")
+        os.chmod(policy, 0o664)
+        env_map = {"KORAPY_STATE": state, "KORAPY_CONFIG": config}
+        with mock.patch.object(
+            doctor.projects,
+            "policy_sources",
+            return_value=[("blue", "policy:eligible", policy)],
+        ):
+            error = doctor.check_state_dirs(env_map)
+        self.assertIsNotNone(error)
+        self.assertIn(policy, error or "")
+
+    def test_a_group_writable_config_dir_fails(self):
+        root = tempfile.mkdtemp(prefix="korapy-doctor-")
+        state = os.path.join(root, "state")
+        config = os.path.join(root, "config")
+        os.makedirs(state)
+        os.makedirs(config)
+        os.chmod(state, 0o700)
+        os.chmod(config, 0o775)
+        error = doctor.check_state_dirs({"KORAPY_STATE": state, "KORAPY_CONFIG": config})
+        self.assertIsNotNone(error)
+        self.assertIn(config, error or "")
+
     def test_probe_names_carry_the_pid(self):
         seen = []
         real = doctor.paths.atomic_write_text
@@ -425,6 +528,15 @@ class StateDirs(unittest.TestCase):
             self.assertIsNone(doctor.check_state_dirs(env_map))
         self.assertTrue(seen)
         self.assertTrue(all(str(os.getpid()) in path for path in seen))
+
+    def test_a_failed_umask_is_a_usage_error(self):
+        err = io.StringIO()
+        with (
+            mock.patch.object(cli.os, "umask", side_effect=OSError("denied")),
+            redirect_stderr(err),
+        ):
+            self.assertEqual(cli.main(["doctor"]), 4)
+        self.assertIn("umask", err.getvalue())
 
 
 class SettingsResolution(unittest.TestCase):
@@ -1326,6 +1438,119 @@ class TransportRow(unittest.TestCase):
         rows = {check.name: check for check in checks}
         self.assertEqual(rows["github-transport"].status, "ok")
         self.assertIn("gh subprocess", rows["github-transport"].detail)
+
+
+NOW = 1_800_000_000.0
+MAX_AGE_S = 14 * 86400
+
+
+def open_temp_store(directory):
+    from korapy import board as store
+
+    return store.open_store(os.path.join(directory, "board.sqlite"))
+
+
+def store_with(directory, *specs):
+    """A temp store holding open rows: specs are (number, labels, priority, age_s[, extra])."""
+    from korapy import board as store
+
+    handle = open_temp_store(directory)
+    try:
+        for spec in specs:
+            number, labels, priority, age_s = spec[:4]
+            extra = spec[4] if len(spec) > 4 else {}
+            handle.upsert_item(
+                store.Item(
+                    repo="app",
+                    number=number,
+                    author="op",
+                    state="open",
+                    labels=list(labels),
+                    priority=priority,
+                    tracker_updated_at=NOW - age_s,
+                    extra=dict(extra),
+                ),
+                operators=["op"],
+                now=NOW,
+            )
+    finally:
+        handle.close()
+
+
+def held_env(directory, **overrides):
+    fields = {
+        "held_label": "hold",
+        "held_max_age_s": MAX_AGE_S,
+        "board_open_store": lambda: open_temp_store(directory),
+    }
+    fields.update(overrides)
+    return env(**fields)
+
+
+def held_row(checks):
+    return next(check for check in checks if check.name == "held-tickets")
+
+
+class HeldTickets(unittest.TestCase):
+    def test_no_reading_means_no_row(self):
+        self.assertNotIn("held-tickets", names(doctor.run_checks(env())))
+
+    def test_held_high_priority_and_long_held_tickets_warn(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-held-") as directory:
+            store_with(
+                directory,
+                (7, ["hold", "priority:high"], "high", 100),
+                (8, ["hold"], "low", 21 * 86400),
+            )
+            checks = doctor.run_checks(held_env(directory), now=NOW)
+        row = held_row(checks)
+        self.assertEqual(row.status, "warn")
+        self.assertIn("app#7", row.detail)
+        self.assertIn("app#8", row.detail)
+        self.assertEqual(doctor.exit_code(checks), 0)
+
+    def test_quiet_store_reads_ok(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-held-") as directory:
+            store_with(
+                directory,
+                (7, ["hold"], "low", 100),
+                (8, [], "high", 100),
+            )
+            checks = doctor.run_checks(held_env(directory), now=NOW)
+        row = held_row(checks)
+        self.assertEqual(row.status, "ok")
+        self.assertEqual(doctor.exit_code(checks), 0)
+
+    def test_board_rank_only_high_priority_warns(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-held-") as directory:
+            store_with(directory, (9, ["hold"], "", 100, {"priority": "high"}))
+            checks = doctor.run_checks(held_env(directory), now=NOW)
+        row = held_row(checks)
+        self.assertEqual(row.status, "warn")
+        self.assertIn("app#9", row.detail)
+        self.assertEqual(doctor.exit_code(checks), 0)
+
+    def test_truncation_tail_counts_the_rest(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-held-") as directory:
+            store_with(
+                directory,
+                *[(number, ["hold", "priority:high"], "high", 100) for number in range(7, 13)],
+            )
+            checks = doctor.run_checks(held_env(directory), now=NOW)
+        row = held_row(checks)
+        self.assertEqual(row.status, "warn")
+        self.assertIn("6 held tickets need attention", row.detail)
+        self.assertIn("and 1 more", row.detail)
+        self.assertEqual(doctor.exit_code(checks), 0)
+
+    def test_unreadable_store_fails(self):
+        def broken():
+            raise OSError("no store")
+
+        checks = doctor.run_checks(held_env("unused", board_open_store=broken), now=NOW)
+        row = held_row(checks)
+        self.assertEqual(row.status, "fail")
+        self.assertEqual(doctor.exit_code(checks), 1)
 
 
 if __name__ == "__main__":

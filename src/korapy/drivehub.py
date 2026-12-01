@@ -20,8 +20,9 @@ from korapy import forge as forgeiface
 from korapy import freeze
 from korapy import hub as hubmod
 from korapy import merge
-from korapy import paths, projects, quota, settings, syncli, trackers, units
+from korapy import paths, projects, quota, settings, syncli, trackers
 from korapy.github import forge as ghforge
+from korapy.github import gh
 from korapy.github.gh import paced_run_with_reset_wait
 
 #: The reset-wait bound for the pass's own forge: zero, so a merge
@@ -35,11 +36,20 @@ def in_pass_gh_run(args, *, run=None, pacer=None, now=None, sleep=None, stop=Non
 
     The same `paced_run_with_reset_wait` the other callers use, but
     with `DRIVE_MERGE_BUDGET_S`: a rate-limited merge is left for the
-    next pass. `run`, `pacer`, `now`, `sleep` and `stop` are injected
-    for tests and default to the real ones.
+    next pass. Merges are forge actions, so they draw the agent class,
+    spending the reserve the loop's own reads stop at. `run`, `pacer`,
+    `now`, `sleep` and `stop` are injected for tests and default to
+    the real ones.
     """
     return paced_run_with_reset_wait(
-        args, run=run, pacer=pacer, budget_s=DRIVE_MERGE_BUDGET_S, now=now, sleep=sleep, stop=stop
+        args,
+        run=run,
+        pacer=pacer,
+        budget_s=DRIVE_MERGE_BUDGET_S,
+        now=now,
+        sleep=sleep,
+        stop=stop,
+        priority=gh.AGENT_PRIORITY,
     )
 
 
@@ -424,6 +434,9 @@ def merge_candidate_run(candidate, forge) -> drive.MergeOutcome:
 
 def cmd_drive(args: argparse.Namespace) -> int:
     """Run one dispatch pass over the board store (the `drive` verb)."""
+    if getattr(args, "json", False) and not getattr(args, "plan", False):
+        print("korapy drive: --json prints the plan as JSON; use it with --plan", file=sys.stderr)
+        return drive.USAGE
     if getattr(args, "drive_verb", None) == "install-timer":
         if getattr(args, "plan", False):
             print(
@@ -455,61 +468,14 @@ def cmd_drive(args: argparse.Namespace) -> int:
                 print(f"korapy drive: {problem}", file=sys.stderr)
                 return drive.USAGE
         if args.plan:
-            try:
-                registered = projects.load_all()
-            except projects.ProjectsError as problem:
-                print(f"korapy drive: {problem}", file=sys.stderr)
-                return drive.USAGE
-            resolved = {}
-            for project in registered:
-                try:
-                    names = settings.repo_names(project.root)
-                except settings.SettingsError as err:
-                    print(f"korapy drive: {err}", file=sys.stderr)
-                    return drive.USAGE
-                entries, problem = syncli.repo_operators(project.root, names, syncli._git)
-                if problem is not None:
-                    print(f"korapy drive: {problem}", file=sys.stderr)
-                    return drive.USAGE
-                resolved[project.root] = entries
-            _, problem = drive.production_operators(registered, syncli._git, resolved=resolved)
+            moment = time.time()
+            inputs, note, problem = drive.production_plan_inputs(now=moment, git=syncli._git)
             if problem is not None:
                 print(f"korapy drive: {problem}", file=sys.stderr)
                 return drive.USAGE
-            moment = time.time()
-            try:
-                repo_map = drive.production_repo_maps(registered, resolved=resolved)
-                planned_states, _, planned_tickets = drive.production_stuck_inputs(
-                    registered, now=moment, mapping=repo_map
-                )
-                planned_finished = drive.production_finished_for(
-                    registered, now=moment, mapping=repo_map
-                )
-                planned_roles = drive.production_agent_roles(now=moment)
-                planned_reviews = drive.production_review_reader(
-                    registered, git=syncli._git, mapping=repo_map
-                )
-                driven = {
-                    project.name: drive.driven_repos(project, resolved=resolved)
-                    for project in registered
-                }
-            except settings.SettingsError as problem:
-                print(f"korapy drive: {problem}", file=sys.stderr)
-                return drive.USAGE
-            try:
-                _, planned_live, _ = drive.production_orphan_inputs(
-                    registered, now=moment, mapping=repo_map
-                )
-            except settings.SettingsError as problem:
-                print(f"korapy drive: {problem}", file=sys.stderr)
-                return drive.USAGE
-            except units.Unreachable as problem:
-                print(
-                    f"korapy drive: cannot read live units,"
-                    f" plan treats finished rows as released ({problem})",
-                    file=sys.stderr,
-                )
-                planned_live = frozenset()
+            if note is not None:
+                print(f"korapy drive: {note}", file=sys.stderr)
+            registered = inputs["registered"]
             return drive.run_pass(
                 plan=True,
                 store=store,
@@ -520,14 +486,15 @@ def cmd_drive(args: argparse.Namespace) -> int:
                 pause_path=drive.pause_path(),
                 freeze_path=freeze.freeze_path(),
                 projects_fn=lambda: registered,
-                agent_states=planned_states,
-                finished_for=planned_finished,
-                agent_roles=planned_roles,
-                agent_tickets=planned_tickets,
-                live_units=planned_live,
-                repo_map=repo_map,
-                review_reader=planned_reviews,
-                driven=driven,
+                agent_states=inputs["agent_states"],
+                finished_for=inputs["finished_for"],
+                agent_roles=inputs["agent_roles"],
+                agent_tickets=inputs["agent_tickets"],
+                live_units=inputs["live_units"],
+                repo_map=inputs["repo_map"],
+                review_reader=inputs["review_reader"],
+                driven=inputs["driven"],
+                as_json=getattr(args, "json", False),
             )
         try:
             registered = projects.load_all()
@@ -563,6 +530,11 @@ def cmd_drive(args: argparse.Namespace) -> int:
             if ghtransport.http_selected(host_settings)
             else None
         )
+        # One REST budget for the whole pass: every entry's runner
+        # spends it, so loop reads stop early once the pass spent
+        # `drive.rest_max_calls` calls. The pass's own forge stays
+        # outside it: merges are forge actions on the reserved share.
+        rest_budget = trackers.RestBudget(host_settings["drive.rest_max_calls"])
         by_repo: dict = {}
         for project in registered:
             root_entries = resolved[project.root]
@@ -573,6 +545,7 @@ def cmd_drive(args: argparse.Namespace) -> int:
                 entries=root_entries,
                 etags=store,
                 carried=pass_transport,
+                rest_budget=rest_budget,
             )
             if problem is not None:
                 print(f"korapy drive: {problem}", file=sys.stderr)
@@ -669,6 +642,7 @@ def cmd_drive(args: argparse.Namespace) -> int:
             ),
             comments_for=drive.research_comments_for(tracker_factory),
             record_event=record_research_event,
+            rest_budget=rest_budget,
         )
         if pass_transport is not None:
             # The pass owned its keep-alive set; drop it now rather
@@ -685,6 +659,11 @@ def add_parser(sub) -> None:
         "--plan",
         action="store_true",
         help="print the candidate table and change nothing",
+    )
+    p.add_argument(
+        "--json",
+        action="store_true",
+        help="print the plan as JSON (with --plan only)",
     )
     verbs = p.add_subparsers(dest="drive_verb", required=False)
     install = verbs.add_parser(

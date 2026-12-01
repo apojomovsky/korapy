@@ -177,6 +177,7 @@ what it means. Do not edit this table by hand.
 | `board.add_per_pass` | `20` | missing board issues added per repo per pass (default: 20; 0 or less adopts nothing) |
 | `board.drift_max_age_s` | `600` | seconds a card may stay out of step with its issue before the doctor fails the repo |
 | `board.hold_label` | `'hold'` | label that holds a ticket for a human |
+| `board.hold_max_age_s` | `1209600` | seconds a held ticket may sit unchanged before the attention rows name it |
 | `board.item_max_age_s` | `300` | seconds before a freshness-gated read re-reads a board row live |
 | `board.poll_pages` | `5` | board poll page cap per pass (default: small) |
 | `board.ready` | `''` | issue label dispatch requires when non-empty (empty means every issue is eligible) |
@@ -199,6 +200,7 @@ what it means. Do not edit this table by hand.
 | `drive.max_starts_per_day` | `50` | real starts one dispatch pass may launch per calendar day (plans never count) |
 | `drive.period` | `'5min'` | systemd timespan the installed timer waits after one pass ends before it starts the next |
 | `drive.pulls_max_calls` | `20` | max GitHub calls one pass spends listing open pulls plus recently updated closed pulls (tickets past the cap fail closed) |
+| `drive.rest_max_calls` | `300` | max REST calls one pass spends through its trackers (loop reads and writes; agent and forge-action calls draw the reserved share instead; the rest carries to the next pass) |
 | `eligibility.milestone_first` | `False` | order one project's start requests by milestone first (earliest due date, then version title, unmilestoned and closed-milestone last) instead of by priority alone |
 | `freeze.max_age_s` | `86400` | age in seconds after which a standing freeze warns in doctor instead of silently blocking starts |
 | `git.branch` | `'{type}/{issue}-{slug}'` | branch name template |
@@ -236,6 +238,7 @@ what it means. Do not edit this table by hand.
 | `serve.port` | `8420` | port to bind (default 8420, a fixed unprivileged port with no common clash; 0 picks a free port for a second or throwaway instance) |
 | `serve.snapshot_ttl_s` | `2` | seconds one built snapshot is shared between requests |
 | `serve.tail_max` | `200` | maximum activity lines one tail read returns |
+| `sync.audit_per_pass` | `5` | rolling audit rows re-read per repo per pass (default: 5; 0 or less disables the rolling audit) |
 | `tracker.operators` | `[]` | tracker logins treated as operators (default: the repository owner only) |
 | `tracker.repo` | `''` | tracker repository as owner/name (default: the clone's origin) |
 | `tracker.variant` | `'labels'` | tracker source: labels or board (default: labels) |
