@@ -260,7 +260,7 @@ class TicketsModuleShape(unittest.TestCase):
         imported = set()
         for match in re.finditer(r"import\s*\{(.*?)\}\s*from", app, re.S):
             for name in match.group(1).split(","):
-                local = name.strip().split(" as ")[0].strip()
+                local = name.strip().split(" as ")[-1].strip()
                 if local:
                     imported.add(local)
         declared = set(re.findall(r"^(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(", app, re.M))
@@ -276,9 +276,11 @@ class TicketsModuleShape(unittest.TestCase):
             target = match.group(2)
             if target.startswith("./"):
                 source = next_text(target[2:])
-            elif target == "../api.js":
+            elif target.startswith("../"):
                 source = (
-                    resources.files("korapy").joinpath("web/api.js").read_text(encoding="utf-8")
+                    resources.files("korapy")
+                    .joinpath("web/" + target[3:])
+                    .read_text(encoding="utf-8")
                 )
             else:
                 self.fail(f"unexpected import target {target}")

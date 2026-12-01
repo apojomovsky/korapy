@@ -45,9 +45,12 @@ OK, UNREACHABLE, USAGE = 0, 3, 4
 #: Version 7 adds the `held_attention` rows to `attention`: the open
 #: held tickets carrying priority `high` and the tickets idle past
 #: `board.hold_max_age_s`, from the store's labels.
-#: Version 8 adds the `projects` section: per-project tracker mode
+#: Version 8 adds the `limits` section: the Limits view's verdict
+#: chips and one "so what" sentence per metered card, derived from
+#: the snapshot's own sections by `korapy.limits`.
+#: Version 9 adds the `projects` section: per-project tracker mode
 #: for the Tickets swim lanes.
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 #: Sections whose `{"error"}` body marks the server degraded.
 #: The one owner of the section names; `serve` reads through this.
@@ -67,10 +70,12 @@ ERROR_SECTIONS = (
 #: `{"state"}` (`ready`, `unknown` or `error`) instead of the section
 #: `{"error"}` body, so a missing source reads `unknown`, never a
 #: failed section. `github` likewise never errors: with no reading
-#: recorded both buckets read as None ("no reading yet"). The one
-#: owner of the panel names; the docs gate reads through this with
-#: `ERROR_SECTIONS`.
-PANEL_SECTIONS = ("attention", "plan", "github", "holds")
+#: recorded both buckets read as None ("no reading yet"). `limits`
+#: likewise never errors: an unreadable source reads as no sentence
+#: and no chip, while each card renders its own data-problem note.
+#: The one owner of the panel names; the docs gate reads through
+#: this with `ERROR_SECTIONS`.
+PANEL_SECTIONS = ("attention", "plan", "github", "holds", "limits")
 
 
 def _err(text):
@@ -460,6 +465,7 @@ def build(
     holds_view=None,
     needsyou_view=None,
     projects_view=None,
+    quota_low_pct=None,
 ):
     """The snapshot document from plain data (pure, except disk paths).
 
@@ -504,9 +510,11 @@ def build(
     an error, since decisions only exist after a sync writes them.
     `projects_view` is the list `collect_kwargs` builds from
     `projects.project_modes`, or the exception collecting it raised;
-    None reads the section as not collected. Sections fail
-    independently: a broken one reads `{"error": ...}` while the rest
-    still print.
+    None reads the section as not collected. `quota_low_pct` is the
+    effective `quota.low_pct` setting the collector threads through
+    for the allowance tick; None reads the registered default, so
+    older callers keep their shape. Sections fail independently: a
+    broken one reads `{"error": ...}` while the rest still print.
     """
     from korapy import dashboard
     from korapy.github import budget as github_budget
@@ -622,6 +630,30 @@ def build(
         )
     except Exception as exc:  # noqa: BLE001 - a broken section errors while the rest still print
         needs_you = _section_error(exc)
+    try:
+        from korapy import limits
+
+        limits_section = limits.build_section(
+            quota=quota,
+            capacity=capacity,
+            resources=resources,
+            drive=drive,
+            disk=disk,
+            github=github,
+            holds=holds,
+            low_pct=quota_low_pct,
+        )
+    except Exception:  # noqa: BLE001 - the panel never breaks the document
+        line = quota_low_pct
+        if isinstance(line, bool) or not isinstance(line, (int, float)) or not math.isfinite(line):
+            line = 90  # quota.DEFAULT_LOW_PCT owns this; unreachable when limits is
+        limits_section = {
+            "verdict": [],
+            "provider": {"so_what": None, "low_pct": line},
+            "github": {"so_what": None},
+            "slots": {"so_what": None},
+            "disk": {"so_what": None},
+        }
     return {
         "schema_version": SCHEMA_VERSION,
         "fleet_header": header,
@@ -638,6 +670,7 @@ def build(
         "plan": plan,
         "github": github,
         "holds": holds,
+        "limits": limits_section,
     }
 
 
@@ -1165,6 +1198,7 @@ def collect_kwargs() -> dict:
         "github_pacing": github_pacing,
         "holds_view": holds_view,
         "needsyou_view": needsyou_view,
+        "quota_low_pct": low_pct,
     }
 
 
@@ -1192,7 +1226,7 @@ def add_parser(sub) -> None:
     """Register `snapshot` on the top-level subparsers."""
     p = sub.add_parser(
         "snapshot",
-        help="one read-only view of the host: agents, quota, capacity, resources, disks, drive, github, tickets, projects, needs_you, attention, plan and holds",
+        help="one read-only view of the host: agents, quota, capacity, resources, disks, drive, github, tickets, projects, needs_you, attention, plan, holds and limits",
     )
     p.add_argument("--json", action="store_true", help="print the stable machine-readable document")
     p.set_defaults(func=cmd_snapshot)

@@ -205,7 +205,7 @@ class FullDocument(unittest.TestCase):
         self.assertEqual(
             doc,
             {
-                "schema_version": 8,
+                "schema_version": 9,
                 "fleet_header": {
                     "host": HOST,
                     "now": T0,
@@ -361,6 +361,18 @@ class FullDocument(unittest.TestCase):
                     "tickets": "unknown",
                     "area_locks": "unknown",
                 },
+                "limits": {
+                    "verdict": [],
+                    "provider": {
+                        "so_what": "New starts use provider-a. The tick marks the 90% line where a provider reads low.",
+                        "low_pct": 90,
+                    },
+                    "github": {
+                        "so_what": "No reading yet; the first GitHub call records the budget."
+                    },
+                    "slots": {"so_what": None},
+                    "disk": {"so_what": "The " + state + " disk is 40% full."},
+                },
                 "resources": {
                     "schema_version": 1,
                     "host_budget": {"cpu_m": 8000, "memory_mb": 16000, "pids": 4096},
@@ -428,6 +440,7 @@ class FullDocument(unittest.TestCase):
                 "plan",
                 "github",
                 "holds",
+                "limits",
             ],
         )
 
@@ -483,7 +496,7 @@ class FullDocument(unittest.TestCase):
             resources_view=made,
             drive_view={"last_exit": 0},
         )
-        self.assertEqual(doc["schema_version"], 8)
+        self.assertEqual(doc["schema_version"], 9)
         self.assertEqual(
             doc["resources"]["pressure"],
             {
@@ -1453,9 +1466,10 @@ class CliExits(unittest.TestCase):
                 "plan",
                 "github",
                 "holds",
+                "limits",
             ],
         )
-        self.assertEqual(doc["schema_version"], 8)
+        self.assertEqual(doc["schema_version"], 9)
         self.assertEqual(len(doc["agents"]), 1)
         self.assertEqual(doc["drive"], {"last_exit": 0})
         self.assertEqual(doc["resources"]["schema_version"], 1)
