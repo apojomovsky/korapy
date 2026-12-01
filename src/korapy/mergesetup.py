@@ -7,7 +7,7 @@ the setup writes; the Makefile only points at this module.
 
 The `.gitattributes` file at the repository root routes the languages
 mergiraf supports here (Python, TOML, YAML, JSON, Markdown, shell) to
-`merge=mergiraf`, and the append-only index files to `merge=union`.
+`merge=mergiraf`, and the append-only index to `merge=union`.
 Without the driver installed git falls back to its line merge for a
 `merge=mergiraf` path, so a contributor without the program still
 merges. The driver registration, `rerere.enabled`, `rerere.autoupdate`
@@ -43,9 +43,9 @@ DRIVER_SETTINGS = (
 )
 
 #: The `.gitattributes` routing lines the doctor expects, in file order.
-#: The union lines come last: when several patterns match one path, the
-#: later line wins, so the append-only indexes keep `merge=union` over
-#: the `*.md` routing above them.
+#: The union line comes last: when several patterns match one path, the
+#: later line wins, so the append-only index keeps `merge=union` over
+#: the `*.md` routing above it.
 ATTRIBUTE_LINES = (
     "*.py merge=mergiraf",
     "*.toml merge=mergiraf",
@@ -56,8 +56,6 @@ ATTRIBUTE_LINES = (
     "*.sh merge=mergiraf",
     "*.bash merge=mergiraf",
     "docs/README.md merge=union",
-    "docs/commands.md merge=union",
-    "docs/configuration.md merge=union",
 )
 
 #: The name of the mergiraf entry in `system_deps.toml`, the one place
@@ -106,7 +104,13 @@ def missing_routes(attributes_text: str | None) -> tuple[str, ...]:
 
 
 def problems(setup: MergeSetup) -> tuple[str, ...]:
-    """Every gap between the readings and the expected setup, in order."""
+    """Every gap between the readings and the expected setup, in order.
+
+    The rerere and conflict-style expectations come from
+    `ALWAYS_SETTINGS`, the same tuple the setup writes, so the row can
+    never warn against what the setup just wrote.
+    """
+    expected = dict(ALWAYS_SETTINGS)
     found = []
     if setup.driver_value != DRIVER_COMMAND:
         if setup.driver_value is None:
@@ -117,12 +121,18 @@ def problems(setup: MergeSetup) -> tuple[str, ...]:
             )
     if not setup.available:
         found.append("mergiraf is not on PATH, so merges fall back to the line merge")
-    if setup.rerere_enabled != "true":
-        found.append("rerere.enabled is not true in the clone's git config")
-    if setup.rerere_autoupdate != "true":
-        found.append("rerere.autoupdate is not true in the clone's git config")
-    if setup.conflict_style != "zdiff3":
-        found.append("merge.conflictstyle is not zdiff3 in the clone's git config")
+    if setup.rerere_enabled != expected["rerere.enabled"]:
+        found.append(
+            f"rerere.enabled is not {expected['rerere.enabled']} in the clone's git config"
+        )
+    if setup.rerere_autoupdate != expected["rerere.autoupdate"]:
+        found.append(
+            f"rerere.autoupdate is not {expected['rerere.autoupdate']} in the clone's git config"
+        )
+    if setup.conflict_style != expected["merge.conflictstyle"]:
+        found.append(
+            f"merge.conflictstyle is not {expected['merge.conflictstyle']} in the clone's git config"
+        )
     missing = missing_routes(setup.attributes_text)
     if missing:
         if setup.attributes_text is None:
@@ -202,14 +212,26 @@ def load(
     Read-only: five `git config --get` reads plus one
     `.gitattributes` file read. A git that cannot run, or a directory
     that is not a clone, reads as None (the doctor then carries no
-    row); any single unreadable value reads as None inside a reading.
+    row); a directory that rev-parse rejects but that still holds a
+    `.git` or `.gitattributes` marker reads as an all-None reading, so
+    the row warns as unreadable instead of vanishing; any other single
+    unreadable value reads as None inside a reading.
     """
     try:
         proc = git(["rev-parse", "--show-toplevel"], cwd)
     except Exception:
-        return None
+        proc = None
     if proc is None or getattr(proc, "returncode", 1) != 0:
-        return None
+        if not (
+            os.path.exists(os.path.join(cwd, ".git"))
+            or os.path.exists(os.path.join(cwd, ".gitattributes"))
+        ):
+            return None
+        try:
+            available = bool(available_fn())
+        except Exception:
+            available = False
+        return MergeSetup(None, available, None, None, None, None)
     root = (getattr(proc, "stdout", "") or "").strip()
     if not root:
         return None
@@ -255,11 +277,12 @@ def setup_repo(
     """Register the merge setup in the clone holding `cwd`, idempotently.
 
     Writes the rerere and conflict-style keys always, and the driver
-    keys only when mergiraf is on PATH; every write sets the same
-    value twice in a row, so running the setup again changes nothing.
-    Plain `git config` writes land in the clone's shared config, so
-    every worktree of the clone shares them. Returns the clone root,
-    the keys written, and whether the driver keys were skipped.
+    keys only when mergiraf is on PATH; each key is written with
+    `git config`, a set operation, so running the setup again changes
+    nothing. Plain `git config` writes land in the clone's shared
+    config, so every worktree of the clone shares them. Returns the
+    clone root, the keys written, and whether the driver keys were
+    skipped.
     """
     try:
         proc = git(["rev-parse", "--show-toplevel"], cwd)

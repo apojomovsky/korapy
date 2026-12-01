@@ -13,4 +13,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
+      # The driver test in tests/test_mergesetup.py skips without the
+      # program; install it so the positive half runs in CI.
+      - run: cargo install mergiraf
       - run: make check

@@ -10,9 +10,7 @@
 *.sh merge=mergiraf
 *.bash merge=mergiraf
 
-# Append-only indexes: two branches adding rows at the same place keep
-# both sides. These lines come last, so they win over the *.md routing
-# above for these paths.
+# Append-only index: branches adding rows at the same place keep both
+# sides. This line comes last, so it wins over the *.md routing above
+# for this path.
 docs/README.md merge=union
-docs/commands.md merge=union
-docs/configuration.md merge=union

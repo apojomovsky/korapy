@@ -15,8 +15,7 @@ driver when the program is on PATH, plus `rerere.enabled`,
 resolved once is resolved the same way when it recurs. Every worktree
 of the clone shares that config. The `.gitattributes` file routes
 Python, TOML, YAML, JSON, Markdown and shell files to `merge=mergiraf`
-and the append-only indexes (`docs/README.md`, `docs/commands.md`,
-`docs/configuration.md`) to `merge=union`; without the driver git
+and the append-only index (`docs/README.md`) to `merge=union`; without the driver git
 falls back to its line merge, so nothing breaks for a contributor who
 lacks it. `korapy doctor` reports the setup in its `merge-setup` row.
 

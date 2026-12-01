@@ -99,6 +99,16 @@ class Load(unittest.TestCase):
         git = lambda args, cwd: proc("", 1)  # noqa: E731
         self.assertIsNone(mergesetup.load(git, self.tmp.name, available_fn=lambda: True))
 
+    def test_a_rev_parse_failure_with_clone_markers_warns_instead_of_vanishing(self):
+        self.write_attributes("*.py merge=mergiraf\n")
+        git = lambda args, cwd: proc("", 1)  # noqa: E731
+        setup = mergesetup.load(git, self.tmp.name, available_fn=lambda: True)
+        assert setup is not None
+        self.assertIsNone(setup.driver_value)
+        row = mergesetup.check_row(setup)
+        self.assertEqual(row.status, "warn")
+        self.assertIn("unreadable", row.detail)
+
     def test_values_flow_through_to_the_reading(self):
         self.write_attributes("*.py merge=mergiraf\n")
         values = {
@@ -326,6 +336,19 @@ class MakefilePointsAtTheModule(unittest.TestCase):
         with open(os.path.join(root, "Makefile"), encoding="utf-8") as handle:
             makefile = handle.read()
         self.assertIn("python -m korapy.mergesetup", makefile)
+
+
+class CIPinsMergirafInstall(unittest.TestCase):
+    def test_ci_installs_mergiraf_through_the_documented_command(self):
+        import tomllib
+
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(root, "src", "korapy", "system_deps.toml"), "rb") as handle:
+            entries = tomllib.load(handle)["dep"]
+        install = next(entry["install"] for entry in entries if entry["name"] == "mergiraf")
+        with open(os.path.join(root, ".github", "workflows", "ci.yml"), encoding="utf-8") as handle:
+            workflow = handle.read()
+        self.assertIn(install, workflow)
 
 
 if __name__ == "__main__":
