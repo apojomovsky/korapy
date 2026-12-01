@@ -251,10 +251,21 @@ class NextSourceDiscipline(unittest.TestCase):
 
     def test_token_key_has_a_single_resolver(self):
         app = next_bytes("app.js").decode("utf-8")
-        self.assertIn('import { TOKEN_KEY } from "../api.js"', app)
+        imports = re.findall(r'import\s*\{([^}]*)\}\s*from\s*"\.\./api\.js"', app)
+        self.assertTrue(imports, "app.js imports from ../api.js")
+        self.assertIn("TOKEN_KEY", " ".join(imports))
+        self.assertIn("getItem(TOKEN_KEY)", app)
         for name in NEXT_FILES:
             text = next_bytes(name).decode("utf-8")
             self.assertNotIn('"korapy.token"', text, name)
+
+    def test_poll_cadence_has_a_single_resolver(self):
+        app = next_bytes("app.js").decode("utf-8")
+        imports = re.findall(r'import\s*\{([^}]*)\}\s*from\s*"\.\./api\.js"', app)
+        self.assertTrue(imports, "app.js imports from ../api.js")
+        self.assertIn("POLL_MS", " ".join(imports))
+        self.assertIsNone(re.search(r"(const|let|var)\s+POLL_MS\s*=", app))
+        self.assertIsNone(re.search(r"POLL_MS\s*=\s*\d+", app))
 
     def test_only_the_theme_preference_touches_storage(self):
         found = set()
