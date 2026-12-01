@@ -3892,6 +3892,166 @@ runtime = "muse"
         argv = self.system.started[-1]
         self.assertEqual(argv[argv.index("--reasoning-effort") + 1], "medium")
 
+    def test_flag_resume_with_runtime_keeps_the_recorded_extras(self):
+        self.append_toml(
+            '[profiles.quiet]\nruntime = "omp"\n[profiles.quiet.options]\nauto_approve = false\n'
+        )
+        self.write_tracker_repo()
+        config_path = os.path.join(self.tmp, "runtime.json")
+        with open(config_path, "w", encoding="utf-8") as handle:
+            json.dump({"auto_approve": True, "custom_extra": "kept-value"}, handle)
+        code, out, err = self.verb(
+            "launch",
+            "lib",
+            "5",
+            "--role",
+            "worker",
+            "--title",
+            "feat: go",
+            "--profile",
+            "quiet",
+            "--runtime-config",
+            config_path,
+            tracker=FakeTracker([]),
+        )
+        self.assertEqual((code, err), (0, ""))
+        self.system.finish(out.split()[1])
+        session = prompts.newest_session("lib", 5, "worker")
+        with open(os.path.join(session, "chat.jsonl"), "w", encoding="utf-8") as handle:
+            handle.write("\n")
+        code, out, err = self.verb(
+            "resume",
+            "lib",
+            "5",
+            "--message",
+            "keep going",
+            "--runtime",
+            "omp",
+            tracker=FakeTracker([]),
+        )
+        self.assertEqual((code, err), (0, ""))
+        with open(os.path.join(session, "options.json"), encoding="utf-8") as handle:
+            self.assertEqual(json.load(handle), {"auto_approve": True})
+        with open(os.path.join(session, "overlay.yml"), encoding="utf-8") as handle:
+            self.assertIn('custom_extra: "kept-value"', handle.read())
+        self.assertIn("--auto-approve", self.system.started[-1])
+
+    def test_flag_resume_keeps_free_form_extras(self):
+        self.append_toml(
+            '[profiles.effort]\nruntime = "muse"\n'
+            "[profiles.effort.options]\n"
+            'reasoning_effort = "low"\n'
+            '[profiles.calm]\nruntime = "muse"\n'
+            "[profiles.calm.options]\n"
+            'reasoning_effort = "high"\n'
+        )
+        self.write_tracker_repo()
+        config_path = os.path.join(self.tmp, "runtime.json")
+        with open(config_path, "w", encoding="utf-8") as handle:
+            json.dump({"reasoning_effort": "medium", "my_extra": {"nested": [1, 2]}}, handle)
+        code, out, err = self.verb(
+            "launch",
+            "lib",
+            "5",
+            "--role",
+            "worker",
+            "--title",
+            "feat: go",
+            "--profile",
+            "effort",
+            "--runtime-config",
+            config_path,
+            tracker=FakeTracker([]),
+        )
+        self.assertEqual((code, err), (0, ""))
+        self.system.finish(out.split()[1])
+        code, out, err = self.verb(
+            "resume",
+            "lib",
+            "5",
+            "--message",
+            "keep going",
+            "--profile",
+            "calm",
+            tracker=FakeTracker([]),
+        )
+        self.assertEqual((code, err), (0, ""))
+        session = prompts.newest_session("lib", 5, "worker")
+        with open(os.path.join(session, "muse.json"), encoding="utf-8") as handle:
+            self.assertEqual(
+                json.load(handle),
+                {"reasoning_effort": "medium", "my_extra": {"nested": [1, 2]}},
+            )
+        argv = self.system.started[-1]
+        self.assertEqual(argv[argv.index("--reasoning-effort") + 1], "medium")
+        self.assertIn("-c my_extra=", " ".join(argv))
+
+    def test_flag_resume_onto_another_runtime_with_extras_is_exit_4(self):
+        self.append_toml(
+            '[profiles.effort]\nruntime = "muse"\n'
+            "[profiles.effort.options]\n"
+            'reasoning_effort = "low"\n'
+            '[profiles.quiet]\nruntime = "omp"\n'
+            "[profiles.quiet.options]\n"
+            "auto_approve = false\n"
+        )
+        self.write_tracker_repo()
+        config_path = os.path.join(self.tmp, "runtime.json")
+        with open(config_path, "w", encoding="utf-8") as handle:
+            json.dump({"reasoning_effort": "medium"}, handle)
+        code, out, err = self.verb(
+            "launch",
+            "lib",
+            "5",
+            "--role",
+            "worker",
+            "--title",
+            "feat: go",
+            "--profile",
+            "effort",
+            "--runtime-config",
+            config_path,
+            tracker=FakeTracker([]),
+        )
+        self.assertEqual((code, err), (0, ""))
+        self.system.finish(out.split()[1])
+        session = prompts.newest_session("lib", 5, "worker")
+        with open(os.path.join(session, "chat.jsonl"), "w", encoding="utf-8") as handle:
+            handle.write("\n")
+        started = len(self.system.started)
+
+        def snapshot():
+            found = {}
+            for name in ("overlay.yml", "muse.json", "runtime_config.json", "profile", "runtime"):
+                path = os.path.join(session, name)
+                try:
+                    with open(path, "rb") as handle:
+                        found[name] = handle.read()
+                except FileNotFoundError:
+                    found[name] = None
+            return found
+
+        before = snapshot()
+        self.assertIsNone(before["overlay.yml"])
+        code, _, err = self.verb(
+            "resume",
+            "lib",
+            "5",
+            "--message",
+            "keep going",
+            "--profile",
+            "quiet",
+            "--runtime",
+            "omp",
+            tracker=FakeTracker([]),
+        )
+        self.assertEqual(code, 4)
+        self.assertIn("reasoning_effort", err)
+        self.assertIn("omp", err)
+        self.assertIn("recorded runtime config", err)
+        self.assertEqual(snapshot(), before)
+        self.assertEqual(len(self.system.started), started)
+
 
 class NoSliceStopgap(unittest.TestCase):
     """The managed slice hierarchy replaced the manual `--slice` stopgap."""

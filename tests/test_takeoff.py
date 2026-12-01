@@ -17,7 +17,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
-from korapy import heavy, leakcli, reviewrecord, settings, takeoff
+from korapy import heavy, leakcli, mergeup, reviewrecord, settings, takeoff
 from korapy.gitenv import clean_env
 from tests.test_forge import FakeForge
 from tests.test_reviewrecord import prove_reviewer
@@ -631,6 +631,34 @@ class TakeoffCase(unittest.TestCase):
         result = self.gate()
         found = [c for c in result.checks if c.name == "review"][0]
         self.assertEqual(found.status, "ok")
+
+    def test_review_check_resolves_head_through_resolve_commit(self):
+        seen = []
+        real = mergeup.resolve_commit
+
+        def spying(commit, cwd):
+            seen.append((commit, cwd))
+            return real(commit, cwd)
+
+        with mock.patch.object(mergeup, "resolve_commit", side_effect=spying):
+            result = self.gate()
+        self.assertEqual(self.status(result, "review"), "ok")
+        self.assertEqual(seen, [("HEAD", self.work)])
+
+    def test_unresolvable_head_fails_the_review_check(self):
+        real = mergeup.resolve_commit
+
+        def failing(commit, cwd):
+            if commit == "HEAD":
+                return None
+            return real(commit, cwd)
+
+        with mock.patch.object(mergeup, "resolve_commit", side_effect=failing):
+            result = self.gate()
+        found = [c for c in result.checks if c.name == "review"][0]
+        self.assertEqual(found.status, "fail")
+        self.assertIn("HEAD", found.detail)
+        self.assertEqual(result.exit_code, 1)
 
     def test_body_with_a_literal_newline_fails(self):
         self.write_body(f"Closes #{NUMBER} with a literal \\n escape\n\n## Review\nok\n")

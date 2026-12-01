@@ -13,7 +13,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
-from korapy import cli, registry, resources as R, settings, snapshot
+from korapy import cli, projects, registry, resources as R, settings, snapshot
 
 T0 = 1_800_000_000.0
 HOST = "host-1"
@@ -205,7 +205,7 @@ class FullDocument(unittest.TestCase):
         self.assertEqual(
             doc,
             {
-                "schema_version": 8,
+                "schema_version": 9,
                 "fleet_header": {
                     "host": HOST,
                     "now": T0,
@@ -307,6 +307,7 @@ class FullDocument(unittest.TestCase):
                 },
                 "drive": {"error": "drive section not collected"},
                 "tickets": [],
+                "projects": {"error": "projects section not collected"},
                 "needs_you": {
                     "items": [
                         {
@@ -433,6 +434,7 @@ class FullDocument(unittest.TestCase):
                 "disk",
                 "drive",
                 "tickets",
+                "projects",
                 "needs_you",
                 "attention",
                 "plan",
@@ -494,7 +496,7 @@ class FullDocument(unittest.TestCase):
             resources_view=made,
             drive_view={"last_exit": 0},
         )
-        self.assertEqual(doc["schema_version"], 8)
+        self.assertEqual(doc["schema_version"], 9)
         self.assertEqual(
             doc["resources"]["pressure"],
             {
@@ -622,6 +624,21 @@ class SectionErrors(unittest.TestCase):
         doc = doc_of(registry_view=rows, settings=config(count=False))
         self.assertEqual(doc["capacity"]["live"], 0)
         self.assertEqual(doc["capacity"]["by_project"], {})
+
+
+class ProjectsSection(unittest.TestCase):
+    def test_projects_section_lists_modes(self):
+        rows = [
+            {"name": "proj-a", "mode": "labels"},
+            {"name": "proj-b", "mode": "board"},
+            {"name": "proj-c", "mode": None},
+        ]
+        self.assertEqual(doc_of(projects_view=rows)["projects"], rows)
+
+    def test_projects_section_error_body_on_failure(self):
+        doc = doc_of(projects_view=ValueError("registry gone"))
+        self.assertEqual(doc["projects"], {"error": "registry gone"})
+        self.assertIsInstance(doc["agents"], list)
 
 
 class CapacityShares(unittest.TestCase):
@@ -1445,6 +1462,7 @@ class CliExits(unittest.TestCase):
                 "disk",
                 "drive",
                 "tickets",
+                "projects",
                 "needs_you",
                 "attention",
                 "plan",
@@ -1453,7 +1471,7 @@ class CliExits(unittest.TestCase):
                 "limits",
             ],
         )
-        self.assertEqual(doc["schema_version"], 8)
+        self.assertEqual(doc["schema_version"], 9)
         self.assertEqual(len(doc["agents"]), 1)
         self.assertEqual(doc["drive"], {"last_exit": 0})
         self.assertEqual(doc["resources"]["schema_version"], 1)
@@ -1500,7 +1518,10 @@ class CliExits(unittest.TestCase):
             mock.patch("korapy.registry.visible", side_effect=OSError("gone")),
             mock.patch("korapy.accounts.providers", side_effect=OSError("gone")),
             mock.patch("korapy.settings.load", return_value=resolved_settings()),
-            mock.patch("korapy.projects.load_all", return_value=[]),
+            mock.patch(
+                "korapy.projects.load_all",
+                side_effect=projects.ProjectsError("gone"),
+            ),
             mock.patch("korapy.units.list_units", return_value=[]),
             mock.patch("korapy.paths.state_dir", side_effect=OSError("gone")),
             mock.patch(

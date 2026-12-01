@@ -1911,7 +1911,8 @@ def settle_research(
     claim is kept with a logbook line and retried on a later pass,
     never released unlabeled. Rows with a live unit keep their claim
     whatever the comments say. Every release appends its journal
-    entry when `events` is a list, and races under the pass (`Claimed`)
+    entry (tagged with cause `research`) when `events` is a list, and races
+    under the pass (`Claimed`)
     are left held with a logbook line, never retried. `record_event`
     is `(project, repo, number, findings)` for each answered row; the
     project rides the settlement itself, resolved by the pass through
@@ -1995,7 +1996,15 @@ def settle_research(
                 file=stream,
             )
         if events is not None:
-            events.append({"event": "release", "at": now, "ticket": ref, "agent": item.agent})
+            events.append(
+                {
+                    "event": "release",
+                    "at": now,
+                    "ticket": ref,
+                    "agent": item.agent,
+                    "cause": "research",
+                }
+            )
         released[key] = item.agent
     return released
 
@@ -3440,7 +3449,8 @@ def release_orphans(
     pass's newest finished entry per ticket: a finished research row
     awaiting settlement is never released here, whatever its age, so
     its Findings comment survives until the settlement reads it. When
-    `events` is a list, each release appends its journal entry.
+    `events` is a list, each release appends its journal entry tagged
+    with cause `orphan`.
     """
     orphans = _orphan_claims(
         store,
@@ -3465,7 +3475,15 @@ def release_orphans(
             file=out,
         )
         if events is not None:
-            events.append({"event": "release", "at": now, "ticket": ref, "agent": claim.agent})
+            events.append(
+                {
+                    "event": "release",
+                    "at": now,
+                    "ticket": ref,
+                    "agent": claim.agent,
+                    "cause": "orphan",
+                }
+            )
         released += 1
     return released
 
@@ -3846,7 +3864,8 @@ def release_reviewed(store, *, claims, live_units, now, out, events=None) -> dic
     never retried in the same pass. A failed write is likewise left
     held with a logbook line while the rest of the sweep moves on, so
     one bad row never blocks the others. When `events` is a list, each
-    release appends its journal entry. The returned {(repo, number): agent}
+    release appends its journal entry tagged with cause `reviewed`. The
+    returned {(repo, number): agent}
     names only the rows actually freed, so the gate can simulate the
     post-release rows the store reads still show as claimed (their
     queued mirror write drains on a later pass).
@@ -3879,7 +3898,15 @@ def release_reviewed(store, *, claims, live_units, now, out, events=None) -> dic
             file=out,
         )
         if events is not None:
-            events.append({"event": "release", "at": now, "ticket": ref, "agent": agent})
+            events.append(
+                {
+                    "event": "release",
+                    "at": now,
+                    "ticket": ref,
+                    "agent": agent,
+                    "cause": "reviewed",
+                }
+            )
         released[(repo, number)] = agent
     return released
 
@@ -4220,7 +4247,8 @@ def handle_stuck(
     the sweep restarts whatever the cap says. `capped` is always False,
     kept so callers keep unpacking the pair. When `events` is a
     list, each restart and give-up appends its journal entry through
-    the pass journal writer. The loop-head listing retries transient
+    the pass journal writer, as does each stuck-eligibility release
+    (tagged with cause `stuck`). The loop-head listing retries transient
     sqlite locks and a single unreadable claim is left held with a
     logbook line while the rest of the sweep moves on; anything else
     store-shaped propagates to the caller, like orphans.
@@ -4313,7 +4341,15 @@ def handle_stuck(
                 continue
             print(f"{reason}, claim released", file=out)
             if events is not None:
-                events.append({"event": "release", "at": now, "ticket": ref, "agent": claim.agent})
+                events.append(
+                    {
+                        "event": "release",
+                        "at": now,
+                        "ticket": ref,
+                        "agent": claim.agent,
+                        "cause": "stuck",
+                    }
+                )
             continue
         if seen is not None and seen[1] == registry.FINISHED:
             print(f"{ref}: worker `{claim.agent}` finished, not stuck, claim kept", file=out)
@@ -5141,7 +5177,13 @@ def _claim_and_launch(
                     continue
                 if events is not None:
                     events.append(
-                        {"event": "release", "at": now, "ticket": ref, "agent": holder_now}
+                        {
+                            "event": "release",
+                            "at": now,
+                            "ticket": ref,
+                            "agent": holder_now,
+                            "cause": "takeover",
+                        }
                     )
             agent, skipped = _mint_claim(store, gated, host=host, now=now, hub=hub)
             if skipped is not None:
@@ -6289,6 +6331,17 @@ class _DayUnits:
             print(f"korapy drive: cannot write the day counter: {problem}", file=self._err)
 
 
+def _orphan_release_count(events) -> int:
+    """The orphan releases in these journal events. Pure.
+
+    The crash path's `pass_end.released`, matching the clean pass's
+    `released` counter (the claiming pass counts orphan recovery only).
+    The count itself lives in `korapy.drivestate`, next to the snapshot
+    view that reports it; this stays as the pass's own name for it.
+    """
+    return drivestate.orphan_release_count(events)
+
+
 def _pass_end_entry(events, *, at, code, started, skipped, released, start_wall) -> dict:
     """One `pass_end` journal entry from the buffered events. Pure."""
     return {
@@ -6364,8 +6417,8 @@ def _launching_pass(
     hits the file as it happens, each launch takes its day-count unit
     just before it runs (returned when the launch fails), and an
     unexpected exception still closes the pass with a `pass_end`
-    carrying the usage error (exit 4), so a pass cut at any point is
-    safe to re-run.
+    carrying the usage error (exit 4) and the orphan releases so far,
+    so a pass cut at any point is safe to re-run.
     """
     wall = time.time if clock is None else clock
     start_wall = wall()
@@ -6452,7 +6505,7 @@ def _launching_pass(
                     or (entry.get("event") == "start" and entry.get("kind") != "resume")
                 ),
                 skipped=skipped,
-                released=sum(1 for entry in journal if entry.get("event") == "release"),
+                released=_orphan_release_count(journal),
                 start_wall=start_wall,
             )
         )
