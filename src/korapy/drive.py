@@ -3122,7 +3122,10 @@ def sync_all(
     audit). ``rest_budget`` (None spends uncapped) stops the walk
     between repos once the pass spent its ``drive.rest_max_calls``
     budget: skipped repos keep their rows and their cursors, so the
-    rest carries to the next pass. Returns
+    rest carries to the next pass. A budget-skipped repo is not marked
+    failed, so the scans still decide from its kept rows that pass;
+    under chronic saturation those trailing repos age without bound
+    while the scans decide on them. Returns
     (seen, errors, store_errors, refused, adopt_errors, status_errors,
     adopted, written, audit_errors): the rows the feed and board steps
     applied (audit re-reads never count, so an idle pass over a seeded
@@ -3135,14 +3138,19 @@ def sync_all(
     Status step set, and the rolling audit's failure lines (tracker,
     store and refused kinds alike, printed but never counted toward an
     exit, like adopt and status errors). The tenth element names the
-    repos whose feed or board step failed with a tracker outage (or
-    that have no tracker at all): a failed repo keeps its rows and its
+    repos whose feed or board step failed with a tracker outage, whose
+    feed or board read was refused, or that have no tracker at all: a
+    failed repo keeps its rows and its
     cursor (that
     is `sync_repo`'s contract) and the pass moves on to the next repo,
     so those rows are unverified this pass and the release and stuck
-    steps refuse them instead of deciding from them. A refused read is
-    not a failure: the tracker answered, so its repo still counts as
-    verified. A repo the factory does not know is an error line, never
+    steps refuse them instead of deciding from them. A refused read
+    still exits 1, never 3: the tracker answered. But a refused feed
+    or board read verifies nothing, so its repo counts as failed; a
+    listing that rejects every pass would otherwise age rows without
+    bound. Post-read refuseds (adopt or Status lines after fresh
+    upserts) stay verified: the poll proved the rows current. A repo
+    the factory does not know is an error line, never
     a silent skip. With no factory there is nothing to sync from: no
     rows move and no errors are reported.
 
@@ -3206,7 +3214,7 @@ def sync_all(
         errors.extend(result.errors)
         refused.extend(result.refused)
         store_errors.extend(result.store_errors)
-        if result.errors:
+        if result.errors or result.read_refused:
             failed.add(repo)
         if not result.errors and not result.refused and not result.store_errors:
             rolling = sync.audit_repo(
@@ -3252,7 +3260,7 @@ def sync_all(
         status_errors.extend(board_result.status_errors)
         adopted.extend(board_result.adopted)
         written.extend(board_result.status_written)
-        if board_result.errors:
+        if board_result.errors or board_result.read_refused:
             failed.add(repo)
     return (
         seen,

@@ -113,6 +113,30 @@ class SyncRepoTest(StoreCase):
         self.assertEqual(result.errors, ())
         self.assertEqual(len(result.refused), 1)
         self.assertIn(REPO, result.refused[0])
+        self.assertTrue(result.read_refused)
+
+    def test_rejected_board_poll_verifies_nothing(self):
+        from tests.test_board_wiring import FakeBoardTracker
+
+        self.stored(1, tracker_updated_at=T0 - 100)
+        fake = FakeBoardTracker(
+            board_items=[],
+            poll_error=tracker.TrackerRejected("tracker rejected: Validation Failed (HTTP 422)"),
+        )
+        result = sync.sync_board_repo(
+            self.store,
+            fake,
+            fake.board_schema(),
+            REPO,
+            operators=["alice"],
+            now=T0,
+            max_pages=5,
+        )
+        self.assertEqual(result.items_seen, 0)
+        self.assertEqual(result.errors, ())
+        self.assertEqual(len(result.refused), 1)
+        self.assertIn(REPO, result.refused[0])
+        self.assertTrue(result.read_refused)
 
     def test_priority_flows_from_tracker_reading(self):
         fake = FakeTracker([reading(number=1, priority="urgent", updated_at=T0)])
@@ -946,7 +970,7 @@ class SyncAllTest(StoreCase):
         self.assertEqual(len(audit_errors), 1)
         self.assertIn(f"{REPO}#1", audit_errors[0])
 
-    def test_rejected_feed_is_refused_not_an_error(self):
+    def test_rejected_feed_is_refused_and_unverified(self):
         class RejectingTracker(FakeTracker):
             def changes(self, repo, cursor):
                 raise tracker.TrackerRejected("tracker rejected: Validation Failed (HTTP 422)")
@@ -968,10 +992,67 @@ class SyncAllTest(StoreCase):
         self.assertEqual(errors, [])
         self.assertEqual(len(refused), 1)
         self.assertIn("tracker rejected", refused[0])
-        self.assertEqual(failed, ())
+        self.assertEqual(failed, (REPO,))
         self.assertEqual(store_errors, [])
         self.assertEqual(adopt_errors, [])
         self.assertEqual(audit_errors, ())
+
+    def test_rejected_board_poll_is_refused_and_unverified(self):
+        from tests.test_board_wiring import FakeBoardTracker
+
+        self.stored(1, tracker_updated_at=T0 - 100)
+        fake = FakeBoardTracker(
+            [reading(number=1, updated_at=T0)],
+            board_items=[],
+            poll_error=tracker.TrackerRejected("tracker rejected: Validation Failed (HTTP 422)"),
+        )
+        (
+            seen,
+            errors,
+            store_errors,
+            refused,
+            adopt_errors,
+            status_errors,
+            adopted,
+            written,
+            audit_errors,
+            failed,
+        ) = drive.sync_all(self.store, lambda repo: fake, operators=["alice"], now=T0)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(refused), 1)
+        self.assertIn("tracker rejected", refused[0])
+        self.assertEqual(failed, (REPO,))
+
+    def test_adopt_refused_after_a_fresh_poll_stays_verified(self):
+        from tests.test_board_wiring import FakeBoardTracker
+
+        class AdoptRejectingBoardTracker(FakeBoardTracker):
+            board_adopt_limit = 10
+
+            def adopt_missing(self, project_id, repo, present, *, limit, now):
+                raise tracker.TrackerRejected("tracker rejected: Validation Failed (HTTP 422)")
+
+        self.stored(1, tracker_updated_at=T0 - 100)
+        fake = AdoptRejectingBoardTracker(
+            [reading(number=1, updated_at=T0)],
+            board_items=[reading(number=1, updated_at=T0)],
+        )
+        (
+            seen,
+            errors,
+            store_errors,
+            refused,
+            adopt_errors,
+            status_errors,
+            adopted,
+            written,
+            audit_errors,
+            failed,
+        ) = drive.sync_all(self.store, lambda repo: fake, operators=["alice"], now=T0)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(refused), 1)
+        self.assertIn("tracker rejected", refused[0])
+        self.assertEqual(failed, ())
 
     def test_unreadable_repo_listing_is_one_store_line(self):
         for problem in (
