@@ -188,6 +188,7 @@ def doc_of(**overrides):
         "settings": config(),
         "usage_fn": usage,
         "resources_view": resources_view,
+        "tickets_view": [],
     }
     params.update(overrides)
     return snapshot.build(**params)
@@ -305,6 +306,7 @@ class FullDocument(unittest.TestCase):
                     ]
                 },
                 "drive": {"error": "drive section not collected"},
+                "tickets": [],
                 "attention": {
                     "state": "unknown",
                     "needs_decision": "unknown",
@@ -396,6 +398,7 @@ class FullDocument(unittest.TestCase):
                 "resources",
                 "disk",
                 "drive",
+                "tickets",
                 "attention",
                 "plan",
                 "github",
@@ -1344,6 +1347,7 @@ class CliExits(unittest.TestCase):
                 "resources",
                 "disk",
                 "drive",
+                "tickets",
                 "attention",
                 "plan",
                 "github",
