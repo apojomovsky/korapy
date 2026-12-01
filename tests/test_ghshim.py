@@ -1,4 +1,4 @@
-"""The paced gh shim: costs, redaction, shapes, the log, its summary and passthrough.
+"""The paced gh shim: costs, redaction, shapes, the role allow list, the log and passthrough.
 
 No test runs a real `gh`. The in-process tests fake the pacer at
 `gh._pacer`; the end-to-end shim tests put stub `gh` executables on a
@@ -775,12 +775,12 @@ class ShimScriptTest(unittest.TestCase):
 
     def test_stdout_stderr_and_exit_pass_through(self):
         self._stub('#!/bin/sh\necho "out-$1-$2"\necho "err-$1" >&2\nexit 3\n')
-        proc = self._shim("pr", "create", "--body", "top-secret", "--token", "hunter2")
+        proc = self._shim("pr", "view", "12", "--body", "top-secret", "--token", "hunter2")
         self.assertEqual(proc.returncode, 3)
-        self.assertEqual(proc.stdout, b"out-pr-create\n")
+        self.assertEqual(proc.stdout, b"out-pr-view\n")
         self.assertEqual(proc.stderr, b"err-pr\n")
         (rec,) = self._log()
-        self.assertEqual(rec["argv"], ["pr", "create"])
+        self.assertEqual(rec["argv"], ["pr", "view"])
         self.assertEqual(rec["caller"], "shim-test@h")
         self.assertEqual(rec["exit"], 3)
         self.assertFalse(rec["throttled"])
@@ -1215,7 +1215,7 @@ class RoleOfTest(unittest.TestCase):
     as None and keeps today's behaviour; an agent id without a session
     reads as the worker role, so dropping the pointer never escapes the
     list. A session without a readable known role reads as the worker
-    role too, so every agent lands under the deny list.
+    role too, so every agent lands under the allow list.
     """
 
     def _env(self, root, role="worker", write=True):
@@ -1326,14 +1326,26 @@ class KorapyParentTest(unittest.TestCase):
             self.assertFalse(ghshim.korapy_parent())
 
 
-class RefusalTest(unittest.TestCase):
-    """The shared deny list: one test per refused verb, for every agent role."""
+class AllowListTest(unittest.TestCase):
+    """The role allow list: one test per refused verb and role.
+
+    Anything the tables do not name is refused: the ticket's scenario
+    verbs (`pr merge` skipping `korapy merge`, `issue close` on other
+    tickets, `api -X DELETE`), every other mutating shape, unknown
+    groups (a bare alias name reads as one), and subcommands a future
+    gh release adds without a list entry. Permitted shapes are the
+    reads every role needs, comments for every role, and plain reviews
+    for the reviewer role only.
+    """
 
     ROLES = ("worker", "reviewer", "triage", "research")
 
     DENIED = [
+        # The ticket's scenario.
         ["pr", "merge"],
         ["pr", "merge", "--repo", "o/r", "12"],
+        ["issue", "close", "12"],
+        ["api", "repos/o/r/issues/12", "-X", "DELETE"],
         # Flags before the subcommand must not hide it: `gh` finds the
         # subcommand past persistent and subcommand flags alike.
         ["pr", "--repo", "o/r", "merge", "12"],
@@ -1344,15 +1356,29 @@ class RefusalTest(unittest.TestCase):
         ["issue", "--repo", "o/r", "close", "12"],
         ["issue", "-R", "o/r", "delete", "12"],
         ["repo", "--repo", "o/r", "delete", "o/r"],
+        ["pr", "create", "--title", "t"],
+        ["pr", "edit", "12", "--title", "t"],
         ["pr", "close", "12"],
         ["pr", "reopen", "12"],
+        ["pr", "lock", "12"],
+        ["pr", "ready", "12"],
+        ["pr", "revert", "12"],
+        ["pr", "update-branch", "12"],
+        ["pr", "checkout", "12"],
+        ["pr", "--repo", "o/r", "checkout", "12"],
+        ["issue", "create", "--title", "t"],
+        ["issue", "create", "--title", "t", "--label", "bug"],
+        ["issue", "edit", "12", "--add-label", "bug"],
         ["issue", "close", "12"],
         ["issue", "reopen", "12"],
+        ["issue", "delete", "12"],
+        ["issue", "transfer", "12", "o/r"],
         ["issue", "lock", "12"],
         ["issue", "unlock", "12"],
         ["issue", "pin", "12"],
         ["issue", "unpin", "12"],
-        ["pr", "lock", "12"],
+        ["issue", "develop", "12"],
+        ["issue", "--repo", "o/r", "close", "12"],
         ["repo", "delete", "o/r"],
         ["repo", "archive", "o/r"],
         ["repo", "rename", "o/r", "new"],
@@ -1362,33 +1388,57 @@ class RefusalTest(unittest.TestCase):
         ["repo", "unarchive", "o/r"],
         ["repo", "sync"],
         ["repo", "--repo", "o/r", "sync"],
+        ["repo", "fork", "o/r"],
+        ["repo", "clone", "o/r"],
         ["repo", "deploy-key", "add", "key.pub"],
         ["repo", "deploy-key", "delete", "1"],
+        ["repo", "deploy-key", "list"],
         ["repo", "autolink", "create", "--key-prefix", "X"],
         ["repo", "autolink", "delete", "1"],
-        ["pr", "revert", "12"],
-        ["pr", "--repo", "o/r", "revert", "12"],
-        ["issue", "delete", "12"],
-        ["issue", "transfer", "12", "o/r"],
+        ["repo", "autolink", "list"],
+        ["release", "create", "v2"],
+        ["release", "upload", "v1", "asset.zip"],
         ["release", "delete", "v1"],
+        ["release", "download", "v1"],
+        ["label", "create", "bug"],
+        ["label", "edit", "bug"],
         ["label", "delete", "hold"],
-        ["alias", "set", "mg", "pr merge"],
-        ["alias", "delete", "mg"],
-        ["alias", "import", "mg"],
-        ["config", "set", "editor", "vim"],
-        ["config", "clear"],
-        ["ssh-key", "add", "key.pub"],
-        ["ssh-key", "delete", "key-id"],
-        ["gpg-key", "add", "key.asc"],
-        ["gpg-key", "delete", "key-id"],
+        ["label", "list"],
+        ["label", "clone", "--source", "o/r"],
         ["secret", "set", "TOKEN"],
         ["secret", "delete", "TOKEN"],
-        ["workflow", "run", "ci.yml"],
+        ["secret", "list"],
+        ["variable", "set", "NAME", "--body", "v"],
+        ["variable", "delete", "NAME"],
+        ["variable", "list"],
+        ["variable", "get", "NAME"],
+        ["cache", "list"],
+        ["cache", "delete", "1"],
+        ["run", "cancel", "123"],
+        ["run", "delete", "123"],
         ["run", "rerun", "123"],
-        ["pr", "review", "12", "--approve"],
-        ["pr", "review", "12", "--request-changes", "--approve"],
-        ["pr", "review", "12", "--dismiss", "--body", "x"],
-        ["pr", "review", "12", "--request-changes", "--dismiss"],
+        ["run", "download", "123"],
+        ["workflow", "run", "ci.yml"],
+        ["workflow", "disable", "ci.yml"],
+        ["workflow", "enable", "ci.yml"],
+        ["workflow", "view", "ci.yml"],
+        ["workflow", "list"],
+        ["ruleset", "create"],
+        ["ruleset", "update", "1"],
+        ["ruleset", "delete", "1"],
+        ["ruleset", "view", "1"],
+        ["ruleset", "list"],
+        ["extension", "install", "owner/gh-x"],
+        ["extension", "remove", "gh-x"],
+        ["extension", "upgrade", "--all"],
+        ["extension", "create", "--name", "gh-x"],
+        ["extension"],
+        ["ssh-key", "add", "key.pub"],
+        ["ssh-key", "delete", "key-id"],
+        ["ssh-key", "list"],
+        ["gpg-key", "add", "key.asc"],
+        ["gpg-key", "delete", "key-id"],
+        ["gpg-key", "list"],
         ["auth", "login"],
         ["auth", "logout"],
         ["auth", "refresh", "-s", "project"],
@@ -1400,110 +1450,104 @@ class RefusalTest(unittest.TestCase):
         ["auth", "status", "-t"],
         ["auth", "git-credential", "store"],
         ["auth", "git-credential"],
-        ["ruleset", "create"],
-        ["ruleset", "update", "1"],
-        ["ruleset", "delete", "1"],
-        ["extension", "install", "owner/gh-x"],
-        ["extension", "remove", "gh-x"],
-        ["extension", "upgrade", "--all"],
-        ["extension", "create", "--name", "gh-x"],
-        ["variable", "set", "NAME", "--body", "v"],
-        ["variable", "delete", "NAME"],
-        ["cache", "delete", "1"],
-        ["run", "cancel", "123"],
-        ["run", "delete", "123"],
-        ["release", "create", "v2"],
-        ["release", "upload", "v1", "asset.zip"],
-        ["repo", "fork", "o/r"],
-        ["gist", "create", "file.txt", "--public"],
-        ["gist", "edit", "abc123", "file.txt"],
-        ["gist", "delete", "abc123"],
-        ["gist", "rename", "abc123", "new"],
-        ["workflow", "disable", "ci.yml"],
-        ["workflow", "enable", "ci.yml"],
+        ["alias", "set", "mg", "pr merge"],
+        ["alias", "delete", "mg"],
+        ["alias", "import", "mg"],
+        ["alias", "list"],
+        ["config", "set", "editor", "vim"],
+        ["config", "clear"],
+        ["config", "get", "editor"],
+        ["config", "list"],
+        ["codespace", "list"],
+        ["codespace", "view", "c1"],
         ["codespace", "delete", "c1"],
         ["project", "create", "1"],
+        ["project", "view", "1"],
         ["project", "link", "1"],
         ["project", "unlink", "1"],
         ["project", "item-add", "1"],
         ["project", "item-delete", "1"],
-        ["issue", "edit", "12", "--add-label", "hold"],
-        ["issue", "edit", "12", "--remove-label", "Needs-Decision"],
-        ["issue", "edit", "12", "--add-label", "bug", "--add-label", "hold"],
-        ["pr", "edit", "12", "--add-label=ready,bug"],
-        ["pr", "edit", "12", "--remove-label", "hold,ready"],
-        ["issue", "create", "--title", "t", "--label", "hold"],
-        ["pr", "create", "--title", "t", "--label", "ready"],
-        ["issue", "create", "--title", "t", "-l", "hold"],
-        ["issue", "edit", "12", "-l", "hold"],
-        ["pr", "edit", "12", "-l", "ready,bug"],
-        ["pr", "edit", "12", "-lready"],
+        ["gist", "create", "file.txt", "--public"],
+        ["gist", "edit", "abc123", "file.txt"],
+        ["gist", "delete", "abc123"],
+        ["gist", "rename", "abc123", "new"],
+        ["gist", "list"],
+        ["gist", "view", "abc123"],
+        ["gist", "clone", "abc123"],
+        ["search", "code", "match"],
+        ["search", "commits", "match"],
+        # Review moderation is refused for every role, reviewers included:
+        # approvals are recorded with `korapy review record`.
+        ["pr", "review", "12", "--approve"],
+        ["pr", "review", "12", "--request-changes", "--approve"],
+        ["pr", "review", "12", "--dismiss", "--body", "x"],
+        ["pr", "review", "12", "--request-changes", "--dismiss"],
+        # Unknown groups, bare alias names, and subcommands no list
+        # entry names: a future gh release adds shapes, and the default
+        # refuses them until the list does.
+        ["frobnicate"],
+        ["frobnicate", "bar"],
+        ["pr", "frobnicate", "12"],
+        ["issue", "frobnicate", "12"],
+        ["co", "12"],
+        ["mg", "12"],
+        # Direct api writes in every method spelling.
         ["api", "repos/o/r/pulls/12/merge", "-X", "PUT"],
-        ["api", "repos/o/r/issues/12", "-X", "DELETE"],
-        ["--repo", "o/r", "api", "repos/o/r/issues/12", "-X", "DELETE"],
         ["api", "repos/o/r", "--method", "PATCH", "-f", "x=1"],
         ["api", "repos/o/r", "-f", "x=1"],
+        ["--repo", "o/r", "api", "repos/o/r/issues/12", "-X", "DELETE"],
         ["api", "graphql", "-f", "query=mutation { x }"],
         ["api", "graphql", "-F", "query=@q.graphql"],
     ]
 
     ALLOWED = [
-        ["pr", "create", "--title", "t"],
+        ["pr", "--repo", "o/r", "view", "12", "--json", "number"],
+        ["repo", "view", "o/r", "--json", "name"],
         ["pr", "view", "12"],
         ["pr", "view", "12", "--help"],
         ["pr", "--repo", "o/r", "view", "12"],
-        ["issue", "--repo", "o/r", "list"],
         ["pr", "list"],
-        ["pr", "comment", "12", "--body", "lgtm"],
-        ["pr", "review", "12", "--comment", "--body", "lgtm"],
-        ["pr", "review", "12", "--request-changes", "--body", "fix"],
-        ["issue", "list"],
+        ["pr", "status"],
+        ["pr", "diff", "12"],
+        ["pr", "checks", "12"],
         ["issue", "view", "12"],
-        ["issue", "create", "--title", "t"],
+        ["issue", "list"],
+        ["issue", "status"],
+        ["issue", "--repo", "o/r", "list"],
         ["issue", "comment", "12", "--body", "noted"],
-        ["alias", "list"],
-        ["config", "list"],
-        ["config", "get", "editor"],
-        ["issue", "edit", "12", "--add-label", "bug"],
-        ["issue", "create", "--title", "t", "--label", "bug"],
-        ["pr", "checkout", "12"],
-        ["issue", "develop", "12"],
-        ["pr", "edit", "12", "--add-label", "bug"],
-        ["repo", "view", "o/r"],
-        ["repo", "clone", "o/r"],
-        ["repo", "deploy-key", "list"],
-        ["repo", "autolink", "list"],
-        ["codespace", "list"],
-        ["codespace", "view", "c1"],
-        ["project", "view", "1"],
-        ["release", "view", "v1"],
-        ["label", "list"],
-        ["secret", "list"],
-        ["ssh-key", "list"],
-        ["gpg-key", "list"],
-        ["workflow", "view", "ci.yml"],
+        ["pr", "comment", "12", "--body", "lgtm"],
+        ["pr", "--repo", "o/r", "comment", "12", "--body", "noted"],
+        ["issue", "--repo", "o/r", "comment", "12", "--body", "noted"],
+        ["run", "view", "123"],
         ["run", "list"],
+        ["release", "view", "v1"],
+        ["release", "list"],
+        ["repo", "view", "o/r"],
+        ["repo", "list"],
+        ["search", "issues", "match"],
+        ["search", "prs", "match"],
+        ["search", "repos", "match"],
+        ["extension", "list"],
         ["auth", "status"],
         ["auth", "status", "--hostname", "example.com"],
-        # The unit's push path: git runs `!gh auth git-credential` through
-        # the shim on HTTPS-fallback hosts, so `get` stays open while
-        # `store` (above) is refused.
+        # The unit's push path: git runs `!gh auth git-credential`
+        # through the shim on HTTPS-fallback hosts, so `get` stays open
+        # while `store` (above) is refused.
         ["auth", "git-credential", "get"],
-        ["ruleset", "view", "1"],
-        ["ruleset", "list"],
-        ["extension", "list"],
-        ["variable", "list"],
-        ["variable", "get", "NAME"],
-        ["cache", "list"],
-        ["run", "view", "123"],
-        ["release", "list"],
-        ["repo", "list"],
-        ["gist", "list"],
-        ["gist", "view", "abc123"],
-        ["workflow", "list"],
+        ["auth", "--hostname", "example.com", "git-credential", "get"],
         ["api", "repos/o/r/pulls/12"],
         ["api", "repos/o/r/pulls/12", "-X", "GET"],
+        ["api", "repos/o/r/pulls/12", "--method", "HEAD"],
+        ["api", "repos/o/r/pulls/12", "-X", "GET", "-f", "x=1"],
         ["api", "graphql", "-f", "query={ viewer { login } }"],
+        # Bare `gh`, bare groups (help text, no API call), and help.
+        [],
+        ["--help"],
+        ["issue"],
+        ["pr"],
+        ["status"],
+        ["auth"],
+        ["completion"],
     ]
 
     def test_every_refused_verb_is_refused_for_every_agent_role(self):
@@ -1513,10 +1557,18 @@ class RefusalTest(unittest.TestCase):
                     message = ghshim.refusal_for(argv, role)
                     self.assertIsNotNone(message, f"{argv} allowed for {role}")
                     self.assertIn("gh shim: refusing", message)
+                    self.assertIn(f"for role {role}", message)
+                    self.assertIn("korapy.github.ghshim", message)
                     self.assertTrue(
                         "korapy" in message or "operator" in message,
                         f"no pointer in {message!r}",
                     )
+
+    def test_every_allowed_shape_passes_for_every_agent_role(self):
+        for argv in self.ALLOWED:
+            with self.subTest(argv=argv):
+                for role in self.ROLES:
+                    self.assertIsNone(ghshim.refusal_for(argv, role), f"{argv} refused for {role}")
 
     def test_pr_merge_names_korapy_merge(self):
         for role in self.ROLES:
@@ -1537,75 +1589,64 @@ class RefusalTest(unittest.TestCase):
                 ghshim.refusal_for(["pr", "review", "12", "--approve"], role),
             )
 
-    def test_dismissing_reviews_and_auth_changes_name_the_operator(self):
+    def test_dismissing_reviews_names_the_operator(self):
+        for role in self.ROLES:
+            self.assertIn(
+                "operator",
+                ghshim.refusal_for(["pr", "review", "12", "--dismiss", "--body", "x"], role),
+            )
+
+    def test_token_display_names_the_operator(self):
         for argv in (
-            ["pr", "review", "12", "--dismiss", "--body", "x"],
-            ["auth", "login"],
-            ["auth", "token"],
             ["auth", "status", "--show-token"],
             ["auth", "status", "--show-token=true"],
             ["auth", "status", "-t"],
-            ["auth", "git-credential", "store"],
-            ["ruleset", "create"],
-            ["extension", "install", "owner/gh-x"],
-            ["ssh-key", "add", "key.pub"],
-            ["gpg-key", "delete", "key-id"],
-            ["config", "clear"],
         ):
             with self.subTest(argv=argv):
                 for role in self.ROLES:
                     self.assertIn("operator", ghshim.refusal_for(argv, role))
 
-    def test_allowed_verbs_pass_for_workers(self):
-        for argv in self.ALLOWED:
-            with self.subTest(argv=argv):
-                self.assertIsNone(ghshim.refusal_for(argv, "worker"))
-
-    def test_newly_denied_verbs_name_the_operator(self):
+    def test_new_subcommands_are_refused_by_default(self):
+        # Deny by default, proved on shapes no table names: a future gh
+        # release adds subcommands, and they stay refused until listed.
         for argv in (
-            ["extension", "upgrade", "--all"],
-            ["extension", "create", "--name", "gh-x"],
-            ["variable", "set", "NAME", "--body", "v"],
-            ["cache", "delete", "1"],
-            ["run", "cancel", "123"],
-            ["release", "create", "v2"],
-            ["repo", "fork", "o/r"],
-            ["gist", "create", "file.txt"],
-            ["workflow", "disable", "ci.yml"],
-            ["issue", "create", "--title", "t", "-l", "hold"],
-            ["auth", "status", "-t"],
-            ["issue", "lock", "12"],
-            ["codespace", "delete", "c1"],
-            ["project", "item-add", "1"],
-            ["repo", "create", "newrepo"],
-            ["repo", "unarchive", "o/r"],
-            ["repo", "sync"],
-            ["repo", "deploy-key", "add", "key.pub"],
-            ["repo", "autolink", "create", "--key-prefix", "X"],
-            ["pr", "revert", "12"],
-            ["gist", "rename", "abc123", "new"],
-            ["project", "link", "1"],
-            ["project", "unlink", "1"],
+            ["pr", "frobnicate", "12"],
+            ["repo", "frobnicate", "o/r"],
+            ["frobnicate", "bar"],
         ):
             with self.subTest(argv=argv):
                 for role in self.ROLES:
                     message = ghshim.refusal_for(argv, role)
                     self.assertIsNotNone(message, f"{argv} allowed for {role}")
-                    self.assertIn("operator", message)
+                    self.assertIn("not in the agent allow list", message)
+
+    def test_alias_invocation_is_refused(self):
+        # Alias expansion happens inside the real `gh` after the shim, so
+        # a bare alias name reads as an unknown group and is refused;
+        # `alias set` (in DENIED) cannot install new ones either.
+        for argv in (["co", "12"], ["mg", "12"]):
+            with self.subTest(argv=argv):
+                for role in self.ROLES:
+                    self.assertIsNotNone(ghshim.refusal_for(argv, role))
 
     def test_no_role_file_is_no_refusal(self):
         for argv in self.DENIED + self.ALLOWED:
             with self.subTest(argv=argv):
                 self.assertIsNone(ghshim.refusal_for(argv, None))
 
-    def test_an_allowlisted_api_write_passes(self):
-        argv = ["api", "repos/o/r/issues/12", "-X", "POST", "-f", "title=t"]
-        self.assertIsNotNone(ghshim.refusal_for(argv, "worker"))
-        with mock.patch.object(ghshim, "ALLOWED_API_WRITES", (("POST", "repos/o/r"),)):
-            self.assertIsNone(ghshim.refusal_for(argv, "worker"))
-            self.assertIsNotNone(
-                ghshim.refusal_for(["api", "repos/o/r/issues/12", "-X", "DELETE"], "worker")
-            )
+    def test_direct_api_writes_are_never_allowlisted(self):
+        for argv in (
+            ["api", "repos/o/r/issues/12", "-X", "POST", "-f", "title=t"],
+            ["api", "repos/o/r/issues/12", "-X", "DELETE"],
+            ["api", "graphql", "-f", "query=mutation { x }"],
+        ):
+            with self.subTest(argv=argv):
+                for role in self.ROLES:
+                    self.assertIsNotNone(ghshim.refusal_for(argv, role))
+
+    def test_merge_api_names_korapy_merge(self):
+        message = ghshim.refusal_for(["api", "repos/o/r/pulls/12/merge", "-X", "PUT"], "worker")
+        self.assertIn("korapy merge", message)
 
 
 class CommandWordsTest(unittest.TestCase):
@@ -1659,18 +1700,27 @@ class CommandWordsTest(unittest.TestCase):
         )
 
 
-class ReviewerScopeTest(unittest.TestCase):
-    """Reviewers may only comment and review; reads stay open."""
+class ReviewerAllowTest(unittest.TestCase):
+    """Reviewers may only read, comment and review; other roles comment only."""
+
+    REVIEW_WRITES = [
+        ["pr", "comment", "12", "--body", "lgtm"],
+        ["issue", "comment", "12", "--body", "noted"],
+        ["pr", "--repo", "o/r", "comment", "12", "--body", "noted"],
+        ["pr", "review", "12", "--comment", "--body", "lgtm"],
+        ["pr", "review", "12"],
+        ["pr", "review", "12", "--request-changes", "--body", "fix"],
+        ["pr", "--repo", "o/r", "review", "12", "--comment", "--body", "lgtm"],
+    ]
 
     def test_reviewer_writes_beyond_comment_and_review_are_refused(self):
         for argv in (
             ["pr", "create", "--title", "t"],
             ["issue", "create", "--title", "t"],
-            ["issue", "close", "12"],
             ["issue", "edit", "12", "--add-label", "bug"],
             ["pr", "edit", "12", "--title", "t"],
             ["repo", "delete", "o/r"],
-            # Mutative shapes the pacing heuristic costs as reads.
+            # Local writes and local-filesystem writes are not comments.
             ["pr", "checkout", "12"],
             ["issue", "develop", "12"],
             ["label", "clone", "--source", "o/r"],
@@ -1678,32 +1728,23 @@ class ReviewerScopeTest(unittest.TestCase):
             ["gist", "clone", "abc"],
             ["release", "download", "v1"],
             ["run", "download", "123"],
-            ["issue", "lock", "12"],
-            ["codespace", "delete", "c1"],
-            ["project", "item-add", "1"],
-            ["auth", "status", "--show-token"],
-            ["auth", "status", "--show-token=true"],
-            ["auth", "status", "-t"],
             ["auth", "login"],
-            ["auth", "logout"],
-            ["auth", "refresh"],
-            ["auth", "setup-git"],
-            ["auth", "switch"],
-            ["auth", "token"],
+            ["config", "set", "editor", "vim"],
+            ["alias", "set", "mg", "pr merge"],
+            ["api", "repos/o/r/issues/12", "-X", "DELETE"],
             # Flags before the subcommand must not smuggle a write past.
-            ["pr", "--repo", "o/r", "create", "--title", "t"],
             ["pr", "--repo", "o/r", "edit", "12", "--title", "t"],
             ["pr", "--repo", "o/r", "checkout", "12"],
-            ["issue", "--repo", "o/r", "close", "12"],
+            ["pr", "review", "12", "--approve"],
+            ["pr", "review", "12", "--dismiss", "--body", "x"],
+            ["auth", "status", "--show-token"],
         ):
             with self.subTest(argv=argv):
                 message = ghshim.refusal_for(argv, "reviewer")
                 self.assertIsNotNone(message, f"{argv} allowed for reviewer")
                 self.assertIn("gh shim: refusing", message)
-                self.assertTrue(
-                    "korapy" in message or "operator" in message,
-                    f"no pointer in {message!r}",
-                )
+                self.assertIn("for role reviewer", message)
+                self.assertIn("korapy.github.ghshim", message)
 
     def test_reviewer_reads_comments_and_reviews_pass(self):
         for argv in (
@@ -1711,23 +1752,30 @@ class ReviewerScopeTest(unittest.TestCase):
             ["pr", "list"],
             ["issue", "view", "12"],
             ["issue", "list"],
+            ["run", "view", "123"],
             ["auth", "status"],
             # The reviewer's push path stays open on HTTPS-fallback
-            # hosts; only `store` (the refused list above) is closed.
+            # hosts; only `store` (refused above) is closed.
             ["auth", "git-credential", "get"],
-            ["project", "view", "1"],
-            ["alias", "list"],
-            ["config", "list"],
+            ["extension", "list"],
             ["api", "repos/o/r/pulls/12"],
             ["api", "graphql", "-f", "query={ viewer { login } }"],
-            ["pr", "comment", "12", "--body", "lgtm"],
-            ["issue", "comment", "12", "--body", "noted"],
-            ["pr", "review", "12", "--comment", "--body", "lgtm"],
             ["pr", "--repo", "o/r", "view", "12"],
             ["issue", "--repo", "o/r", "comment", "12", "--body", "noted"],
+        ) + tuple(list(row) for row in self.REVIEW_WRITES):
+            with self.subTest(argv=argv):
+                self.assertIsNone(ghshim.refusal_for(argv, "reviewer"))
+
+    def test_pr_review_is_reviewer_only(self):
+        for argv in (
+            ["pr", "review", "12", "--comment", "--body", "lgtm"],
+            ["pr", "review", "12"],
         ):
             with self.subTest(argv=argv):
                 self.assertIsNone(ghshim.refusal_for(argv, "reviewer"))
+                for role in ("worker", "triage", "research"):
+                    message = ghshim.refusal_for(argv, role)
+                    self.assertIsNotNone(message, f"{argv} allowed for {role}")
 
     def test_reviewer_only_refusal_points_at_comment_and_review(self):
         message = ghshim.refusal_for(["pr", "create", "--title", "t"], "reviewer")
@@ -1746,26 +1794,18 @@ class RoleConstantsAgreeTest(unittest.TestCase):
         self.assertEqual(ghshim.DEFAULT_ROLE, prompts.DEFAULT_ROLE)
         self.assertEqual(set(ghshim.AGENT_ROLES), set(prompts.ROLES))
 
-    def test_protected_labels_match_their_owners(self):
-        from korapy import policies, settings, tracker
-
-        self.assertIn("hold", policies.HOLD_LABELS)
-        self.assertIn(tracker.NEEDS_DECISION, ghshim.PROTECTED_LABELS)
-        # The eligibility default comes from the settings registry, so a
-        # changed default fails here instead of diverging silently. Empty
-        # means every issue is eligible, so there is no label to protect.
-        ready_default = settings.REGISTRY["board.ready"].default
-        if ready_default:
-            self.assertIn(ready_default, ghshim.PROTECTED_LABELS)
-        # Every hold label stays under the deny list: a new hold label
-        # escapes the shim unless it is protected too.
-        self.assertLessEqual(set(policies.HOLD_LABELS), set(ghshim.PROTECTED_LABELS))
-        # The loop manages exactly these labels, so the shim refuses
-        # exactly them.
-        self.assertEqual(
-            ghshim.PROTECTED_LABELS,
-            frozenset({"hold", "needs-decision", "needs-hardware", "needs-triage", "ready"}),
-        )
+    def test_allow_table_keeps_the_flows_agents_need(self):
+        # The table contents are the design; pin the shapes the prompts
+        # and the push path need so a cleanup cannot drop them silently.
+        # `issue`/`pr` create and edit stay unnamed, so loop-managed
+        # labels cannot be set from outside the loop at all.
+        self.assertIn(("issue", "comment"), ghshim._AGENT_WRITES)
+        self.assertIn(("pr", "comment"), ghshim._AGENT_WRITES)
+        self.assertIn(("pr", "review"), ghshim._REVIEWER_WRITES)
+        self.assertNotIn(("pr", "review"), ghshim._AGENT_WRITES)
+        self.assertNotIn(("issue", "create"), ghshim._AGENT_WRITES)
+        self.assertNotIn(("pr", "create"), ghshim._AGENT_WRITES)
+        self.assertIsNone(ghshim.refusal_for(["auth", "git-credential", "get"], "worker"))
 
 
 class RefusalEndToEndTest(unittest.TestCase):
@@ -1895,7 +1935,7 @@ class RefusalEndToEndTest(unittest.TestCase):
         self.assertEqual(proc.stdout, b"ok\n")
 
     def test_forged_marker_does_not_exempt_refusal(self):
-        # One export used to bypass the whole list; the deny list
+        # One export used to bypass the whole list; the allow list
         # ignores the marker, so the merge is refused and gh never runs.
         self._stub("#!/bin/sh\necho ran\nexit 0\n")
         env = dict(self._agent_env("worker"), **{gh.PACED_MARKER: "1"})
@@ -1959,7 +1999,9 @@ class RefusalEndToEndTest(unittest.TestCase):
         (rec,) = self._log()
         self.assertEqual(rec["exit"], 4)
 
-    def test_worker_short_label_hold_is_refused_before_gh_runs(self):
+    def test_worker_issue_create_is_refused_before_gh_runs(self):
+        # `create` is unnamed, so loop-managed labels cannot be set from
+        # outside the loop in any flag spelling.
         self._stub("#!/bin/sh\necho ran\nexit 0\n")
         proc = self._shim(
             "issue", "create", "--title", "t", "-l", "hold", env=self._agent_env("worker")
@@ -1967,15 +2009,43 @@ class RefusalEndToEndTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 4)
         self.assertEqual(proc.stdout, b"")
         self.assertNotIn(b"ran", proc.stdout)
-        self.assertIn(b"hold", proc.stderr)
+        self.assertIn(b"not in the agent allow list", proc.stderr)
 
-    def test_worker_codespace_list_reaches_gh(self):
-        # The codespace branch refuses mutative subcommands only, so a
-        # read-only listing passes through to the real gh.
+    def test_worker_pr_view_reaches_gh(self):
+        # An allowlisted read passes through to the real gh.
         self._stub("#!/bin/sh\necho ok\nexit 0\n")
-        proc = self._shim("codespace", "list", env=self._agent_env("worker"))
+        proc = self._shim("pr", "view", "12", env=self._agent_env("worker"))
         self.assertEqual(proc.returncode, 0)
         self.assertEqual(proc.stdout, b"ok\n")
+
+    def test_worker_bare_alias_is_refused_before_gh_runs(self):
+        # A bare alias name reads as an unknown group, so the pre-existing
+        # alias bypass (`gh mg 12` for `gh pr merge 12`) never runs.
+        self._stub("#!/bin/sh\necho ran\nexit 0\n")
+        proc = self._shim("mg", "12", env=self._agent_env("worker"))
+        self.assertEqual(proc.returncode, 4)
+        self.assertEqual(proc.stdout, b"")
+        self.assertNotIn(b"ran", proc.stdout)
+        self.assertIn(b"not in the agent allow list", proc.stderr)
+
+    def test_worker_unknown_subcommand_is_refused_before_gh_runs(self):
+        # Deny by default: a subcommand no table names stays refused.
+        self._stub("#!/bin/sh\necho ran\nexit 0\n")
+        proc = self._shim("pr", "frobnicate", "12", env=self._agent_env("worker"))
+        self.assertEqual(proc.returncode, 4)
+        self.assertEqual(proc.stdout, b"")
+        self.assertNotIn(b"ran", proc.stdout)
+        self.assertIn(b"not in the agent allow list", proc.stderr)
+
+    def test_worker_codespace_list_is_refused_before_gh_runs(self):
+        # The allow list names no codespace shape, reads included, so
+        # even a read-only listing is refused: the over-deny is deliberate.
+        self._stub("#!/bin/sh\necho ran\nexit 0\n")
+        proc = self._shim("codespace", "list", env=self._agent_env("worker"))
+        self.assertEqual(proc.returncode, 4)
+        self.assertEqual(proc.stdout, b"")
+        self.assertNotIn(b"ran", proc.stdout)
+        self.assertIn(b"operator", proc.stderr)
 
 
 if __name__ == "__main__":

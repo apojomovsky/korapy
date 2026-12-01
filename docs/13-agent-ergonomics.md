@@ -649,8 +649,8 @@ adapters calls `gh`. Coordinators calling `gh pr merge` directly
 today migrate to `korapy merge`; from an operator shell the direct
 call keeps working, but it loses serialization and the recorded
 verdict. From inside an agent session the shim refuses it (exit 4,
-naming `korapy merge`), along with the other destructive verbs
-listed in `github/ghshim.py`.
+naming `korapy merge`), along with everything else the per-role
+allow list in `github/ghshim.py` does not name.
 
 ## 9. Core versus project
 

@@ -23,13 +23,13 @@ the wrong file, and the pacer state is never touched by rotation.
 authorization. Korapy's own paced runner sets it on its children, which
 already paid the bucket, so the shim neither charges nor cools down for
 them. An agent that sets it by hand only skips its own accounting; the
-role deny list below ignores the marker either way. Forging it never
+role allow list below ignores the marker either way. Forging it never
 reaches a refused verb, but it does underpay the forger's bucket share
 (the call is still logged, flagged paced, under the forger's caller
 id). A separate uid with its own login is the real boundary for that
 too and needs its own design.
 
-The deny list exempts korapy's own verbs by parentage, which the caller
+The allow list exempts korapy's own verbs by parentage, which the caller
 cannot choose: the shim's parent process id is assigned by the kernel,
 so a direct `gh pr merge` from an agent shell (parent `sh`, `bash`,
 ...) is refused even with the marker set, while korapy's own runner
@@ -39,35 +39,36 @@ credential helper) is checked on its own merits, the way the helper's
 `get` passes and its `store` does not. Spoofing a korapy parent takes
 a python program file whose own name holds korapy, not one export and
 not a directory of that name; that deliberate-evasion residual, like
-the marker, alias and role-file ones, waits on the separate uid.
+the marker and role-file ones, waits on the separate uid.
 
-Besides pacing, the shim enforces a per-role deny list. The agent's role
-comes from the session's role file (`launch.ROLE_FILE`), found through the
-session dir the launch exports (`launch.SESSION_VAR`). An operator shell
-has neither a session pointer nor an agent id, so it behaves as today;
-a process with an agent id but no readable session reads as the worker
-role, so unsetting the pointer never escapes the list. The session dir
-is same-uid writable, so a reviewer can still rewrite its own role file
-and read as worker; only the separate uid (the real boundary above)
-closes that. Every refusal names the korapy verb to use, or the
-operator when no verb performs it.
+Besides pacing, the shim enforces a per-role allow list: anything not
+named is refused. The agent's role comes from the session's role file
+(`launch.ROLE_FILE`), found through the session dir the launch exports
+(`launch.SESSION_VAR`). An operator shell has neither a session pointer
+nor an agent id, so it behaves as today; a process with an agent id but
+no readable session reads as the worker role, so unsetting the pointer
+never escapes the list. The session dir is same-uid writable, so a
+reviewer can still rewrite its own role file and read as worker; only
+the separate uid (the real boundary above) closes that. Every refusal
+names the role, the command and this module, plus the korapy verb to
+use, or the operator when no verb performs it.
 
 Alias expansion happens inside the real `gh` after the shim approves the
-call, so a bare alias name reads as an unknown first word and passes,
-and a pre-existing alias can run a denied verb under that name. Units
-share the home directory, so an alias written earlier (by any role, or
-by the operator) persists for later calls. The shim refuses `alias`
-writes that would install new ones, but it cannot see through names it
-never resolves; the separate home directory is part of the uid boundary
-above.
+call, so a bare alias name reads as an unknown first word and is
+refused, and no `alias` write is allowlisted for any agent role: neither
+a new alias nor a pre-existing one (aliases persist in the shared home
+directory) can run a verb the list does not name. Units share the home
+directory, so only the separate home directory (part of the uid
+boundary above) closes alias use outside the shim entirely.
 
-Flags never hide the dispatched command: the deny list matches the
-command words (`gh pr --repo o/r merge` reads as `pr merge`), skipping
+Flags never hide the dispatched command: the allow list matches the
+command words (`gh pr --repo o/r merge` reads as `pr merge`, refused;
+`gh pr --repo o/r view` reads as `pr view`, allowed), skipping
 `--flag value`, `--flag=value` and short flags the way `gh` itself
 skips them when it finds the subcommand. Anything `gh` would reject as
-an unknown flag stays a pass here and fails closed inside `gh`. Help
-for a refused verb is refused too and points at the korapy verb; help
-for anything allowed still prints.
+an unknown flag stays refused here and fails closed inside `gh` too.
+Help for a refused verb is refused too and points at the korapy verb;
+help for anything allowed still prints.
 
 The stderr scan runs on every exit code, so a stderr warning that mentions a
 rate limit can still start a cooldown. That false positive is accepted.
@@ -128,44 +129,66 @@ DEFAULT_ROLE = "worker"
 #: Exit code of a refused call: a usage error, like the depth refusal.
 REFUSED_EXIT = 4
 
-#: Labels the loop manages and agents never change: the hold labels
-#: (`policies.HOLD_LABELS`: hold, needs-decision, needs-hardware,
-#: needs-triage) and the eligibility label (`board.ready`, empty by
-#: default so every issue is eligible unless a project sets one).
-#: The copies agree by test.
-PROTECTED_LABELS = frozenset({"hold", "needs-decision", "needs-hardware", "needs-triage", "ready"})
-_PROTECTED_FOLDED = frozenset(name.casefold() for name in PROTECTED_LABELS)
+#: Groups an agent may name with no subcommand (`gh <group>` prints help
+#: and runs nothing). Every read group below, plus `status` (assigned
+#: work); anything else bare (`gh auth`, `gh config`, a bare alias name)
+#: is refused like any unnamed shape.
+_READ_GROUPS = frozenset({"issue", "pr", "run", "release", "repo", "search", "status"})
 
-#: `repo` subcommands agents never run: destructive repository changes,
-#: plus creating one, reversing an archive, syncing a checkout with its
-#: remote, and any deploy-key or autolink write (their reads stay open).
-_REPO_DENIED = frozenset(
-    {"delete", "archive", "rename", "transfer", "edit", "create", "unarchive", "sync"}
-)
-
-#: (`first`, `second`) shapes that mutate despite costing as reads, denied
-#: for reviewers on top of the shared list. The pacing heuristic costs them
-#: as reads (checking out, branching, cloning, copying label
-#: definitions, downloading artifacts), but none is commenting or
-#: reviewing. `auth` beyond `status` lives in the shared list instead,
-#: so every agent role keeps `status` only.
-_REVIEWER_DENIED = frozenset(
+#: (`group`, `subcommand`) API reads every agent role may run. The list is
+#: closed on purpose: the loop drives every other read through korapy
+#: verbs, which are exempt by parentage, so nothing here needs a
+#: create, edit, close, checkout, clone or download shape. Search stays to
+#: the issue/pr/repo triplets; code and commit search across the account
+#: is not allowlisted. Local reads live with the costing split
+#: (`_is_local`): `auth status` (never with a token flag) and
+#: `extension list` only; `config`, `alias` and every other local entry
+#: point is refused, even read-only.
+_AGENT_READS = frozenset(
     {
-        ("pr", "checkout"),
-        ("issue", "develop"),
-        ("label", "clone"),
-        ("repo", "clone"),
-        ("gist", "clone"),
-        ("release", "download"),
-        ("run", "download"),
+        ("issue", "view"),
+        ("issue", "list"),
+        ("issue", "status"),
+        ("pr", "view"),
+        ("pr", "list"),
+        ("pr", "status"),
+        ("pr", "diff"),
+        ("pr", "checks"),
+        ("run", "view"),
+        ("run", "list"),
+        ("release", "view"),
+        ("release", "list"),
+        ("repo", "view"),
+        ("repo", "list"),
+        ("search", "issues"),
+        ("search", "prs"),
+        ("search", "repos"),
+        ("extension", "list"),
     }
 )
 
-#: Non-GET `gh api` endpoint shapes agents may still write, as
-#: `(method, path-substring)` pairs matched case-sensitively. Empty: agent
-#: api writes go through korapy verbs, which are exempt through the paced
-#: marker, so no direct write is allowlisted today.
-ALLOWED_API_WRITES: tuple = ()
+#: (`group`, `subcommand`) writes every agent role may run: posting
+#: comments (the research flow posts `gh issue comment`). The unit's push
+#: path (`auth git-credential get`) lives in the `auth` branch instead,
+#: which checks the third word; no create, edit, close, merge, label or
+#: project shape is allowlisted: those run through korapy verbs.
+_AGENT_WRITES = frozenset(
+    {
+        ("issue", "comment"),
+        ("pr", "comment"),
+    }
+)
+
+#: Write shapes only the reviewer role may run, on top of the shared
+#: tables: posting (never approving or dismissing) reviews, the way the
+#: project review flow needs. Workers, triage and research post comments
+#: only; approvals are recorded with `korapy review record`, never with
+#: gh.
+_REVIEWER_WRITES = frozenset(
+    {
+        ("pr", "review"),
+    }
+)
 
 #: `gh` entry points that never reach the API, so the shim logs them but
 #: charges nothing (auth status reads the local keyring, config/alias are
@@ -721,285 +744,139 @@ def role_of(env=None):
     return role
 
 
+#: The default refusal pointer, when no korapy verb performs the shape.
+_OPERATOR_HINT = "use the korapy verb for the task or ask the operator instead of using gh directly"
+
+#: Refusal hints for shapes the ticket names: the korapy verb that
+#: performs them, so the refusal points somewhere runnable.
+_HINTS = {
+    ("pr", "merge"): "merge through `korapy merge` instead of merging with gh directly",
+}
+
+
+def _refuse(shape, role, hint):
+    """The refusal line for `shape`: names the role, the command and this module."""
+    return (
+        f"gh shim: refusing `gh {shape}` for role {role}: not in the agent allow "
+        f"list (korapy.github.ghshim); {hint}"
+    )
+
+
 def refusal_for(argv, role):
     """Why `role` must not run `argv`, else None.
 
-    None for an operator shell (role None) and for anything the lists
-    allow. Every other refusal names the korapy verb to use, or the
-    operator when no verb performs it. Pure: no bucket, no clock, no log.
+    None for an operator shell (role None) and for anything the tables
+    allow. `api` reads (a bare endpoint, an explicit GET or HEAD, a
+    readable GraphQL query) pass; every other `api` shape is refused.
+    Every other refusal names the korapy verb to use, or the operator
+    when no verb performs it. Pure: no bucket, no clock, no log.
     """
     words = [str(word) for word in (argv or [])]
     if role is None:
         return None
     cmd = _command_words(words)
-    hit = _agent_refusal(cmd, words, role)
-    if hit is not None:
-        return hit
-    if role == REVIEWER_ROLE and not _reviewer_allowed(cmd, words):
-        head = " ".join(cmd[:2]) if cmd else ""
-        return (
-            f"gh shim: refusing `gh {head}` for role reviewer: reviewers may only "
-            "comment and review (reads plus `gh issue comment`, `gh pr comment` and "
-            "`gh pr review` without --approve); use the korapy verb for anything "
-            "else, or ask the operator instead"
-        )
-    return None
+    if not cmd:
+        # Bare `gh` (or only flags): prints help, runs nothing.
+        return None
+    first = cmd[0]
+    if first == "api":
+        return _api_refusal(words, cmd, role)
+    if first == "auth":
+        return _auth_refusal(words, cmd, role)
+    if len(cmd) == 1:
+        # Bare `gh <group>`: help text, no API call.
+        if first in _READ_GROUPS or first in _LOCAL_FIRST:
+            return None
+        return _refuse(first, role, _OPERATOR_HINT)
+    head = (cmd[0], cmd[1])
+    shape = " ".join(cmd[:2])
+    if head in _AGENT_READS or head in _AGENT_WRITES:
+        return None
+    if head == ("pr", "review"):
+        # Approving or dismissing is moderation for every role: approvals
+        # are recorded with `korapy review record`, never posted with gh.
+        # A plain review is the reviewer role's own write.
+        if _has_approve(words):
+            return _refuse(
+                shape,
+                role,
+                "approvals are recorded with `korapy review record` by a separate "
+                "reviewer, never posted with gh",
+            )
+        if _has_dismiss(words):
+            return _refuse(
+                shape,
+                role,
+                "dismissing a review is moderation; no korapy verb dismisses "
+                "reviews, so ask the operator instead of using gh directly",
+            )
+        if role == REVIEWER_ROLE:
+            return None
+    if role == REVIEWER_ROLE:
+        hint = _HINTS.get(head)
+        if hint is None:
+            hint = (
+                "reviewers may only read, comment and review (plus `gh issue comment`, "
+                "`gh pr comment` and plain `gh pr review`); " + _OPERATOR_HINT
+            )
+        return _refuse(shape, role, hint)
+    return _refuse(shape, role, _HINTS.get(head, _OPERATOR_HINT))
 
 
-def _agent_refusal(cmd, words, role):
-    """The shared deny list every agent role runs under, or None.
+def _auth_refusal(words, cmd, role):
+    """The `auth` branch of the allow list, or None when allowed.
 
-    `cmd` holds the command words (`_command_words`): the group and
-    subcommand `gh` dispatches, whatever flags precede them. `words` is
-    the raw argv, which the flag-content checks (token display in every
-    spelling, `--approve`, `--dismiss`, label flags) read, since
-    normalization drops those tokens. Merges, reverts, closes, approving or
-    dismissing reviews, creating, syncing or unarchiving repositories,
-    repository settings (deploy-key and autolink writes, rulesets),
-    destructive repository changes, extension, account-key, variable,
-    cache, run, release, fork, gist and workflow changes, codespace
-    changes other than list and view, mutative project changes (plus
-    link and unlink), moderation (lock, unlock, pin, unpin), issue,
-    label and secret changes, auth beyond `status` (plus
-    `git-credential` past `get`), alias writes, config set and clear,
-    workflow runs, protected-label edits (by long or `-l` flag) and
-    direct api writes are refused. Reads and the remaining writes pass;
-    the reviewer allowlist narrows further in `refusal_for`.
+    `status` without a token flag is a local read; `git-credential get`
+    is the unit's push path. Every other `auth` shape (token display in
+    every spelling, login, `git-credential` past `get`) is refused.
     """
-    if len(cmd) >= 2:
-        first, second = cmd[0], cmd[1]
-        # `auth git-credential get` stays open: it is the unit's push path
-        # (the `!gh auth git-credential` helper `pushenv` installs, which
-        # reviewers keep), and every same-uid reader finds the same token
-        # in the shared gh config, so closing `get` would break pushes
-        # without hiding the token. The uid boundary is the real fix.
-        if first == "auth":
-            if _shows_token(words):
-                return (
-                    f"gh shim: refusing `gh auth {second}` for role {role}: no korapy "
-                    "verb shows tokens; ask the operator instead of using gh directly"
-                )
-            if second == "status" or (
-                second == "git-credential" and len(words) > 2 and words[2] == "get"
-            ):
-                return None
-            return (
-                f"gh shim: refusing `gh auth {second}` for role {role}: no korapy verb "
-                "changes auth or the credential store; ask the operator instead of "
-                "using gh directly"
-            )
-        if first in ("issue", "pr") and second in ("close", "reopen"):
-            return (
-                f"gh shim: refusing `gh {first} {second}` for role {role}: no korapy "
-                "verb closes or reopens issues or pulls; ask the operator instead "
-                "of using gh directly"
-            )
-        if first in ("issue", "pr") and second in ("lock", "unlock", "pin", "unpin"):
-            return (
-                f"gh shim: refusing `gh {first} {second}` for role {role}: no korapy "
-                "verb locks, unlocks, pins or unpins issues or pulls; ask the "
-                "operator instead of using gh directly"
-            )
-        if first == "codespace" and second not in ("list", "view"):
-            return (
-                f"gh shim: refusing `gh codespace {second}` for role {role}: no korapy "
-                "verb manages codespaces; ask the operator instead of using gh directly"
-            )
-        if first == "project" and second in (
-            "create",
-            "delete",
-            "edit",
-            "close",
-            "link",
-            "unlink",
-            "item-add",
-            "item-edit",
-            "item-delete",
-            "item-archive",
-        ):
-            return (
-                f"gh shim: refusing `gh project {second}` for role {role}: no korapy "
-                "verb changes projects; ask the operator instead of using gh directly"
-            )
-        if first == "alias" and second in ("set", "delete", "import"):
-            return (
-                f"gh shim: refusing `gh alias {second}` for role {role}: no korapy "
-                "verb manages gh aliases; ask the operator instead of using gh "
-                "directly"
-            )
-        if first == "config" and second in ("set", "clear"):
-            return (
-                f"gh shim: refusing `gh config {second}` for role {role}: no korapy "
-                "verb changes gh config; ask the operator instead of using gh directly"
-            )
-        if first == "pr" and second == "merge":
-            return (
-                f"gh shim: refusing `gh pr merge` for role {role}: merge through "
-                "`korapy merge` instead of merging with gh directly"
-            )
-        if first == "pr" and second == "revert":
-            return (
-                f"gh shim: refusing `gh pr revert` for role {role}: no korapy verb "
-                "reverts pulls; ask the operator instead of using gh directly"
-            )
-        if first == "pr" and second == "review" and _has_approve(words):
-            return (
-                f"gh shim: refusing `gh pr review --approve` for role {role}: approvals "
-                "are recorded with `korapy review record` by a separate reviewer, never "
-                "posted with gh"
-            )
-        if first == "pr" and second == "review" and _has_dismiss(words):
-            return (
-                f"gh shim: refusing `gh pr review --dismiss` for role {role}: dismissing "
-                "a review is moderation; no korapy verb dismisses reviews, so ask the "
-                "operator instead of using gh directly"
-            )
-        if first == "repo" and second in _REPO_DENIED:
-            return (
-                f"gh shim: refusing `gh repo {second}` for role {role}: no korapy verb "
-                "changes repositories; ask the operator instead of using gh directly"
-            )
-        if (
-            first == "repo"
-            and second == "deploy-key"
-            and len(cmd) > 2
-            and cmd[2] in ("add", "delete")
-        ):
-            return (
-                f"gh shim: refusing `gh repo deploy-key {cmd[2]}` for role {role}: no "
-                "korapy verb manages deploy keys; ask the operator instead of using "
-                "gh directly"
-            )
-        if (
-            first == "repo"
-            and second == "autolink"
-            and len(cmd) > 2
-            and cmd[2] in ("create", "delete")
-        ):
-            return (
-                f"gh shim: refusing `gh repo autolink {cmd[2]}` for role {role}: no "
-                "korapy verb manages autolinks; ask the operator instead of using "
-                "gh directly"
-            )
-        if first == "issue" and second in ("delete", "transfer"):
-            return (
-                f"gh shim: refusing `gh issue {second}` for role {role}: no korapy verb "
-                "deletes or transfers issues; ask the operator instead of using gh directly"
-            )
-        if first == "release" and second == "delete":
-            return (
-                f"gh shim: refusing `gh release delete` for role {role}: no korapy verb "
-                "deletes releases; ask the operator instead of using gh directly"
-            )
-        if first == "label" and second == "delete":
-            return (
-                f"gh shim: refusing `gh label delete` for role {role}: no korapy verb "
-                "deletes labels; ask the operator instead of using gh directly"
-            )
-        if first == "secret" and second in ("set", "delete"):
-            return (
-                f"gh shim: refusing `gh secret {second}` for role {role}: repository "
-                "secrets are the operator's; ask the operator instead of using gh directly"
-            )
-        if first == "ruleset" and second in ("create", "update", "delete"):
-            return (
-                f"gh shim: refusing `gh ruleset {second}` for role {role}: no korapy "
-                "verb changes rulesets; ask the operator instead of using gh directly"
-            )
-        if first == "extension" and second in ("install", "remove", "upgrade", "create"):
-            return (
-                f"gh shim: refusing `gh extension {second}` for role {role}: no korapy "
-                "verb manages gh extensions; ask the operator instead of using gh directly"
-            )
-        if first == "ssh-key" and second in ("add", "delete"):
-            return (
-                f"gh shim: refusing `gh ssh-key {second}` for role {role}: no korapy "
-                "verb manages account keys; ask the operator instead of using gh directly"
-            )
-        if first == "gpg-key" and second in ("add", "delete"):
-            return (
-                f"gh shim: refusing `gh gpg-key {second}` for role {role}: no korapy "
-                "verb manages account keys; ask the operator instead of using gh directly"
-            )
-        if first == "workflow" and second == "run":
-            return (
-                f"gh shim: refusing `gh workflow run` for role {role}: agents do not run "
-                "workflows; ask the operator instead of using gh directly"
-            )
-        if first == "run" and second == "rerun":
-            return (
-                f"gh shim: refusing `gh run rerun` for role {role}: agents do not rerun "
-                "workflows; ask the operator instead of using gh directly"
-            )
-        if first == "variable" and second in ("set", "delete"):
-            return (
-                f"gh shim: refusing `gh variable {second}` for role {role}: no korapy "
-                "verb changes actions variables; ask the operator instead of using gh "
-                "directly"
-            )
-        if first == "cache" and second == "delete":
-            return (
-                f"gh shim: refusing `gh cache delete` for role {role}: no korapy verb "
-                "deletes caches; ask the operator instead of using gh directly"
-            )
-        if first == "run" and second in ("cancel", "delete"):
-            return (
-                f"gh shim: refusing `gh run {second}` for role {role}: no korapy verb "
-                "cancels or deletes workflow runs; ask the operator instead of using gh "
-                "directly"
-            )
-        if first == "release" and second in ("create", "upload"):
-            return (
-                f"gh shim: refusing `gh release {second}` for role {role}: no korapy "
-                "verb creates or uploads releases; ask the operator instead of using gh "
-                "directly"
-            )
-        if first == "repo" and second == "fork":
-            return (
-                f"gh shim: refusing `gh repo fork` for role {role}: no korapy verb "
-                "forks repositories; ask the operator instead of using gh directly"
-            )
-        if first == "gist" and second in ("create", "edit", "delete", "rename"):
-            return (
-                f"gh shim: refusing `gh gist {second}` for role {role}: no korapy verb "
-                "manages gists; ask the operator instead of using gh directly"
-            )
-        if first == "workflow" and second in ("disable", "enable"):
-            return (
-                f"gh shim: refusing `gh workflow {second}` for role {role}: no korapy "
-                "verb changes workflows; ask the operator instead of using gh directly"
-            )
-        touched = {name.casefold() for name in _edit_labels(cmd, words)} & _PROTECTED_FOLDED
-        if touched:
-            names = "/".join(
-                sorted(name for name in PROTECTED_LABELS if name.casefold() in touched)
-            )
-            return (
-                f"gh shim: refusing `gh {first} {second}` for role {role}: the {names} "
-                "label(s) are managed by the loop; no korapy verb changes them, so ask "
-                "the operator instead"
-            )
+    rest = cmd[1:]
+    if not rest:
+        # Bare `gh auth`: help text, runs nothing.
+        return None
+    second = rest[0]
+    if second == "status" and not _shows_token(words):
+        return None
+    # `cmd` (not `words`): flags before the subcommand must not shift
+    # the position `gh` dispatches on. This is the credential helper
+    # `pushenv` installs, which git runs as a child of the unit (korapy
+    # parentage never applies to it); `store` stays refused below.
+    if second == "git-credential" and len(cmd) > 2 and cmd[2] == "get":
+        return None
+    if _shows_token(words):
+        return _refuse(
+            " ".join(cmd[:2]),
+            role,
+            "no korapy verb shows tokens; ask the operator instead of using gh directly",
+        )
+    return _refuse(
+        " ".join(cmd[:2]),
+        role,
+        "no korapy verb changes auth or the credential store; ask the operator "
+        "instead of using gh directly",
+    )
+
+
+def _api_refusal(words, cmd, role):
+    """The `api` branch of the allow list, or None for a read."""
     api = _api_words(words, cmd)
     if api is None:
-        write = (
-            ("UNKNOWN", "flags the shim cannot read before `api`")
-            if cmd and cmd[0] == "api"
-            else None
+        return _refuse(
+            "api",
+            role,
+            "flags the shim cannot read before `api`; " + _OPERATOR_HINT,
         )
-    else:
-        write = _api_write(api)
-    if write is not None and (api is None or not _api_allowlisted(api, write[0])):
-        if any("merge" in word for word in words):
-            return (
-                f"gh shim: refusing `gh api` for role {role}: merge through "
-                "`korapy merge` instead of merging with gh directly"
-            )
-        return (
-            f"gh shim: refusing `gh api` for role {role}: direct api writes are not "
-            "allowlisted for agents; use the korapy verb for the task or ask the "
-            "operator instead"
-        )
-    return None
+    write = _api_write(api)
+    if write is None:
+        return None
+    if any("merge" in word for word in words):
+        return _refuse("api", role, _HINTS[("pr", "merge")])
+    return _refuse(
+        "api",
+        role,
+        f"direct api writes are not allowlisted for agents ({write[1]}); "
+        "use the korapy verb for the task or ask the operator instead",
+    )
 
 
 def _has_approve(words):
@@ -1023,39 +900,6 @@ def _shows_token(words):
 def _has_dismiss(words):
     """Whether argv dismisses a review (`--dismiss`, or `--dismiss=`)."""
     return any(word == "--dismiss" or word.startswith("--dismiss=") for word in words)
-
-
-def _edit_labels(cmd, words):
-    """Label names an `issue`/`pr` `create` or `edit` assigns or removes, else [].
-
-    `cmd` gates the shape (the command words, whatever flags precede
-    them); the names are read from the raw `words`, since normalization
-    drops flag values. `--label`, `--add-label` and `--remove-label`,
-    both flag forms (`--add-label a,b` and `--add-label=a,b`), and the
-    `-l` short form (`-l hold` and `-lhold`), repeatable and
-    comma-separated; anything else sets no label.
-    """
-    if len(cmd) < 2 or cmd[0] not in ("issue", "pr") or cmd[1] not in ("create", "edit"):
-        return []
-    found = []
-    index = 0
-    while index < len(words):
-        word = words[index]
-        if word in ("--label", "--add-label", "--remove-label") and index + 1 < len(words):
-            found.extend(words[index + 1].split(","))
-            index += 2
-        elif word.startswith(("--label=", "--add-label=", "--remove-label=")):
-            found.extend(word.split("=", 1)[1].split(","))
-            index += 1
-        elif word == "-l" and index + 1 < len(words):
-            found.extend(words[index + 1].split(","))
-            index += 2
-        elif word.startswith("-l") and len(word) > 2 and not word.startswith("--"):
-            found.extend(word[2:].lstrip("=").split(","))
-            index += 1
-        else:
-            index += 1
-    return [name.strip() for name in found if name.strip()]
 
 
 def _api_write(words):
@@ -1085,45 +929,6 @@ def _api_write(words):
     if method in ("GET", "HEAD"):
         return None
     return (method, f"{method} with a request body")
-
-
-def _api_allowlisted(words, method):
-    """Whether a non-GET `gh api` call is allowlisted, by method and path."""
-    for want_method, fragment in ALLOWED_API_WRITES:
-        if method == want_method and any(fragment in word for word in words):
-            return True
-    return False
-
-
-def _reviewer_allowed(cmd, words):
-    """Whether a reviewer may run argv: reads, comments and reviews only.
-
-    `cmd` holds the command words (`_command_words`), so flags before
-    the subcommand cannot smuggle a write past the shape checks; the cost
-    split (`cost_for`, which normalizes the same way) stays a pacing
-    heuristic, not a security proof: a mutative verb it misses would pass
-    here, so the residual is tracked, not claimed. Local-only commands
-    and reads pass on cost; comment and review writes pass by shape.
-    Shapes in `_REVIEWER_DENIED` mutate despite costing as reads
-    (checkout, branching, cloning, copying labels, downloading
-    artifacts), so they are refused explicitly; anything else costed
-    as a write is refused too.
-    """
-    head = tuple(cmd[:2])
-    if head in _REVIEWER_DENIED:
-        return False
-    cost = cost_for(words)
-    if cost is None:
-        return True
-    if cost == gh.REST_READ_COST:
-        return True
-    if resource_for(words) == "graphql" and cost == gh.GRAPHQL_CALL_COST:
-        return True
-    return (
-        list(head) == ["issue", "comment"]
-        or list(head) == ["pr", "comment"]
-        or list(head) == ["pr", "review"]
-    )
 
 
 def pace_before(cost, resource="graphql"):

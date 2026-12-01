@@ -183,7 +183,7 @@ def main(argv=None):
         return USAGE
     # Library-paced callers (`gh.run(paced=True)`) already charged the bucket
     # and cooled it down on errors; the marker is an accounting hint only.
-    # Korapy's own verbs are exempt from the role deny list below by
+    # Korapy's own verbs are exempt from the role allow list below by
     # parentage instead (see `ghshim.korapy_parent`): a marker the caller
     # exports can never prove who spawned the shim.
     library_paced = ghshim.paced_marker_set()
