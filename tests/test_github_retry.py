@@ -607,6 +607,90 @@ class GraphqlWithResetWaitTest(unittest.TestCase):
         self.assertIn("giving up after 50s", str(caught.exception))
         self.assertEqual(clock.sleeps, [])
 
+    def test_the_caller_tag_threads_through_to_the_graphql_call(self):
+        clock = Clock()
+        seen = {}
+        forwarded = []
+        real_args = gh.graphql_args
+
+        def fake_graphql(query, **kwargs):
+            seen.update(kwargs)
+            return {"ok": True}
+
+        def recording_args(query, variables):
+            forwarded.append(dict(variables))
+            return real_args(query, variables)
+
+        with (
+            mock.patch.object(gh, "graphql", side_effect=fake_graphql),
+            mock.patch.object(gh, "graphql_args", side_effect=recording_args),
+        ):
+            out = gh.graphql_with_reset_wait(
+                self.QUERY,
+                run=lambda args, **kwargs: "unused",
+                pacer=StubPacer(),
+                budget_s=1800.0,
+                now=clock.now,
+                sleep=clock.sleep,
+                caller="merge",
+                owner="example",
+            )
+        self.assertEqual(out, {"ok": True})
+        self.assertEqual(seen.get("caller"), "merge")
+        # The tag is consumed by the wrapper, never sent as a variable.
+        self.assertTrue(forwarded)
+        self.assertTrue(all("caller" not in variables for variables in forwarded))
+
+    def test_the_rate_limit_read_shares_the_caller_tag(self):
+        clock = Clock()
+        run = GraphqlRun(
+            clock,
+            [
+                limited("GraphQL: API rate limit exceeded"),
+                json.dumps({"data": {"repository": {"id": "R_1"}}}),
+            ],
+        )
+        paced_seen = {}
+
+        def fake_paced(args, **kwargs):
+            paced_seen.update(kwargs)
+            return rate_limit_payload(clock)
+
+        with mock.patch.object(gh, "paced_run", side_effect=fake_paced):
+            with contextlib.redirect_stderr(io.StringIO()):
+                out = gh.graphql_with_reset_wait(
+                    self.QUERY,
+                    run=run,
+                    pacer=StubPacer(),
+                    budget_s=1800.0,
+                    now=clock.now,
+                    sleep=clock.sleep,
+                    caller="merge",
+                    owner="example",
+                )
+        self.assertEqual(out, {"repository": {"id": "R_1"}})
+        self.assertEqual(paced_seen.get("caller"), "merge")
+
+    def test_the_graphql_caller_tag_defaults_to_drive(self):
+        clock = Clock()
+        seen = {}
+
+        def fake_graphql(query, **kwargs):
+            seen.update(kwargs)
+            return {"ok": True}
+
+        with mock.patch.object(gh, "graphql", side_effect=fake_graphql):
+            gh.graphql_with_reset_wait(
+                self.QUERY,
+                run=lambda args, **kwargs: "unused",
+                pacer=StubPacer(),
+                budget_s=1800.0,
+                now=clock.now,
+                sleep=clock.sleep,
+                owner="example",
+            )
+        self.assertEqual(seen.get("caller"), "drive")
+
 
 class PureResetTest(unittest.TestCase):
     def test_reset_epoch_maps_rest_to_core_and_graphql_to_graphql(self):
