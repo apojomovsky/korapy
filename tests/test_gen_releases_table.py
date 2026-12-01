@@ -1,0 +1,146 @@
+"""The milestone-table renderer: sorting, scopes and marker handling.
+
+Only the pure core is tested here. Fetching milestones shells out to
+`gh`, which touches the network, so no test calls it: the seam stays
+untested and the doc stays offline.
+"""
+
+import importlib.util
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+
+def load_script():
+    """The generator by file location: `scripts/` is not a package."""
+    path = Path(__file__).resolve().parent.parent / "scripts" / "gen_releases_table.py"
+    spec = importlib.util.spec_from_file_location("gen_releases_table", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_script = load_script()
+DATE_LINE = _script.DATE_LINE
+TABLE_END = _script.TABLE_END
+TABLE_START = _script.TABLE_START
+main = _script.main
+render = _script.render
+run = _script.run
+scope_of = _script.scope_of
+table_in = _script.table_in
+without_date = _script.without_date
+
+
+def entry(title, due=None, opened=0, closed=0):
+    return {"title": title, "due_on": due, "open_issues": opened, "closed_issues": closed}
+
+
+class Render(unittest.TestCase):
+    def test_earliest_due_first_undated_last(self):
+        rows = render(
+            [
+                entry("Housekeeping"),
+                entry("v0.3.0 Visible", "2026-12-14T00:00:00Z"),
+                entry("v0.2.0 Safe and cheap", "2026-12-07T00:00:00Z"),
+            ]
+        ).splitlines()
+        titles = [line.split("|")[1].strip() for line in rows if line.startswith("| `")]
+        self.assertEqual(titles, ["`v0.2.0 Safe and cheap`", "`v0.3.0 Visible`", "`Housekeeping`"])
+
+    def test_due_dates_render_as_days_and_missing_as_none(self):
+        rows = render(
+            [entry("v0.2.0 Safe and cheap", "2026-12-07T00:00:00Z"), entry("Housekeeping")]
+        )
+        self.assertIn("| 2026-12-07 |", rows)
+        self.assertIn("| none |", rows)
+
+    def test_counts_ride_each_row_and_the_date_line_leads(self):
+        rows = render([entry("v0.2.0 Safe and cheap", "2026-12-07T00:00:00Z", opened=29, closed=1)])
+        self.assertTrue(rows.startswith(DATE_LINE))
+        self.assertIn("| 29 | 1 |", rows)
+
+    def test_unknown_title_gets_an_empty_scope(self):
+        self.assertEqual(scope_of("v9.9.9 Far future"), "")
+
+    def test_every_known_milestone_has_a_scope(self):
+        for title in (
+            "v0.2.0 Safe and cheap",
+            "v0.3.0 Visible",
+            "v0.4.0 Self-driving",
+            "v0.5.0 Onboard and extend",
+            "Housekeeping",
+        ):
+            self.assertTrue(scope_of(title), title)
+
+    def test_marker_round_trip_is_stable(self):
+        body = render([entry("Housekeeping")])
+        text = f"before\n{TABLE_START}\n{body}{TABLE_END}\nafter\n"
+        self.assertEqual(table_in(text), body)
+
+
+class DateLine(unittest.TestCase):
+    def test_same_rows_rendered_on_different_days_differ_only_by_date(self):
+        rows = [entry("v0.2.0 Safe and cheap", "2026-12-07T00:00:00Z", opened=29)]
+        old = render(rows, as_of="2026-01-02")
+        new = render(rows, as_of="2026-12-01")
+        self.assertNotEqual(old, new)
+        self.assertEqual(without_date(old), without_date(new))
+
+    def test_changed_rows_still_count_as_drift_without_the_date(self):
+        old = render([entry("Housekeeping", opened=1)], as_of="2026-01-02")
+        new = render([entry("Housekeeping", opened=2)], as_of="2026-01-02")
+        self.assertNotEqual(without_date(old), without_date(new))
+
+
+class CheckMode(unittest.TestCase):
+    def _doc_with(self, body):
+        tmp = tempfile.NamedTemporaryFile(mode="w", suffix=".md", delete=False, encoding="utf-8")
+        tmp.write(f"before\n{TABLE_START}\n{body}{TABLE_END}\nafter\n")
+        tmp.close()
+        return tmp.name
+
+    def test_check_passes_when_only_the_date_line_differs(self):
+        rows = [entry("Housekeeping", opened=3)]
+        stored = render(rows, as_of="2026-01-02")
+        path = self._doc_with(stored)
+        try:
+            with mock.patch.object(_script, "DOC", Path(path)):
+                with mock.patch.object(_script, "fetch_milestones", return_value=rows):
+                    with mock.patch.object(_script, "render", wraps=render) as wrapped:
+                        wrapped.side_effect = lambda milestones, as_of=None: render(
+                            milestones, as_of="2026-12-01"
+                        )
+                        self.assertEqual(main(["--check"]), 0)
+        finally:
+            Path(path).unlink()
+
+    def test_check_fails_when_a_row_drifts(self):
+        stored = render([entry("Housekeeping", opened=3)], as_of="2026-01-02")
+        path = self._doc_with(stored)
+        try:
+            with mock.patch.object(_script, "DOC", Path(path)):
+                with mock.patch.object(
+                    _script,
+                    "fetch_milestones",
+                    return_value=[entry("Housekeeping", opened=4)],
+                ):
+                    with self.assertRaises(SystemExit):
+                        main(["--check"])
+        finally:
+            Path(path).unlink()
+
+
+class RunExitCode(unittest.TestCase):
+    def test_gh_failure_exits_3_for_an_unreachable_tracker(self):
+        proc = mock.Mock(returncode=1, stdout="", stderr="rate limited")
+        with mock.patch.object(_script.subprocess, "run", return_value=proc):
+            with self.assertRaises(SystemExit) as caught:
+                run(["gh", "nope"])
+        self.assertEqual(caught.exception.code, 3)
+
+
+if __name__ == "__main__":
+    unittest.main()
