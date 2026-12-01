@@ -2402,7 +2402,7 @@ class StuckDayCapTest(unittest.TestCase):
         with open(self.day, encoding="utf-8") as handle:
             return json.load(handle)["starts"]
 
-    def test_a_stuck_restart_spends_one_from_the_day_cap(self):
+    def test_a_stuck_restart_spends_nothing_from_the_day_cap(self):
         store = stored(self.db, [("app", 7, "open")])
         self.addCleanup(store.close)
         claimed(store, "app", 7)
@@ -2425,12 +2425,12 @@ class StuckDayCapTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(stop.calls, [("app", 7)])
         self.assertEqual(len(launcher.calls), 1)
-        self.assertEqual(self.day_starts(), 1)
+        self.assertEqual(self.day_starts(), 0)
 
-    def test_a_stuck_restart_at_the_cap_is_left_held(self):
+    def test_a_stuck_restart_is_exempt_at_the_cap(self):
         store = stored(self.db, [("app", 7, "open")])
         self.addCleanup(store.close)
-        made = claimed(store, "app", 7)
+        claimed(store, "app", 7)
         drive.write_day_count(self.day, drive._day_string(NOW), 1)
         stop, launcher = FakeStop(), FakeLauncher()
         out, err = io.StringIO(), io.StringIO()
@@ -2447,21 +2447,17 @@ class StuckDayCapTest(unittest.TestCase):
             day_path=self.day,
             max_starts=1,
         )
-        self.assertEqual(code, 1)
-        self.assertEqual(stop.calls, [])
-        self.assertEqual(launcher.calls, [])
-        self.assertIn("day cap", out.getvalue())
+        self.assertEqual(code, 0)
+        self.assertEqual(stop.calls, [("app", 7)])
+        self.assertEqual(len(launcher.calls), 1)
+        self.assertIn("restarted", out.getvalue())
+        self.assertNotIn("day cap", out.getvalue())
         self.assertEqual(self.day_starts(), 1)
-        self.assertEqual(drive.load_restarts(self.budget), {})
-        found = store.claim_of("app", 7)
-        self.assertIsNotNone(found)
-        assert found is not None
-        self.assertEqual((found.agent, found.epoch), (made.agent, made.epoch))
 
-    def test_a_fresh_start_fills_the_cap_so_the_stuck_row_is_left_held(self):
+    def test_a_fresh_start_fills_the_cap_while_the_stuck_row_restarts(self):
         store = stored(self.db, [("app", 7, "open"), ("app", 9, "open")])
         self.addCleanup(store.close)
-        made = claimed(store, "app", 9, agent="drive-host-1-16000-acme--app-9")
+        claimed(store, "app", 9, agent="drive-host-1-16000-acme--app-9")
         drive.write_day_count(self.day, drive._day_string(NOW), 0)
         fake = FakeTracker([reading(repo="app", number=7, updated_at=19000.0)])
         stop, launcher, restarter = FakeStop(), FakeLauncher(), FakeLauncher()
@@ -2482,17 +2478,13 @@ class StuckDayCapTest(unittest.TestCase):
             day_path=self.day,
             max_starts=1,
         )
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 0)
         self.assertEqual(len(launcher.calls), 1)
         self.assertEqual(launcher.calls[0][1:4], ("app", 7, "start"))
-        self.assertEqual(restarter.calls, [])
-        self.assertEqual(stop.calls, [])
-        self.assertIn("day cap", out.getvalue())
+        self.assertEqual(len(restarter.calls), 1)
+        self.assertEqual(stop.calls, [("app", 9)])
+        self.assertNotIn("day cap", out.getvalue())
         self.assertEqual(self.day_starts(), 1)
-        found = store.claim_of("app", 9)
-        self.assertIsNotNone(found)
-        assert found is not None
-        self.assertEqual((found.agent, found.epoch), (made.agent, made.epoch))
 
     def test_a_give_up_past_the_restart_budget_still_releases_at_the_cap(self):
         store = stored(self.db, [("app", 7, "open")])
@@ -2527,7 +2519,7 @@ class StuckDayCapTest(unittest.TestCase):
         self.assertIsNone(store.claim_of("app", 7))
         self.assertEqual(self.day_starts(), 1)
 
-    def test_one_free_slot_restarts_the_first_row_and_caps_the_second(self):
+    def test_two_stuck_rows_restart_without_spending_the_cap(self):
         store = stored(self.db, [("app", 7, "open"), ("app", 8, "open")])
         self.addCleanup(store.close)
         claimed(store, "app", 7)
@@ -2548,12 +2540,11 @@ class StuckDayCapTest(unittest.TestCase):
             day_path=self.day,
             max_starts=1,
         )
-        self.assertEqual(code, 1)
-        self.assertEqual(stop.calls, [("app", 7)])
-        self.assertEqual(len(restarter.calls), 1)
-        self.assertEqual(restarter.calls[0][1:4], ("app", 7, "start"))
-        self.assertIn("day cap", out.getvalue())
-        self.assertEqual(self.day_starts(), 1)
+        self.assertEqual(code, 0)
+        self.assertEqual(stop.calls, [("app", 7), ("app", 8)])
+        self.assertEqual(len(restarter.calls), 2)
+        self.assertNotIn("day cap", out.getvalue())
+        self.assertEqual(self.day_starts(), 0)
 
 
 class HubEpochStuckTest(unittest.TestCase):

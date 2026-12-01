@@ -262,6 +262,12 @@ class Env(NamedTuple):
     #: caller has no reading, and then the report carries no
     #: `drive-pass` row.
     pass_view: Mapping[str, object] | None = None
+    #: The daily start cap reading: the dict `load_day_cap_view`
+    #: returns (with `used`, `cap` and `held`), the `{"error": ...}`
+    #: refusal for a bad setting, or None. None means the caller has
+    #: no reading, or the cap is off, and then the report carries no
+    #: `drive-cap` row.
+    day_cap_view: Mapping[str, object] | None = None
     #: The selected GitHub transport (`"http"` or `"gh"`), resolved
     #: once by production. None means the caller has no reading, and
     #: then the report carries no `github-transport` row.
@@ -969,6 +975,36 @@ def check_drive_pass(
     ]
 
 
+def check_day_cap(view: Mapping[str, object] | None, *, now=None) -> list[Check]:
+    """The `drive-cap` attention row: warn while the cap is blocking.
+
+    No row without a reading, with the cap off, or while fresh starts
+    remain. A bad setting fails naming it. Otherwise one warn row
+    names the setting, the count and the UTC-midnight reset, through
+    the one wording in `drivestate.day_cap_attention`, so the row and
+    the pass summary line never disagree. Warn-only on a blocking cap,
+    so the row never flips the exit code on its own.
+    """
+    _ = now
+    if view is None or not isinstance(view, dict):
+        return []
+    if "error" in view:
+        return [
+            Check(
+                "drive-cap",
+                "fail",
+                f"drive.max_starts_per_day {view['error']}",
+                "set drive.max_starts_per_day to 0 for no cap or a positive integer",
+            )
+        ]
+    attention = drivestate.day_cap_attention(
+        used=view.get("used"), cap=view.get("cap"), held=view.get("held", 0)
+    )
+    if attention is None:
+        return []
+    return [Check("drive-cap", "warn", attention["detail"], attention["fix"])]
+
+
 #: How many flagged tickets one `held-tickets` row names before counting the rest.
 _SHOWN_HELD = 5
 
@@ -1443,6 +1479,7 @@ def run_checks(env: Env, *, now: float | None = None) -> list[Check]:
             now=moment,
             timeout_s=drivestate.SERVICE_TIMEOUT_START_SEC,
         ),
+        *check_day_cap(env.day_cap_view),
         *_check_area_sites(env.area_sites),
         *_check_merge_auto(env.merge_auto_sites),
         *check_freeze(env.freeze_view, env.freeze_max_age_s),
@@ -2385,6 +2422,57 @@ def load_pass_view() -> dict | None:
     return {"pending_since": pending}
 
 
+def load_day_cap_view(resolved=None) -> dict | None:
+    """The daily start cap reading for the live report, or None.
+
+    `{"used", "cap", "held"}` from the raw
+    `drive.max_starts_per_day` setting, the day counter and the last
+    pass's cap skips; None with no reading, no journal yet, or the
+    cap off (0). A bad setting reads as `{"error": ...}` so the row
+    fails naming it. Only the CLI calls this; tests inject the view
+    directly.
+    """
+    try:
+        cfg = resolved if resolved is not None else settings.load(root=None)
+    except settings.SettingsError:
+        return None
+    try:
+        raw = cfg["drive.max_starts_per_day"]
+    except KeyError:
+        return None
+    try:
+        cap = drivestate.resolve_max_starts(raw)
+    except ValueError:
+        return {"error": "must not be negative"}
+    if cap is None:
+        return None
+    moment = time.time()
+    try:
+        used = drivestate.read_day_count(drivestate.day_path(), drivestate._day_string(moment))
+    except (OSError, drivestate.JournalError):
+        return None
+    held = 0
+    try:
+        status = drivestate.drive_status(
+            now=moment,
+            max_starts=raw,
+            journal_path=drivestate.journal_path(),
+            pause_path=drivestate.pause_path(),
+            freeze_path=freeze.freeze_path(),
+            day_path=drivestate.day_path(),
+            lock_path=drivestate.lock_path(),
+        )
+    except (OSError, ValueError, drivestate.JournalError):
+        status = None
+    if isinstance(status, dict):
+        skipped = status.get("skipped_by_reason")
+        if isinstance(skipped, dict):
+            count = skipped.get("cap", 0)
+            if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
+                held = count
+    return {"used": used, "cap": cap, "held": held}
+
+
 def load_project_problems() -> list[str]:
     """The registry problems for the live report: bad files and policy
     entries that do not resolve. A gathering failure is one problem
@@ -2851,6 +2939,7 @@ def production_env() -> Env:
         merge_auto_sites=merge_auto_sites,
         timer_state=timer_state,
         pass_view=load_pass_view(),
+        day_cap_view=load_day_cap_view(resolved),
         freeze_view=load_freeze_view(resolved),
         freeze_max_age_s=freeze_max_age_s,
         held_label=held_label,
