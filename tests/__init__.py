@@ -6,6 +6,10 @@ refuses network git against non-local remotes and non-loopback sockets, and
 `load_tests` fails the run on any recorded call. Every tempfile fixture lands
 in one per-run root, and the state and session roots point at empty per-run
 dirs, so no test can read or dirty the machine's real fleet.
+`HOME` and the XDG base dirs point at per-run dirs under that root too,
+with a minimal global gitconfig (suite identity, a fixed default branch,
+no hooks) and the system gitconfig ignored, so no test reads the user's
+real sessions or git setup.
 """
 
 import atexit
@@ -116,6 +120,47 @@ SUITE_TMP_ROOT = _suite_tmp_root()
 os.environ["TMPDIR"] = SUITE_TMP_ROOT
 tempfile.tempdir = SUITE_TMP_ROOT
 atexit.register(shutil.rmtree, SUITE_TMP_ROOT, True)
+
+#: A per-run home: nothing under it existed before the run, so a test
+#: that resolves `~` (muse sessions, the omp fallback) stays inside the
+#: suite temp root instead of reading the user's real files.
+_SUITE_HOME = os.path.join(SUITE_TMP_ROOT, "home")
+os.makedirs(_SUITE_HOME, exist_ok=True)
+os.environ["HOME"] = _SUITE_HOME
+
+#: The XDG base dirs: per-run dirs under the suite root, so an outer
+#: XDG override can never point a resolver at the user's real config,
+#: data, state or cache.
+for _var, _sub in (
+    ("XDG_CONFIG_HOME", "xdg-config"),
+    ("XDG_DATA_HOME", "xdg-data"),
+    ("XDG_STATE_HOME", "xdg-state"),
+    ("XDG_CACHE_HOME", "xdg-cache"),
+):
+    _dir = os.path.join(SUITE_TMP_ROOT, _sub)
+    os.makedirs(_dir, exist_ok=True)
+    os.environ[_var] = _dir
+
+#: The suite's global gitconfig: an identity so fixture commits never
+#: need one, a fixed default branch, and nothing else (in particular no
+#: `core.hooksPath`, no signing): the user's git setup stays unread.
+with open(os.path.join(_SUITE_HOME, ".gitconfig"), "w", encoding="utf-8") as _handle:
+    _handle.write(
+        "[user]\n"
+        "\tname = korapy suite\n"
+        "\temail = suite@korapy.invalid\n"
+        "[init]\n"
+        "\tdefaultBranch = master\n"
+    )
+#: Ignore `/etc/gitconfig` for every git call in the run: with the suite
+#: HOME, only the file above decides user-level git state. `clean_env()`
+#: preserves this flag, so fixture calls via `clean_env()` skip the
+#: system file the same way direct calls do.
+os.environ["GIT_CONFIG_NOSYSTEM"] = "1"
+#: A second global gitconfig would silently replace the file above, so
+#: no outer `GIT_CONFIG_GLOBAL`/`GIT_CONFIG_SYSTEM` survives into the run.
+for _var in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"):
+    os.environ.pop(_var, None)
 
 for _var in ("KORAPY_STATE", "KORAPY_SESSIONS", "KORAPY_CONFIG", "KORAPY_CACHE"):
     os.environ[_var] = tempfile.mkdtemp(prefix=_var.lower() + "-")
