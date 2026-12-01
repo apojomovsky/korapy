@@ -70,6 +70,12 @@ make install      # put korapy on your PATH
 What else the host needs, and how to get it, is in the install section
 of the operator's guide.
 
+A named release installs without a checkout: fetch the wheel and
+`SHA256SUMS` from the release page, check the wheel, and install the
+file. The runbook (verify, install, roll back to the previous wheel) is
+in the
+[operator's guide](docs/guide.md#upgrading-backups-and-where-state-lives).
+
 ## Quickstart
 
 From a checkout to a first passing loop (the full runbook is in

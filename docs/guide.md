@@ -839,6 +839,29 @@ of each agent runtime at a time, so a runtime cutover is a single
 change: upgrade the runtime, re-run `korapy deps`, and read what the
 doctor says before the next pass.
 
+A named release installs without a checkout. Each pushed `v*` tag
+builds a GitHub release carrying the wheel, the sdist and `SHA256SUMS`:
+fetch the wheel and the checksums, check the wheel against them, then
+install the file (`example-owner` stands for the repository owner):
+
+```sh
+curl -fsSLO https://github.com/example-owner/korapy/releases/download/v0.2.0/korapy-0.2.0-py3-none-any.whl
+curl -fsSLO https://github.com/example-owner/korapy/releases/download/v0.2.0/SHA256SUMS
+sha256sum -c --ignore-missing SHA256SUMS
+uv tool install --reinstall korapy-0.2.0-py3-none-any.whl
+korapy --version  # the installed release and its build commit
+```
+
+`korapy --version` names the running release, for example
+`korapy 0.2.0 (commit 0123456789abcdef...)`, so a failed upgrade names
+what to go back to. Roll back by reinstalling the previous wheel the
+same way: keep the last working wheel file beside the new one until
+the replacement has proven itself, then run the install line above
+against the old file and confirm with `korapy --version`. The rollback
+keeps the previous wheel: never delete the last working wheel until
+one passing `korapy doctor` and one passing `korapy drive --plan` have
+run on its replacement.
+
 Back up the store while the loop is quiet. Pause the timer's effect
 with the pause file (the loop section above), wait for any live pass
 to release the lock, then copy the state dir. In hub mode, export

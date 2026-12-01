@@ -193,8 +193,29 @@ def cmd_budget(args: argparse.Namespace) -> int:
     return OK
 
 
+class _VersionAction(argparse.Action):
+    """Print the version and build commit, then exit 0.
+
+    A custom action (not `action="version"`) so the line is composed only
+    when asked: building it reads the install metadata and shells out to
+    git, which no other invocation should pay for.
+    """
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        from korapy import version
+
+        print(version.describe())
+        raise SystemExit(0)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="korapy", description=__doc__)
+    parser.add_argument(
+        "--version",
+        action=_VersionAction,
+        nargs=0,
+        help="print the version and the commit it was built from",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
     p = sub.add_parser(
         "deps",
