@@ -145,13 +145,28 @@ def _check_config(state: ResourceReadings) -> ResourceRow:
             )
         return ResourceRow("resources", "fail", state.limits_error, fix)
     if state.host is None:
+        count = len(state.shares or {})
+        if count > 1:
+            return ResourceRow(
+                "resources",
+                "warn",
+                f"no host budget configured with {count} projects registered:"
+                " the budget gate passes everything and only the count ceiling"
+                " governs, so agents contend for cores",
+                f"set [resources.host] in {state.config_path} to enforce budgets"
+                " (see docs/configuration.md Host budget),"
+                " then run `korapy doctor` again",
+            )
+        if count == 1:
+            registered = "one project registered"
+        else:
+            registered = "no project registered"
         return ResourceRow(
             "resources",
-            "warn",
-            "no host budget configured: the budget gate passes everything"
-            " and launches set no slice or limit properties",
-            f"set [resources.host] in {state.config_path} to enforce budgets,"
-            " then run `korapy doctor` again",
+            "ok",
+            f"no host budget configured with {registered}: nothing contends,"
+            " so the budget gate passes everything as expected",
+            "",
         )
     fails: list[tuple[str, str]] = []
     warns: list[tuple[str, str]] = []

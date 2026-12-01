@@ -12,7 +12,7 @@ import re
 import shutil
 from dataclasses import dataclass, field
 
-from korapy import paths, registry, settings
+from korapy import paths, prompts, registry, settings
 
 #: Pressure levels. `unknown` (a path that cannot be read) blocks nothing.
 OK = "ok"
@@ -340,7 +340,7 @@ def plan(
                 )
             )
             continue
-        found = paths.ticket_sessions(*parsed, root=sessions_dir)
+        found = prompts.ticket_sessions(*parsed, root=sessions_dir)
         if len(found) > 1:
             # A legacy root that also holds role leaves is skipped: its
             # walk covers the leaves, so planning it too would
@@ -489,7 +489,7 @@ def apply(candidates, *, remove, roots, session_retention_days, now, entries, li
             if not is_dir:
                 result.kept.append((candidate.path, "not a directory"))
                 continue
-            ticket = paths.leaf_ticket(candidate.path)
+            ticket = prompts.leaf_ticket(candidate.path)
             if ticket is None or ticket not in done:
                 result.kept.append((candidate.path, "registry entry is no longer done"))
                 continue

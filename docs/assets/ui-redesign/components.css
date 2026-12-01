@@ -1,7 +1,7 @@
 /*
  * korapy web UI: components.
  *
- * Production file. The implementation copies it into src/korapy/web/
+ * Production file. The implementation copies it into src/korapy/web/next/
  * unchanged, next to tokens.css (load tokens.css first). It reads only
  * the custom properties of tokens.css: no raw colour, size or duration
  * appears below except 0, 1px hairlines and percentages.

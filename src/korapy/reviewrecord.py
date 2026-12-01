@@ -28,7 +28,7 @@ import os
 import tempfile
 import time
 
-from korapy import paths, units
+from korapy import paths, prompts, units
 
 #: Where review records live under a ticket's session dir.
 REVIEWS_DIRNAME = "reviews"
@@ -197,7 +197,7 @@ def write_record(
         "session": str(session or ""),
         "at": float(now if now is not None else time.time()),
     }
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    paths.ensure_dir(os.path.dirname(path))
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".review.", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -309,7 +309,7 @@ def proving_leaf(record, repo, number, sessions_root=None):
     if not reviewer or not session:
         return None
     try:
-        leaves = paths.ticket_sessions(repo, number, root=sessions_root)
+        leaves = prompts.ticket_sessions(repo, number, root=sessions_root)
     except (paths.PathError, OSError, ValueError):
         return None
     for leaf in leaves:
@@ -418,21 +418,22 @@ def fix_wanted(record, threshold=DEFAULT_FIX_THRESHOLD) -> bool:
     return meets_threshold(record.get("findings") or (), threshold)
 
 
-def latest_record(repo, number, sessions_root=None):
-    """The ticket's newest valid review record, or None. Reads only.
+def all_records(repo, number, sessions_root=None):
+    """The ticket's valid review records, oldest first. Reads only.
 
-    Scans the ticket's reviews dir and returns the valid record with
-    the newest `at` stamp (missing stamps read as zero); corrupt or
-    invalid files are ignored. A re-review writes a new file per
-    commit, so the newest file is the latest review.
+    The same scan `latest_record` runs, kept whole: corrupt or
+    invalid files are ignored, and records missing their `at` stamp
+    sort first. Serve's shipped `rounds` is the length of this list
+    (the valid-record count, not the ticket attempt `round`) and the
+    tickets section reads the latest fix-wanting verdict from it, so
+    one reader serves both instead of rescanning per question.
     """
     directory = reviews_dir(repo, number, sessions_root)
     try:
         names = sorted(os.listdir(directory))
     except OSError:
-        return None
-    newest = None
-    newest_key = None
+        return []
+    found = []
     for name in names:
         if not (name.startswith(RECORD_PREFIX) and name.endswith(".json")):
             continue
@@ -442,8 +443,17 @@ def latest_record(repo, number, sessions_root=None):
         stamp = payload.get("at")
         if isinstance(stamp, bool) or not isinstance(stamp, (int, float)):
             stamp = 0
-        key = (stamp, name)
-        if newest_key is None or key > newest_key:
-            newest_key = key
-            newest = payload
-    return newest
+        found.append((stamp, name, payload))
+    found.sort(key=lambda entry: (entry[0], entry[1]))
+    return [payload for _, _, payload in found]
+
+
+def latest_record(repo, number, sessions_root=None):
+    """The ticket's newest valid review record, or None. Reads only.
+
+    The last of `all_records`: one scan serves both readers, so the
+    two can never disagree on which record is newest. Corrupt or
+    invalid files are ignored there.
+    """
+    records = all_records(repo, number, sessions_root)
+    return records[-1] if records else None
