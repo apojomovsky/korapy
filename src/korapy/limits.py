@@ -97,7 +97,10 @@ def _provider_sentence(quota_view, low_pct):
         return "New starts use " + _join_names(usable) + "." + tick
     if fresh and all(state == "exhausted" for state, _ in fresh.values()):
         return "Every fresh allowance is exhausted." + tick
-    return "No provider allowance is usable; the allowance is unknown." + tick
+    return (
+        "No provider allowance is usable; the gate treats it as unknown."
+        " Run `korapy quota refresh`." + tick
+    )
 
 
 def _recorded(bucket):
@@ -149,7 +152,12 @@ def _slots_sentence(capacity, drive, resources):
         return "No starts left today; the day cap is reached."
     if total - live <= 0:
         return "Every agent slot is full; new starts wait for a finish."
-    room = int(min(total - live, remaining))
+    raw = min(total - live, remaining)
+    if raw < 1:
+        if remaining <= total - live:
+            return "No starts left today; the day cap is reached."
+        return "Every agent slot is full; new starts wait for a finish."
+    room = int(raw)
     tick = " " + _RESERVED_TICK if _tick_drawable(resources) else ""
     return "Room for " + str(room) + " more agent" + ("" if room == 1 else "s") + "." + tick
 
@@ -161,16 +169,15 @@ def _tick_drawable(resources):
     """Whether the CPU or memory bar carries a reserved-share tick."""
     pressure = resources.get("pressure")
     charged = resources.get("charged")
-    host = resources.get("host_budget")
     if not isinstance(pressure, dict) or not isinstance(charged, dict):
         return False
     cpu = _number(charged.get("cpu_m"))
     ncpu = _number(pressure.get("ncpu"))
-    if cpu is not None and ncpu is not None and ncpu > 0:
+    if cpu is not None and ncpu is not None and ncpu > 0 and cpu >= 0:
         return True
     memory = _number(charged.get("memory_mb"))
     total = _number(pressure.get("mem_total_mb"))
-    return memory is not None and total is not None and total > 0
+    return memory is not None and total is not None and total > 0 and memory >= 0
 
 
 def _disk_sentence(disk):
@@ -195,9 +202,9 @@ def _disk_sentence(disk):
         sane.append((path, used, total, free))
     if not sane:
         return None
-    for path, used, total, free in sane:
-        if free == 0 or used >= total:
-            return "The " + path + " disk is full."
+    full = [row for row in sane if row[3] == 0 or row[1] >= row[2]]
+    if full:
+        return "The " + max(full, key=lambda row: row[1] / row[2])[0] + " disk is full."
     fullest = max(sane, key=lambda row: row[1] / row[2])
     pct = int(math.floor(fullest[1] / fullest[2] * 100 + 0.5))
     return "The " + fullest[0] + " disk is " + str(pct) + "% full."

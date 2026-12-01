@@ -15,6 +15,7 @@ import copy
 import http.client
 import json
 import re
+import sys
 import unittest
 from importlib import resources
 from pathlib import Path
@@ -38,6 +39,10 @@ FIXTURE = Path(__file__).resolve().parent.parent / "docs" / "assets" / "dashboar
 
 TICK = "The tick marks the 90% line where a provider reads low."
 RESERVED = "The tick is the share the loop reserved for its agents."
+UNKNOWN = (
+    "No provider allowance is usable; the gate treats it as unknown."
+    " Run `korapy quota refresh`. " + TICK
+)
 
 
 def github_section(
@@ -227,10 +232,14 @@ class ProviderSentence(unittest.TestCase):
         found = stale_quota()
         found["providers"]["provider-a"]["stale"] = True
         doc = section(quota=found)
-        self.assertEqual(
-            doc["provider"]["so_what"],
-            "No provider allowance is usable; the allowance is unknown. " + TICK,
-        )
+        self.assertEqual(doc["provider"]["so_what"], UNKNOWN)
+
+    def test_unknown_names_the_gate_and_the_refresh(self):
+        found = stale_quota()
+        found["providers"]["provider-a"]["stale"] = True
+        sentence = section(quota=found)["provider"]["so_what"]
+        self.assertIn("the gate treats it as unknown", sentence)
+        self.assertIn("korapy quota refresh", sentence)
 
     def test_broken_quota_section_reads_no_sentence(self):
         for quota_in in ({"error": "reader failed"}, None, {"providers": None}, []):
@@ -241,10 +250,7 @@ class ProviderSentence(unittest.TestCase):
         found = quota_view()
         found["providers"]["provider-a"]["windows"] = {"weekly": None, "daily": "x"}
         doc = section(quota=found)
-        self.assertEqual(
-            doc["provider"]["so_what"],
-            "No provider allowance is usable; the allowance is unknown. " + TICK,
-        )
+        self.assertEqual(doc["provider"]["so_what"], UNKNOWN)
 
     def test_effective_low_pct_travels_with_the_section(self):
         doc = limits.build_section(
@@ -340,6 +346,34 @@ class SlotsSentence(unittest.TestCase):
         doc = section(resources=made)
         self.assertEqual(doc["slots"]["so_what"], "Room for 3 more agents.")
 
+    def test_negative_charges_drop_the_tick_sentence(self):
+        for charged in ({"cpu_m": -5}, {"memory_mb": -5}):
+            made = resources_with()
+            made["charged"] = charged
+            made["host_budget"] = None
+            doc = section(resources=made)
+            self.assertEqual(doc["slots"]["so_what"], "Room for 3 more agents.", charged)
+
+    def test_fractional_room_reads_no_room(self):
+        doc = section(
+            capacity={
+                "total_cap": 6,
+                "repo_cap": 3,
+                "live": 5.5,
+                "by_project": {},
+                "pending": [],
+            }
+        )
+        self.assertEqual(
+            doc["slots"]["so_what"],
+            "Every agent slot is full; new starts wait for a finish.",
+        )
+        doc = section(drive=drive_with(starts_remaining=0.5))
+        self.assertEqual(
+            doc["slots"]["so_what"],
+            "No starts left today; the day cap is reached.",
+        )
+
     def test_broken_inputs_read_no_sentence(self):
         for params in (
             {"capacity": {"error": "unreadable"}},
@@ -359,6 +393,17 @@ class DiskSentence(unittest.TestCase):
 
     def test_full_disk_is_named(self):
         doc = section(disk={"paths": [{"path": "/cache", "total": 100, "used": 100, "free": 0}]})
+        self.assertEqual(doc["disk"]["so_what"], "The /cache disk is full.")
+
+    def test_fullest_disk_is_named(self):
+        doc = section(
+            disk={
+                "paths": [
+                    {"path": "/state", "total": 100, "used": 10, "free": 0},
+                    {"path": "/cache", "total": 100, "used": 100, "free": 0},
+                ]
+            }
+        )
         self.assertEqual(doc["disk"]["so_what"], "The /cache disk is full.")
 
     def test_broken_disk_reads_no_sentence(self):
@@ -629,6 +674,26 @@ class LimitsContract(ServeCase):
         )
 
 
+class LimitsFallback(unittest.TestCase):
+    """The panel never breaks the document, not even when `limits` is gone."""
+
+    def test_unimportable_limits_reads_an_empty_section(self):
+        import korapy
+        from unittest import mock
+
+        saved_attr = getattr(korapy, "limits")
+        delattr(korapy, "limits")
+        try:
+            with mock.patch.dict(sys.modules, {"korapy.limits": None}):
+                doc = build_doc()["limits"]
+        finally:
+            setattr(korapy, "limits", saved_attr)
+        self.assertEqual(doc["verdict"], [])
+        self.assertEqual(doc["provider"], {"so_what": None, "low_pct": quota.DEFAULT_LOW_PCT})
+        for card in ("github", "slots", "disk"):
+            self.assertEqual(doc[card], {"so_what": None}, card)
+
+
 class FixtureLimits(unittest.TestCase):
     """`dashboard-fixture.json` carries the section, and it cannot rot."""
 
@@ -730,6 +795,12 @@ class LimitsViewSource(unittest.TestCase):
 
         body = function_body(next_text("app.js"), "renderHeldCard")
         self.assertIn('sectionNote(card, "drive", drive)', body)
+
+    def test_held_card_notes_an_unreadable_holds(self):
+        from tests.test_web_dashboard_651 import function_body
+
+        body = function_body(next_text("app.js"), "renderHeldCard")
+        self.assertIn('sectionNote(card, "holds", holds)', body)
 
     def test_budget_big_number_tolerates_a_missing_limit(self):
         from tests.test_web_dashboard_651 import function_body

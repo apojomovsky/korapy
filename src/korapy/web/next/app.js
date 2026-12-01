@@ -817,6 +817,9 @@ function renderHeldCard(holds, drive, nowMs) {
   if (isErrorSection(drive)) {
     sectionNote(card, "drive", drive);
   }
+  if (isErrorSection(holds)) {
+    sectionNote(card, "holds", holds);
+  }
   const rows = limitRows(card);
   const status = loopStatusWord(holds);
   const loopRow = document.createElement("li");

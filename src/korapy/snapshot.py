@@ -628,17 +628,16 @@ def build(
             low_pct=quota_low_pct,
         )
     except Exception:  # noqa: BLE001 - the panel never breaks the document
-        from korapy import limits as limits_fallback
-
-        limits_section = limits_fallback.build_section(
-            quota=None,
-            capacity=None,
-            resources=None,
-            drive=None,
-            disk=None,
-            github=None,
-            holds=None,
-        )
+        line = quota_low_pct
+        if isinstance(line, bool) or not isinstance(line, (int, float)) or not math.isfinite(line):
+            line = 90  # quota.DEFAULT_LOW_PCT owns this; unreachable when limits is
+        limits_section = {
+            "verdict": [],
+            "provider": {"so_what": None, "low_pct": line},
+            "github": {"so_what": None},
+            "slots": {"so_what": None},
+            "disk": {"so_what": None},
+        }
     return {
         "schema_version": SCHEMA_VERSION,
         "fleet_header": header,
