@@ -3144,7 +3144,13 @@ def sync_all(
     except (board.StoreError, sqlite3.Error) as err:
         return 0, [], [f"store repo listing unreadable: {err}"], [], [], [], (), (), ()
     if audit_per_pass is None:
-        audit_per_pass = sync.rolling_audit_limit()
+        try:
+            audit_per_pass = sync.rolling_audit_limit()
+        except settings.SettingsError as err:
+            # The host setting is unreadable, so no repo can audit:
+            # report it as the pass's store line (exit 4 with nothing
+            # synced) instead of raising past the caller.
+            return 0, [], [str(err)], [], [], [], (), (), ()
     for repo in sorted(repos):
         if rest_budget is not None and rest_budget.exhausted:
             break
@@ -3190,7 +3196,10 @@ def sync_all(
         except iface.TrackerRejected as err:
             refused.append(f"{repo}: {err}")
             continue
-        except (iface.TrackerError, settings.SettingsError) as err:
+        except settings.SettingsError as err:
+            store_errors.append(f"{repo}: {err}")
+            continue
+        except iface.TrackerError as err:
             errors.append(f"{repo}: {err}")
             continue
         board_result = sync.sync_board_repo(

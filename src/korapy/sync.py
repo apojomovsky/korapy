@@ -163,11 +163,12 @@ def schema_from_payload(payload) -> BoardSchema:
     return BoardSchema(project_id=project_id, fields=fields)
 
 
-def cached_board_schema(store, tracker, repo, *, now, max_age=None) -> BoardSchema:
+def cached_board_schema(store, tracker, repo, *, now, max_age=None, root=None) -> BoardSchema:
     """The board schema for `repo`, reused from the store cache when fresh.
 
     A cached entry no older than `max_age` (None reads the
-    `board.schema_max_age_s` host setting) costs no tracker call; a
+    `board.schema_max_age_s` setting: the host setting, plus the ops
+    root's project file when `root` is given) costs no tracker call; a
     missing, corrupt or stale entry refreshes live and is stored for
     the next pass. A corrupt entry reads as a miss, so the refresh
     heals it. A live failure past the bound raises to the caller,
@@ -176,7 +177,7 @@ def cached_board_schema(store, tracker, repo, *, now, max_age=None) -> BoardSche
     the pass keeps its live schema and refreshes again next pass.
     """
     if max_age is None:
-        max_age = schema_max_age_limit()
+        max_age = schema_max_age_limit(root)
     try:
         hit = store.board_schema_get(repo)
     except board.StoreError:

@@ -72,6 +72,25 @@ class SchemaMaxAgeLimitTest(unittest.TestCase):
             with self.assertRaises(settings.SettingsError):
                 sync.schema_max_age_limit()
 
+    def test_the_limit_resolves_the_project_file(self):
+        tmp = tempfile.TemporaryDirectory(prefix="korapy-board-schema-root-")
+        self.addCleanup(tmp.cleanup)
+        with open(os.path.join(tmp.name, "korapy.toml"), "w", encoding="utf-8") as handle:
+            handle.write("[board]\nschema_max_age_s = 10\n")
+        with mock.patch.dict(os.environ):
+            os.environ.pop("KORAPY_BOARD_SCHEMA_MAX_AGE_S", None)
+            self.assertEqual(sync.schema_max_age_limit(tmp.name), 10)
+
+    def test_a_broken_project_file_value_is_a_configuration_error(self):
+        tmp = tempfile.TemporaryDirectory(prefix="korapy-board-schema-root-")
+        self.addCleanup(tmp.cleanup)
+        with open(os.path.join(tmp.name, "korapy.toml"), "w", encoding="utf-8") as handle:
+            handle.write('[board]\nschema_max_age_s = "many"\n')
+        with mock.patch.dict(os.environ):
+            os.environ.pop("KORAPY_BOARD_SCHEMA_MAX_AGE_S", None)
+            with self.assertRaises(settings.SettingsError):
+                sync.schema_max_age_limit(tmp.name)
+
 
 class BoardSchemaStoreTest(unittest.TestCase):
     def setUp(self):
@@ -256,6 +275,37 @@ class BoardStepCacheTest(unittest.TestCase):
             self.assertEqual(first.errors, ())
             self.assertEqual(second.errors, ())
             self.assertEqual([call for call in tracker.board_calls if call == "schema"], ["schema"])
+
+    def test_a_project_file_override_reaches_the_board_step(self):
+        from tests.test_board_wiring import FakeBoardTracker
+        from tests.test_tracker import reading
+        from korapy import syncli
+
+        tmp = tempfile.TemporaryDirectory(prefix="korapy-board-schema-root-")
+        self.addCleanup(tmp.cleanup)
+        with open(os.path.join(tmp.name, "korapy.toml"), "w", encoding="utf-8") as handle:
+            handle.write("[board]\nschema_max_age_s = 10\n")
+        with mock.patch.dict(os.environ):
+            os.environ.pop("KORAPY_BOARD_SCHEMA_MAX_AGE_S", None)
+            with board.open_store(os.path.join(tmp.name, "board.sqlite")) as store:
+                tracker = FakeBoardTracker(
+                    items=[reading(repo=REPO, number=7, updated_at=T0)],
+                    board_items=[reading(repo=REPO, number=7, updated_at=T0)],
+                )
+                first = syncli._board_step(
+                    store, tracker, REPO, operators=["alice"], now=T0, root=tmp.name
+                )
+                second = syncli._board_step(
+                    store, tracker, REPO, operators=["alice"], now=T0 + 3600, root=tmp.name
+                )
+                self.assertEqual(first.errors, ())
+                self.assertEqual(second.errors, ())
+                # The host default (3600) would reuse the entry at the
+                # bound; the project file's 10 seconds refreshes it.
+                self.assertEqual(
+                    [call for call in tracker.board_calls if call == "schema"],
+                    ["schema", "schema"],
+                )
 
 
 if __name__ == "__main__":

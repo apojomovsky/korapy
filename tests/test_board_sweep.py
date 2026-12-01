@@ -13,7 +13,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from korapy import board, boardcli, boardstatus, sync
+from korapy import board, boardcli, boardstatus, settings, sync
 from korapy import tracker as iface
 from korapy.github.board import BoardSchema, FieldDef
 from korapy.trackers import SetupEntry
@@ -322,6 +322,24 @@ class PlanTest(SweepCase):
         self.assertEqual(code, 3)
         self.assertIn("boom", self.err.getvalue())
 
+    def test_broken_schema_age_setting_exits_four(self):
+        with mock.patch.dict(os.environ, {"KORAPY_BOARD_SCHEMA_MAX_AGE_S": "many"}):
+            code = self.sweep([entry()], [FakeBoardTracker([])], plan=True)
+        self.assertEqual(code, 4)
+        self.assertIn("KORAPY_BOARD_SCHEMA_MAX_AGE_S", self.err.getvalue())
+
+    def test_schema_age_failure_in_plan_exits_four(self):
+        # The schema-age read itself fails (the entry resolved fine):
+        # the plan reports a usage line, never an outage line.
+        with mock.patch.object(
+            sync,
+            "cached_board_schema",
+            side_effect=settings.SettingsError("board.schema_max_age_s is broken"),
+        ):
+            code = self.sweep([entry()], [FakeBoardTracker([])], plan=True)
+        self.assertEqual(code, 4)
+        self.assertIn("board.schema_max_age_s", self.err.getvalue())
+
     def test_rejected_poll_exits_one(self):
         code = self.sweep(
             [entry()],
@@ -405,6 +423,24 @@ class ApplyTest(SweepCase):
             plan=False,
         )
         self.assertEqual(code, 3)
+
+    def test_apply_broken_schema_age_setting_exits_four(self):
+        with mock.patch.dict(os.environ, {"KORAPY_BOARD_SCHEMA_MAX_AGE_S": "many"}):
+            code = self.sweep([entry()], [FakeBoardTracker([])], plan=False)
+        self.assertEqual(code, 4)
+        self.assertIn("KORAPY_BOARD_SCHEMA_MAX_AGE_S", self.err.getvalue())
+
+    def test_schema_age_failure_in_apply_exits_four(self):
+        # The schema-age read itself fails (the entry resolved fine):
+        # the apply reports a usage line, never an outage line.
+        with mock.patch.object(
+            sync,
+            "cached_board_schema",
+            side_effect=settings.SettingsError("board.schema_max_age_s is broken"),
+        ):
+            code = self.sweep([entry()], [FakeBoardTracker([])], plan=False)
+        self.assertEqual(code, 4)
+        self.assertIn("board.schema_max_age_s", self.err.getvalue())
 
     def test_apply_refused_with_nothing_applied_exits_one(self):
         code = self.sweep(
