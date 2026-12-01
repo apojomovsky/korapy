@@ -906,6 +906,7 @@ class SealTest(unittest.TestCase):
                 ("heavy.py", "systemd-run", "scope_argv"),
                 ("drivestate.py", "systemctl", "timer_state"),
                 ("drive.py", "systemctl", "_timer_systemctl"),
+                ("hubcli.py", "systemctl", "_heartbeat_systemctl"),
                 ("doctor.py", "systemctl", "_check_drive_timer"),
                 ("resourcedoctor.py", "systemctl", "load_slice_actual"),
                 ("resourcedoctor.py", "systemctl", "_check_slices"),
@@ -949,6 +950,7 @@ class SealTest(unittest.TestCase):
             ("heavy", "stop_scope"): ("run",),
             ("resourcedoctor", "load_slice_actual"): ("run",),
             ("drive", "_timer_systemctl"): ("run",),
+            ("hubcli", "install_heartbeat_timer"): ("run",),
         }
         offenders = []
         for name, tree in self._modules("tests"):
