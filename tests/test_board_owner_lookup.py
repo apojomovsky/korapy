@@ -21,6 +21,7 @@ import unittest
 from korapy import tracker as iface
 from korapy.github import board as boardreader
 from korapy.github import gh
+from korapy.github import ghshim
 from tests.test_board_doctor import titles_payload
 from tests.test_board_fields import FakePacer
 from tests.test_board_provision import (
@@ -242,6 +243,70 @@ class ProvisionOwnerLookupTest(unittest.TestCase):
         report = provisioner.ensure_board(spec)
         self.assertEqual(report.created, ())
         self.assertEqual(report.refused, ())
+
+
+class TwoAliasCallLogTest(unittest.TestCase):
+    """Owner-resolution reads land in the shared call log: one redacted line.
+
+    The two-alias reads go through the raw ``run`` seam (``gh.graphql``
+    refuses a body carrying ``errors`` beside partial ``data``), so the
+    helper logs each attempt itself: one line carrying the drive caller
+    tag and the query shape, never query text or variables.
+    """
+
+    def _new_records(self, before):
+        with open(ghshim.log_path(), encoding="utf-8") as handle:
+            lines = [line for line in handle.read().splitlines() if line.strip()]
+        return [json.loads(line) for line in lines[before:]]
+
+    def _record_count(self):
+        try:
+            with open(ghshim.log_path(), encoding="utf-8") as handle:
+                return sum(1 for line in handle.read().splitlines() if line.strip())
+        except FileNotFoundError:
+            return 0
+
+    def test_schema_read_logs_one_redacted_line(self):
+        before = self._record_count()
+        run = BoardFakeRun().script("BoardSchemaByNumber", [noisy_schema_body()])
+        found = reader_for(run).schema()
+        self.assertEqual(found.project_id, "PVT_1")
+        (rec,) = self._new_records(before)
+        self.assertEqual(rec["caller"], "drive")
+        self.assertEqual(rec["shape"], "organization+user")
+        self.assertEqual(rec["exit"], 0)
+        self.assertFalse(rec["throttled"])
+        line = json.dumps(rec)
+        self.assertNotIn(LOGIN, line)
+        self.assertNotIn("projectV2", line)
+
+    def test_owner_resolve_logs_one_redacted_line(self):
+        before = self._record_count()
+        run = ProvisionFakeRun().script("OwnerResolve", [owner_body("user")])
+        provisioner, _spec = provisioner_for(run)
+        self.assertEqual(provisioner._resolve_owner(LOGIN), ("user", "U_1"))
+        (rec,) = self._new_records(before)
+        self.assertEqual(rec["caller"], "drive")
+        self.assertEqual(rec["shape"], "organization+user")
+        self.assertEqual(rec["exit"], 0)
+        self.assertFalse(rec["throttled"])
+        line = json.dumps(rec)
+        self.assertNotIn(LOGIN, line)
+        self.assertNotIn("ProvisionOwnerResolve", line)
+
+    def test_failed_read_logs_one_failing_line(self):
+        before = self._record_count()
+        run = BoardFakeRun().script(
+            "BoardSchemaByNumber",
+            [gh.GhError("other", "boom")],
+        )
+        with self.assertRaisesRegex(iface.TrackerError, "board unreachable"):
+            reader_for(run).schema()
+        (rec,) = self._new_records(before)
+        self.assertEqual(rec["caller"], "drive")
+        self.assertEqual(rec["shape"], "organization+user")
+        self.assertNotEqual(rec["exit"], 0)
+        self.assertFalse(rec["throttled"])
 
 
 class DoctorResolvesUserOwnedBoardTest(unittest.TestCase):

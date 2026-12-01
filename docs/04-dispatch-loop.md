@@ -1,6 +1,6 @@
 # 04: the dispatch loop (`korapy drive`)
 
-Status: design, awaiting maintainer approval. No code ships with this doc.
+Status: partly built (the pass, the eligibility hook, gating, claims and starts ship as `drive.py`, `eligibility.py` and `policies.py`; the pipeline and wake follow-ups remain in 22 and 29).
 
 The loop is the part of korapy that keeps a fleet busy with no human
 typing `korapy launch`. Each tick it syncs the board from the tracker,
