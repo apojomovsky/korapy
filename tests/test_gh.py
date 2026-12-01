@@ -1130,3 +1130,25 @@ class PacerPriorityTest(unittest.TestCase):
         pacer = PriorityPacer()
         gh.paced_run(["api", "x"], run=lambda args, **kw: "ok", pacer=pacer)
         self.assertEqual(seen, [gh.LOOP_PRIORITY])
+
+    def test_graphql_priority_reaches_the_bucket(self):
+        seen = []
+
+        class PriorityPacer(HeaderCaptureTest.RecordingPacer):
+            def acquire(self, cost=gh.GRAPHQL_CALL_COST, resource=None, priority=None):
+                seen.append((resource, priority))
+                self.acquired.append(cost)
+
+        def run(args, **kwargs):
+            return json.dumps({"data": {}})
+
+        pacer = PriorityPacer()
+        gh.graphql("query { viewer { login } }", run=run, pacer=pacer)
+        self.assertEqual(seen, [("graphql", gh.LOOP_PRIORITY)])
+        gh.graphql(
+            "query { viewer { login } }",
+            run=run,
+            pacer=pacer,
+            priority=gh.AGENT_PRIORITY,
+        )
+        self.assertEqual(seen, [("graphql", gh.LOOP_PRIORITY), ("graphql", gh.AGENT_PRIORITY)])

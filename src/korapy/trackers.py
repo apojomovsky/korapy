@@ -362,10 +362,11 @@ class RestBudget:
         """Count ``run``'s REST calls against this budget.
 
         Returns a runner with the same ``(args, *rest)`` shape: each
-        REST call counts one before it runs (an attempt spends, like
-        the call log counts attempts), and past the cap the call
-        raises ``RestBudgetSpent`` instead of running. GraphQL calls
-        pass through uncounted.
+        logical REST call counts one before it runs, and past the cap
+        the call raises ``RestBudgetSpent`` instead of running. The
+        budget counts the wrapped call, not the transport attempts
+        inside it, so a reset-wait retry that re-sends the same call
+        still spends one. GraphQL calls pass through uncounted.
         """
 
         def capped(args, *rest, **kwargs):

@@ -1511,5 +1511,36 @@ class HubVersionMappingTest(unittest.TestCase):
         self.assertIn(str(hub.HUB_API), str(caught.exception))
 
 
+class InPassForgePriorityTest(unittest.TestCase):
+    """The pass's own forge merges on the agent share.
+
+    A rate-limited merge is left for the next pass, but a merely busy
+    loop share must not stop it: the in-pass runner spends the reserve
+    the loop's own reads stop at. Pinned end to end: one in-pass call
+    into a recording bucket asserts ``AGENT_PRIORITY`` reaches
+    ``acquire``.
+    """
+
+    def test_in_pass_run_draws_the_agent_share(self):
+        from korapy.github import gh
+
+        priorities = []
+
+        class RecordingPacer:
+            def acquire(self, cost=gh.GRAPHQL_CALL_COST, resource=None, priority=None):
+                priorities.append(priority)
+
+            def cooldown(self, seconds):
+                return None
+
+        out = drivehub.in_pass_gh_run(
+            ["api", "repos/acme/app/merges"],
+            run=lambda args, **kwargs: "{}",
+            pacer=RecordingPacer(),
+        )
+        self.assertEqual(out, "{}")
+        self.assertEqual(priorities, [gh.AGENT_PRIORITY])
+
+
 if __name__ == "__main__":
     unittest.main()
