@@ -8,6 +8,14 @@
 // of passing for current.
 
 import { STAGES } from "./words.js";
+import {
+  buildAgentPane,
+  findAgent,
+  renderUnknownPane,
+  stopPeek,
+  ticketRefOf,
+  updateAgentPane,
+} from "./agent.js";
 import { POLL_MS, TOKEN_KEY } from "../api.js";
 
 const TICK_MS = 1000;
@@ -25,7 +33,6 @@ const PLACEHOLDERS = {
   limits: "The limits view lands in a later ticket.",
   log: "The log view lands in a later ticket.",
   ticket: "The ticket detail lands in a later ticket.",
-  agent: "The agent pane lands in a later ticket.",
 };
 
 const state = {
@@ -35,6 +42,12 @@ const state = {
   offline: false,
   needsToken: false,
 };
+
+// The open agent pane: the live refs the polls write into, the id
+// they belong to, and the row link that opened it for focus return.
+let paneRefs = null;
+let paneAgentId = null;
+let agentOpener = null;
 
 function textEl(tag, text) {
   const node = document.createElement(tag);
@@ -172,8 +185,67 @@ function renderNotice(route) {
   }
 }
 
-function ticketRef(route) {
-  return route.repo === null ? "#" + route.number : route.repo + "#" + route.number;
+function effectiveNowS() {
+  if (state.snapshotNowS === null) {
+    return null;
+  }
+  return state.snapshotNowS + state.ageS;
+}
+
+// The agent route: the pane for a listed id, the miss wording for an
+// unknown one, a loading card until the first snapshot arrives. A
+// snapshot refresh writes the facts in place, so focus never moves;
+// only a new id rebuilds the pane and restarts the peek.
+function renderAgentRoute(route) {
+  document.title = "Agent " + route.id + " - korapy";
+  const holder = document.getElementById("view");
+  if (state.doc === null) {
+    stopPeek();
+    paneRefs = null;
+    paneAgentId = null;
+    holder.replaceChildren();
+    const section = document.createElement("section");
+    section.className = "card";
+    section.setAttribute("aria-label", "Agent");
+    const heading = textEl("h1", "Agent");
+    heading.className = "visually-hidden";
+    section.appendChild(heading);
+    section.appendChild(textEl("p", "Loading agent " + route.id + "."));
+    holder.appendChild(section);
+    return;
+  }
+  const agent = findAgent(state.doc, route.id);
+  if (agent === null) {
+    stopPeek();
+    paneRefs = null;
+    paneAgentId = null;
+    renderUnknownPane(holder, route.id);
+    return;
+  }
+  if (paneAgentId !== route.id || paneRefs === null) {
+    stopPeek();
+    holder.replaceChildren();
+    const opener = document.activeElement;
+    agentOpener =
+      opener instanceof HTMLElement && opener.tagName === "A" ? opener : null;
+    paneRefs = buildAgentPane(holder, {
+      agent,
+      doc: state.doc,
+      nowS: effectiveNowS(),
+      token: readToken(),
+    });
+    paneAgentId = route.id;
+    return;
+  }
+  updateAgentPane(paneRefs, { agent, doc: state.doc, nowS: effectiveNowS() });
+}
+
+function leaveAgentPane() {
+  if (paneRefs !== null) {
+    stopPeek();
+    paneRefs = null;
+    paneAgentId = null;
+  }
 }
 
 function renderView(route) {
@@ -183,7 +255,6 @@ function renderView(route) {
     limits: "Limits",
     log: "Log",
     ticket: "Ticket",
-    agent: "Agent",
   };
   const title = titles[route.view] || "Home";
   document.title = title + " - korapy";
@@ -196,12 +267,8 @@ function renderView(route) {
   heading.className = route.view === "home" ? "visually-hidden" : "card__title";
   section.appendChild(heading);
   if (route.view === "ticket") {
-    const ref = textEl("p", ticketRef(route));
-    ref.className = "ref";
-    section.appendChild(ref);
-  }
-  if (route.view === "agent") {
-    const ref = textEl("p", route.id);
+    const named = ticketRefOf(route.repo, route.number);
+    const ref = textEl("p", named === null ? "#" + route.number : named);
     ref.className = "ref";
     section.appendChild(ref);
   }
@@ -263,6 +330,9 @@ async function poll() {
   state.needsToken = false;
   renderFreshness();
   renderOffline();
+  if (parseRoute(window.location.hash).view === "agent") {
+    renderAgentRoute(parseRoute(window.location.hash));
+  }
 }
 
 function tick() {
@@ -274,16 +344,46 @@ function tick() {
   if (state.offline) {
     renderOffline();
   }
+  if (parseRoute(window.location.hash).view === "agent" && paneRefs !== null) {
+    renderAgentRoute(parseRoute(window.location.hash));
+  }
 }
 
 function render() {
   const route = parseRoute(window.location.hash);
   renderNav(route);
   renderNotice(route);
-  renderView(route);
+  if (route.view === "agent") {
+    renderAgentRoute(route);
+  } else {
+    leaveAgentPane();
+    renderView(route);
+  }
   renderFreshness();
   renderOffline();
 }
+
+// Escape closes the agent pane and returns focus to the row link
+// that opened it. Polling never moves focus; only this hand press
+// does, back to where the hand was.
+window.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape") {
+    return;
+  }
+  if (event.target instanceof HTMLElement && (event.target.tagName === "INPUT" || event.target.tagName === "TEXTAREA")) {
+    return;
+  }
+  if (parseRoute(window.location.hash).view !== "agent") {
+    return;
+  }
+  event.preventDefault();
+  const opener = agentOpener;
+  agentOpener = null;
+  window.location.hash = "#/";
+  if (opener !== null && opener.isConnected) {
+    opener.focus();
+  }
+});
 
 window.addEventListener("hashchange", render);
 render();
