@@ -1,6 +1,6 @@
 # 01: onboarding a project
 
-Status: slices 1 to 3 built (inline `korapy init` with detection, `korapy.toml`, hooks, the overlay and the host registration, plus `korapy uninit`; and the split layout with `korapy init --ops`/`uninit --ops`); prompts are still design, not built. Decided 2026-10-26: `korapy.toml` at the root, `init` asks with detected defaults (`--yes` and `--set` for headless), `new` scaffolds a minimal language-agnostic repository.
+Status: partly built (slices 1 to 3 ship: inline `korapy init` with detection, `korapy.toml`, hooks, the overlay and the host registration, plus `korapy uninit`, and the split layout with `korapy init --ops`/`uninit --ops`; onboarding prompts remain design). Decided 2026-10-26: `korapy.toml` at the root, `init` asks with detected defaults (`--yes` and `--set` for headless), `new` scaffolds a minimal language-agnostic repository.
 
 korapy should take a project from zero to its first agent in a few commands, whether the project is a repository that already exists or one that does not exist yet. korapy is opinionated about how agents run. It should not be opinionated about the project: its language, its branch names, its labels, its test command or its prompts.
 
@@ -54,7 +54,7 @@ korapy new my-repo             # or a new project: scaffold, then init
 
 korapy doctor                  # is this project ready to run agents?
 korapy launch 42               # the first agent, on issue #42
-korapy drive install-timer   # repeat the pass every five minutes (explicit; nothing enables it for you)
+korapy drive install-timer   # repeat the pass with a gap between passes (explicit; nothing enables it for you)
 korapy drive --plan          # what the next pass would do, without changing anything
 ```
 
@@ -62,12 +62,14 @@ The timer is the one explicit operator step for repeating the pass:
 `install-timer` writes `korapy-drive.service` and `korapy-drive.timer`
 into `~/.config/systemd/user/`, reloads the manager, and enables the
 timer starting now. Nothing in korapy installs or enables units on its
-own, and no pass touches the timer. The timer wakes one pass every five
-minutes and catches up one missed tick after a reboot (`Persistent`).
+own, and no pass touches the timer. The timer starts one pass once the
+`drive.period` gap after the previous pass ends (default `5min`), with
+no catch-up when a pass overruns: a slow pass delays the next one
+instead of stacking behind it.
 It starts `korapy drive` from the `make install` location; when korapy
 lives elsewhere, edit the installed `ExecStart` line, which korapy
-never rewrites. A different cadence is the `drive.period` setting
-plus a reinstall, which bakes it into the installed `OnCalendar`
+never rewrites. A different gap is the `drive.period` setting
+plus a reinstall, which bakes it into the installed `OnUnitInactiveSec`
 line (a hand edit there also works, until the next reinstall
 overwrites it). The timer runs while the user manager runs, so keep
 linger on (the doctor checks that too). `korapy doctor` reports a
@@ -97,7 +99,7 @@ Everything a project might reasonably do differently is a named setting with a d
 | `git.branch` | `{type}/{issue}-{slug}` | a template that must render `<type>/<n>-<slug>` (lowercase type, no leading zero in `<n>`); `feature/{issue}` alone does not |
 | `git.worktrees` | `.worktrees/` | relative to the clone |
 | `git.commits.conventional` | `true` | the commit-msg hook can be turned off |
-| `board.ready` | label `ready` | which issues an agent may take |
+| `board.ready` | `''` (empty) | the label dispatch requires when set; `init` writes `ready` for new projects |
 | `board.labels` | `needs-triage`, `needs-decision`, `priority:*` | names only; the meanings are korapy's |
 | `checks.test` | detected (see 3) | the command the agent and takeoff run |
 | `checks.takeoff` | `[checks.test]` | any list of commands; each must exit 0 |

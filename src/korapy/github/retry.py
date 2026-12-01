@@ -128,6 +128,42 @@ def _give_up(budget_s: float, reset: float | None, detail: str = "") -> GhError:
     )
 
 
+def read_rate_limit(run) -> dict:
+    """The live `rate_limit` payload as plain per-resource data.
+
+    Returns ``{"core": {"remaining": int | None, "reset": float | None},
+    "graphql": {...}}`` for the `rate-limit` verb: one REST read through
+    the injected `run` (the production verb paces it on the shared bucket).
+    Anything unusable raises ``GhError("unavailable")``, so the verb
+    reports exit 3 and never a refusal. A resource the payload does not
+    name reads as unknown (None), never a guess.
+    """
+    try:
+        payload = json.loads(run(["api", "rate_limit"]))
+    except GhError:
+        raise
+    except Exception as err:
+        raise GhError("unavailable", f"rate limit unreachable: {err}") from err
+    if not isinstance(payload, dict):
+        raise GhError("unavailable", f"unusable rate_limit answer: {payload!r}")
+    resources = payload.get("resources")
+    if not isinstance(resources, dict):
+        raise GhError("unavailable", f"unusable rate_limit answer: {payload!r}")
+    out = {}
+    for name in ("core", "graphql"):
+        entry = resources.get(name)
+        remaining = entry.get("remaining") if isinstance(entry, dict) else None
+        reset = entry.get("reset") if isinstance(entry, dict) else None
+        if isinstance(remaining, bool) or not isinstance(remaining, int):
+            remaining = None
+        if isinstance(reset, bool) or not isinstance(reset, (int, float)):
+            reset = None
+        else:
+            reset = float(reset)
+        out[name] = {"remaining": remaining, "reset": reset}
+    return out
+
+
 def run_with_reset_wait(run, args, *, budget_s, now, sleep, stop=None) -> str:
     """Run `run(args)`, waiting out rate limits until `budget_s` is spent.
 

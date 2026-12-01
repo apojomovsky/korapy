@@ -172,7 +172,7 @@ class PeekAndClock(unittest.TestCase):
 
 
 class SchemaGate(unittest.TestCase):
-    """The shell renders document schema 4."""
+    """The shell renders document schema 6."""
 
     def test_shell_schema_matches_the_server(self):
         app = web_text("app.js")

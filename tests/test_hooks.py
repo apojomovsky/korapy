@@ -94,6 +94,54 @@ class CommitMsg(Repo):
         self.assertEqual(r.returncode, 0, r.stderr)
 
 
+class PreCommit(Repo):
+    """The pre-commit hook gates format and staged lines, never the suite."""
+
+    hooks = ("pre-commit",)
+
+    def setUp(self):
+        super().setUp()
+        # The hook resolves korapy the way `uv run` does in the real
+        # checkout; the scratch repo has no project, so put the real
+        # sources on the path instead.
+        src = Path(__file__).resolve().parent.parent / "src"
+        self.env = dict(self.env, PYTHONPATH=str(src))
+
+    def stage(self, name, text):
+        (self.repo / name).write_text(text)
+        git(self.repo, "add", name, env=self.env)
+
+    def commit_staged(self, message="chore: x"):
+        return git(self.repo, "commit", "-q", "-m", message, env=self.env)
+
+    def test_a_clean_python_commit_passes(self):
+        self.stage("a.py", "VALUE = 1\n")
+        self.assertEqual(self.commit_staged().returncode, 0)
+
+    def test_a_docs_only_commit_passes(self):
+        self.stage("notes.md", "just words\n")
+        self.assertEqual(self.commit_staged().returncode, 0)
+
+    def test_an_unformatted_file_is_refused(self):
+        self.stage("a.py", "VALUE   =   1\n")
+        r = self.commit_staged()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("format check", r.stderr)
+
+    def test_a_staged_em_dash_is_refused(self):
+        self.stage("a.py", "VALUE = 1\n" + "# " + "\u2014" + "\n")
+        r = self.commit_staged()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("em-dash", r.stderr)
+
+    def test_a_staged_foreign_email_is_refused(self):
+        content = 'CONTACT = "USER_AT_HOST"\n'.replace("USER_AT_HOST", "jane@" + "private.example")
+        self.stage("a.py", content)
+        r = self.commit_staged()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("personal-data", r.stderr)
+
+
 class PrePush(Repo):
     hooks = ("pre-push",)
 
@@ -203,6 +251,12 @@ class MatrixProof(PrePush):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("green matrix", r.stdout + r.stderr)
 
+    def test_a_push_with_no_python_change_skips_tests_and_typecheck(self):
+        self.commit("chore: three", name="h")
+        r = self.push("origin", "master")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("skipping tests and the type check", r.stdout + r.stderr)
+
     def test_a_matrix_skip_leaves_the_own_stamp_on_the_older_tree(self):
         self.commit("chore: three", name="h")
         self.write_stamp()
@@ -268,6 +322,49 @@ class MatrixProof(PrePush):
         r = self.push("origin", "master")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn("green matrix", r.stdout + r.stderr)
+
+
+class SubsetPush(PrePush):
+    """A push touching one module runs the type check plus its own tests.
+
+    The pure `plan`/`report` units cover the decision; this covers the
+    shell dispatch the hook adds around it: the `subset` word split, the
+    `uv check` run, and the `unittest` run over the named modules.
+    """
+
+    def setUp(self):
+        super().setUp()
+        # The plan step resolves korapy the way `uv run` does in the real
+        # checkout; the scratch repo has no project, so put the real
+        # sources on the path instead. The proof step reads the takeoff
+        # cache, which points at a scratch dir like everywhere else.
+        src = Path(__file__).resolve().parent.parent / "src"
+        cache = Path(self.tmp.name) / "cache"
+        cache.mkdir(exist_ok=True)
+        self.env = dict(self.env, PYTHONPATH=str(src), KORAPY_CACHE=str(cache))
+
+    def push_change(self, test_body):
+        target = self.repo / "tests" / "test_ok.py"
+        target.write_text(
+            "import unittest\n\n\nclass Ok(unittest.TestCase):\n"
+            f"    def test_ok(self):\n        {test_body}\n"
+        )
+        git(self.repo, "add", "tests/test_ok.py", env=self.env)
+        git(self.repo, "commit", "-q", "-m", "chore: three", env=self.env)
+        return git(self.repo, "push", "origin", "master", env=self.env)
+
+    def test_a_python_change_runs_the_type_check_and_its_tests(self):
+        r = self.push_change("self.assertTrue(True)")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = r.stdout + r.stderr
+        self.assertIn("affected test module(s)", out)
+        self.assertIn("tests.test_ok", out)
+        self.assertNotIn("whole suite", out)
+
+    def test_a_broken_test_module_fails_the_push(self):
+        r = self.push_change("self.fail('broken')")
+        self.assertNotEqual(r.returncode, 0, r.stderr)
+        self.assertIn("affected tests failed", r.stdout + r.stderr)
 
 
 class PackagedHooks(unittest.TestCase):

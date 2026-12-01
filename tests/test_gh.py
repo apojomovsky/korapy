@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from korapy.github import gh
+from korapy.github import gh, ghshim
 
 
 def _popen(returncode=0, stdout="", stderr=""):
@@ -760,17 +760,20 @@ class NoteReportedTest(unittest.TestCase):
     def test_spending_one_resource_leaves_the_other(self):
         # Isolation, not reports: draining REST must not move the
         # GraphQL gate, and draining GraphQL must not move the REST one.
+        # Capacities clear the loop reserve, so the loop class drains.
         with tempfile.TemporaryDirectory() as tmp:
-            pacer = self.make_pacer(tmp, capacity=4.0, max_wait_s=0.0)
-            pacer.acquire(cost=4.0, resource="core")
+            pacer = self.make_pacer(tmp, capacity=40.0, max_wait_s=0.0)
+            pacer.acquire(cost=10.0, resource="core")
             with self.assertRaises(gh.GhError):
                 pacer.acquire(cost=1.0, resource="core")
+            pacer.acquire(cost=1.0, resource="core", priority=gh.AGENT_PRIORITY)
             pacer.acquire(cost=1.0, resource="graphql")
         with tempfile.TemporaryDirectory() as tmp:
-            pacer = self.make_pacer(tmp, capacity=4.0, max_wait_s=0.0)
-            pacer.acquire(cost=4.0, resource="graphql")
+            pacer = self.make_pacer(tmp, capacity=40.0, max_wait_s=0.0)
+            pacer.acquire(cost=10.0, resource="graphql")
             with self.assertRaises(gh.GhError):
                 pacer.acquire(cost=1.0, resource="graphql")
+            pacer.acquire(cost=1.0, resource="graphql", priority=gh.AGENT_PRIORITY)
             pacer.acquire(cost=1.0, resource="core")
 
 
@@ -781,7 +784,7 @@ class HeaderCaptureTest(unittest.TestCase):
             self.notes = []
             self.cooldowns = []
 
-        def acquire(self, cost=gh.GRAPHQL_CALL_COST, resource=None):
+        def acquire(self, cost=gh.GRAPHQL_CALL_COST, resource=None, priority=None):
             self.acquired.append(cost)
 
         def cooldown(self, seconds):
@@ -891,6 +894,39 @@ class HeaderCaptureTest(unittest.TestCase):
         # the default instead of being dropped.
         self.assertEqual(notes, [("core", 2500, 2000.0)])
 
+    def test_note_transport_headers_forwards_a_mapping(self):
+        pacer = self.RecordingPacer()
+        with mock.patch.object(gh, "_pacer", return_value=pacer):
+            gh.note_transport_headers(
+                {
+                    "X-RateLimit-Remaining": "2500",
+                    "X-RateLimit-Reset": "2000",
+                    "X-RateLimit-Resource": "graphql",
+                },
+                "graphql",
+            )
+        self.assertEqual(pacer.notes, [("graphql", 2500, 2000.0)])
+
+    def test_note_transport_headers_ignores_a_partial_mapping(self):
+        pacer = self.RecordingPacer()
+        with mock.patch.object(gh, "_pacer", return_value=pacer):
+            gh.note_transport_headers({"X-RateLimit-Remaining": "2500"}, "core")
+            gh.note_transport_headers({}, "core")
+        self.assertEqual(pacer.notes, [])
+
+    def test_note_transport_headers_never_breaks_a_call(self):
+        class NoNote:
+            pass
+
+        with mock.patch.object(gh, "_pacer", return_value=NoNote()):
+            gh.note_transport_headers(
+                {"x-ratelimit-remaining": "1", "x-ratelimit-reset": "2"}, "core"
+            )
+        with mock.patch.object(gh, "_pacer", side_effect=OSError("no bucket")):
+            gh.note_transport_headers(
+                {"x-ratelimit-remaining": "1", "x-ratelimit-reset": "2"}, "core"
+            )
+
 
 class DefaultBudgetTest(unittest.TestCase):
     def test_the_retry_bound_resolves_once_per_process(self):
@@ -953,3 +989,166 @@ class DependsOnTest(unittest.TestCase):
             gh.depends_blocked_by("acme/app", "Depends on #3 and other/repo#5"),
             ["acme/app#3", "other/repo#5"],
         )
+
+
+class DriveCallLogTest(unittest.TestCase):
+    """The drive's own calls land in the shared call log: one redacted line.
+
+    No subprocess runs: the run seam is injected, and the log lands in
+    the suite's hermetic state dir. Every line carries the drive caller
+    tag and a shape, and never argument or body text.
+    """
+
+    def _new_records(self, before):
+        with open(ghshim.log_path(), encoding="utf-8") as handle:
+            lines = [line for line in handle.read().splitlines() if line.strip()]
+        return [json.loads(line) for line in lines[before:]]
+
+    def _record_count(self):
+        try:
+            with open(ghshim.log_path(), encoding="utf-8") as handle:
+                return sum(1 for line in handle.read().splitlines() if line.strip())
+        except FileNotFoundError:
+            return 0
+
+    def test_paced_call_appends_one_redacted_line(self):
+        before = self._record_count()
+        pacer = HeaderCaptureTest.RecordingPacer()
+        out = gh.paced_run(
+            ["api", "repos/acme/lib", "--jq", ".default_branch"],
+            run=lambda args, **kw: '{"default_branch": "main"}',
+            pacer=pacer,
+        )
+        self.assertEqual(out, '{"default_branch": "main"}')
+        (rec,) = self._new_records(before)
+        self.assertEqual(rec["caller"], "drive")
+        self.assertEqual(rec["shape"], "api <arg>")
+        self.assertEqual(rec["exit"], 0)
+        self.assertFalse(rec["throttled"])
+        self.assertNotIn("repos/acme/lib", json.dumps(rec))
+
+    def test_graphql_call_appends_one_line_with_shape(self):
+        before = self._record_count()
+        pacer = HeaderCaptureTest.RecordingPacer()
+
+        def run(args, **kwargs):
+            self.assertEqual(args[:2], ["api", "graphql"])
+            return json.dumps({"data": {"user": {"login": "acme"}}})
+
+        out = gh.graphql(
+            "query($login:String!){ user(login:$login){ login } }",
+            run=run,
+            pacer=pacer,
+            login="s3cr3t-login",
+        )
+        self.assertEqual(out, {"user": {"login": "acme"}})
+        (rec,) = self._new_records(before)
+        self.assertEqual(rec["caller"], "drive")
+        self.assertEqual(rec["shape"], "user")
+        self.assertEqual(rec["exit"], 0)
+        self.assertFalse(rec["throttled"])
+        line = json.dumps(rec)
+        self.assertNotIn("s3cr3t-login", line)
+        self.assertNotIn("user(login", line)
+
+    def test_rate_limited_paced_call_marks_throttled(self):
+        before = self._record_count()
+        pacer = HeaderCaptureTest.RecordingPacer()
+
+        def run(args, **kwargs):
+            raise gh.GhError("unavailable", "API rate limit exceeded for user ID 1.")
+
+        with self.assertRaises(gh.GhError):
+            gh.paced_run(["api", "x"], run=run, pacer=pacer)
+        (rec,) = self._new_records(before)
+        self.assertEqual(rec["caller"], "drive")
+        self.assertTrue(rec["throttled"])
+        self.assertNotEqual(rec["exit"], 0)
+
+
+class PacerPriorityTest(unittest.TestCase):
+    """Two classes in the bucket: the loop stops at the reserve, agents spend it.
+
+    The reserve keeps a share of each resource sub-balance for agent and
+    forge-action calls. A loop-class acquire that would dip into it fails
+    fast (no nap), so the step stops early; an agent-class acquire spends
+    the same points without waiting.
+    """
+
+    def make_pacer(self, tmp, **kwargs):
+        kwargs.setdefault("now", lambda: 1000.0)
+        kwargs.setdefault("sleep", lambda s: None)
+        return gh.GraphqlPacer(os.path.join(tmp, "pacing.json"), **kwargs)
+
+    def test_loop_acquire_fails_fast_at_the_reserve_without_sleeping(self):
+        sleeps = []
+        with tempfile.TemporaryDirectory() as tmp:
+            pacer = self.make_pacer(tmp, capacity=40.0, max_wait_s=0.0, sleep=sleeps.append)
+            pacer.acquire(cost=10.0, resource="core")
+            with self.assertRaises(gh.GhError) as caught:
+                pacer.acquire(cost=1.0, resource="core")
+            self.assertEqual(caught.exception.kind, "unavailable")
+            self.assertIn("loop share exhausted", str(caught.exception))
+            self.assertEqual(sleeps, [])
+
+    def test_agent_acquire_spends_the_same_points_without_waiting(self):
+        sleeps = []
+        with tempfile.TemporaryDirectory() as tmp:
+            pacer = self.make_pacer(tmp, capacity=40.0, max_wait_s=0.0, sleep=sleeps.append)
+            pacer.acquire(cost=10.0, resource="core")
+            pacer.acquire(cost=5.0, resource="core", priority=gh.AGENT_PRIORITY)
+            self.assertEqual(sleeps, [])
+            with open(os.path.join(tmp, "pacing.json")) as handle:
+                self.assertEqual(json.load(handle)["core_tokens"], 25.0)
+
+    def test_loop_acquire_resumes_once_refill_covers_the_reserve(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            now = [1000.0]
+            pacer = self.make_pacer(tmp, capacity=40.0, max_wait_s=0.0, now=lambda: now[0])
+            pacer.acquire(cost=10.0, resource="core")
+            with self.assertRaises(gh.GhError):
+                pacer.acquire(cost=1.0, resource="core")
+            now[0] += 120.0
+            pacer.acquire(cost=1.0, resource="core")
+
+    def test_the_reserve_guards_each_resource_on_its_own(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pacer = self.make_pacer(tmp, capacity=40.0, max_wait_s=0.0)
+            pacer.acquire(cost=10.0, resource="core")
+            with self.assertRaises(gh.GhError):
+                pacer.acquire(cost=1.0, resource="core")
+            pacer.acquire(cost=1.0, resource="graphql")
+
+    def test_paced_calls_default_to_the_loop_class(self):
+        seen = []
+
+        class PriorityPacer(HeaderCaptureTest.RecordingPacer):
+            def acquire(self, cost=gh.GRAPHQL_CALL_COST, resource=None, priority=None):
+                seen.append(priority)
+                self.acquired.append(cost)
+
+        pacer = PriorityPacer()
+        gh.paced_run(["api", "x"], run=lambda args, **kw: "ok", pacer=pacer)
+        self.assertEqual(seen, [gh.LOOP_PRIORITY])
+
+    def test_graphql_priority_reaches_the_bucket(self):
+        seen = []
+
+        class PriorityPacer(HeaderCaptureTest.RecordingPacer):
+            def acquire(self, cost=gh.GRAPHQL_CALL_COST, resource=None, priority=None):
+                seen.append((resource, priority))
+                self.acquired.append(cost)
+
+        def run(args, **kwargs):
+            return json.dumps({"data": {}})
+
+        pacer = PriorityPacer()
+        gh.graphql("query { viewer { login } }", run=run, pacer=pacer)
+        self.assertEqual(seen, [("graphql", gh.LOOP_PRIORITY)])
+        gh.graphql(
+            "query { viewer { login } }",
+            run=run,
+            pacer=pacer,
+            priority=gh.AGENT_PRIORITY,
+        )
+        self.assertEqual(seen, [("graphql", gh.LOOP_PRIORITY), ("graphql", gh.AGENT_PRIORITY)])

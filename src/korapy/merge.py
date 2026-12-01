@@ -90,9 +90,10 @@ AUTO_SETTING = "merge.auto"
 settings.register(
     AUTO_SETTING,
     bool,
-    True,
+    False,
     "the drive pass merges a pull request that meets every readiness criterion; "
-    "false only reports readiness, never merges",
+    "false only reports readiness, never merges (opt in per project by setting "
+    "merge.auto = true)",
 )
 
 
@@ -233,11 +234,11 @@ def _open_lock(path: str) -> int:
     parent = os.path.dirname(path)
     if parent:
         try:
-            os.makedirs(parent, exist_ok=True)
+            paths.ensure_dir(parent)
         except OSError as err:
             raise MergeError(f"cannot set up the merge lock: {err}") from None
     try:
-        return os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+        return os.open(path, os.O_CREAT | os.O_RDWR, paths.FILE_MODE)
     except OSError as err:
         raise MergeError(f"cannot open the merge lock {path}: {err}") from None
 
@@ -272,6 +273,18 @@ def _locked(path: str):
         yield
     finally:
         os.close(fd)
+
+
+@contextlib.contextmanager
+def locked(repo: str):
+    """Hold the per-repo merge lock while the caller merges.
+
+    The same lock `run_merge` takes, so the `pr-merge` verb and `korapy
+    merge` never land one repository twice: contention raises `MergeBusy`
+    (exit 2, try later), a lock setup failure raises `MergeError`.
+    """
+    with _locked(lock_path(repo)):
+        yield
 
 
 #: The kernel's live lock table: the source of the lockless probe.
@@ -349,6 +362,23 @@ def _check_review(ticket_repo: str, ticket_number: int, record, found, head: str
             FAIL,
             f"no approving review record for {ticket_repo} {ticket_number} commit {short}",
         )
+    if reviewrecord.proving_leaf(record, ticket_repo, ticket_number) is None:
+        return Check(
+            "review",
+            FAIL,
+            f"the review record for commit {short} is unproven: "
+            f"`{record.get('reviewer') or 'a reviewer'}` was not started by the drive "
+            "as a reviewer for this ticket, or the record names no session under "
+            "its leaf; a reviewer the drive started records again with its own session",
+        )
+    if reviewrecord.is_self_review(record):
+        return Check(
+            "review",
+            FAIL,
+            f"the review record for commit {short} is a self-review by "
+            f"`{record.get('reviewer')}`: the author cannot approve its own change; "
+            "ask another reviewer for a verdict with a new review",
+        )
     if not reviewrecord.approves(record):
         return Check(
             "review",
@@ -406,10 +436,11 @@ def _check_comments(threads, error: str) -> Check:
     return Check("comments", OK_S, "no unresolved threads and no unanswered change request")
 
 
-def _check_objectives(body, ticket_number: int, record) -> Check:
+def _check_objectives(body, ticket_number: int, record, ticket_repo: str) -> Check:
     """The body links the ticket and the record's findings are settled.
 
-    Pure over the PR body and the approving review record. A missing
+    Pure over the PR body and the approving review record, plus the
+    ticket's short repo for the provenance read. A missing, unproven
     or blocking record fails; so does any finding still wanting a fix
     round (graded against the shared fix-round default, so ungradable
     findings fail closed), and a body that never links the ticket.
@@ -422,6 +453,21 @@ def _check_objectives(body, ticket_number: int, record) -> Check:
             FAIL,
             "no approving review record: objectives need an approve or "
             "approve-with-findings record with every finding filed or fixed",
+        )
+    if reviewrecord.proving_leaf(record, ticket_repo, ticket_number) is None:
+        return Check(
+            "objectives",
+            FAIL,
+            "the review record is unproven: objectives need an approve or "
+            "approve-with-findings record from a reviewer the drive started "
+            "for this ticket",
+        )
+    if reviewrecord.is_self_review(record):
+        return Check(
+            "objectives",
+            FAIL,
+            "the review record is a self-review: objectives need an approve or "
+            "approve-with-findings record from a reviewer other than the author",
         )
     if not reviewrecord.approves(record):
         return Check(
@@ -534,7 +580,7 @@ def _evaluate(
     checks.append(_check_review(ticket_repo, ticket_number, record, found, head))
     if full:
         checks.append(_check_comments(threads, threads_error))
-        checks.append(_check_objectives(pr.body, ticket_number, record))
+        checks.append(_check_objectives(pr.body, ticket_number, record, ticket_repo))
         checks.append(_check_tests(files, files_error, pr.labels))
     if "checks" in skip_set:
         checks.append(Check("checks", SKIPPED, "skipped by --skip checks"))

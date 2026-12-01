@@ -70,17 +70,19 @@ class FakePacer:
         self.error = error
         self.acquired = []
         self.resources = []
+        self.priorities = []
         self.charged = []
         self.charged_resources = []
         self.cooldowns = []
 
-    def acquire(self, cost=gh.GRAPHQL_CALL_COST, resource=None):
+    def acquire(self, cost=gh.GRAPHQL_CALL_COST, resource=None, priority=None):
         if self.error is not None:
             raise self.error
         self.acquired.append(cost)
         self.resources.append(resource)
+        self.priorities.append(priority)
 
-    def charge(self, cost, resource="graphql"):
+    def charge(self, cost, resource="graphql", priority=None):
         self.charged.append(cost)
         self.charged_resources.append(resource)
 
@@ -109,6 +111,53 @@ class CostTest(unittest.TestCase):
         ):
             with self.subTest(verb=verb):
                 self.assertEqual(ghshim.cost_for(["pr", verb, "12"]), 5.0)
+
+    def test_adjacent_mutative_verbs_cost_five(self):
+        for argv in (
+            ["variable", "set", "NAME"],
+            ["variable", "delete", "NAME"],
+            ["release", "delete"],
+            ["release", "delete-asset", "v1", "--yes"],
+            ["run", "cancel", "12"],
+            ["run", "delete", "12"],
+            ["run", "rerun", "12"],
+            ["workflow", "enable", "ci"],
+            ["workflow", "disable", "ci"],
+            ["workflow", "run", "ci"],
+        ):
+            with self.subTest(argv=argv):
+                self.assertEqual(ghshim.cost_for(argv), 5.0)
+
+    def test_repo_settings_verbs_cost_five(self):
+        for argv in (
+            ["repo", "archive", "o/r"],
+            ["repo", "rename", "o/r", "new"],
+            ["repo", "unarchive", "o/r"],
+        ):
+            with self.subTest(argv=argv):
+                self.assertEqual(ghshim.cost_for(argv), 5.0)
+
+    def test_leading_globals_do_not_hide_a_write(self):
+        for argv in (
+            ["--repo", "o/r", "release", "delete-asset", "v1"],
+            ["-R", "o/r", "pr", "merge", "12"],
+            ["--repo=o/r", "pr", "merge", "12"],
+            ["-Ro/r", "pr", "merge", "12"],
+            ["--hostname", "example.com", "pr", "merge", "12"],
+            ["--repo", "o/r", "-R", "p/q", "pr", "merge", "12"],
+        ):
+            with self.subTest(argv=argv):
+                self.assertEqual(ghshim.cost_for(argv), 5.0)
+
+    def test_leading_globals_keep_reads_and_locals(self):
+        self.assertEqual(ghshim.cost_for(["--repo", "o/r", "pr", "view", "12"]), 1.0)
+        self.assertIsNone(ghshim.cost_for(["--repo", "o/r", "auth", "status"]))
+        self.assertEqual(
+            ghshim.cost_for(
+                ["--repo", "o/r", "api", "graphql", "-f", "query={ viewer { login } }"]
+            ),
+            gh.GRAPHQL_CALL_COST,
+        )
 
     def test_inline_graphql_costs_match_the_library_split(self):
         self.assertEqual(
@@ -173,6 +222,9 @@ class ResourceForTest(unittest.TestCase):
             ghshim.resource_for(["api", "graphql", "-f", "query={ viewer { login } }"]), "graphql"
         )
         self.assertEqual(ghshim.resource_for(["api", "graphql"]), "graphql")
+
+    def test_graphql_behind_a_global_still_spends_graphql(self):
+        self.assertEqual(ghshim.resource_for(["--repo", "o/r", "api", "graphql"]), "graphql")
 
     def test_rest_and_other_argv_spends_core(self):
         for argv in (
@@ -502,6 +554,15 @@ class PacingCapTest(unittest.TestCase):
         self.assertTrue(capped)
         self.assertEqual(pacer.charged_resources, ["core"])
 
+    def test_agent_calls_acquire_the_reserved_share(self):
+        # Agent traffic draws the agent class, so it spends the reserve
+        # the loop-class loop reads stop at.
+        pacer = FakePacer()
+        with mock.patch.object(gh, "_pacer", return_value=pacer):
+            _, capped = ghshim.pace_before(3.0)
+        self.assertFalse(capped)
+        self.assertEqual(pacer.priorities, [gh.AGENT_PRIORITY])
+
     def test_capped_call_stays_capped_when_the_charge_cannot_be_written(self):
         # The state dir is a regular file, so acquire and charge both fail.
         # The call is still capped, not unthrottled.
@@ -646,6 +707,7 @@ class SummarizeTest(unittest.TestCase):
                     "by_minute": [],
                     "by_caller": {},
                     "by_shape": {},
+                    "by_caller_shape": {},
                 },
             )
 
@@ -1132,6 +1194,51 @@ class GhCallsCommandTest(unittest.TestCase):
         # Per-minute rows stay in the default view, not here.
         self.assertNotIn("a@h 2", text)
         self.assertNotIn("b@h 2", text)
+
+    def test_by_shape_reports_drive_calls_separately_from_agent_calls(self):
+        self._state()
+        board = "query($o:String!){ user(login:$o){ projectV2(number:1){ items(first:100){ nodes { id } } } } }"
+        ghshim.append_call(
+            caller="drive",
+            argv=["api", "graphql", "-f", f"query={board}"],
+            exit_code=0,
+            duration_s=0.2,
+            throttled=False,
+        )
+        ghshim.append_call(
+            caller="drive",
+            argv=["pr", "list"],
+            exit_code=0,
+            duration_s=0.1,
+            throttled=False,
+            shape="pr list",
+        )
+        ghshim.append_call(
+            caller="a@h",
+            argv=["api", "graphql", "-f", f"query={board}"],
+            exit_code=0,
+            duration_s=0.2,
+            throttled=False,
+        )
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = cli.main(["gh-calls", "--by-shape"])
+        self.assertEqual(code, 0)
+        text = out.getvalue()
+        self.assertIn("3 calls, 0 throttled", text)
+        self.assertIn("shape user 2", text)
+        self.assertIn("caller drive shape user 1", text)
+        self.assertIn("caller drive shape pr list 1", text)
+        self.assertIn("caller a@h shape user 1", text)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = cli.main(["gh-calls", "--json"])
+        self.assertEqual(code, 0)
+        record = json.loads(out.getvalue())
+        self.assertEqual(
+            record["by_caller_shape"],
+            {"a@h": {"user": 1}, "drive": {"pr list": 1, "user": 1}},
+        )
 
     def test_since_filters_the_summary(self):
         self._state()
