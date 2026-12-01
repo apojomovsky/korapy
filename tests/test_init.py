@@ -316,6 +316,7 @@ TAIL = """# Defaults: uncomment to override.
 # drive.max_starts_per_day = 50  # real starts one dispatch pass may launch per calendar day (plans never count)
 # drive.period = "5min"  # systemd timespan the installed timer waits after one pass ends before it starts the next
 # drive.pulls_max_calls = 20  # max GitHub calls one pass spends listing open pulls plus recently updated closed pulls (tickets past the cap fail closed)
+# drive.rest_max_calls = 300  # max REST calls one pass spends through its trackers (loop reads and writes; agent and forge-action calls draw the reserved share instead; the rest carries to the next pass)
 #
 # [eligibility]
 # eligibility.milestone_first = false  # order one project's start requests by milestone first (earliest due date, then version title, unmilestoned and closed-milestone last) instead of by priority alone
@@ -377,6 +378,9 @@ TAIL = """# Defaults: uncomment to override.
 # serve.port = 8420  # port to bind (default 8420, a fixed unprivileged port with no common clash; 0 picks a free port for a second or throwaway instance)
 # serve.snapshot_ttl_s = 2  # seconds one built snapshot is shared between requests
 # serve.tail_max = 200  # maximum activity lines one tail read returns
+#
+# [sync]
+# sync.audit_per_pass = 5  # rolling audit rows re-read per repo per pass (default: 5; 0 or less disables the rolling audit)
 #
 # [tracker]
 # tracker.operators = []  # tracker logins treated as operators (default: the repository owner only)
@@ -508,6 +512,7 @@ commits.conventional = false
 # drive.max_starts_per_day = 50  # real starts one dispatch pass may launch per calendar day (plans never count)
 # drive.period = "5min"  # systemd timespan the installed timer waits after one pass ends before it starts the next
 # drive.pulls_max_calls = 20  # max GitHub calls one pass spends listing open pulls plus recently updated closed pulls (tickets past the cap fail closed)
+# drive.rest_max_calls = 300  # max REST calls one pass spends through its trackers (loop reads and writes; agent and forge-action calls draw the reserved share instead; the rest carries to the next pass)
 #
 # [eligibility]
 # eligibility.milestone_first = false  # order one project's start requests by milestone first (earliest due date, then version title, unmilestoned and closed-milestone last) instead of by priority alone
@@ -568,6 +573,9 @@ commits.conventional = false
 # serve.port = 8420  # port to bind (default 8420, a fixed unprivileged port with no common clash; 0 picks a free port for a second or throwaway instance)
 # serve.snapshot_ttl_s = 2  # seconds one built snapshot is shared between requests
 # serve.tail_max = 200  # maximum activity lines one tail read returns
+#
+# [sync]
+# sync.audit_per_pass = 5  # rolling audit rows re-read per repo per pass (default: 5; 0 or less disables the rolling audit)
 #
 # [tracker]
 # tracker.operators = []  # tracker logins treated as operators (default: the repository owner only)

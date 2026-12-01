@@ -338,6 +338,42 @@ class OperatorsAgreementTest(unittest.TestCase):
         self.assertIsNone(problem)
         self.assertEqual(mapping, {"acme/app": ["acme"]})
 
+    def _ops_project(self, name, operators):
+        root = os.path.join(self.tmp.name, f"ops-{name}")
+        os.makedirs(root, exist_ok=True)
+        rendered = "[" + ", ".join(f'"{login}"' for login in operators) + "]"
+        with open(os.path.join(root, "korapy.toml"), "w", encoding="utf-8") as handle:
+            handle.write(
+                '[[repo]]\nname = "app"\ntracker.repo = "acme/app"\n'
+                f"tracker.operators = {rendered}\n"
+            )
+        return projects_mod.Project(name=name, unit_prefix=name + "-agent", root=root)
+
+    def test_two_projects_with_identical_operators_on_one_tracker_are_accepted(self):
+        blue = self._ops_project("blue", ["bot"])
+        green = self._ops_project("green", ["bot"])
+        mapping, problem = drive.production_operators([blue, green], git_ok())
+        self.assertIsNone(problem)
+        self.assertEqual(mapping, {"acme/app": ["bot"]})
+
+    def test_two_projects_with_different_operators_on_one_tracker_is_a_problem(self):
+        blue = self._ops_project("blue", ["bot"])
+        green = self._ops_project("green", ["other"])
+        mapping, problem = drive.production_operators([blue, green], git_ok())
+        self.assertIsNone(mapping)
+        self.assertIsNotNone(problem)
+        assert problem is not None
+        self.assertIn("blue", problem)
+        self.assertIn("green", problem)
+        self.assertIn("acme/app", problem)
+
+    def test_operator_order_and_case_do_not_count_as_a_disagreement(self):
+        blue = self._ops_project("blue", ["Bot", "alice"])
+        green = self._ops_project("green", ["alice", "bot"])
+        mapping, problem = drive.production_operators([blue, green], git_ok())
+        self.assertIsNone(problem)
+        self.assertEqual(mapping, {"acme/app": ["Bot", "alice"]})
+
 
 class RaceTest(unittest.TestCase):
     def setUp(self):
@@ -739,7 +775,9 @@ class OutageTest(unittest.TestCase):
             stale_after=300.0,
         )
         self.assertEqual(code, 0)
-        self.assertEqual(err.getvalue(), "")
+        # The rolling audit reports the same failing re-read on stderr
+        # without failing the pass.
+        self.assertEqual(err.getvalue(), "korapy drive: app#7: gone from the tracker\n")
         self.assertEqual(launcher.calls, [])
         self.assertIn("tracker unreachable", out.getvalue())
         self.assertIn("stale", out.getvalue())
@@ -770,7 +808,12 @@ class OutageTest(unittest.TestCase):
             stale_after=300.0,
         )
         self.assertEqual(code, 0)
-        self.assertEqual(err.getvalue(), "")
+        # The rolling audit reports the same rejected re-read on stderr
+        # without failing the pass.
+        self.assertEqual(
+            err.getvalue(),
+            "korapy drive: app#7: tracker rejected: gh: Validation Failed (HTTP 422)\n",
+        )
         self.assertEqual(launcher.calls, [])
         self.assertIn("rejected", out.getvalue())
         self.assertNotIn("unreachable", out.getvalue())
@@ -1010,7 +1053,9 @@ class BoardExtraRefreshTest(unittest.TestCase):
             stale_after=300.0,
         )
         self.assertEqual(code, 0)
-        self.assertEqual(err.getvalue(), "")
+        # The rolling audit reports the same failing re-read on stderr
+        # without failing the pass.
+        self.assertEqual(err.getvalue(), "korapy drive: app#7: board unreachable\n")
         self.assertEqual(launcher.calls, [])
         self.assertIn("tracker unreachable", out.getvalue())
         self.assertIn("stale", out.getvalue())
@@ -1279,7 +1324,11 @@ class AgentHostTest(unittest.TestCase):
         def fake_load(*args, **kwargs):
             root = kwargs.get("root", args[0] if args else None)
             if root is None:
-                return {"drive.agent_host": agent_host, "drive.fix_round_threshold": "normal"}
+                return {
+                    "drive.agent_host": agent_host,
+                    "drive.fix_round_threshold": "normal",
+                    "sync.audit_per_pass": 5,
+                }
             return real_load(*args, **kwargs)
 
         store = stored(self.db, [("app", 7, "open")])

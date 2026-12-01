@@ -1,6 +1,6 @@
 # 29: korapy wakes its own coordinator
 
-Status: design, awaiting maintainer approval. No code ships with this doc.
+Status: design, awaiting maintainer approval (no product code ships with this doc).
 
 A coordinator (an agent that watches the fleet, handles escalations,
 files tickets, approves what it may and tells the maintainer what it

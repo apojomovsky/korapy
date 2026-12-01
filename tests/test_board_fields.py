@@ -87,10 +87,10 @@ class FakePacer:
         self.charged = []
         self.cooldowns = []
 
-    def acquire(self, cost=gh.GRAPHQL_CALL_COST, resource=None):
+    def acquire(self, cost=gh.GRAPHQL_CALL_COST, resource=None, priority=None):
         self.acquired.append(cost)
 
-    def charge(self, cost, resource="graphql"):
+    def charge(self, cost, resource="graphql", priority=None):
         self.charged.append(cost)
 
     def cooldown(self, seconds):

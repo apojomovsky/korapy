@@ -61,6 +61,7 @@ class SnapshotSchemaUnchanged(ServeCase):
                 "disk",
                 "drive",
                 "tickets",
+                "needs_you",
                 "attention",
                 "plan",
                 "github",
@@ -298,12 +299,14 @@ class VisualPass(unittest.TestCase):
         # it: 160 KB total. Ticket 651 adds the data panels (derived
         # states, plan band, honest quota, sort menu,
         # placeholders) and the cap with it: 170 KB total, still no
-        # framework, no build step, no images.
+        # framework, no build step, no images. Ticket 793 adds the
+        # project shares to the capacity card and the cap with it:
+        # 174 KB total.
         total = sum(
             len(resources.files("korapy").joinpath(f"web/{name}").read_bytes())
             for name in ("index.html", "app.css", "app.js", "api.js", "fmt.js", "views.js")
         )
-        self.assertLessEqual(total, 170 * 1024)
+        self.assertLessEqual(total, 174 * 1024)
 
 
 if __name__ == "__main__":
