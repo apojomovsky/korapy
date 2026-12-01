@@ -477,6 +477,28 @@ class StateDirs(unittest.TestCase):
         self.assertIsNotNone(error)
         self.assertIn("policy", error or "")
 
+    def test_a_group_writable_policy_file_fails(self):
+        root = tempfile.mkdtemp(prefix="korapy-doctor-")
+        state = os.path.join(root, "state")
+        config = os.path.join(root, "config")
+        os.makedirs(state)
+        os.makedirs(config)
+        os.chmod(state, 0o700)
+        os.chmod(config, 0o700)
+        policy = os.path.join(root, "policy.py")
+        with open(policy, "w", encoding="utf-8") as handle:
+            handle.write("POLICY = True\n")
+        os.chmod(policy, 0o664)
+        env_map = {"KORAPY_STATE": state, "KORAPY_CONFIG": config}
+        with mock.patch.object(
+            doctor.projects,
+            "policy_sources",
+            return_value=[("blue", "policy:eligible", policy)],
+        ):
+            error = doctor.check_state_dirs(env_map)
+        self.assertIsNotNone(error)
+        self.assertIn(policy, error or "")
+
     def test_a_group_writable_config_dir_fails(self):
         root = tempfile.mkdtemp(prefix="korapy-doctor-")
         state = os.path.join(root, "state")
