@@ -47,7 +47,7 @@ from korapy import paths
 
 #: Schema version stamped as ``PRAGMA user_version``. A database with a
 #: newer or unknown version fails closed instead of migrating.
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 #: The store file inside the state dir.
 DB_NAME = "board.sqlite"
@@ -92,7 +92,16 @@ class RenameRefused(Exception):
 
 
 #: Every table keyed by tracker repo: the rename verb moves all of them.
-RENAME_TABLES = ("items", "claims", "outbox", "cursors", "status_sets", "drift", "etags")
+RENAME_TABLES = (
+    "items",
+    "claims",
+    "outbox",
+    "cursors",
+    "status_sets",
+    "drift",
+    "etags",
+    "board_schemas",
+)
 
 
 @dataclass
@@ -231,6 +240,21 @@ _ETAGS_DDL = """
         PRIMARY KEY(repo, path))
 """
 
+#: The cached board schema per tracker repo: the resolved project id
+#: and field ids as JSON plus the pass time it was fetched. The board
+#: step reuses a fresh entry instead of spending a schema call per
+#: repo per pass, refreshing past ``board.schema_max_age_s``. A cache
+#: only: the sync helper reads a corrupt entry as a miss, so the next
+#: refresh heals it, while the pass itself keeps degrading exactly as
+#: it does today. Created by a fresh database and by the v6 to v7
+#: migration alike: one definition.
+_BOARD_SCHEMAS_DDL = """
+    CREATE TABLE IF NOT EXISTS board_schemas(
+        repo TEXT NOT NULL PRIMARY KEY,
+        fetched_at REAL NOT NULL,
+        payload TEXT NOT NULL)
+"""
+
 
 def _migrate(conn):
     """Create the schema forward from an empty database, in one place."""
@@ -273,6 +297,7 @@ def _migrate(conn):
     conn.execute(_STATUS_SETS_DDL)
     conn.execute(_DRIFT_DDL)
     conn.execute(_ETAGS_DDL)
+    conn.execute(_BOARD_SCHEMAS_DDL)
     conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
 
@@ -308,6 +333,12 @@ def _migrate_4_to_5(conn):
 def _migrate_5_to_6(conn):
     """Forward a version-5 database: add the GitHub ETags table."""
     conn.execute(_ETAGS_DDL)
+    conn.execute("PRAGMA user_version=6")
+
+
+def _migrate_6_to_7(conn):
+    """Forward a version-6 database: add the board schema cache table."""
+    conn.execute(_BOARD_SCHEMAS_DDL)
     conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
 
@@ -620,6 +651,41 @@ class Store:
     def clear_cursor(self, repo, name):
         """Drop the stored cursor for ``repo`` and ``name``, if any."""
         self._conn.execute("DELETE FROM cursors WHERE repo=? AND name=?", (repo, name))
+
+    def board_schema_get(self, repo):
+        """The cached board schema payload and its fetch time for ``repo``.
+
+        ``(payload, fetched_at)`` where payload is the stored dict, or
+        None when the repo cached nothing. A corrupt entry raises
+        ``StoreError`` naming the repo, so the sync helper reads it as
+        a miss and the next refresh heals it.
+        """
+        row = self._conn.execute(
+            "SELECT fetched_at, payload FROM board_schemas WHERE repo=?", (repo,)
+        ).fetchone()
+        if row is None:
+            return None
+        try:
+            payload = json.loads(row[1])
+        except ValueError as err:
+            raise StoreError(f"unusable board schema for {repo}: corrupt JSON: {err}")
+        if not isinstance(payload, dict):
+            raise StoreError(f"unusable board schema for {repo}: payload must be an object")
+        return payload, row[0]
+
+    def board_schema_put(self, repo, payload, fetched_at):
+        """Remember the board schema ``payload`` for ``repo`` at ``fetched_at``.
+
+        Overwrites any earlier entry: only the latest fetch proves the
+        next pass fresh. A cache write only, so the board step keeps
+        its own degradation when the store itself is unreachable.
+        """
+        self._conn.execute(
+            "INSERT INTO board_schemas(repo, fetched_at, payload) VALUES(?, ?, ?)"
+            " ON CONFLICT(repo) DO UPDATE SET"
+            " fetched_at=excluded.fetched_at, payload=excluded.payload",
+            (repo, fetched_at, json.dumps(payload, sort_keys=True)),
+        )
 
     def get_etag(self, repo, path):
         """``(etag, body, url)`` behind the transport's conditional read.
@@ -1160,14 +1226,37 @@ class Store:
         The snapshot reads a consistent image even beside a live
         store; the path must not exist yet, so a backup never
         clobbers one. ``VACUUM INTO`` takes no bound filename, so the
-        path rides as a quoted literal. Raises ``StoreError`` when the
-        snapshot cannot be written.
+        path rides as a quoted literal. The backup lands owner-only
+        like the store itself: ``VACUUM INTO`` follows the process
+        umask, so the mode is tightened after the copy, and a copy
+        that cannot be tightened is removed again, so no world-readable
+        residue stays beside the store. A copy the database cannot
+        finish is removed again too, so a partial file never poses as
+        the day's backup, unless the target was already there: a lost
+        backup-name race against a concurrent opener leaves the
+        winner's backup intact, since ``VACUUM INTO`` never overwrites
+        an existing file and only our own partial may go. Raises
+        ``StoreError`` when the snapshot cannot be written or protected.
         """
         literal = "'" + str(path).replace("'", "''") + "'"
+        existed = os.path.exists(path)
         try:
             self._conn.execute(f"VACUUM INTO {literal}")
         except sqlite3.Error as err:
+            if not existed and "already exists" not in str(err).lower():
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
             raise StoreError(f"cannot back up the board store into {path}: {err}") from err
+        try:
+            os.chmod(path, paths.FILE_MODE)
+        except OSError as err:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            raise StoreError(f"cannot protect the board backup at {path}: {err}") from err
         return path
 
     def mark_dirty(self, _id, reason):
@@ -1194,41 +1283,82 @@ def _backup_before_migrate(store, target):
 
     Proof before removal: a migration rewrites the database file, so
     the pre-migration image is kept first and a failed backup fails
-    closed instead of migrating. The backup name is the rename verb's
-    backup name (one fact, one place), uniquified when the second does
-    not clash; the import stays local so this module never cycles
-    through the rename verb's own imports at load time.
+    closed instead of migrating.
     """
     from korapy import reponame
 
-    candidate = reponame.backup_path(target, time.time())
-    stem, suffix = os.path.splitext(candidate)
-    extra = 1
-    while os.path.exists(candidate):
-        extra += 1
-        candidate = f"{stem}-{extra}{suffix}"
+    candidate = reponame.fresh_backup_path(target, time.time())
     store.backup_into(candidate)
     reponame.prune_backups(os.path.dirname(target) or ".")
     return candidate
+
+
+def maybe_daily_backup(store, target, now=None):
+    """Write today's routine backup beside ``target`` when none exists.
+
+    At most one routine backup per UTC day: a migration or rename
+    backup from today already covers it. Prunes by retention after
+    writing, so the directory never holds more than the kept
+    backups. Returns the new path, or None when today is already
+    covered. Best effort, unlike the migration backup: a failed
+    routine copy is skipped and the open proceeds, because the store
+    itself is healthy and a concurrent opener may hold the only
+    backup lock. The migration backup stays fail-closed instead,
+    since a migration rewrites the file. The skip is silent by
+    design: no log, counter or doctor row records it, and the failed
+    copy leaves no residue, so the next open simply retries. A gap
+    only matters at restore time, when the open error names the
+    newest backup that did succeed.
+    """
+    from korapy import reponame
+
+    moment = time.time() if now is None else now
+    directory = os.path.dirname(target) or "."
+    if not reponame.daily_backup_due(directory, moment):
+        return None
+    candidate = reponame.fresh_backup_path(target, moment)
+    try:
+        store.backup_into(candidate)
+    except StoreError:
+        return None
+    reponame.prune_backups(directory)
+    return candidate
+
+
+def _recovery_hint(target):
+    """The resync-and-backup line for an unusable store.
+
+    Names the rebuild command and the newest backup beside the store,
+    so an operator who just saw every pass exit 4 knows the way back.
+    """
+    from korapy import reponame
+
+    newest = reponame.newest_backup(os.path.dirname(target) or ".")
+    if newest is None:
+        return "no backup is present: rebuild the store with `korapy sync --resync`"
+    return f"restore the newest backup {newest} or rebuild the store with `korapy sync --resync`"
 
 
 def open_store(path=None):
     """Open the board store, creating it owner-only when missing, and
     tightening a pre-existing file to owner-only on every open. A newer
     or unknown schema version, or a corrupt file, fails closed with
-    ``StoreError`` instead of being recreated."""
+    ``StoreError`` instead of being recreated. Opening an already
+    current store also leaves today's routine backup beside it on a
+    best-effort basis, and every failure names the rebuild command
+    and the newest backup."""
     target = path if path is not None else db_path()
     parent = os.path.dirname(target)
     if parent:
-        os.makedirs(parent, exist_ok=True)
+        paths.ensure_dir(parent)
     if not os.path.exists(target):
-        fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, paths.FILE_MODE)
         os.close(fd)
-    os.chmod(target, 0o600)
+    os.chmod(target, paths.FILE_MODE)
     try:
         conn = sqlite3.connect(target, timeout=_BUSY_TIMEOUT_MS / 1000)
     except sqlite3.Error as err:
-        raise StoreError(f"cannot open board store {target}: {err}")
+        raise StoreError(f"cannot open board store {target}: {err}; {_recovery_hint(target)}")
     conn.isolation_level = None
     store = Store(conn)
     try:
@@ -1236,11 +1366,13 @@ def open_store(path=None):
         try:
             version = conn.execute("PRAGMA user_version").fetchone()[0]
         except sqlite3.Error as err:
-            raise StoreError(f"board store {target} is not a database: {err}")
+            raise StoreError(
+                f"board store {target} is not a database: {err}; {_recovery_hint(target)}"
+            )
         if version == 0:
             with _txn(conn):
                 _migrate(conn)
-        elif version in (1, 2, 3, 4, 5):
+        elif version in (1, 2, 3, 4, 5, 6):
             _backup_before_migrate(store, target)
             with _txn(conn):
                 if version <= 1:
@@ -1251,16 +1383,22 @@ def open_store(path=None):
                     _migrate_3_to_4(conn)
                 if version <= 4:
                     _migrate_4_to_5(conn)
-                _migrate_5_to_6(conn)
+                if version <= 5:
+                    _migrate_5_to_6(conn)
+                _migrate_6_to_7(conn)
         elif version != SCHEMA_VERSION:
             raise StoreError(
                 f"board store {target} has schema version {version},"
-                f" supported {SCHEMA_VERSION}: failing closed"
+                f" supported {SCHEMA_VERSION}: failing closed;"
+                f" {_recovery_hint(target)}"
             )
+        else:
+            maybe_daily_backup(store, target)
         mode = conn.execute("PRAGMA journal_mode=WAL").fetchone()
         if not mode or str(mode[0]).lower() != "wal":
             raise StoreError(
-                f"board store {target}: WAL mode is not available here: failing closed"
+                f"board store {target}: WAL mode is not available here: failing closed;"
+                f" {_recovery_hint(target)}"
             )
     except Exception:
         store.close()

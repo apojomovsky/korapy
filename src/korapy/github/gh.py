@@ -290,6 +290,19 @@ GRAPHQL_REFILL_PER_MIN = 60.0
 GRAPHQL_MAX_WAIT_S = 120.0
 GRAPHQL_COOLDOWN_S = 60.0
 GRAPHQL_MAX_COOLDOWN_S = 3600.0
+#: The two bucket classes: the drive's bookkeeping reads are "loop",
+#: agent calls and forge-action calls (PR create, merge, comment) are
+#: "agent". Loop reads stop at the reserve below; agent calls spend it.
+LOOP_PRIORITY = "loop"
+AGENT_PRIORITY = "agent"
+#: Points of each resource sub-balance kept for agent and forge-action
+#: calls. A loop-class acquire that would dip into it fails fast
+#: instead of waiting, so the step stops early and the remainder
+#: carries to the next pass. Thirty points cover several productive
+#: actions at once (a merge spends about eight, a comment about
+#: seven, an agent `gh pr create` about seven) while leaving the
+#: loop three quarters of the bucket for its own reads.
+LOOP_RESERVE_POINTS = 30.0
 #: Secondary costs of REST calls (1 for GET/HEAD, 5 for mutative verbs).
 REST_READ_COST = 1.0
 REST_WRITE_COST = 5.0
@@ -347,10 +360,15 @@ class GraphqlPacer:
         self.now = now
         self.sleep = sleep
 
-    def acquire(self, cost: float = GRAPHQL_CALL_COST, resource: str = "graphql") -> None:
+    def acquire(
+        self,
+        cost: float = GRAPHQL_CALL_COST,
+        resource: str = "graphql",
+        priority: str = LOOP_PRIORITY,
+    ) -> None:
         waited = 0.0
         while True:
-            wait = self._update(lambda state, now: self._take(state, now, cost, resource))
+            wait = self._update(lambda state, now: self._take(state, now, cost, resource, priority))
             if wait <= 0.0:
                 return
             if stop_requested():
@@ -441,7 +459,7 @@ class GraphqlPacer:
 
         return self._update(peek)
 
-    def _take(self, state, now, cost, resource="graphql"):
+    def _take(self, state, now, cost, resource="graphql", priority=LOOP_PRIORITY):
         if state["cooldown_until"] > now:
             return state["cooldown_until"] - now
         # Spending is isolated per resource: only the resource's own
@@ -449,6 +467,17 @@ class GraphqlPacer:
         # headroom (docs/19 section 5). The shared tally still records
         # every spend, but nothing waits on it.
         key = _RESOURCE_KEYS.get(resource, "graphql_tokens")
+        if priority != AGENT_PRIORITY and state[key] - cost < LOOP_RESERVE_POINTS:
+            # The loop's share is spent: fail fast instead of napping,
+            # so the step stops early and the reserved remainder stays
+            # for agent and forge-action calls. An agent-class acquire
+            # of the same points succeeds below.
+            raise GhError(
+                "unavailable",
+                f"loop share exhausted ({cost:g} points would dip into the "
+                f"{LOOP_RESERVE_POINTS:g}-point reserve kept for agent calls); "
+                "retry next pass",
+            )
         short = max(cost - state[key], 0.0)
         if short > 0.0:
             return short * 60.0 / self.refill_per_min
@@ -457,8 +486,10 @@ class GraphqlPacer:
         return 0.0
 
     def _update(self, change) -> float:
+        from korapy import paths as paths_mod
+
         try:
-            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            paths_mod.ensure_dir(os.path.dirname(self.path))
             with open(self.path + ".lock", "a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 try:
@@ -785,7 +816,9 @@ def _rest_shape(argv) -> str | None:
         return None
 
 
-def graphql(query: str, run=None, pacer=None, caller="drive", **variables) -> dict:
+def graphql(
+    query: str, run=None, pacer=None, caller="drive", priority: str = LOOP_PRIORITY, **variables
+) -> dict:
     """Run a GraphQL query and return its `data` payload, paced by the
     machine-wide bucket. A mutation costs GRAPHQL_MUTATION_COST, a
     read GRAPHQL_CALL_COST; a rate-limit answer starts a shared cooldown.
@@ -793,11 +826,13 @@ def graphql(query: str, run=None, pacer=None, caller="drive", **variables) -> di
     `run` and `pacer` are injected for tests and default to the real
     ones: `run(args, paced=True)` runs `gh`, and the pacer meters the
     shared bucket. `caller` names the call-log tag (default `"drive"`).
-    Their names are reserved for these seams and are
-    never sent as variables: every other keyword becomes a `-f`/`-F`
-    variable (lists and dicts expand to bracketed flags, so option
-    lists ride along), and a query needing variables named `run`,
-    `pacer` or `caller` cannot go through this function as written.
+    `priority` is the bucket class: loop reads stop at the reserve,
+    agent and forge-action calls spend it. Their names are reserved
+    for these seams and are never sent as variables: every other
+    keyword becomes a `-f`/`-F` variable (lists and dicts expand to
+    bracketed flags, so option lists ride along), and a query needing
+    variables named `run`, `pacer`, `caller` or `priority` cannot go
+    through this function as written.
     Every attempt appends one redacted line to the shared call log."""
     active_pacer = _pacer() if pacer is None else pacer
     # The parameter shadows the module's `run`: fall back to it by name,
@@ -806,7 +841,7 @@ def graphql(query: str, run=None, pacer=None, caller="drive", **variables) -> di
     args = graphql_args(query, variables)
     cost = GRAPHQL_MUTATION_COST if re.search(r"\bmutation\b", query) else GRAPHQL_CALL_COST
     start = time.monotonic()
-    active_pacer.acquire(cost=cost, resource="graphql")
+    active_pacer.acquire(cost=cost, resource="graphql", priority=priority)
     try:
         payload = json.loads(
             _note_rate_limit_headers(active_pacer, active_run(args, paced=True), "graphql")
@@ -889,6 +924,7 @@ def paced_run(
     run=None,
     pacer=None,
     caller="drive",
+    priority: str = LOOP_PRIORITY,
 ) -> str:
     """Run a REST `gh` call through the shared bucket.
 
@@ -899,15 +935,16 @@ def paced_run(
 
     `run` and `pacer` are injected for tests and default to the real
     ones, the same way the REST adapter takes `run`. `caller` names the
-    call-log tag (default `"drive"`). Every attempt appends one redacted
-    line to the shared call log.
+    call-log tag (default `"drive"`); `priority` is the bucket class
+    (loop reads stop at the reserve, agent and forge-action calls spend
+    it). Every attempt appends one redacted line to the shared call log.
     """
     active_pacer = _pacer() if pacer is None else pacer
     # The parameter shadows the module's `run`: fall back to it by name,
     # so tests patching the module attribute still steer the default.
     active_run = globals()["run"] if run is None else run
     start = time.monotonic()
-    active_pacer.acquire(cost=cost, resource="core")
+    active_pacer.acquire(cost=cost, resource="core", priority=priority)
     shape = _rest_shape(args)
     try:
         out = _note_rate_limit_headers(
@@ -1014,6 +1051,8 @@ def paced_run_with_reset_wait(
     now=None,
     sleep=None,
     stop=None,
+    caller="drive",
+    priority: str = LOOP_PRIORITY,
 ) -> str:
     """`paced_run` under the reset-wait retry (docs/19, section 1).
 
@@ -1022,14 +1061,24 @@ def paced_run_with_reset_wait(
     is the runner the forge and tracker adapters are wired with in
     production, so an in-process caller waits the way a script would.
     `budget_s` defaults to the bound resolved once per process;
-    tests inject a fake clock, sleep, and stop.
+    `caller` names the call-log tag (default `"drive"`);
+    `priority` is the bucket class (loop reads stop at the reserve,
+    agent and forge-action calls spend it). A loop-share stop is not
+    a rate-limit answer, so the retry re-raises it at once instead of
+    sleeping out a reset. Tests inject a fake clock, sleep, and stop.
     """
     from korapy.github.retry import run_with_reset_wait
 
     active_pacer = _ResetWaitPacer(_pacer() if pacer is None else pacer)
     return run_with_reset_wait(
         lambda call_args: paced_run(
-            call_args, cost=cost, timeout=timeout, run=run, pacer=active_pacer
+            call_args,
+            cost=cost,
+            timeout=timeout,
+            run=run,
+            pacer=active_pacer,
+            caller=caller,
+            priority=priority,
         ),
         list(args),
         budget_s=_default_budget_s() if budget_s is None else budget_s,
@@ -1047,6 +1096,7 @@ def graphql_with_reset_wait(
     now=None,
     sleep=None,
     stop=None,
+    caller="drive",
     **variables,
 ) -> dict:
     """`graphql` under the reset-wait retry (docs/19, section 1).
@@ -1056,11 +1106,14 @@ def graphql_with_reset_wait(
     is the runner the forge merge gate and the board adapters are wired
     with, so an in-process caller waits the way a script would.
     `budget_s` defaults to the bound resolved once per process;
-    tests inject a fake clock, sleep, and stop. Like
-    `paced_run_with_reset_wait`, the guessed cooldown never lands
-    while a retry manages the call: the reported reset is the
-    authority, while the bucket still charges and still learns
-    reported counts.
+    `caller` names the call-log tag (default `"drive"`), shared by
+    every retried line including the reset read; tests inject a fake
+    clock, sleep, and stop. Like `paced_run_with_reset_wait`, the
+    guessed cooldown never lands while a retry manages the call: the
+    reported reset is the authority, while the bucket still charges
+    and still learns reported counts. The name is reserved for the
+    tag and is never sent as a variable, the way `graphql` reserves
+    `run`, `pacer`, `caller` and `priority`.
     """
     from korapy.github.retry import run_with_reset_wait
 
@@ -1070,8 +1123,8 @@ def graphql_with_reset_wait(
 
     def attempt(call_args):
         if list(call_args) == ["api", "rate_limit"]:
-            return paced_run(list(call_args), run=raw, pacer=inner_pacer)
-        return graphql(query, run=raw, pacer=inner_pacer, **variables)
+            return paced_run(list(call_args), run=raw, pacer=inner_pacer, caller=caller)
+        return graphql(query, run=raw, pacer=inner_pacer, caller=caller, **variables)
 
     # The reset read answers `str` for the helper; the GraphQL attempt
     # answers the `data` dict, which is what the caller gets back.
@@ -1100,24 +1153,6 @@ def pacer_cooldown_remaining() -> float:
         return _pacer().cooldown_remaining()
     except GhError:
         return 0.0
-
-
-def default_branch(owner: str, repo: str, gh_run=None, cache=None) -> str:
-    """Default branch of ``owner/repo`` from the REST repo object.
-
-    The REST field is ``default_branch`` (snake case). ``""`` when the
-    answer is empty; a failed read raises, and the caller picks the
-    fallback. ``cache`` is a per-pass dict keyed by ``owner/repo``:
-    a hit costs no call, and only non-empty answers are stored.
-    """
-    key = f"{owner}/{repo}"
-    if cache is not None and cache.get(key):
-        return cache[key]
-    out = (gh_run or run)(["api", f"repos/{key}", "--jq", ".default_branch"])
-    branch = (out or "").strip()
-    if branch and cache is not None:
-        cache[key] = branch
-    return branch
 
 
 def normalize_pr_body(body: str) -> str:

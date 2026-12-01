@@ -136,11 +136,12 @@ class RoleCharges(unittest.TestCase):
         with self.assertRaisesRegex(S.SettingsError, r"config\.toml.*\[resources\.role\.worker\]"):
             resolve(host=host_config({"role": {"worker": 5}}))
 
-    def test_unpriced_roles_cost_nothing(self):
+    def test_unpriced_roles_carry_no_configured_price(self):
         limits = R.config(resolve(host=host_config(HOST, WORKER)))
-        self.assertEqual(limits.roles["reviewer"], R.Usage())
-        self.assertEqual(limits.roles["triage"], R.Usage())
-        self.assertEqual(limits.roles["worker"], R.Usage(cpu_m=1000, memory_mb=2048))
+        self.assertEqual(limits.roles, {"worker": R.Usage(cpu_m=1000, memory_mb=2048)})
+        cost, defaulted = R.role_charge(limits.roles, "reviewer")
+        self.assertTrue(defaulted)
+        self.assertEqual(cost, R.DEFAULT_ROLE_CHARGES["reviewer"])
 
 
 class GoneS(unittest.TestCase):

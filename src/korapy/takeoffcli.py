@@ -16,9 +16,9 @@ import sys
 OK, NO, UNREACHABLE, USAGE = 0, 1, 3, 4
 
 
-def cmd_takeoff(args, *, ls_remote=None, run_cmd=None, heavy_run=None):
+def cmd_takeoff(args, *, ls_remote=None, run_cmd=None, heavy_run=None, forge=None):
     """Run the verb. The seams default to the live ones; tests pass fakes."""
-    from korapy import heavy, takeoff
+    from korapy import heavy, takeoff, trackers
 
     if ls_remote is None:
         ls_remote = takeoff.production_ls_remote
@@ -31,6 +31,8 @@ def cmd_takeoff(args, *, ls_remote=None, run_cmd=None, heavy_run=None):
             teardown=functools.partial(heavy.stop_scope, run=heavy.default_run),
             scope_cgroup=heavy.show_cgroup,
         )
+    if forge is None:
+        forge = trackers.production_forge()
     try:
         result = takeoff.run_takeoff(
             args.path or os.getcwd(),
@@ -42,6 +44,7 @@ def cmd_takeoff(args, *, ls_remote=None, run_cmd=None, heavy_run=None):
             ls_remote=ls_remote,
             run_cmd=run_cmd,
             heavy_run=heavy_run,
+            forge=forge,
         )
     except takeoff.TakeoffError as err:
         print(f"korapy takeoff: {err}", file=sys.stderr)
@@ -79,7 +82,7 @@ def cmd_takeoff(args, *, ls_remote=None, run_cmd=None, heavy_run=None):
     return result.exit_code
 
 
-def add_parser(sub, *, ls_remote=None, run_cmd=None, heavy_run=None) -> None:
+def add_parser(sub, *, ls_remote=None, run_cmd=None, heavy_run=None, forge=None) -> None:
     """Register `takeoff` on the top-level subparsers."""
     p = sub.add_parser(
         "takeoff",
@@ -129,6 +132,6 @@ def add_parser(sub, *, ls_remote=None, run_cmd=None, heavy_run=None) -> None:
     )
     p.set_defaults(
         func=lambda args: cmd_takeoff(
-            args, ls_remote=ls_remote, run_cmd=run_cmd, heavy_run=heavy_run
+            args, ls_remote=ls_remote, run_cmd=run_cmd, heavy_run=heavy_run, forge=forge
         )
     )

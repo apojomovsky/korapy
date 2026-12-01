@@ -8,6 +8,8 @@ and every wait is recorded instead of taken.
 import contextlib
 import io
 import json
+import os
+import tempfile
 import unittest
 from unittest import mock
 
@@ -121,6 +123,10 @@ class RunWithResetWaitTest(unittest.TestCase):
         reset_text = retry.reset_text(clock.t + 3600.0)
         self.assertIn(f"rate limited until {reset_text}", str(caught.exception))
         self.assertIn("giving up after 60s", str(caught.exception))
+        # The give-up keeps the reported reset as a parseable wait, so the
+        # tracker mapping reads seconds until the reset, not the default.
+        self.assertIn("retry after 3605s", str(caught.exception))
+        self.assertEqual(gh.retry_after_s(str(caught.exception)), 3605.0)
         self.assertEqual(clock.sleeps, [])
         self.assertEqual(len(run.calls), 2)
 
@@ -178,6 +184,8 @@ class RunWithResetWaitTest(unittest.TestCase):
             self.run_retry(run, clock)
         self.assertEqual(caught.exception.kind, "unavailable")
         self.assertIn("giving up after 1800s", str(caught.exception))
+        # No reported reset survives, so the mapping keeps the default.
+        self.assertEqual(gh.retry_after_s(str(caught.exception)), gh.GRAPHQL_COOLDOWN_S)
         self.assertEqual(clock.sleeps, [])
 
     def test_a_secondary_limit_has_no_reset_to_wait_for(self):
@@ -188,6 +196,8 @@ class RunWithResetWaitTest(unittest.TestCase):
         with self.assertRaises(gh.GhError) as caught:
             self.run_retry(run, clock)
         self.assertEqual(caught.exception.kind, "unavailable")
+        # A secondary answer carries no reset, so the mapping keeps the default.
+        self.assertEqual(gh.retry_after_s(str(caught.exception)), gh.GRAPHQL_COOLDOWN_S)
         self.assertEqual(clock.sleeps, [])
 
     def test_reset_in_the_past_retries_without_sleeping(self):
@@ -209,6 +219,9 @@ class RunWithResetWaitTest(unittest.TestCase):
             self.run_retry(run, clock)
         self.assertEqual(caught.exception.kind, "unavailable")
         self.assertIn("giving up after 1800s", str(caught.exception))
+        # The reset already passed, so the kept wait is zero, never a guess.
+        self.assertIn("retry after 0s", str(caught.exception))
+        self.assertEqual(gh.retry_after_s(str(caught.exception)), 0.0)
         self.assertEqual(len(run.calls), 4)
         self.assertEqual(clock.sleeps, [])
 
@@ -263,7 +276,7 @@ class StubPacer:
         self.acquired = []
         self.cooldowns = []
 
-    def acquire(self, cost=gh.GRAPHQL_CALL_COST, resource=None):
+    def acquire(self, cost=gh.GRAPHQL_CALL_COST, resource=None, priority=None):
         self.acquired.append(cost)
 
     def cooldown(self, seconds):
@@ -305,6 +318,89 @@ class PacedRunIntegrationTest(unittest.TestCase):
                     sleep=clock.sleep,
                 )
         self.assertIn("giving up after 50s", str(caught.exception))
+        self.assertEqual(clock.sleeps, [])
+
+    def test_the_caller_tag_threads_through_to_the_paced_call(self):
+        clock = Clock()
+        seen = {}
+
+        def fake_paced(args, **kwargs):
+            seen.update(kwargs)
+            return "ok"
+
+        with mock.patch.object(gh, "paced_run", side_effect=fake_paced):
+            out = gh.paced_run_with_reset_wait(
+                ["api", "repos/acme/lib/pulls/7"],
+                run=lambda args, **kwargs: "unused",
+                pacer=StubPacer(),
+                budget_s=1800.0,
+                now=clock.now,
+                sleep=clock.sleep,
+                caller="merge",
+            )
+        self.assertEqual(out, "ok")
+        self.assertEqual(seen.get("caller"), "merge")
+
+    def test_the_caller_tag_defaults_to_drive(self):
+        clock = Clock()
+        seen = {}
+
+        def fake_paced(args, **kwargs):
+            seen.update(kwargs)
+            return "ok"
+
+        with mock.patch.object(gh, "paced_run", side_effect=fake_paced):
+            gh.paced_run_with_reset_wait(
+                ["api", "repos/acme/lib/pulls/7"],
+                run=lambda args, **kwargs: "unused",
+                pacer=StubPacer(),
+                budget_s=1800.0,
+                now=clock.now,
+                sleep=clock.sleep,
+            )
+        self.assertEqual(seen.get("caller"), "drive")
+
+
+class LoopShareStopTest(unittest.TestCase):
+    """A loop-class stop re-raises at once: no reset read, no reset sleep.
+
+    The loop share fails fast at the reserve, and the message never
+    names a rate limit, so the reset-wait retry does not mistake the
+    stop for a provider limit: the step stops early and the reserved
+    remainder stays for agent and forge-action calls.
+    """
+
+    def test_loop_class_stop_never_reads_the_reset_or_sleeps(self):
+        clock = Clock()
+        with tempfile.TemporaryDirectory() as tmp:
+            pacer = gh.GraphqlPacer(
+                os.path.join(tmp, "pacing.json"),
+                capacity=40.0,
+                max_wait_s=0.0,
+                now=clock.now,
+                sleep=clock.sleep,
+            )
+            pacer.acquire(cost=10.0, resource="core")
+            calls = []
+
+            def run(args, **kwargs):
+                calls.append(list(args))
+                return "{}"
+
+            with self.assertRaises(gh.GhError) as caught:
+                gh.paced_run_with_reset_wait(
+                    ["api", "repos/acme/app"],
+                    run=run,
+                    pacer=pacer,
+                    budget_s=1800.0,
+                    now=clock.now,
+                    sleep=clock.sleep,
+                )
+        self.assertIn("loop share exhausted", str(caught.exception))
+        self.assertFalse(gh.is_rate_limited(str(caught.exception)))
+        # Not even the `rate_limit` reset read ran: the failure is the
+        # acquire itself, before the first attempt.
+        self.assertEqual(calls, [])
         self.assertEqual(clock.sleeps, [])
 
 
@@ -443,6 +539,9 @@ class GraphqlWithResetWaitTest(unittest.TestCase):
         reset_text = retry.reset_text(clock.t + 3600.0)
         self.assertIn(f"rate limited until {reset_text}", str(caught.exception))
         self.assertIn("giving up after 60s", str(caught.exception))
+        # The give-up keeps the reported graphql reset as a parseable wait.
+        self.assertIn("retry after 3605s", str(caught.exception))
+        self.assertEqual(gh.retry_after_s(str(caught.exception)), 3605.0)
         self.assertEqual(clock.sleeps, [])
 
     def test_non_rate_limit_errors_are_not_retried(self):
@@ -507,6 +606,90 @@ class GraphqlWithResetWaitTest(unittest.TestCase):
                 )
         self.assertIn("giving up after 50s", str(caught.exception))
         self.assertEqual(clock.sleeps, [])
+
+    def test_the_caller_tag_threads_through_to_the_graphql_call(self):
+        clock = Clock()
+        seen = {}
+        forwarded = []
+        real_args = gh.graphql_args
+
+        def fake_graphql(query, **kwargs):
+            seen.update(kwargs)
+            return {"ok": True}
+
+        def recording_args(query, variables):
+            forwarded.append(dict(variables))
+            return real_args(query, variables)
+
+        with (
+            mock.patch.object(gh, "graphql", side_effect=fake_graphql),
+            mock.patch.object(gh, "graphql_args", side_effect=recording_args),
+        ):
+            out = gh.graphql_with_reset_wait(
+                self.QUERY,
+                run=lambda args, **kwargs: "unused",
+                pacer=StubPacer(),
+                budget_s=1800.0,
+                now=clock.now,
+                sleep=clock.sleep,
+                caller="merge",
+                owner="example",
+            )
+        self.assertEqual(out, {"ok": True})
+        self.assertEqual(seen.get("caller"), "merge")
+        # The tag is consumed by the wrapper, never sent as a variable.
+        self.assertTrue(forwarded)
+        self.assertTrue(all("caller" not in variables for variables in forwarded))
+
+    def test_the_rate_limit_read_shares_the_caller_tag(self):
+        clock = Clock()
+        run = GraphqlRun(
+            clock,
+            [
+                limited("GraphQL: API rate limit exceeded"),
+                json.dumps({"data": {"repository": {"id": "R_1"}}}),
+            ],
+        )
+        paced_seen = {}
+
+        def fake_paced(args, **kwargs):
+            paced_seen.update(kwargs)
+            return rate_limit_payload(clock)
+
+        with mock.patch.object(gh, "paced_run", side_effect=fake_paced):
+            with contextlib.redirect_stderr(io.StringIO()):
+                out = gh.graphql_with_reset_wait(
+                    self.QUERY,
+                    run=run,
+                    pacer=StubPacer(),
+                    budget_s=1800.0,
+                    now=clock.now,
+                    sleep=clock.sleep,
+                    caller="merge",
+                    owner="example",
+                )
+        self.assertEqual(out, {"repository": {"id": "R_1"}})
+        self.assertEqual(paced_seen.get("caller"), "merge")
+
+    def test_the_graphql_caller_tag_defaults_to_drive(self):
+        clock = Clock()
+        seen = {}
+
+        def fake_graphql(query, **kwargs):
+            seen.update(kwargs)
+            return {"ok": True}
+
+        with mock.patch.object(gh, "graphql", side_effect=fake_graphql):
+            gh.graphql_with_reset_wait(
+                self.QUERY,
+                run=lambda args, **kwargs: "unused",
+                pacer=StubPacer(),
+                budget_s=1800.0,
+                now=clock.now,
+                sleep=clock.sleep,
+                owner="example",
+            )
+        self.assertEqual(seen.get("caller"), "drive")
 
 
 class PureResetTest(unittest.TestCase):

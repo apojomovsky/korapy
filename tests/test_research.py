@@ -473,6 +473,76 @@ class SettleResearchTest(unittest.TestCase):
         self.assertIn(("research-event", "green", "app", 7), self.events)
         self.assertNotIn(("research-event", "blue", "app", 7), self.events)
 
+    def test_a_raced_release_leaves_the_claim_held(self):
+        from korapy import research
+
+        fake = FakeTracker()
+        original_release = self.store.release
+
+        def racy(repo, number, agent, epoch, *, now):
+            if (repo, number) == ("app", 7):
+                original_release(repo, number, agent, epoch, now=now)
+                self.store.claim(repo, number, "drive-host-1-rival", "host-1", now=now)
+            return original_release(repo, number, agent, epoch, now=now)
+
+        self.store.release = racy  # type: ignore[method-assign]
+        try:
+            released = self._settle(
+                fake,
+                [research.Settlement("app", 7, "drive-host-1-x", True, project="blue")],
+            )
+        finally:
+            self.store.release = original_release  # type: ignore[method-assign]
+        self.assertEqual(released, {})
+        held = self.store.claim_of("app", 7)
+        self.assertIsNotNone(held)
+        assert held is not None
+        self.assertEqual(held.agent, "drive-host-1-rival")
+        self.assertIn("raced a re-claim", self.out.getvalue())
+        self.assertIn(("add_label", "app", 7, tracker.RESEARCHED), fake.calls)
+        self.assertEqual([entry for entry in self.events if isinstance(entry, dict)], [])
+
+    def test_a_failed_event_record_warns_and_the_release_stands(self):
+        from korapy import research
+
+        fake = FakeTracker()
+        err = io.StringIO()
+
+        def failing_record(project, repo, number, body):
+            raise RuntimeError("bus down")
+
+        released = self._settle(
+            fake,
+            [
+                research.Settlement(
+                    "app",
+                    7,
+                    "drive-host-1-x",
+                    True,
+                    findings="Findings: go",
+                    project="blue",
+                )
+            ],
+            err=err,
+            record_event=failing_record,
+        )
+        self.assertEqual(released, {("app", 7): "drive-host-1-x"})
+        held = self.store.claim_of("app", 7)
+        self.assertTrue(held is None or not held.agent)
+        self.assertIn(("add_label", "app", 7, tracker.RESEARCHED), fake.calls)
+        self.assertIn("finding event refused", err.getvalue())
+        self.assertIn("release stands", err.getvalue())
+        self.assertIn(
+            {
+                "event": "release",
+                "at": 2000.0,
+                "ticket": "app#7",
+                "agent": "drive-host-1-x",
+                "cause": "research",
+            },
+            self.events,
+        )
+
 
 class DashboardResearchTest(unittest.TestCase):
     def test_research_events_are_attention_items(self):
@@ -623,6 +693,56 @@ class ResearchPassTest(unittest.TestCase):
         self.assertNotIn(("add_label", "app", 7, tracker.RESEARCHED), fake.calls)
         self.assertEqual(recorded, [])
         self.assertIn("open for a fresh start", out.getvalue())
+
+    def test_a_plan_pass_keeps_a_finished_research_claim(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = board.open_store(os.path.join(tmp.name, "board.db"))
+        self.addCleanup(store.close)
+        store.upsert_item(
+            board.Item(
+                repo="app",
+                number=7,
+                kind="issue",
+                title="Title 7",
+                body="Body",
+                state="open",
+                author="operator",
+                labels=["research"],
+                priority="",
+                assignees=[],
+                url="https://example.com/app/7",
+                tracker_updated_at=1000.0,
+                extra={},
+            ),
+            operators=["operator"],
+            now=1000.0,
+        )
+        store.claim("app", 7, "drive-host-1-x", "host-1", now=1000.0)
+        policies_dir = os.path.join(tmp.name, "policies")
+        os.makedirs(policies_dir)
+        with open(os.path.join(policies_dir, "blue.py"), "w", encoding="utf-8") as handle:
+            handle.write(policy_source([]))
+        found = [project_named("blue", os.path.join(policies_dir, "blue.py") + ":eligible")]
+        out, err = io.StringIO(), io.StringIO()
+        code = hermetic_pass(
+            store,
+            os.path.join(tmp.name, "drive.lock"),
+            out,
+            err,
+            plan=True,
+            found=found,
+            agent_states={},
+            finished_for={("app", 7): ("drive-host-1-x", "research", "ok")},
+            driven={"blue": frozenset({"app"})},
+        )
+        self.assertEqual(code, 0, err.getvalue())
+        held = store.claim_of("app", 7)
+        self.assertIsNotNone(held)
+        assert held is not None
+        self.assertEqual(held.agent, "drive-host-1-x")
+        self.assertNotIn("as researched", out.getvalue())
+        self.assertNotIn("open for a fresh start", out.getvalue())
 
     def test_an_aged_finished_research_claim_settles_instead_of_orphaning(self):
         tmp = tempfile.TemporaryDirectory()

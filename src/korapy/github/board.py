@@ -215,17 +215,36 @@ def parse_blocked_by(text):
     return refs
 
 
+def _paced_rest(run, pacer):
+    """One REST runner over the raw seam: paced, logged, retried.
+
+    The board reader's per-item issue reads pace through the shared
+    bucket with the reset-wait retry and log one redacted line each,
+    exactly like label mode's tracker wiring (which calls the same
+    ``paced_run_with_reset_wait``). ``pacer`` is this reader's bucket;
+    None reads the shared one, the way the GraphQL path already does.
+    """
+
+    def rest(args, **kwargs):
+        return gh.paced_run_with_reset_wait(args, run=run, pacer=pacer, **kwargs)
+
+    return rest
+
+
 class BoardReader:
     """Board items as ``TrackerItem`` readings, through the injected seam."""
 
     def __init__(self, board, run, pacer=None):
         """``board`` is the resolved ``[board]`` table; ``run(args)``
         returns stdout and raises when ``gh`` fails; ``pacer`` meters the
-        shared bucket and defaults to the real one."""
+        shared bucket and defaults to the real one. The REST adapter's
+        per-item reads pace through the same bucket (never the raw
+        seam), so they cost pacing, the pass budget, and a call-log
+        line like every other loop read."""
         self._board = board
         self._run = run
         self._pacer = pacer
-        self._issues = GithubTracker(run)
+        self._issues = GithubTracker(_paced_rest(run, pacer))
 
     def seed_forks(self, known):
         """Prime the REST adapter's fork cache from the stored flags.
@@ -237,7 +256,7 @@ class BoardReader:
         """
         self._issues.seed_forks(known)
 
-    def _graphql_body(self, query, **variables):
+    def _graphql_body(self, query, caller="drive", **variables):
         """One paced two-alias read as its tolerant ``data`` payload.
 
         The owner queries ask one login as both halves; the losing half's
@@ -245,9 +264,11 @@ class BoardReader:
         ``gh.graphql`` refuses to return, so this goes through the one
         two-alias helper instead. A rate limit waits out the reported
         reset through the reset-wait retry; anything past the bound maps
-        to ``TrackerRateLimited`` naming the reset.
+        to ``TrackerRateLimited`` naming the reset. ``caller`` names the
+        call-log tag, shared by every retried line including the reset
+        read, and is never sent as a variable.
         """
-        return _two_alias_data(query, variables, self._run, self._pacer)
+        return _two_alias_data(query, variables, self._run, self._pacer, caller=caller)
 
     def _graphql(self, query, **variables):
         """One paced GraphQL call as its ``data`` payload, else ``TrackerError``.
@@ -1491,7 +1512,9 @@ class _BoardForbidden(iface.TrackerError):
     """
 
 
-def _two_alias_data(query, variables, run, pacer, budget_s=None, now=None, sleep=None, stop=None):
+def _two_alias_data(
+    query, variables, run, pacer, budget_s=None, now=None, sleep=None, stop=None, caller="drive"
+):
     """The ``data`` of a two-alias owner query, tolerating the losing half.
 
     One paced read through the raw ``run`` seam (``gh.graphql_args``):
@@ -1507,9 +1530,11 @@ def _two_alias_data(query, variables, run, pacer, budget_s=None, now=None, sleep
     ``TrackerRateLimited`` naming the reset; any other entry raises
     ``TrackerError``. The guessed cooldown never lands while a retry
     manages the call. ``budget_s``, ``now``, ``sleep`` and ``stop`` thread
-    the retry's bound, clock and sleep through (tests inject fakes). A
-    body whose data resolves nothing is returned as-is: the caller
-    decides a missing board from the data, with its own message.
+    the retry's bound, clock and sleep through (tests inject fakes).
+    ``caller`` names the call-log tag, shared by every retried line
+    including the reset read. A body whose data resolves nothing is
+    returned as-is: the caller decides a missing board from the data,
+    with its own message.
 
     Every read appends one redacted line to the shared call log, the way
     ``gh.graphql`` does: the caller tag and the query shape ride along,
@@ -1524,7 +1549,7 @@ def _two_alias_data(query, variables, run, pacer, budget_s=None, now=None, sleep
     def _note(exit_code, throttled) -> None:
         gh._log_call(
             args,
-            caller="drive",
+            caller=caller,
             shape=None,
             exit_code=exit_code,
             duration_s=time.monotonic() - start,
@@ -1535,7 +1560,7 @@ def _two_alias_data(query, variables, run, pacer, budget_s=None, now=None, sleep
 
     def attempt(call_args):
         if list(call_args) == ["api", "rate_limit"]:
-            return gh.paced_run(list(call_args), run=run, pacer=wrapped)
+            return gh.paced_run(list(call_args), run=run, pacer=wrapped, caller=caller)
         try:
             wrapped.acquire(cost=gh.GRAPHQL_CALL_COST)
             out = run(gh.graphql_args(query, variables), paced=True)
@@ -1825,16 +1850,18 @@ class GithubBoardProvisioner:
         except Exception as err:
             raise iface.TrackerError(f"board unreachable: {err}") from err
 
-    def _read_owner(self, query, **variables):
+    def _read_owner(self, query, caller="drive", **variables):
         """One paced two-alias read as its tolerant ``data`` payload.
 
         The provision lookup asks one login as both halves, the way the
         reader does; both go through the one two-alias helper, so the
         losing half's ``NOT_FOUND`` noise never fails the lookup. A body
         whose data resolves nothing is returned as-is: the caller decides
-        a missing board from the data, with its own message.
+        a missing board from the data, with its own message. ``caller``
+        names the call-log tag, shared by every retried line including
+        the reset read, and is never sent as a variable.
         """
-        return _two_alias_data(query, variables, self._run, self._pacer)
+        return _two_alias_data(query, variables, self._run, self._pacer, caller=caller)
 
     def _resolve_owner(self, login):
         """``(kind, node id)`` for one board owner login.

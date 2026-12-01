@@ -1,7 +1,6 @@
 # 19: one place for every GitHub call
 
-Status: design, awaiting maintainer approval. No code ships with
-this doc. It decides how every `gh` call on the host goes through
+Status: partly built (retry and the paced verbs ship as `github/retry.py` and `githubcli.py`; the read-cache ticket 3 remains). It decides how every `gh` call on the host goes through
 one paced, retrying, cached path, so coordinator scripts and ship
 pipelines stop bypassing the bucket the agents already share.
 Implementation waits for approval and follows the tickets in
@@ -153,7 +152,7 @@ stays where it is; the new verbs do not join it, so
 
 | Verb | Interface method | Exit codes | Errors |
 | --- | --- | --- | --- |
-| `korapy github pr-state REPO N [--json]` | `Forge.pull_request` | 0 with the state; 3 unreachable (a give-up names the reset, section 1); 4 usage | `ForgeError` to 3; a missing PR to 1, never 3 (the provider answered) |
+| `korapy github pr-state REPO N [--json]` | `Forge.pull_request` | 0 with the state; 1 missing; 3 unreachable (a give-up names the reset, section 1); 4 usage | `ForgeError` to 3; a missing PR to 1, never 3 (the provider answered) |
 | `korapy github pr-merge REPO N --head SHA [--method squash\|merge]` | `Forge.merge` | 0 merged, printing the SHA (`already merged <sha>` when merge-if-not-merged fires); 1 refused; 2 another merger holds the repo lock; 3 unreachable | `ForgeRefused` to 1; `ForgeError` to 3 |
 | `korapy github issue-labels REPO N [--add L \| --remove L]` | read: `Tracker.item` labels; write: `Tracker.add_label` / `Tracker.remove_label` | 0; 1 rejected or refused; 3 unreachable; 4 usage (a name outside the loop-owned set, a `ValueError` today) | `ValueError` to 4; `TrackerRejected` to 1; `TrackerError` to 3 |
 | `korapy github comment REPO N (--body T \| --body-file F) [--expect LINE]` | `Tracker.comments` then `Tracker.comment` | 0 posted, or `already posted` when `--expect` names a line the listing already holds; 1 refused; 3 unreachable; 4 usage | `TrackerRejected` to 1; other `TrackerError` to 3; an `--expect` hit is 0, never 1 |
@@ -176,8 +175,8 @@ verb, decides when waiting stops.
 
 Some reads are polled far more often than the underlying facts
 change: PR state while a ship waits for checks, issue labels
-while a coordinator scans a queue, the rate-limit reading on
-every retry. Each such read costs a call today.
+while a coordinator scans a queue, the rate-limit reading the
+`rate-limit` verb reports. Each such read costs a call today.
 
 PROPOSED: a host-shared read cache for exactly three reads: PR
 state (`Forge.pull_request`), issue labels (`Tracker.item`
@@ -195,16 +194,25 @@ Keys keep tenants apart. The file path is
 `<github_cache>/<login>/<owner>/<repo>/<verb>-<args>.json`,
 where `login` is the forge's `current_user` (so two accounts on
 one host never share entries), `owner/repo` is the
-`Tracker.canonical_repo` spelling (`src/korapy/tracker.py`; so
-two repositories never share entries), and `args` is the
-canonical verb arguments (number, label set requested).
+`Tracker.canonical_repo` spelling (`src/korapy/tracker.py`) as
+the caller passes it (so two repositories never share entries;
+resolving it live would cost the call the cache saves), and
+`args` is the canonical verb arguments (number, label set
+requested).
 `current_user` itself costs one call per process: it is memoized
 in-process and backed by a `self.json` entry with its own short
 TTL (`SELF_TTL_S`, 300 seconds, beside the other three), so the
-common case costs nothing. The `self.json` file is
-keyed by a hash of the token, hash only, so two accounts never
+common case costs nothing. The full pattern is
+`<github_cache>/self-<tokenhash>/self.json`, where `tokenhash`
+is the hex SHA-256 of the token, hash only, so two accounts never
 share it. No token material ever enters a key or a file; keys
 and entries carry account names and hashes, never secrets.
+Building a key spends no GitHub call (the login comes from the
+memo, the repo is the caller's spelling), so a hit costs zero
+and a miss costs what the adapter costs today; a rename leaves
+the old entry to expire within one TTL. The retry path's own
+`rate_limit` read (section 1) stays live, never cached: a reset
+decision on a stale reading would wait wrong.
 
 PROPOSED TTLs, as constants beside the helper (settings only if
 a fleet proves a kind needs tuning): PR state 60 seconds, issue
@@ -324,13 +332,14 @@ cache. `docs/commands.md` updates ride with the verb PRs.
    and a proof that no verb imports `gh` or builds a provider
    URL (only the adapters do).
 3. The read cache: the `paths` resolver, the entry format and
-   key layout, the three TTLs, invalidation in the writing
-   verbs, and the live-read rule for deciding paths (a test
-   proves the merge gate never consults the cache). Tests with
+   key layout, the four TTLs (including the login memo), invalidation
+   in the writing verbs, and the live-read rule for deciding paths
+   (a test proves the merge gate never consults the cache, and the
+   retry path's `rate_limit` read stays live). Tests with
    a temp dir seam: hit within TTL costs no call, expiry
    re-reads, corrupt entry reads as miss, two repos and two
-   logins never share a file, writes invalidate exactly their
-   keys.
+   logins never share a file, the login memo TTL, writes invalidate
+   exactly their keys.
 4. Follow-up only: batching, if a `gh-calls --by-shape`
    measurement shows many small reads for one purpose with no
    single call answering it.

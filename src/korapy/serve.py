@@ -263,14 +263,16 @@ def mint_token(path: str) -> None:
     file already exists: replacing a live credential must be explicit.
     The token is returned to no one; the caller never prints it.
     """
+    from korapy import paths as paths_mod
+
     parent = os.path.dirname(path)
     if parent:
         try:
-            os.makedirs(parent, exist_ok=True)
+            paths_mod.ensure_dir(parent)
         except OSError as err:
             raise ServeError(f"cannot create token dir {parent}: {err}") from None
     try:
-        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, paths_mod.FILE_MODE)
     except FileExistsError:
         raise ServeError(f"token file {path} already exists") from None
     except OSError as err:
@@ -278,7 +280,7 @@ def mint_token(path: str) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(secrets.token_hex(32) + "\n")
-        os.chmod(path, 0o600)
+        os.chmod(path, paths_mod.FILE_MODE)
     except OSError as err:
         try:
             os.unlink(path)
@@ -510,27 +512,18 @@ def _sort_shipped(rows: list) -> list:
 
 
 def count_review_rounds(repo: str, number: int, sessions_root=None) -> int:
-    """How many valid review records back one ticket: its review rounds.
+    """How many valid review records back one ticket: its shipped rounds.
 
-    Reads through `reviewrecord._load`, the one rule for record
-    validity, so the shipped count and the merge gate grade the same
-    files. An unreadable or missing reviews dir reads as zero rounds.
+    Reads through `reviewrecord.all_records`, the one public scan for
+    record validity, so the shipped count and the merge gate grade the
+    same files. This is the valid-record count, not the ticket attempt
+    `round` (`tickets._round`: 1 plus the fix rounds the reviews asked
+    for). An unreadable or missing reviews dir reads as zero rounds.
     """
     try:
-        directory = reviewrecord.reviews_dir(repo, number, sessions_root)
+        return len(reviewrecord.all_records(repo, number, sessions_root))
     except (ValueError, OSError):
         return 0
-    try:
-        names = sorted(os.listdir(directory))
-    except OSError:
-        return 0
-    rounds = 0
-    for name in names:
-        if not (name.startswith(reviewrecord.RECORD_PREFIX) and name.endswith(".json")):
-            continue
-        if reviewrecord._load(os.path.join(directory, name)) is not None:
-            rounds += 1
-    return rounds
 
 
 def read_shipped() -> list:
@@ -591,10 +584,10 @@ def fixture_activity(path: str) -> dict:
 
 
 #: Volatile stamps the change token ignores: the serving host stamps a
-#: fresh `now` (and per-reading `read_at`) on every build, which is
-#: staleness data, not a store change. Dropping them keeps an idle
-#: stream idle until real content moves.
-VOLATILE_KEYS = frozenset({"now", "read_at"})
+#: fresh `now`, the fleet header's local-time `now_iso`, and per-reading
+#: `read_at` on every build, which is staleness data, not a store change.
+#: Dropping them keeps an idle stream idle until real content moves.
+VOLATILE_KEYS = frozenset({"now", "now_iso", "read_at"})
 
 
 def _stable(obj):

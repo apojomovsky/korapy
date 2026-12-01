@@ -1,7 +1,6 @@
 # 13: agent ergonomics (wait, events, report, merge, gate)
 
-Status: design, awaiting maintainer approval. No code ships with
-this doc. It decides which coordinator verbs belong in korapy,
+Status: built (tickets 1 to 7 in section 12 ship as `coord.py`, `coordevents.py`, `merge.py`, `takeoff.py` and `skills/coordinator.md`). It decides which coordinator verbs belong in korapy,
 specifies each one's arguments, output shape and exit codes, and
 leaves the build to the tickets in section 11.
 

@@ -1,7 +1,7 @@
 /*
  * korapy web UI: design tokens.
  *
- * Production file. The implementation copies it into src/korapy/web/
+ * Production file. The implementation copies it into src/korapy/web/next/
  * unchanged. Every colour, size, space, radius, shadow and duration the
  * components use is a custom property defined here, once per theme.
  *

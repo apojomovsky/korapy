@@ -494,18 +494,37 @@ def _remote_created(repo, forge):
         return False
 
 
-def _bootstrap_labels(repo, tracker):
-    """Ensure the board labels, printing the created/kept/refused report.
+def _resolved_hold_label(ops_root, entry_name):
+    """The new entry's resolved `board.hold_label`, or None on a read failure.
 
-    Returns `(changed, refused)`, or None when the tracker is
-    unreachable: the manual `github setup` command is printed as the
-    next step, and the caller exits 3. A validation rejection (a 422
-    the tracker answered) is refused, not unreachable: only the reason
-    line is printed here and `(False, True)` is returned, so the caller
-    takes its refused branch with the same next step (exit 1).
+    `init.apply` just wrote the ops root, so the read normally answers
+    the entry's configured label (including a `--set
+    board.hold_label=` value). None reads as the default at ensure
+    time; a settings read never fails the bootstrap itself.
     """
     try:
-        report = tracker.ensure_labels(repo)
+        return settings.load(root=ops_root, repo=entry_name)["board.hold_label"]
+    except (settings.SettingsError, paths.PathError, OSError):
+        return None
+
+
+def _bootstrap_labels(repo, tracker, *, hold_label=None):
+    """Ensure the board labels, printing the created/kept/refused report.
+
+    `hold_label` carries the new entry's resolved `board.hold_label`
+    (None reads as the default): the hold entry is created under that
+    name, the way `github setup` creates it. Returns `(changed,
+    refused)`, or None when the tracker is unreachable: the manual
+    `github setup` command is printed as the next step, and the caller
+    exits 3. A validation rejection (a 422 the tracker answered) is
+    refused, not unreachable: only the reason line is printed here and
+    `(False, True)` is returned, so the caller takes its refused branch
+    with the same next step (exit 1).
+    """
+    try:
+        report = tracker.ensure_labels(repo, hold_label=hold_label)
+    except ValueError as err:
+        raise NewError(f"korapy: {err}") from None
     except tracker_iface.TrackerRejected as err:
         sys.stdout.write(f"labels on {repo} not bootstrapped: {err}\n")
         return False, True
@@ -752,7 +771,9 @@ def _apply(opts, git, forge, tracker, provisioner_factory):
             remote_changed = True
             sys.stdout.write(f"created remote {repo}\n")
         origin_changed = _ensure_origin(target, url, git)
-        bootstrapped = _bootstrap_labels(repo, tracker)
+        bootstrapped = _bootstrap_labels(
+            repo, tracker, hold_label=_resolved_hold_label(ops_root, opts.name)
+        )
         if bootstrapped is None:
             return UNREACHABLE
         labels_changed, refused = bootstrapped

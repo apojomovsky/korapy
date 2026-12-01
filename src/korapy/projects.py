@@ -8,7 +8,6 @@ tickets. Launch admission reads the registry, so one project's agents
 count against the host total no matter which project starts them.
 """
 
-import json
 import math
 import os
 import re
@@ -20,7 +19,9 @@ from korapy import admission, eligibility, paths, settings
 #: The registry directory, inside the korapy config dir.
 PROJECTS_DIR = "projects.d"
 
-_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
+#: Plain project and repository names: the shared `paths.REPO_NAME`
+#: grammar, never a second literal.
+_NAME = paths.REPO_NAME
 
 
 class ProjectsError(ValueError):
@@ -248,6 +249,50 @@ def _percent(part: float, whole: float) -> float | None:
     return part / whole * 100
 
 
+def _project_variants(root: str) -> list[str]:
+    """One root's resolved entry variants, skipping unreadable entries.
+
+    Names come from `settings.repo_names` and each variant from
+    `settings.load`, the one layered resolution, so the modes never
+    disagree with the passes. One bad entry hides that entry's vote,
+    never the project: the pass still refuses a broken file loudly.
+    """
+    variants = []
+    for name in settings.repo_names(root):
+        try:
+            variants.append(settings.load(root=root, repo=name)["tracker.variant"])
+        except Exception:  # noqa: BLE001 - one bad entry hides the mode, never the lane
+            continue
+    return variants
+
+
+def project_modes(registered, *, variants_of=None) -> dict:
+    """`{project name: tracker mode}` for the snapshot's `projects` section.
+
+    Pure over `registered` plus the `variants_of(root)` seam (None
+    reads through `_project_variants`). One board entry puts the
+    project in board mode, since board semantics are then in play for
+    the lane; all labels reads "labels"; no readable entry reads None,
+    so the lane shows counts with no mode word. An unreadable project
+    reads None too, never an error: the section stays readable while
+    the passes still refuse the broken file.
+    """
+    resolve = variants_of if variants_of is not None else _project_variants
+    modes = {}
+    for project in registered or ():
+        try:
+            variants = [v for v in resolve(project.root) if v in ("labels", "board")]
+        except Exception:  # noqa: BLE001 - one bad project hides its mode, never the section
+            variants = []
+        if "board" in variants:
+            modes[project.name] = "board"
+        elif variants:
+            modes[project.name] = "labels"
+        else:
+            modes[project.name] = None
+    return modes
+
+
 def share_rows(found: list[Project], *, total_cap: int) -> list[dict]:
     """Each project's fleet share as percentages, sorted by name (pure).
 
@@ -306,11 +351,6 @@ def parse_share(text: str, where: str) -> int | float:
     return number
 
 
-def _toml_text(value: str) -> str:
-    """A TOML string on one line, quoted the way `init` writes them."""
-    return json.dumps(value)
-
-
 def _registration_text(project: Project) -> str:
     """The canonical text of one registration file.
 
@@ -322,15 +362,15 @@ def _registration_text(project: Project) -> str:
     round-trip; settings always do.
     """
     lines = [
-        f"name = {_toml_text(project.name)}",
-        f"unit_prefix = {_toml_text(project.unit_prefix)}",
-        f"root = {_toml_text(project.root)}",
+        f"name = {settings.toml_scalar(project.name)}",
+        f"unit_prefix = {settings.toml_scalar(project.unit_prefix)}",
+        f"root = {settings.toml_scalar(project.root)}",
         f"floor = {project.floor}",
     ]
     if project.ceiling is not None:
         lines.append(f"ceiling = {project.ceiling}")
     if project.eligibility is not None:
-        lines.append(f"eligibility = {_toml_text(project.eligibility)}")
+        lines.append(f"eligibility = {settings.toml_scalar(project.eligibility)}")
     table = project.resources or {}
     if table:
         lines.append("")
