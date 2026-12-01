@@ -233,6 +233,31 @@ class LogViewSources(unittest.TestCase):
         app = self.app()
         self.assertIn("ACTIVITY_LIMIT_MAX", app)
 
+    def test_load_older_grows_toward_the_route_maximum(self):
+        app = self.app()
+        at = app.find("logState.logLimit = Math.min(")
+        self.assertGreater(at, -1)
+        growth = app[at : app.find(");", at)]
+        self.assertIn("logState.logLimit + ACTIVITY_PAGE", growth)
+        self.assertIn("ACTIVITY_LIMIT_MAX", growth)
+        self.assertNotIn("ACTIVITY_CAP", growth)
+
+    def test_rendered_feed_is_windowed_to_the_dom_cap(self):
+        self.assertIn("capActivity(shown)", self.app())
+
+    def test_load_older_hides_once_the_limit_is_at_its_maximum(self):
+        self.assertIn("logState.logLimit < ACTIVITY_LIMIT_MAX", self.app())
+
+    def test_stale_loads_never_overwrite_the_newer_feed(self):
+        app = self.app()
+        self.assertIn("logLoadSeq", app)
+        self.assertIn("seq !== logLoadSeq", app)
+
+    def test_missing_rounds_read_as_words(self):
+        app = self.app()
+        self.assertIn('"no rounds"', app)
+        self.assertIn("Number.isFinite", app)
+
     def test_empty_states_use_the_sheet_empty_block(self):
         app = self.app()
         self.assertIn('"empty"', app)

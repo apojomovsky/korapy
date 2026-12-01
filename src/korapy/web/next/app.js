@@ -58,6 +58,11 @@ const logState = {
   failed: false,
 };
 
+// The load generation: polls and pager clicks overlap, so a slow
+// reply must never overwrite a newer feed. Each load takes the next
+// number; only the latest number may write state.
+let logLoadSeq = 0;
+
 function textEl(tag, text) {
   const node = document.createElement(tag);
   node.textContent = text;
@@ -452,8 +457,11 @@ function logShippedCard(shipped) {
     text.appendChild(mark);
     text.appendChild(document.createTextNode(" " + String(row.title)));
     item.appendChild(text);
-    const rounds = Number(row.rounds);
-    const value = textEl("span", String(rounds) + (rounds === 1 ? " round" : " rounds"));
+    const rawRounds = Number(row.rounds);
+    const roundsLabel = Number.isFinite(rawRounds)
+      ? String(rawRounds) + (rawRounds === 1 ? " round" : " rounds")
+      : "no rounds";
+    const value = textEl("span", roundsLabel);
     value.setAttribute("class", "row__value");
     item.appendChild(value);
     list.appendChild(item);
@@ -518,6 +526,10 @@ function renderLogInto(section, route) {
     const shown = inProject.filter(
       (row) => route.logKind === null || route.logKind === undefined || logKind(row) === route.logKind,
     );
+    // Window after filtering: a narrow filter over a wide fetched
+    // window stays under the DOM cap while older matches beyond the
+    // newest window stay reachable through the pager.
+    const windowed = capActivity(shown);
     if (logState.total === 0) {
       body.appendChild(emptyBlock("No log entries yet.", "Logged activity will appear here."));
     } else if (shown.length === 0) {
@@ -528,7 +540,7 @@ function renderLogInto(section, route) {
       const list = document.createElement("ol");
       list.setAttribute("class", "timeline");
       list.setAttribute("aria-label", "Log entries");
-      for (const row of shown) {
+      for (const row of windowed) {
         list.appendChild(logEntryNode(row));
       }
       body.appendChild(list);
@@ -536,24 +548,24 @@ function renderLogInto(section, route) {
     const foot = document.createElement("div");
     foot.setAttribute("class", "card__foot");
     foot.appendChild(
-      textEl("p", "Showing " + String(shown.length) + " of " + String(logState.total) + "."),
+      textEl("p", "Showing " + String(windowed.length) + " of " + String(logState.total) + "."),
     );
-    if (logState.logLimit < logState.total && shown.length < ACTIVITY_CAP) {
+    if (
+      logState.logLimit < logState.total &&
+      logState.logLimit < ACTIVITY_LIMIT_MAX &&
+      windowed.length < ACTIVITY_CAP
+    ) {
       const older = document.createElement("button");
       older.setAttribute("type", "button");
       older.setAttribute("class", "btn");
       older.setAttribute("data-log-focus", "older");
       older.textContent = "load older";
       older.addEventListener("click", () => {
-        logState.logLimit = Math.min(
-          logState.logLimit + ACTIVITY_PAGE,
-          ACTIVITY_CAP,
-          ACTIVITY_LIMIT_MAX,
-        );
+        logState.logLimit = Math.min(logState.logLimit + ACTIVITY_PAGE, ACTIVITY_LIMIT_MAX);
         refreshLog();
       });
       foot.appendChild(older);
-    } else if (shown.length >= ACTIVITY_CAP && logState.logLimit < logState.total) {
+    } else if (windowed.length >= ACTIVITY_CAP && logState.logLimit < logState.total) {
       foot.appendChild(
         textEl(
           "p",
@@ -582,11 +594,15 @@ function renderLogInto(section, route) {
 async function refreshLog() {
   const token = readToken();
   const limit = Math.min(logState.logLimit, ACTIVITY_LIMIT_MAX);
+  const seq = ++logLoadSeq;
   let reply;
   try {
     reply = await loadActivity(token, { limit });
   } catch {
     reply = { status: 0, data: null };
+  }
+  if (seq !== logLoadSeq) {
+    return;
   }
   if (reply.status === 401) {
     markOffline(true);
@@ -599,7 +615,10 @@ async function refreshLog() {
     }
     return;
   }
-  logState.entries = capActivity(reply.data.entries);
+  // Keep the whole fetched window (the route bounds it): the DOM
+  // cap applies at render, after the project and kind filters, so a
+  // narrow filter keeps paging into older matches.
+  logState.entries = reply.data.entries.slice(0, ACTIVITY_LIMIT_MAX);
   logState.shipped = Array.isArray(reply.data.shipped) ? reply.data.shipped : [];
   logState.total =
     typeof reply.data.total === "number" ? reply.data.total : logState.entries.length;
