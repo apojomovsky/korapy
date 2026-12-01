@@ -83,8 +83,8 @@ What you should see is one row per check, `ok`, `warn` (`!`) or `fail`
 ✓ registry: 0 entries (live=0, stale=0, finished=0)
 ✓ prompts: the role prompts are built-in or valid overrides
 ✓ disk: disk pressure ok
-! resources: no host budget configured: the budget gate passes everything and launches set no slice or limit properties
-  fix: set [resources.host] in CONFIG/config.toml to enforce budgets, then run `korapy doctor` again
+! resources: no host budget configured with 2 projects registered: the budget gate passes everything and only the count ceiling governs, so agents contend for cores
+  fix: set [resources.host] in CONFIG/config.toml to enforce budgets (see docs/configuration.md Host budget), then run `korapy doctor` again
 ✓ resources-ledger: the host ledger reads (0 projects, 0 foreign claims)
 ✓ resources-marker: no ledger marker yet: the next launch records STATE
 ✓ resources-pressure: host pressure readings are available
@@ -828,16 +828,34 @@ korapy sync --push
 
 ## Upgrading, backups, and where state lives
 
-Upgrade from a fresh checkout, the reverse of install:
+Quiesce the loop before an upgrade: hold the dispatch loop until no
+agent is live, reinstall from a fresh checkout, check health, then
+resume:
 
 ```sh
+korapy freeze start --reason upgrade
 make install
+korapy doctor
+korapy freeze end
 ```
 
-That reinstalls the tool in place. korapy supports one major version
-of each agent runtime at a time, so a runtime cutover is a single
-change: upgrade the runtime, re-run `korapy deps`, and read what the
-doctor says before the next pass.
+`freeze start` stops new starts at once and waits, reporting each
+poll, until no agent of a registered project is live, then records
+the freeze with its reason. `doctor` must read all ok before the next
+pass runs, and `freeze end` resumes dispatch. The shims agents exec
+run from the same checkout, so never `make install` under a running
+loop: an upgrade landing mid-pass can strand live agents on the old
+code.
+
+Every migration leaves an owner-only backup beside the store before
+bumping the schema version, and a quiet day leaves one daily backup;
+only the newest five are kept (`board-backup-*.sqlite` beside
+`board.sqlite`). A routine backup that cannot be written is skipped
+quietly and retried on the next open, so it never blocks a pass; the
+gap only matters at restore time. When the store fails to open, the
+error names the newest backup and the rebuild command: while the loop
+is held, restore the backup file over the store, or rebuild with
+`korapy sync --resync`.
 
 Back up the store while the loop is quiet. Pause the timer's effect
 with the pause file (the loop section above), wait for any live pass
@@ -863,7 +881,8 @@ Where state lives, so the copy covers it:
   `~/.config/korapy/`): `config.toml`, `accounts.toml`, the
   `projects.d/` registrations, and the dashboard API token file.
 - The state dir (`korapy paths state`): the board store
-  (`board.sqlite`), the drive lock, pause file and day counter, the
+  (`board.sqlite`) and its `board-backup-*.sqlite` backups, the
+  drive lock, pause file and day counter, the
   drive journal (`drive/journal.jsonl`), the quota ledger
   (`quota.json`), and the sessions tree. Never hand-edit the store:
   the pass, `sync` and `mirror` own its writes.
