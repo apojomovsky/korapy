@@ -83,8 +83,8 @@ What you should see is one row per check, `ok`, `warn` (`!`) or `fail`
 ✓ registry: 0 entries (live=0, stale=0, finished=0)
 ✓ prompts: the role prompts are built-in or valid overrides
 ✓ disk: disk pressure ok
-! resources: no host budget configured: the budget gate passes everything and launches set no slice or limit properties
-  fix: set [resources.host] in CONFIG/config.toml to enforce budgets, then run `korapy doctor` again
+! resources: no host budget configured with 2 projects registered: the budget gate passes everything and only the count ceiling governs, so agents contend for cores
+  fix: set [resources.host] in CONFIG/config.toml to enforce budgets (see docs/configuration.md Host budget), then run `korapy doctor` again
 ✓ resources-ledger: the host ledger reads (0 projects, 0 foreign claims)
 ✓ resources-marker: no ledger marker yet: the next launch records STATE
 ✓ resources-pressure: host pressure readings are available
