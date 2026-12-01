@@ -35,12 +35,15 @@ touched by a read (section 6).
 ## 1. What the API serves, and what it does not
 
 The single source of truth is the `korapy snapshot --json` document
-(schema version 5 today): `schema_version`, `fleet_header` (host, now,
+(schema version 6 today): `schema_version`, `fleet_header` (host, now,
 `tz_offset_s` and `now_iso` carrying the machine's local offset,
 live/stale/finished counts), `agents` rows (id, project, repo, number,
 runtime, role, profile, model, title, state, the panel facts `derived`,
 `idle_s` and `doing`, started_at, last_seen, note: `title` is the
-ticket's board title, null when the ticket is unknown),
+ticket's board title, null when the ticket is unknown), `tickets` rows
+(repo, number, title, project, pipeline `stage`, `round`, open
+`blocked_by` refs, linked `pull`, `since`, the drive's latest `wait`,
+board `board_status` with `board_matches`),
 `quota` (per
 provider state, windows, read_at, stale, mark, reader, error, plus the
 honest-panel facts `source`, `read_failed` and `error_trimmed`),
@@ -110,6 +113,29 @@ the snapshot only summarizes:
   treat it as opaque). Archives (`journal-YYYY-MM-DD.jsonl`) are
   included when the cursor predates the live file, so a consumer that
   polls slowly still sees a continuous log.
+- `GET /v1/activity?since=&limit=`: one feed across every registered
+  project, newest first, plus a `shipped` list for the Home screen.
+  Entries merge each project's journal (`coord.read_entries`, archives
+  included) with its resolved coordinator events
+  (`coordevents.read_events`, resolved rows only), each tagged with
+  its project (`project`) and source (`journal` or `event`); journal
+  rows keep `at`, `holder`, `generation`, `kind`, `refs`, `text`, and
+  event rows keep `at` (the `resolved_at`), `id`, `kind`, `ref`,
+  `evidence`, `state`, `first_seen`, `resolved_at`. `shipped` lists
+  merged tickets with merge time and review rounds, newest first, from
+  local records only: closed board rows (merge time is
+  `tracker_updated_at`, falling back to `fetched_at`) with the
+  review-record count as `rounds` (`repo`, `number`, `title`,
+  `merged_at`, `rounds`). `since` keeps entries at or after that
+  epoch (timeless rows survive); `limit` pages newest first with the
+  same bounds style as the board route (default 100, maximum 1000: a
+  larger value clamps, it never errors), and caps `shipped` to the
+  same length. A non-number or negative `since` or a non-integer or
+  negative `limit` is a `400`. The bounds live as module constants in
+  `serve.py` (`ACTIVITY_LIMIT_DEFAULT`, `ACTIVITY_LIMIT_MAX`), not as
+  settings. In fixture mode the route answers the fixture file's
+  `activity` entry instead of the live host. No tracker or forge call
+  runs on this route, so polling it never touches the GitHub budget.
 - `GET /v1/tail?repo=&number=&last=`: one ticket's rendered agent
   activity via `launch.tail`, plain text, bounded by a server side
   maximum (default 200 lines, see section 6). This is activity lines
@@ -136,6 +162,44 @@ the snapshot only summarizes:
   authoritative degraded-state channel; `/v1/health` is only a
   roll-up of those same errors for polling dashboards, never a second
   verdict.
+
+### The tickets section
+
+One row per open ticket (plus tickets closed today) per project,
+sorted by `(project, repo, number)`. The `stage` is one of `queued`,
+`blocked`, `working`, `in review`, `fixing`, `shipping` or `merged`,
+decided by the one pure function in `tickets` from stored evidence
+only: the board row state, its stored `blocked_by` refs resolved
+against the stored ticket states, the store claim plus the live
+worker-agent rows from the registry, the open or merged linked pull
+(relinked offline from the stored pull-request rows), the ticket's
+local review records, and the board's Status column. No GitHub call
+feeds it: the board store, the registry and the session records are
+the whole input. `working` needs the claim plus a live worker
+agent: a stored claim with no live worker (a claim a finished
+reviewer kept, or any orphaned claim between passes) falls back to
+`queued`. A `blocked_by` entry no parser accepts blocks, like the
+dispatch gate, and the row shows it verbatim. `round` counts the
+ticket's attempt: 0 before any work, else 1 plus the fix rounds the
+reviews asked for. `pull` is the open linked pull number (else the
+merged one, else null). `since` is epoch seconds of the newest
+evidence behind the stage (the claim start, the pull update, the
+review time, the close, or the last sync read), null when unknown.
+`wait` is the drive's latest recorded wait reason for the ticket,
+null when the last pass named none. `board_status` carries the
+board's Status text (null when the project maps none) and
+`board_matches` is false exactly when that text says something the
+evidence does not: a review column with no open pull, a shipping
+column with no open pull, a done column with no merge or close, a
+claimed column with no claim or pull, or an available column beside
+a claim or an open pull. `shipped` stays a done word; `ship` and
+`shipping` name work still afloat, so they read against the open
+pull instead. Unrecognized wording never accuses: it reads true. A
+ticket whose board Status disagrees keeps its evidence stage, so
+the drift shows instead of silently winning. The section errors
+(degrading the server, like `drive`) when the store cannot be read;
+a missing store file reads as no tickets, and merged tickets older
+than today live only in the log.
 
 What is NOT served in v1:
 

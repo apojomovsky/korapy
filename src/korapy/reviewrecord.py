@@ -418,21 +418,21 @@ def fix_wanted(record, threshold=DEFAULT_FIX_THRESHOLD) -> bool:
     return meets_threshold(record.get("findings") or (), threshold)
 
 
-def latest_record(repo, number, sessions_root=None):
-    """The ticket's newest valid review record, or None. Reads only.
+def all_records(repo, number, sessions_root=None):
+    """The ticket's valid review records, oldest first. Reads only.
 
-    Scans the ticket's reviews dir and returns the valid record with
-    the newest `at` stamp (missing stamps read as zero); corrupt or
-    invalid files are ignored. A re-review writes a new file per
-    commit, so the newest file is the latest review.
+    The same scan `latest_record` runs, kept whole: corrupt or
+    invalid files are ignored, and records missing their `at` stamp
+    sort first. The snapshot reads the count (the ticket's round)
+    and the latest fix-wanting verdict from this list, so one reader
+    serves both instead of rescanning per question.
     """
     directory = reviews_dir(repo, number, sessions_root)
     try:
         names = sorted(os.listdir(directory))
     except OSError:
-        return None
-    newest = None
-    newest_key = None
+        return []
+    found = []
     for name in names:
         if not (name.startswith(RECORD_PREFIX) and name.endswith(".json")):
             continue
@@ -442,8 +442,17 @@ def latest_record(repo, number, sessions_root=None):
         stamp = payload.get("at")
         if isinstance(stamp, bool) or not isinstance(stamp, (int, float)):
             stamp = 0
-        key = (stamp, name)
-        if newest_key is None or key > newest_key:
-            newest_key = key
-            newest = payload
-    return newest
+        found.append((stamp, name, payload))
+    found.sort(key=lambda entry: (entry[0], entry[1]))
+    return [payload for _, _, payload in found]
+
+
+def latest_record(repo, number, sessions_root=None):
+    """The ticket's newest valid review record, or None. Reads only.
+
+    The last of `all_records`: one scan serves both readers, so the
+    two can never disagree on which record is newest. Corrupt or
+    invalid files are ignored there.
+    """
+    records = all_records(repo, number, sessions_root)
+    return records[-1] if records else None
