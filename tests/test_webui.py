@@ -29,6 +29,7 @@ WEB_FILES = ("index.html", "app.css", "app.js", "api.js", "fmt.js", "views.js")
 
 NEXT_FILES = (
     "index.html",
+    "agent.js",
     "app.js",
     "home.js",
     "words.js",

@@ -31,6 +31,7 @@ FIXTURE = ROOT / "docs" / "assets" / "dashboard-fixture.json"
 
 NEXT_FILES = (
     "index.html",
+    "agent.js",
     "app.js",
     "home.js",
     "words.js",
@@ -41,6 +42,7 @@ NEXT_FILES = (
 
 NEXT_CONTENT_TYPES = {
     "index.html": "text/html; charset=utf-8",
+    "agent.js": "text/javascript; charset=utf-8",
     "app.js": "text/javascript; charset=utf-8",
     "home.js": "text/javascript; charset=utf-8",
     "words.js": "text/javascript; charset=utf-8",
