@@ -873,8 +873,7 @@ def collect_holds_view(resolved, repo_maps):
         max_age_s = resolved["board.hold_max_age_s"]
     except Exception:  # noqa: BLE001 - an unregistered key reads the default window
         max_age_s = hold.DEFAULT_HOLD_MAX_AGE_S
-    if isinstance(max_age_s, bool) or not isinstance(max_age_s, (int, float)):
-        max_age_s = hold.DEFAULT_HOLD_MAX_AGE_S
+    max_age_s = hold.window_or_default(max_age_s)
     try:
         record = freeze.read_freeze(freeze.freeze_path())
     except Exception:  # noqa: BLE001 - the drive section already reports the broken freeze
@@ -916,6 +915,7 @@ def collect_holds_view(resolved, repo_maps):
                     "agent": item.agent or "",
                     "external": bool(item.external),
                     "priority": item.priority if isinstance(item.priority, str) else "",
+                    "extra": dict(item.extra) if isinstance(item.extra, dict) else {},
                     "tracker_updated_at": item.tracker_updated_at,
                 }
                 for item in found

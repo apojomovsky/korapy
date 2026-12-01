@@ -933,11 +933,11 @@ def check_held_tickets(label, *, max_age_s, open_store, now) -> list[Check]:
 
     No row without a label reading and a store seam. A store read
     that fails fails the row, like the board rows. Otherwise one warn
-    row names the held `priority:high` tickets and the tickets idle
-    past `max_age_s`, through the one derivation in `hold` (idle time
-    stands in for held time: the store records no hold start), or one
-    ok row when nothing qualifies. Warn-only, so the row never flips
-    the exit code on its own.
+    row names the held tickets carrying priority `high` or above and
+    the tickets idle past `max_age_s`, through the one derivation in
+    `hold` (idle time stands in for held time: the store records no
+    hold start), or one ok row when nothing qualifies. Warn-only, so
+    the row never flips the exit code on its own.
     """
     if label is None or open_store is None:
         return []
@@ -949,6 +949,7 @@ def check_held_tickets(label, *, max_age_s, open_store, now) -> list[Check]:
                     "number": item.number,
                     "labels": list(item.labels or []),
                     "priority": item.priority if isinstance(item.priority, str) else "",
+                    "extra": dict(item.extra) if isinstance(item.extra, dict) else {},
                     "tracker_updated_at": item.tracker_updated_at,
                 }
                 for item in handle.items(state="open")

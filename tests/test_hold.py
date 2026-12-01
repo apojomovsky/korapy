@@ -208,6 +208,44 @@ class AttentionTest(unittest.TestCase):
         rows = [item("app", 7, ["hold"], "low", "soon")]
         self.assertEqual(hold.attention(rows, now=NOW, max_age_s=MAX_AGE_S), [])
 
+    def test_board_rank_only_high_priority_ticket_is_listed(self):
+        row = item("app", 7, ["hold"], "", NOW - 100)
+        row["extra"] = {"priority": "high"}
+        self.assertEqual(
+            hold.attention([row], now=NOW, max_age_s=MAX_AGE_S),
+            [{"ref": "app#7", "reason": "priority high"}],
+        )
+
+    def test_urgent_ticket_is_listed(self):
+        labeled = item("app", 7, ["hold", "priority:urgent"], "urgent", NOW - 100)
+        ranked = item("app", 8, ["hold"], "", NOW - 100)
+        ranked["extra"] = {"priority": "urgent"}
+        self.assertEqual(
+            hold.attention([labeled, ranked], now=NOW, max_age_s=MAX_AGE_S),
+            [
+                {"ref": "app#7", "reason": "priority urgent"},
+                {"ref": "app#8", "reason": "priority urgent"},
+            ],
+        )
+
+    def test_high_priority_flags_without_a_clock(self):
+        rows = [
+            item("app", 7, ["hold", "priority:high"], "high", NOW - 100),
+            item("app", 8, ["hold"], "low", NOW - 21 * 86400),
+        ]
+        self.assertEqual(
+            hold.attention(rows, now=None, max_age_s=MAX_AGE_S),
+            [{"ref": "app#7", "reason": "priority high"}],
+        )
+
+    def test_unreadable_window_reads_the_default(self):
+        rows = [item("app", 8, ["hold"], "low", NOW - 21 * 86400)]
+        for window in ("junk", True, None):
+            self.assertEqual(
+                hold.attention(rows, now=NOW, max_age_s=window),
+                [{"ref": "app#8", "reason": "held 21 days"}],
+            )
+
     def test_hold_max_age_setting_default_is_fourteen_days(self):
         self.assertEqual(settings.REGISTRY["board.hold_max_age_s"].default, 14 * 86400)
 

@@ -245,13 +245,15 @@ def held_attention(holds_view, *, now):
     """The held-ticket attention rows from the collected holds inputs (pure).
 
     One `{"ref", "reason"}` row per open held ticket carrying
-    priority `"high"` or idle past the view's `hold_max_age_s`,
-    through the one derivation in `hold` (idle `tracker_updated_at`
-    stands in for held time: the store records no hold start, so the
-    caller keeps its priority and timestamp beside the rows the holds
-    section already collects). Anything missing or wrong-shaped (no
-    view, no rows, no label, no window, no clock) reads `"unknown"`,
-    never a reassuring empty list.
+    priority `"high"` or above, or idle past the view's
+    `hold_max_age_s`, through the one derivation in `hold` (idle
+    `tracker_updated_at` stands in for held time: the store records
+    no hold start, so the caller keeps the board rank, the priority
+    and the timestamp beside the rows the holds section already
+    collects). Anything missing or wrong-shaped (no view, no rows, no
+    label, no clock) reads `"unknown"`, never a reassuring empty
+    list; an unreadable window reads as the default through the one
+    normalization in `hold`.
     """
     from korapy import hold
 
@@ -259,35 +261,31 @@ def held_attention(holds_view, *, now):
     if rows == "unknown" or not isinstance(holds_view, dict):
         return "unknown"
     label = holds_view.get("hold_label")
-    max_age_s = holds_view.get("hold_max_age_s")
-    if (
-        not isinstance(label, str)
-        or isinstance(max_age_s, bool)
-        or not isinstance(max_age_s, (int, float))
-        or isinstance(now, bool)
-        or not isinstance(now, (int, float))
-    ):
+    if not isinstance(label, str) or isinstance(now, bool) or not isinstance(now, (int, float)):
         return "unknown"
+    window = hold.window_or_default(holds_view.get("hold_max_age_s"))
     raw = holds_view.get("rows")
-    extras = {}
+    sources = {}
     if isinstance(raw, (list, tuple)):
         for item in raw:
             if isinstance(item, dict):
-                extras.setdefault((item.get("repo"), item.get("number")), item)
+                sources.setdefault((item.get("repo"), item.get("number")), item)
     enriched = []
     for row in rows:
-        extra = extras.get((row["repo"], row["number"]))
-        if not isinstance(extra, dict):
-            extra = {}
-        priority = extra.get("priority")
+        source = sources.get((row["repo"], row["number"]))
+        if not isinstance(source, dict):
+            source = {}
+        priority = source.get("priority")
+        extra = source.get("extra")
         enriched.append(
             {
                 **row,
                 "priority": priority if isinstance(priority, str) else "",
-                "tracker_updated_at": extra.get("tracker_updated_at"),
+                "extra": dict(extra) if isinstance(extra, dict) else {},
+                "tracker_updated_at": source.get("tracker_updated_at"),
             }
         )
-    return hold.attention(enriched, hold_label=label, max_age_s=max_age_s, now=now)
+    return hold.attention(enriched, hold_label=label, max_age_s=window, now=now)
 
 
 def attention(events, doctor_view=None, held="unknown"):

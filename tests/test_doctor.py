@@ -1339,12 +1339,14 @@ def open_temp_store(directory):
 
 
 def store_with(directory, *specs):
-    """A temp store holding open rows: specs are (number, labels, priority, age_s)."""
+    """A temp store holding open rows: specs are (number, labels, priority, age_s[, extra])."""
     from korapy import board as store
 
     handle = open_temp_store(directory)
     try:
-        for number, labels, priority, age_s in specs:
+        for spec in specs:
+            number, labels, priority, age_s = spec[:4]
+            extra = spec[4] if len(spec) > 4 else {}
             handle.upsert_item(
                 store.Item(
                     repo="app",
@@ -1354,6 +1356,7 @@ def store_with(directory, *specs):
                     labels=list(labels),
                     priority=priority,
                     tracker_updated_at=NOW - age_s,
+                    extra=dict(extra),
                 ),
                 operators=["op"],
                 now=NOW,
@@ -1404,6 +1407,28 @@ class HeldTickets(unittest.TestCase):
             checks = doctor.run_checks(held_env(directory), now=NOW)
         row = held_row(checks)
         self.assertEqual(row.status, "ok")
+        self.assertEqual(doctor.exit_code(checks), 0)
+
+    def test_board_rank_only_high_priority_warns(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-held-") as directory:
+            store_with(directory, (9, ["hold"], "", 100, {"priority": "high"}))
+            checks = doctor.run_checks(held_env(directory), now=NOW)
+        row = held_row(checks)
+        self.assertEqual(row.status, "warn")
+        self.assertIn("app#9", row.detail)
+        self.assertEqual(doctor.exit_code(checks), 0)
+
+    def test_truncation_tail_counts_the_rest(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-held-") as directory:
+            store_with(
+                directory,
+                *[(number, ["hold", "priority:high"], "high", 100) for number in range(7, 13)],
+            )
+            checks = doctor.run_checks(held_env(directory), now=NOW)
+        row = held_row(checks)
+        self.assertEqual(row.status, "warn")
+        self.assertIn("6 held tickets need attention", row.detail)
+        self.assertIn("and 1 more", row.detail)
         self.assertEqual(doctor.exit_code(checks), 0)
 
     def test_unreadable_store_fails(self):

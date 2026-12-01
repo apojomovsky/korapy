@@ -351,6 +351,24 @@ class HeldAttentionBuild(unittest.TestCase):
         )
         self.assertEqual(doc["attention"]["held_attention"], "unknown")
 
+    def test_build_reads_unknown_when_the_holds_reading_breaks(self):
+        class BrokenView(dict):
+            def get(self, key, default=None):
+                raise RuntimeError("broken holds")
+
+        doc = snapshot.build(
+            T0,
+            "host-1",
+            view((entry("a1"), "live")),
+            quota_view(),
+            config(),
+            usage,
+            drive_view(),
+            resources_view=ValueError("limits unreadable"),
+            holds_view=BrokenView(holds_view()),
+        )
+        self.assertEqual(doc["attention"]["held_attention"], "unknown")
+
 
 class HoldsFixtureContract(ServeCase):
     """The committed fixture carries a holds section the API serves unchanged."""

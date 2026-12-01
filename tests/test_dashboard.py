@@ -296,7 +296,7 @@ def held_view(**overrides):
     return found
 
 
-def held_row(repo, number, labels=(), priority="", age_s=0):
+def held_row(repo, number, labels=(), priority="", age_s=0, extra=None):
     """One collected open board row with the attention inputs."""
     return {
         "repo": repo,
@@ -305,6 +305,7 @@ def held_row(repo, number, labels=(), priority="", age_s=0):
         "agent": "",
         "external": False,
         "priority": priority,
+        "extra": dict(extra) if isinstance(extra, dict) else {},
         "tracker_updated_at": T0 - age_s,
     }
 
@@ -333,6 +334,29 @@ class HeldAttention(unittest.TestCase):
         self.assertEqual(dashboard.held_attention(None, now=T0), "unknown")
         self.assertEqual(dashboard.held_attention(held_view(rows="unknown"), now=T0), "unknown")
         self.assertEqual(dashboard.held_attention(held_view(hold_label=None), now=T0), "unknown")
+
+    def test_unreadable_clock_reads_unknown(self):
+        view = held_view(rows=[held_row("app", 7, ["hold", "priority:high"], "high", 100)])
+        self.assertEqual(dashboard.held_attention(view, now="soon"), "unknown")
+        self.assertEqual(dashboard.held_attention(view, now=True), "unknown")
+        self.assertEqual(dashboard.held_attention(view, now=None), "unknown")
+
+    def test_unreadable_window_reads_the_default(self):
+        view = held_view(
+            hold_max_age_s="junk",
+            rows=[held_row("app", 8, ["hold"], "low", 21 * 86400)],
+        )
+        self.assertEqual(
+            dashboard.held_attention(view, now=T0),
+            [{"ref": "app#8", "reason": "held 21 days"}],
+        )
+
+    def test_board_rank_only_high_priority_flags(self):
+        view = held_view(rows=[held_row("app", 7, ["hold"], "", 100, {"priority": "high"})])
+        self.assertEqual(
+            dashboard.held_attention(view, now=T0),
+            [{"ref": "app#7", "reason": "priority high"}],
+        )
 
     def test_attention_carries_the_held_rows(self):
         rows = [{"ref": "app#7", "reason": "priority high"}]
