@@ -51,7 +51,16 @@ ticket ref, a set of ticket refs, a milestone title, or a short goal
 sentence), who set it, when, a reason, an optional expiry, and a kind:
 `detour` (time-boxed, the previous plan resumes when it lapses) or
 `scope` (the milestone itself changes, through the dialogue in
-section 4). The `primary` slot holds the top priority; the optional
+section 4), plus `pending` for the asked-but-unanswered record: `set`
+with no kind stores `pending` and asks the scope-or-detour question
+first (section 4), and the answer updates the kind to `detour` or
+`scope`. While the kind is `pending`, scheduling still follows the
+path and milestone edits wait (section 6). A `detour` requires an
+expiry: `focus set --kind detour` without `--expires` exits 4 and
+changes nothing; a `scope` may carry an expiry but does not require
+one. Expiry is enforced where the records are read: `focus.current`
+treats a slot whose expiry is past as null as of that read (section
+4). The `primary` slot holds the top priority; the optional
 `secondary` slot holds the short overlap while one goal lands and the
 next spins up (section 6). An empty slot is a missing file, read as
 null.
@@ -81,17 +90,18 @@ PROPOSED verb, usable by the maintainer and by a coordinator agent
 through the same verb and the same audit trail:
 
 ```bash
-korapy focus set REPO#N... [--milestone TITLE] [--goal TEXT] [--kind detour|scope] [--expires HOURS] [--reason TEXT] [--slot primary|secondary]
+korapy focus set REPO#N... [--milestone TITLE] [--goal TEXT] [--kind detour|scope|pending] [--expires HOURS] [--reason TEXT] [--slot primary|secondary]
 korapy focus show [--json]
 korapy focus clear [--slot primary|secondary|all] [--reason TEXT]
 ```
 
 `set` defaults to `--slot primary`; setting the secondary slot while a
 primary is active leaves the primary untouched. `clear` defaults to
-`--slot all`. `set` with no kind asks the scope-or-detour question
-first (section 4) and records the answer; an explicit kind still
-records the choice. Every set and clear lands one logbook line with
-who, when, what and why.
+`--slot all`. `set` with no kind stores `pending` and asks the
+scope-or-detour question first (section 4), and the answer updates the
+kind to `detour` or `scope`; an explicit kind still records the choice
+directly. Every set and clear lands one logbook line with who, when,
+what and why.
 
 ## 2. The critical path
 
@@ -110,7 +120,9 @@ Definitions, in dependency order:
 - An edge `A blocked by B` means B must close before A starts. The path
   to a focus target T is T plus every open ticket T transitively depends
   on, following `blocked_by` refs and milestone membership (a ticket in
-  the focus milestone counts as on-path).
+  the focus milestone counts as on-path). For a target that is a set of
+  refs or a milestone title, the path is the union over the member
+  tickets plus each member's transitive blockers.
 - A path ticket is startable now when it is open, no stored `blocked_by`
   ref names an open ticket, it is not claimed, it passes the same unheld
   predicate the gate reads (`policies.basic`: none of the hold labels
@@ -151,7 +163,11 @@ edge set is unknown: only a row whose stored `extra` carries a truthy
 positively synced empty edge set counts as unblocked. A row without
 that marker (its blockers were never recorded this pass, so falsy
 `blocked_by` cannot prove it has none) is named `focus-unknown`, kept
-at normal order, and never counted startable-on-path or promoted. Both
+at normal order, and never counted startable-on-path or promoted. A
+non-list `blocked_by` value (a raw-text string or any other non-list,
+the same shape the gate fails closed on in `drive`) fails closed the
+same way here: the row is named `focus-unknown`, kept at normal order,
+and never counted startable-on-path, even when the marker is set. Both
 row builders write the marker on every listing: the tracker row builder
 in `src/korapy/github/tracker.py` beside `"blocked_by"`, and the board
 row-extra builder in `src/korapy/github/board.py` beside
@@ -210,9 +226,15 @@ tickets moved or added, a retitle, a due-date change. On yes it applies
 the edits through the tracker interface (milestones and tickets go
 through the tracker; branches, PRs and merges go through the forge;
 only their adapters call `gh`, per AGENTS.md), on no it records the
-detour. A `detour` carries an expiry;
-when it lapses the previous milestone order resumes without further
-action and the logbook says so. Nothing here invents a second decision
+detour. A `detour` requires an expiry (section 1); when it lapses the
+previous milestone order resumes without further action because the
+record stops steering the scheduler. Expiry is enforced where the
+records are read, at snapshot time and on each pass: `focus.current`
+is the one place that does it, treating a slot whose expiry is past as
+null as of that read. The read never mutates or deletes the file, so a
+lapsed record stays on disk until cleared by hand; the doctor lists
+lapsed records for that cleanup, and the clearing `focus clear` writes
+the logbook line. There is no background expiry job. Nothing here invents a second decision
 path: every question and answer is recorded with `korapy decision
 record` (the file under the ops root's `decisions/` dir, the ticket
 comment, the `needs-decision` label handling, the logbook entry), so a
@@ -249,9 +271,9 @@ PROPOSED, all read-only and all in the same words:
   proposes, the maintainer confirms, and silence is never consent. The
   coordinator may ask the question and draft the diff (section 4), but
   only an explicit yes changes a milestone; an unanswered question
-  leaves the focus unpromoted for milestone purposes while scheduling
-  still follows the path. Milestones are promises to users; a model
-  never rewrites one alone.
+  leaves the record at kind `pending`, unpromoted for milestone
+  purposes, while scheduling still follows the path. Milestones are
+  promises to users; a model never rewrites one alone.
 - May a focus preempt running agents? Recommended: no, new starts
   only. Stopping a running agent destroys paid work and breaks the
   idempotence the loop is built on (doc 04 section 1); the fleet turns
@@ -271,15 +293,21 @@ The critical path is computed from the stored snapshot on every ticket:
 any new GitHub call fails its test.
 
 - T1: the focus record and the verb. Two slot files in the state dir
-  resolved through `paths`, one `focus.current` resolver returning
+  resolved through `paths` (`focus-primary.json` and
+  `focus-secondary.json`), one `focus.current` resolver returning
   both slots, per-slot atomic writes, last write wins per slot with
-  the replaced record in the logbook; `korapy focus set/show/clear`
-  with the fields and `--slot` handling from section 1. Tests: set,
-  show, clear and replace per slot against a fake state dir; setting
-  secondary leaves primary untouched; concurrent setters on different
-  slots both survive; concurrent setters on the same slot converge
-  with last write wins; a half-written file never reads. GitHub
-  calls: none.
+  the replaced record in the logbook; `focus.current` is the one place
+  that enforces expiry (a slot whose expiry is past reads as null as of
+  that read, the read writes nothing, the doctor lists the lapsed file
+  for hand cleanup); `korapy focus set/show/clear` with the fields and
+  `--slot` handling from section 1. Tests: set, show, clear and replace
+  per slot against a fake state dir; setting secondary leaves primary
+  untouched; concurrent setters on different slots both survive;
+  concurrent setters on the same slot converge with last write wins; a
+  half-written file never reads; set with no kind stores `pending`;
+  `set --kind detour` without `--expires` exits 4 and changes nothing;
+  an expired slot reads as null while its file stays on disk, and the
+  clearing `focus clear` writes the logbook line. GitHub calls: none.
 - T2: the pure critical path plus the sync marker. `focus.critical_path`
   over stored rows: transitive blockers plus milestone members, the
   startable rule from section 2 (a row counts only with truthy
@@ -292,8 +320,12 @@ any new GitHub call fails its test.
   `extra["blocked_by_seen"] = True` on every listing. Tests: canned
   rows for each shape (linear chain, diamond, cross-repo edge, cycle,
   unknown ref, row without the marker such as an unsynced row, never
-  startable-on-path (never ranked, normal order kept), milestone member
-  with no edges but with the marker).
+  startable-on-path (never ranked, normal order kept), raw-text
+  non-list `blocked_by` with the marker set (named `focus-unknown`,
+  normal order kept, never startable-on-path), one set target (union
+  over members plus transitive blockers), one milestone title target
+  (members plus transitive blockers), milestone member with no edges
+  but with the marker).
   GitHub calls: none, pinned by refusing tracker fakes.
 - T3: the scheduler. The focus-first post-sort inside `drive.order`
   (required kinds, then startable primary-path tickets longest-chain
@@ -311,10 +343,13 @@ any new GitHub call fails its test.
   proposal, apply-through-tracker on yes, `detour` expiry resuming the
   previous order, every question and answer through `korapy decision
   record`. Tests: scripted yes/no/silence against a fake tracker (yes
-  applies, no records the detour, silence changes no milestone),
-  expiry restoring order with one logbook line. GitHub calls: only the
-  approved milestone edits (one issue or milestone write per accepted
-  diff line), counted in the summary line.
+  applies, no records the detour, silence changes no milestone); set
+  with no kind stores `pending` and the answer updates the kind to
+  `detour` or `scope` with milestone edits waiting until answered;
+  expiry restoring order with one logbook line on the clearing
+  `focus clear`. GitHub calls: only the approved milestone edits (one
+  issue or milestone write per accepted diff line), counted in the
+  summary line.
 - T5: visibility. The `focus show` output, the snapshot focus rows
   (record, path with stages, slots held, first blocked edge), the
   dashboard strings, and the stalled-focus report through the notifier
