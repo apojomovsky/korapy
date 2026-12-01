@@ -3059,15 +3059,23 @@ def production_plan_inputs(*, now, git=None):
     except units.Unreachable as problem:
         live_units = frozenset()
         live_note = f"cannot read live units, plan treats finished rows as released ({problem})"
+        live_degraded = True
     else:
         live_note = None
-    try:
-        held_worktrees = foreign_worktree_holders(registered, driven, live_units)
-    except units.Unreachable as problem:
+        live_degraded = False
+    if live_degraded:
         held_worktrees = {}
-        held_note = f"cannot read worktree holders, held worktrees show as fresh starts ({problem})"
-    else:
         held_note = None
+    else:
+        try:
+            held_worktrees = foreign_worktree_holders(registered, driven, live_units)
+        except units.Unreachable as problem:
+            held_worktrees = {}
+            held_note = (
+                f"cannot read worktree holders, held worktrees show as fresh starts ({problem})"
+            )
+        else:
+            held_note = None
     note = "; ".join(part for part in (live_note, held_note) if part) or None
     return (
         {
@@ -5798,7 +5806,10 @@ def foreign_worktree_holders(registered, driven, live_units, *, run=None, git=No
     dirs = units.unit_workdirs(live, run=runner)
     if not dirs:
         return {}
-    rows = [(name, states[name], dirs.get(name)) for name in live]
+    rows = [
+        (name, states[name], os.path.realpath(directory) if directory else directory)
+        for name, directory in ((name, dirs.get(name)) for name in live)
+    ]
     held = {}
     live_set = set(live_units or ())
     for project, tracker in pairs:

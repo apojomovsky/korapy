@@ -267,11 +267,12 @@ def live_holder(workdir, *, run=default_run):
     The one resolver for worktree ownership: it lists every user unit
     (any launcher, registered or not) and reads each live one's
     working directory, so a unit no registry knows still blocks a
-    conflicting start. Raises Unreachable when systemd cannot be
-    asked or answers in an unknown shape: a start that cannot prove
-    the worktree free fails closed. A unit that dies between the
-    listing and the read can refuse one start; the next attempt
-    proceeds.
+    conflicting start. Both sides resolve symlinks before comparing,
+    so a symlinked project dir never hides a holder. Raises
+    Unreachable when systemd cannot be asked or answers in an unknown
+    shape: a start that cannot prove the worktree free fails closed.
+    A unit that dies between the listing and the read can refuse one
+    start; the next attempt proceeds.
     """
     listed = list_all(run=run)
     states = {name: active for name, active, _sub in listed}
@@ -279,7 +280,11 @@ def live_holder(workdir, *, run=default_run):
     if not live:
         return None
     dirs = unit_workdirs(live, run=run)
-    return holder_of(workdir, [(name, states[name], dirs.get(name)) for name in live])
+    rows = [
+        (name, states[name], os.path.realpath(directory) if directory else directory)
+        for name, directory in ((name, dirs.get(name)) for name in live)
+    ]
+    return holder_of(os.path.realpath(workdir), rows)
 
 
 def live_tickets(prefix, units):

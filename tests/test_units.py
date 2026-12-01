@@ -337,6 +337,25 @@ class HolderTest(unittest.TestCase):
 
         self.assertEqual(units.live_holder("/w/5-x", run=run), "other-launcher-lib-5")
 
+    def test_live_holder_matches_through_a_symlinked_dir(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-holder-") as tmp:
+            real = os.path.join(tmp, "real", "5-x")
+            os.makedirs(real)
+            link = os.path.join(tmp, "link")
+            os.symlink(os.path.join(tmp, "real"), link)
+            logical = os.path.join(link, "5-x")
+            listing = "other-launcher-lib-5.service loaded active running foreign\n"
+            show = (
+                f"Id=other-launcher-lib-5.service\nActiveState=active\nWorkingDirectory={logical}\n"
+            )
+
+            def run(argv, timeout=None):
+                if argv[2] == "list-units":
+                    return done(argv, stdout=listing)
+                return done(argv, stdout=show)
+
+            self.assertEqual(units.live_holder(real, run=run), "other-launcher-lib-5")
+
     def test_live_holder_is_none_when_nothing_live_holds_it(self):
         listing = "korapy-agent-lib-5.service loaded inactive dead ours\n"
 

@@ -117,6 +117,10 @@ class FakeSystem:
         else:
             unit = next(arg.split("=", 1)[1] for arg in argv if arg.startswith("--unit="))
             self.units[unit] = "active"
+            for arg in argv:
+                if arg.startswith("--working-directory="):
+                    self.workdirs[unit] = arg.split("=", 1)[1]
+                    break
         return subprocess.CompletedProcess(argv, 0, "", "")
 
     def stop_fn(self, unit):
@@ -2520,6 +2524,18 @@ class WorktreeHolderTest(OpsCase):
         self.assertIn("other-launcher-lib-5", str(caught.exception))
         self.assertEqual(self.system.started, [])
 
+    def test_launch_refused_when_the_holder_uses_a_symlinked_worktree_path(self):
+        link = os.path.join(self.tmp, "linked-clone")
+        os.symlink(os.path.join(self.root, "clones", "lib"), link)
+        logical = os.path.join(link, ".worktrees", "5-add-the-thing")
+        self.system.units["other-launcher-lib-5"] = "active"
+        self.system.workdirs["other-launcher-lib-5"] = logical
+        with self.assertRaises(units.UnitExists) as caught:
+            self.start()
+        self.assertEqual(caught.exception.exit_code, 2)
+        self.assertIn("other-launcher-lib-5", str(caught.exception))
+        self.assertEqual(self.system.started, [])
+
     def test_launch_allowed_when_the_holder_is_inactive(self):
         self.system.units["other-launcher-lib-5"] = "inactive"
         self.system.workdirs["other-launcher-lib-5"] = self.worktree()
@@ -2566,8 +2582,10 @@ class WorktreeHolderTest(OpsCase):
         self.assertEqual(len(self.system.started), started)
 
     def test_resume_allowed_when_the_holder_is_the_ticket_own_live_unit(self):
-        unit, _ = self.start()
+        unit, workdir = self.start()
         registry.done(unit)
+        self.assertEqual(self.system.workdirs.get(unit), workdir)
+        self.assertEqual(units.live_holder(workdir, run=self.system.run), unit)
         blind = lambda prefix: []
         resumed, _ = self.resume(list_fn=blind)
         self.assertEqual(resumed, "korapy-agent-lib-5-r1")

@@ -11,6 +11,7 @@ import os
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 from korapy import drive, projects, units
 from tests.test_drive import stored
@@ -118,6 +119,16 @@ class ForeignHoldersTest(unittest.TestCase):
         found = self.holders({"foreign-u": "active"}, {"foreign-u": path}, lists=lists)
         self.assertEqual(found, {("acme/lib", 5): "foreign-u"})
 
+    def test_a_symlinked_unit_dir_still_holds_the_worktree(self):
+        path = self.worktree("lib", 5, "add-the-thing")
+        os.makedirs(path, exist_ok=True)
+        link = os.path.join(self.tmp.name, "linked-clone")
+        os.symlink(self.clones["lib"], link)
+        logical = os.path.join(link, ".worktrees", "5-add-the-thing")
+        lists = {self.clones["lib"]: porcelain([(path, "feat/5-add-the-thing")])}
+        found = self.holders({"foreign-u": "active"}, {"foreign-u": logical}, lists=lists)
+        self.assertEqual(found, {("acme/lib", 5): "foreign-u"})
+
     def test_an_inactive_holder_is_ignored(self):
         path = self.worktree("lib", 5, "add-the-thing")
         lists = {self.clones["lib"]: porcelain([(path, "feat/5-add-the-thing")])}
@@ -182,6 +193,36 @@ class ForeignHoldersTest(unittest.TestCase):
                 run=TableRun({}, error=OSError("no bus")),
                 git=self.git,
             )
+
+    def test_a_degraded_live_units_read_skips_the_holders_read(self):
+        project = projects.Project(name="blue", unit_prefix="blue-agent-", root="/ops")
+        with (
+            mock.patch.object(drive.projects, "load_all", return_value=[project]),
+            mock.patch.object(drive.settings, "repo_names", return_value=["lib"]),
+            mock.patch.object(drive.syncli, "repo_operators", return_value=({}, None)),
+            mock.patch.object(drive, "production_operators", return_value=(None, None)),
+            mock.patch.object(drive, "shared_hold_label_problem", return_value=None),
+            mock.patch.object(drive, "production_repo_maps", return_value={}),
+            mock.patch.object(drive, "production_stuck_inputs", return_value=(None, None, None)),
+            mock.patch.object(drive, "production_finished_for", return_value={}),
+            mock.patch.object(drive, "production_agent_roles", return_value={}),
+            mock.patch.object(drive, "production_review_reader", return_value=None),
+            mock.patch.object(drive, "driven_repos", return_value=("acme/lib",)),
+            mock.patch.object(
+                drive,
+                "production_orphan_inputs",
+                side_effect=units.Unreachable("no bus"),
+            ),
+            mock.patch.object(drive, "foreign_worktree_holders") as holders,
+        ):
+            inputs, note, problem = drive.production_plan_inputs(
+                now=123.0, git=lambda *args: done(args)
+            )
+        self.assertIsNone(problem)
+        holders.assert_not_called()
+        self.assertEqual(inputs["held_worktrees"], {})
+        self.assertEqual(inputs["live_units"], frozenset())
+        self.assertIn("cannot read live units", note)
 
 
 class HeldPlanTest(unittest.TestCase):
