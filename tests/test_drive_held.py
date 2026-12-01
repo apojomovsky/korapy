@@ -17,6 +17,7 @@ from korapy import drive, projects, units
 from tests.test_drive import stored
 from tests.test_drive_claims import FakeLauncher, drive_pass
 from tests.test_tracker import FakeTracker, reading
+from tests.test_units import show_like_systemd
 
 TOML = """\
 [[repo]]
@@ -194,6 +195,63 @@ class ForeignHoldersTest(unittest.TestCase):
                 git=self.git,
             )
 
+    def test_a_root_mount_in_the_table_never_reaches_the_show_call(self):
+        """The real `list-units --all --plain` shape, root mount first.
+
+        Padded columns like the server prints them: the mount must not
+        refuse the start, and only the live service is asked about.
+        """
+        path = self.worktree("lib", 5, "add-the-thing")
+        self.lists = {self.clones["lib"]: porcelain([(path, "feat/5-add-the-thing")])}
+        listing = (
+            "-.mount                       loaded active   mounted   Root Mount\n"
+            "system.slice                   loaded active   active    System Slice\n"
+            "dbus.socket                    loaded active   listening D-Bus Socket\n"
+            "foreign-u.service              loaded active   running   foreign\n"
+            "blue-agent-lib-6.service       loaded inactive dead      ours\n"
+        )
+        calls = []
+
+        def run(argv, timeout=None):
+            calls.append(list(argv))
+            if argv[2] == "list-units":
+                return done(argv, stdout=listing)
+            self.assertEqual(argv[:3], ["systemctl", "--user", "show"])
+            return show_like_systemd(argv, {"foreign-u": path})
+
+        found = drive.foreign_worktree_holders(
+            self.registered,
+            self.driven,
+            frozenset(),
+            run=run,
+            git=self.git,
+        )
+        self.assertEqual(found, {("acme/lib", 5): "foreign-u"})
+        shows = [argv for argv in calls if argv[2] == "show"]
+        self.assertEqual(len(shows), 1)
+        names = shows[0][shows[0].index("--") + 1 :]
+        self.assertEqual(names, ["foreign-u"])
+        self.assertNotIn("-.mount", shows[0])
+
+    def test_a_failed_show_read_refuses_without_guessing_holders(self):
+        """Fail closed: an unreadable directory read refuses, never {}."""
+
+        def run(argv, timeout=None):
+            if argv[2] == "list-units":
+                return done(argv, stdout="foreign-u.service loaded active running foreign\n")
+            return done(argv, returncode=1, stderr="D-Bus boom")
+
+        with self.assertRaises(units.Unreachable) as caught:
+            drive.foreign_worktree_holders(
+                self.registered,
+                self.driven,
+                frozenset(),
+                run=run,
+                git=self.git,
+            )
+        self.assertIn("cannot read unit directories", str(caught.exception))
+        self.assertIn("boom", str(caught.exception))
+
     def test_a_degraded_live_units_read_skips_the_holders_read(self):
         project = projects.Project(name="blue", unit_prefix="blue-agent-", root="/ops")
         with (
@@ -223,6 +281,41 @@ class ForeignHoldersTest(unittest.TestCase):
         self.assertEqual(inputs["held_worktrees"], {})
         self.assertEqual(inputs["live_units"], frozenset())
         self.assertIn("cannot read live units", note)
+
+    def test_a_failed_holders_read_is_a_single_summary_line(self):
+        """Fail closed with one line: the cause once, not once per candidate."""
+        project = projects.Project(name="blue", unit_prefix="blue-agent-", root="/ops")
+        with (
+            mock.patch.object(drive.projects, "load_all", return_value=[project]),
+            mock.patch.object(drive.settings, "repo_names", return_value=["lib"]),
+            mock.patch.object(drive.syncli, "repo_operators", return_value=({}, None)),
+            mock.patch.object(drive, "production_operators", return_value=(None, None)),
+            mock.patch.object(drive, "shared_hold_label_problem", return_value=None),
+            mock.patch.object(drive, "production_repo_maps", return_value={}),
+            mock.patch.object(drive, "production_stuck_inputs", return_value=(None, None, None)),
+            mock.patch.object(drive, "production_finished_for", return_value={}),
+            mock.patch.object(drive, "production_agent_roles", return_value={}),
+            mock.patch.object(drive, "production_review_reader", return_value=None),
+            mock.patch.object(drive, "driven_repos", return_value=("acme/lib",)),
+            mock.patch.object(
+                drive,
+                "production_orphan_inputs",
+                return_value=(frozenset(), frozenset(), 3600.0),
+            ),
+            mock.patch.object(
+                drive,
+                "foreign_worktree_holders",
+                side_effect=units.Unreachable("cannot read unit directories: boom"),
+            ),
+        ):
+            inputs, note, problem = drive.production_plan_inputs(
+                now=123.0, git=lambda *args: done(args)
+            )
+        self.assertIsNone(problem)
+        self.assertEqual(inputs["held_worktrees"], {})
+        self.assertNotIn("\n", note)
+        self.assertIn("cannot read unit directories", note)
+        self.assertEqual(note.count("boom"), 1)
 
 
 class HeldPlanTest(unittest.TestCase):
@@ -278,3 +371,49 @@ class HeldPlanTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(launcher.calls, [])
         self.assertIn("foreign-u", out.getvalue())
+
+    def test_a_failed_holders_read_prints_one_line_for_many_candidates(self):
+        """The unreadable-holder warning lands once per pass, not per row."""
+        store = stored(self.db, [("app", 7, "open"), ("app", 8, "open")])
+        self.addCleanup(store.close)
+        fake = FakeTracker(
+            [
+                reading(repo="app", number=7, title="Title 7", updated_at=1900.0),
+                reading(repo="app", number=8, title="Title 8", updated_at=1900.0),
+            ]
+        )
+        launcher = FakeLauncher()
+        out, err = io.StringIO(), io.StringIO()
+        listing = (
+            "-.mount                       loaded active   mounted   Root Mount\n"
+            "foreign-u.service              loaded active   running   foreign\n"
+        )
+
+        def run(argv, timeout=None):
+            if argv[2] == "list-units":
+                return done(argv, stdout=listing)
+            return done(argv, returncode=1, stderr="systemctl: invalid option")
+
+        with (
+            mock.patch.object(
+                drive,
+                "production_orphan_inputs",
+                return_value=(frozenset(), frozenset(), 3600.0),
+            ),
+            mock.patch.object(drive.units, "default_run", run),
+        ):
+            code = drive_pass(
+                store,
+                self.lock,
+                out,
+                err,
+                found=[("blue", [("app", 7, "start"), ("app", 8, "start")])],
+                policy_dir=self.policies,
+                fake_tracker=fake,
+                launcher=launcher,
+                gone_s=None,
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(len(launcher.calls), 2)
+        self.assertEqual(err.getvalue().count("cannot read worktree holders"), 1)
+        self.assertIn("cannot read unit directories", err.getvalue())
