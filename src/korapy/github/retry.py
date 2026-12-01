@@ -119,9 +119,27 @@ def reset_text(epoch: float) -> str:
     return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _give_up(budget_s: float, reset: float | None, detail: str = "") -> GhError:
+def _give_up(
+    budget_s: float,
+    reset: float | None,
+    detail: str = "",
+    retry_after: float | None = None,
+) -> GhError:
+    """The bound-spent error: names the reset, and keeps it parseable.
+
+    `retry_after` is the seconds until the reported reset (plus the
+    margin) at give-up time. It is spelled so the `gh.retry_after_s`
+    reader parses it, which keeps the reported reset in the tracker's
+    `TrackerRateLimited.retry_after` past the give-up instead of
+    falling back to the default cooldown. None when no reset was
+    reported, and then no wait is spelled either.
+    """
     when = reset_text(reset) if reset is not None else "an unread reset"
     suffix = f" ({detail})" if detail else ""
+    if retry_after is not None:
+        # Whole seconds: the reader takes digits, never an exponent,
+        # and a passed reset reads as no wait, never a negative one.
+        suffix += f"; retry after {max(0.0, retry_after):.0f}s"
     return GhError(
         "unavailable",
         f"rate limited until {when}; giving up after {budget_s:g}s{suffix}",
@@ -205,11 +223,11 @@ def run_with_reset_wait(run, args, *, budget_s, now, sleep, stop=None) -> str:
                 # provider's (it is still limiting): give up instead
                 # of tight-looping until the bound expires.
                 if current - start >= budget_s or reset == past_reset:
-                    raise _give_up(budget_s, reset) from err
+                    raise _give_up(budget_s, reset, retry_after=wake - current) from err
                 past_reset = reset
                 continue
             if wake > start + budget_s:
-                raise _give_up(budget_s, reset) from err
+                raise _give_up(budget_s, reset, retry_after=wake - current) from err
             while True:
                 delay = wake - now()
                 if delay <= 0:

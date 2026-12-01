@@ -123,6 +123,10 @@ class RunWithResetWaitTest(unittest.TestCase):
         reset_text = retry.reset_text(clock.t + 3600.0)
         self.assertIn(f"rate limited until {reset_text}", str(caught.exception))
         self.assertIn("giving up after 60s", str(caught.exception))
+        # The give-up keeps the reported reset as a parseable wait, so the
+        # tracker mapping reads seconds until the reset, not the default.
+        self.assertIn("retry after 3605s", str(caught.exception))
+        self.assertEqual(gh.retry_after_s(str(caught.exception)), 3605.0)
         self.assertEqual(clock.sleeps, [])
         self.assertEqual(len(run.calls), 2)
 
@@ -180,6 +184,8 @@ class RunWithResetWaitTest(unittest.TestCase):
             self.run_retry(run, clock)
         self.assertEqual(caught.exception.kind, "unavailable")
         self.assertIn("giving up after 1800s", str(caught.exception))
+        # No reported reset survives, so the mapping keeps the default.
+        self.assertEqual(gh.retry_after_s(str(caught.exception)), gh.GRAPHQL_COOLDOWN_S)
         self.assertEqual(clock.sleeps, [])
 
     def test_a_secondary_limit_has_no_reset_to_wait_for(self):
@@ -190,6 +196,8 @@ class RunWithResetWaitTest(unittest.TestCase):
         with self.assertRaises(gh.GhError) as caught:
             self.run_retry(run, clock)
         self.assertEqual(caught.exception.kind, "unavailable")
+        # A secondary answer carries no reset, so the mapping keeps the default.
+        self.assertEqual(gh.retry_after_s(str(caught.exception)), gh.GRAPHQL_COOLDOWN_S)
         self.assertEqual(clock.sleeps, [])
 
     def test_reset_in_the_past_retries_without_sleeping(self):
@@ -211,6 +219,9 @@ class RunWithResetWaitTest(unittest.TestCase):
             self.run_retry(run, clock)
         self.assertEqual(caught.exception.kind, "unavailable")
         self.assertIn("giving up after 1800s", str(caught.exception))
+        # The reset already passed, so the kept wait is zero, never a guess.
+        self.assertIn("retry after 0s", str(caught.exception))
+        self.assertEqual(gh.retry_after_s(str(caught.exception)), 0.0)
         self.assertEqual(len(run.calls), 4)
         self.assertEqual(clock.sleeps, [])
 
@@ -528,6 +539,9 @@ class GraphqlWithResetWaitTest(unittest.TestCase):
         reset_text = retry.reset_text(clock.t + 3600.0)
         self.assertIn(f"rate limited until {reset_text}", str(caught.exception))
         self.assertIn("giving up after 60s", str(caught.exception))
+        # The give-up keeps the reported graphql reset as a parseable wait.
+        self.assertIn("retry after 3605s", str(caught.exception))
+        self.assertEqual(gh.retry_after_s(str(caught.exception)), 3605.0)
         self.assertEqual(clock.sleeps, [])
 
     def test_non_rate_limit_errors_are_not_retried(self):
