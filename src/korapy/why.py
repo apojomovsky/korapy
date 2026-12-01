@@ -23,7 +23,7 @@ import time
 from dataclasses import dataclass
 from typing import Callable
 
-from korapy import board, drive, paths, registry, reviewrecord, settings
+from korapy import board, drive, freeze, paths, registry, reviewrecord, settings
 
 OK, NO, USAGE = 0, 1, 4
 
@@ -50,6 +50,7 @@ class Setup:
     pairs: list
     inputs: object = None
     note: object = None
+    paused: object = None
     close: Callable[[], None] = lambda: None
 
 
@@ -63,21 +64,17 @@ def resolve(repo, pairs):
     """`(trackers, local)` for an input repo spelling.
 
     `trackers` are the store/journal spellings (every tracker repo a
-    matching short feeds, or the input itself), `local` the
-    session-dir spelling. Raises ValueError naming the key when no
-    entry feeds it, like the review-record resolver.
+    matching short feeds, or the input itself); `local` is the
+    session-dir spelling through the review-record resolver, the one
+    place that spelling is decided, so the two never disagree.
+    Raises ValueError naming the key when no entry feeds it.
     """
     key = str(repo or "")
     items = _pairs_of(pairs)
     trackers = [tracker for short, tracker in items if short == key]
     if trackers:
         return trackers, key
-    for short, tracker in items:
-        if tracker == key:
-            return [key], short
-    if paths.plain_repo_name(key):
-        return [key], key
-    raise ValueError(f"unknown repository {key!r}: no [[repo]] entry feeds it")
+    return [key], reviewrecord.local_repo(key, items)
 
 
 def _age(value, now):
@@ -90,6 +87,7 @@ def explain(
     repo,
     number,
     *,
+    paused=None,
     plan=None,
     claim=None,
     agents=(),
@@ -103,7 +101,9 @@ def explain(
 
     Each section is what its reader returned (None or empty when it
     knows nothing); ages count back from `now`. `known` is true when
-    any reader knows the ticket.
+    any reader knows the ticket. `paused` is the pause/freeze reason
+    holding the whole pass, or None: it never marks the ticket known,
+    but it is often why nothing moves.
     """
     agents = [dict(entry, age_s=_age(entry.get("last_seen"), now)) for entry in agents or ()]
     journal = list(journal or ())
@@ -123,6 +123,7 @@ def explain(
             or merge is not None
             or journal
         ),
+        "paused": paused,
         "plan": plan,
         "claim": claim,
         "agents": agents,
@@ -148,6 +149,8 @@ def _merge_line(merge):
 def render_text(doc):
     """The ticket's joined answer as human text. Pure."""
     lines = [f"{doc['repo']}#{doc['number']}"]
+    if doc.get("paused") is not None:
+        lines.append(f"paused: {doc['paused']}")
     if not doc["known"]:
         lines.append(
             "unknown ticket: no plan row, claim, agent, session,"
@@ -299,23 +302,28 @@ def _production_setup():
         for project_map in inputs["repo_map"].values()
         for short, tracker in project_map.items()
     ]
+    try:
+        paused = drive.pause_reason(drive.pause_path(), freeze.freeze_path())
+    except (OSError, freeze.FreezeError):
+        paused = None
     return Setup(
         store=store,
         registered=registered,
         pairs=pairs,
         inputs=inputs,
         note=note,
+        paused=paused,
         close=store.close,
     )
 
 
 def _production_plan_row(setup, trackers, number):
     inputs = setup.inputs
-    out = io.StringIO()
+    out, err = io.StringIO(), io.StringIO()
     table, _problems, _calls, _limited, fatal = drive.plan_rows(
         setup.store,
         out,
-        out,
+        err,
         label="plan",
         now=time.time(),
         projects_fn=lambda: setup.registered,
@@ -336,7 +344,8 @@ def _production_plan_row(setup, trackers, number):
         driven=inputs["driven"],
     )
     if fatal is not None or table is None:
-        raise SetupError("the plan gate could not run")
+        detail = err.getvalue().strip() or out.getvalue().strip()
+        raise SetupError(detail or "the plan gate could not run")
     for row in table:
         if row.number == number and row.repo in trackers:
             return {
@@ -478,6 +487,7 @@ def cmd_why(args, seams=None):
         doc = explain(
             repo,
             number,
+            paused=setup.paused,
             plan=seams.plan_row(setup, trackers, number),
             claim=seams.claim(setup, trackers, number),
             agents=seams.agents(setup, repo, number, trackers, local),

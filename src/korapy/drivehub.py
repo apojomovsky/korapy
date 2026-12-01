@@ -434,6 +434,9 @@ def merge_candidate_run(candidate, forge) -> drive.MergeOutcome:
 
 def cmd_drive(args: argparse.Namespace) -> int:
     """Run one dispatch pass over the board store (the `drive` verb)."""
+    if getattr(args, "json", False) and not getattr(args, "plan", False):
+        print("korapy drive: --json prints the plan as JSON; use it with --plan", file=sys.stderr)
+        return drive.USAGE
     if getattr(args, "drive_verb", None) == "install-timer":
         if getattr(args, "plan", False):
             print(

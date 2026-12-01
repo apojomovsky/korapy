@@ -14,7 +14,7 @@ import os
 import tempfile
 import unittest
 
-from korapy import admission, board, drive
+from korapy import admission, board, drive, drivehub, reviewrecord
 from korapy import projects as projects_mod
 from korapy import why
 
@@ -182,11 +182,11 @@ class RenderJsonTest(unittest.TestCase):
         self.assertFalse(json.loads(why.render_json(unknown_doc()))["known"])
 
 
-def fake_seams(doc, *, pairs=PAIRS):
+def fake_seams(doc, *, pairs=PAIRS, paused=None):
     """Seams faking every reader behind one canned document."""
     store = object()
     registered = [project_named("proj-a")]
-    setup = why.Setup(store=store, registered=registered, pairs=list(pairs))
+    setup = why.Setup(store=store, registered=registered, pairs=list(pairs), paused=paused)
 
     def setup_fn():
         return setup
@@ -208,10 +208,10 @@ def fake_seams(doc, *, pairs=PAIRS):
     )
 
 
-def run_why(doc, *argv, pairs=PAIRS):
+def run_why(doc, *argv, pairs=PAIRS, paused=None):
     parser = argparse.ArgumentParser(prog="korapy")
     sub = parser.add_subparsers(dest="command", required=True)
-    why.add_parser(sub, fake_seams(doc, pairs=pairs))
+    why.add_parser(sub, fake_seams(doc, pairs=pairs, paused=paused))
     args = parser.parse_args(list(argv))
     out, err = io.StringIO(), io.StringIO()
     import contextlib
@@ -319,6 +319,138 @@ class DrivePlanJsonTest(unittest.TestCase):
         )
         self.assertIn("reason", row)
         self.assertIn("pulls_calls", doc)
+
+
+class ResolveTest(unittest.TestCase):
+    def test_short_spelling_matches_every_tracker(self):
+        pairs = [("app", "owner/app"), ("app", "owner/app-fork")]
+        trackers, local = why.resolve("app", pairs)
+        self.assertEqual(trackers, ["owner/app", "owner/app-fork"])
+        self.assertEqual(local, "app")
+
+    def test_tracker_spelling_resolves_through_local_repo(self):
+        trackers, local = why.resolve("owner/app", PAIRS)
+        self.assertEqual(trackers, ["owner/app"])
+        self.assertEqual(local, "app")
+
+    def test_unknown_plain_name_passes_through(self):
+        trackers, local = why.resolve("other", [])
+        self.assertEqual((trackers, local), (["other"], "other"))
+
+    def test_unknown_tracker_spelling_is_usage(self):
+        with self.assertRaises(ValueError):
+            why.resolve("owner/none", [])
+
+    def test_local_half_agrees_with_local_repo(self):
+        cases = [
+            ("app", PAIRS),
+            ("owner/app", PAIRS),
+            ("other", []),
+            ("app", [("app", "owner/a"), ("app", "owner/b")]),
+        ]
+        for repo, pairs in cases:
+            with self.subTest(repo=repo):
+                _, local = why.resolve(repo, pairs)
+                self.assertEqual(local, reviewrecord.local_repo(repo, list(pairs)))
+
+
+class JournalReadTest(unittest.TestCase):
+    def write(self, directory, name, lines):
+        with open(os.path.join(directory, name), "w", encoding="utf-8") as handle:
+            handle.write("".join(line + "\n" for line in lines))
+
+    def test_archives_then_live_filtered_to_the_ticket(self):
+        tmp = tempfile.TemporaryDirectory(prefix="korapy-why-journal-")
+        self.addCleanup(tmp.cleanup)
+        self.write(
+            tmp.name,
+            "journal-2026-01-01.jsonl",
+            [
+                json.dumps({"event": "start", "at": 1, "ticket": "owner/app#12"}),
+                "not json",
+                json.dumps({"event": "start", "at": 2, "ticket": "owner/other#1"}),
+            ],
+        )
+        live = os.path.join(tmp.name, "journal.jsonl")
+        self.write(
+            tmp.name,
+            "journal.jsonl",
+            [
+                json.dumps({"event": "skip", "at": 3, "ticket": "owner/app#12"}),
+                json.dumps({"event": "skip", "at": 4, "ticket": "owner/app#13"}),
+            ],
+        )
+        rows = why.read_ticket_journal(["owner/app"], 12, 10, directory=tmp.name, live_path=live)
+        self.assertEqual([row["at"] for row in rows], [1, 3])
+        self.assertEqual(
+            [
+                row["at"]
+                for row in why.read_ticket_journal(
+                    ["owner/app"], 12, 1, directory=tmp.name, live_path=live
+                )
+            ],
+            [3],
+        )
+        self.assertEqual(
+            why.read_ticket_journal(["owner/missing"], 12, 10, directory=tmp.name, live_path=live),
+            [],
+        )
+
+
+class PausedTest(unittest.TestCase):
+    def test_paused_line_does_not_mark_known(self):
+        doc = why.explain("app", 99, paused="frozen for deploy", now=T0)
+        self.assertFalse(doc["known"])
+        self.assertEqual(doc["paused"], "frozen for deploy")
+        self.assertIn("paused: frozen for deploy", why.render_text(doc))
+        self.assertIn("unknown ticket", why.render_text(doc))
+        self.assertEqual(json.loads(why.render_json(doc))["paused"], "frozen for deploy")
+
+    def test_paused_claimed_ticket_reports_pause_first(self):
+        code, out, _ = run_why(
+            held_doc(), "why", "app", "13", pairs=PAIRS, paused="held by operator"
+        )
+        self.assertEqual(code, 0)
+        headline, second, *_ = out.splitlines()
+        self.assertEqual(headline, "app#13")
+        self.assertEqual(second, "paused: held by operator")
+
+
+class SetupErrorTest(unittest.TestCase):
+    def test_reader_failure_is_usage_naming_the_cause(self):
+        seams = fake_seams(claimed_doc())
+
+        def boom(*_args):
+            raise why.SetupError("the store is gone")
+
+        seams = why.Seams(
+            setup=seams.setup,
+            plan_row=boom,
+            claim=seams.claim,
+            agents=seams.agents,
+            session=seams.session,
+            review=seams.review,
+            merge=seams.merge,
+            journal=seams.journal,
+            now=seams.now,
+        )
+        parser = argparse.ArgumentParser(prog="korapy")
+        sub = parser.add_subparsers(dest="command", required=True)
+        why.add_parser(sub, seams)
+        args = parser.parse_args(["why", "app", "12"])
+        out, err = io.StringIO(), io.StringIO()
+        import contextlib
+
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = args.func(args)
+        self.assertEqual(code, 4)
+        self.assertIn("the store is gone", err.getvalue())
+
+
+class DriveJsonAloneTest(unittest.TestCase):
+    def test_json_without_plan_is_usage(self):
+        code = drivehub.cmd_drive(argparse.Namespace(plan=False, json=True, drive_verb=None))
+        self.assertEqual(code, 4)
 
 
 if __name__ == "__main__":
