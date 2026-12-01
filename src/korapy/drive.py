@@ -2118,6 +2118,38 @@ def render(rows, *, label, plan=True, pulls_calls=0, pulls_limited=False, branch
     return "\n".join(lines) + "\n"
 
 
+def render_json(rows, *, label, pulls_calls=0, pulls_limited=False, branch_calls=0):
+    """The candidate table as a JSON document, same rows as `render`.
+
+    One object per row in table order, plus the pulls accounting and
+    the default-branch gate reads the summary line carries, so a
+    coordinator parses one shape instead of the table text. Pure.
+    """
+    return (
+        json.dumps(
+            {
+                "label": label,
+                "candidates": [
+                    {
+                        "project": row.project,
+                        "repo": row.repo,
+                        "number": row.number,
+                        "kind": row.kind,
+                        "verdict": row.verdict,
+                        "reason": row.reason,
+                    }
+                    for row in rows
+                ],
+                "pulls_calls": pulls_calls,
+                "pulls_limited": pulls_limited,
+                "branch_calls": branch_calls,
+            },
+            sort_keys=True,
+        )
+        + "\n"
+    )
+
+
 def _read_inputs(
     store,
     out,
@@ -2682,7 +2714,7 @@ def _gate_all(
     )
 
 
-def _pass(
+def plan_rows(
     store,
     out,
     err,
@@ -2708,36 +2740,20 @@ def _pass(
     branch_green=None,
     forge=None,
     branch_green_cache=None,
-) -> int:
-    """One read-only pass: join eligibility to store rows, gate, print.
+):
+    """The read-only plan's candidate table, without printing it.
 
-    Nothing is synced, claimed, enqueued, started, mirrored or journaled.
-    A project whose policy or quota settings fail is skipped with one
-    error line; the pass still gates every other project and exits 4.
-    `agent_states`, `agent_tickets`, `finished_for` and `agent_roles`
-    feed the reviewer and fix-round readiness exactly like the claiming
-    pass, so the plan shows the verdicts the real pass would print;
-    all are reads only. `live_units` filters the finished-reviewer
-    simulation the same way the claiming pass filters its release, so
-    a live unit's row gates as still claimed here too; without it every
-    finished reviewer row simulates as released. The production CLI
-    supplies the host units. `repo_map` is the pass's one
-    per-project short-to-tracker map, threaded to the admission live set.
-    `review_reader` feeds the gate's fix-round threshold from the
-    session dirs (reads only, like the registry); with none the
-    threshold sees no records, exactly as before. Only rows in a
-    repository the pass drives are read, so a foreign row never
-    reaches the lookup and prints no error line. Both passes also
-    log each unheld finished reviewer (outcome `ok`) with no record
-    once, naming the ticket and the reviewer, before the table, so a
-    kept claim never logs a line the gate did not skip on. The plan
-    never lists pull requests: every row reads empty pulls and the
-    summary counts zero pulls calls, so a dry run contacts no tracker.
-    `driven` ({project name: tracker repos it drives}, through the one
-    `driven_repos` resolver; required, and an empty mapping drives
-    nothing) keeps each project on its own repositories, and each
-    project with a dropped row prints how many foreign rows it
-    ignored.
+    The same join and gate `_pass` prints: `(table, problems,
+    pulls_calls, pulls_limited, branch_calls, None)`, or `(None, [],
+    0, False, 0, fatal)` when the pass cannot proceed. `out` carries the
+    missing-record log lines callers discard or keep; the table
+    itself is returned, so `korapy why` can pick one ticket's row
+    while the pass prints the whole table. `branch_green`
+    (`{repo: True | False | None}`, None disables the check),
+    `forge` (None reads nothing) and `branch_green_cache` (the
+    within-pass verdict cache) feed the default-branch gate: one
+    gate read per repository with rows, counted in the returned
+    `branch_calls`.
     """
     ctx, fatal = _read_inputs(
         store,
@@ -2755,7 +2771,7 @@ def _pass(
         repo_map=repo_map,
     )
     if fatal is not None:
-        return fatal
+        return None, [], 0, False, 0, fatal
     (
         items,
         registered,
@@ -2789,7 +2805,7 @@ def _pass(
         review_by_key = board_review_keys(store, items)
     except (board.StoreError, sqlite3.Error) as problem:
         print(f"korapy drive: cannot read Status records: {problem}", file=err)
-        return USAGE
+        return None, [], 0, False, 0, USAGE
     branch_calls = 0
     if branch_green is None and forge is not None:
         branch_green, branch_calls = branch_green_map(
@@ -2829,15 +2845,119 @@ def _pass(
         )
         for gated in gated_rows
     ]
-    out.write(
-        render(
-            table,
-            label=label,
-            pulls_calls=pulls_calls,
-            pulls_limited=pulls_limited,
-            branch_calls=branch_calls,
-        )
+    return table, problems, pulls_calls, pulls_limited, branch_calls, None
+
+
+def _pass(
+    store,
+    out,
+    err,
+    *,
+    label,
+    now,
+    projects_fn,
+    live,
+    limits,
+    quotas,
+    ledger,
+    read_labels,
+    hold_label,
+    pool,
+    agent_states=None,
+    finished_for=None,
+    agent_roles=None,
+    agent_tickets=None,
+    live_units=None,
+    repo_map=None,
+    review_reader=None,
+    driven,
+    branch_green=None,
+    forge=None,
+    branch_green_cache=None,
+    as_json=False,
+) -> int:
+    """One read-only pass: join eligibility to store rows, gate, print.
+
+    Nothing is synced, claimed, enqueued, started, mirrored or journaled.
+    A project whose policy or quota settings fail is skipped with one
+    error line; the pass still gates every other project and exits 4.
+    `agent_states`, `agent_tickets`, `finished_for` and `agent_roles`
+    feed the reviewer and fix-round readiness exactly like the claiming
+    pass, so the plan shows the verdicts the real pass would print;
+    all are reads only. `live_units` filters the finished-reviewer
+    simulation the same way the claiming pass filters its release, so
+    a live unit's row gates as still claimed here too; without it every
+    finished reviewer row simulates as released. The production CLI
+    supplies the host units. `repo_map` is the pass's one
+    per-project short-to-tracker map, threaded to the admission live set.
+    `review_reader` feeds the gate's fix-round threshold from the
+    session dirs (reads only, like the registry); with none the
+    threshold sees no records, exactly as before. Only rows in a
+    repository the pass drives are read, so a foreign row never
+    reaches the lookup and prints no error line. Both passes also
+    log each unheld finished reviewer (outcome `ok`) with no record
+    once, naming the ticket and the reviewer, before the table, so a
+    kept claim never logs a line the gate did not skip on. The plan
+    never lists pull requests: every row reads empty pulls and the
+    summary counts zero pulls calls, so a dry run contacts no tracker.
+    `driven` ({project name: tracker repos it drives}, through the one
+    `driven_repos` resolver; required, and an empty mapping drives
+    nothing) keeps each project on its own repositories, and each
+    project with a dropped row prints how many foreign rows it
+    ignored. `as_json` prints the JSON document instead of the table.
+    `branch_green`, `forge` and `branch_green_cache` feed the
+    default-branch gate like `plan_rows` (one gate read per
+    repository with rows, counted in the summary as `branch-green
+    calls` and in the JSON document as `branch_calls`).
+    """
+    table, problems, pulls_calls, pulls_limited, branch_calls, fatal = plan_rows(
+        store,
+        out,
+        err,
+        label=label,
+        now=now,
+        projects_fn=projects_fn,
+        live=live,
+        limits=limits,
+        quotas=quotas,
+        ledger=ledger,
+        read_labels=read_labels,
+        hold_label=hold_label,
+        pool=pool,
+        agent_states=agent_states,
+        finished_for=finished_for,
+        agent_roles=agent_roles,
+        agent_tickets=agent_tickets,
+        live_units=live_units,
+        repo_map=repo_map,
+        review_reader=review_reader,
+        driven=driven,
+        branch_green=branch_green,
+        forge=forge,
+        branch_green_cache=branch_green_cache,
     )
+    if fatal is not None:
+        return fatal
+    if as_json:
+        out.write(
+            render_json(
+                table,
+                label=label,
+                pulls_calls=pulls_calls,
+                pulls_limited=pulls_limited,
+                branch_calls=branch_calls,
+            )
+        )
+    else:
+        out.write(
+            render(
+                table,
+                label=label,
+                pulls_calls=pulls_calls,
+                pulls_limited=pulls_limited,
+                branch_calls=branch_calls,
+            )
+        )
     for problem in problems:
         print(problem, file=err)
     return USAGE if problems else OK
@@ -2882,6 +3002,88 @@ def production_operators(registered, git, *, resolved=None):
     if problem is not None:
         return None, problem
     return mapping, None
+
+
+def production_plan_inputs(*, now, git=None):
+    """The read-only plan's host inputs, shared by `drive --plan` and `why`.
+
+    `(inputs, note, None)` on success, `(None, None, message)` when the
+    pass cannot proceed. `inputs` carries `registered`, `resolved`,
+    `repo_map`, `agent_states`, `agent_tickets`, `finished_for`,
+    `agent_roles`, `review_reader`, `live_units` and `driven`: the same
+    assembly the plan branch ran inline, so the table and the
+    per-ticket answer gate the same rows. `note` names a degraded
+    live-units read the caller reports without failing (the plan
+    treats finished rows as released); `git` is the local git seam
+    (None reads the host default). Reads only: no sync, no lock, no
+    tracker contact.
+    """
+    run = syncli._git if git is None else git
+    try:
+        registered = projects.load_all()
+    except projects.ProjectsError as problem:
+        return None, None, str(problem)
+    resolved = {}
+    for project in registered:
+        try:
+            names = settings.repo_names(project.root)
+        except settings.SettingsError as err:
+            return None, None, str(err)
+        entries, problem = syncli.repo_operators(project.root, names, run)
+        if problem is not None:
+            return None, None, problem
+        resolved[project.root] = entries
+    _, problem = production_operators(registered, run, resolved=resolved)
+    if problem is not None:
+        return None, None, problem
+    try:
+        repo_map = production_repo_maps(registered, resolved=resolved)
+        agent_states, _, agent_tickets = production_stuck_inputs(
+            registered, now=now, mapping=repo_map
+        )
+        finished_for = production_finished_for(registered, now=now, mapping=repo_map)
+        agent_roles = production_agent_roles(now=now)
+        review_reader = production_review_reader(registered, git=run, mapping=repo_map)
+        driven = {project.name: driven_repos(project, resolved=resolved) for project in registered}
+    except settings.SettingsError as problem:
+        return None, None, str(problem)
+    try:
+        _, live_units, _ = production_orphan_inputs(registered, now=now, mapping=repo_map)
+    except settings.SettingsError as problem:
+        return None, None, str(problem)
+    except units.Unreachable as problem:
+        return (
+            {
+                "registered": registered,
+                "resolved": resolved,
+                "repo_map": repo_map,
+                "agent_states": agent_states,
+                "agent_tickets": agent_tickets,
+                "finished_for": finished_for,
+                "agent_roles": agent_roles,
+                "review_reader": review_reader,
+                "live_units": frozenset(),
+                "driven": driven,
+            },
+            f"cannot read live units, plan treats finished rows as released ({problem})",
+            None,
+        )
+    return (
+        {
+            "registered": registered,
+            "resolved": resolved,
+            "repo_map": repo_map,
+            "agent_states": agent_states,
+            "agent_tickets": agent_tickets,
+            "finished_for": finished_for,
+            "agent_roles": agent_roles,
+            "review_reader": review_reader,
+            "live_units": live_units,
+            "driven": driven,
+        },
+        None,
+        None,
+    )
 
 
 def sync_all(
@@ -6969,6 +7171,7 @@ def run_pass(
     branch_green=None,
     forge=None,
     branch_green_cache=None,
+    as_json=False,
 ) -> int:
     """One pass: gate and print, or sync, claim, launch, merge, mirror and print.
 
@@ -7078,7 +7281,9 @@ def run_pass(
     tracker repos it drives}, through the one `driven_repos`
     resolver; required, and an empty mapping drives nothing) keeps
     candidate selection, the claim path and the stuck sweep on each
-    project's own repositories; production always passes it. Returns
+    project's own repositories; production always passes it.
+    `as_json` prints the plan as the `render_json` document instead of
+    the table (plan only; the claiming pass ignores it). Returns
     the exit code.
     """
     moment = time.time() if now is None else now
@@ -7130,6 +7335,7 @@ def run_pass(
             branch_green=branch_green,
             forge=forge,
             branch_green_cache=branch_green_cache,
+            as_json=as_json,
             **args,
         )
     try:

@@ -1,0 +1,561 @@
+"""`korapy why REPO N` and `drive --plan --json`. Fakes only.
+
+Every reader behind `why` is faked: the plan row, the claim, the
+registry view, the session, the review record, the merge rows and
+the journal. No tracker, no network, no subprocess, no real state
+dir. The drive JSON plan runs the hermetic pass with plain-data
+seams, like the other plan tests.
+"""
+
+import argparse
+import io
+import json
+import os
+import tempfile
+import unittest
+from unittest import mock
+
+from korapy import admission, board, drive, drivehub, prompts, reviewrecord
+from korapy import projects as projects_mod
+from korapy import why
+
+
+def stored(path, items):
+    """A board store holding the given `(repo, number, state)` rows."""
+    store = board.open_store(path)
+    for repo, number, state in items:
+        store.upsert_item(
+            board.Item(
+                repo=repo,
+                number=number,
+                kind="issue",
+                title=f"Title {number}",
+                body="Body",
+                state=state,
+                author="operator",
+                labels=[],
+                priority="",
+                assignees=[],
+                url=f"https://example.com/{repo}/{number}",
+                tracker_updated_at=1000.0,
+                extra={},
+            ),
+            operators=["operator"],
+            now=1000.0,
+        )
+    return store
+
+
+def project_named(name, root=None):
+    return projects_mod.Project(
+        name=name,
+        unit_prefix=name + "-agent-",
+        root=root or os.path.join(tempfile.gettempdir(), "korapy-why-ops", name),
+        eligibility=None,
+    )
+
+
+def policy_source(wants):
+    lines = [
+        "def eligible(rows, *, now):",
+        "    from korapy.eligibility import StartRequest",
+        "    return [",
+    ]
+    for repo, number, kind in wants:
+        lines.append(f"        StartRequest({repo!r}, {number!r}, {kind!r}),")
+    lines.append("    ]")
+    return "\n".join(lines) + "\n"
+
+
+T0 = 1_800_000_000.0
+PAIRS = [("app", "owner/app")]
+
+
+def claimed_doc():
+    return why.explain(
+        "app",
+        12,
+        plan={"project": "proj-a", "verdict": "start", "kind": "start", "reason": "gates passed"},
+        claim={"agent": "agent-1", "host": "host-1", "epoch": 3, "claimed_at": T0 - 90},
+        agents=[
+            {
+                "id": "agent-1",
+                "state": "live",
+                "role": "worker",
+                "note": "doing things",
+                "last_seen": T0 - 10,
+            }
+        ],
+        session={
+            "path": "/sessions/app-12/worker-2",
+            "role": "worker",
+            "gen": 2,
+            "mtime": T0 - 300,
+        },
+        review={"verdict": "approve", "reviewer": "reviewer-1", "commit": "abc123", "at": T0 - 60},
+        merge={
+            "pr": 7,
+            "checks": [
+                {"name": "lock", "status": "ok", "detail": "the lock is free"},
+                {"name": "checks", "status": "fail", "detail": "2 checks failed"},
+            ],
+        },
+        journal=[
+            {"event": "start", "at": T0 - 90, "ticket": "owner/app#12"},
+            {"event": "skip", "at": T0 - 10, "ticket": "owner/app#12", "reason": "area busy"},
+        ],
+        now=T0,
+    )
+
+
+def held_doc():
+    return why.explain(
+        "app",
+        13,
+        plan={
+            "project": "proj-a",
+            "verdict": "skip",
+            "kind": "start",
+            "reason": "held: label hold",
+        },
+        now=T0,
+    )
+
+
+def unknown_doc():
+    return why.explain("app", 99, now=T0)
+
+
+class ExplainTest(unittest.TestCase):
+    def test_claimed_ticket_marks_known_and_ages(self):
+        doc = claimed_doc()
+        self.assertTrue(doc["known"])
+        self.assertEqual(doc["claim"]["age_s"], 90)
+        self.assertEqual(doc["agents"][0]["age_s"], 10)
+        self.assertEqual(doc["session"]["age_s"], 300)
+
+    def test_held_ticket_is_known_through_the_plan_row(self):
+        doc = held_doc()
+        self.assertTrue(doc["known"])
+        self.assertEqual(doc["plan"]["verdict"], "skip")
+        self.assertIsNone(doc["claim"])
+        self.assertEqual(doc["agents"], [])
+        self.assertIsNone(doc["session"])
+        self.assertIsNone(doc["review"])
+        self.assertIsNone(doc["merge"])
+        self.assertEqual(doc["journal"], [])
+
+    def test_unknown_ticket_is_not_known(self):
+        doc = unknown_doc()
+        self.assertFalse(doc["known"])
+        self.assertIsNone(doc["plan"])
+
+
+class RenderTextTest(unittest.TestCase):
+    def test_claimed_text_joins_every_section(self):
+        text = why.render_text(claimed_doc())
+        self.assertIn("app#12", text.splitlines()[0])
+        self.assertIn("plan: proj-a start (gates passed)", text)
+        self.assertIn("claim: agent-1 on host-1, age 90s (epoch 3)", text)
+        self.assertIn("agent-1 live worker: doing things (age 10s)", text)
+        self.assertIn("session: /sessions/app-12/worker-2 (worker gen 2, age 300s)", text)
+        self.assertIn("review: approve by reviewer-1 (commit abc123)", text)
+        self.assertIn("merge: pr 7, 2 checks: 1 ok, 1 fail", text)
+        self.assertIn("journal (last 2):", text)
+
+    def test_held_text_names_the_skip_reason(self):
+        text = why.render_text(held_doc())
+        self.assertIn("plan: proj-a skip (held: label hold)", text)
+        self.assertIn("claim: none", text)
+
+    def test_unknown_text_says_unknown(self):
+        text = why.render_text(unknown_doc())
+        self.assertIn("unknown ticket", text)
+        self.assertIn("plan: none", text)
+
+
+class RenderJsonTest(unittest.TestCase):
+    def test_json_round_trips_the_document(self):
+        for doc in (claimed_doc(), held_doc(), unknown_doc()):
+            self.assertEqual(json.loads(why.render_json(doc)), doc)
+
+    def test_unknown_json_marks_not_known(self):
+        self.assertFalse(json.loads(why.render_json(unknown_doc()))["known"])
+
+
+def fake_seams(doc, *, pairs=PAIRS, paused=None, note=None):
+    """Seams faking every reader behind one canned document."""
+    store = object()
+    registered = [project_named("proj-a")]
+    setup = why.Setup(
+        store=store, registered=registered, pairs=list(pairs), paused=paused, note=note
+    )
+
+    def setup_fn():
+        return setup
+
+    return why.Seams(
+        setup=setup_fn,
+        plan_row=lambda _setup, _trackers, _number: doc["plan"],
+        claim=lambda _setup, _trackers, _number: (
+            {key: doc["claim"][key] for key in ("agent", "host", "epoch", "claimed_at")}
+            if doc["claim"] is not None
+            else None
+        ),
+        agents=lambda _setup, _repo, _number, _trackers, _local: list(doc["agents"]),
+        session=lambda _setup, _local, _number: doc["session"],
+        review=lambda _setup, _local, _number: doc["review"],
+        merge=lambda _setup, _repo, _number: doc["merge"],
+        journal=lambda _setup, _trackers, _number, _last: list(doc["journal"])[:_last],
+        now=lambda: T0,
+    )
+
+
+def run_why(doc, *argv, pairs=PAIRS, paused=None, note=None):
+    parser = argparse.ArgumentParser(prog="korapy")
+    sub = parser.add_subparsers(dest="command", required=True)
+    why.add_parser(sub, fake_seams(doc, pairs=pairs, paused=paused, note=note))
+    args = parser.parse_args(list(argv))
+    out, err = io.StringIO(), io.StringIO()
+    import contextlib
+
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = args.func(args)
+    return code, out.getvalue(), err.getvalue()
+
+
+class CmdWhyTest(unittest.TestCase):
+    def test_claimed_text(self):
+        code, out, _ = run_why(claimed_doc(), "why", "app", "12")
+        self.assertEqual(code, 0)
+        self.assertIn("plan: proj-a start (gates passed)", out)
+
+    def test_claimed_json(self):
+        code, out, _ = run_why(claimed_doc(), "why", "app", "12", "--json")
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["claim"]["agent"], "agent-1")
+
+    def test_held_text_and_json(self):
+        code, out, _ = run_why(held_doc(), "why", "app", "13")
+        self.assertEqual(code, 0)
+        self.assertIn("plan: proj-a skip (held: label hold)", out)
+        code, out, _ = run_why(held_doc(), "why", "app", "13", "--json")
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["plan"]["verdict"], "skip")
+
+    def test_unknown_text_and_json(self):
+        code, out, _ = run_why(unknown_doc(), "why", "app", "99")
+        self.assertEqual(code, 1)
+        self.assertIn("unknown ticket", out)
+        code, out, _ = run_why(unknown_doc(), "why", "app", "99", "--json")
+        self.assertEqual(code, 1)
+        self.assertFalse(json.loads(out)["known"])
+
+    def test_bad_number_is_usage(self):
+        code, _, _ = run_why(claimed_doc(), "why", "app", "0")
+        self.assertEqual(code, 4)
+
+    def test_unknown_repo_is_usage(self):
+        code, _, _ = run_why(claimed_doc(), "why", "owner/none", "12", pairs=[])
+        self.assertEqual(code, 4)
+
+    def test_bad_last_is_usage(self):
+        code, _, err = run_why(claimed_doc(), "why", "app", "12", "--last", "0")
+        self.assertEqual(code, 4)
+        self.assertIn("--last", err)
+
+    def test_unknown_plain_repo_name_is_not_known(self):
+        code, out, _ = run_why(unknown_doc(), "why", "other", "99", pairs=[])
+        self.assertEqual(code, 1)
+        self.assertIn("unknown ticket", out)
+
+    def test_degraded_note_reaches_stderr(self):
+        code, _, err = run_why(
+            held_doc(), "why", "app", "13", note="cannot read live units, treating as released"
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("cannot read live units", err)
+
+    def test_unavailable_merge_line_names_no_forge_read(self):
+        self.assertIn("merge: unavailable", why.render_text(held_doc()))
+        self.assertIn("merge: unavailable", why.render_text(unknown_doc()))
+
+
+class DrivePlanJsonTest(unittest.TestCase):
+    """`drive --plan --json` prints the candidate table as JSON."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-why-plan-")
+        self.addCleanup(self.tmp.cleanup)
+        self.db = os.path.join(self.tmp.name, "board.sqlite")
+        self.lock = os.path.join(self.tmp.name, "drive.lock")
+        self.policies = os.path.join(self.tmp.name, "policies")
+        os.makedirs(self.policies)
+
+    def hermetic_plan(self, store, found, **fields):
+        path = os.path.join(self.policies, "blue.py")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(policy_source(found[0][1]))
+        projects = [
+            projects_mod.Project(
+                name=found[0][0],
+                unit_prefix=found[0][0] + "-agent-",
+                root=os.path.join(tempfile.gettempdir(), "korapy-why-ops", found[0][0]),
+                eligibility=path + ":eligible",
+            )
+        ]
+        out, err = io.StringIO(), io.StringIO()
+        code = drive.run_pass(
+            plan=True,
+            store=store,
+            lock_path=self.lock,
+            out=out,
+            err=err,
+            now=2000.0,
+            projects_fn=lambda: projects,
+            live=frozenset(),
+            limits=admission.Limits(total=4),
+            quotas={},
+            ledger={},
+            read_labels=lambda kind, repo, number: [],
+            hold_label="hold",
+            present_agents=frozenset(),
+            live_units=frozenset(),
+            gone_s=3600.0,
+            driven={projects[0].name: frozenset({"app"})},
+            as_json=True,
+            **fields,
+        )
+        return code, out.getvalue(), err.getvalue()
+
+    def test_plan_json_lists_candidates(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        code, out, _ = self.hermetic_plan(store, [("blue", [("app", 7, "start")])])
+        self.assertEqual(code, 0)
+        doc = json.loads(out)
+        self.assertEqual(doc["label"], "plan")
+        self.assertEqual(len(doc["candidates"]), 1)
+        row = doc["candidates"][0]
+        self.assertEqual(
+            (row["project"], row["repo"], row["number"], row["verdict"]),
+            ("blue", "app", 7, "start"),
+        )
+        self.assertIn("reason", row)
+        self.assertIn("pulls_calls", doc)
+
+
+class ResolveTest(unittest.TestCase):
+    def test_short_spelling_matches_every_tracker(self):
+        pairs = [("app", "owner/app"), ("app", "owner/app-fork")]
+        trackers, local = why.resolve("app", pairs)
+        self.assertEqual(trackers, ["owner/app", "owner/app-fork"])
+        self.assertEqual(local, "app")
+
+    def test_tracker_spelling_resolves_through_local_repo(self):
+        trackers, local = why.resolve("owner/app", PAIRS)
+        self.assertEqual(trackers, ["owner/app"])
+        self.assertEqual(local, "app")
+
+    def test_unknown_plain_name_passes_through(self):
+        trackers, local = why.resolve("other", [])
+        self.assertEqual((trackers, local), (["other"], "other"))
+
+    def test_unknown_tracker_spelling_is_usage(self):
+        with self.assertRaises(ValueError):
+            why.resolve("owner/none", [])
+
+    def test_local_half_agrees_with_local_repo(self):
+        cases = [
+            ("app", PAIRS),
+            ("owner/app", PAIRS),
+            ("other", []),
+            ("app", [("app", "owner/a"), ("app", "owner/b")]),
+        ]
+        for repo, pairs in cases:
+            with self.subTest(repo=repo):
+                _, local = why.resolve(repo, pairs)
+                self.assertEqual(local, reviewrecord.local_repo(repo, list(pairs)))
+
+
+class JournalReadTest(unittest.TestCase):
+    def write(self, directory, name, lines):
+        with open(os.path.join(directory, name), "w", encoding="utf-8") as handle:
+            handle.write("".join(line + "\n" for line in lines))
+
+    def test_archives_then_live_filtered_to_the_ticket(self):
+        tmp = tempfile.TemporaryDirectory(prefix="korapy-why-journal-")
+        self.addCleanup(tmp.cleanup)
+        self.write(
+            tmp.name,
+            "journal-2026-01-01.jsonl",
+            [
+                json.dumps({"event": "start", "at": 1, "ticket": "owner/app#12"}),
+                "not json",
+                json.dumps({"event": "start", "at": 2, "ticket": "owner/other#1"}),
+            ],
+        )
+        live = os.path.join(tmp.name, "journal.jsonl")
+        self.write(
+            tmp.name,
+            "journal.jsonl",
+            [
+                json.dumps({"event": "skip", "at": 3, "ticket": "owner/app#12"}),
+                json.dumps({"event": "skip", "at": 4, "ticket": "owner/app#13"}),
+            ],
+        )
+        rows = why.read_ticket_journal(["owner/app"], 12, 10, directory=tmp.name, live_path=live)
+        self.assertEqual([row["at"] for row in rows], [1, 3])
+        self.assertEqual(
+            [
+                row["at"]
+                for row in why.read_ticket_journal(
+                    ["owner/app"], 12, 1, directory=tmp.name, live_path=live
+                )
+            ],
+            [3],
+        )
+        self.assertEqual(
+            why.read_ticket_journal(["owner/missing"], 12, 10, directory=tmp.name, live_path=live),
+            [],
+        )
+
+    def test_missing_journal_state_reads_empty(self):
+        tmp = tempfile.TemporaryDirectory(prefix="korapy-why-journal-")
+        self.addCleanup(tmp.cleanup)
+        missing = os.path.join(tmp.name, "no-such-dir")
+        rows = why.read_ticket_journal(
+            ["owner/app"],
+            12,
+            10,
+            directory=missing,
+            live_path=os.path.join(missing, "journal.jsonl"),
+        )
+        self.assertEqual(rows, [])
+
+    def test_unreadable_journal_file_fails_closed(self):
+        tmp = tempfile.TemporaryDirectory(prefix="korapy-why-journal-")
+        self.addCleanup(tmp.cleanup)
+        with self.assertRaises(why.SetupError) as ctx:
+            why.read_ticket_journal(["owner/app"], 12, 10, directory=tmp.name, live_path=tmp.name)
+        self.assertIn("cannot read the journal file", str(ctx.exception))
+
+    def test_unlistable_archive_dir_fails_closed(self):
+        tmp = tempfile.TemporaryDirectory(prefix="korapy-why-journal-")
+        self.addCleanup(tmp.cleanup)
+        live = os.path.join(tmp.name, "journal.jsonl")
+        self.write(tmp.name, "journal.jsonl", [])
+        with self.assertRaises(why.SetupError) as ctx:
+            why.read_ticket_journal(["owner/app"], 12, 10, directory=live, live_path=live)
+        self.assertIn("cannot list the journal archives", str(ctx.exception))
+
+
+class PausedTest(unittest.TestCase):
+    def test_paused_line_does_not_mark_known(self):
+        doc = why.explain("app", 99, paused="frozen for deploy", now=T0)
+        self.assertFalse(doc["known"])
+        self.assertEqual(doc["paused"], "frozen for deploy")
+        self.assertIn("paused: frozen for deploy", why.render_text(doc))
+        self.assertIn("unknown ticket", why.render_text(doc))
+        self.assertEqual(json.loads(why.render_json(doc))["paused"], "frozen for deploy")
+
+    def test_paused_claimed_ticket_reports_pause_first(self):
+        code, out, _ = run_why(
+            held_doc(), "why", "app", "13", pairs=PAIRS, paused="held by operator"
+        )
+        self.assertEqual(code, 0)
+        headline, second, *_ = out.splitlines()
+        self.assertEqual(headline, "app#13")
+        self.assertEqual(second, "paused: held by operator")
+
+
+class SetupErrorTest(unittest.TestCase):
+    def test_reader_failure_is_usage_naming_the_cause(self):
+        seams = fake_seams(claimed_doc())
+
+        def boom(*_args):
+            raise why.SetupError("the store is gone")
+
+        seams = why.Seams(
+            setup=seams.setup,
+            plan_row=boom,
+            claim=seams.claim,
+            agents=seams.agents,
+            session=seams.session,
+            review=seams.review,
+            merge=seams.merge,
+            journal=seams.journal,
+            now=seams.now,
+        )
+        parser = argparse.ArgumentParser(prog="korapy")
+        sub = parser.add_subparsers(dest="command", required=True)
+        why.add_parser(sub, seams)
+        args = parser.parse_args(["why", "app", "12"])
+        out, err = io.StringIO(), io.StringIO()
+        import contextlib
+
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = args.func(args)
+        self.assertEqual(code, 4)
+        self.assertIn("the store is gone", err.getvalue())
+
+    def test_plan_failure_reports_without_a_doubled_prefix(self):
+        def fatal(_store, _out, err, **_kwargs):
+            err.write("korapy drive: cannot read Status records: gone\n")
+            return None, None, None, None, 0, "gone"
+
+        setup = why.Setup(
+            store=None,
+            registered=[],
+            pairs=[],
+            inputs={
+                "agent_states": {},
+                "finished_for": {},
+                "agent_roles": {},
+                "agent_tickets": {},
+                "live_units": [],
+                "repo_map": {},
+                "review_reader": None,
+                "driven": set(),
+            },
+        )
+        with mock.patch.object(drive, "plan_rows", fatal):
+            with self.assertRaises(why.SetupError) as ctx:
+                why._production_plan_row(setup, ["owner/app"], 12)
+        self.assertEqual(str(ctx.exception), "cannot read Status records: gone")
+
+
+class ProductionSessionTest(unittest.TestCase):
+    def test_newest_leaf_wins_through_the_session_reader(self):
+        tmp = tempfile.TemporaryDirectory(prefix="korapy-why-session-")
+        self.addCleanup(tmp.cleanup)
+        old = os.path.join(tmp.name, "worker-1")
+        new = os.path.join(tmp.name, "worker-2")
+        os.mkdir(old)
+        os.mkdir(new)
+        os.utime(old, (T0 - 300, T0 - 300))
+        os.utime(new, (T0 - 60, T0 - 60))
+        leaves = [
+            prompts.Session(old, "worker", 1),
+            prompts.Session(new, "worker", 2),
+        ]
+        setup = why.Setup(store=None, registered=[], pairs=[])
+        with mock.patch.object(prompts, "ticket_sessions", lambda _repo, _number: leaves):
+            self.assertEqual(
+                why._production_session(setup, "app", 12),
+                {"path": new, "role": "worker", "gen": 2, "mtime": T0 - 60},
+            )
+
+    def test_bad_ticket_spelling_reads_no_session(self):
+        setup = why.Setup(store=None, registered=[], pairs=[])
+        self.assertIsNone(why._production_session(setup, "", 0))
+
+
+class DriveJsonAloneTest(unittest.TestCase):
+    def test_json_without_plan_is_usage(self):
+        code = drivehub.cmd_drive(argparse.Namespace(plan=False, json=True, drive_verb=None))
+        self.assertEqual(code, 4)
+
+
+if __name__ == "__main__":
+    unittest.main()
