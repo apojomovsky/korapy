@@ -1273,10 +1273,22 @@ class KorapyParentTest(unittest.TestCase):
         for exe, cmdline in (
             ("python", ["/tools/korapy", "merge"]),
             ("python3", ["python", "-m", "korapy", "drive"]),
+            ("python3", ["/usr/bin/python3", "-m", "korapy", "drive"]),
+            ("python3", ["/usr/bin/python3", "-P", "-m", "korapy", "drive"]),
             ("python3.11", ["/tools/bin/korapy", "review", "record"]),
         ):
             with self.subTest(exe=exe, cmdline=cmdline):
                 self.assertTrue(ghshim.is_korapy_parent(exe, cmdline))
+
+    def test_a_directory_named_korapy_is_not_korapy(self):
+        # Only the program file's own name counts: a script that merely
+        # lives under a korapy directory reads as any other program.
+        for exe, cmdline in (
+            ("python3", ["/tmp/korapy-evil/run.py"]),
+            ("python3", ["/tmp/korapy/run.py", "merge"]),
+        ):
+            with self.subTest(exe=exe, cmdline=cmdline):
+                self.assertFalse(ghshim.is_korapy_parent(exe, cmdline))
 
     def test_anything_else_is_not_korapy(self):
         for exe, cmdline in (
@@ -1288,6 +1300,7 @@ class KorapyParentTest(unittest.TestCase):
             ("python3", ["operate.py", "merge"]),
             ("python3", []),
             ("pypy3", ["korapy", "merge"]),
+            ("python3", ["/usr/bin/python3", "-c", "import korapy"]),
             ("", []),
             (None, None),
         ):
@@ -1345,6 +1358,16 @@ class RefusalTest(unittest.TestCase):
         ["repo", "rename", "o/r", "new"],
         ["repo", "transfer", "o/r", "new-owner"],
         ["repo", "edit", "o/r", "--enable-issues=false"],
+        ["repo", "create", "newrepo"],
+        ["repo", "unarchive", "o/r"],
+        ["repo", "sync"],
+        ["repo", "--repo", "o/r", "sync"],
+        ["repo", "deploy-key", "add", "key.pub"],
+        ["repo", "deploy-key", "delete", "1"],
+        ["repo", "autolink", "create", "--key-prefix", "X"],
+        ["repo", "autolink", "delete", "1"],
+        ["pr", "revert", "12"],
+        ["pr", "--repo", "o/r", "revert", "12"],
         ["issue", "delete", "12"],
         ["issue", "transfer", "12", "o/r"],
         ["release", "delete", "v1"],
@@ -1395,11 +1418,13 @@ class RefusalTest(unittest.TestCase):
         ["gist", "create", "file.txt", "--public"],
         ["gist", "edit", "abc123", "file.txt"],
         ["gist", "delete", "abc123"],
+        ["gist", "rename", "abc123", "new"],
         ["workflow", "disable", "ci.yml"],
         ["workflow", "enable", "ci.yml"],
         ["codespace", "delete", "c1"],
-        ["codespace", "list"],
         ["project", "create", "1"],
+        ["project", "link", "1"],
+        ["project", "unlink", "1"],
         ["project", "item-add", "1"],
         ["project", "item-delete", "1"],
         ["issue", "edit", "12", "--add-label", "hold"],
@@ -1446,6 +1471,10 @@ class RefusalTest(unittest.TestCase):
         ["pr", "edit", "12", "--add-label", "bug"],
         ["repo", "view", "o/r"],
         ["repo", "clone", "o/r"],
+        ["repo", "deploy-key", "list"],
+        ["repo", "autolink", "list"],
+        ["codespace", "list"],
+        ["codespace", "view", "c1"],
         ["project", "view", "1"],
         ["release", "view", "v1"],
         ["label", "list"],
@@ -1548,6 +1577,15 @@ class RefusalTest(unittest.TestCase):
             ["issue", "lock", "12"],
             ["codespace", "delete", "c1"],
             ["project", "item-add", "1"],
+            ["repo", "create", "newrepo"],
+            ["repo", "unarchive", "o/r"],
+            ["repo", "sync"],
+            ["repo", "deploy-key", "add", "key.pub"],
+            ["repo", "autolink", "create", "--key-prefix", "X"],
+            ["pr", "revert", "12"],
+            ["gist", "rename", "abc123", "new"],
+            ["project", "link", "1"],
+            ["project", "unlink", "1"],
         ):
             with self.subTest(argv=argv):
                 for role in self.ROLES:
@@ -1637,6 +1675,9 @@ class ReviewerScopeTest(unittest.TestCase):
             ["issue", "develop", "12"],
             ["label", "clone", "--source", "o/r"],
             ["repo", "clone", "o/r"],
+            ["gist", "clone", "abc"],
+            ["release", "download", "v1"],
+            ["run", "download", "123"],
             ["issue", "lock", "12"],
             ["codespace", "delete", "c1"],
             ["project", "item-add", "1"],
@@ -1927,6 +1968,14 @@ class RefusalEndToEndTest(unittest.TestCase):
         self.assertEqual(proc.stdout, b"")
         self.assertNotIn(b"ran", proc.stdout)
         self.assertIn(b"hold", proc.stderr)
+
+    def test_worker_codespace_list_reaches_gh(self):
+        # The codespace branch refuses mutative subcommands only, so a
+        # read-only listing passes through to the real gh.
+        self._stub("#!/bin/sh\necho ok\nexit 0\n")
+        proc = self._shim("codespace", "list", env=self._agent_env("worker"))
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(proc.stdout, b"ok\n")
 
 
 if __name__ == "__main__":

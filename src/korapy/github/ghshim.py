@@ -37,9 +37,9 @@ so a direct `gh pr merge` from an agent shell (parent `sh`, `bash`,
 of korapy is exempt; anything nested deeper (a gh extension, a git
 credential helper) is checked on its own merits, the way the helper's
 `get` passes and its `store` does not. Spoofing a korapy parent takes
-a crafted python process, not one export; that deliberate-evasion
-residual, like the marker, alias and role-file ones, waits on the
-separate uid.
+a python program file whose own name holds korapy, not one export and
+not a directory of that name; that deliberate-evasion residual, like
+the marker, alias and role-file ones, waits on the separate uid.
 
 Besides pacing, the shim enforces a per-role deny list. The agent's role
 comes from the session's role file (`launch.ROLE_FILE`), found through the
@@ -136,21 +136,28 @@ REFUSED_EXIT = 4
 PROTECTED_LABELS = frozenset({"hold", "needs-decision", "needs-hardware", "needs-triage", "ready"})
 _PROTECTED_FOLDED = frozenset(name.casefold() for name in PROTECTED_LABELS)
 
-#: `repo` subcommands agents never run: destructive repository changes.
-_REPO_DENIED = frozenset({"delete", "archive", "rename", "transfer", "edit"})
+#: `repo` subcommands agents never run: destructive repository changes,
+#: plus creating one, reversing an archive, syncing a checkout with its
+#: remote, and any deploy-key or autolink write (their reads stay open).
+_REPO_DENIED = frozenset(
+    {"delete", "archive", "rename", "transfer", "edit", "create", "unarchive", "sync"}
+)
 
 #: (`first`, `second`) shapes that mutate despite costing as reads, denied
 #: for reviewers on top of the shared list. The pacing heuristic costs them
 #: as reads (checking out, branching, cloning, copying label
-#: definitions), but none is commenting or reviewing. `auth` beyond
-#: `status` lives in the shared list instead, so every agent role
-#: keeps `status` only.
+#: definitions, downloading artifacts), but none is commenting or
+#: reviewing. `auth` beyond `status` lives in the shared list instead,
+#: so every agent role keeps `status` only.
 _REVIEWER_DENIED = frozenset(
     {
         ("pr", "checkout"),
         ("issue", "develop"),
         ("label", "clone"),
         ("repo", "clone"),
+        ("gist", "clone"),
+        ("release", "download"),
+        ("run", "download"),
     }
 )
 
@@ -342,16 +349,30 @@ def is_korapy_parent(exe_name, cmdline):
     """Whether a parent identity is korapy's own runner (pure).
 
     `exe_name` is the parent executable's basename, `cmdline` its argv
-    words. Korapy always runs under a CPython interpreter whose command
-    line names korapy (the installed `korapy` script, `python -m
-    korapy`, ...); a shell, `gh`, `git` or anything else is not. A
-    same-uid process can fake both halves with a crafted python, so
-    this proves parentage only against the confused deputy, never
-    against deliberate evasion.
+    words. Korapy always runs under a CPython interpreter whose program
+    names korapy: the installed `korapy` script or `python -m korapy`.
+    A shebang (or an explicit `python script`) puts the interpreter in
+    argv[0] and the script in argv[1], so the program word is argv[0],
+    or argv[1] when argv[0] is the interpreter itself. A shell, `gh`,
+    `git` or anything else is not, and neither is a script that merely
+    lives under a directory named korapy. A same-uid process can still
+    fake this with a program file whose own name holds korapy (or
+    `exec -a`), so this proves parentage only against the confused
+    deputy, never against deliberate evasion.
     """
     if not (exe_name or "").startswith("python"):
         return False
-    return any("korapy" in word for word in (cmdline or []))
+    words = list(cmdline or [])
+    if not words:
+        return False
+    if "korapy" in os.path.basename(words[0]):
+        return True
+    if not os.path.basename(words[0]).startswith("python") or len(words) < 2:
+        return False
+    if words[1] == "-m" or (words[1].startswith("-") and len(words) > 3 and words[2] == "-m"):
+        rest = words[2:] if words[1] == "-m" else words[3:]
+        return bool(rest) and rest[0] == "korapy"
+    return "korapy" in os.path.basename(words[1])
 
 
 def _read_parent_identity():
@@ -732,16 +753,18 @@ def _agent_refusal(cmd, words, role):
     subcommand `gh` dispatches, whatever flags precede them. `words` is
     the raw argv, which the flag-content checks (token display in every
     spelling, `--approve`, `--dismiss`, label flags) read, since
-    normalization drops those tokens. Merges, closes, approving or
-    dismissing reviews, destructive repository, ruleset, extension,
-    account-key, variable, cache, run, release, fork, gist, codespace
-    and workflow changes, mutative project changes, moderation (lock,
-    unlock, pin, unpin), issue, label and secret changes, auth beyond
-    `status` (plus `git-credential` past `get`), alias writes, config
-    set and clear, workflow runs, protected-label edits (by long or
-    `-l` flag) and direct api writes are refused. Reads and the
-    remaining writes pass; the reviewer allowlist narrows further in
-    `refusal_for`.
+    normalization drops those tokens. Merges, reverts, closes, approving or
+    dismissing reviews, creating, syncing or unarchiving repositories,
+    repository settings (deploy-key and autolink writes, rulesets),
+    destructive repository changes, extension, account-key, variable,
+    cache, run, release, fork, gist and workflow changes, codespace
+    changes other than list and view, mutative project changes (plus
+    link and unlink), moderation (lock, unlock, pin, unpin), issue,
+    label and secret changes, auth beyond `status` (plus
+    `git-credential` past `get`), alias writes, config set and clear,
+    workflow runs, protected-label edits (by long or `-l` flag) and
+    direct api writes are refused. Reads and the remaining writes pass;
+    the reviewer allowlist narrows further in `refusal_for`.
     """
     if len(cmd) >= 2:
         first, second = cmd[0], cmd[1]
@@ -777,7 +800,7 @@ def _agent_refusal(cmd, words, role):
                 "verb locks, unlocks, pins or unpins issues or pulls; ask the "
                 "operator instead of using gh directly"
             )
-        if first == "codespace":
+        if first == "codespace" and second not in ("list", "view"):
             return (
                 f"gh shim: refusing `gh codespace {second}` for role {role}: no korapy "
                 "verb manages codespaces; ask the operator instead of using gh directly"
@@ -787,6 +810,8 @@ def _agent_refusal(cmd, words, role):
             "delete",
             "edit",
             "close",
+            "link",
+            "unlink",
             "item-add",
             "item-edit",
             "item-delete",
@@ -812,6 +837,11 @@ def _agent_refusal(cmd, words, role):
                 f"gh shim: refusing `gh pr merge` for role {role}: merge through "
                 "`korapy merge` instead of merging with gh directly"
             )
+        if first == "pr" and second == "revert":
+            return (
+                f"gh shim: refusing `gh pr revert` for role {role}: no korapy verb "
+                "reverts pulls; ask the operator instead of using gh directly"
+            )
         if first == "pr" and second == "review" and _has_approve(words):
             return (
                 f"gh shim: refusing `gh pr review --approve` for role {role}: approvals "
@@ -828,6 +858,28 @@ def _agent_refusal(cmd, words, role):
             return (
                 f"gh shim: refusing `gh repo {second}` for role {role}: no korapy verb "
                 "changes repositories; ask the operator instead of using gh directly"
+            )
+        if (
+            first == "repo"
+            and second == "deploy-key"
+            and len(cmd) > 2
+            and cmd[2] in ("add", "delete")
+        ):
+            return (
+                f"gh shim: refusing `gh repo deploy-key {cmd[2]}` for role {role}: no "
+                "korapy verb manages deploy keys; ask the operator instead of using "
+                "gh directly"
+            )
+        if (
+            first == "repo"
+            and second == "autolink"
+            and len(cmd) > 2
+            and cmd[2] in ("create", "delete")
+        ):
+            return (
+                f"gh shim: refusing `gh repo autolink {cmd[2]}` for role {role}: no "
+                "korapy verb manages autolinks; ask the operator instead of using "
+                "gh directly"
             )
         if first == "issue" and second in ("delete", "transfer"):
             return (
@@ -907,7 +959,7 @@ def _agent_refusal(cmd, words, role):
                 f"gh shim: refusing `gh repo fork` for role {role}: no korapy verb "
                 "forks repositories; ask the operator instead of using gh directly"
             )
-        if first == "gist" and second in ("create", "edit", "delete"):
+        if first == "gist" and second in ("create", "edit", "delete", "rename"):
             return (
                 f"gh shim: refusing `gh gist {second}` for role {role}: no korapy verb "
                 "manages gists; ask the operator instead of using gh directly"
@@ -1053,8 +1105,9 @@ def _reviewer_allowed(cmd, words):
     here, so the residual is tracked, not claimed. Local-only commands
     and reads pass on cost; comment and review writes pass by shape.
     Shapes in `_REVIEWER_DENIED` mutate despite costing as reads
-    (checkout, branching, cloning, copying labels), so they are refused
-    explicitly; anything else costed as a write is refused too.
+    (checkout, branching, cloning, copying labels, downloading
+    artifacts), so they are refused explicitly; anything else costed
+    as a write is refused too.
     """
     head = tuple(cmd[:2])
     if head in _REVIEWER_DENIED:
