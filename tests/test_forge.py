@@ -12,6 +12,7 @@ from unittest import mock
 
 from korapy import forge, paths
 from korapy.github import forge as ghforge
+from korapy.github import gh
 
 BASE_SHA = "a" * 40
 HEAD_SHA = "b" * 40
@@ -134,6 +135,18 @@ class FakeForge:
         if (repo, number) not in self.pulls:
             raise forge.ForgeError(f"no such PR: {repo}#{number}")
         return self.files.get((repo, number), ())
+
+    def linked_issues(self, body):
+        """Ticket numbers a body links, through the shared syntax.
+
+        The fake reads the same ``gh`` helpers as the adapter, so
+        gate tests prove the gates, never a second parsing.
+        """
+        return gh.body_linked_issue_numbers(body or "")
+
+    def has_review_section(self, body):
+        """Whether a body carries a review record, through the shared syntax."""
+        return gh.has_review_record(body or "")
 
     def merge(self, repo, number, *, head_sha, method):
         """Merge a canned PR, refusing like the adapter does.

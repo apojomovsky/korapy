@@ -2842,6 +2842,40 @@ class RestartEligibilityTest(unittest.TestCase):
         self.assertIsNone(store.claim_of("app", 7))
         self.assertEqual(drive.load_restarts(self.budget), {})
 
+    def test_a_project_hold_label_is_released_never_restarted(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        claimed(store, "app", 7)
+        (restarted, capped), text, _, stop, launcher = self.sweep(
+            store,
+            read_labels=lambda kind, repo, number: ["paused"],
+            hold_labels={"blue": "paused"},
+        )
+        self.assertEqual((restarted, capped), (0, False))
+        self.assertEqual(stop.calls, [])
+        self.assertEqual(launcher.calls, [])
+        self.assertIn("app#7 carries paused", text)
+        self.assertIn("not restarted", text)
+        self.assertIn("claim released", text)
+        self.assertIsNone(store.claim_of("app", 7))
+
+    def test_a_disagreeing_project_keeps_its_claim_never_restarted(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        claimed(store, "app", 7)
+        (restarted, capped), text, _, stop, launcher = self.sweep(
+            store,
+            read_labels=lambda kind, repo, number: [],
+            hold_disagreements={"blue": ["paused", "stopped"]},
+        )
+        self.assertEqual((restarted, capped), (0, False))
+        self.assertEqual(stop.calls, [])
+        self.assertEqual(launcher.calls, [])
+        self.assertIn("app#7", text)
+        self.assertIn("conflicting", text)
+        self.assertIn("left held", text)
+        self.assertIsNotNone(store.claim_of("app", 7))
+
     def test_every_refusal_branch_is_greppable_as_not_restarted(self):
         store = stored(self.db, [("app", 7, "open")])
         self.addCleanup(store.close)

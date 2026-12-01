@@ -116,6 +116,33 @@ def operator_disagreement(claims) -> str | None:
     return None
 
 
+def hold_label_disagreement(claims) -> str | None:
+    """The first hold-label disagreement across projects, or None. Pure.
+
+    `claims` is `[(project name, tracker repo, hold label)]` in load
+    order: two entries naming one tracker repo with different hold
+    labels disagree, and the problem names both projects, the repo and
+    both values, so the second registration never silently drives held
+    tickets under the wrong label. None when every shared repo agrees.
+    The one judge for shared-tracker hold labels: the dispatch pass
+    and the doctor report both read through here.
+    """
+    seen: dict = {}
+    for project_name, tracker_repo, label in claims:
+        if tracker_repo in seen:
+            first_name, first_label = seen[tracker_repo]
+            if first_label != label:
+                return (
+                    f"tracker repo {tracker_repo!r} uses different board.hold_label values "
+                    f"in projects {first_name!r} ({first_label!r}) "
+                    f"and {project_name!r} ({label!r}): "
+                    "make board.hold_label agree"
+                )
+        else:
+            seen[tracker_repo] = (project_name, label)
+    return None
+
+
 #: Sentinel for `tracker_repo`'s `origin`: absent means the helper
 #: runs `get-url` itself; a present value (even an empty one) is the
 #: caller's already-read origin, parsed without a second spawn.

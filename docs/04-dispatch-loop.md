@@ -125,7 +125,11 @@ arguments, including `now`. That keeps project policy testable with
 plain rows and keeps every side effect behind korapy's seams. A policy
 that declares a `ready` keyword additionally receives the project's
 resolved `board.ready` label; one that does not keeps the
-`(rows, *, now)` contract and never sees it.
+`(rows, *, now)` contract and never sees it. A policy that declares a
+`hold_label` keyword additionally receives the project's resolved
+`board.hold_label`, so the policy holds the same label the gate
+refuses; one that does not keeps selecting on the default hold label
+and never sees the setting.
 
 Keep requesting the in-flight tickets the project still wants,
 claimed or not. The stuck sweep restarts only tickets some project
@@ -158,11 +162,12 @@ pass exits 4. `korapy doctor` reports the import failures in its
 `drive-projects` row.
 
 Ready-made policy: most projects need no policy code. The
-`korapy.policies` module ships `basic(rows, *, now, ready="")`, which a
+`korapy.policies` module ships
+`basic(rows, *, now, ready="", hold_label="hold")`, which a
 registration names as `eligibility = "korapy.policies:basic"`. It
 returns one `start` request per ticket that is open, not external,
-unheld (no `hold`, `needs-decision`, `needs-hardware`, or
-`needs-triage` label, and no standalone `HOLD` word in the title),
+unheld (no resolved hold-label, `needs-decision`, `needs-hardware`,
+or `needs-triage` label, and no standalone `HOLD` word in the title),
 carrying no `blocked` label, not already `researched`, and with no
 linked pull merged since the claim
 start (by merge time, falling back to the last-update time when the
@@ -172,7 +177,11 @@ ticket whose work landed during its claim stays withdrawn so no new
 round starts on landed work. When `ready` is non-empty (the drive
 passes the project's resolved `board.ready`), only rows carrying that
 label select, so a project that opts into `board.ready` dispatches
-only labelled tickets; an empty `ready` selects as before. An open linked pull never withdraws a
+only labelled tickets; an empty `ready` selects as before. The drive
+passes each project's resolved `board.hold_label` as `hold_label`, so
+the policy holds the same label the gate refuses for that project; a
+project without its own label reads the shared hold label fact. An
+open linked pull never withdraws a
 row here: the gate already refuses the fresh start while the pull is
 open, routes a finished worker's claim to a reviewer takeover, and
 grades an approving record as merge-ready, so selecting keeps the row

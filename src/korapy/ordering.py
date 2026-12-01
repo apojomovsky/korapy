@@ -27,17 +27,6 @@ if TYPE_CHECKING:
 KIND_GROUP = {"resume": 0, "fix": 0, "start": 1, "review": 1, "research": 1}
 
 
-def priority_rank(priority) -> int:
-    """The board priority's rank, higher first. Pure.
-
-    Follows the tracker's highest-first priority order; anything outside
-    it (including no priority) ranks zero and sorts last.
-    """
-    if priority in tracker.PRIORITIES:
-        return len(tracker.PRIORITIES) - tracker.PRIORITIES.index(priority)
-    return 0
-
-
 @dataclass(frozen=True)
 class GateInput:
     """One candidate entering the gate order: who wants it, and the row.
@@ -172,7 +161,7 @@ def _section3_key(item, before=(), after=()) -> tuple:
     return (
         KIND_GROUP.get(item.request.kind, 2) if item.request is not None else 2,
         *before,
-        -priority_rank(item.row.priority if item.row is not None else ""),
+        -tracker.priority_rank(item.row.priority if item.row is not None else ""),
         item.wait,
         *after,
         item.request.repo

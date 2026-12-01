@@ -1,15 +1,17 @@
 """The layered settings resolver and `korapy config show`."""
 
 import ast
+import inspect
 import io
 import os
 import tempfile
+import tomllib
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from korapy import cli, settings
+from korapy import cli, init, profiles, projects, settings
 
 S = settings
 
@@ -367,6 +369,44 @@ class CoveringRepo(unittest.TestCase):
         )
         os.chdir(self.foreign)
         self.assertEqual(S.covering_repo(self.ops, self.clone), "app")
+
+
+class TomlScalar(unittest.TestCase):
+    """The TOML scalar writer lives in one place: `settings.toml_scalar`.
+
+    `init`, `profiles` and `projects` render through it, keeping no
+    writer of their own, so the three files can never disagree on an
+    escape.
+    """
+
+    def test_scalars_render_as_toml(self):
+        self.assertEqual(settings.toml_scalar(True), "true")
+        self.assertEqual(settings.toml_scalar(False), "false")
+        self.assertEqual(settings.toml_scalar(3), "3")
+        self.assertEqual(settings.toml_scalar("ready"), '"ready"')
+
+    def test_strings_escape_like_basic_strings(self):
+        self.assertEqual(settings.toml_scalar('say "hi"'), '"say \\"hi\\""')
+        self.assertEqual(settings.toml_scalar("a\nb\tc\rd\\e"), '"a\\nb\\tc\\rd\\\\e"')
+
+    def test_rendered_strings_parse_back(self):
+        for value in ("plain", 'quoted "x"', "line\nbreak", "tab\there", "back\\slash", "héllo"):
+            with self.subTest(value=value):
+                self.assertEqual(tomllib.loads(f"k = {settings.toml_scalar(value)}")["k"], value)
+
+    def test_non_scalars_raise(self):
+        for value in (None, [], {}, (), 1.5):
+            with self.subTest(value=value):
+                with self.assertRaises(TypeError):
+                    settings.toml_scalar(value)
+
+    def test_all_renderers_use_the_shared_writer(self):
+        self.assertFalse(hasattr(init, "_toml"))
+        self.assertFalse(hasattr(profiles, "_toml_str"))
+        self.assertFalse(hasattr(projects, "_toml_text"))
+        self.assertIn("settings.toml_scalar", inspect.getsource(init))
+        self.assertIn("settings.toml_scalar", inspect.getsource(profiles))
+        self.assertIn("settings.toml_scalar", inspect.getsource(projects))
 
 
 def _register_spans(tree):

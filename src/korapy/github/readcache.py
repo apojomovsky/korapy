@@ -51,7 +51,12 @@ RATE_LIMIT_TTL_S = 60
 #: call, and two accounts still never share an entry.
 SELF_TTL_S = 300
 
-_SAFE_PART = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
+#: Cache-key parts share the name grammar: same alphabet as
+#: `paths.REPO_NAME`, aliased so the two can never drift. Anything
+#: outside it hashes instead of escaping, so a future tightening only
+#: misses the cache (the caller reads live) and a loosening only
+#: names a file the old code would have hashed.
+_SAFE_PART = paths.REPO_NAME
 _HEX = re.compile(r"[0-9a-f]+")
 
 

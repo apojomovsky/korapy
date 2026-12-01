@@ -10,7 +10,7 @@ import unittest
 from contextlib import redirect_stdout
 from unittest import mock
 
-from korapy import admission, cli, init, launch, paths, projects, registry, settings, units
+from korapy import admission, cli, launch, paths, projects, registry, settings, units
 from tests.test_reviewrecord import git_in
 
 
@@ -1179,14 +1179,14 @@ class ProjectsShareVerbTest(HostCase):
 
 
 class TomlQuotingAgreementTest(unittest.TestCase):
-    """Registration strings quote the way `init` writes them.
+    """Registration strings quote the way `settings.toml_scalar` writes them.
 
-    The quoting is one shared fact: `projects._toml_text` repeats what
-    `init._toml` does for strings, so this test pins the copies to
-    agreeing on every awkward string.
+    The quoting is one shared fact: the registration file renders
+    through the shared scalar writer, so this test pins the file's
+    name line to agreeing with it on every awkward string.
     """
 
-    def test_string_quoting_agrees_with_init(self):
+    def test_string_quoting_agrees_with_the_shared_writer(self):
         for text in (
             "",
             "project-a",
@@ -1198,7 +1198,11 @@ class TomlQuotingAgreementTest(unittest.TestCase):
             "uni→code",
         ):
             with self.subTest(text=text):
-                self.assertEqual(projects._toml_text(text), init._toml(text))
+                project = projects.Project(
+                    name=text, unit_prefix="project-a-agent-", root="/tmp/ops"
+                )
+                line = projects._registration_text(project).splitlines()[0]
+                self.assertEqual(line, f"name = {settings.toml_scalar(text)}")
 
 
 if __name__ == "__main__":

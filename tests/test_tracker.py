@@ -199,13 +199,19 @@ class FakeTracker:
             raise self.remove_errors[(repo, number)]
         self.repo_labels.setdefault(repo, set()).discard(label)
 
-    def missing_labels(self, repo):
-        """Names of the bootstrap labels absent on ``repo``; a programmed error raises."""
-        self.calls.append(("missing_labels", repo))
+    def missing_labels(self, repo, *, hold_label=None):
+        """Names of the bootstrap labels absent on ``repo``; a programmed error raises.
+
+        The hold entry reads under the passed `board.hold_label`
+        through the shared resolver, the way the adapter does.
+        """
+        self.calls.append(("missing_labels", repo, hold_label))
         if self.labels_error is not None:
             raise self.labels_error
         have = self.repo_labels.get(repo, set())
-        return tuple(label.name for label in tracker.BOOTSTRAP_LABELS if label.name not in have)
+        return tuple(
+            label.name for label in tracker.bootstrap_labels(hold_label) if label.name not in have
+        )
 
     def canonical_repo(self, repo):
         """The tracker's canonical name for ``repo``; a programmed error raises."""
@@ -217,14 +223,18 @@ class FakeTracker:
         except KeyError:
             raise tracker.TrackerError(f"unknown repo {repo}") from None
 
-    def ensure_labels(self, repo):
-        """Idempotent in-memory bootstrap: create, keep, or refuse."""
-        self.calls.append(("ensure_labels", repo))
+    def ensure_labels(self, repo, *, hold_label=None):
+        """Idempotent in-memory bootstrap: create, keep, or refuse.
+
+        The hold entry is created under the passed `board.hold_label`
+        through the shared resolver, the way the adapter does.
+        """
+        self.calls.append(("ensure_labels", repo, hold_label))
         if self.ensure_error is not None:
             raise self.ensure_error
         have = self.repo_labels.setdefault(repo, set())
         created, kept, refused = [], [], []
-        for wanted in tracker.BOOTSTRAP_LABELS:
+        for wanted in tracker.bootstrap_labels(hold_label):
             if wanted.name in have:
                 kept.append(wanted.name)
             elif wanted.name in self.refused:
@@ -660,9 +670,38 @@ class BootstrapLabelsTest(unittest.TestCase):
             self.assertIn(f"{tracker.PRIORITY_PREFIX}{priority}", names)
         self.assertEqual(len(names), len(set(names)))
 
+    def test_hold_label_is_the_single_shared_fact(self):
+        self.assertEqual(tracker.HOLD_LABEL, "hold")
+        self.assertIs(hold.HOLD_LABEL, tracker.HOLD_LABEL)
+        held = [label for label in tracker.BOOTSTRAP_LABELS if label.name == tracker.HOLD_LABEL]
+        self.assertEqual(len(held), 1)
+
     def test_the_adapter_colors_cover_the_set(self):
         self.assertEqual(
             set(ghtracker._BOOTSTRAP_COLORS), {label.name for label in tracker.BOOTSTRAP_LABELS}
+        )
+
+    def test_no_hold_label_reads_as_the_fixed_set(self):
+        self.assertIs(tracker.bootstrap_labels(), tracker.BOOTSTRAP_LABELS)
+        self.assertIs(tracker.bootstrap_labels(None), tracker.BOOTSTRAP_LABELS)
+        self.assertIs(tracker.bootstrap_labels(""), tracker.BOOTSTRAP_LABELS)
+        self.assertIs(tracker.bootstrap_labels(tracker.HOLD_LABEL), tracker.BOOTSTRAP_LABELS)
+
+    def test_a_hold_label_colliding_with_a_bootstrap_label_is_an_error(self):
+        for name in ("ready", "needs-triage", "research", "priority:high"):
+            with self.assertRaises(ValueError, msg=name):
+                tracker.bootstrap_labels(name)
+
+    def test_a_custom_hold_label_substitutes_only_the_hold_entry(self):
+        labels = tracker.bootstrap_labels("paused")
+        self.assertEqual(len(labels), len(tracker.BOOTSTRAP_LABELS))
+        self.assertNotIn("hold", [label.name for label in labels])
+        paused = next(label for label in labels if label.name == "paused")
+        fixed = next(label for label in tracker.BOOTSTRAP_LABELS if label.name == "hold")
+        self.assertEqual(paused.description, fixed.description)
+        self.assertEqual(
+            [label for label in labels if label.name != "paused"],
+            [label for label in tracker.BOOTSTRAP_LABELS if label.name != "hold"],
         )
 
 
@@ -691,7 +730,7 @@ class FakeEnsureTest(unittest.TestCase):
         self.assertEqual(report.created, tuple(label.name for label in tracker.BOOTSTRAP_LABELS))
         self.assertEqual(report.kept, ())
         self.assertEqual(report.refused, ())
-        self.assertEqual(fake.calls, [("ensure_labels", "acme/app")])
+        self.assertEqual(fake.calls, [("ensure_labels", "acme/app", None)])
 
     def test_a_second_run_keeps_everything(self):
         fake = FakeTracker()
@@ -712,6 +751,16 @@ class FakeEnsureTest(unittest.TestCase):
         fake = FakeTracker(ensure_error=tracker.TrackerError("down"))
         with self.assertRaises(tracker.TrackerError):
             fake.ensure_labels("acme/app")
+
+    def test_a_custom_hold_label_replaces_the_hold_entry(self):
+        fake = FakeTracker()
+        report = fake.ensure_labels("acme/app", hold_label="paused")
+        self.assertIn("paused", report.created)
+        self.assertNotIn("hold", report.created)
+        self.assertIn("hold", fake.missing_labels("acme/app"))
+        self.assertEqual(fake.missing_labels("acme/app", hold_label="paused"), ())
+        self.assertIn(("ensure_labels", "acme/app", "paused"), fake.calls)
+        self.assertIn(("missing_labels", "acme/app", "paused"), fake.calls)
 
 
 class EnsureLabelsTest(unittest.TestCase):
@@ -827,6 +876,47 @@ class EnsureLabelsTest(unittest.TestCase):
         api = LabelApi(conflict={"ready"}, fail_single={"ready"})
         with self.assertRaises(tracker.TrackerError):
             ghtracker.GithubTracker(api).ensure_labels("acme/app")
+
+    def test_a_custom_hold_label_creates_the_custom_name_with_the_hold_color(self):
+        report = ghtracker.GithubTracker(LabelApi()).ensure_labels("acme/app", hold_label="paused")
+        self.assertIn("paused", report.created)
+        self.assertNotIn("hold", report.created)
+
+    def test_a_custom_hold_label_posts_the_hold_color_and_description(self):
+        api = LabelApi()
+        ghtracker.GithubTracker(api).ensure_labels("acme/app", hold_label="paused")
+        posted = next(entry for entry in api.posted if entry["name"] == "paused")
+        self.assertEqual(posted["color"], ghtracker._BOOTSTRAP_COLORS["hold"])
+        fixed = next(label for label in tracker.BOOTSTRAP_LABELS if label.name == "hold")
+        self.assertEqual(posted["description"], fixed.description)
+        self.assertEqual(
+            {entry["name"] for entry in api.posted},
+            {label.name for label in tracker.bootstrap_labels("paused")},
+        )
+
+    def test_a_custom_hold_label_is_kept_when_present(self):
+        api = LabelApi(
+            have={"paused": ("5319e7", "held for a human; resume refuses while present")}
+        )
+        report = ghtracker.GithubTracker(api).ensure_labels("acme/app", hold_label="paused")
+        self.assertIn("paused", report.kept)
+        self.assertNotIn("hold", report.kept)
+        self.assertEqual(
+            [entry["name"] for entry in api.posted],
+            [name for name in self.names() if name != "hold"],
+        )
+
+    def test_missing_labels_names_the_custom_hold(self):
+        adapter = ghtracker.GithubTracker(LabelApi())
+        self.assertIn("paused", adapter.missing_labels("acme/app", hold_label="paused"))
+        self.assertNotIn("hold", adapter.missing_labels("acme/app", hold_label="paused"))
+
+    def test_missing_labels_without_a_hold_label_names_the_default_hold(self):
+        adapter = ghtracker.GithubTracker(LabelApi())
+        self.assertIn("hold", adapter.missing_labels("acme/app"))
+        self.assertEqual(
+            adapter.missing_labels("acme/app"), adapter.missing_labels("acme/app", hold_label=None)
+        )
 
 
 class PaginationTest(unittest.TestCase):

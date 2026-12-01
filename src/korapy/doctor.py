@@ -236,6 +236,11 @@ class Env(NamedTuple):
     #: no reading, and then the report carries no `drive-operators`
     #: row.
     operator_problems: Sequence[str] | None = None
+    #: Hold-label disagreements on tracker repos shared across
+    #: registered projects, gathered once by production. None means
+    #: the caller has no reading, and then the report carries no
+    #: `drive-hold-labels` row.
+    hold_label_problems: Sequence[str] | None = None
     #: Per-project area-lock readings, gathered once by production.
     #: None means the caller has no reading, and then the report
     #: carries no `area:*` rows.
@@ -483,6 +488,36 @@ def _check_drive_operators(problems: Sequence[str] | None) -> list[Check]:
             "drive-operators",
             "ok",
             "every tracker repo shared across projects agrees on operators",
+            "",
+        )
+    ]
+
+
+def _check_drive_hold_labels(problems: Sequence[str] | None) -> list[Check]:
+    """The `drive-hold-labels` row: no row without a reading.
+
+    None means the caller has no reading: no row. A disagreement
+    fails: two projects map one tracker repo with different
+    `board.hold_label` values, so the pass refuses (exit 4) naming
+    both projects and both values. No disagreement is ok.
+    """
+    if problems is None:
+        return []
+    if problems:
+        return [
+            Check(
+                "drive-hold-labels",
+                "fail",
+                "; ".join(problems),
+                "make board.hold_label agree on the shared tracker repo,"
+                " then run `korapy doctor` again",
+            )
+        ]
+    return [
+        Check(
+            "drive-hold-labels",
+            "ok",
+            "every tracker repo shared across projects agrees on the hold label",
             "",
         )
     ]
@@ -1402,6 +1437,7 @@ def run_checks(env: Env, *, now: float | None = None) -> list[Check]:
         *_check_drive_timer(env.timer_state),
         *_check_drive_projects(env.project_problems, env.project_policies),
         *_check_drive_operators(env.operator_problems),
+        *_check_drive_hold_labels(env.hold_label_problems),
         *check_drive_pass(
             env.pass_view,
             now=moment,
@@ -1866,7 +1902,7 @@ def _repo_site(
     except Exception as err:  # noqa: BLE001 - a failed factory is report data
         return repodoctor.RepoSite(name, origin, push=push, cause=str(err))
     try:
-        missing = repo_tracker.missing_labels(tracker_repo)
+        missing = repo_tracker.missing_labels(tracker_repo, hold_label=resolved["board.hold_label"])
     except Exception as err:  # noqa: BLE001 - a failed read is report data
         return repodoctor.RepoSite(name, origin, push=push, cause=str(err))
     try:
@@ -2402,6 +2438,45 @@ def load_operator_problems(*, git) -> list[str] | None:
     return [problem] if problem is not None else []
 
 
+def load_hold_label_problems(*, git) -> list[str] | None:
+    """Hold-label disagreements on shared tracker repos, or None without a reading.
+
+    Resolves every registered project's hold label per `[[repo]]`
+    entry through the REPO layer (the same layer `hold_labels_for`,
+    setup and `new` read) and judges the claims through
+    `syncli.hold_label_disagreement`, the same judge the dispatch
+    pass reads, so the report and the pass never disagree. A registry
+    that does not load, entries that do not resolve, or a label that
+    does not load is None (no row: the projects, repo, quota or held
+    rows already carry the failure), never a guess and never a
+    traceback. `git` is the required origin seam (tests pass a fake);
+    an entry that needs the origin spawns through it, but an explicit
+    `tracker.repo` never does. Only the CLI calls this; tests inject
+    `hold_label_problems` directly or call this with a fake git.
+    """
+    try:
+        registered = projects.load_all()
+    except (projects.ProjectsError, paths.PathError, settings.SettingsError, OSError):
+        return None
+    claims = []
+    for project in registered:
+        try:
+            names = settings.repo_names(project.root)
+        except settings.SettingsError:
+            return None
+        entries, problem = syncli.repo_operators(project.root, names, git)
+        if problem is not None or entries is None:
+            return None
+        for name, (tracker_repo, _ops) in entries.items():
+            try:
+                label = settings.load(root=project.root, repo=name)["board.hold_label"]
+            except settings.SettingsError:
+                continue
+            claims.append((project.name, tracker_repo, label))
+    problem = syncli.hold_label_disagreement(claims)
+    return [problem] if problem is not None else []
+
+
 def load_profile_state(resolved, settings_error: str | None) -> ProfileState:
     """The profile readings for the live report, gathered once.
 
@@ -2707,6 +2782,7 @@ def production_env() -> Env:
     )
     project_problems, project_policies = load_project_report()
     operator_problems = load_operator_problems(git=production_git)
+    hold_label_problems = load_hold_label_problems(git=production_git)
     area_sites = load_area_report()
     merge_auto_sites = load_merge_auto_report()
     timer_state = load_timer_state()
@@ -2770,6 +2846,7 @@ def production_env() -> Env:
         project_problems=project_problems,
         project_policies=project_policies,
         operator_problems=operator_problems,
+        hold_label_problems=hold_label_problems,
         area_sites=area_sites,
         merge_auto_sites=merge_auto_sites,
         timer_state=timer_state,

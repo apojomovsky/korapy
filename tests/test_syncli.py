@@ -467,6 +467,42 @@ class WiringTest(SyncRootCase):
         self.assertTrue(doc["repos"]["app"]["errors"])
 
 
+class HoldLabelDisagreementTest(unittest.TestCase):
+    """The shared-tracker hold-label judge names both sides.
+
+    Pure over plain claims: two projects mapping one tracker repo
+    with different `board.hold_label` values disagree, and the
+    problem names both projects, the repo and both values. Anything
+    else agrees.
+    """
+
+    def test_no_claims_agree(self):
+        self.assertIsNone(syncli.hold_label_disagreement([]))
+
+    def test_a_single_project_is_unaffected(self):
+        self.assertIsNone(syncli.hold_label_disagreement([("blue", REPO, "paused")]))
+
+    def test_matching_labels_on_one_tracker_agree(self):
+        claims = [("blue", REPO, "paused"), ("green", REPO, "paused")]
+        self.assertIsNone(syncli.hold_label_disagreement(claims))
+
+    def test_different_repos_never_share_a_label(self):
+        claims = [("blue", REPO, "paused"), ("green", "acme/other", "hold")]
+        self.assertIsNone(syncli.hold_label_disagreement(claims))
+
+    def test_clashing_labels_name_both_projects_and_both_values(self):
+        problem = syncli.hold_label_disagreement(
+            [("blue", REPO, "paused"), ("green", REPO, "hold")]
+        )
+        self.assertIsNotNone(problem)
+        assert problem is not None
+        self.assertIn("blue", problem)
+        self.assertIn("green", problem)
+        self.assertIn(REPO, problem)
+        self.assertIn("paused", problem)
+        self.assertIn("hold", problem)
+
+
 class ParserTest(unittest.TestCase):
     def test_sync_is_wired_with_expected_flags(self):
         args = cli.build_parser().parse_args(["sync"])
