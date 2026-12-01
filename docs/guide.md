@@ -640,7 +640,12 @@ live host in fixture mode; the peek route answers the fixture's
 The page is vanilla JS and CSS, no framework. A sticky strip names
 fleet counts, the loop state, quota freshness, host load per core and
 disk free. Under it a full-width banner lists only items that need a
-human, or "nothing needs you". The Overview, Board and Log tabs sit
+human, or "nothing needs you". A starvation episode lists there too,
+with its cause and the one fix line (the same `starvation` doctor row
+the needs-you list carries): idle capacity while work waits, or a
+loop failing pass after pass. It clears when the fleet recovers, so
+fix the cause it names (or wait for the reset it names) rather than
+dismissing the banner. The Overview, Board and Log tabs sit
 in the top bar beside the brand. The agents table leads: what runs
 now with a project picker and a filter box (live rows carry a state
 chip and a thin accent on the left edge, finished runs sit behind a

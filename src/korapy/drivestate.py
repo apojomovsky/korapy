@@ -63,6 +63,8 @@ JOURNAL_MAX = 500
 ARCHIVE_KEEP_DAYS = 14
 PAUSE_NAME = "drive.pause"
 DAY_NAME = "drive.starts.json"
+STARVE_NAME = "starve.jsonl"
+STARVE_STATE_NAME = "starve-state.json"
 
 
 class JournalError(Exception):
@@ -87,6 +89,16 @@ def pause_path():
 def day_path():
     """The day counter file: inside the state dir."""
     return os.path.join(paths.state_dir(), DAY_NAME)
+
+
+def starve_path(base=None):
+    """The starvation pass log: one numeric line per pass, under `base` or the drive dir."""
+    return os.path.join(base if base is not None else drive_dir(), STARVE_NAME)
+
+
+def starve_state_path(base=None):
+    """The starvation episode and notify state, under `base` or the drive dir."""
+    return os.path.join(base if base is not None else drive_dir(), STARVE_STATE_NAME)
 
 
 def _day_string(now):
@@ -459,6 +471,7 @@ def drive_lock(path):
 #: install step writes these exact file names.
 TIMER_NAME = "korapy-drive.timer"
 SERVICE_NAME = "korapy-drive.service"
+FAIL_SERVICE_NAME = "korapy-drive-fail.service"
 
 #: Timeout for the read-only `systemctl is-enabled` query and for the
 #: install step's `daemon-reload` and `enable` calls.

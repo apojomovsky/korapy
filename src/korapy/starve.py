@@ -1,0 +1,587 @@
+"""The fleet starvation watchdog: idle capacity while work waits.
+
+The dispatch pass appends one numeric line per pass (time, startable,
+started, live, the cap, the spent request allowance, the top refusal
+causes); the verdict derives `starved` from those lines alone, never
+by parsing journal prose. The pass announces a starved verdict through
+the doctor row, the needs-you list, the dashboard band (all three read
+the recorded episode) and one notification through the injected `send`
+(the stdout-adapter equivalent of docs/24 section 1: production prints
+to the pass's stderr, tests inject a fake). A failed pass announces
+through the same path, recorded by the unit's `OnFailure=` hook
+(`drive note-failure`), so a dying loop is reported even when the loop
+cannot report itself.
+
+Pure cores, thin seams: `classify_refusal`, `summarize`, `verdict`,
+`update_on_pass` and `update_on_failure` are pure over plain data; file
+reads and writes go through the small helpers beside them.
+"""
+
+import datetime
+import json
+import os
+
+from korapy import admission, paths, settings
+
+
+def _positive_int(raw, name):
+    """One configured positive integer for the settings layer. Pure."""
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+        raise ValueError(f"{name} must be a positive integer, not {raw!r}")
+    return raw
+
+
+settings.register(
+    "starvation.passes",
+    int,
+    3,
+    "consecutive pressuring passes before the watchdog calls the fleet "
+    "starved (a pass pressures while startable work waits and the live "
+    "count stays below the smaller of the cap and the waiting count)",
+    check=lambda raw: _positive_int(raw, "starvation.passes"),
+)
+
+settings.register(
+    "starvation.renotify",
+    int,
+    7200,
+    "seconds between starvation notifications while one episode stays active",
+    check=lambda raw: _positive_int(raw, "starvation.renotify"),
+)
+
+#: The default consecutive pressuring passes before a starved verdict.
+DEFAULT_PASSES = settings.REGISTRY["starvation.passes"].default
+
+#: The default seconds between notifications of one active episode.
+DEFAULT_RENOTIFY_S = settings.REGISTRY["starvation.renotify"].default
+
+#: The watchdog's causes, in ticket order: the tie-break reads this order.
+CAUSES = (
+    "day-cap",
+    "requests",
+    "share",
+    "quota",
+    "pause",
+    "ceiling",
+    "load",
+    "no-eligible-work",
+)
+
+_TOP_CAUSES = 3
+
+#: How many pass lines the log keeps: only the trailing window feeds the
+#: verdict and the doctor reads the episode state, so older lines are
+#: unread evidence. Trimming them drops nothing any reader needs.
+PASS_LOG_MAX = 500
+
+_CAUSE_WORDS = {
+    "day-cap": "daily start cap",
+    "requests": "spent request allowance",
+    "share": "resource share",
+    "quota": "provider quota",
+    "pause": "pause file",
+    "ceiling": "project ceiling",
+    "load": "full host",
+    "no-eligible-work": "no eligible work",
+}
+
+_CAUSE_FIX = {
+    "day-cap": "wait for the UTC-day rollover, or set drive.max_starts_per_day = 0 for no cap",
+    "requests": "raise drive.rest_max_calls, or wait for the next pass",
+    "share": "raise the project's resources share, or free a slot on the project",
+    "quota": "wait for the quota reset, or refresh readings with `korapy quota refresh`",
+    "pause": "remove the pause file, or end the freeze with `korapy freeze end`",
+    "ceiling": "raise the project's ceiling, or wait for a running agent to finish",
+    "load": "wait for a running agent to finish, or raise admission.total_cap",
+    "no-eligible-work": "run `korapy why` on a waiting ticket to see what holds it",
+}
+
+_FAILED_PASS_FIX = "run `korapy doctor`, fix the failure, then run `korapy drive` again"
+
+
+class StarveError(Exception):
+    """The watchdog's own input is unreadable or corrupt (exit 4 at the loop)."""
+
+
+def resolve_passes(raw):
+    """The effective consecutive-pass threshold: the default for None. Pure."""
+    if raw is None:
+        return DEFAULT_PASSES
+    return _positive_int(raw, "starvation.passes")
+
+
+def resolve_renotify_s(raw):
+    """The effective renotify window in seconds: the default for None. Pure."""
+    if raw is None:
+        return DEFAULT_RENOTIFY_S
+    return _positive_int(raw, "starvation.renotify")
+
+
+def classify_refusal(code, reason) -> str | None:
+    """The watchdog cause for one skipped row, or None when ticket-level. Pure.
+
+    Capacity skips name their cause through their stable skip codes
+    first (`cap`, `quota`, the admission verdicts). The launch path
+    reports every late refusal (admission re-check, disk, the resource
+    budget, a lost race, a dead manager) under its one `launch` code,
+    so those subclassify on the loop's own reason vocabulary; anything
+    unrecognized reads `no-eligible-work`, never a made-up capacity.
+    Ticket-level skips (a missing row, a block, a hold, an area lock, a
+    live claim) are not capacity and read None.
+    """
+    if code == "cap":
+        return "day-cap"
+    if code == "quota":
+        return "quota"
+    if code in (admission.PROJECT_CEILING, admission.REPO_CAP):
+        return "ceiling"
+    if code == admission.TOTAL_FULL:
+        return "load"
+    if code == "launch":
+        text = reason if isinstance(reason, str) else ""
+        low = text.lower()
+        if "race lost" in low:
+            return None
+        if "host saturated" in low or "disk critically low" in low:
+            return "load"
+        if "host full" in low:
+            return "load"
+        if "above" in low and "available" in low:
+            return "load"
+        if "quota" in low:
+            return "quota"
+        if "ceiling" in low:
+            return "ceiling"
+        if "over its" in low and "share" in low:
+            return "share"
+        return "no-eligible-work"
+    return None
+
+
+def summarize(
+    rows,
+    *,
+    started,
+    live,
+    cap,
+    seen=None,
+    requests_spent=None,
+    requests_cap=None,
+    rest_exhausted=False,
+    paused=None,
+) -> dict:
+    """One pass-log line (without `at`) from the pass's decided rows. Pure.
+
+    `rows` are `(verdict, code, reason)` triples. A row the pass
+    started counts as startable; a skip counts as startable only with a
+    capacity cause, which it then feeds. A spent request allowance adds
+    its cause once: the sync stopped reading boards early, so waiting
+    tickets never even reached the gate. Only the top causes are kept,
+    by count then ticket order.
+    """
+    rows = list(rows)
+    counts: dict[str, int] = {}
+    startable = 0
+    for verdict, code, reason in rows:
+        if verdict != "skip":
+            startable += 1
+            continue
+        cause = classify_refusal(code, reason)
+        if cause is None:
+            continue
+        startable += 1
+        counts[cause] = counts.get(cause, 0) + 1
+    if rest_exhausted:
+        counts["requests"] = counts.get("requests", 0) + 1
+    ordered = sorted(counts, key=lambda cause: (-counts[cause], CAUSES.index(cause)))
+    return {
+        "seen": len(rows) if seen is None else seen,
+        "startable": startable,
+        "started": started,
+        "live": live,
+        "cap": cap,
+        "requests_spent": requests_spent,
+        "requests_cap": requests_cap,
+        "causes": {cause: counts[cause] for cause in ordered[:_TOP_CAUSES]},
+        "paused": paused,
+    }
+
+
+def paused_line(previous, *, at, reason) -> dict:
+    """One pass-log line for a paused pass, carrying the last numbers. Pure.
+
+    A paused pass gates nothing, so it carries the previous line's
+    numbers forward with its pause reason, and zeros with no previous
+    line: the verdict judges the carried pressure, and a fleet paused
+    while idle never pressures. The operator sees the carry in the
+    doctor detail, which always names the pause.
+    """
+    carried = dict(previous) if isinstance(previous, dict) else {}
+    line = summarize([], started=0, live=0, cap=None)
+    for name in ("seen", "startable", "started", "live", "cap", "requests_spent", "requests_cap"):
+        if isinstance(carried.get(name), (int, float)) and not isinstance(carried.get(name), bool):
+            line[name] = carried[name]
+    line["at"] = at
+    line["causes"] = {"pause": 1}
+    line["paused"] = reason
+    return line
+
+
+def pressured(record) -> bool:
+    """Whether one pass line shows idle capacity while work waits. Pure."""
+    startable = record.get("startable")
+    live = record.get("live")
+    if (
+        not isinstance(startable, int)
+        or isinstance(startable, bool)
+        or startable <= 0
+        or not isinstance(live, int)
+        or isinstance(live, bool)
+    ):
+        return False
+    cap = record.get("cap")
+    if cap is None:
+        ceiling = startable
+    elif isinstance(cap, bool) or not isinstance(cap, (int, float)) or cap < 0:
+        return False
+    else:
+        ceiling = min(cap, startable)
+    return live < ceiling
+
+
+def dominant_cause(counts) -> str:
+    """The leading cause over summed per-pass cause counts. Pure.
+
+    The largest count wins; ties follow the ticket's cause order, so
+    the verdict is stable no matter which pass named what first. No
+    counts at all reads `no-eligible-work`: the fleet pressures but
+    the loop named no capacity.
+    """
+    best = "no-eligible-work"
+    best_count = 0
+    for cause in CAUSES:
+        count = counts.get(cause, 0)
+        if isinstance(count, int) and not isinstance(count, bool) and count > best_count:
+            best = cause
+            best_count = count
+    return best
+
+
+def verdict(records, *, passes) -> tuple:
+    """`("starved", cause)` or `("idle-ok", None)` over trailing pass lines. Pure.
+
+    Starved while the last `passes` lines all pressure; anything else
+    (too few lines, a quiet pass, a caught-up pass) reads idle-ok, so
+    a ticket-less fleet is never an incident. The cause dominates over
+    the whole window, not just the newest line.
+    """
+    window = list(records)[-passes:] if passes > 0 else []
+    if len(window) < passes or passes <= 0:
+        return ("idle-ok", None)
+    if not all(pressured(line) for line in window):
+        return ("idle-ok", None)
+    totals: dict[str, int] = {}
+    for line in window:
+        causes = line.get("causes")
+        if not isinstance(causes, dict):
+            continue
+        for cause, count in causes.items():
+            if cause in CAUSES and isinstance(count, int) and not isinstance(count, bool):
+                totals[cause] = totals.get(cause, 0) + count
+    return ("starved", dominant_cause(totals))
+
+
+def detail_for(cause, *, startable, live, cap, passes) -> str:
+    """The one starvation sentence the doctor, `why` and notify share. Pure."""
+    words = _CAUSE_WORDS.get(cause, cause)
+    slots = str(cap) if isinstance(cap, (int, float)) and not isinstance(cap, bool) else "uncapped"
+    return (
+        f"fleet starved ({words}): {startable} waiting, "
+        f"{live} live of {slots} slots ({passes} passes)"
+    )
+
+
+def fix_for(cause) -> str:
+    """The one fix line for a starvation cause. Pure."""
+    return _CAUSE_FIX.get(cause, _CAUSE_FIX["no-eligible-work"])
+
+
+def render_notification(kind, *, cause, detail, fix) -> tuple:
+    """The `(text, key)` notification for an episode. Pure.
+
+    The key mirrors the docs/24 dedupe key `(category, ref, state)`; the
+    text carries the detail and the one fix line, so every surface
+    announces the same words.
+    """
+    if kind == "failed-pass":
+        key = ("failed-pass", "loop", "failing")
+        head = "korapy drive: the dispatch loop is failing"
+    else:
+        key = ("starvation", cause or "unknown", "starving")
+        head = "korapy drive: the fleet is starving"
+    return (f"{head}\n{detail}\nfix: {fix}", key)
+
+
+def _checked_number(entry, name, lineno, path):
+    value = entry.get(name)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise StarveError(f"starvation pass log {path} is corrupt (line {lineno})")
+    return value
+
+
+def read_pass_lines(path) -> list:
+    """The validated pass lines, oldest first. Pure reads, file excepted.
+
+    A missing log reads empty (a fleet with no passes yet). A corrupt
+    line raises `StarveError` naming the path and line, so the doctor
+    fails closed with the exact message.
+    """
+    try:
+        with open(path, encoding="utf-8") as handle:
+            raw = handle.read().splitlines()
+    except FileNotFoundError:
+        return []
+    lines = []
+    for lineno, text in enumerate(raw, 1):
+        if not text.strip():
+            continue
+        try:
+            entry = json.loads(text)
+        except ValueError:
+            raise StarveError(f"starvation pass log {path} is corrupt (line {lineno})") from None
+        if not isinstance(entry, dict):
+            raise StarveError(f"starvation pass log {path} is corrupt (line {lineno})") from None
+        for name in ("at", "seen", "startable", "started", "live"):
+            _checked_number(entry, name, lineno, path)
+        cap = entry.get("cap")
+        if cap is not None and (
+            isinstance(cap, bool) or not isinstance(cap, (int, float)) or cap < 0
+        ):
+            raise StarveError(f"starvation pass log {path} is corrupt (line {lineno})")
+        for name in ("requests_spent", "requests_cap"):
+            value = entry.get(name)
+            if value is not None and (
+                isinstance(value, bool) or not isinstance(value, (int, float))
+            ):
+                raise StarveError(f"starvation pass log {path} is corrupt (line {lineno})")
+        causes = entry.get("causes")
+        if not isinstance(causes, dict) or any(
+            cause not in CAUSES
+            or isinstance(count, bool)
+            or not isinstance(count, int)
+            or count < 1
+            for cause, count in causes.items()
+        ):
+            raise StarveError(f"starvation pass log {path} is corrupt (line {lineno})")
+        paused = entry.get("paused")
+        if paused is not None and not isinstance(paused, str):
+            raise StarveError(f"starvation pass log {path} is corrupt (line {lineno})")
+        lines.append(
+            {
+                "at": entry["at"],
+                "seen": entry["seen"],
+                "startable": entry["startable"],
+                "started": entry["started"],
+                "live": entry["live"],
+                "cap": cap,
+                "requests_spent": entry.get("requests_spent"),
+                "requests_cap": entry.get("requests_cap"),
+                "causes": dict(causes),
+                "paused": paused,
+            }
+        )
+    return lines
+
+
+def append_pass_line(path, line) -> None:
+    """Append one pass line, keeping the log bounded. Pure write.
+
+    Only the trailing window feeds the verdict and the doctor reads
+    the episode state, so dropping older lines removes nothing any
+    reader needs.
+    """
+    directory = os.path.dirname(path)
+    if directory:
+        paths.ensure_dir(directory)
+    try:
+        with open(path, encoding="utf-8") as handle:
+            live = [text for text in handle.read().splitlines() if text.strip()]
+    except FileNotFoundError:
+        live = []
+    live.append(json.dumps(line, sort_keys=True))
+    trimmed = live[-PASS_LOG_MAX:]
+    paths.atomic_write_text(path, "".join(text + "\n" for text in trimmed))
+
+
+def _day_string(at) -> str:
+    """The UTC calendar date of `at`, the failure counter's key."""
+    return datetime.datetime.fromtimestamp(at, datetime.timezone.utc).date().isoformat()
+
+
+def load_state(path):
+    """The recorded episode, None when missing or cleared. Pure read.
+
+    Raises `StarveError` with the exact message the doctor reports
+    when the state is unreadable or corrupt.
+    """
+    try:
+        with open(path, encoding="utf-8") as handle:
+            text = handle.read()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise StarveError(f"starvation notify state {path} is unreadable") from None
+    if not text.strip():
+        return None
+    try:
+        state = json.loads(text)
+    except ValueError:
+        raise StarveError(f"starvation notify state {path} is corrupt") from None
+    if not isinstance(state, dict) or state.get("kind") not in ("starvation", "failed-pass"):
+        raise StarveError(f"starvation notify state {path} is corrupt") from None
+    return state
+
+
+def save_state(path, state) -> None:
+    """Record the episode, atomically."""
+    directory = os.path.dirname(path)
+    if directory:
+        paths.ensure_dir(directory)
+    paths.atomic_write_text(path, json.dumps(state, sort_keys=True) + "\n")
+
+
+def clear_state(path) -> None:
+    """Drop the episode: a missing file already reads cleared."""
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+
+
+def update_on_pass(state, *, verdict, cause, at, startable, live, cap, passes, renotify_s) -> tuple:
+    """The `(state, notify)` after one pass line: the episode step. Pure.
+
+    A starved verdict sets (or continues) the starvation episode and
+    notifies once per episode plus once per renotify window; a changed
+    cause starts a new episode. Any other verdict clears the episode:
+    the loop proved itself alive by gating, so recovery is quiet.
+    `notify` is `(text, key)` or None.
+    """
+    if verdict != "starved":
+        return (None, None)
+    detail = detail_for(cause, startable=startable, live=live, cap=cap, passes=passes)
+    fix = fix_for(cause)
+    continued = (
+        isinstance(state, dict)
+        and state.get("kind") == "starvation"
+        and state.get("cause") == cause
+    )
+    if continued:
+        episode = dict(state)
+        episode.update(
+            {"detail": detail, "fix": fix, "startable": startable, "live": live, "cap": cap}
+        )
+    else:
+        episode = {
+            "kind": "starvation",
+            "cause": cause,
+            "detail": detail,
+            "fix": fix,
+            "since": at,
+            "notified_at": None,
+            "startable": startable,
+            "live": live,
+            "cap": cap,
+        }
+    notified_at = episode.get("notified_at")
+    if isinstance(notified_at, (int, float)) and not isinstance(notified_at, bool):
+        if at - notified_at < renotify_s:
+            return (episode, None)
+    episode["notified_at"] = at
+    return (episode, render_notification("starvation", cause=cause, detail=detail, fix=fix))
+
+
+def update_on_failure(state, *, at, exit_code, renotify_s) -> tuple:
+    """The `(state, notify)` after one failed pass: the failure step. Pure.
+
+    Counts today's failures (UTC, like the day counter) and notifies
+    once per episode plus once per renotify window, through the same
+    episode shape the starvation path announces. Re-examining one pass
+    end changes nothing and notifies nothing.
+    """
+    today = _day_string(at)
+    failures = []
+    if isinstance(state, dict) and state.get("kind") == "failed-pass":
+        for stamp in state.get("failures") or ():
+            if isinstance(stamp, (int, float)) and not isinstance(stamp, bool):
+                if _day_string(stamp) == today:
+                    failures.append(stamp)
+        if at in failures:
+            return (state, None)
+    failures.append(at)
+    count = len(failures)
+    noun = "time" if count == 1 else "times"
+    if exit_code is None:
+        detail = f"drive pass died {count} {noun} today (no pass end)"
+    else:
+        detail = f"drive pass failed {count} {noun} today (last exit {exit_code})"
+    continued = isinstance(state, dict) and state.get("kind") == "failed-pass"
+    episode = {
+        "kind": "failed-pass",
+        "cause": "failed-pass",
+        "detail": detail,
+        "fix": _FAILED_PASS_FIX,
+        "since": failures[0],
+        "notified_at": state.get("notified_at") if continued and isinstance(state, dict) else None,
+        "failures": failures,
+        "exit": exit_code,
+    }
+    notified_at = episode["notified_at"]
+    if isinstance(notified_at, (int, float)) and not isinstance(notified_at, bool):
+        if at - notified_at < renotify_s:
+            return (episode, None)
+    episode["notified_at"] = at
+    return (
+        episode,
+        render_notification(
+            "failed-pass", cause="failed-pass", detail=detail, fix=_FAILED_PASS_FIX
+        ),
+    )
+
+
+def last_pass_outcome(journal_path):
+    """The `(end, dangling_start)` the failure hook judges. Lenient reads.
+
+    `end` is the last `pass_end` entry (`{"at", "exit"}`) or None;
+    `dangling_start` is a `pass_start` newer than it, or None. Blank
+    and corrupt lines are skipped like the area report reads the same
+    journal. A missing journal raises, so the hook fails loud instead
+    of staying quiet about a loop that never recorded a pass.
+    """
+    with open(journal_path, encoding="utf-8") as handle:
+        raw = handle.read().splitlines()
+    end = None
+    dangling = None
+    for text in raw:
+        if not text.strip():
+            continue
+        try:
+            entry = json.loads(text)
+        except ValueError:
+            continue
+        if not isinstance(entry, dict):
+            continue
+        at = entry.get("at")
+        if isinstance(at, bool) or not isinstance(at, (int, float)):
+            continue
+        event = entry.get("event")
+        if event == "pass_end":
+            code = entry.get("exit")
+            if isinstance(code, bool) or not isinstance(code, int):
+                continue
+            end = {"at": float(at), "exit": code}
+            dangling = None
+        elif event == "pass_start":
+            if end is None or float(at) > end["at"]:
+                dangling = float(at)
+    return (end, dangling)
