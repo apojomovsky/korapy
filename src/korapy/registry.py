@@ -61,7 +61,9 @@ settings.register(
     "registry.count_toward_cap", bool, True, "live registered ticket workers take cap slots"
 )
 
-_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
+#: Plain repository and project names: the shared `paths.REPO_NAME`
+#: grammar, never a second literal.
+_NAME = paths.REPO_NAME
 
 
 class RegistryError(ValueError):

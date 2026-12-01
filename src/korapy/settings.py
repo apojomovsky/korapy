@@ -832,8 +832,9 @@ def toml_scalar(value):
     Booleans render as `true`/`false`, integers plain, strings as basic
     strings with their escapes rendered. Anything else is a `TypeError`:
     only scalars ride along here, never a table or list. The one
-    writer behind `init`'s entry rendering and `profiles`' selection
-    rendering, so the two can never disagree on an escape.
+    writer behind `init`'s entry rendering, `profiles`' selection
+    rendering and `projects`' registration rendering, so the three
+    can never disagree on an escape.
     """
     if isinstance(value, bool):
         return "true" if value else "false"

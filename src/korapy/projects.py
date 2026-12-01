@@ -8,7 +8,6 @@ tickets. Launch admission reads the registry, so one project's agents
 count against the host total no matter which project starts them.
 """
 
-import json
 import math
 import os
 import re
@@ -20,7 +19,9 @@ from korapy import admission, eligibility, paths, settings
 #: The registry directory, inside the korapy config dir.
 PROJECTS_DIR = "projects.d"
 
-_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
+#: Plain project and repository names: the shared `paths.REPO_NAME`
+#: grammar, never a second literal.
+_NAME = paths.REPO_NAME
 
 
 class ProjectsError(ValueError):
@@ -306,11 +307,6 @@ def parse_share(text: str, where: str) -> int | float:
     return number
 
 
-def _toml_text(value: str) -> str:
-    """A TOML string on one line, quoted the way `init` writes them."""
-    return json.dumps(value)
-
-
 def _registration_text(project: Project) -> str:
     """The canonical text of one registration file.
 
@@ -322,15 +318,15 @@ def _registration_text(project: Project) -> str:
     round-trip; settings always do.
     """
     lines = [
-        f"name = {_toml_text(project.name)}",
-        f"unit_prefix = {_toml_text(project.unit_prefix)}",
-        f"root = {_toml_text(project.root)}",
+        f"name = {settings.toml_scalar(project.name)}",
+        f"unit_prefix = {settings.toml_scalar(project.unit_prefix)}",
+        f"root = {settings.toml_scalar(project.root)}",
         f"floor = {project.floor}",
     ]
     if project.ceiling is not None:
         lines.append(f"ceiling = {project.ceiling}")
     if project.eligibility is not None:
-        lines.append(f"eligibility = {_toml_text(project.eligibility)}")
+        lines.append(f"eligibility = {settings.toml_scalar(project.eligibility)}")
     table = project.resources or {}
     if table:
         lines.append("")
