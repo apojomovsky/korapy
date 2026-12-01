@@ -1,7 +1,6 @@
 # 19: one place for every GitHub call
 
-Status: design, awaiting maintainer approval. No code ships with
-this doc. It decides how every `gh` call on the host goes through
+Status: partly built (retry and the paced verbs ship as `github/retry.py` and `githubcli.py`; the read-cache ticket 3 remains). It decides how every `gh` call on the host goes through
 one paced, retrying, cached path, so coordinator scripts and ship
 pipelines stop bypassing the bucket the agents already share.
 Implementation waits for approval and follows the tickets in

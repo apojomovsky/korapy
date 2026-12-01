@@ -1,6 +1,6 @@
 # 08: the hub, multi-host claims and the aggregated dashboard
 
-Status: design, awaiting maintainer approval. No code ships with this doc.
+Status: built (H1-H6 ship as `hub.py` and `drivehub.py`; H7 is the takeoff ritual).
 
 This doc replaces the peer-to-peer plan in `00-design.md`, section 4.
 The maintainer decided in session: a hub, hosted on a host the
