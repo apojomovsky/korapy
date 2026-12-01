@@ -215,17 +215,36 @@ def parse_blocked_by(text):
     return refs
 
 
+def _paced_rest(run, pacer):
+    """One REST runner over the raw seam: paced, logged, retried.
+
+    The board reader's per-item issue reads pace through the shared
+    bucket with the reset-wait retry and log one redacted line each,
+    exactly like label mode's tracker wiring (which calls the same
+    ``paced_run_with_reset_wait``). ``pacer`` is this reader's bucket;
+    None reads the shared one, the way the GraphQL path already does.
+    """
+
+    def rest(args, **kwargs):
+        return gh.paced_run_with_reset_wait(args, run=run, pacer=pacer, **kwargs)
+
+    return rest
+
+
 class BoardReader:
     """Board items as ``TrackerItem`` readings, through the injected seam."""
 
     def __init__(self, board, run, pacer=None):
         """``board`` is the resolved ``[board]`` table; ``run(args)``
         returns stdout and raises when ``gh`` fails; ``pacer`` meters the
-        shared bucket and defaults to the real one."""
+        shared bucket and defaults to the real one. The REST adapter's
+        per-item reads pace through the same bucket (never the raw
+        seam), so they cost pacing, the pass budget, and a call-log
+        line like every other loop read."""
         self._board = board
         self._run = run
         self._pacer = pacer
-        self._issues = GithubTracker(run)
+        self._issues = GithubTracker(_paced_rest(run, pacer))
 
     def seed_forks(self, known):
         """Prime the REST adapter's fork cache from the stored flags.

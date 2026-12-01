@@ -5,7 +5,8 @@ trackers through this module, so no other module decides the variant.
 The factory reads the validated ``[repo.board]`` data off the resolved
 settings and never re-reads the file. Production runs are wired here
 too: paced REST for label mode, the raw ``gh`` runner for board mode
-(the board reader paces its own GraphQL through the shared bucket).
+(the board reader paces its own GraphQL and per-item REST through the
+shared bucket).
 """
 
 import functools
@@ -489,8 +490,9 @@ def build_tracker(
     and ``status_limit`` the resolved ``board.status_per_pass`` (None
     leaves the board step's Status sync off). A missing ``run`` wires
     the production runners (paced REST for label mode, the raw runner
-    for board mode); tests pass a fake. Unknown variants and board mode
-    without a board table are refused, never run as label mode.
+    for board mode, whose reader paces its own per-item REST); tests
+    pass a fake. Unknown variants and board mode without a board table
+    are refused, never run as label mode.
     """
     if variant == "labels":
         return GithubTracker(paced_run_with_reset_wait if run is None else run)
@@ -568,11 +570,11 @@ def _selected_run(variant, resolved, *, etags=None, carried=None, rest_budget=No
     costs one token subprocess and one keep-alive set. Without one this
     builds one transport, shared when the caller threads it through
     every entry. Labels mode wraps the transport in the paced runner;
-    board mode passes it raw, the way the raw `gh` runner is passed
-    today (the board reader paces each call at its own site). `etags`
-    is ignored when `carried` is given. `rest_budget` (None counts
-    nothing) wraps the entry's runner, so the pass's REST spend lands
-    on one budget no matter the mode. `caller` is the call-log tag the
+    board mode passes it raw (the board reader paces its own GraphQL
+    and per-item REST at its own site). `etags` is ignored when
+    `carried` is given. `rest_budget` (None counts nothing) wraps the
+    entry's runner, so the pass's REST spend lands on one budget no
+    matter the mode or transport. `caller` is the call-log tag the
     paced labels runner logs (board mode tags `board` at its own
     sites). The import stays local: this
     module loads under `settings`, so a top-level transport import
@@ -581,7 +583,15 @@ def _selected_run(variant, resolved, *, etags=None, carried=None, rest_budget=No
     from korapy.github import transport as ghtransport
 
     if not ghtransport.http_selected(resolved):
-        return None
+        if rest_budget is None or variant != "board":
+            return None
+        # The raw `gh` runner counts nothing, so the pass budget would
+        # never spend: count the board reader's REST (its per-item reads
+        # included) against it, the way the transport path counts every
+        # call through the wrapped runner. GraphQL stays uncounted, the
+        # way the wrapper skips it. Label mode keeps its own paced
+        # runner, unchanged.
+        return rest_budget.wrap(gh.run)
     if carried is None:
         carried = ghtransport.HttpTransport(etags=etags)
     if rest_budget is not None:
@@ -646,25 +656,16 @@ def production_tracker(*, run=None) -> iface.Tracker:
     return GithubTracker(_agent_run if run is None else run)
 
 
-def _github_rate_limit_run(args, **kwargs):
-    """The `rate-limit` verb read over the production runner, on the loop class.
-
-    The call log tag is `github`, apart from the loop reads' `drive`,
-    so `gh-calls` attributes the verb's read on its own. The bucket
-    class stays loop: a bare reading never spends the reserve.
-    """
-    return paced_run_with_reset_wait(args, caller="github", **kwargs)
-
-
 def production_rate_limit(*, run=None) -> dict:
     """The live `rate_limit` reading as plain data, for the `rate-limit` verb.
 
-    One REST read through the shared paced runner. Tests pass a fake
-    reader to the verb instead.
+    One REST read on the agent class through the shared paced runner,
+    spending the reserve like the other `korapy github` verbs. Tests
+    pass a fake reader to the verb instead.
     """
     from korapy.github.retry import read_rate_limit
 
-    return read_rate_limit(_github_rate_limit_run if run is None else run)
+    return read_rate_limit(_agent_run if run is None else run)
 
 
 def production_trackers(

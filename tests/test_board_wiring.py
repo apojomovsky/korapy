@@ -580,6 +580,56 @@ class ProductionTrackersTest(WiringCase):
         self.assertEqual(sorted(item.labels), ["priority:high", "ready"])
         self.assertEqual(seen.get("caller"), "drive")
 
+    def test_rest_budget_stops_board_per_item_reads(self):
+        """A spent pass budget stops the board poll's per-item REST reads.
+
+        The poll fails with a ``TrackerError`` naming the cap (the way
+        any other outage reads) instead of reading past it, so the sync
+        step reports it and carries the rest to the next pass. Fakes
+        only: the ``gh`` runner is a scripted double, so no subprocess
+        runs.
+        """
+        from typing import cast
+
+        from korapy import tracker as iface
+        from korapy.github import gh
+        from korapy.github import transport as ghtransport
+        from tests.test_board_reader import item_node, items_payload
+
+        budget = trackers.RestBudget(1)
+        run = BoardFakeRun()
+        run.script("BoardSchemaByNumber", [schema_payload(*full_schema_fields())])
+        changed = "2026-10-28T13:00:00Z"
+        run.script(
+            "BoardItems",
+            [
+                items_payload(
+                    [
+                        item_node(1, repo=DEMO, updated=changed, issue_updated=changed),
+                        item_node(2, repo=DEMO, updated=changed, issue_updated=changed),
+                    ],
+                    end=None,
+                    more=False,
+                )
+            ],
+        )
+        rest_issue(run, 1, repo=DEMO, title="First", updated_at=changed)
+        rest_issue(run, 2, repo=DEMO, title="Second", updated_at=changed)
+        with mock.patch.object(ghtransport, "http_selected", return_value=False):
+            with mock.patch.object(gh, "run", run):
+                with mock.patch.object(gh, "_pacer", return_value=FakePacer()):
+                    mapping, problem = trackers.production_trackers(
+                        self.root, ["demo"], git=self.git, rest_budget=budget
+                    )
+                    self.assertIsNone(problem)
+                    tracker = cast(trackers.BoardBackedTracker, mapping["demo"].tracker)
+                    with self.assertRaises(iface.TrackerError) as caught:
+                        tracker.poll(tracker.board_schema(), max_pages=10, stored={})
+        self.assertIn("rest budget spent (cap 1", str(caught.exception))
+        self.assertEqual(budget.spent, 1)
+        rest = [args for args, _ in run.calls if args[1] != "graphql"]
+        self.assertEqual(rest, [["api", f"repos/{DEMO}/issues/1"]])
+
 
 class DoctorFetchTest(unittest.TestCase):
     def test_production_fetch_uses_the_factory(self):

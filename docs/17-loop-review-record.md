@@ -238,8 +238,10 @@ resume success plus a record written by the fake reviewer
 clears the skip; resume refusal keeps the skip and the log
 line; an unwritable mark keeps the skip with no resume and
 no failed pass; a tip that moves after the resume just
-proceeds with the mark spent and a fresh-review line. A
-fake `run` behind `push.remote_head`
+proceeds with the mark spent and a fresh-review line, under
+a fake `run` behind `push.remote_head` that answers the
+pinned tip (A) through the resume and a new tip (B) after
+it. A fake `run` behind `push.remote_head`
 where the remote tip (B) differs from the plan-time pin (A),
 or cannot be read at all, requests no resume and keeps the
 skip. A production-shaped case proves the resume fires: the
