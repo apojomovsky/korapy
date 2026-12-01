@@ -71,8 +71,8 @@ def _meminfo_kb(text):
     """`(total_kb, available_kb)` from meminfo text, or None when missing.
 
     The one parser for the host memory facts: the pressure percent here
-    and the resources absolutes both divide from this reading, so the
-    saturation line and the dashboard gauge can never disagree on garbage.
+    and the resources absolutes both divide from this reading, so valid
+    and ordinary-garbage inputs cannot disagree.
     """
     fields = _meminfo_fields(text)
     total = _mem_total_kb(fields)
