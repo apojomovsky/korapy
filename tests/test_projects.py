@@ -1178,6 +1178,74 @@ class ProjectsShareVerbTest(HostCase):
         self.assertNotIn("configured=", out)
 
 
+class ProjectModesTest(unittest.TestCase):
+    """Per-project tracker mode for the Tickets swim lanes.
+
+    The mode is the resolved `tracker.variant` across the project's
+    entries: any board entry puts the lane in board mode, all labels
+    reads "labels", and no readable entry reads None so the lane
+    shows counts only. Tests inject the per-root read; production
+    resolves through `settings.load`, the one layered resolution.
+    """
+
+    def project(self, name, root):
+        return projects.Project(name=name, unit_prefix=name + "-", root=root)
+
+    def modes(self, entries, registered=None):
+        def variants_of(root):
+            if root == "bad-root":
+                raise settings.SettingsError("bad-root: broken")
+            return list(entries.get(root, []))
+
+        if registered is None:
+            registered = [self.project("proj-a", "root-a")]
+        return projects.project_modes(registered, variants_of=variants_of)
+
+    def test_all_labels_reads_labels(self):
+        self.assertEqual(self.modes({"root-a": ["labels", "labels"]}), {"proj-a": "labels"})
+
+    def test_any_board_entry_reads_board(self):
+        self.assertEqual(self.modes({"root-a": ["labels", "board"]}), {"proj-a": "board"})
+
+    def test_no_entries_reads_none(self):
+        self.assertEqual(self.modes({}), {"proj-a": None})
+
+    def test_broken_project_file_reads_none(self):
+        modes = self.modes({}, registered=[self.project("proj-a", "bad-root")])
+        self.assertEqual(modes, {"proj-a": None})
+
+    def test_unknown_variant_reads_as_unreadable(self):
+        self.assertEqual(self.modes({"root-a": ["banana"]}), {"proj-a": None})
+
+    def test_modes_cover_every_registered_project(self):
+        modes = self.modes(
+            {"root-a": ["labels"], "root-b": ["board"]},
+            registered=[
+                self.project("proj-a", "root-a"),
+                self.project("proj-b", "root-b"),
+            ],
+        )
+        self.assertEqual(modes, {"proj-a": "labels", "proj-b": "board"})
+
+    def test_entry_variants_skip_an_unreadable_entry(self):
+        with (
+            mock.patch.object(settings, "repo_names", return_value=["a", "b"]),
+            mock.patch.object(
+                settings,
+                "load",
+                side_effect=[
+                    {"tracker.variant": "labels"},
+                    settings.SettingsError("bad entry"),
+                ],
+            ),
+        ):
+            self.assertEqual(projects._project_variants("root"), ["labels"])
+
+    def test_entry_variants_empty_without_entries(self):
+        with mock.patch.object(settings, "repo_names", return_value=[]):
+            self.assertEqual(projects._project_variants("root"), [])
+
+
 class TomlQuotingAgreementTest(unittest.TestCase):
     """Registration strings quote the way `settings.toml_scalar` writes them.
 
