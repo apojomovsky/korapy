@@ -554,7 +554,7 @@ def save_selections(selections: Selections, path: str | None = None) -> str:
     Returns the path written.
     """
     target = path or selections_path()
-    os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
+    paths.ensure_dir(os.path.dirname(target) or ".")
     paths.atomic_write_text(target, _render(selections))
     return target
 
@@ -1024,7 +1024,7 @@ def record_profile(
         },
         target,
     )
-    os.makedirs(session_dir, exist_ok=True)
+    paths.ensure_dir(session_dir)
     paths.atomic_write_text(
         target,
         json.dumps(

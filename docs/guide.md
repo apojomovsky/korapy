@@ -74,7 +74,7 @@ What you should see is one row per check, `ok`, `warn` (`!`) or `fail`
 ✓ deps: 10 required programs present
 ✓ accounts: the accounts file is usable
 ✓ settings: the host config and korapy.toml resolve
-✓ state-dir: the state and config dirs are writable
+✓ state-dir: the state and config dirs are writable and owner-only
 ✓ linger: linger is on for LOGIN
 ✓ user-manager: the user manager answers (0 units)
 ✓ drive-timer: the user timer korapy-drive.timer is enabled
@@ -482,6 +482,19 @@ keeping the epoch, and logs the reason:
 ```sh
 korapy hub release REPO N --reason TEXT
 ```
+
+In hub mode also install the heartbeat timer next to the drive
+timer, so held claims renew between passes:
+
+```sh
+korapy hub install-timer
+```
+
+That writes the `korapy-hub-heartbeat` user units, reloads the
+manager and enables the timer, which posts a `hub heartbeat
+--once` beat every `hub.heartbeat_s`. The gap is baked at install
+time, so a new gap needs a reinstall. A refused configuration
+exits 4 at once; a down hub retries every beat until it is back.
 
 Workers and reviewers ride the same loop in different roles
 (`worker`, `reviewer`, `triage`, `research`). Resume and fix rounds for

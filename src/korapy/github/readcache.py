@@ -189,7 +189,7 @@ def _write_entry(path, payload, ttl_s, now):
     try:
         parent = os.path.dirname(path)
         if parent:
-            os.makedirs(parent, exist_ok=True)
+            paths.ensure_dir(parent)
         paths.atomic_write_text(
             path,
             json.dumps({"fetched_at": now, "ttl_s": ttl_s, "payload": payload}, sort_keys=True),

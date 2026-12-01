@@ -205,7 +205,7 @@ class FullDocument(unittest.TestCase):
         self.assertEqual(
             doc,
             {
-                "schema_version": 6,
+                "schema_version": 7,
                 "fleet_header": {
                     "host": HOST,
                     "now": T0,
@@ -307,6 +307,27 @@ class FullDocument(unittest.TestCase):
                 },
                 "drive": {"error": "drive section not collected"},
                 "tickets": [],
+                "needs_you": {
+                    "items": [
+                        {
+                            "kind": "agent-lost",
+                            "project": "proj-a",
+                            "ref": "repo-b#2",
+                            "title": "working",
+                            "why": "The process is gone and no exit was recorded.",
+                            "do": "Resume it, or release the claim.",
+                            "since": T0 - 700,
+                            "link": "#/a/a2",
+                        }
+                    ],
+                    "verdict": {
+                        "needs_you": 1,
+                        "running": 1,
+                        "waiting": 0,
+                        "held": 0,
+                        "sentence": "1 thing needs you (1 running, 0 waiting, 0 held).",
+                    },
+                },
                 "attention": {
                     "state": "unknown",
                     "needs_decision": "unknown",
@@ -314,6 +335,7 @@ class FullDocument(unittest.TestCase):
                     "research": "unknown",
                     "coordinator_handled": "unknown",
                     "doctor_failing": "unknown",
+                    "held_attention": "unknown",
                     "items": "unknown",
                 },
                 "plan": {
@@ -399,6 +421,7 @@ class FullDocument(unittest.TestCase):
                 "disk",
                 "drive",
                 "tickets",
+                "needs_you",
                 "attention",
                 "plan",
                 "github",
@@ -458,7 +481,7 @@ class FullDocument(unittest.TestCase):
             resources_view=made,
             drive_view={"last_exit": 0},
         )
-        self.assertEqual(doc["schema_version"], 6)
+        self.assertEqual(doc["schema_version"], 7)
         self.assertEqual(
             doc["resources"]["pressure"],
             {
@@ -1407,13 +1430,14 @@ class CliExits(unittest.TestCase):
                 "disk",
                 "drive",
                 "tickets",
+                "needs_you",
                 "attention",
                 "plan",
                 "github",
                 "holds",
             ],
         )
-        self.assertEqual(doc["schema_version"], 6)
+        self.assertEqual(doc["schema_version"], 7)
         self.assertEqual(len(doc["agents"]), 1)
         self.assertEqual(doc["drive"], {"last_exit": 0})
         self.assertEqual(doc["resources"]["schema_version"], 1)

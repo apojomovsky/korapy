@@ -1396,6 +1396,26 @@ class HoldLabelWiringTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(seen["projects_fn"](), [])
 
+    def test_a_plan_refuses_a_shared_hold_label_disagreement(self):
+        problem = (
+            'tracker repo "acme/app" uses different board.hold_label values '
+            'in projects "blue" ("paused") and "green" ("hold"): '
+            "make board.hold_label agree"
+        )
+        with mock.patch.object(drive, "shared_hold_label_problem", return_value=problem):
+            code, _, _, _, _, _ = self.passing_cmd(plan=True)
+        self.assertEqual(code, drive.USAGE)
+
+    def test_a_claiming_pass_refuses_a_shared_hold_label_disagreement(self):
+        problem = (
+            'tracker repo "acme/app" uses different board.hold_label values '
+            'in projects "blue" ("paused") and "green" ("hold"): '
+            "make board.hold_label agree"
+        )
+        with mock.patch.object(drive, "shared_hold_label_problem", return_value=problem):
+            code, _, _, _, _, _ = self.passing_cmd(plan=False)
+        self.assertEqual(code, drive.USAGE)
+
 
 class ClaimingPassResolvesOnceTest(unittest.TestCase):
     """The claiming pass resolves short-to-tracker once per root and shares it.

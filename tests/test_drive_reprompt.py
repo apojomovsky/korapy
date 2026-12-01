@@ -354,6 +354,22 @@ class RepromptStepTest(unittest.TestCase):
         self.assertEqual(resume.calls, [])
         self.assertEqual(outcomes, {(REPO, NUMBER): "refused: the author is the reviewer itself"})
 
+    def test_a_padded_reviewer_id_still_refuses_a_self_review(self):
+        leaf = make_leaf(self.root, prompt=reviewer_prompt(worker=REVIEWER))
+        planned = drive._reprompt_one(
+            REPO,
+            NUMBER,
+            "  " + REVIEWER + " ",
+            title="fix: thing",
+            tgt=make_tgt(self.root),
+            mark=os.path.join(leaf, drive.REPROMPT_MARK),
+            run=FakeRemote([SHA_A]),
+        )
+        self.assertEqual(
+            planned,
+            ("refused: the author is the reviewer itself", "the author is the reviewer itself"),
+        )
+
     def test_an_unparseable_generation_requests_no_resume(self):
         make_leaf(self.root, prompt=reviewer_prompt())
         resume = FakeResume()
@@ -583,11 +599,11 @@ class MarkPlacementTest(unittest.TestCase):
             root = os.path.realpath(tmp)
             leaf = make_leaf(root, prompt=reviewer_prompt())
             ticket = os.path.join(root, f"{REPO}-{NUMBER}")
-            before = paths.ticket_sessions(REPO, NUMBER, root=root)
+            before = prompts.ticket_sessions(REPO, NUMBER, root=root)
             with open(os.path.join(leaf, ".reprompted"), "w", encoding="utf-8") as handle:
                 handle.write("")
-            self.assertFalse(paths._legacy_session(ticket))
-            self.assertEqual(paths.ticket_sessions(REPO, NUMBER, root=root), before)
+            self.assertFalse(prompts._legacy_session(ticket))
+            self.assertEqual(prompts.ticket_sessions(REPO, NUMBER, root=root), before)
             self.assertIsNone(reviewrecord.latest_record(REPO, NUMBER, root))
 
     def test_a_direct_child_file_would_read_as_a_legacy_session(self):
@@ -597,7 +613,7 @@ class MarkPlacementTest(unittest.TestCase):
             os.makedirs(ticket, exist_ok=True)
             with open(os.path.join(ticket, ".reprompted"), "w", encoding="utf-8") as handle:
                 handle.write("")
-            self.assertTrue(paths._legacy_session(ticket))
+            self.assertTrue(prompts._legacy_session(ticket))
 
 
 class WriteRaceTest(unittest.TestCase):

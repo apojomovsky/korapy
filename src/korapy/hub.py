@@ -224,17 +224,17 @@ def open_db(path: str | None = None) -> sqlite3.Connection:
     parent = os.path.dirname(target)
     if parent:
         try:
-            os.makedirs(parent, exist_ok=True)
+            paths.ensure_dir(parent)
         except OSError as err:
             raise HubError(f"cannot create hub state dir {parent}: {err}") from None
     try:
-        fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, paths.FILE_MODE)
     except FileExistsError:
         pass
     else:
         os.close(fd)
     try:
-        os.chmod(target, 0o600)
+        os.chmod(target, paths.FILE_MODE)
     except OSError as err:
         raise HubError(f"cannot secure hub store {target}: {err}") from None
     try:
@@ -656,11 +656,11 @@ def backup_hub(source: str, dest: str) -> str:
     parent = os.path.dirname(dest)
     if parent:
         try:
-            os.makedirs(parent, exist_ok=True)
+            paths.ensure_dir(parent)
         except OSError as err:
             raise HubError(f"cannot create backup dir {parent}: {err}") from None
     try:
-        fd = os.open(dest, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        fd = os.open(dest, os.O_CREAT | os.O_EXCL | os.O_WRONLY, paths.FILE_MODE)
     except FileExistsError:
         raise HubError(f"backup destination {dest} exists: remove it first") from None
     except OSError as err:
@@ -679,7 +679,7 @@ def backup_hub(source: str, dest: str) -> str:
             except sqlite3.Error as err:
                 raise HubError(f"cannot write backup {dest}: {err}") from None
             try:
-                os.chmod(dest, 0o600)
+                os.chmod(dest, paths.FILE_MODE)
             except OSError as err:
                 raise HubError(f"cannot secure backup {dest}: {err}") from None
             try:

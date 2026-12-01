@@ -15,7 +15,17 @@ import tempfile
 import unittest
 from unittest import mock
 
-from korapy import accounts, admission, board, drive, eligibility, policies, projects, registry
+from korapy import (
+    accounts,
+    admission,
+    board,
+    drive,
+    eligibility,
+    ordering,
+    policies,
+    projects,
+    registry,
+)
 from korapy import tracker as iface
 from korapy.eligibility import LinkedPull, StartRequest, TicketRow
 from korapy.github import tracker as ghtracker
@@ -113,7 +123,8 @@ class PriorityRankTest(unittest.TestCase):
 
     def test_drive_keeps_no_second_formula(self):
         self.assertFalse(hasattr(drive, "priority_rank"))
-        self.assertIn("iface.priority_rank", inspect.getsource(drive._section3_key))
+        self.assertFalse(hasattr(ordering, "priority_rank"))
+        self.assertIn("tracker.priority_rank", inspect.getsource(ordering._section3_key))
 
 
 class RouteKindTest(unittest.TestCase):

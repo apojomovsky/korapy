@@ -233,11 +233,11 @@ def _open_lock(path: str) -> int:
     parent = os.path.dirname(path)
     if parent:
         try:
-            os.makedirs(parent, exist_ok=True)
+            paths.ensure_dir(parent)
         except OSError as err:
             raise MergeError(f"cannot set up the merge lock: {err}") from None
     try:
-        return os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+        return os.open(path, os.O_CREAT | os.O_RDWR, paths.FILE_MODE)
     except OSError as err:
         raise MergeError(f"cannot open the merge lock {path}: {err}") from None
 

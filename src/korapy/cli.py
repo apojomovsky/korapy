@@ -41,6 +41,7 @@ from korapy import (
     syncli,
     takeoffcli,
     units,
+    why,
 )
 from korapy.github import ghcli
 
@@ -91,7 +92,7 @@ def cmd_paths(args: argparse.Namespace) -> int:
     if args.mkdir:
         for path in resolved.values():
             try:
-                os.makedirs(path, exist_ok=True)
+                paths.ensure_dir(path)
             except OSError as err:
                 print(f"korapy: cannot create {path}: {err.strerror}", file=sys.stderr)
                 return USAGE
@@ -369,6 +370,7 @@ def build_parser() -> argparse.ArgumentParser:
     leakcli.add_parser(sub)
     takeoffcli.add_parser(sub)
     mirrorcli.add_parser(sub)
+    why.add_parser(sub, why.production_seams())
     new.add_parser(sub)
     profilecli.add_parser(sub, profilecli.production_seams())
     promptscli.add_parser(sub)
@@ -378,6 +380,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    try:
+        os.umask(0o077)
+    except OSError as err:
+        print(f"korapy: cannot set a private umask: {err}", file=sys.stderr)
+        return USAGE
     parser = build_parser()
     try:
         args = parser.parse_args(argv)

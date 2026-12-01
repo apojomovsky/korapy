@@ -179,7 +179,7 @@ def write_config(session_dir, config):
     rest = dict(config or {})
     if "auto_approve" in rest:
         options["auto_approve"] = rest.pop("auto_approve")
-    os.makedirs(session_dir, exist_ok=True)
+    paths.ensure_dir(session_dir)
     paths.atomic_write_text(os.path.join(session_dir, CONFIG_NAME), overlay_text(rest))
     target = os.path.join(session_dir, OPTIONS_NAME)
     if options:

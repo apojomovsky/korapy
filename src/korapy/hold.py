@@ -30,12 +30,99 @@ from korapy import tracker
 #: this name.
 HOLD_LABEL = tracker.HOLD_LABEL
 
+#: Seconds a held ticket may sit unchanged before the attention rows name
+#: it. The store records no hold start, so idle `tracker_updated_at`
+#: stands in for held time (see `attention`).
+DEFAULT_HOLD_MAX_AGE_S = 14 * 86400
+
 settings.register("board.hold_label", str, HOLD_LABEL, "label that holds a ticket for a human")
+settings.register(
+    "board.hold_max_age_s",
+    int,
+    DEFAULT_HOLD_MAX_AGE_S,
+    "seconds a held ticket may sit unchanged before the attention rows name it",
+)
 
 
 def labels_held(labels, hold_label=HOLD_LABEL):
     """Whether a label collection carries the hold. Pure."""
     return any(name == hold_label for name in labels or ())
+
+
+def window_or_default(max_age_s):
+    """The hold window in seconds, or the default when unreadable. Pure.
+
+    The one normalization every attention layer shares: the snapshot
+    collector, the dashboard derivation and `attention` below all read
+    the same window for one setting value, so a misconfigured window
+    names long-held tickets past the default instead of reading quiet
+    in one layer and unknown in another.
+    """
+    if isinstance(max_age_s, bool) or not isinstance(max_age_s, (int, float)):
+        return DEFAULT_HOLD_MAX_AGE_S
+    return max_age_s
+
+
+def attention(items, *, hold_label=HOLD_LABEL, max_age_s=DEFAULT_HOLD_MAX_AGE_S, now=None):
+    """Open held rows needing attention: high-priority held, and long-held. Pure.
+
+    `items` are plain dicts with `repo`, `number`, `labels`, `priority`,
+    `extra` and `tracker_updated_at`; malformed rows are skipped. The
+    priority read is the effective one: the board rank in `extra` wins
+    over the label-derived `priority` column through the one decider in
+    `board`, so a board-rank-only high ticket flags like a labeled one.
+    A held row carrying priority `"high"` or above flags at once; any
+    other held row flags when its `tracker_updated_at` is older than
+    `max_age_s` (the store records no hold start, so idle time stands
+    in for held time), and an unreadable timestamp never flags. A row
+    both high and old reads `"priority high"`. Returns `{"ref",
+    "reason"}` dicts sorted by ref. An unreadable `max_age_s` reads as
+    the default window (see `window_or_default`); without `now` only
+    the high-priority rows flag.
+    """
+    from korapy import board, tracker
+
+    max_age_s = window_or_default(max_age_s)
+    bar = tracker.PRIORITIES.index("high")
+    clock = None
+    if isinstance(now, (int, float)) and not isinstance(now, bool):
+        clock = now
+    found = []
+    for item in items or ():
+        if not isinstance(item, dict):
+            continue
+        repo = item.get("repo")
+        number = item.get("number")
+        labels = item.get("labels")
+        if (
+            not isinstance(repo, str)
+            or not repo
+            or isinstance(number, bool)
+            or not isinstance(number, int)
+            or not isinstance(labels, list)
+            or not all(isinstance(name, str) for name in labels)
+        ):
+            continue
+        if not labels_held(labels, hold_label):
+            continue
+        label_priority = item.get("priority")
+        if not isinstance(label_priority, str):
+            label_priority = ""
+        priority = board.effective_priority(label_priority, item.get("extra"))
+        if priority in tracker.PRIORITIES and tracker.PRIORITIES.index(priority) <= bar:
+            found.append({"ref": f"{repo}#{number}", "reason": f"priority {priority}"})
+            continue
+        updated = item.get("tracker_updated_at")
+        if (
+            clock is not None
+            and isinstance(updated, (int, float))
+            and not isinstance(updated, bool)
+            and clock - updated > max_age_s
+        ):
+            days = int((clock - updated) // 86400)
+            found.append({"ref": f"{repo}#{number}", "reason": f"held {days} days"})
+    found.sort(key=lambda row: row["ref"])
+    return found
 
 
 def reason(read_labels, ref, linked=(), *, hold_label=HOLD_LABEL):

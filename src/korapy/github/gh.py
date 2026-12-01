@@ -482,8 +482,10 @@ class GraphqlPacer:
         return 0.0
 
     def _update(self, change) -> float:
+        from korapy import paths as paths_mod
+
         try:
-            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            paths_mod.ensure_dir(os.path.dirname(self.path))
             with open(self.path + ".lock", "a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 try:

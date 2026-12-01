@@ -21,7 +21,7 @@ the merge-ready verdicts instead of withdrawing it by omission.
 import re
 from collections.abc import Sequence
 
-from korapy import eligibility, hold, tracker
+from korapy import eligibility, tracker
 
 #: Standalone title word that holds a ticket for a human. The match is a
 #: whole word and case sensitive: a title such as "cutover (HOLD for
@@ -33,7 +33,7 @@ _HOLD_TITLE_RE = re.compile(r"\b" + re.escape(HOLD_TITLE_WORD) + r"\b")
 
 
 def _selectable(
-    row: eligibility.TicketRow, *, ready: str = "", hold_label: str = hold.HOLD_LABEL
+    row: eligibility.TicketRow, *, ready: str = "", hold_label: str = tracker.HOLD_LABEL
 ) -> bool:
     """Whether basic returns a start request for this row. Pure.
 
@@ -79,7 +79,7 @@ def _selectable(
         return False
     if tracker.RESEARCHED in labels:
         return False
-    if (hold_label or hold.HOLD_LABEL) in labels:
+    if (hold_label or tracker.HOLD_LABEL) in labels:
         return False
     if any(
         label in (tracker.NEEDS_DECISION, tracker.NEEDS_HARDWARE, tracker.NEEDS_TRIAGE)
@@ -113,7 +113,7 @@ def basic(
     *,
     now: float,
     ready: str = "",
-    hold_label: str = hold.HOLD_LABEL,
+    hold_label: str = tracker.HOLD_LABEL,
 ) -> list[eligibility.StartRequest]:
     """One start request per startable ticket, in row order. Pure.
 
@@ -122,7 +122,7 @@ def basic(
     project's resolved `board.ready` label: empty (the default) selects
     as before, non-empty requires that label on every selected row, so
     only labelled tickets dispatch. `hold_label` carries the resolved
-    `board.hold_label` (defaulting to the shared `hold.HOLD_LABEL`
+    `board.hold_label` (defaulting to the shared `tracker.HOLD_LABEL`
     fact): a row carrying it is never selected. The request weight is
     the shared `tracker.priority_rank`, the same rank the drive loop
     sorts by, so the two orders can never disagree. A research ticket

@@ -425,6 +425,74 @@ def disagreeing_project(tmp, name="blue"):
     )
 
 
+def no_git(*argv, **kwargs):
+    """A git seam that must never spawn: explicit `tracker.repo` needs no origin read."""
+    raise AssertionError("no git spawn for an explicit tracker.repo")
+
+
+def shared_project(tmp, name, hold_label):
+    """A basic-policy project driving one shared tracker repo with its own hold label."""
+    root = os.path.join(tmp, "ops", name)
+    os.makedirs(root, exist_ok=True)
+    with open(os.path.join(root, "korapy.toml"), "w", encoding="utf-8") as handle:
+        handle.write(
+            '[[repo]]\nname = "demo"\ntracker.repo = "acme/app"\n\n[repo.board]\n'
+            f'hold_label = "{hold_label}"\n'
+        )
+    return projects_mod.Project(
+        name=name,
+        unit_prefix=name + "-agent-",
+        root=root,
+        eligibility="korapy.policies:basic",
+    )
+
+
+class SharedHoldLabelTest(unittest.TestCase):
+    """Two projects sharing one tracker repo must agree on `board.hold_label`.
+
+    Goes through production resolution with no injected map: each
+    entry resolves its own label through the REPO layer and the
+    tracker repo through the shared explicit `tracker.repo`, so no
+    git spawns. Matching values pass, clashing values refuse with
+    both projects and both values named, and a single project is
+    unaffected.
+    """
+
+    def test_matching_labels_across_projects_pass(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="korapy-hold-shared-"))
+        blue = shared_project(tmp, "blue", "paused")
+        green = shared_project(tmp, "green", "paused")
+        self.assertIsNone(drive.shared_hold_label_problem([blue, green], no_git))
+
+    def test_clashing_labels_refuse_naming_both_sides(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="korapy-hold-shared-"))
+        blue = shared_project(tmp, "blue", "paused")
+        green = shared_project(tmp, "green", "hold")
+        problem = drive.shared_hold_label_problem([blue, green], no_git)
+        self.assertIsNotNone(problem)
+        assert problem is not None
+        self.assertIn("blue", problem)
+        self.assertIn("green", problem)
+        self.assertIn("acme/app", problem)
+        self.assertIn("paused", problem)
+        self.assertIn("hold", problem)
+
+    def test_a_single_project_is_unaffected(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="korapy-hold-shared-"))
+        blue = shared_project(tmp, "blue", "paused")
+        self.assertIsNone(drive.shared_hold_label_problem([blue], no_git))
+
+    def test_different_tracker_repos_never_clash(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="korapy-hold-shared-"))
+        blue = shared_project(tmp, "blue", "paused")
+        green = shared_project(tmp, "green", "hold")
+        resolved = {
+            blue.root: {"demo": ("acme/app", [])},
+            green.root: {"demo": ("acme/other", [])},
+        }
+        self.assertIsNone(drive.shared_hold_label_problem([blue, green], no_git, resolved=resolved))
+
+
 class DisagreeingHoldEntriesTest(unittest.TestCase):
     """A project whose entries disagree is skipped loudly, end to end.
 

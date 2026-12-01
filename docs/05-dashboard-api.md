@@ -35,7 +35,7 @@ touched by a read (section 6).
 ## 1. What the API serves, and what it does not
 
 The single source of truth is the `korapy snapshot --json` document
-(schema version 6 today): `schema_version`, `fleet_header` (host, now,
+(schema version 7 today): `schema_version`, `fleet_header` (host, now,
 `tz_offset_s` and `now_iso` carrying the machine's local offset,
 live/stale/finished counts), `agents` rows (id, project, repo, number,
 runtime, role, profile, model, title, state, the panel facts `derived`,
@@ -57,7 +57,12 @@ coordinator-handled count from the event queue, `unknown` when the
 queue has no reading, plus `doctor_failing`: the failing rows of the
 last recorded `korapy doctor` run with their fix text, through the
 one record reader in `doctorrecord`; `unknown` when no run has been
-recorded, so the poll never runs a check or a GitHub call) and `plan` (the next starts with their named
+recorded, so the poll never runs a check or a GitHub call, plus
+`held_attention`: one row per open held ticket carrying priority
+`high` or above (the board rank wins over the label when set) and per
+held ticket idle past `board.hold_max_age_s`, from the store's labels
+with no GitHub calls (`unknown` when the holds inputs
+have no reading, empty when nothing qualifies)) and `plan` (the next starts with their named
 waits, identical waits collapsed with a count and the ticket list,
 and the next-pass countdown, `unknown` when the drive journal has no
 reading), `github` (the GitHub request budget: `buckets` with one
@@ -71,7 +76,10 @@ been recorded yet, rendered as "no reading yet") and `holds` (the
 paused/frozen loop with its reason and start, the open tickets wearing
 the hold label with null `by`, `since` and `reason` the store does not
 record, and the claim-held area locks: open-pull holders need a tracker
-read, so the pass-time lock stays wider than this list).
+read, so the pass-time lock stays wider than this list), and
+`needs_you` (one item per thing only the human can resolve, across
+every registered project, plus the `verdict` with the counts and the
+one plain sentence: see below).
 `GET /v1/snapshot` returns that
 document unchanged, built by the same `snapshot.build` with the same
 injected views, so the CLI and the API can never disagree.
@@ -207,6 +215,63 @@ the drift shows instead of silently winning. The section errors
 (degrading the server, like `drive`) when the store cannot be read;
 a missing store file reads as no tickets, and merged tickets older
 than today live only in the log.
+
+### The needs-you section
+
+One item per thing only the human can resolve, across every registered
+project (no `--project` needed: the section reads every project the
+host drives), sorted by kind, then project and ref. Each item carries
+`kind` (one of `decision`, `agent-lost`, `agent-failed`, `stuck`,
+`ci-failed`, `limit-blocked`, `doctor`), `project` (null for doctor
+items, which name no ticket), `ref` (`repo#n`, or the check name for
+doctor items), `title`, `why` (the cause in one sentence), `do` (what
+to do in one sentence), `since` (epoch seconds behind the item, null
+when the cause carries no time: decisions, limit waits and doctor
+rows), and `link` (the hash route that shows the cause: the ticket
+detail `#/t/<repo>/<n>`, the agent pane `#/a/<id>`, or `#/limits` for
+limits and doctor rows).
+
+The kinds, each from local evidence only, never a GitHub call:
+
+- `decision`: an open ticket with an Options block (an `Options:` line
+  followed by numbered options, with a `(recommended)` marker when the
+  author names one) or the needs-decision label. The loop will not
+  start it; only the human's answer moves it.
+- `agent-lost`: a stale registry entry (the process is gone, no exit
+  recorded). The `why` adds that the ticket is still claimed, so
+  nothing else picks it up, when the store holds a claim for it.
+- `agent-failed`: a finished entry whose outcome is an error or a
+  timeout.
+- `stuck`: a ticket row whose time in stage (`since`) passed the
+  per-stage constant in `tickets.STUCK_AFTER_S` (two hours for
+  `in review`, longer elsewhere). Merged rows never stick; a row with
+  no `since` never sticks.
+- `ci-failed`: a `shipping` ticket with recorded failed checks and no
+  live agent on it. The check state is an explicit input to the
+  builder; no host writer records it yet, so the kind stays quiet
+  until one lands.
+- `limit-blocked`: a ticket the last pass skipped with a skip code
+  that names a limit (the daily start cap, the provider allowance
+  gate, or an admission verdict). The project and title join through
+  the tickets rows; a wait for a ticket with no row stays unlisted.
+- `doctor`: one item per `fail` row of the last recorded `korapy
+  doctor` run, through the same reader the attention band uses, with
+  its detail as `why` and its fix text as `do`.
+
+What never becomes an item: a section that failed to build stays in
+its own `{"error"}` body (a broken registry skips the agent kinds, a
+broken drive skips the limit kind); a failed doctor read skips the
+doctor kind instead of listing it; and a failed quota build is not
+reported here at all (quota failures surface in the quota section).
+
+`verdict` carries the counts and one plain sentence for the Home
+screen: `needs_you` (the item count), `running` (live agents),
+`waiting` (limit-blocked items), `held` (held tickets plus one for a
+paused or frozen loop), and `sentence` (for example `2 things need
+you (1 running, 1 waiting, 0 held).`, or `Nothing needs you (...)`
+when the list is empty). The section errors (degrading the server,
+like `tickets`) only when its own inputs are wrong-shaped; missing
+inputs skip their kinds instead.
 
 What is NOT served in v1:
 

@@ -14,7 +14,6 @@ from typing import Any
 from unittest import mock
 
 from korapy import eligibility
-from korapy import hold
 from korapy import policies
 from korapy import tracker
 
@@ -340,7 +339,7 @@ class HoldLabelTest(unittest.TestCase):
     """`basic` holds the resolved hold label, not a hard-coded one.
 
     The drive passes the project's resolved `board.hold_label`; the
-    default is the shared `hold.HOLD_LABEL` fact, never a second
+    default is the shared `tracker.HOLD_LABEL` fact, never a second
     literal. The human-owned labels always hold, whatever the
     configured hold label is.
     """
@@ -366,7 +365,7 @@ class HoldLabelTest(unittest.TestCase):
                 default = (
                     inspect.signature(getattr(policies, name)).parameters["hold_label"].default
                 )
-                self.assertIs(default, hold.HOLD_LABEL)
+                self.assertIs(default, tracker.HOLD_LABEL)
 
     def test_empty_hold_label_reads_as_the_default(self):
         self.assertEqual(self.selected_with([row(7, labels=("hold",))], ""), [])
@@ -389,9 +388,8 @@ class HoldLabelTest(unittest.TestCase):
 
 class ConstantsTest(unittest.TestCase):
     def test_hold_reads_the_shared_fact(self):
-        self.assertIs(hold.HOLD_LABEL, tracker.HOLD_LABEL)
         source = inspect.getsource(policies)
-        self.assertIn("hold.HOLD_LABEL", source)
+        self.assertIn("tracker.HOLD_LABEL", source)
         self.assertNotIn('"hold"', source)
 
     def test_hold_labels_reference_tracker_constant(self):
