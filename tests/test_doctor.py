@@ -17,6 +17,10 @@ from unittest import mock
 from korapy import cli, deps, doctor, registry, units
 
 
+def _quiet_git(*argv, **kwargs):
+    raise AssertionError("no git spawn for an explicit tracker.repo")
+
+
 def proc(stdout="", returncode=0):
     return SimpleNamespace(returncode=returncode, stdout=stdout, stderr="")
 
@@ -814,6 +818,67 @@ class DriveRows(unittest.TestCase):
         found = [check for check in checks if check.name == "drive-projects"]
         self.assertEqual([check.status for check in found], ["ok"])
         self.assertIn("every policy entry resolves", found[0].detail)
+
+    def test_no_operator_reading_means_no_operator_row(self):
+        self.assertNotIn("drive-operators", names(doctor.run_checks(env())))
+
+    def test_matching_operators_is_an_ok_row(self):
+        checks = doctor.run_checks(env(operator_problems=()))
+        found = [check for check in checks if check.name == "drive-operators"]
+        self.assertEqual([check.status for check in found], ["ok"])
+        self.assertEqual(doctor.exit_code(checks), 0)
+
+    def test_a_tracker_operator_disagreement_fails_naming_both_projects(self):
+        checks = doctor.run_checks(
+            env(
+                operator_problems=(
+                    'tracker repo "acme/app" lists different operators in projects '
+                    '"blue" and "green": make tracker.operators agree',
+                )
+            )
+        )
+        found = [check for check in checks if check.name == "drive-operators"]
+        self.assertEqual([check.status for check in found], ["fail"])
+        self.assertIn("blue", found[0].detail)
+        self.assertIn("green", found[0].detail)
+        self.assertIn("acme/app", found[0].detail)
+        self.assertTrue(found[0].fix)
+        self.assertEqual(doctor.exit_code(checks), 1)
+
+    def _ops_registry(self, specs):
+        tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="korapy-doctor-ops-"))
+        config = os.path.join(tmp, "config")
+        os.makedirs(os.path.join(config, "projects.d"))
+        for name, operators in specs:
+            ops = os.path.join(tmp, f"ops-{name}")
+            os.makedirs(ops)
+            rendered = "[" + ", ".join(f'"{login}"' for login in operators) + "]"
+            with open(os.path.join(ops, "korapy.toml"), "w", encoding="utf-8") as handle:
+                handle.write(
+                    '[[repo]]\nname = "app"\ntracker.repo = "acme/app"\n'
+                    f"tracker.operators = {rendered}\n"
+                )
+            with open(
+                os.path.join(config, "projects.d", f"{name}.toml"), "w", encoding="utf-8"
+            ) as handle:
+                handle.write(f'name = "{name}"\nunit_prefix = "{name}-agent"\nroot = "{ops}"\n')
+        kept = {k: v for k, v in os.environ.items() if not k.startswith("KORAPY_")}
+        return tmp, mock.patch.dict(os.environ, dict(kept, KORAPY_CONFIG=config), clear=True)
+
+    def test_load_operator_problems_accepts_one_tracker_with_matching_operators(self):
+        _, patched = self._ops_registry([("blue", ["bot"]), ("green", ["bot"])])
+        with patched:
+            self.assertEqual(doctor.load_operator_problems(git=_quiet_git), [])
+
+    def test_load_operator_problems_reports_a_tracker_with_clashing_operators(self):
+        _, patched = self._ops_registry([("blue", ["bot"]), ("green", ["other"])])
+        with patched:
+            problems = doctor.load_operator_problems(git=_quiet_git)
+        self.assertEqual(len(problems or ()), 1)
+        assert problems is not None
+        self.assertIn("blue", problems[0])
+        self.assertIn("green", problems[0])
+        self.assertIn("acme/app", problems[0])
 
     def test_load_project_policies_reports_each_resolving_entry(self):
         tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="korapy-doctor-policies-"))
