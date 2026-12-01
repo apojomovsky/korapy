@@ -31,6 +31,7 @@
 | [`26-changelog.md`](26-changelog.md) | the release changelog: generated sections, noise folding, Highlights, and `make changelog` |
 | [`26-focus-and-critical-path.md`](26-focus-and-critical-path.md) | a declared top priority (focus) that shapes scheduling along the critical path and keeps milestones honest, and the tickets to build it |
 | [`27-web-ui-redesign.md`](27-web-ui-redesign.md) | the web UI redesign: twelve confusions found, one vocabulary, four views with wireframes, a visual system, static mockups, data gaps, migration and the tickets to build it |
+| [`28-conflict-free-flow.md`](28-conflict-free-flow.md) | never blocked by a merge conflict: a conflict radar, a proactive integrator and file-aware scheduling |
 | [`29-coordinator-wake.md`](29-coordinator-wake.md) | korapy waking its own coordinator: the cheap periodic check, the judgment-tier triggers, the budget guards, the coordinator run, park states, the decide-alone list, the upgrade verb, status and failure modes |
 | [`30-releases.md`](30-releases.md) | releases: milestones, versioning and the release policy, the gate and cadence, priority labels, milestone-first ordering, and the first release |
 | [`architecture-review.md`](architecture-review.md) | the architecture review: 39 ranked findings across reliability, performance, security, operability, maintainability, tests and product, what must not change, a roadmap in waves, and the decisions it needs |
