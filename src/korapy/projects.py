@@ -249,6 +249,50 @@ def _percent(part: float, whole: float) -> float | None:
     return part / whole * 100
 
 
+def _project_variants(root: str) -> list[str]:
+    """One root's resolved entry variants, skipping unreadable entries.
+
+    Names come from `settings.repo_names` and each variant from
+    `settings.load`, the one layered resolution, so the modes never
+    disagree with the passes. One bad entry hides that entry's vote,
+    never the project: the pass still refuses a broken file loudly.
+    """
+    variants = []
+    for name in settings.repo_names(root):
+        try:
+            variants.append(settings.load(root=root, repo=name)["tracker.variant"])
+        except Exception:  # noqa: BLE001 - one bad entry hides the mode, never the lane
+            continue
+    return variants
+
+
+def project_modes(registered, *, variants_of=None) -> dict:
+    """`{project name: tracker mode}` for the snapshot's `projects` section.
+
+    Pure over `registered` plus the `variants_of(root)` seam (None
+    reads through `_project_variants`). One board entry puts the
+    project in board mode, since board semantics are then in play for
+    the lane; all labels reads "labels"; no readable entry reads None,
+    so the lane shows counts with no mode word. An unreadable project
+    reads None too, never an error: the section stays readable while
+    the passes still refuse the broken file.
+    """
+    resolve = variants_of if variants_of is not None else _project_variants
+    modes = {}
+    for project in registered or ():
+        try:
+            variants = [v for v in resolve(project.root) if v in ("labels", "board")]
+        except Exception:  # noqa: BLE001 - one bad project hides its mode, never the section
+            variants = []
+        if "board" in variants:
+            modes[project.name] = "board"
+        elif variants:
+            modes[project.name] = "labels"
+        else:
+            modes[project.name] = None
+    return modes
+
+
 def share_rows(found: list[Project], *, total_cap: int) -> list[dict]:
     """Each project's fleet share as percentages, sorted by name (pure).
 
