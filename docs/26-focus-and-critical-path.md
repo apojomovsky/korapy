@@ -53,20 +53,24 @@ sentence), who set it, when, a reason, an optional expiry, and a kind:
 `scope` (the milestone itself changes, through the dialogue in
 section 4). The `primary` slot holds the top priority; the optional
 `secondary` slot holds the short overlap while one goal lands and the
-next spins up (section 6). An empty slot is null, never a second file.
+next spins up (section 6). An empty slot is a missing file, read as
+null.
 
-One fact, one place: the state object lives in one file in the shared
-state dir, resolved through `paths` beside the wake state file (doc 29
-section 1; the file itself is described in section 7), read through one
-`focus.current` resolver that returns both slots together. It is not a
-setting: settings are layered per-project configuration, while a focus
-is runtime state with timestamps and an expiry, and it may span
-projects (section 6). There is no second record file and no per-slot
-resolver. Writes are atomic (temporary file plus rename, the same rule
-as the onboarding progress file in doc 25 section 4), so two setters
-converge and a half-written file never reads. Setting the same slot
-twice replaces: last write wins per slot, and the replaced record
-stays in the logbook.
+One fact, one place: the state object lives as two slot files in the
+shared state dir, one per slot, resolved through `paths` beside the
+wake state file (doc 29 section 1; the files themselves are described
+in section 7), read through one `focus.current` resolver that returns
+both slots together. It is not a setting: settings are layered
+per-project configuration, while a focus is runtime state with
+timestamps and an expiry, and it may span projects (section 6). There
+is no per-slot resolver: every reader goes through `focus.current`.
+Writes are per-slot atomic (temporary file plus rename on that slot's
+file only, the same rule as the onboarding progress file in doc 25
+section 4), so a `focus set --slot primary` and a `focus set --slot
+secondary` never share a read-modify-write: each writes only its own
+file, both updates survive, and a half-written file never reads.
+Setting the same slot twice replaces: last write wins per slot, and
+the replaced record stays in the logbook.
 
 A goal sentence does not resolve itself. The triage agent (doc 22
 section 4) maps it to tickets and asks back on the ticket when it
@@ -153,10 +157,11 @@ same shape as the `milestone_first_for` post-sort: required kinds first
 starved by new starts), then startable primary-path tickets (longest
 remaining chain first, then today's section-3 order), then startable
 secondary-path tickets in the same order, then every other candidate in
-today's order. `drive --plan` names the focus rank and the reason on
-every row it reorders (`focus` for the primary path,
-`focus-secondary` for the secondary path, `focus-cycle`,
-`focus-unknown`), so the reorder is inspectable before anything starts.
+today's order. Only startable path rows are reordered and ranked
+(`focus` for the primary path, `focus-secondary` for the secondary
+path). Cycle members (`focus-cycle`) and unknown-edge rows
+(`focus-unknown`) keep today's order and carry the reason string
+without a rank, so the reorder is inspectable before anything starts.
 
 Startable critical-path tickets may take as many agent slots as exist,
 up to the project and host ceilings, ahead of other eligible work.
@@ -256,14 +261,16 @@ data, fake stores and fake trackers. No systemd, no network, no model.
 The critical path is computed from the stored snapshot on every ticket:
 any new GitHub call fails its test.
 
-- T1: the focus record and the verb. One file in the state dir resolved
-  through `paths`, one `focus.current` resolver returning both slots,
-  atomic writes, last write wins per slot with the replaced record in
-  the logbook; `korapy focus set/show/clear` with the fields and
-  `--slot` handling from section 1. Tests: set, show, clear and
-  replace per slot against a fake state dir; setting secondary leaves
-  primary untouched; concurrent setters converge; a half-written file
-  never reads. GitHub calls: none.
+- T1: the focus record and the verb. Two slot files in the state dir
+  resolved through `paths`, one `focus.current` resolver returning
+  both slots, per-slot atomic writes, last write wins per slot with
+  the replaced record in the logbook; `korapy focus set/show/clear`
+  with the fields and `--slot` handling from section 1. Tests: set,
+  show, clear and replace per slot against a fake state dir; setting
+  secondary leaves primary untouched; concurrent setters on different
+  slots both survive; concurrent setters on the same slot converge
+  with last write wins; a half-written file never reads. GitHub
+  calls: none.
 - T2: the pure critical path plus the sync marker. `focus.critical_path`
   over stored rows: transitive blockers plus milestone members, the
   startable rule from section 2 (a row counts only with truthy
