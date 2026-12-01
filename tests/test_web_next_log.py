@@ -272,6 +272,16 @@ class LogViewSources(unittest.TestCase):
         app = self.app()
         self.assertIn("Cannot load the log right now; the next poll retries.", app)
 
+    def test_failed_log_retries_on_the_next_poll(self):
+        app = self.app()
+        self.assertIn("(logState.loaded || logState.failed)", app)
+
+    def test_filtered_count_reports_the_match_count(self):
+        app = self.app()
+        at = app.find("matchCount = filtersActive ? shown.length")
+        self.assertGreater(at, -1)
+        self.assertIn("filtersActive", app[app.find("const filtersActive") : at])
+
     def test_log_view_keeps_landmarks_and_headings(self):
         app = self.app()
         self.assertIn('textEl("h1", "Log")', app)

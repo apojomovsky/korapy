@@ -547,8 +547,12 @@ function renderLogInto(section, route) {
     }
     const foot = document.createElement("div");
     foot.setAttribute("class", "card__foot");
+    const filtersActive =
+      (route.logProject !== null && route.logProject !== undefined) ||
+      (route.logKind !== null && route.logKind !== undefined);
+    const matchCount = filtersActive ? shown.length : logState.total;
     foot.appendChild(
-      textEl("p", "Showing " + String(windowed.length) + " of " + String(logState.total) + "."),
+      textEl("p", "Showing " + String(windowed.length) + " of " + String(matchCount) + "."),
     );
     if (
       logState.logLimit < logState.total &&
@@ -676,7 +680,10 @@ async function poll() {
   state.needsToken = false;
   renderFreshness();
   renderOffline();
-  if (parseRoute(window.location.hash).view === "log" && logState.loaded) {
+  if (
+    parseRoute(window.location.hash).view === "log" &&
+    (logState.loaded || logState.failed)
+  ) {
     refreshLog();
   }
 }
