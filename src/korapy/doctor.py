@@ -1396,8 +1396,8 @@ def check_state_dirs(env: Mapping[str, str] | None = None) -> str | None:
             )
     try:
         policy_files = [source for _, _, source in projects.policy_sources(config_dir) if source]
-    except Exception:  # noqa: BLE001 - a broken registry is the drive-projects row's job
-        policy_files = []
+    except Exception as err:  # noqa: BLE001 - the drive-projects row owns the registry detail
+        return f"cannot list eligibility policy files: {err}"
     for source in policy_files:
         if os.path.isfile(source) and paths.is_group_or_world_writable(source):
             return (

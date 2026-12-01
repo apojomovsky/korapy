@@ -1171,6 +1171,10 @@ class Store:
         try:
             os.chmod(path, paths.FILE_MODE)
         except OSError as err:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
             raise StoreError(f"cannot back up the board store into {path}: {err}") from err
         return path
 

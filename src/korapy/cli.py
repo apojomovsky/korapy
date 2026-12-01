@@ -277,8 +277,9 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     try:
         os.umask(0o077)
-    except OSError:
-        pass
+    except OSError as err:
+        print(f"korapy: cannot set a private umask: {err}", file=sys.stderr)
+        return USAGE
     parser = build_parser()
     try:
         args = parser.parse_args(argv)

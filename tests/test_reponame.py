@@ -211,6 +211,16 @@ class RenameRepoTest(TempStoreTest):
         store.backup_into(target)
         self.assertEqual(oct(stat.S_IMODE(os.stat(target).st_mode)), oct(0o600))
 
+    def test_a_failed_backup_chmod_leaves_nothing_behind(self):
+        from unittest import mock
+
+        store = populated(self.open())
+        target = os.path.join(self.tmp.name, "insecure.sqlite")
+        with mock.patch.object(board.os, "chmod", side_effect=OSError("denied")):
+            with self.assertRaises(board.StoreError):
+                store.backup_into(target)
+        self.assertFalse(os.path.exists(target))
+
 
 class ParseNamesTest(unittest.TestCase):
     def test_valid_pair_round_trips(self):

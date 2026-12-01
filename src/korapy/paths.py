@@ -15,9 +15,9 @@ import stat
 from typing import NamedTuple
 
 
-#: Owner-only directory mode for state and config dirs. Every
-#: `os.makedirs` that creates a korapy host dir passes this, so a
-#: 002 umask never leaves a group-writable tree behind.
+#: Owner-only directory mode for state and config dirs. Host
+#: writers converted to `ensure_dir` pass this, so a permissive
+#: umask never leaves those trees group-writable behind them.
 DIR_MODE = 0o700
 
 #: Owner-only file mode for state, tokens and the board store.
@@ -391,22 +391,28 @@ def newest_session(repo, number, role=None, env=None, root=None):
 def ensure_dir(path, mode=DIR_MODE):
     """Create `path` and missing parents with `mode`, like `mkdir -p`.
 
-    The one owner for host directory modes: every state, config,
-    cache and sessions dir is created through here, so a permissive
-    umask never leaves a group-writable tree. An existing directory
-    is left as-is (never tightened here): the doctor row reports an
-    insecure mode instead of silently changing it.
+    The one owner for the converted host writers' directory modes
+    (state and config dirs, the board and hub stores, locks, tokens,
+    the `gh` shim dir): a permissive umask never leaves those trees
+    group-writable. Writers not yet converted still rely on the
+    `cli.main` umask instead. An existing directory is left as-is
+    (never tightened here): the doctor row reports an insecure mode
+    instead of silently changing it.
     """
     os.makedirs(path, mode=mode, exist_ok=True)
     return path
 
 
 def is_group_or_world_writable(path):
-    """True when `path` carries a group or world write bit."""
+    """True when `path` carries a group or world write bit.
+
+    Fail closed: a stat failure (a race, a vanished file) reads as
+    writable, so the doctor row fails instead of passing blind.
+    """
     try:
         mode = stat.S_IMODE(os.stat(path).st_mode)
     except OSError:
-        return False
+        return True
     return bool(mode & 0o022)
 
 

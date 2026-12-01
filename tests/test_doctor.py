@@ -457,6 +457,34 @@ class StateDirs(unittest.TestCase):
         self.assertIsNotNone(error)
         self.assertIn("gh", error or "")
 
+    def test_a_broken_policy_registry_fails_instead_of_passing(self):
+        root = tempfile.mkdtemp(prefix="korapy-doctor-")
+        state = os.path.join(root, "state")
+        config = os.path.join(root, "config")
+        os.makedirs(state)
+        os.makedirs(config)
+        os.chmod(state, 0o700)
+        os.chmod(config, 0o700)
+        env_map = {"KORAPY_STATE": state, "KORAPY_CONFIG": config}
+        with mock.patch.object(
+            doctor.projects, "policy_sources", side_effect=RuntimeError("corrupt")
+        ):
+            error = doctor.check_state_dirs(env_map)
+        self.assertIsNotNone(error)
+        self.assertIn("policy", error or "")
+
+    def test_a_group_writable_config_dir_fails(self):
+        root = tempfile.mkdtemp(prefix="korapy-doctor-")
+        state = os.path.join(root, "state")
+        config = os.path.join(root, "config")
+        os.makedirs(state)
+        os.makedirs(config)
+        os.chmod(state, 0o700)
+        os.chmod(config, 0o775)
+        error = doctor.check_state_dirs({"KORAPY_STATE": state, "KORAPY_CONFIG": config})
+        self.assertIsNotNone(error)
+        self.assertIn(config, error or "")
+
     def test_probe_names_carry_the_pid(self):
         seen = []
         real = doctor.paths.atomic_write_text
@@ -474,6 +502,15 @@ class StateDirs(unittest.TestCase):
             self.assertIsNone(doctor.check_state_dirs(env_map))
         self.assertTrue(seen)
         self.assertTrue(all(str(os.getpid()) in path for path in seen))
+
+    def test_a_failed_umask_is_a_usage_error(self):
+        err = io.StringIO()
+        with (
+            mock.patch.object(cli.os, "umask", side_effect=OSError("denied")),
+            redirect_stderr(err),
+        ):
+            self.assertEqual(cli.main(["doctor"]), 4)
+        self.assertIn("umask", err.getvalue())
 
 
 class SettingsResolution(unittest.TestCase):

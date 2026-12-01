@@ -74,7 +74,7 @@ What you should see is one row per check, `ok`, `warn` (`!`) or `fail`
 ✓ deps: 10 required programs present
 ✓ accounts: the accounts file is usable
 ✓ settings: the host config and korapy.toml resolve
-✓ state-dir: the state and config dirs are writable
+✓ state-dir: the state and config dirs are writable and owner-only
 ✓ linger: linger is on for LOGIN
 ✓ user-manager: the user manager answers (0 units)
 ✓ drive-timer: the user timer korapy-drive.timer is enabled
