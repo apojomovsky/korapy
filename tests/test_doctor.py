@@ -1749,5 +1749,79 @@ class Outbox(unittest.TestCase):
         self.assertEqual(doctor.exit_code(checks), 1)
 
 
+def hygiene_row(checks):
+    rows = [check for check in doctor.run_checks(checks) if check.name == "hygiene"]
+    assert len(rows) == 1, f"expected one hygiene row: {checks}"
+    return rows[0]
+
+
+class HygieneCheck(unittest.TestCase):
+    def test_no_reading_carries_no_row(self):
+        self.assertEqual(doctor.check_hygiene(None, None), [])
+        self.assertNotIn("hygiene", names(doctor.run_checks(env())))
+
+    def test_unusable_rules_are_a_failing_row(self):
+        rows = doctor.check_hygiene("korapy.toml: [hygiene.x] bad selector", None)
+        (row,) = rows
+        self.assertEqual((row.name, row.status), ("hygiene", "fail"))
+        self.assertIn("bad selector", row.detail)
+        self.assertIn("korapy.toml", row.fix)
+
+    def test_uncovered_artifacts_are_a_warning_naming_paths(self):
+        rows = doctor.check_hygiene(None, ("/cache/acme/build-1102-slug",))
+        (row,) = rows
+        self.assertEqual((row.name, row.status), ("hygiene", "warn"))
+        self.assertIn("build-1102-slug", row.detail)
+        self.assertIn("hygiene", row.fix)
+
+    def test_covered_artifacts_read_ok(self):
+        (row,) = doctor.check_hygiene(None, ())
+        self.assertEqual((row.name, row.status), ("hygiene", "ok"))
+
+    def test_warning_row_in_a_report(self):
+        row = hygiene_row(env(hygiene_uncovered=("/cache/acme/build-1102-slug",)))
+        self.assertEqual(row.status, "warn")
+        self.assertEqual(doctor.exit_code(doctor.run_checks(env())), 0)
+
+    def test_failing_row_in_a_report(self):
+        checks = doctor.run_checks(env(hygiene_error="korapy.toml: bad"))
+        row = hygiene_row(env(hygiene_error="korapy.toml: bad"))
+        self.assertEqual(row.status, "fail")
+        self.assertEqual(doctor.exit_code(checks), 1)
+
+
+class HygieneViewTest(unittest.TestCase):
+    def test_settings_error_reads_as_no_reading(self):
+        self.assertEqual(doctor.load_hygiene_view("boom"), (None, None))
+
+    def test_missing_root_reads_as_no_reading(self):
+        self.assertEqual(doctor.load_hygiene_view(None, root=None), (None, None))
+
+    def test_broken_rules_are_an_error(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-hygiene-") as ops:
+            with open(os.path.join(ops, "korapy.toml"), "w", encoding="utf-8") as handle:
+                handle.write('[hygiene.x]\nrepo = "acme"\nkind = "dir"\n')
+            error, uncovered = doctor.load_hygiene_view(None, root=ops)
+            self.assertIsNotNone(error)
+            self.assertIsNone(uncovered)
+
+    def test_empty_base_reads_as_covered(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-hygiene-") as tmp:
+            ops = os.path.join(tmp, "ops")
+            os.makedirs(ops)
+            with open(os.path.join(ops, "korapy.toml"), "w", encoding="utf-8") as handle:
+                handle.write('[[repo]]\nname = "acme"\nclone.path = "main"\n')
+            cache = os.path.join(tmp, "cache")
+            state = os.path.join(tmp, "state")
+            os.makedirs(cache)
+            os.makedirs(state)
+            env_map = {"KORAPY_CACHE": cache, "KORAPY_STATE": state}
+            error, uncovered = doctor.load_hygiene_view(
+                None, root=ops, env=env_map, run=lambda args, cwd: proc()
+            )
+            self.assertIsNone(error)
+            self.assertEqual(uncovered, [])
+
+
 if __name__ == "__main__":
     unittest.main()

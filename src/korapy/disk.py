@@ -231,6 +231,7 @@ def plan(
     entries,
     list_fn,
     gc_rows,
+    managed=(),
 ):
     """The pressure reading plus the reclaim candidates, largest first.
 
@@ -239,8 +240,11 @@ def plan(
     `(repo, number)` tickets (None when the listing itself failed), and
     `gc_rows` is `[(path, proof, planned)]` carried from `gc.plan`. Paths
     that resolve outside `roots` are dropped with a note, never planned.
+    `managed` is the hygiene rule roots: a sweep subdir at or below one
+    is skipped, so one root is never reported twice (hygiene owns them).
     """
     real_roots = tuple(os.path.realpath(r) for r in roots)
+    real_managed = tuple(os.path.realpath(m) for m in managed)
     readings = read([state_dir, cache_dir, sessions_dir], usage=usage)
     level = pressure(readings, min_free_pct=min_free_pct, min_free_gb=min_free_gb)
     candidates: list[Candidate] = []
@@ -419,6 +423,9 @@ def plan(
                 continue
             if not _inside(os.path.realpath(path), real_roots):
                 notes.append(f"dropped {path}: resolves outside a declared root")
+                continue
+            real = os.path.realpath(path)
+            if any(real == m or real.startswith(m + os.sep) for m in real_managed):
                 continue
             subdirs.append(path)
     for path in subdirs:

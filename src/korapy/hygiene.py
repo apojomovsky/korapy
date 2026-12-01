@@ -21,12 +21,19 @@ git seam); the worktree root itself is protected ground, and the
 per-ticket planning tickets exclude live leaves at plan time.
 
 Planning (`plan`) is pure over injected scans: `dir` rules plan age,
-count and size selectors, and `session` rules plan the `disk.py`
-session proof unchanged (done registry entry, no live unit, older
-than `retention_days`). Image rules are skipped: ticket 3 plans them.
+count, size and worktree selectors, and `session` rules plan the
+`disk.py` session proof unchanged (done registry entry, no live unit,
+older than `retention_days`). The worktree selector keys per-ticket
+build directories off the live worktrees and the ticket proof: a
+matching entry is a candidate when its worktree is gone, or its
+ticket is done with no live unit, and nothing wrote to it within
+`grace_hours`. `apply` re-plans from a fresh scan and removes only
+rows safe in both runs, through its required `remove` seam (no
+default). Image rules are skipped: ticket 3 plans them.
 """
 
 import os
+import re
 from dataclasses import dataclass
 from typing import NamedTuple
 
@@ -36,7 +43,7 @@ from korapy import disk, heavy, paths, prompts, registry, settings, worktrees
 #: existing helper; anything else is exit 4, never a guessed dir.
 BASES = ("cache", "state", "sessions", "worktree")
 
-DIR_SELECTORS = ("age", "count", "size")
+DIR_SELECTORS = ("age", "count", "size", "worktree")
 
 #: The candidate kind directory rows join the `disk` plan as.
 HYGIENE_DIR = "hygiene-dir"
@@ -49,10 +56,29 @@ HYGIENE_SESSION = "hygiene-session"
 #: Seconds in a day, for the `age` cutoff.
 DAY_S = 24 * 60 * 60
 
+#: Seconds in an hour, for the `worktree` grace cutoff.
+HOUR_S = 60 * 60
+
 
 def _aged_days(now, mtime):
     """Whole days since `mtime`, never negative (a future mtime reads as 0)."""
     return max(0, int((now - mtime) // DAY_S))
+
+
+def _aged_hours(now, mtime):
+    """Whole hours since `mtime`, never negative (a future mtime reads as 0)."""
+    return max(0, int((now - mtime) // HOUR_S))
+
+
+def worktree_token(worktree_path):
+    """The dashed worktree basename a ticket template renders for one worktree.
+
+    The one resolver for it: every template match, every expected-name
+    rendering and every main-clone exclusion reads through here, never a
+    second basename copy. A `<n>-<slug>` worktree renders as its own
+    basename; the main clone renders as its directory name.
+    """
+    return os.path.basename(os.path.normpath(worktree_path))
 
 
 @dataclass(frozen=True)
@@ -98,6 +124,9 @@ class Rule(NamedTuple):
     prefix: str | None = None
     older_than_days: int | None = None
     retention_days: int | None = None
+    owner: str | None = None
+    template: str | None = None
+    grace_hours: int | None = None
 
 
 def _fail(where, name, text):
@@ -131,7 +160,53 @@ def _check_repo(raw, where, name):
 
 def _selector_key(selector):
     """The numeric key a directory `selector` takes."""
-    return {"age": "days", "count": "keep", "size": "max_bytes"}[selector]
+    return {"age": "days", "count": "keep", "size": "max_bytes", "worktree": "grace_hours"}[
+        selector
+    ]
+
+
+def _check_base_path(raw, where, name):
+    """`(base, path)` for a directory rule: a known base and a relative path."""
+    base = raw.get("base")
+    if base not in BASES:
+        raise _fail(where, name, f"base {base!r} must be one of {', '.join(BASES)}")
+    path = raw.get("path")
+    if not isinstance(path, str) or not path:
+        raise _fail(where, name, f"path {path!r} must be a non-empty string")
+    return base, path
+
+
+def _check_template(raw, where, name):
+    """The ticket template: exactly one `{worktree}`, naming one entry."""
+    template = raw.get("template")
+    if not isinstance(template, str) or not template:
+        raise _fail(where, name, f"worktree needs template, not {template!r}")
+    if template.count("{worktree}") != 1:
+        raise _fail(
+            where,
+            name,
+            f"template {template!r} must contain exactly one '{{worktree}}'",
+        )
+    if "/" in template or os.sep in template or template.startswith("~"):
+        raise _fail(where, name, f"template {template!r} must name one entry, never a path")
+    return template
+
+
+def _check_worktree_dir(raw, where, name):
+    """`(base, path, owner, template, grace_hours)` for a ticket-keyed rule."""
+    allowed = {"repo", "kind", "base", "path", "selector", "owner", "template", "grace_hours"}
+    for key in raw:
+        # None reads as absent (dict-built rules; TOML has no nulls).
+        if key not in allowed and raw[key] is not None:
+            raise _fail(where, name, f"has no key {key!r}")
+    base, path = _check_base_path(raw, where, name)
+    if raw.get("owner") != "worktree":
+        raise _fail(where, name, f"worktree needs owner 'worktree', not {raw.get('owner')!r}")
+    template = _check_template(raw, where, name)
+    grace = raw.get("grace_hours")
+    if grace is None:
+        return base, path, "worktree", template, 1
+    return base, path, "worktree", template, _whole(grace, where, name, "grace_hours", 0)
 
 
 def _check_dir(raw, where, name):
@@ -145,12 +220,7 @@ def _check_dir(raw, where, name):
         # so a count rule carrying `"days": None` is not an extra key.
         if key not in allowed and raw[key] is not None:
             raise _fail(where, name, f"has no key {key!r}")
-    base = raw.get("base")
-    if base not in BASES:
-        raise _fail(where, name, f"base {base!r} must be one of {', '.join(BASES)}")
-    path = raw.get("path")
-    if not isinstance(path, str) or not path:
-        raise _fail(where, name, f"path {path!r} must be a non-empty string")
+    base, path = _check_base_path(raw, where, name)
     want = _selector_key(selector)
     if raw.get(want) is None:
         raise _fail(where, name, f"{selector} needs {want}")
@@ -219,6 +289,19 @@ def _rule(name, raw, where):
         raise _fail(where, name, f"kind {kind!r} must be one of dir, image, session")
     repo = _check_repo(raw, where, name)
     if kind == "dir":
+        if raw.get("selector") == "worktree":
+            base, path, owner, template, grace = _check_worktree_dir(raw, where, name)
+            return Rule(
+                name=name,
+                repo=repo,
+                kind=kind,
+                base=base,
+                path=path,
+                selector="worktree",
+                owner=owner,
+                template=template,
+                grace_hours=grace,
+            )
         base, path, selector, days, keep, max_bytes = _check_dir(raw, where, name)
         return Rule(
             name=name,
@@ -659,6 +742,230 @@ def _by_mtime_name(found):
     return (found.mtime, os.path.basename(found.path))
 
 
+#: A ticket number leading a worktree token: `<n>-<slug>` or a bare `<n>`.
+_TOKEN_TICKET_RE = re.compile(r"(\d+)(?:-|$)")
+
+
+def _token_ticket(token, repo):
+    """`(repo, number)` the template token names, else None.
+
+    Only a leading ticket number proves the ticket: a token with no
+    number cannot name the entry's owner, so it is never a candidate.
+    """
+    match = _TOKEN_TICKET_RE.match(token)
+    if match is None:
+        return None
+    return (repo, int(match.group(1)))
+
+
+def _template_pattern(template):
+    """The entry-name match for one ticket template (the one compilation)."""
+    head, _, tail = template.partition("{worktree}")
+    return re.compile(re.escape(head) + "(.+)" + re.escape(tail) + r"\Z")
+
+
+def _expected_names(rule, ticket_worktrees):
+    """`{entry name: [(worktree path, repo)]}` the live worktrees render to."""
+    assert rule.template is not None
+    head, _, tail = rule.template.partition("{worktree}")
+    found: dict[str, list] = {}
+    for wt_path, repo in ticket_worktrees:
+        found.setdefault(head + worktree_token(wt_path) + tail, []).append((wt_path, repo))
+    return found
+
+
+def _main_names(rule, mains):
+    """The entry names the main clones render to: never candidates."""
+    assert rule.template is not None
+    head, _, tail = rule.template.partition("{worktree}")
+    return {head + worktree_token(main) + tail for main in mains}
+
+
+def _plan_worktree(rule, idle, *, now, entries, live, ticket_worktrees, mains, notes):
+    """Safe rows for ticket-owned entries past `grace_hours`, keep rows else.
+
+    A matching entry is ticket-owned: a candidate when its worktree no
+    longer exists, or its ticket is done by the existing proof (done
+    registry entries, no live unit), and nothing wrote to it within
+    `grace_hours`. Open tickets and the main clone's entry are never
+    candidates; entries matching no template are dropped with a note
+    (shared caches stay out). A `None` live set or `None` worktree
+    listing (the listing itself failed) keeps every entry, once noted.
+    """
+    assert rule.template is not None and rule.grace_hours is not None
+    pattern = _template_pattern(rule.template)
+    cutoff = now - rule.grace_hours * HOUR_S
+    done = disk.done_tickets(entries, now)
+    holding = {ticket for record in entries if (ticket := registry.ticket_of(record)) is not None}
+    if ticket_worktrees is None:
+        rows = [
+            Candidate(
+                HYGIENE_DIR,
+                found.path,
+                found.size,
+                f"kept: the worktree listing failed (rule {rule.name})",
+                False,
+            )
+            for found in idle
+        ]
+        notes.append(f"rule {rule.name}: worktree listing unreadable: ticket candidates are kept")
+        return rows
+    expected = _expected_names(rule, ticket_worktrees)
+    main_rendered = _main_names(rule, mains)
+    rows = []
+    noted_live = False
+    for found in idle:
+        assert found.mtime is not None
+        name = os.path.basename(found.path)
+        match = pattern.match(name)
+        if match is None:
+            notes.append(f"dropped {found.path}: matches no ticket template (rule {rule.name})")
+            continue
+        if name in main_rendered:
+            rows.append(
+                Candidate(
+                    HYGIENE_DIR,
+                    found.path,
+                    found.size,
+                    f"kept: the main clone owns it (rule {rule.name})",
+                    False,
+                )
+            )
+            continue
+        if live is None:
+            rows.append(
+                Candidate(
+                    HYGIENE_DIR,
+                    found.path,
+                    found.size,
+                    f"kept: the live listing failed (rule {rule.name})",
+                    False,
+                )
+            )
+            if not noted_live:
+                notes.append(f"rule {rule.name}: live units unreadable: ticket candidates are kept")
+                noted_live = True
+            continue
+        owners = expected.get(name, [])
+        if owners and not any(repo == rule.repo for _, repo in owners):
+            rows.append(
+                Candidate(
+                    HYGIENE_DIR,
+                    found.path,
+                    found.size,
+                    f"kept: a live worktree of another repo owns it (rule {rule.name})",
+                    False,
+                )
+            )
+            continue
+        ticket = _token_ticket(match.group(1), rule.repo)
+        aged = _aged_hours(now, found.mtime)
+        old = found.mtime < cutoff
+        if ticket is None:
+            rows.append(
+                Candidate(
+                    HYGIENE_DIR,
+                    found.path,
+                    found.size,
+                    f"kept: cannot prove the ticket it belongs to (rule {rule.name})",
+                    False,
+                )
+            )
+            continue
+        number = f"{ticket[0]}-{ticket[1]}"
+        if ticket in holding - done:
+            rows.append(
+                Candidate(
+                    HYGIENE_DIR,
+                    found.path,
+                    found.size,
+                    f"kept: ticket {number} is still open (rule {rule.name})",
+                    False,
+                )
+            )
+            continue
+        if ticket in live:
+            rows.append(
+                Candidate(
+                    HYGIENE_DIR,
+                    found.path,
+                    found.size,
+                    f"kept: a live unit holds ticket {number} (rule {rule.name})",
+                    False,
+                )
+            )
+            continue
+        if ticket not in done and not owners:
+            if old:
+                rows.append(
+                    Candidate(
+                        HYGIENE_DIR,
+                        found.path,
+                        found.size,
+                        f"rule {rule.name}; worktree gone; no registry entry; "
+                        f"untouched for {aged}h, grace {rule.grace_hours}h",
+                        True,
+                    )
+                )
+            else:
+                rows.append(
+                    Candidate(
+                        HYGIENE_DIR,
+                        found.path,
+                        found.size,
+                        f"kept: touched {aged}h ago, grace is {rule.grace_hours}h "
+                        f"(rule {rule.name})",
+                        False,
+                    )
+                )
+            continue
+        if ticket not in done:
+            rows.append(
+                Candidate(
+                    HYGIENE_DIR,
+                    found.path,
+                    found.size,
+                    f"kept: has no registry entry: cannot prove nothing is lost (rule {rule.name})",
+                    False,
+                )
+            )
+            continue
+        if not old:
+            rows.append(
+                Candidate(
+                    HYGIENE_DIR,
+                    found.path,
+                    found.size,
+                    f"kept: touched {aged}h ago, grace is {rule.grace_hours}h (rule {rule.name})",
+                    False,
+                )
+            )
+            continue
+        if owners:
+            rows.append(
+                Candidate(
+                    HYGIENE_DIR,
+                    found.path,
+                    found.size,
+                    f"rule {rule.name}; ticket {number} done; no live unit; "
+                    f"untouched for {aged}h, grace {rule.grace_hours}h",
+                    True,
+                )
+            )
+        else:
+            rows.append(
+                Candidate(
+                    HYGIENE_DIR,
+                    found.path,
+                    found.size,
+                    f"rule {rule.name}; ticket {number} done; worktree gone; "
+                    f"untouched for {aged}h, grace {rule.grace_hours}h",
+                    True,
+                )
+            )
+    return rows
+
+
 def _plan_count(rule, live, *, notes):
     """All but the newest `rule.keep` are safe; the survivors are named."""
     assert rule.keep is not None
@@ -723,7 +1030,7 @@ def _plan_size(rule, live, unreadable_bytes):
     return rows
 
 
-def plan(rules, roots, *, now, scan, entries=(), live=None):
+def plan(rules, roots, *, now, scan, entries=(), live=None, worktrees=(), mains=()):
     """`(candidates, notes)` planning `dir` and `session` rules over scans.
 
     `rules` is `{name: Rule}`, `roots` is `{name: realpath}` from
@@ -731,9 +1038,12 @@ def plan(rules, roots, *, now, scan, entries=(), live=None):
     the rule), and `scan(root)` lists that root's `DirEntry` rows.
     `entries` is `registry.load_all()` output and `live` is the
     `(repo, number)` ticket set, None when the listing itself failed
-    (every session leaf is then kept). Image rules are skipped: ticket
-    3 plans them. Nothing is deleted and nothing joins a base and a
-    path here; `declared_roots` stays the one join.
+    (every session leaf is then kept). `worktrees` is the live
+    `(worktree path, repo)` pairs, None when that listing itself
+    failed (every ticket entry is then kept), and `mains` is the
+    main-clone paths (never candidates). Image rules are skipped:
+    ticket 3 plans them. Nothing is deleted and nothing joins a base
+    and a path here; `declared_roots` stays the one join.
     """
     candidates: list[Candidate] = []
     notes: list[str] = []
@@ -759,8 +1069,72 @@ def plan(rules, roots, *, now, scan, entries=(), live=None):
             candidates.extend(_plan_count(rule, idle, notes=notes))
         elif rule.selector == "size":
             candidates.extend(_plan_size(rule, idle, sum(found.bytes for found in kept)))
+        elif rule.selector == "worktree":
+            candidates.extend(
+                _plan_worktree(
+                    rule,
+                    idle,
+                    now=now,
+                    entries=entries,
+                    live=live,
+                    ticket_worktrees=worktrees,
+                    mains=mains,
+                    notes=notes,
+                )
+            )
         else:  # pragma: no cover - check_table refuses any other selector
             raise settings.SettingsError(
                 f"[hygiene.{name}] selector {rule.selector!r} is not planned"
             )
     return tuple(candidates), tuple(notes)
+
+
+def apply(
+    candidates, *, rules, roots, now, scan, entries=(), live=None, worktrees=(), mains=(), remove
+):
+    """Remove only the safe hygiene rows still safe on a fresh plan.
+
+    `remove(path)` is the required destruction seam (no default): a
+    caller that passes nothing fails closed instead of falling back
+    to a real deletion. Each removal re-plans from a fresh `scan`
+    first and deletes only rows safe in both runs, so a touched entry,
+    a reopened ticket or a reappeared worktree is kept with its fresh
+    reason. Containment mirrors the plan: inside a declared root,
+    never a root itself, never a symlink. Returns a `disk.ApplyResult`.
+    """
+    grounds = tuple(roots.values())
+    fresh, _ = plan(
+        rules,
+        roots,
+        now=now,
+        scan=scan,
+        entries=entries,
+        live=live,
+        worktrees=worktrees,
+        mains=mains,
+    )
+    fresh_by_path = {found.path: found for found in fresh}
+    result = disk.ApplyResult()
+    for candidate in candidates:
+        if candidate.kind not in (HYGIENE_DIR, HYGIENE_SESSION) or not candidate.safe:
+            result.kept.append((candidate.path, "not eligible for --apply"))
+            continue
+        if not _below_any(os.path.realpath(candidate.path), grounds):
+            result.kept.append((candidate.path, "resolves outside a declared root"))
+            continue
+        if os.path.islink(candidate.path):
+            result.kept.append((candidate.path, "is a symlink"))
+            continue
+        again = fresh_by_path.get(candidate.path)
+        if again is None or not again.safe:
+            result.kept.append(
+                (candidate.path, again.proof if again is not None else "no longer safe")
+            )
+            continue
+        try:
+            remove(candidate.path)
+        except Exception as err:  # noqa: BLE001 - one failure must not stop the rest
+            result.kept.append((candidate.path, str(err) or "removal failed"))
+        else:
+            result.removed.append(candidate.path)
+    return result

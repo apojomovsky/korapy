@@ -32,10 +32,12 @@ from korapy import (
     deps,
     drivestate,
     freeze,
+    gc,
     heavy,
     hold,
     host_ledger,
     hub,
+    hygiene,
     launch,
     merge,
     mergesetup,
@@ -56,6 +58,7 @@ from korapy import (
     settings,
     syncli,
     units,
+    worktrees,
 )
 from korapy import board as store
 
@@ -283,6 +286,14 @@ class Env(NamedTuple):
     #: Seconds a held ticket may sit unchanged before the
     #: `held-tickets` row names it, resolved once by production.
     held_max_age_s: int = hold.DEFAULT_HOLD_MAX_AGE_S
+    #: Why the hygiene rules are unusable, or None. Set means the
+    #: report carries a failing `hygiene` row; None with `hygiene_uncovered`
+    #: None means no reading and no row.
+    hygiene_error: str | None = None
+    #: Per-ticket artifact paths under a base no rule covers, or None
+    #: for no reading. A list (possibly empty) means the report carries
+    #: the `hygiene` row: warn when non-empty, ok when empty.
+    hygiene_uncovered: Sequence[str] | None = None
 
 
 def _check_deps(results: Sequence[deps.Result], error: str | None = None) -> list[Check]:
@@ -866,6 +877,38 @@ def _check_disk(pressure: str | None) -> list[Check]:
             "check the state, cache and sessions dirs, then run `korapy doctor` again",
         )
     ]
+
+
+def check_hygiene(error, uncovered) -> list[Check]:
+    """The hygiene row: fail on unusable rules, warn on uncovered artifacts.
+
+    `error` names rules `korapy disk` would refuse (bad shape or a kind
+    with no wiring): fail loudly, never silently do nothing. `uncovered`
+    lists per-ticket artifact paths under a base no rule covers: warn
+    naming them. `(None, None)` carries no reading and no row.
+    """
+    if error is not None:
+        return [
+            Check(
+                "hygiene",
+                "fail",
+                f"hygiene rules are unusable: {error}",
+                "fix the [hygiene.*] tables in korapy.toml, then run `korapy doctor` again",
+            )
+        ]
+    if uncovered is None:
+        return []
+    if uncovered:
+        return [
+            Check(
+                "hygiene",
+                "warn",
+                f"per-ticket artifacts with no covering rule: {', '.join(uncovered)}",
+                'declare a [hygiene.<name>] dir rule with selector "worktree" '
+                "in korapy.toml, then run `korapy doctor` again",
+            )
+        ]
+    return [Check("hygiene", "ok", "hygiene rules cover the per-ticket artifacts", "")]
 
 
 def _check_resources(env: Env) -> list[Check]:
@@ -1581,6 +1624,7 @@ def run_checks(env: Env, *, now: float | None = None) -> list[Check]:
         *_check_repos(env.repo_sites),
         *_check_merge_setup(env.merge_setup),
         *_check_disk(env.disk),
+        *check_hygiene(env.hygiene_error, env.hygiene_uncovered),
         *_check_resources(env),
         *_check_hub_auth(env.hub_url, env.hub_auth),
         *_check_hub(env.hub_url, env.hub_probe),
@@ -2147,6 +2191,88 @@ def _read_pressure(reader) -> tuple[float | None, float | None]:
         ncpu = None
     reading = pressure.read(loadavg, meminfo, ncpu)
     return (reading.load_per_cpu, reading.mem_available_pct)
+
+
+def load_hygiene_view(settings_error, *, root=None, env=None, run=None):
+    """`(error, uncovered)` for the hygiene row, or `(None, None)` with no reading.
+
+    `error` names rules `korapy disk` would refuse (a bad rule, or an
+    image rule with no wiring yet): the row fails loudly, never
+    silently doing nothing. `uncovered` lists per-ticket artifact
+    paths under the cache or state base whose names carry a live
+    worktree (or main clone) token while sitting outside every
+    declared rule root: the row warns naming them. Anything unreadable
+    on the way there reads as no reading, never a failure here: the
+    settings row already covers broken ground. Only production calls
+    this; tests inject the pair into `Env` directly, or pass a temp
+    root with fakes.
+    """
+    if settings_error is not None:
+        return (None, None)
+    if root is None:
+        try:
+            root = settings.find_root(os.getcwd())
+        except (OSError, settings.SettingsError):
+            return (None, None)
+    if not root:
+        return (None, None)
+    try:
+        hrules = hygiene.rules(root)
+    except settings.SettingsError as err:
+        return (str(err), None)
+    for name, rule in hrules.items():
+        if rule.kind == "image":
+            return (f"[hygiene.{name}] image rules are not planned yet", None)
+    try:
+        hroots = hygiene.declared_roots(hrules, root=root, env=env)
+    except settings.SettingsError as err:
+        return (str(err), None)
+    if run is None:
+        run = gc.git
+    tokens: set[str] = set()
+    try:
+        names = settings.repo_names(root)
+    except settings.SettingsError:
+        names = []
+    for name in names:
+        try:
+            resolved = settings.load(root=root, repo=name, env=env)
+            clone = resolved["clone.path"]
+        except (settings.SettingsError, KeyError):
+            continue
+        if not os.path.isabs(clone):
+            clone = os.path.normpath(os.path.join(root, clone))
+        tokens.add(hygiene.worktree_token(os.path.realpath(clone)))
+        try:
+            proc = run(["worktree", "list", "--porcelain"], cwd=clone)
+        except Exception:  # noqa: BLE001 - an unreachable git only narrows the tokens
+            continue
+        if proc.returncode != 0:
+            continue
+        try:
+            listed = worktrees.parse_worktree_list(proc.stdout or "")
+        except Exception:  # noqa: BLE001 - an unparsable listing only narrows the tokens
+            continue
+        for path in listed:
+            tokens.add(hygiene.worktree_token(path))
+    if not tokens:
+        return (None, [])
+    grounds = [os.path.realpath(value) for value in hroots.values()]
+    uncovered: list[str] = []
+    for base in (paths.cache_dir(env), paths.state_dir(env)):
+        try:
+            names_here = sorted(os.listdir(base))
+        except OSError:
+            continue
+        for entry_name in names_here:
+            if not any(token in entry_name for token in tokens):
+                continue
+            full = os.path.join(base, entry_name)
+            real = os.path.realpath(full)
+            if any(real == ground or real.startswith(ground + os.sep) for ground in grounds):
+                continue
+            uncovered.append(full)
+    return (None, sorted(uncovered))
 
 
 def _load_heavy_lane():
@@ -2990,6 +3116,7 @@ def production_env() -> Env:
     hub_token = read_hub_token() if hub_url else None
     hub_auth = load_hub_auth(hub_url)
     hub_probe = load_hub_probe(hub_url, hub_token)
+    hygiene_error, hygiene_uncovered = load_hygiene_view(settings_error)
     profile_state = load_profile_state(resolved, settings_error)
     try:
         from korapy.github import transport as ghtransport
@@ -3043,6 +3170,8 @@ def production_env() -> Env:
         quota_view=load_quota_view(resolved),
         github_transport=github_transport,
         merge_setup=load_merge_setup(),
+        hygiene_error=hygiene_error,
+        hygiene_uncovered=hygiene_uncovered,
     )
 
 

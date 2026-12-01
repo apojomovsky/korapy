@@ -153,14 +153,24 @@ branch name, body and added lines against the list.
 A project declares its own host hygiene rules in the ops root's
 `korapy.toml` as top-level `[hygiene.<name>]` tables, one table per
 rule. Each rule names the repo it belongs to and exactly one kind:
-`dir` (`base` plus `path` with an `age`, `count` or `size` selector),
-`image` (a repo-scoped `prefix` with the `unreferenced` selector), or
-`session` (`base` plus `path` with `retention_days`). Tables are
-strict: an unknown key, a bad selector, a prefix that does not start
-with the rule's repo, and overlapping image prefixes are all
+`dir` (`base` plus `path` with an `age`, `count`, `size` or `worktree`
+selector), `image` (a repo-scoped `prefix` with the `unreferenced`
+selector), or `session` (`base` plus `path` with `retention_days`). A
+`worktree` dir rule is ticket-keyed: it also sets `owner = "worktree"`
+and a `template` with one `{worktree}` placeholder naming one entry
+(for example `build-{worktree}`), plus an optional `grace_hours`
+(default 1). A matching entry is a candidate when its worktree no
+longer exists, or its ticket is done with no live unit, and nothing
+wrote to it within the grace; open tickets and the main clone's entry
+are never candidates, and entries matching no template are skipped.
+Tables are strict: an unknown key, a bad selector, a prefix that does
+not start with the rule's repo, and overlapping image prefixes are all
 configuration errors (exit 4) that refuse the whole load. Roots must
 sit strictly below their base and never touch protected ground
 (home, clones, worktree roots, state, sessions, cache, ledgers).
+`korapy disk` plans every rule and `--apply` removes the safe rows
+after re-verifying each proof; a declared image rule refuses with exit
+4 until image planning ships, never silently doing nothing.
 Details: [`15-project-hygiene.md`](15-project-hygiene.md).
 
 ## GitHub transport

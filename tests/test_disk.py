@@ -679,5 +679,184 @@ class CliTest(DiskCase):
         self.assertIn("korapy.disk", settings.PROVIDERS)
 
 
+class ManagedSweepTest(DiskCase):
+    def test_a_managed_root_skips_the_big_dir_sweep(self):
+        managed = os.path.join(self.cache, "acme-builds")
+        os.makedirs(managed)
+        sizes = lambda path: 2 * GB if path == managed else 0
+        bare = self.plan(walk=sizes)
+        self.assertTrue(any(c.path == managed and c.kind == "unproven" for c in bare.candidates))
+        covered = self.plan(walk=sizes, managed=(managed,))
+        self.assertFalse(any(c.path == managed for c in covered.candidates))
+
+    def test_unmanaged_big_dirs_still_report(self):
+        managed = os.path.join(self.cache, "acme-builds")
+        other = os.path.join(self.cache, "blobs")
+        os.makedirs(managed)
+        os.makedirs(other)
+        sizes = lambda path: 2 * GB if path in (managed, other) else 0
+        planned = self.plan(walk=sizes, managed=(managed,))
+        self.assertFalse(any(c.path == managed for c in planned.candidates))
+        self.assertTrue(any(c.path == other and c.kind == "unproven" for c in planned.candidates))
+
+
+class HygieneWireTest(DiskCase):
+    def test_to_disk_candidate_preserves_fields(self):
+        from korapy import hygiene
+
+        row = hygiene.Candidate("hygiene-dir", "/x/build-1", 9, "proof", True)
+        found = diskcli.to_disk_candidate(row)
+        self.assertEqual(
+            (found.kind, found.path, found.bytes, found.proof, found.safe),
+            ("hygiene-dir", "/x/build-1", 9, "proof", True),
+        )
+
+    def test_split_candidates_separates_hygiene_kinds(self):
+        from korapy import hygiene
+
+        rows = [
+            disk.Candidate("session", "/s/a", 1, "p", True),
+            disk.Candidate(hygiene.HYGIENE_DIR, "/c/b", 2, "p", True),
+            disk.Candidate(hygiene.HYGIENE_SESSION, "/s/c", 3, "p", False),
+        ]
+        core, extra = diskcli.split_candidates(rows)
+        self.assertEqual([c.path for c in core], ["/s/a"])
+        self.assertEqual([c.path for c in extra], ["/c/b", "/s/c"])
+
+    def test_production_scan_lists_files_dirs_and_links(self):
+        from korapy import hygiene
+
+        root = os.path.join(self.cache, "scan-root")
+        os.makedirs(os.path.join(root, "sub"))
+        with open(os.path.join(root, "sub", "blob.bin"), "wb") as handle:
+            handle.write(b"x" * 64)
+        with open(os.path.join(root, "top.txt"), "wb") as handle:
+            handle.write(b"y" * 32)
+        os.symlink(os.path.join(root, "top.txt"), os.path.join(root, "link.txt"))
+        found = {entry.path: entry for entry in diskcli.production_scan(root)}
+        self.assertEqual(
+            set(found),
+            {os.path.join(root, name) for name in ("sub", "top.txt", "link.txt")},
+        )
+        self.assertTrue(found[os.path.join(root, "link.txt")].is_symlink)
+        self.assertFalse(found[os.path.join(root, "sub")].is_symlink)
+        self.assertIsNotNone(found[os.path.join(root, "sub")].mtime)
+        self.assertGreaterEqual(found[os.path.join(root, "sub")].size, 64)
+        self.assertIsInstance(found[os.path.join(root, "top.txt")], hygiene.DirEntry)
+
+    def test_production_scan_of_a_missing_root_is_empty(self):
+        self.assertEqual(diskcli.production_scan(os.path.join(self.tmp.name, "gone")), [])
+
+    def write_ops(self, text):
+        ops = os.path.join(self.tmp.name, "ops")
+        os.makedirs(ops, exist_ok=True)
+        with open(os.path.join(ops, "korapy.toml"), "w", encoding="utf-8") as handle:
+            handle.write(text)
+        return ops
+
+    def test_ticket_worktrees_lists_pairs_and_mains(self):
+        ops = self.write_ops('[[repo]]\nname = "acme"\nclone.path = "main"\n')
+        porcelain = "worktree /wt/acme/.worktrees/1102-slug\nbranch refs/heads/feat/1102-slug\n"
+
+        def run(args, cwd):
+            self.assertEqual(args[:2], ["worktree", "list"])
+            return SimpleNamespace(returncode=0, stdout=porcelain, stderr="")
+
+        listing = diskcli.ticket_worktrees(ops, ".worktrees/", run=run)
+        self.assertFalse(listing.failed)
+        self.assertEqual(listing.notes, ())
+        self.assertIn(("/wt/acme/.worktrees/1102-slug", "acme"), listing.pairs)
+        self.assertEqual(listing.mains, (os.path.realpath(os.path.join(ops, "main")),))
+
+    def test_ticket_worktrees_reports_a_failed_listing(self):
+        ops = self.write_ops('[[repo]]\nname = "acme"\nclone.path = "main"\n')
+
+        def run(args, cwd):
+            raise OSError("git is gone")
+
+        listing = diskcli.ticket_worktrees(ops, ".worktrees/", run=run)
+        self.assertTrue(listing.failed)
+        self.assertEqual(listing.pairs, ())
+        self.assertTrue(any("acme" in note for note in listing.notes))
+
+
+OPS_TOML = (
+    '[[repo]]\nname = "acme"\nclone.path = "main"\n'
+    "[hygiene.acme-builds]\n"
+    'repo = "acme"\nkind = "dir"\nbase = "cache"\n'
+    'path = "acme/builds"\nselector = "worktree"\n'
+    'owner = "worktree"\ntemplate = "build-{worktree}"\n'
+)
+
+
+class HygieneDiskCliTest(DiskCase):
+    def write_ops(self):
+        ops = os.path.join(self.tmp.name, "ops")
+        os.makedirs(ops, exist_ok=True)
+        with open(os.path.join(ops, "korapy.toml"), "w", encoding="utf-8") as handle:
+            handle.write(OPS_TOML)
+        return ops
+
+    def old_build_dir(self):
+        target = os.path.join(self.cache, "acme", "builds", "build-1102-slug")
+        os.makedirs(target)
+        with open(os.path.join(target, "out.bin"), "wb") as handle:
+            handle.write(b"z" * 128)
+        old = T0 - 9 * 3600
+        for root, dirs, files in os.walk(os.path.join(self.cache, "acme")):
+            for name in dirs + files:
+                os.utime(os.path.join(root, name), (old, old))
+            os.utime(root, (old, old))
+        return target
+
+    def run_disk(self, ops, args):
+        with mock.patch.dict(
+            os.environ,
+            {
+                "KORAPY_STATE": self.state,
+                "KORAPY_CACHE": self.cache,
+                "KORAPY_SESSIONS": self.sessions,
+                "KORAPY_CONFIG": os.path.join(self.tmp.name, "config"),
+            },
+        ):
+            with mock.patch.object(diskcli.settings, "find_root", return_value=ops):
+                with mock.patch.object(diskcli, "production_live", return_value=set()):
+                    with mock.patch.object(diskcli, "production_gc_rows", return_value=([], [])):
+                        with mock.patch.object(
+                            gc,
+                            "git",
+                            return_value=SimpleNamespace(returncode=0, stdout="", stderr=""),
+                        ):
+                            with mock.patch.object(
+                                diskcli,
+                                "production_remove",
+                                _REAL_PRODUCTION_REMOVE,
+                            ):
+                                out, err = io.StringIO(), io.StringIO()
+                                with redirect_stdout(out), redirect_stderr(err):
+                                    code = diskcli.cmd_disk(args)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_disk_plans_hygiene_rows(self):
+        target = self.old_build_dir()
+        code, out, _ = self.run_disk(self.write_ops(), argparse.Namespace(json=True, apply=False))
+        self.assertEqual(code, 0)
+        doc = json.loads(out)
+        rows = [c for c in doc["candidates"] if c["path"] == target]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["kind"], "hygiene-dir")
+        self.assertTrue(rows[0]["safe"])
+        self.assertIn("gone", rows[0]["proof"])
+
+    def test_disk_apply_removes_a_still_safe_hygiene_row(self):
+        target = self.old_build_dir()
+        code, out, err = self.run_disk(self.write_ops(), argparse.Namespace(json=True, apply=True))
+        self.assertEqual(code, 0)
+        doc = json.loads(out)
+        self.assertIn(target, doc["apply"]["removed"])
+        self.assertFalse(os.path.exists(target))
+        self.assertIn("applied: removed", err)
+
+
 if __name__ == "__main__":
     unittest.main()

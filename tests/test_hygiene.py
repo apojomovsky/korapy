@@ -1273,5 +1273,510 @@ class ResolverGuardTest(unittest.TestCase):
         self.assertEqual(_rule_path_joins_in(tree), [("declared_roots", 2)])
 
 
+def wt_rule(**over):
+    rule = {
+        "repo": "acme",
+        "kind": "dir",
+        "base": "cache",
+        "path": "acme/builds",
+        "selector": "worktree",
+        "owner": "worktree",
+        "template": "build-{worktree}",
+    }
+    rule.update(over)
+    return rule
+
+
+HOUR = 3600
+
+
+def wt_plan(
+    raw,
+    entries_by_root,
+    *,
+    entries=(),
+    live=frozenset(),
+    worktrees=(),
+    mains=(),
+    now=NOW,
+    roots=None,
+):
+    """`hygiene.plan` over `raw` tables with a fake scan and fake worktrees."""
+    rules = hygiene.check_table(raw, "korapy.toml")
+    if roots is None:
+        roots = {name: "/cache/builds" for name in raw}
+
+    def scan(root):
+        return list(entries_by_root.get(root, []))
+
+    return hygiene.plan(
+        rules,
+        roots,
+        now=now,
+        scan=scan,
+        entries=list(entries),
+        live=live,
+        worktrees=None if worktrees is None else list(worktrees),
+        mains=list(mains),
+    )
+
+
+class WorktreeConfigCase(unittest.TestCase):
+    def test_worktree_selector_parses_with_defaults(self):
+        rules = hygiene.check_table({"acme-builds": wt_rule()}, "korapy.toml")
+        rule = rules["acme-builds"]
+        self.assertEqual(
+            (rule.selector, rule.owner, rule.template, rule.grace_hours),
+            ("worktree", "worktree", "build-{worktree}", 1),
+        )
+
+    def test_explicit_grace_hours_parses(self):
+        rules = hygiene.check_table({"x": wt_rule(grace_hours=5)}, "korapy.toml")
+        self.assertEqual(rules["x"].grace_hours, 5)
+
+    def test_zero_grace_is_allowed(self):
+        rules = hygiene.check_table({"x": wt_rule(grace_hours=0)}, "korapy.toml")
+        self.assertEqual(rules["x"].grace_hours, 0)
+
+    def test_missing_owner_is_refused(self):
+        raw = wt_rule()
+        del raw["owner"]
+        with self.assertRaisesRegex(settings.SettingsError, "owner"):
+            hygiene.check_table({"x": raw}, "korapy.toml")
+
+    def test_wrong_owner_is_refused(self):
+        with self.assertRaisesRegex(settings.SettingsError, "owner"):
+            hygiene.check_table({"x": wt_rule(owner="ticket")}, "korapy.toml")
+
+    def test_missing_template_is_refused(self):
+        raw = wt_rule()
+        del raw["template"]
+        with self.assertRaisesRegex(settings.SettingsError, "template"):
+            hygiene.check_table({"x": raw}, "korapy.toml")
+
+    def test_template_without_a_placeholder_is_refused(self):
+        with self.assertRaisesRegex(settings.SettingsError, "template"):
+            hygiene.check_table({"x": wt_rule(template="builds")}, "korapy.toml")
+
+    def test_template_with_two_placeholders_is_refused(self):
+        with self.assertRaisesRegex(settings.SettingsError, "template"):
+            hygiene.check_table(
+                {"x": wt_rule(template="build-{worktree}-{worktree}")}, "korapy.toml"
+            )
+
+    def test_template_with_a_separator_is_refused(self):
+        with self.assertRaisesRegex(settings.SettingsError, "template"):
+            hygiene.check_table({"x": wt_rule(template="build/{worktree}")}, "korapy.toml")
+
+    def test_bad_grace_values_are_refused(self):
+        for bad in (-1, True, "1", 1.5):
+            with self.subTest(grace=bad):
+                with self.assertRaises(settings.SettingsError):
+                    hygiene.check_table({"x": wt_rule(grace_hours=bad)}, "korapy.toml")
+
+    def test_age_selector_refuses_worktree_keys(self):
+        for key in ("owner", "template", "grace_hours"):
+            with self.subTest(key=key):
+                with self.assertRaisesRegex(settings.SettingsError, key):
+                    hygiene.check_table({"x": dir_rule(**{key: "worktree"})}, "korapy.toml")
+
+    def test_worktree_selector_refuses_age_keys(self):
+        for raw in (wt_rule(days=7), wt_rule(keep=2), wt_rule(max_bytes=10)):
+            with self.subTest(raw=raw):
+                with self.assertRaises(settings.SettingsError):
+                    hygiene.check_table({"x": raw}, "korapy.toml")
+
+    def test_token_is_the_dashed_worktree_basename(self):
+        self.assertEqual(
+            hygiene.worktree_token("/ops/main/.worktrees/1102-some-slug"), "1102-some-slug"
+        )
+        self.assertEqual(hygiene.worktree_token("/ops/main"), "main")
+
+
+class WorktreePlanCase(unittest.TestCase):
+    ROOT = "/cache/builds"
+
+    def by_path(self, candidates):
+        return {found.path: found for found in candidates}
+
+    def test_done_ticket_with_a_gone_worktree_is_safe(self):
+        candidates, _notes = wt_plan(
+            {"acme-builds": wt_rule()},
+            {self.ROOT: [entry(f"{self.ROOT}/build-1102-slug", mtime=NOW - 2 * HOUR)]},
+            entries=[finished_entry("acme", 1102)],
+            live=set(),
+        )
+        (found,) = candidates
+        self.assertEqual((found.kind, found.safe), ("hygiene-dir", True))
+        self.assertIn("acme-builds", found.proof)
+        self.assertIn("acme-1102", found.proof)
+        self.assertIn("gone", found.proof)
+        self.assertIn("2h", found.proof)
+
+    def test_open_ticket_is_kept_even_when_its_worktree_is_gone(self):
+        candidates, _notes = wt_plan(
+            {"acme-builds": wt_rule()},
+            {self.ROOT: [entry(f"{self.ROOT}/build-1102-slug", mtime=NOW - 9 * HOUR)]},
+            entries=[live_entry("acme", 1102)],
+            live=set(),
+        )
+        (found,) = candidates
+        self.assertEqual(found.kind, "hygiene-dir")
+        self.assertFalse(found.safe)
+        self.assertIn("still open", found.proof)
+        self.assertIn("acme-1102", found.proof)
+
+    def test_live_unit_keeps_a_done_ticket(self):
+        candidates, _notes = wt_plan(
+            {"acme-builds": wt_rule()},
+            {self.ROOT: [entry(f"{self.ROOT}/build-1102-slug", mtime=NOW - 9 * HOUR)]},
+            entries=[finished_entry("acme", 1102)],
+            live={("acme", 1102)},
+        )
+        (found,) = candidates
+        self.assertFalse(found.safe)
+        self.assertIn("live unit", found.proof)
+
+    def test_entry_written_within_grace_is_kept(self):
+        candidates, _notes = wt_plan(
+            {"acme-builds": wt_rule()},
+            {self.ROOT: [entry(f"{self.ROOT}/build-1102-slug", mtime=NOW - 30 * 60)]},
+            entries=[finished_entry("acme", 1102)],
+            live=set(),
+        )
+        (found,) = candidates
+        self.assertFalse(found.safe)
+        self.assertIn("grace", found.proof)
+
+    def test_boundary_grace_is_kept(self):
+        candidates, _notes = wt_plan(
+            {"acme-builds": wt_rule()},
+            {self.ROOT: [entry(f"{self.ROOT}/build-1102-slug", mtime=NOW - HOUR)]},
+            entries=[finished_entry("acme", 1102)],
+            live=set(),
+        )
+        (found,) = candidates
+        self.assertFalse(found.safe)
+
+    def test_shared_cache_matches_no_template(self):
+        candidates, notes = wt_plan(
+            {"acme-builds": wt_rule()},
+            {self.ROOT: [entry(f"{self.ROOT}/shared-cache", mtime=NOW - 9 * HOUR)]},
+            entries=[finished_entry("acme", 1102)],
+            live=set(),
+        )
+        self.assertEqual(candidates, ())
+        self.assertEqual(len(notes), 1)
+        self.assertIn("shared-cache", notes[0])
+        self.assertIn("no ticket template", notes[0])
+
+    def test_main_clone_is_never_a_candidate(self):
+        candidates, _notes = wt_plan(
+            {"acme-builds": wt_rule()},
+            {self.ROOT: [entry(f"{self.ROOT}/build-main", mtime=NOW - 9 * HOUR)]},
+            entries=[finished_entry("acme", 1102)],
+            live=set(),
+            mains=["/wt/main"],
+        )
+        (found,) = candidates
+        self.assertFalse(found.safe)
+        self.assertIn("main clone", found.proof)
+
+    def test_unknown_ticket_with_a_gone_worktree_is_safe(self):
+        candidates, _notes = wt_plan(
+            {"acme-builds": wt_rule()},
+            {self.ROOT: [entry(f"{self.ROOT}/build-1102-slug", mtime=NOW - 9 * HOUR)]},
+            entries=[],
+            live=set(),
+        )
+        (found,) = candidates
+        self.assertTrue(found.safe)
+        self.assertIn("no registry entry", found.proof)
+        self.assertIn("gone", found.proof)
+
+    def test_unknown_ticket_with_a_live_worktree_is_kept(self):
+        candidates, _notes = wt_plan(
+            {"acme-builds": wt_rule()},
+            {self.ROOT: [entry(f"{self.ROOT}/build-1102-slug", mtime=NOW - 9 * HOUR)]},
+            entries=[],
+            live=set(),
+            worktrees=[("/wt/acme/.worktrees/1102-slug", "acme")],
+        )
+        (found,) = candidates
+        self.assertFalse(found.safe)
+        self.assertIn("no registry entry", found.proof)
+
+    def test_done_ticket_with_a_live_worktree_is_safe(self):
+        candidates, _notes = wt_plan(
+            {"acme-builds": wt_rule()},
+            {self.ROOT: [entry(f"{self.ROOT}/build-1102-slug", mtime=NOW - 9 * HOUR)]},
+            entries=[finished_entry("acme", 1102)],
+            live=set(),
+            worktrees=[("/wt/acme/.worktrees/1102-slug", "acme")],
+        )
+        (found,) = candidates
+        self.assertTrue(found.safe)
+        self.assertIn("no live unit", found.proof)
+
+    def test_live_worktree_of_another_repo_is_kept(self):
+        candidates, _notes = wt_plan(
+            {"acme-builds": wt_rule()},
+            {self.ROOT: [entry(f"{self.ROOT}/build-1102-slug", mtime=NOW - 9 * HOUR)]},
+            entries=[finished_entry("acme", 1102)],
+            live=set(),
+            worktrees=[("/wt/other/.worktrees/1102-slug", "other")],
+        )
+        (found,) = candidates
+        self.assertFalse(found.safe)
+        self.assertIn("another repo", found.proof)
+
+    def test_entry_without_a_ticket_number_is_kept(self):
+        candidates, _notes = wt_plan(
+            {"acme-builds": wt_rule()},
+            {self.ROOT: [entry(f"{self.ROOT}/build-cache", mtime=NOW - 9 * HOUR)]},
+            entries=[],
+            live=set(),
+        )
+        (found,) = candidates
+        self.assertFalse(found.safe)
+        self.assertIn("cannot prove the ticket", found.proof)
+
+    def test_unreadable_live_listing_keeps_every_entry(self):
+        candidates, notes = wt_plan(
+            {"acme-builds": wt_rule()},
+            {self.ROOT: [entry(f"{self.ROOT}/build-1102-slug", mtime=NOW - 9 * HOUR)]},
+            entries=[finished_entry("acme", 1102)],
+            live=None,
+        )
+        (found,) = candidates
+        self.assertFalse(found.safe)
+        self.assertIn("live listing failed", found.proof)
+        self.assertTrue(any("unreadable" in note for note in notes))
+
+    def test_unreadable_worktree_listing_keeps_every_entry(self):
+        candidates, notes = wt_plan(
+            {"acme-builds": wt_rule()},
+            {self.ROOT: [entry(f"{self.ROOT}/build-1102-slug", mtime=NOW - 9 * HOUR)]},
+            entries=[finished_entry("acme", 1102)],
+            live=set(),
+            worktrees=None,
+        )
+        (found,) = candidates
+        self.assertFalse(found.safe)
+        self.assertIn("worktree listing failed", found.proof)
+        self.assertTrue(any("unreadable" in note for note in notes))
+
+    def test_symlink_is_dropped_with_a_note(self):
+        candidates, notes = wt_plan(
+            {"acme-builds": wt_rule()},
+            {
+                self.ROOT: [
+                    entry(f"{self.ROOT}/build-1102-slug", mtime=NOW - 9 * HOUR, symlink=True)
+                ]
+            },
+            entries=[finished_entry("acme", 1102)],
+            live=set(),
+        )
+        self.assertEqual(candidates, ())
+        self.assertTrue(any("is a symlink" in note for note in notes))
+
+
+class WorktreeApplyCase(unittest.TestCase):
+    ROOT = "/cache/builds"
+
+    def run_apply(
+        self,
+        old,
+        fresh,
+        *,
+        entries=(),
+        live=frozenset(),
+        worktrees=(),
+        mains=(),
+        remove=None,
+        candidates=None,
+        fresh_worktrees="plan",
+        fresh_live="plan",
+    ):
+        rules = hygiene.check_table({"acme-builds": wt_rule()}, "korapy.toml")
+        roots = {"acme-builds": self.ROOT}
+        if fresh_worktrees == "plan":
+            fresh_worktrees = worktrees
+        if fresh_live == "plan":
+            fresh_live = live
+        if candidates is None:
+            planned, _ = hygiene.plan(
+                rules,
+                roots,
+                now=NOW,
+                scan=lambda root: list(old),
+                entries=list(entries),
+                live=live,
+                worktrees=None if worktrees is None else list(worktrees),
+                mains=list(mains),
+            )
+            candidates = planned
+        removed = []
+        result = hygiene.apply(
+            candidates,
+            rules=rules,
+            roots=roots,
+            now=NOW,
+            scan=lambda root: list(fresh),
+            entries=list(entries),
+            live=fresh_live,
+            worktrees=None if fresh_worktrees is None else list(fresh_worktrees),
+            mains=list(mains),
+            remove=removed.append if remove is None else remove,
+        )
+        return result, removed
+
+    def test_apply_removes_a_still_safe_entry(self):
+        old = [entry(f"{self.ROOT}/build-1102-slug", mtime=NOW - 9 * HOUR, size=7)]
+        result, removed = self.run_apply(
+            old, old, entries=[finished_entry("acme", 1102)], live=set()
+        )
+        self.assertEqual(result.removed, [f"{self.ROOT}/build-1102-slug"])
+        self.assertEqual(result.kept, [])
+        self.assertEqual(removed, [f"{self.ROOT}/build-1102-slug"])
+
+    def test_apply_keeps_an_entry_touched_since_the_plan(self):
+        old = [entry(f"{self.ROOT}/build-1102-slug", mtime=NOW - 9 * HOUR, size=7)]
+        fresh = [entry(f"{self.ROOT}/build-1102-slug", mtime=NOW, size=7)]
+        result, removed = self.run_apply(
+            old, fresh, entries=[finished_entry("acme", 1102)], live=set()
+        )
+        self.assertEqual(result.removed, [])
+        self.assertEqual(removed, [])
+        (path, reason) = result.kept[0]
+        self.assertEqual(path, f"{self.ROOT}/build-1102-slug")
+        self.assertIn("grace", reason)
+
+    def test_apply_keeps_a_ticket_that_reopened(self):
+        old = [entry(f"{self.ROOT}/build-1102-slug", mtime=NOW - 9 * HOUR, size=7)]
+        result, removed = self.run_apply(
+            old,
+            old,
+            entries=[finished_entry("acme", 1102)],
+            live=set(),
+            fresh_live={("acme", 1102)},
+        )
+        self.assertEqual(result.removed, [])
+        self.assertEqual(removed, [])
+        self.assertIn("live unit", result.kept[0][1])
+
+    def test_apply_keeps_an_entry_whose_worktree_reappeared(self):
+        old = [entry(f"{self.ROOT}/build-1102-slug", mtime=NOW - 9 * HOUR, size=7)]
+        result, removed = self.run_apply(old, old, entries=[], live=set(), fresh_worktrees=None)
+        self.assertEqual(result.removed, [])
+        self.assertEqual(removed, [])
+        self.assertIn("worktree listing failed", result.kept[0][1])
+
+    def test_removal_failures_are_kept_with_their_reason(self):
+        old = [entry(f"{self.ROOT}/build-1102-slug", mtime=NOW - 9 * HOUR, size=7)]
+
+        def fail(path):
+            raise OSError("read-only")
+
+        result, _removed = self.run_apply(
+            old, old, entries=[finished_entry("acme", 1102)], live=set(), remove=fail
+        )
+        self.assertEqual(result.removed, [])
+        self.assertIn("read-only", result.kept[0][1])
+
+    def test_unsafe_rows_are_never_eligible(self):
+        rows = [
+            hygiene.Candidate(
+                hygiene.HYGIENE_DIR, f"{self.ROOT}/build-1102-slug", 7, "kept: young", False
+            )
+        ]
+        result, removed = self.run_apply(
+            [], [], entries=[finished_entry("acme", 1102)], live=set(), candidates=rows
+        )
+        self.assertEqual(result.removed, [])
+        self.assertEqual(removed, [])
+        self.assertIn("not eligible", result.kept[0][1])
+
+    def test_unknown_kinds_are_never_eligible(self):
+        rows = [hygiene.Candidate("pr-body", f"{self.ROOT}/x", 7, "old draft", True)]
+        result, removed = self.run_apply([], [], candidates=rows)
+        self.assertEqual(result.removed, [])
+        self.assertEqual(removed, [])
+        self.assertIn("not eligible", result.kept[0][1])
+
+    def test_candidate_outside_the_roots_is_refused(self):
+        rows = [
+            hygiene.Candidate(hygiene.HYGIENE_DIR, "/elsewhere/build-1102-slug", 7, "safe", True)
+        ]
+        result, removed = self.run_apply([], [], candidates=rows)
+        self.assertEqual(result.removed, [])
+        self.assertEqual(removed, [])
+        self.assertIn("outside a declared root", result.kept[0][1])
+
+    def test_candidate_symlink_is_refused_even_when_the_scan_lies(self):
+        import os
+        import tempfile
+
+        with tempfile.TemporaryDirectory(prefix="korapy-hygiene-") as tmp:
+            target = os.path.join(tmp, "real")
+            os.mkdir(target)
+            link = os.path.join(tmp, "build-1102-slug")
+            os.symlink(target, link)
+            lying = [hygiene.DirEntry(path=link, mtime=NOW - 9 * HOUR, size=7)]
+            rules = hygiene.check_table({"acme-builds": wt_rule()}, "korapy.toml")
+            roots = {"acme-builds": tmp}
+            planned, _ = hygiene.plan(
+                rules,
+                roots,
+                now=NOW,
+                scan=lambda root: list(lying),
+                entries=[finished_entry("acme", 1102)],
+                live=set(),
+            )
+            self.assertTrue(planned and planned[0].safe)
+            removed = []
+            result = hygiene.apply(
+                planned,
+                rules=rules,
+                roots=roots,
+                now=NOW,
+                scan=lambda root: list(lying),
+                entries=[finished_entry("acme", 1102)],
+                live=set(),
+                remove=removed.append,
+            )
+            self.assertEqual(result.removed, [])
+            self.assertEqual(removed, [])
+            self.assertIn("symlink", result.kept[0][1])
+
+    def test_session_rows_apply_through_the_same_path(self):
+        rules = hygiene.check_table({"acme-old": session_rule()}, "korapy.toml")
+        roots = {"acme-old": "/sessions/acme-old"}
+        leaf_path = "/sessions/acme-old/acme-7"
+        old = [entry(leaf_path, mtime=NOW - 40 * DAY, size=3)]
+        planned, _ = hygiene.plan(
+            rules,
+            roots,
+            now=NOW,
+            scan=lambda root: list(old),
+            entries=[finished_entry("acme", 7)],
+            live=set(),
+        )
+        self.assertTrue(planned and planned[0].safe)
+        removed = []
+        result = hygiene.apply(
+            planned,
+            rules=rules,
+            roots=roots,
+            now=NOW,
+            scan=lambda root: list(old),
+            entries=[finished_entry("acme", 7)],
+            live=set(),
+            remove=removed.append,
+        )
+        self.assertEqual(result.removed, [leaf_path])
+        self.assertEqual(removed, [leaf_path])
+
+
 if __name__ == "__main__":
     unittest.main()

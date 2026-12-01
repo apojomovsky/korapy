@@ -1,8 +1,11 @@
 """`korapy disk`: pressure, a reclaim plan, and an opt-in apply.
 
-Plan-only by default. `--apply` removes only the safe `pr-body` and
-`session` candidates after re-verifying each proof; worktree reclaim stays
-with `korapy gc --apply`.
+Plan-only by default. `--apply` removes only the safe `pr-body`,
+`session` and hygiene candidates after re-verifying each proof;
+worktree reclaim stays with `korapy gc --apply`. Declared
+`[hygiene.*]` rules join the plan through `hygiene.plan`; a bad rule
+or an image rule (not planned yet) refuses the command with exit 4,
+never silently doing nothing.
 """
 
 import argparse
@@ -10,8 +13,9 @@ import json
 import os
 import shutil
 import sys
+from typing import NamedTuple
 
-from korapy import disk, gc, gccli, paths, projects, registry, settings, units, worktrees
+from korapy import disk, gc, gccli, hygiene, paths, projects, registry, settings, units, worktrees
 
 OK, NOTHING, UNREACHABLE, USAGE = 0, 1, 3, 4
 
@@ -39,6 +43,125 @@ def production_remove(roots):
             os.remove(path)
 
     return remove
+
+
+#: The hygiene candidate kinds, split out of the disk plan for `hygiene.apply`.
+HYGIENE_KINDS = (hygiene.HYGIENE_DIR, hygiene.HYGIENE_SESSION)
+
+
+class WorktreeListing(NamedTuple):
+    """Live worktrees and main clones per repo, for the ticket-keyed rules."""
+
+    pairs: tuple
+    mains: tuple
+    notes: tuple
+    failed: bool
+
+
+def to_disk_candidate(row):
+    """`row` as a `disk.Candidate`: the plan renders and applies both shapes."""
+    return disk.Candidate(
+        kind=row.kind, path=row.path, bytes=row.bytes, proof=row.proof, safe=row.safe
+    )
+
+
+def split_candidates(candidates):
+    """`(core, hygiene)`: core rows for `disk.apply`, hygiene rows for `hygiene.apply`."""
+    core = [c for c in candidates if c.kind not in HYGIENE_KINDS]
+    extra = [c for c in candidates if c.kind in HYGIENE_KINDS]
+    return core, extra
+
+
+def production_scan(root):
+    """The hygiene seam: immediate entries as `hygiene.DirEntry` rows.
+
+    Sizes reuse the `disk.measure` walk and mtimes the
+    `disk.newest_mtime` walk; symlinks are reported, never followed.
+    A missing root scans as empty.
+    """
+    try:
+        names = sorted(os.listdir(root))
+    except OSError:
+        return []
+    found = []
+    for name in names:
+        path = os.path.join(root, name)
+        try:
+            is_link = os.path.islink(path)
+        except OSError:
+            continue
+        if is_link:
+            found.append(
+                hygiene.DirEntry(
+                    path=path,
+                    mtime=disk.newest_mtime(path),
+                    size=0,
+                    is_symlink=True,
+                    realpath=os.path.realpath(path),
+                )
+            )
+            continue
+        found.append(
+            hygiene.DirEntry(
+                path=path,
+                mtime=disk.newest_mtime(path),
+                size=disk.measure(path),
+                is_symlink=False,
+                realpath=os.path.realpath(path),
+            )
+        )
+    return found
+
+
+def ticket_worktrees(root, worktrees_setting, *, run=None):
+    """`WorktreeListing` for every repo of the ops root.
+
+    `pairs` is `((worktree path, repo), ...)` from `git worktree list`,
+    `mains` the main-clone paths (never candidates). `run` is the git
+    seam (`gc.git`); tests inject a fake. Any unreadable repo sets
+    `failed`, and the caller keeps every ticket row: a listing that
+    cannot prove a worktree is gone proves nothing.
+    """
+    if run is None:
+        run = gc.git
+    pairs: list = []
+    mains: list = []
+    notes: list = []
+    failed = False
+    try:
+        names = settings.repo_names(root)
+    except settings.SettingsError as err:
+        return WorktreeListing((), (), (str(err),), True)
+    for name in names:
+        try:
+            resolved = settings.load(root=root, repo=name)
+            clone = resolved["clone.path"]
+        except (settings.SettingsError, KeyError) as err:
+            notes.append(f"repo {name}: {err}")
+            failed = True
+            continue
+        clone = clone if os.path.isabs(clone) else os.path.normpath(os.path.join(root, clone))
+        mains.append(os.path.realpath(clone))
+        try:
+            worktrees.root(os.path.realpath(clone), worktrees_setting)
+        except worktrees.WorktreeError as err:
+            notes.append(f"repo {name}: {err}")
+            failed = True
+            continue
+        try:
+            proc = run(["worktree", "list", "--porcelain"], cwd=clone)
+        except Exception as err:  # noqa: BLE001 - an unreachable git keeps everything
+            notes.append(f"repo {name}: worktree listing failed ({err})")
+            failed = True
+            continue
+        if proc.returncode != 0:
+            detail = (proc.stderr or "").strip() or "git failed"
+            notes.append(f"repo {name}: worktree listing failed ({detail})")
+            failed = True
+            continue
+        for path in worktrees.parse_worktree_list(proc.stdout or ""):
+            pairs.append((path, name))
+    return WorktreeListing(tuple(pairs), tuple(mains), tuple(notes), failed)
 
 
 def production_live():
@@ -183,7 +306,26 @@ def cmd_disk(args):
         return USAGE
     root = settings.find_root(os.getcwd())
     worktrees_setting = cfg["git.worktrees"]
-    roots = production_roots(root, worktrees_setting)
+    try:
+        hrules = hygiene.rules(root)
+    except settings.SettingsError as err:
+        _err(str(err))
+        return USAGE
+    try:
+        hroots = hygiene.declared_roots(
+            hrules, root=root, env=None, worktrees_setting=worktrees_setting
+        )
+    except settings.SettingsError as err:
+        _err(str(err))
+        return USAGE
+    unwired = sorted(name for name, rule in hrules.items() if rule.kind == "image")
+    if unwired:
+        _err(
+            f"hygiene rule(s) {', '.join(unwired)}: image rules are declared "
+            "but image planning is not built; refusing"
+        )
+        return USAGE
+    roots = production_roots(root, worktrees_setting) + list(hroots.values())
     gc_rows, gc_notes = production_gc_rows(root, worktrees_setting)
     try:
         entries = registry.load_all()
@@ -192,6 +334,7 @@ def cmd_disk(args):
         return UNREACHABLE
     import time
 
+    now = time.time()
     checked = disk.plan(
         state_dir=state_dir,
         cache_dir=cache_dir,
@@ -202,11 +345,38 @@ def cmd_disk(args):
         session_retention_days=cfg["disk.session_retention_days"],
         usage=disk.production_usage,
         walk=disk.measure,
-        now=time.time(),
+        now=now,
         entries=entries,
         list_fn=production_live,
         gc_rows=gc_rows,
+        managed=tuple(hroots.values()),
     )
+    need_worktrees = any(
+        rule.kind == "dir" and rule.selector == "worktree" for rule in hrules.values()
+    )
+    listing = ticket_worktrees(root, worktrees_setting) if need_worktrees else None
+    if hrules:
+        hrows, hnotes = hygiene.plan(
+            hrules,
+            hroots,
+            now=now,
+            scan=production_scan,
+            entries=entries,
+            live=production_live(),
+            worktrees=None
+            if listing is not None and listing.failed
+            else (listing.pairs if listing is not None else ()),
+            mains=listing.mains if listing is not None else (),
+        )
+        merged = list(checked.candidates) + [to_disk_candidate(row) for row in hrows]
+        merged.sort(key=lambda c: c.bytes, reverse=True)
+        hnotes = tuple(hnotes) + (tuple(listing.notes) if listing is not None else ())
+        checked = disk.Plan(
+            checked.pressure,
+            checked.readings,
+            tuple(merged),
+            tuple(list(checked.notes) + list(hnotes)),
+        )
     if gc_notes:
         checked = disk.Plan(
             checked.pressure,
@@ -218,15 +388,36 @@ def cmd_disk(args):
     if args.apply:
         import time as _time
 
+        apply_now = _time.time()
+        remove = production_remove(roots)
+        core, extra = split_candidates(checked.candidates)
         result = disk.apply(
-            checked.candidates,
-            remove=production_remove(roots),
+            core,
+            remove=remove,
             roots=roots,
             session_retention_days=cfg["disk.session_retention_days"],
-            now=_time.time(),
+            now=apply_now,
             entries=entries,
             list_fn=production_live,
         )
+        if extra:
+            relisting = ticket_worktrees(root, worktrees_setting) if need_worktrees else None
+            hresult = hygiene.apply(
+                extra,
+                rules=hrules,
+                roots=hroots,
+                now=apply_now,
+                scan=production_scan,
+                entries=entries,
+                live=production_live(),
+                worktrees=None
+                if relisting is not None and relisting.failed
+                else (relisting.pairs if relisting is not None else ()),
+                mains=relisting.mains if relisting is not None else (),
+                remove=remove,
+            )
+            result.removed.extend(hresult.removed)
+            result.kept.extend(hresult.kept)
     if args.json:
         sys.stdout.write(plan_json(checked, result))
     else:
@@ -245,12 +436,12 @@ def add_parser(sub):
     """Register `disk` on the top-level subparsers."""
     p = sub.add_parser(
         "disk",
-        help="disk pressure and the reclaim plan; --apply removes safe pr-body and session rows",
+        help="disk pressure and the reclaim plan; --apply removes safe pr-body, session and hygiene rows",
     )
     p.add_argument("--json", action="store_true", help="machine-readable plan")
     p.add_argument(
         "--apply",
         action="store_true",
-        help="remove only the safe pr-body and session candidates (never worktrees)",
+        help="remove only the safe pr-body, session and hygiene candidates (never worktrees)",
     )
     p.set_defaults(func=cmd_disk)

@@ -1,6 +1,6 @@
 # 15: project-declared hygiene rules for gc and disk
 
-Status: partly built (approved option 1: ticket 1, config and validation, ships; the remaining work follows the tickets in section 9). This doc decides how a project declares its own host
+Status: partly built (tickets 1, 2 and 4 shipped planning for dir age, count and size selectors and session rules; ticket 5 shipped the `disk` plan and `--apply` wiring for dir and session rules plus the ticket-keyed `worktree` dir selector and the `hygiene` doctor row. Image planning (ticket 3), the loop automation and the builder-cache decision remain; a declared image rule refuses loudly until image planning ships). This doc decides how a project declares its own host
 hygiene rules for things korapy does not know about, so `korapy
 gc` and `korapy disk` can clean them safely. The remaining work
 follows the tickets in section 9.
@@ -102,9 +102,14 @@ retention_days = 30
 Kinds and their keys:
 
 - `dir`: `base` plus `path` (section 3.1), `selector` one of
-  `age`, `count`, `size`. `age` takes `days`; `count` takes
-  `keep` (newest entries to keep by mtime); `size` takes
-  `max_bytes` (budget for the whole root).
+  `age`, `count`, `size`, `worktree`. `age` takes `days`; `count`
+  takes `keep` (newest entries to keep by mtime); `size` takes
+  `max_bytes` (budget for the whole root); `worktree` is
+  ticket-keyed and takes `owner = "worktree"`, a `template`
+  with exactly one `{worktree}` placeholder naming one entry
+  (for example `build-{worktree}`), and an optional
+  `grace_hours` floor (default 1). Section 4.1 plans the
+  ticket-keyed proof.
 - `image`: `prefix` (a repository name prefix, section 3.2),
   `selector` is always `unreferenced`, optional
   `older_than_days` as a floor so a fresh build is never a
@@ -202,6 +207,21 @@ kept sessions.
   `max_bytes`. Apply re-measures and stops the moment the
   root is under budget; the rest is kept with the reason
   "under budget now".
+- `worktree`: the `{worktree}` placeholder renders the dashed
+  worktree basename (`worktree_token`, the one resolver), so a
+  live worktree renders exactly the entry name it owns. A
+  matching entry is safe when its worktree no longer exists, or
+  its ticket is done by the existing proof (done registry
+  entries, no live unit holds it: the `disk.py` session proof
+  unchanged), and nothing wrote to it within `grace_hours`.
+  Open tickets and the main clone's rendered entry are never
+  candidates; entries matching no template are dropped with a
+  note (shared caches stay out). A token with no leading ticket
+  number, a live worktree with no registry entry, and a live
+  worktree owned by another repo are kept with the reason;
+  unreadable live or worktree listings keep everything with a
+  note. Apply re-plans from a fresh scan and removes only rows
+  safe in both runs.
 
 ### 4.2 Image rules
 
@@ -362,6 +382,16 @@ base = "cache"
 path = "acme/scratch"
 selector = "age"
 days = 7
+
+[hygiene.acme-builds]
+repo = "acme"
+kind = "dir"
+base = "cache"
+path = "acme/builds"
+selector = "worktree"
+owner = "worktree"
+template = "build-{worktree}"
+grace_hours = 1
 ```
 
 `korapy disk` without `--apply` then reports, alongside the
@@ -374,6 +404,8 @@ pressure: low
   [keep] hygiene-image facefeed (tags acme-dev:aa00003; 2.00 GB): kept: built 21h ago, floor is 3d
   [safe] hygiene-dir /home/someone/cache/acme/scratch/run-4 (1.50 GB): rule acme-scratch; untouched for 9d, a regular entry inside the cache dir
   [keep] hygiene-dir /home/someone/cache/acme/scratch/run-9 (5.00 MB): kept: touched 2d ago, rule keeps 7d
+  [safe] hygiene-dir ~/.cache/acme/builds/build-1102-slug (3.00 GB): rule acme-builds; ticket acme-1102 done; worktree gone; untouched for 9h, grace 1h
+  [keep] hygiene-dir ~/.cache/acme/builds/build-1103-other (2.00 GB): kept: ticket acme-1103 is still open (rule acme-builds)
 ```
 
 With `--apply`, each safe row is re-verified just before
@@ -458,7 +490,10 @@ real filesystem in tests.
    human and `--json` output, the ledger and review
    exclusions, the big-dir skip for managed roots, the
    README `--apply` sentence and the `diskcli.py` help
-   text once hygiene rows become apply-eligible.
+   text once hygiene rows become apply-eligible. Shipped for
+   dir and session rules (including the ticket-keyed
+   `worktree` dir selector); image rows still refuse loudly
+   until ticket 3 ships.
 6. Probe follow-ups: settle section 8 on a scratch host and
    file the builder-cache decision (adopt or refuse) with
    evidence.
