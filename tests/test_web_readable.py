@@ -63,6 +63,7 @@ class SnapshotSchemaUnchanged(ServeCase):
                 "attention",
                 "plan",
                 "github",
+                "holds",
             },
         )
 

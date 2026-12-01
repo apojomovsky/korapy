@@ -35,7 +35,7 @@ touched by a read (section 6).
 ## 1. What the API serves, and what it does not
 
 The single source of truth is the `korapy snapshot --json` document
-(schema version 5 today): `schema_version`, `fleet_header` (host, now,
+(schema version 6 today): `schema_version`, `fleet_header` (host, now,
 `tz_offset_s` and `now_iso` carrying the machine's local offset,
 live/stale/finished counts), `agents` rows (id, project, repo, number,
 runtime, role, profile, model, title, state, the panel facts `derived`,
@@ -57,14 +57,18 @@ one record reader in `doctorrecord`; `unknown` when no run has been
 recorded, so the poll never runs a check or a GitHub call) and `plan` (the next starts with their named
 waits, identical waits collapsed with a count and the ticket list,
 and the next-pass countdown, `unknown` when the drive journal has no
-reading), and `github` (the GitHub request budget: `buckets` with one
+reading), `github` (the GitHub request budget: `buckets` with one
 `remaining`/`limit`/`resets_at` reading per bucket (`rest` for the REST
 core budget, `graphql` for the GraphQL budget), `read_at` for the
 reading, and `pacing` with the pacer's remaining cooldown
 (`cooldown_remaining_s`, `limited`). The reading is the last one the
 `gh` seam recorded into its cache file, so no endpoint makes a GitHub
 call; both buckets read as null with null `read_at` when nothing has
-been recorded yet, rendered as "no reading yet").
+been recorded yet, rendered as "no reading yet") and `holds` (the
+paused/frozen loop with its reason and start, the open tickets wearing
+the hold label with null `by`, `since` and `reason` the store does not
+record, and the claim-held area locks: open-pull holders need a tracker
+read, so the pass-time lock stays wider than this list).
 `GET /v1/snapshot` returns that
 document unchanged, built by the same `snapshot.build` with the same
 injected views, so the CLI and the API can never disagree.

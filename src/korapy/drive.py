@@ -107,6 +107,7 @@ production_repo_maps = repomaps.production_repo_maps
 is_project_maps = repomaps.is_project_maps
 tracker_key = repomaps.tracker_key
 project_tracker_key = repomaps.project_tracker_key
+area_configs_for = repomaps.area_configs_for
 _is_project_maps = repomaps.is_project_maps
 _tracker_key = repomaps.tracker_key
 _project_tracker_key = repomaps.project_tracker_key
@@ -2421,32 +2422,6 @@ def milestone_first_for(registered):
             continue
         opted[project.name] = resolved["eligibility.milestone_first"]
     return opted
-
-
-def area_configs_for(registered):
-    """Per-project (prefix, hold_until_merged, fail_open). Pure lookup.
-
-    The one resolver for a pass: `_launching_pass` resolves once and
-    threads the map into `_gate_all` (gate params, extended fetch
-    set) and the claiming pass (in-pass re-check), so a project
-    setting never resolves twice two ways in one pass. A project whose
-    settings fail to load is left out of the map and reads as opted
-    out: the same broken file already fails the pass through the quota
-    settings the main loop resolves for that project, so this reader
-    adds no second problem for the same file.
-    """
-    configs = {}
-    for project in registered:
-        try:
-            resolved = settings.load(root=project.root)
-        except settings.SettingsError:
-            continue
-        configs[project.name] = (
-            resolved["drive.area_prefix"],
-            resolved["drive.area_hold_until_merged"],
-            resolved["drive.area_fail_open"],
-        )
-    return configs
 
 
 def ready_labels_for(registered):
