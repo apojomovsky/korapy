@@ -146,6 +146,12 @@ class ParseRequested(unittest.TestCase):
     def test_no_tags_is_none(self):
         self.assertIsNone(release.last_tag_version(()))
 
+    def test_non_string_tags_are_skipped(self):
+        self.assertEqual(
+            release.last_tag_version((None, 123, "v0.2.0", "nope")),
+            (0, 2, 0),
+        )
+
 
 class ChangelogSection(unittest.TestCase):
     def test_the_section_body_is_found(self):
@@ -197,6 +203,16 @@ class BumpPyproject(unittest.TestCase):
     def test_a_missing_version_line_is_none(self):
         self.assertIsNone(release.bump_pyproject('[project]\nname = "korapy"\n', (0, 2, 0)))
 
+    def test_a_version_pin_outside_project_is_untouched(self):
+        text = '[tool.other]\nversion = "9.9.9"\n[project]\nversion = "0.1.0"\n'
+        self.assertEqual(
+            release.bump_pyproject(text, (0, 2, 0)),
+            '[tool.other]\nversion = "9.9.9"\n[project]\nversion = "0.2.0"\n',
+        )
+
+    def test_no_project_section_is_none(self):
+        self.assertIsNone(release.bump_pyproject('version = "0.1.0"\n', (0, 2, 0)))
+
 
 class Decide(unittest.TestCase):
     def test_a_releasable_tree_has_no_problems(self):
@@ -232,6 +248,14 @@ class Decide(unittest.TestCase):
     def test_a_tree_ahead_of_the_remote_is_refused(self):
         (problem,) = release.decide(good_facts(ahead=1), (0, 2, 0))
         self.assertIn("ahead", problem)
+
+    def test_an_unknown_push_state_is_refused(self):
+        (problem,) = release.decide(good_facts(ahead=None), (0, 2, 0))
+        self.assertIn("unknown", problem)
+
+    def test_unlistable_tags_are_refused(self):
+        (problem,) = release.decide(good_facts(tags=None), (0, 2, 0))
+        self.assertIn("tag", problem)
 
     def test_a_taken_tag_is_refused(self):
         (problem,) = release.decide(good_facts(tags=("v0.1.0", "v0.2.0")), (0, 2, 0))
@@ -315,6 +339,57 @@ class Collect(unittest.TestCase):
         self.assertEqual(facts.tags, ("v0.1.0",))
         self.assertEqual(facts.changelog, CHANGELOG)
         self.assertEqual(release.decide(facts, (0, 2, 0)), [])
+
+    def test_a_failed_tag_list_reads_as_unknown(self):
+        git = FakeGit(
+            {
+                ("rev-parse", "--abbrev-ref", "HEAD"): (0, "master\n"),
+                ("status", "--porcelain"): (0, ""),
+                ("rev-parse", "HEAD"): (0, "abc123\n"),
+                ("rev-parse", "HEAD^{tree}"): (0, TREE + "\n"),
+                ("rev-list", "--count", "HEAD..origin/master"): (0, "0\n"),
+                ("rev-list", "--count", "origin/master..HEAD"): (0, "0\n"),
+                ("tag", "--list", "v*"): (1, "fatal: not a git repository\n"),
+            }
+        )
+        seams = release.Seams(
+            git=git,
+            read=lambda path: CHANGELOG,
+            write=lambda path, text: None,
+            now=lambda: NOW,
+            stamp=lambda: fresh_stamp(),
+        )
+        facts = release.collect("/repo", seams)
+        self.assertIsNone(facts.tags)
+        (problem,) = release.decide(facts, (0, 2, 0))
+        self.assertIn("tag", problem)
+
+    def test_a_failed_ahead_count_reads_as_unknown(self):
+        git = FakeGit(
+            {
+                ("rev-parse", "--abbrev-ref", "HEAD"): (0, "master\n"),
+                ("status", "--porcelain"): (0, ""),
+                ("rev-parse", "HEAD"): (0, "abc123\n"),
+                ("rev-parse", "HEAD^{tree}"): (0, TREE + "\n"),
+                ("rev-list", "--count", "HEAD..origin/master"): (0, "0\n"),
+                ("rev-list", "--count", "origin/master..HEAD"): (
+                    1,
+                    "fatal: no such ref\n",
+                ),
+                ("tag", "--list", "v*"): (0, "v0.1.0\n"),
+            }
+        )
+        seams = release.Seams(
+            git=git,
+            read=lambda path: CHANGELOG,
+            write=lambda path, text: None,
+            now=lambda: NOW,
+            stamp=lambda: fresh_stamp(),
+        )
+        facts = release.collect("/repo", seams)
+        self.assertIsNone(facts.ahead)
+        (problem,) = release.decide(facts, (0, 2, 0))
+        self.assertIn("unknown", problem)
 
 
 class DryRun(unittest.TestCase):
@@ -403,6 +478,112 @@ class RealRun(unittest.TestCase):
         self.assertIn('version = "0.2.0"', stored.files["/repo/pyproject.toml"])
         self.assertIn("release: push with: git push origin master v0.2.0", out)
         self.assertIn(("commit", "-m", "chore(release): v0.2.0"), [c for c, _ in git.calls])
+
+    def test_a_failed_add_refuses_with_exit_1(self):
+        seams, git, stored = seams_for(
+            git={
+                ("rev-parse", "--abbrev-ref", "HEAD"): (0, "master\n"),
+                ("status", "--porcelain"): (0, ""),
+                ("rev-parse", "HEAD"): (0, "abc123\n"),
+                ("rev-parse", "HEAD^{tree}"): (0, TREE + "\n"),
+                ("rev-list", "--count", "HEAD..origin/master"): (0, "0\n"),
+                ("rev-list", "--count", "origin/master..HEAD"): (0, "0\n"),
+                ("tag", "--list", "v*"): (0, "v0.1.0\n"),
+                ("add", "pyproject.toml"): (1, "fatal: pathspec failed\n"),
+            },
+            files={
+                "/repo/CHANGELOG.md": CHANGELOG,
+                "/repo/pyproject.toml": '[project]\nversion = "0.1.0"\n',
+            },
+            stamp=fresh_stamp(),
+        )
+        code, out, err = run_main(["0.2.0"], seams)
+        self.assertEqual(code, 1)
+        self.assertIn("release: git add pyproject.toml failed", err)
+        self.assertNotIn("release: push with:", out)
+
+    def test_a_failed_commit_refuses_with_exit_1(self):
+        seams, git, stored = seams_for(
+            git={
+                ("rev-parse", "--abbrev-ref", "HEAD"): (0, "master\n"),
+                ("status", "--porcelain"): (0, ""),
+                ("rev-parse", "HEAD"): (0, "abc123\n"),
+                ("rev-parse", "HEAD^{tree}"): (0, TREE + "\n"),
+                ("rev-list", "--count", "HEAD..origin/master"): (0, "0\n"),
+                ("rev-list", "--count", "origin/master..HEAD"): (0, "0\n"),
+                ("tag", "--list", "v*"): (0, "v0.1.0\n"),
+                ("add", "pyproject.toml"): (0, ""),
+                ("commit", "-m", "chore(release): v0.2.0"): (1, "fatal: hook declined\n"),
+            },
+            files={
+                "/repo/CHANGELOG.md": CHANGELOG,
+                "/repo/pyproject.toml": '[project]\nversion = "0.1.0"\n',
+            },
+            stamp=fresh_stamp(),
+        )
+        code, out, err = run_main(["0.2.0"], seams)
+        self.assertEqual(code, 1)
+        self.assertIn("release: git commit failed", err)
+        self.assertNotIn("release: push with:", out)
+
+    def test_a_failed_tag_loses_the_race_with_exit_2(self):
+        seams, git, stored = seams_for(
+            git={
+                ("rev-parse", "--abbrev-ref", "HEAD"): (0, "master\n"),
+                ("status", "--porcelain"): (0, ""),
+                ("rev-parse", "HEAD"): (0, "abc123\n"),
+                ("rev-parse", "HEAD^{tree}"): (0, TREE + "\n"),
+                ("rev-list", "--count", "HEAD..origin/master"): (0, "0\n"),
+                ("rev-list", "--count", "origin/master..HEAD"): (0, "0\n"),
+                ("tag", "--list", "v*"): (0, "v0.1.0\n"),
+                ("add", "pyproject.toml"): (0, ""),
+                ("commit", "-m", "chore(release): v0.2.0"): (0, ""),
+                ("tag", "-a", "v0.2.0", "-m", "v0.2.0"): (
+                    128,
+                    "fatal: tag 'v0.2.0' already exists\n",
+                ),
+            },
+            files={
+                "/repo/CHANGELOG.md": CHANGELOG,
+                "/repo/pyproject.toml": '[project]\nversion = "0.1.0"\n',
+            },
+            stamp=fresh_stamp(),
+        )
+        code, out, err = run_main(["0.2.0"], seams)
+        self.assertEqual(code, 2)
+        self.assertIn("release: git tag v0.2.0 failed", err)
+        self.assertIn(("commit", "-m", "chore(release): v0.2.0"), [c for c, _ in git.calls])
+        self.assertNotIn("release: push with:", out)
+
+    def test_a_vanished_version_line_refuses_with_exit_1(self):
+        seams, git, stored = seams_for(
+            git={
+                ("rev-parse", "--abbrev-ref", "HEAD"): (0, "master\n"),
+                ("status", "--porcelain"): (0, ""),
+                ("rev-parse", "HEAD"): (0, "abc123\n"),
+                ("rev-parse", "HEAD^{tree}"): (0, TREE + "\n"),
+                ("rev-list", "--count", "HEAD..origin/master"): (0, "0\n"),
+                ("rev-list", "--count", "origin/master..HEAD"): (0, "0\n"),
+                ("tag", "--list", "v*"): (0, "v0.1.0\n"),
+            },
+            files={
+                "/repo/CHANGELOG.md": CHANGELOG,
+                "/repo/pyproject.toml": '[project]\nname = "korapy"\n',
+            },
+            stamp=fresh_stamp(),
+        )
+        code, out, err = run_main(["0.2.0"], seams)
+        self.assertEqual(code, 1)
+        self.assertIn("release: no [project] version line", err)
+        mutating = [call for call in git.calls if call[0][:1] in (("commit",), ("tag",))]
+        mutating = [call for call in mutating if call[0] != ("tag", "--list", "v*")]
+        self.assertEqual(mutating, [])
+
+    def test_a_plan_without_a_push_command_refuses(self):
+        seams, _, _ = seams_for()
+        lines = []
+        code = release.apply([], (0, 2, 0), "/repo", seams, lines.append)
+        self.assertEqual(code, 1)
 
 
 class Notes(unittest.TestCase):

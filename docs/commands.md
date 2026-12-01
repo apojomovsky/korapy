@@ -119,7 +119,9 @@ wheel and the sdist into `dist/` with `SHA256SUMS` beside them;
 clean tree in sync with the remote, a version past the last tag, a
 curated changelog section and a fresh `make check` proof, then commits
 `chore(release): vX.Y.Z`, tags it, and prints the push command.
-Installing a named release and rolling back to the previous wheel are
+It exits 0 on a release (or a clean dry run), 1 when a gate says no or
+a release step fails, 2 when the tag appeared mid-release, and 4 on
+usage. Installing a named release and rolling back to the previous wheel are
 in the [guide's upgrading section](guide.md#upgrading-backups-and-where-state-lives).
 
 ## Exit codes

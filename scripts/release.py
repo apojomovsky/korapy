@@ -18,7 +18,8 @@ would do and changes nothing.
 `--notes VERSION` prints the changelog section for the version (the
 release workflow uses it for the GitHub release notes).
 
-Exit codes follow the repo rule: 0 done, 1 a gate said no, 4 usage.
+Exit codes follow the repo rule: 0 done, 1 a gate said no (or a release
+step failed), 2 the tag race was lost, 4 usage.
 """
 
 import argparse
@@ -52,7 +53,7 @@ class UsageError(Exception):
 
 def parse_requested(text):
     """The `(major, minor, patch)` triple for `X.Y.Z`, else UsageError."""
-    parsed = version_mod.parse_version(f'version = "{(text or "").strip()}"')
+    parsed = version_mod.parse_version(f'[project]\nversion = "{(text or "").strip()}"\n')
     if parsed is None:
         raise UsageError(f"VERSION must be X.Y.Z, got {text!r}")
     return parsed
@@ -67,8 +68,10 @@ def last_tag_version(tags):
     """The greatest `vX.Y.Z` triple in `tags`, or None when there is none."""
     found = []
     for tag in tags or ():
-        parsed = version_mod.parse_version(f'version = "{tag[1:]}"')
-        if isinstance(tag, str) and tag.startswith("v") and parsed is not None:
+        if not isinstance(tag, str) or not tag.startswith("v"):
+            continue
+        parsed = version_mod.parse_version(f'[project]\nversion = "{tag[1:]}"\n')
+        if parsed is not None:
             found.append(parsed)
     return max(found) if found else None
 
@@ -124,16 +127,23 @@ BUMP_PATTERN = re.compile(r'^(version\s*=\s*")[^"]*(")', re.MULTILINE)
 
 
 def bump_pyproject(text, triple):
-    """`text` with the `version = ` line set to `triple`, or None.
+    """`text` with the `[project]` `version = ` line set to `triple`, or None.
 
-    Pure: replaces the first version literal only. None when the file
-    holds no version line, so the caller refuses instead of writing.
+    Pure: replaces the version literal inside the `[project]` section
+    only (through the same helper the read uses), so a version pin in
+    any other section is never touched. None when the file holds no
+    `[project]` version line, so the caller refuses instead of writing.
     """
     wanted = version_mod.format_version(triple)
-    updated, count = BUMP_PATTERN.subn(rf"\g<1>{wanted}\g<2>", text or "", count=1)
+    span = version_mod.project_span(text)
+    if span is None:
+        return None
+    start, end = span
+    head, body, tail = (text or "")[:start], (text or "")[start:end], (text or "")[end:]
+    updated, count = BUMP_PATTERN.subn(rf"\g<1>{wanted}\g<2>", body, count=1)
     if count != 1:
         return None
-    return updated
+    return head + updated + tail
 
 
 @dataclasses.dataclass(frozen=True)
@@ -146,7 +156,7 @@ class ReleaseFacts:
     tree: str
     behind: int | None
     ahead: int | None
-    tags: tuple
+    tags: tuple | None
     changelog: str | None
     stamp_text: str
     now: float
@@ -200,11 +210,17 @@ def decide(facts, requested):
             f"git merge {REMOTE}/{DEFAULT_BRANCH}"
         )
         return found
-    if (facts.ahead or 0) > 0:
+    if facts.ahead is None:
+        found.append(f"push state with {REMOTE}/{DEFAULT_BRANCH} is unknown: git fetch {REMOTE}")
+        return found
+    if facts.ahead > 0:
         found.append(f"{facts.ahead} commit(s) ahead of {REMOTE}/{DEFAULT_BRANCH}: push first")
         return found
+    if facts.tags is None:
+        found.append("could not list tags: git tag --list failed")
+        return found
     tag = tag_name(requested)
-    if tag in (facts.tags or ()):
+    if tag in facts.tags:
         found.append(f"tag {tag} already exists")
         return found
     last = last_tag_version(facts.tags)
@@ -362,7 +378,7 @@ def collect(cwd, seams):
         except ValueError:
             behind = ahead = None
     code, out = seams.run_git(("tag", "--list", "v*"), cwd)
-    tags = tuple(out.split()) if code == 0 else ()
+    tags = tuple(out.split()) if code == 0 else None
     try:
         changelog = seams.read_path(os.path.join(cwd, CHANGELOG_NAME))
     except OSError:
@@ -386,33 +402,66 @@ def collect(cwd, seams):
 
 
 def apply(actions, requested, cwd, seams, out):
-    """Run the release actions; prints each step. Returns the push line."""
-    tag = tag_name(requested)
+    """Run the release actions; returns 0, 1, or 2.
+
+    Every step prints what it did; a failed step prints one `release:`
+    line to stderr and stops, so later steps never run after an earlier
+    one failed. A `git tag` failure reads as race lost (exit 2): the tag
+    may have appeared between the gate and this step. No asserts: these
+    steps run after the gates, against the live tree, where anything can
+    change under them (and `python -O` would strip an assert away).
+    """
     push = ""
+
+    def fail(line):
+        print(f"release: {line}", file=sys.stderr)
+
     for action in actions:
         if isinstance(action, WriteVersion):
-            current = seams.read_path(os.path.join(cwd, PYPROJECT_NAME))
+            try:
+                current = seams.read_path(os.path.join(cwd, PYPROJECT_NAME))
+            except OSError as err:
+                fail(f"cannot read {PYPROJECT_NAME}: {err}")
+                return 1
             updated = bump_pyproject(current, requested)
-            assert updated is not None, "the version line vanished mid-release"
-            seams.write_path(os.path.join(cwd, PYPROJECT_NAME), updated)
+            if updated is None:
+                fail(f"no [project] version line in {PYPROJECT_NAME}: refusing mid-release")
+                return 1
+            try:
+                seams.write_path(os.path.join(cwd, PYPROJECT_NAME), updated)
+            except OSError as err:
+                fail(f"cannot write {PYPROJECT_NAME}: {err}")
+                return 1
             out(
                 f"release: wrote version {version_mod.format_version(requested)} to {PYPROJECT_NAME}"
             )
         elif isinstance(action, GitCommit):
-            code, err = seams.run_git(("add", PYPROJECT_NAME), cwd)
-            assert code == 0, err
-            code, err = seams.run_git(("commit", "-m", action.message), cwd)
-            assert code == 0, err
+            code, detail = seams.run_git(("add", PYPROJECT_NAME), cwd)
+            if code != 0:
+                fail(f"git add {PYPROJECT_NAME} failed: {detail.strip() or f'exit {code}'}")
+                return 1
+            code, detail = seams.run_git(("commit", "-m", action.message), cwd)
+            if code != 0:
+                fail(f"git commit failed: {detail.strip() or f'exit {code}'}")
+                return 1
             out(f"release: committed: {action.message}")
         elif isinstance(action, GitTag):
-            code, err = seams.run_git(("tag", "-a", action.name, "-m", action.message), cwd)
-            assert code == 0, err
+            code, detail = seams.run_git(("tag", "-a", action.name, "-m", action.message), cwd)
+            if code != 0:
+                fail(
+                    f"git tag {action.name} failed "
+                    f"({detail.strip() or f'exit {code}'}): "
+                    "the tag may have appeared mid-release"
+                )
+                return 2
             out(f"release: tagged: {action.name}")
         elif isinstance(action, PrintPush):
             push = action.command
             out(f"release: push with: {push}")
-    assert push, "the plan never printed its push command"
-    return push
+    if not push:
+        fail("the plan never printed its push command")
+        return 1
+    return 0
 
 
 def describe_release(facts, requested, out):
@@ -452,8 +501,7 @@ def release_main(args, cwd, seams, out):
         out(f"release: would tag: {tag}")
         out(f"release: push with: {push_command(tag)}")
         return 0
-    apply(actions, requested, cwd, seams, out)
-    return 0
+    return apply(actions, requested, cwd, seams, out)
 
 
 def notes_main(args, cwd, seams):

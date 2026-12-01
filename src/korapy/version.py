@@ -23,17 +23,44 @@ import subprocess
 #: `version = "X.Y.Z"` in `[project]`: the only version literal in the tree.
 VERSION_PATTERN = re.compile(r'^version\s*=\s*"(\d+)\.(\d+)\.(\d+)"\s*$', re.MULTILINE)
 
+#: The `[project]` header: the only section holding the version literal.
+PROJECT_HEADER_RE = re.compile(r"^\[project\]\s*$", re.MULTILINE)
+
+#: Any section header: the next one after `[project]` ends its section.
+SECTION_HEADER_RE = re.compile(r"^\[[^\]]+\]\s*$", re.MULTILINE)
+
 #: What `build_commit` reports when no commit is known.
 UNKNOWN = "unknown"
+
+
+def project_span(text):
+    """`(start, end)` of the `[project]` section body in `text`, or None.
+
+    Pure: `start` is where the `[project]` header line ends, `end`
+    where the next section starts (or the end of `text`). Readers and
+    writers go through it, so the read and the bump can never disagree
+    about which `version = ` line is the version.
+    """
+    header = PROJECT_HEADER_RE.search(text or "")
+    if header is None:
+        return None
+    rest = (text or "")[header.end() :]
+    stop = SECTION_HEADER_RE.search(rest)
+    end = header.end() + (stop.start() if stop else len(rest))
+    return header.end(), end
 
 
 def parse_version(text):
     """The `(major, minor, patch)` triple in `text`, or None.
 
-    Pure: `text` is `pyproject.toml` content, and only the first
-    `[project]`-shaped `version = "X.Y.Z"` line counts.
+    Pure: `text` is `pyproject.toml` content, and only the `version =
+    "X.Y.Z"` line inside the `[project]` section counts. A version pin
+    in any other section is ignored.
     """
-    match = VERSION_PATTERN.search(text or "")
+    span = project_span(text)
+    if span is None:
+        return None
+    match = VERSION_PATTERN.search((text or "")[span[0] : span[1]])
     if match is None:
         return None
     return int(match.group(1)), int(match.group(2)), int(match.group(3))
@@ -54,7 +81,8 @@ def installed_version(distribution="korapy"):
 
 def tree_root():
     """The checkout root holding `pyproject.toml`, from this file's place."""
-    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    here = os.path.abspath(__file__)
+    return os.path.dirname(os.path.dirname(os.path.dirname(here)))
 
 
 def pyproject_text(root=None):

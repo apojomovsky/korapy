@@ -29,7 +29,12 @@ class ParseVersion(unittest.TestCase):
         self.assertIsNone(version.parse_version('[project]\nname = "korapy"\n'))
 
     def test_a_malformed_version_is_none(self):
-        for text in ('version = "1.2"\n', 'version = "x.y.z"\n', ""):
+        for text in (
+            '[project]\nversion = "1.2"\n',
+            '[project]\nversion = "x.y.z"\n',
+            '[project]\nname = "korapy"\n',
+            "",
+        ):
             with self.subTest(text=text):
                 self.assertIsNone(version.parse_version(text))
 
@@ -38,8 +43,33 @@ class ParseVersion(unittest.TestCase):
         parsed = version.parse_version(PYPROJECT)
         assert parsed is not None
         self.assertEqual(
-            version.parse_version(f'version = "{version.format_version(parsed)}"'), parsed
+            version.parse_version(f'[project]\nversion = "{version.format_version(parsed)}"\n'),
+            parsed,
         )
+
+    def test_a_version_outside_the_project_section_is_ignored(self):
+        text = '[tool.other]\nversion = "9.9.9"\n[project]\nname = "korapy"\n'
+        self.assertIsNone(version.parse_version(text))
+
+    def test_only_the_project_section_counts(self):
+        text = '[project]\nversion = "0.1.0"\n[tool.other]\nversion = "9.9.9"\n'
+        self.assertEqual(version.parse_version(text), (0, 1, 0))
+
+    def test_the_project_span_covers_the_section_body(self):
+        text = '[project]\nversion = "0.1.0"\n[tool.other]\nversion = "9.9.9"\n'
+        span = version.project_span(text)
+        assert span is not None
+        self.assertIn('version = "0.1.0"', text[span[0] : span[1]])
+        self.assertNotIn("9.9.9", text[span[0] : span[1]])
+
+    def test_no_project_section_is_no_span(self):
+        self.assertIsNone(version.project_span('[tool.other]\nversion = "9.9.9"\n'))
+
+    def test_tree_root_holds_the_pyproject(self):
+        """The bare-tree read works: the root holds a parsing pyproject."""
+        text = version.pyproject_text()
+        self.assertTrue(text)
+        self.assertIsNotNone(version.parse_version(text))
 
 
 class SelectVersion(unittest.TestCase):
