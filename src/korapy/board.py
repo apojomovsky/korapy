@@ -1160,14 +1160,37 @@ class Store:
         The snapshot reads a consistent image even beside a live
         store; the path must not exist yet, so a backup never
         clobbers one. ``VACUUM INTO`` takes no bound filename, so the
-        path rides as a quoted literal. Raises ``StoreError`` when the
-        snapshot cannot be written.
+        path rides as a quoted literal. The backup lands owner-only
+        like the store itself: ``VACUUM INTO`` follows the process
+        umask, so the mode is tightened after the copy, and a copy
+        that cannot be tightened is removed again, so no world-readable
+        residue stays beside the store. A copy the database cannot
+        finish is removed again too, so a partial file never poses as
+        the day's backup, unless the target was already there: a lost
+        backup-name race against a concurrent opener leaves the
+        winner's backup intact, since ``VACUUM INTO`` never overwrites
+        an existing file and only our own partial may go. Raises
+        ``StoreError`` when the snapshot cannot be written or protected.
         """
         literal = "'" + str(path).replace("'", "''") + "'"
+        existed = os.path.exists(path)
         try:
             self._conn.execute(f"VACUUM INTO {literal}")
         except sqlite3.Error as err:
+            if not existed and "already exists" not in str(err).lower():
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
             raise StoreError(f"cannot back up the board store into {path}: {err}") from err
+        try:
+            os.chmod(path, 0o600)
+        except OSError as err:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            raise StoreError(f"cannot protect the board backup at {path}: {err}") from err
         return path
 
     def mark_dirty(self, _id, reason):
@@ -1194,29 +1217,70 @@ def _backup_before_migrate(store, target):
 
     Proof before removal: a migration rewrites the database file, so
     the pre-migration image is kept first and a failed backup fails
-    closed instead of migrating. The backup name is the rename verb's
-    backup name (one fact, one place), uniquified when the second does
-    not clash; the import stays local so this module never cycles
-    through the rename verb's own imports at load time.
+    closed instead of migrating.
     """
     from korapy import reponame
 
-    candidate = reponame.backup_path(target, time.time())
-    stem, suffix = os.path.splitext(candidate)
-    extra = 1
-    while os.path.exists(candidate):
-        extra += 1
-        candidate = f"{stem}-{extra}{suffix}"
+    candidate = reponame.fresh_backup_path(target, time.time())
     store.backup_into(candidate)
     reponame.prune_backups(os.path.dirname(target) or ".")
     return candidate
+
+
+def maybe_daily_backup(store, target, now=None):
+    """Write today's routine backup beside ``target`` when none exists.
+
+    At most one routine backup per UTC day: a migration or rename
+    backup from today already covers it. Prunes by retention after
+    writing, so the directory never holds more than the kept
+    backups. Returns the new path, or None when today is already
+    covered. Best effort, unlike the migration backup: a failed
+    routine copy is skipped and the open proceeds, because the store
+    itself is healthy and a concurrent opener may hold the only
+    backup lock. The migration backup stays fail-closed instead,
+    since a migration rewrites the file. The skip is silent by
+    design: no log, counter or doctor row records it, and the failed
+    copy leaves no residue, so the next open simply retries. A gap
+    only matters at restore time, when the open error names the
+    newest backup that did succeed.
+    """
+    from korapy import reponame
+
+    moment = time.time() if now is None else now
+    directory = os.path.dirname(target) or "."
+    if not reponame.daily_backup_due(directory, moment):
+        return None
+    candidate = reponame.fresh_backup_path(target, moment)
+    try:
+        store.backup_into(candidate)
+    except StoreError:
+        return None
+    reponame.prune_backups(directory)
+    return candidate
+
+
+def _recovery_hint(target):
+    """The resync-and-backup line for an unusable store.
+
+    Names the rebuild command and the newest backup beside the store,
+    so an operator who just saw every pass exit 4 knows the way back.
+    """
+    from korapy import reponame
+
+    newest = reponame.newest_backup(os.path.dirname(target) or ".")
+    if newest is None:
+        return "no backup is present: rebuild the store with `korapy sync --resync`"
+    return f"restore the newest backup {newest} or rebuild the store with `korapy sync --resync`"
 
 
 def open_store(path=None):
     """Open the board store, creating it owner-only when missing, and
     tightening a pre-existing file to owner-only on every open. A newer
     or unknown schema version, or a corrupt file, fails closed with
-    ``StoreError`` instead of being recreated."""
+    ``StoreError`` instead of being recreated. Opening an already
+    current store also leaves today's routine backup beside it on a
+    best-effort basis, and every failure names the rebuild command
+    and the newest backup."""
     target = path if path is not None else db_path()
     parent = os.path.dirname(target)
     if parent:
@@ -1228,7 +1292,7 @@ def open_store(path=None):
     try:
         conn = sqlite3.connect(target, timeout=_BUSY_TIMEOUT_MS / 1000)
     except sqlite3.Error as err:
-        raise StoreError(f"cannot open board store {target}: {err}")
+        raise StoreError(f"cannot open board store {target}: {err}; {_recovery_hint(target)}")
     conn.isolation_level = None
     store = Store(conn)
     try:
@@ -1236,7 +1300,9 @@ def open_store(path=None):
         try:
             version = conn.execute("PRAGMA user_version").fetchone()[0]
         except sqlite3.Error as err:
-            raise StoreError(f"board store {target} is not a database: {err}")
+            raise StoreError(
+                f"board store {target} is not a database: {err}; {_recovery_hint(target)}"
+            )
         if version == 0:
             with _txn(conn):
                 _migrate(conn)
@@ -1255,12 +1321,16 @@ def open_store(path=None):
         elif version != SCHEMA_VERSION:
             raise StoreError(
                 f"board store {target} has schema version {version},"
-                f" supported {SCHEMA_VERSION}: failing closed"
+                f" supported {SCHEMA_VERSION}: failing closed;"
+                f" {_recovery_hint(target)}"
             )
+        else:
+            maybe_daily_backup(store, target)
         mode = conn.execute("PRAGMA journal_mode=WAL").fetchone()
         if not mode or str(mode[0]).lower() != "wal":
             raise StoreError(
-                f"board store {target}: WAL mode is not available here: failing closed"
+                f"board store {target}: WAL mode is not available here: failing closed;"
+                f" {_recovery_hint(target)}"
             )
     except Exception:
         store.close()
