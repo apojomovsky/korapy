@@ -24,7 +24,7 @@ Highlights paragraph or a design doc.
 
 ### Highlights
 
-(No highlights recorded yet, or the release draft.)
+No highlights recorded yet.
 
 <!-- changelog:generated:start -->
 (generated: sections by type, then one counting line)
@@ -72,10 +72,12 @@ no host or owner names.
 
 One ticket appears once. Merge commits, `Revert "..."` wrappers and
 review-findings follow-ups fold into their ticket's entry and never
-list on their own; the ticket's most descriptive commit represents it.
-A ticket with only review-flavored commits still appears once (its
-work is real), while a ticket with only merge commits lists nothing
-(a sync merge carries no reader-facing change).
+list on their own; the ticket's most descriptive breaking commit
+represents it when the ticket has one, else its most descriptive
+commit. A ticket with only review-flavored commits still appears
+once (its work is real), while a ticket with only merge commits or
+only `Revert "..."` wrappers lists nothing (neither carries a
+reader-facing change of its own).
 
 ## Ranges and determinism
 

@@ -20,10 +20,11 @@ one scope heading once the scope has three or more entries.
 
 Noise folds into the ticket it belongs to and never lists on its own: merge
 commits, `Revert "..."` wrappers, and review-findings follow-ups (a ticket
-with several commits appears once, under its most descriptive commit). A
-ticket whose commits are all review flavored still appears once, so no
-ticket is silently dropped; a ticket with only merge commits has no
-reader-facing change and lists nothing.
+with several commits appears once, under its most descriptive breaking
+commit when the ticket has one). A ticket whose commits are all review
+flavored still appears once, so no ticket is silently dropped; a ticket
+with only merge commits or only `Revert "..."` wrappers has no
+reader-facing change of its own and lists nothing.
 
 `render` prints one release. `update` regenerates only the Unreleased
 section of CHANGELOG.md, between the generated markers, and never touches
@@ -37,6 +38,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Callable, Mapping, NamedTuple, Sequence
 
@@ -223,11 +225,13 @@ def build_release(
 
     Commits group by their first ticket number (unticketed commits stand
     alone keyed by sha). Each group yields at most one entry: merge and
-    revert wrappers never represent a group, review-flavored commits lose
-    to descriptive ones, and other-type commits count toward the collapsed
-    line instead of listing. Groups are read in input order, so the
-    representative is the newest descriptive commit; sections sort by
-    ticket, so the output is stable for the same input.
+    revert wrappers never represent a group, breaking commits win over
+    non-breaking ones, review-flavored commits lose to descriptive ones,
+    and other-type commits count toward the collapsed line instead of
+    listing. Groups are read in input order, so the representative is the
+    newest descriptive breaking commit when the ticket has one, else the
+    newest descriptive commit; sections sort by ticket, so the output is
+    stable for the same input.
     """
     groups: dict[str, list[tuple[int, Commit, Parsed, str]]] = {}
     other_count = 0
@@ -266,23 +270,29 @@ def ticket_key(parsed: Parsed, sha: str) -> str:
 def pick_representative(
     members: list[tuple[int, Commit, Parsed, str]],
 ) -> Entry | None:
-    """The one entry for a ticket group: newest descriptive commit wins."""
+    """The one entry for a ticket group: breaking commits win, then newest wins."""
     candidates = [
-        (1 if is_review_flavored(parsed.summary) else 0, position, parsed, section)
+        (
+            section != "breaking",
+            1 if is_review_flavored(parsed.summary) else 0,
+            position,
+            parsed,
+            section,
+        )
         for position, _, parsed, section in members
         if position >= 0
     ]
     if not candidates:
         return None
-    candidates.sort(key=lambda item: (item[0], item[1]))
-    _, _, parsed, section = candidates[0]
+    candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+    _, _, _, parsed, section = candidates[0]
     return Entry(
         ticket=parsed.tickets[0] if parsed.tickets else None,
         link=parsed.tickets[-1] if parsed.tickets else None,
         scope=parsed.scope,
         summary=parsed.summary,
         section=section,
-        breaking=parsed.breaking,
+        breaking=section == "breaking",
     )
 
 
@@ -411,9 +421,18 @@ class GitError(Exception):
 
 
 def clean_git_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
-    """A copy of the environment without GIT_* entries, like gitenv."""
+    """A copy of the environment without repo GIT_* entries, like gitenv.
+
+    `GIT_CONFIG_NOSYSTEM` survives: it selects which config files git
+    reads, not which repo git resolves against, so dropping it would
+    silently re-enable the system config the caller chose to ignore.
+    """
     src = os.environ if env is None else env
-    return {key: value for key, value in src.items() if not key.startswith("GIT_")}
+    return {
+        key: value
+        for key, value in src.items()
+        if not key.startswith("GIT_") or key == "GIT_CONFIG_NOSYSTEM"
+    }
 
 
 def run_git(args: Sequence[str], cwd: str) -> str:
@@ -525,7 +544,7 @@ def skeleton() -> str:
         "All notable changes to this project are documented here. The format\n"
         "follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).\n"
         "Entries are generated from Conventional Commit subjects by\n"
-        "`scripts/changelog.py` (see `docs/24-changelog.md`): do not hand-edit\n"
+        "`scripts/changelog.py` (see `docs/26-changelog.md`): do not hand-edit\n"
         "between the generated markers.\n"
         "\n"
         "## [Unreleased]\n"
@@ -579,13 +598,36 @@ def splice_generated(original: str, body: str) -> str:
 
 
 def update_file(path: Path | str, body: str) -> bool:
-    """Regenerate only the generated block; True when the file changed."""
+    """Regenerate only the generated block; True when the file changed.
+
+    The write goes to a temporary file in the same directory followed by
+    an atomic rename, so a kill mid-write never leaves a truncated file.
+    """
     target = Path(path)
     original = target.read_text(encoding="utf-8") if target.exists() else skeleton()
     updated = splice_generated(original, body)
     if updated == original:
         return False
-    target.write_text(updated, encoding="utf-8")
+    tmp = tempfile.NamedTemporaryFile(
+        mode="w",
+        encoding="utf-8",
+        dir=str(target.parent),
+        prefix=target.name + ".",
+        suffix=".tmp",
+        delete=False,
+    )
+    try:
+        with tmp:
+            tmp.write(updated)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp.name, target)
+    except BaseException:
+        try:
+            os.unlink(tmp.name)
+        except OSError:
+            pass
+        raise
     return True
 
 
@@ -677,6 +719,16 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def is_bad_revision(err: GitError) -> bool:
+    """Whether a git failure names an unknown revision, not an unreachable host.
+
+    A `--from` or `--to` ref that names no commit is caller usage error
+    (exit 4); a git call that cannot reach its repo or remote is exit 3.
+    """
+    text = str(err).lower()
+    return "unknown revision" in text or "bad revision" in text
+
+
 def main(argv: Sequence[str] | None = None, cwd: str | None = None) -> int:
     try:
         args = build_parser().parse_args(argv)
@@ -687,7 +739,7 @@ def main(argv: Sequence[str] | None = None, cwd: str | None = None) -> int:
         return cmd_render(args, here) if args.command == "render" else cmd_update(args, here)
     except GitError as err:
         print(f"changelog: {err}", file=sys.stderr)
-        return 3
+        return 4 if is_bad_revision(err) else 3
 
 
 def cmd_render(args: argparse.Namespace, cwd: str) -> int:
@@ -723,7 +775,7 @@ def cmd_update(args: argparse.Namespace, cwd: str) -> int:
     print(
         f"changelog: {state} {args.file} ({len(commits)} commits, {entry_count(release)} entries)"
     )
-    return 0
+    return 0 if changed else 1
 
 
 if __name__ == "__main__":

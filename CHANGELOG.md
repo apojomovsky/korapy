@@ -3,7 +3,7 @@
 All notable changes to this project are documented here. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Entries are generated from Conventional Commit subjects by
-`scripts/changelog.py` (see `docs/24-changelog.md`): do not hand-edit
+`scripts/changelog.py` (see `docs/26-changelog.md`): do not hand-edit
 between the generated markers.
 
 ## [Unreleased]
@@ -15,7 +15,48 @@ No highlights recorded yet.
 <!-- changelog:generated:start -->
 ### Added
 
+- doctor: warn when no host budget is set and admission prices nothing ([#819](../../issues/819))
+- api: needs-you list and verdict across projects ([#845](../../issues/845))
+- api: merged activity feed and shipped list ([#849](../../issues/849))
+- hub: operate the heartbeat between passes ([#865](../../issues/865))
 - release: a changelog generator and CHANGELOG.md from Conventional Commits ([#907](../../issues/907))
+
+#### github
+
+- reset-wait retry for the GraphQL and board paths ([#739](../../issues/739))
+- log board owner-resolution reads in gh-calls ([#838](../../issues/838))
+- thread the caller tag through paced_run_with_reset_wait ([#839](../../issues/839))
+
+### Fixed
+
+- github: harden the read cache review findings ([#738](../../issues/738))
+- projects: review fixes for the fleet share verb ([#793](../../issues/793))
+- sync: keep the rolling audit out of the exit and make its batch a setting ([#809](../../issues/809))
+- drive: refuse a shared tracker repo with disagreeing operator lists ([#816](../../issues/816))
+- drive: keep the start journal and day count across a mid-pass crash ([#817](../../issues/817))
+- paths: route host writers through ensure_dir with parent modes ([#820](../../issues/820))
+- board: keep a backup this run did not write on VACUUM failure ([#821](../../issues/821))
+- cli: why reads sessions through prompts and fails closed on journal errors ([#822](../../issues/822))
+- layering: allow hold the board and tracker reads its attention rows need ([#826](../../issues/826))
+- web: track the merged snapshot schema ([#844](../../issues/844))
+- api: record the transport path rate limits in the budget cache ([#846](../../issues/846))
+- github: cost gh writes behind leading globals and repo archive/rename ([#873](../../issues/873))
+
+### Security
+
+- serve: count shipped rounds through reviewrecord.all_records ([#892](../../issues/892))
+
+### Documentation
+
+- 792: address round-2 review findings on the notifier design ([#792](../../issues/792))
+- onboarding: fix round-2 review findings in getting started design ([#794](../../issues/794))
+- 813: honest status lines and the real project contract ([#813](../../issues/813))
+- tui: sync dashboard schema version to 6 ([#886](../../issues/886))
+- web: use absolute theme script path in ui-redesign headers ([#894](../../issues/894))
+- 29: wake the coordinator with a budgeted periodic check ([#905](../../issues/905))
+- changelog: record the built status on the changelog design doc
+
+- 6 test, build, chore and ci commits.
 <!-- changelog:generated:end -->
 
 ## [0.1.0] - 2026-11-30

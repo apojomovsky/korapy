@@ -13,6 +13,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from korapy import gitenv
+
 from .test_hooks import clean_env
 
 SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "changelog.py"
@@ -132,6 +134,33 @@ class BreakingChanges(unittest.TestCase):
         ]
         release = changelog.build_release(commits, version="Unreleased")
         self.assertEqual(release.sections[0].title, "Breaking Changes")
+
+    def test_a_breaking_commit_wins_over_a_newer_descriptive_one(self):
+        commits = [
+            commit("b", "docs(api): document the drop (#7)"),
+            commit("a", "feat(api)!: drop the old flag (#7)"),
+        ]
+        release = changelog.build_release(commits, version="Unreleased")
+        titles = [s.title for s in release.sections]
+        self.assertIn("Breaking Changes", titles)
+        self.assertNotIn("Documentation", titles)
+        breaking = next(s for s in release.sections if s.title == "Breaking Changes")
+        self.assertEqual([e.ticket for e in breaking.singles], [7])
+        entries = [e for s in release.sections for e in s.singles]
+        self.assertEqual(len(entries), 1)
+
+    def test_a_breaking_footer_wins_over_a_newer_descriptive_one(self):
+        commits = [
+            commit("b", "docs(api): document the drop (#7)"),
+            commit(
+                "a",
+                "feat(api): drop the old flag (#7)",
+                body="Drop it.\n\nBREAKING CHANGE: the flag is gone.",
+            ),
+        ]
+        release = changelog.build_release(commits, version="Unreleased")
+        breaking = next(s for s in release.sections if s.title == "Breaking Changes")
+        self.assertEqual([e.ticket for e in breaking.singles], [7])
 
 
 class Sections(unittest.TestCase):
@@ -332,6 +361,12 @@ class NoiseFolding(unittest.TestCase):
         self.assertEqual(release.sections, ())
         self.assertEqual(release.other_count, 0)
 
+    def test_a_revert_only_ticket_lists_no_line(self):
+        commits = [commit("r", 'Revert "feat(api): hold projects (#11)"')]
+        release = changelog.build_release(commits, version="Unreleased")
+        self.assertEqual(release.sections, ())
+        self.assertEqual(release.other_count, 0)
+
     def test_a_revert_wrapper_folds_into_its_ticket(self):
         commits = [
             commit("r", 'Revert "feat(api): hold projects (#11)"'),
@@ -481,6 +516,14 @@ class UpdateFile(unittest.TestCase):
             )
             self.assertTrue(changelog.update_file(path, "body\n"))
             self.assertFalse(changelog.update_file(path, "body\n"))
+
+    def test_update_leaves_no_temp_files_behind(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "CHANGELOG.md"
+            changelog.update_file(path, "body\n")
+            changelog.update_file(path, "body\n")
+            changelog.update_file(path, "other\n")
+            self.assertEqual([p.name for p in Path(tmp).iterdir()], ["CHANGELOG.md"])
 
     def test_update_adds_markers_when_missing(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -704,6 +747,31 @@ class FakeSeam(unittest.TestCase):
         self.assertIsNone(changelog.remote_base_url("/tmp/x", run=run))
 
 
+class GitEnvAgreement(unittest.TestCase):
+    """The script's git environment matches the one `gitenv` helper owns.
+
+    The script runs standalone (`uv run --script`), so it repeats the
+    resolver instead of importing it; the copies must agree.
+    """
+
+    def test_clean_git_env_agrees_with_gitenv(self):
+        sample = {
+            "PATH": "/usr/bin",
+            "HOME": "/tmp/home",
+            "GIT_DIR": "/tmp/outer",
+            "GIT_WORK_TREE": "/tmp/outer",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": "/tmp/global",
+        }
+        self.assertEqual(changelog.clean_git_env(sample), gitenv.clean_env(sample))
+
+    def test_clean_git_env_keeps_nosystem_but_drops_repo_state(self):
+        cleaned = changelog.clean_git_env(
+            {"GIT_CONFIG_NOSYSTEM": "1", "GIT_DIR": "/tmp/outer", "PATH": "/usr/bin"}
+        )
+        self.assertEqual(cleaned, {"GIT_CONFIG_NOSYSTEM": "1", "PATH": "/usr/bin"})
+
+
 class DetailsAndFlags(unittest.TestCase):
     def test_details_wraps_the_body_in_a_collapsed_block(self):
         commits = [commit("a", "feat(api): add a thing (#7)")]
@@ -822,6 +890,21 @@ class UpdateCommand(ScratchRepo):
         text = path.read_text(encoding="utf-8")
         self.assertIn("### Security", text)
         self.assertNotIn("### Fixed", text)
+
+    def test_update_reports_a_noop_as_nothing_to_do(self):
+        self.commit("feat(api): add one thing (#1)")
+        path = self.repo / "CHANGELOG.md"
+        self.assertEqual(self.run_main("update", "--file", str(path), "--relative-links"), 0)
+        self.assertEqual(self.run_main("update", "--file", str(path), "--relative-links"), 1)
+
+    def test_an_unknown_from_ref_is_a_usage_error(self):
+        self.commit("feat(api): add one thing (#1)")
+        code = self.run_main("render", "--from", "no-such-ref-anywhere")
+        self.assertEqual(code, 4)
+
+    def test_a_repo_git_cannot_reach_is_unreachable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(changelog.main(["render"], cwd=tmp), 3)
 
     def test_render_links_use_the_repo_url_flag(self):
         self.commit("feat(api): add one thing (#1)")
