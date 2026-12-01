@@ -1403,7 +1403,7 @@ class CmdDriveHubBuildTest(unittest.TestCase):
         ):
             code = drivehub.cmd_drive(argparse.Namespace(plan=False, drive_verb=None))
         self.assertEqual(code, 0)
-        self.assertEqual(err.getvalue(), "")
+        self.assertEqual(err.getvalue(), "korapy drive: REST spend 0 call(s) (cap 300)\n")
         self.assertEqual(
             RecordingHub.built, [(url, host_id, os.path.join(self.config, "hub-token"))]
         )
@@ -1476,6 +1476,46 @@ class CmdDriveHubBuildTest(unittest.TestCase):
         self.assertIs(seen.get("carried"), built[0])
         built[0].close.assert_called_once_with()
 
+    def test_non_plan_threads_one_rest_budget_into_trackers_and_pass(self):
+        fake_tracker = FakeTracker(
+            [reading(repo="acme/app", number=7, author="operator", updated_at=1900.0)]
+        )
+        entry = trackers.RepoTracker(
+            name="app",
+            tracker_repo="acme/app",
+            operators=["operator"],
+            variant="labels",
+            tracker=fake_tracker,
+        )
+        seen_trackers: dict = {}
+        seen_run: dict = {}
+
+        def recording_trackers(*args, **kwargs):
+            seen_trackers.update(kwargs)
+            return ({"acme/app": entry}, None)
+
+        def spy_run_pass(*args, **kwargs):
+            seen_run.update(kwargs)
+            return 0
+
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.object(trackers, "production_trackers", side_effect=recording_trackers),
+            mock.patch.object(drive, "run_pass", side_effect=spy_run_pass),
+            mock.patch.object(drive.sys, "stdout", out),
+            mock.patch.object(drive.sys, "stderr", err),
+        ):
+            code = drivehub.cmd_drive(argparse.Namespace(plan=False, drive_verb=None))
+        self.assertEqual(code, 0)
+        # One budget for the whole pass: dropping `rest_budget=` at
+        # either call site leaves the spend at zero and the cap dead,
+        # so both hand-offs are pinned to the same object.
+        budget = seen_trackers.get("rest_budget")
+        self.assertIsInstance(budget, trackers.RestBudget)
+        assert isinstance(budget, trackers.RestBudget)
+        self.assertEqual(budget.max_calls, 300)
+        self.assertIs(seen_run.get("rest_budget"), budget)
+
     def test_non_plan_with_hub_url_but_no_host_id_is_a_usage_error(self):
         with open(os.path.join(self.config, "config.toml"), "w", encoding="utf-8") as handle:
             handle.write('[hub]\nurl = "http://host-1:8000"\n')
@@ -1509,6 +1549,37 @@ class HubVersionMappingTest(unittest.TestCase):
             mode.propose("app", 7, "drive-aaa")
         self.assertIn(str(hub.HUB_API + 1), str(caught.exception))
         self.assertIn(str(hub.HUB_API), str(caught.exception))
+
+
+class InPassForgePriorityTest(unittest.TestCase):
+    """The pass's own forge merges on the agent share.
+
+    A rate-limited merge is left for the next pass, but a merely busy
+    loop share must not stop it: the in-pass runner spends the reserve
+    the loop's own reads stop at. Pinned end to end: one in-pass call
+    into a recording bucket asserts ``AGENT_PRIORITY`` reaches
+    ``acquire``.
+    """
+
+    def test_in_pass_run_draws_the_agent_share(self):
+        from korapy.github import gh
+
+        priorities = []
+
+        class RecordingPacer:
+            def acquire(self, cost=gh.GRAPHQL_CALL_COST, resource=None, priority=None):
+                priorities.append(priority)
+
+            def cooldown(self, seconds):
+                return None
+
+        out = drivehub.in_pass_gh_run(
+            ["api", "repos/acme/app/merges"],
+            run=lambda args, **kwargs: "{}",
+            pacer=RecordingPacer(),
+        )
+        self.assertEqual(out, "{}")
+        self.assertEqual(priorities, [gh.AGENT_PRIORITY])
 
 
 if __name__ == "__main__":

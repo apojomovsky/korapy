@@ -8,6 +8,8 @@ and every wait is recorded instead of taken.
 import contextlib
 import io
 import json
+import os
+import tempfile
 import unittest
 from unittest import mock
 
@@ -263,7 +265,7 @@ class StubPacer:
         self.acquired = []
         self.cooldowns = []
 
-    def acquire(self, cost=gh.GRAPHQL_CALL_COST, resource=None):
+    def acquire(self, cost=gh.GRAPHQL_CALL_COST, resource=None, priority=None):
         self.acquired.append(cost)
 
     def cooldown(self, seconds):
@@ -305,6 +307,49 @@ class PacedRunIntegrationTest(unittest.TestCase):
                     sleep=clock.sleep,
                 )
         self.assertIn("giving up after 50s", str(caught.exception))
+        self.assertEqual(clock.sleeps, [])
+
+
+class LoopShareStopTest(unittest.TestCase):
+    """A loop-class stop re-raises at once: no reset read, no reset sleep.
+
+    The loop share fails fast at the reserve, and the message never
+    names a rate limit, so the reset-wait retry does not mistake the
+    stop for a provider limit: the step stops early and the reserved
+    remainder stays for agent and forge-action calls.
+    """
+
+    def test_loop_class_stop_never_reads_the_reset_or_sleeps(self):
+        clock = Clock()
+        with tempfile.TemporaryDirectory() as tmp:
+            pacer = gh.GraphqlPacer(
+                os.path.join(tmp, "pacing.json"),
+                capacity=40.0,
+                max_wait_s=0.0,
+                now=clock.now,
+                sleep=clock.sleep,
+            )
+            pacer.acquire(cost=10.0, resource="core")
+            calls = []
+
+            def run(args, **kwargs):
+                calls.append(list(args))
+                return "{}"
+
+            with self.assertRaises(gh.GhError) as caught:
+                gh.paced_run_with_reset_wait(
+                    ["api", "repos/acme/app"],
+                    run=run,
+                    pacer=pacer,
+                    budget_s=1800.0,
+                    now=clock.now,
+                    sleep=clock.sleep,
+                )
+        self.assertIn("loop share exhausted", str(caught.exception))
+        self.assertFalse(gh.is_rate_limited(str(caught.exception)))
+        # Not even the `rate_limit` reset read ran: the failure is the
+        # acquire itself, before the first attempt.
+        self.assertEqual(calls, [])
         self.assertEqual(clock.sleeps, [])
 
 
