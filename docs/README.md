@@ -28,8 +28,10 @@
 | [`23-usage-and-quota.md`](23-usage-and-quota.md) | a tool-agnostic usage and quota interface that knows models: family-keyed states, per-ticket spend, first muse, then a second provider |
 | [`24-notifier.md`](24-notifier.md) | the notifier: one interface with stdout and Telegram adapters, the tiny push criteria, the volume controls, the secrets rule, the shared source with the dashboard, and the tickets to build it |
 | [`25-getting-started.md`](25-getting-started.md) | getting started from nothing to a working korapy: one guided verb, the same shape for a person and an agent, and the tickets to build it |
+| [`26-changelog.md`](26-changelog.md) | the release changelog: generated sections, noise folding, Highlights, and `make changelog` |
 | [`27-web-ui-redesign.md`](27-web-ui-redesign.md) | the web UI redesign: twelve confusions found, one vocabulary, four views with wireframes, a visual system, static mockups, data gaps, migration and the tickets to build it |
 | [`29-coordinator-wake.md`](29-coordinator-wake.md) | korapy waking its own coordinator: the cheap periodic check, the judgment-tier triggers, the budget guards, the coordinator run, park states, the decide-alone list, the upgrade verb, status and failure modes |
+| [`30-releases.md`](30-releases.md) | releases: milestones, versioning and the release policy, the gate and cadence, priority labels, milestone-first ordering, and the first release |
 | [`architecture-review.md`](architecture-review.md) | the architecture review: 39 ranked findings across reliability, performance, security, operability, maintainability, tests and product, what must not change, a roadmap in waves, and the decisions it needs |
 | [`guide.md`](guide.md) | the operator's guide: running korapy on one host and driving a fleet with it |
 | [`adr/`](adr/) | decision records |

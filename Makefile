@@ -1,4 +1,4 @@
-.PHONY: help bootstrap deps sync setup-hooks test test-matrix format lint typecheck audit check pre-pr-check install
+.PHONY: help bootstrap deps sync setup-hooks test test-matrix format lint typecheck audit check pre-pr-check install changelog
 
 PYTHONS ?= 3.11 3.14
 UNITTEST = python -m unittest discover -t . -s tests
@@ -20,8 +20,9 @@ deps: ## Check the host programs in system-deps.toml; print how to install what 
 sync: ## Install the locked environment into .venv
 	uv sync --locked
 
-setup-hooks: ## Point git at .githooks (commit-msg, pre-commit, pre-push)
+setup-hooks: ## Point git at .githooks, register the mergiraf driver, rerere and zdiff3
 	git config core.hooksPath .githooks
+	uv run --locked python -m korapy.mergesetup
 	@echo "git hooks installed (commit-msg, pre-commit, pre-push)"
 
 test: ## Run the unittest suite on the pinned Python
@@ -70,3 +71,6 @@ pre-pr-check: ## Takeoff ritual: PR_BODY=<file> required, TEST=1 also runs the s
 
 install: ## Install the korapy CLI for your user from this checkout (uv tool)
 	uv tool install --reinstall .
+
+changelog: ## Regenerate only the Unreleased section of CHANGELOG.md from the history
+	uv run --script scripts/changelog.py update --relative-links

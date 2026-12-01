@@ -335,6 +335,7 @@ class FullDocument(unittest.TestCase):
                     "research": "unknown",
                     "coordinator_handled": "unknown",
                     "doctor_failing": "unknown",
+                    "held_attention": "unknown",
                     "items": "unknown",
                 },
                 "plan": {
