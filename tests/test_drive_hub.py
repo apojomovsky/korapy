@@ -1476,6 +1476,46 @@ class CmdDriveHubBuildTest(unittest.TestCase):
         self.assertIs(seen.get("carried"), built[0])
         built[0].close.assert_called_once_with()
 
+    def test_non_plan_threads_one_rest_budget_into_trackers_and_pass(self):
+        fake_tracker = FakeTracker(
+            [reading(repo="acme/app", number=7, author="operator", updated_at=1900.0)]
+        )
+        entry = trackers.RepoTracker(
+            name="app",
+            tracker_repo="acme/app",
+            operators=["operator"],
+            variant="labels",
+            tracker=fake_tracker,
+        )
+        seen_trackers: dict = {}
+        seen_run: dict = {}
+
+        def recording_trackers(*args, **kwargs):
+            seen_trackers.update(kwargs)
+            return ({"acme/app": entry}, None)
+
+        def spy_run_pass(*args, **kwargs):
+            seen_run.update(kwargs)
+            return 0
+
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.object(trackers, "production_trackers", side_effect=recording_trackers),
+            mock.patch.object(drive, "run_pass", side_effect=spy_run_pass),
+            mock.patch.object(drive.sys, "stdout", out),
+            mock.patch.object(drive.sys, "stderr", err),
+        ):
+            code = drivehub.cmd_drive(argparse.Namespace(plan=False, drive_verb=None))
+        self.assertEqual(code, 0)
+        # One budget for the whole pass: dropping `rest_budget=` at
+        # either call site leaves the spend at zero and the cap dead,
+        # so both hand-offs are pinned to the same object.
+        budget = seen_trackers.get("rest_budget")
+        self.assertIsInstance(budget, trackers.RestBudget)
+        assert isinstance(budget, trackers.RestBudget)
+        self.assertEqual(budget.max_calls, 300)
+        self.assertIs(seen_run.get("rest_budget"), budget)
+
     def test_non_plan_with_hub_url_but_no_host_id_is_a_usage_error(self):
         with open(os.path.join(self.config, "config.toml"), "w", encoding="utf-8") as handle:
             handle.write('[hub]\nurl = "http://host-1:8000"\n')
