@@ -91,6 +91,15 @@ class GarbageMemTotal(unittest.TestCase):
         found = P.read(LOADAVG, good + bad + avail, 4)
         self.assertIsNone(found.mem_available_pct)
 
+    def test_duplicate_available_reads_the_last_line(self):
+        total = "MemTotal: 8000000 kB\n"
+        good = "MemAvailable: 4400000 kB\n"
+        bad = "MemAvailable: nope kB\n"
+        found = P.read(LOADAVG, total + bad + good, 4)
+        check_ratio(self, found.mem_available_pct, 55.0)
+        found = P.read(LOADAVG, total + good + bad, 4)
+        self.assertIsNone(found.mem_available_pct)
+
     def test_percent_agrees_with_resources_on_valid_and_garbage_input(self):
         meminfos = [
             MEMINFO,
@@ -145,6 +154,17 @@ class Saturate(unittest.TestCase):
         saturated, _detail = P.saturated(
             reading(2.0, 10.0), max_load_per_cpu=2.0, min_mem_available_pct=10.0
         )
+        self.assertFalse(saturated)
+
+    def test_a_ratio_that_rounds_onto_the_line_is_not_saturated(self):
+        meminfo = "MemTotal: 10000 kB\nMemAvailable: 996 kB\n"
+        found = P.read(LOADAVG, meminfo, 4)
+        self.assertEqual(found.mem_available_pct, 10.0)
+        self.assertEqual(
+            found.mem_available_pct,
+            R.parse_pressure(LOADAVG, meminfo, 4).mem_available_pct,
+        )
+        saturated, _detail = P.saturated(found, max_load_per_cpu=2.0, min_mem_available_pct=10.0)
         self.assertFalse(saturated)
 
     def test_unknown_never_saturates(self):
