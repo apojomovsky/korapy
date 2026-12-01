@@ -591,8 +591,11 @@ def cmd_drive(args: argparse.Namespace) -> int:
         forge = in_pass_forge(resolved=host_settings, carried=pass_transport)
         hold_labels, hold_disagreements = drive.hold_labels_for(registered)
         # Board-backed item reads target issues. PR labels always live on the repository.
+        # The pull runner spends the pass's REST budget like every
+        # entry runner, so linked-pull reads count toward
+        # `drive.rest_max_calls` and stop early once it is spent.
         pull_tracker = trackers.production_tracker(
-            run=lambda args: in_pass_gh_run(args, run=pass_transport)
+            run=rest_budget.wrap(lambda args: in_pass_gh_run(args, run=pass_transport))
         )
 
         def pull_labels(repo, number):
