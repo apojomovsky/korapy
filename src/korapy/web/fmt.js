@@ -1,8 +1,9 @@
 // Pure formatters: ages, sizes, percents, text cleaning. No DOM here.
 
-// The volatile stamps the server restamps on every build. Kept equal
-// to the server set by the suite, so idle polls compare stable state.
-export const VOLATILE_KEYS = new Set(["now", "read_at"]);
+// The volatile stamps the server restamps on every build, including
+// the fleet header's local-time `now_iso`. Kept equal to the server
+// set by the suite, so idle polls compare stable state.
+export const VOLATILE_KEYS = new Set(["now", "now_iso", "read_at"]);
 
 export function stripVolatile(obj) {
   if (Array.isArray(obj)) {
