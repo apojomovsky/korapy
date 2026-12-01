@@ -243,12 +243,13 @@ class GithubTracker:
             raise self._write_error(err) from err
 
     def seed_forks(self, known: dict[tuple[str, int], bool]) -> None:
-        """Prime the fork cache from the store's persisted flags.
+        """Prime the fork cache from verified non-fork flags.
 
-        A fork origin never changes, so a flag the store already holds
-        stays authoritative: the next ``_from_fork`` for that pull
-        request spends no ``pulls/{n}`` read. Seeding never overrides a
-        flag this tracker already read live in this pass.
+        The sync primes only stored non-fork flags, which always came
+        from a successful read, so a primed flag stays authoritative:
+        the next ``_from_fork`` for that pull request spends no
+        ``pulls/{n}`` read. Seeding never overrides a flag this
+        tracker already read live in this pass.
         """
         for key, flag in known.items():
             self._forks.setdefault(key, bool(flag))
