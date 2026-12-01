@@ -202,43 +202,16 @@ def with_honest_quota(quota_view):
     return out
 
 
-def _doctor_field(row, name):
-    """One doctor check field from a dict row or a `Check` object (pure)."""
-    if isinstance(row, dict):
-        return row.get(name)
-    return getattr(row, name, None)
-
-
 def _doctor_failing(doctor_view):
     """The failing doctor rows for the attention band (pure).
 
-    `doctor_view` is the last recorded doctor result: a list of check
-    rows (dicts or `doctor.Check` values), None when no run has been
-    recorded, or the exception reading the record raised. Only `fail`
-    rows count; each carries its name, detail and fix text, with a
-    missing part reading `unknown`. No reading, a broken reading or a
-    wrong-shaped one reads `"unknown"`, never a reassuring empty list
-    and never an error that would mask the event rows beside it.
+    Reads through `needsyou.doctor_failing`, the one owner of that
+    extraction, so the band and the needs-you list never disagree: a
+    failed doctor read is skipped in both, never an item.
     """
-    if doctor_view is None or isinstance(doctor_view, Exception):
-        return "unknown"
-    if not isinstance(doctor_view, (list, tuple)):
-        return "unknown"
+    from korapy import needsyou
 
-    def _text(row, name):
-        value = _doctor_field(row, name)
-        return value if isinstance(value, str) and value else "unknown"
-
-    failing = []
-    for row in doctor_view:
-        if not isinstance(row, dict) and not hasattr(row, "status"):
-            continue
-        if _doctor_field(row, "status") != "fail":
-            continue
-        failing.append(
-            {"name": _text(row, "name"), "detail": _text(row, "detail"), "fix": _text(row, "fix")}
-        )
-    return failing
+    return needsyou.doctor_failing(doctor_view)
 
 
 def attention(events, doctor_view=None):
@@ -325,18 +298,12 @@ def attention(events, doctor_view=None):
 def _wait_words(ticket, reason):
     """The journal reason without its `ticket: ` prefix (pure).
 
-    The pass journals reasons as full sentences (`repo#41: day cap
-    reached ...`); the band names the ticket separately, so the row
-    carries only the words after the prefix. A missing or empty
-    reason reads `unknown reason`, never a blank.
+    Reads through `needsyou.wait_words`, the one owner of that
+    stripping, so the band and the needs-you list never disagree.
     """
-    if not isinstance(reason, str) or not reason:
-        return "unknown reason"
-    prefix = f"{ticket}: "
-    if reason.startswith(prefix):
-        stripped = reason[len(prefix) :]
-        return stripped if stripped else "unknown reason"
-    return reason
+    from korapy import needsyou
+
+    return needsyou.wait_words(ticket, reason)
 
 
 def plan_projection(drive_view, now):
