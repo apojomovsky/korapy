@@ -799,6 +799,85 @@ class OutageTest(unittest.TestCase):
         row, _ = store.item("app", 7, now=2000.0)
         self.assertEqual(row.agent, "")
 
+    def test_failed_sync_reads_the_cached_row_for_a_fix_round(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        store.claim("app", 7, "drive-deadbeef-7", "host-1", now=1990.0)
+        fake = FakeTracker([reading(repo="app", number=7, updated_at=1900.0)])
+        fake.changes_error = "connection refused"
+        fake.item_errors[("app", 7)] = "gone from the tracker"
+        launcher = FakeLauncher()
+        out, err = io.StringIO(), io.StringIO()
+        code = drive_pass(
+            store,
+            self.lock,
+            out,
+            err,
+            found=[("blue", [("app", 7, "fix")])],
+            policy_dir=self.policies,
+            fake_tracker=fake,
+            launcher=launcher,
+            stale_after=300.0,
+        )
+        self.assertEqual(code, 3)
+        self.assertEqual(len(launcher.calls), 1)
+        self.assertEqual(launcher.calls[0][3], "fix")
+        self.assertNotIn("row stale, claim refused", out.getvalue())
+
+    def test_failed_sync_reads_the_cached_row_for_a_reviewer_takeover(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        store.claim("app", 7, "drive-a1b2c3d4-7", "host-1", now=1990.0)
+        fake = FakeTracker([reading(repo="app", number=7, updated_at=1900.0)])
+        fake.changes_error = "connection refused"
+        fake.item_errors[("app", 7)] = "gone from the tracker"
+        launcher = FakeLauncher()
+        out, err = io.StringIO(), io.StringIO()
+        code = drive_pass(
+            store,
+            self.lock,
+            out,
+            err,
+            found=[("blue", [("app", 7, "review")])],
+            policy_dir=self.policies,
+            fake_tracker=fake,
+            launcher=launcher,
+            agent_states={"blue-agent-app-7": (registry.FINISHED, 1995.0)},
+            agent_tickets={"blue-agent-app-7": ("app", 7)},
+            finished_for={("app", 7): ("blue-agent-app-7", "worker", "ok")},
+            stale_after=300.0,
+        )
+        self.assertEqual(code, 3)
+        self.assertEqual(len(launcher.calls), 1)
+        self.assertEqual(launcher.calls[0][3], "review")
+        self.assertEqual(launcher.calls[0][6], "drive-a1b2c3d4-7")
+        self.assertNotIn("row stale, claim refused", out.getvalue())
+
+    def test_healthy_sync_keeps_the_freshness_bound_for_a_fix_round(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        store.claim("app", 7, "drive-deadbeef-7", "host-1", now=1990.0)
+        store.set_cursor("app", sync.CURSOR_NAME, tracker.format_cursor(1950.0))
+        fake = FakeTracker([reading(repo="app", number=7, updated_at=1900.0)])
+        fake.item_errors[("app", 7)] = "gone from the tracker"
+        launcher = FakeLauncher()
+        out, err = io.StringIO(), io.StringIO()
+        code = drive_pass(
+            store,
+            self.lock,
+            out,
+            err,
+            found=[("blue", [("app", 7, "fix")])],
+            policy_dir=self.policies,
+            fake_tracker=fake,
+            launcher=launcher,
+            stale_after=300.0,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(launcher.calls, [])
+        self.assertIn("tracker unreachable", out.getvalue())
+        self.assertIn("stale", out.getvalue())
+
     def test_rejected_freshness_reread_says_rejected_not_unreachable(self):
         store = stored(self.db, [("app", 7, "open")])
         self.addCleanup(store.close)

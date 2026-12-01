@@ -3262,8 +3262,11 @@ def refresh_row(store, tracker_factory, repo, number, *, operators, now, stale_a
     stale row could not be re-read live, or when the store itself could
     not be read: the claim path fails closed instead of deciding from
     the stale row. With no factory there is no live check to run, so
-    the cached row stands. The live check goes through the repo's own
-    tracker from the factory, so a board row re-reads through the board.
+    the cached row stands. Callers pass no freshness bound (None) when
+    the pass already knows the sync failed and the decision continues
+    existing work instead of claiming fresh. The live check goes through
+    the repo's own tracker from the factory, so a board row re-reads
+    through the board.
     """
     ref = f"{repo}#{number}"
     try:
@@ -4683,11 +4686,18 @@ def _skip_as(gated, kind, reason, code):
     )
 
 
-def _refresh_title(store, gated, *, tracker_factory, operators, now, stale_after, kind=None):
+def _refresh_title(
+    store, gated, *, tracker_factory, operators, now, stale_after, kind=None, sync_failed=False
+):
     """The board title to launch under, or the skip row telling why not.
 
     Refreshes the stale row live first, failing closed when it cannot
-    be re-read: a claim path never decides from a stale row. `kind`
+    be re-read: a claim path never decides from a stale row. When the
+    pass's sync already failed (`sync_failed`), the live re-check is
+    skipped and the cached row stands: a continuation decides from the
+    same store data the gate already gated on instead of stalling on a
+    title re-read the outage dooms. Fresh claims keep the bound through
+    `_fresh_claim`, which never sets this flag. `kind`
     overrides the reported kind for effective-kind rows (a resume that
     restarts reports as a fix).
     """
@@ -4699,7 +4709,7 @@ def _refresh_title(store, gated, *, tracker_factory, operators, now, stale_after
         gated.number,
         operators=operators,
         now=now,
-        stale_after=stale_after,
+        stale_after=None if sync_failed else stale_after,
     )
     if problem is not None:
         return None, _skip_as(gated, title_kind, problem, "claim")
@@ -4870,6 +4880,7 @@ def _claim_and_launch(
     host,
     now,
     stale_after,
+    sync_failed=False,
     start_budget=None,
     day_cap=None,
     released=None,
@@ -4893,7 +4904,11 @@ def _claim_and_launch(
     Returns (rows, started, blocked, launched): the verdict rows to
     print, the start launches, whether a launch failed because the
     service manager was unreachable, and the (project, repo, number) of
-    every row the launcher actually launched. `start` claims a fresh id
+    every row the launcher actually launched. `sync_failed` names a
+    pass whose sync already failed: continuation titles (reviewer
+    takeover, fresh fix rounds) then read the cached row with no
+    freshness bound, while fresh `start` and `research` claims keep the
+    bound and still fail closed on stale rows. `start` claims a fresh id
     with `mint_agent` and launches a worker, and `research` claims a
     fresh id the same way and launches with the research prompt;
     `review` takes over the
@@ -5088,6 +5103,7 @@ def _claim_and_launch(
                 operators=operators,
                 now=now,
                 stale_after=stale_after,
+                sync_failed=sync_failed,
             )
             if skipped is not None:
                 rows.append(skipped)
@@ -5344,6 +5360,7 @@ def _claim_and_launch(
                     now=now,
                     stale_after=stale_after,
                     kind=effective,
+                    sync_failed=sync_failed,
                 )
                 if skipped is not None:
                     rows.append(skipped)
@@ -6496,8 +6513,10 @@ def _launching_pass_body(
     old cursor stand, and the pass continues on store data. A read the
     tracker answers with a validation rejection is refused, not
     unreachable: its line is reported and the pass continues on store
-    data. A claim whose stale row cannot be re-read live fails closed
-    instead. The stuck
+    data. A fresh claim whose stale row cannot be re-read live fails
+    closed instead, while a continuation (reviewer takeover, fix round)
+    reads the cached row with no freshness bound once the sync failed.
+    The stuck
     sweep restarts or gives up on managed claims the registry has lost,
     after the fresh claims launch; restarts never spend the day budget.
     The mirror drains whatever the
@@ -7020,6 +7039,7 @@ def _launching_pass_body(
             host=host,
             now=now,
             stale_after=stale_after,
+            sync_failed=bool(sync_errors),
             start_budget=start_budget,
             day_cap=day_cap,
             released=authors,
