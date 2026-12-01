@@ -142,17 +142,33 @@ like the reconnect rule in the stale-holder paragraph below. No
 resume, no same-pass re-propose; the next pass may propose only
 tickets the hub shows as unclaimed. Suggested defaults, tunable as
 `hub.lease_ttl_s` and `hub.heartbeat_s`: heartbeat every 30 seconds
-(`korapy hub heartbeat` posts one beat per interval), lease about
-three measured pass lengths (1260 seconds against the 368 to 410 s
-passes of AR-7), so one grant outlasts three passes even where no
-heartbeat runs yet. Nothing runs that verb on its own yet: no timer
-unit and no serve path posts beats, so the operator runs
-`korapy hub heartbeat` beside the drive; until that loop runs, the
-1260 s lease is the only protection and it lapses again after three
-pass intervals. The reconnect verdict and every heartbeat compare
-`lease_expires` against the hub clock from the reply, never the local
-clock. `GET /v1/claims` and the heartbeat reply both carry that clock
-under `now`.
+(one beat per interval), lease about three measured pass lengths
+(1260 seconds against the 368 to 410 s passes of AR-7), so one
+grant outlasts three passes even where no heartbeat runs yet.
+Decided (ticket 865, option 1): the heartbeat runs next to the
+drive timer as its own user timer. `korapy hub install-timer`
+writes the `korapy-hub-heartbeat` units beside the
+`korapy-drive` ones: the service posts `korapy hub heartbeat
+--once`, and the timer refires it every `hub.heartbeat_s` (baked
+at install time, so a changed gap needs a reinstall, exactly like
+`drive.period`). The drive pass never beats outside its reconnect
+reconcile, and no serve path posts beats, so the heartbeat verb
+stays the one renewal path. Until the operator installs that
+timer, the 1260 s lease is the only protection and it lapses
+again after three pass intervals. The reconnect verdict and every
+heartbeat compare `lease_expires` against the hub clock from the
+reply, never the local clock. `GET /v1/claims` and the heartbeat
+reply both carry that clock under `now`.
+
+Daemon loop contract, also decided (ticket 865): refused
+configuration exits 4 at once, before the first beat or instead
+of the next one, never retried and never slept on. A down hub
+instead retries every beat: the daemon prints one line and sleeps
+`hub.heartbeat_s`, so renewals resume on their own when the hub is
+back, inside the lease. Ctrl-C and SIGTERM both stop the daemon
+with exit 0; `--once` maps the same two cases to exit 4 and exit
+3 at once. The long-lived daemon stays for foreground runs only;
+the operated path is the timer.
 UNVERIFIED until run: whether 30 seconds keeps hub write load trivial
 at ten hosts; safe to learn with a loopback hub and scripted
 heartbeats counting transactions per second, no hosts needed.
