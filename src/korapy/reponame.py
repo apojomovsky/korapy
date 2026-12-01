@@ -1,4 +1,4 @@
-"""The pure core behind `korapy repo rename`: names, backups, blockers.
+"""The pure core behind store backups and `korapy repo rename`: names, backups, blockers.
 
 A renamed tracker repository keeps its issues, so the store's
 `owner/repo` keys must move with it: items, claims, the outbox and the
@@ -68,6 +68,43 @@ def _backup_stamp(name):
         return datetime.datetime.strptime(base, "%Y%m%dT%H%M%SZ")
     except ValueError:
         return None
+
+
+def newest_backup(directory):
+    """The newest backup path in ``directory``, or None when absent.
+
+    Only backup-shaped names count, so a foreign file is never
+    returned; an unreadable directory holds no backup. The newest is
+    the greatest stamp (a same-stamp ``-N`` counter breaks the tie by
+    name), mirroring ``prune_backups``.
+    """
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return None
+    dated = sorted((stamp, name) for name in names if (stamp := _backup_stamp(name)) is not None)
+    if not dated:
+        return None
+    return os.path.join(directory, dated[-1][1])
+
+
+def daily_backup_due(directory, now):
+    """Whether no backup in ``directory`` carries today's UTC date.
+
+    A same-stamp ``-N`` counter carries no age, so a suffixed backup
+    covers its stamp's day like the unsuffixed one. An unreadable
+    directory reads as due; the backup attempt then reports the error.
+    """
+    today = datetime.datetime.fromtimestamp(now, datetime.timezone.utc).date()
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return True
+    for name in names:
+        stamp = _backup_stamp(name)
+        if stamp is not None and stamp.date() == today:
+            return False
+    return True
 
 
 def prune_backups(directory, keep=BACKUP_KEEP):
