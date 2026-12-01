@@ -3161,7 +3161,13 @@ def sync_all(
     except (board.StoreError, sqlite3.Error) as err:
         return 0, [], [f"store repo listing unreadable: {err}"], [], [], [], (), (), ()
     if audit_per_pass is None:
-        audit_per_pass = sync.rolling_audit_limit()
+        try:
+            audit_per_pass = sync.rolling_audit_limit()
+        except settings.SettingsError as err:
+            # The host setting is unreadable, so no repo can audit:
+            # report it as the pass's store line (exit 4 with nothing
+            # synced) instead of raising past the caller.
+            return 0, [], [str(err)], [], [], [], (), (), ()
     for repo in sorted(repos):
         if rest_budget is not None and rest_budget.exhausted:
             break
@@ -3203,11 +3209,14 @@ def sync_all(
         if not trackers.is_board_tracker(tracker):
             continue
         try:
-            schema = tracker.board_schema()
+            schema = sync.cached_board_schema(store, tracker, repo, now=now)
         except iface.TrackerRejected as err:
             refused.append(f"{repo}: {err}")
             continue
-        except (iface.TrackerError, settings.SettingsError) as err:
+        except settings.SettingsError as err:
+            store_errors.append(f"{repo}: {err}")
+            continue
+        except iface.TrackerError as err:
             errors.append(f"{repo}: {err}")
             continue
         board_result = sync.sync_board_repo(
@@ -4136,9 +4145,6 @@ def handle_stuck(
     out,
     err,
     events=None,
-    day_units=None,
-    start_budget=None,
-    day_cap=None,
     hub_epoch_of=None,
     read_labels=None,
     hold_label=hold.HOLD_LABEL,
@@ -4204,18 +4210,10 @@ def handle_stuck(
     deferred and the claim is kept. A failed decision write keeps the
     claim for a later pass, and only stop-plus-launch restarts (plus
     fresh fix rounds in the claim path) are recorded, so resumes never
-    consume the budget. `start_budget` is the day's remaining starts
-    (None means no day cap): each stop-plus-launch restart spends one.
-    The day cap gates after the restart budget, the project gate and
-    the seam gates: a row past its restart budget still gives up and
-    releases at the cap, and only a row that would actually have
-    restarted is left held with a day-cap line. `day_cap` names the
-    cap in that line (`cap_label` renders it when it is None).
-    `capped` is True when at least one would-be restart was refused
-    by the day cap. When `day_units` is set, each stop-plus-launch
-    takes its unit just before the launch and gives it back when the
-    launch fails; with none the local `start_budget` alone is spent,
-    exactly as before. When `events` is a
+    consume the budget. Restarts never spend the daily start cap: only
+    fresh `start` and `research` launches in the claim path count, so
+    the sweep restarts whatever the cap says. `capped` is always False,
+    kept so callers keep unpacking the pair. When `events` is a
     list, each restart and give-up appends its journal entry through
     the pass journal writer. The loop-head listing retries transient
     sqlite locks and a single unreadable claim is left held with a
@@ -4350,10 +4348,6 @@ def handle_stuck(
         if stop_unit is None or launch is None:
             print(f"{ref}: stuck but the stop or launch seam is missing, left held", file=out)
             continue
-        if start_budget is not None and start_budget - restarted <= 0:
-            print(f"{ref}: day cap reached {cap_label(day_cap)}, not restarted", file=out)
-            capped = True
-            continue
         try:
             claim = store.refresh_claim(claim.repo, claim.number, claim.agent, claim.epoch, now=now)
         except board.Claimed:
@@ -4417,15 +4411,11 @@ def handle_stuck(
             continue
         title = item.title if item.title else ref
         restart_kind = "research" if iface.RESEARCH in (item.labels or ()) else "start"
-        if day_units is not None:
-            day_units.take()
         try:
             unit = launch(
                 project, claim.repo, claim.number, restart_kind, claim.agent, title, now=now
             )
         except Exception as problem:
-            if day_units is not None:
-                day_units.give_back()
             unrecord()
             print(f"{ref}: restart launch failed ({problem}), claim kept", file=out)
             continue
@@ -4915,11 +4905,11 @@ def _claim_and_launch(
     registry entry by ticket through the one resolver) is a reviewer,
     the row is skipped with the claim kept, and the fix is scheduled
     on a later pass after the reviewer finishes and is released. A fresh
-    restart first gates on the day cap, then on the restart budget:
+    fix round first gates on the restart budget:
     past the budget the row routes to the give-up path exactly as the
     stuck sweep does (decision writes through `tracker_factory`, then
     release; a failed write or a missing tracker keeps the claim). A
-    fresh restart that fits the budget persists one stamp before it
+    fresh fix round that fits the budget persists one stamp before it
     releases, reclaims or launches anything, exactly as the stuck
     sweep does: a stamp the pass cannot persist skips the row with
     the claim kept and never launches, and a release, reclaim or
@@ -4929,9 +4919,9 @@ def _claim_and_launch(
     None); `out`, `err` and `events` carry the give-up lines,
     budget warnings and journal entries. Every start and skip lands in
     `events` as it is decided (the pass hands a write-through list, so
-    a later crash keeps them). When `day_units` is set, each launch
-    that spends the day budget takes its unit just before it runs and
-    gives it back when the launch fails; with none the local
+    a later crash keeps them). When `day_units` is set, each fresh
+    launch that spends the day budget takes its unit just before it
+    runs and gives it back when the launch fails; with none the local
     `start_budget` alone is spent, exactly as before. A lost race (exit 2 from the
     store) becomes a skip naming the holder and the pass moves on; a
     launch through `launcher` appends the unit or the failure to the
@@ -4945,9 +4935,11 @@ def _claim_and_launch(
     feed the reviewer author. With no `launcher` the pass stops after
     claiming and records that, releasing a reviewer claim again like a
     failed launch, so no row counts as launched. The day
-    cap counts `start`, `research`, `review` and fresh `fix` launches:
-    each one starts a new agent. A `resume` reuses the holder's claim
-    and stays exempt. When `start_budget` is not None, at most that many launch;
+    cap counts only fresh `start` and `research` launches. A `resume`
+    reuses the holder's claim, a `fix` sends back work already in
+    flight, a `review` follows a finished worker, and a stuck restart
+    reuses its agent id: all four stay exempt. When `start_budget`
+    is not None, at most that many fresh launches run;
     further ones become `cap` skips naming `day_cap`, and each launch
     spends one from the local budget. In hub mode (`hub` given) every
     fresh claim is proposed to the hub first and the local store
@@ -5053,19 +5045,6 @@ def _claim_and_launch(
                     )
                 )
                 continue
-            if start_budget is not None and start_budget <= 0:
-                rows.append(
-                    Gated(
-                        project=gated.project,
-                        repo=gated.repo,
-                        number=gated.number,
-                        kind=gated.kind,
-                        verdict="skip",
-                        reason=f"{ref}: day cap reached {cap_label(day_cap)}, not started",
-                        code="cap",
-                    )
-                )
-                continue
             try:
                 taking = store.claim_of(gated.repo, gated.number)
             except (board.StoreError, sqlite3.Error) as err:
@@ -5153,8 +5132,6 @@ def _claim_and_launch(
                     )
                 )
                 continue
-            if day_units is not None:
-                day_units.take()
             unit, note, code, unreachable, _ = _start_unit(
                 launcher,
                 project=gated.project,
@@ -5168,8 +5145,6 @@ def _claim_and_launch(
             )
             blocked = blocked or unreachable
             if unit is None:
-                if day_units is not None:
-                    day_units.give_back()
                 suffix = _release_reviewer_claim(store, gated.repo, gated.number, agent, now=now)
                 rows.append(
                     Gated(
@@ -5196,8 +5171,6 @@ def _claim_and_launch(
                 )
             )
             started += 1
-            if start_budget is not None:
-                start_budget -= 1
             continue
         if gated.kind in ("resume", "fix"):
             try:
@@ -5303,19 +5276,6 @@ def _claim_and_launch(
                 title = current.title if current is not None and current.title else ref
                 agent = holder
             else:
-                if start_budget is not None and start_budget <= 0:
-                    rows.append(
-                        Gated(
-                            project=gated.project,
-                            repo=gated.repo,
-                            number=gated.number,
-                            kind=effective,
-                            verdict="skip",
-                            reason=f"{ref}: day cap reached {cap_label(day_cap)}, not started",
-                            code="cap",
-                        )
-                    )
-                    continue
                 if not restart_allowed(stamps, now=now):
                     tracker = None
                     if tracker_factory is not None:
@@ -5477,9 +5437,6 @@ def _claim_and_launch(
                     )
                 )
                 continue
-            spends_day = day_units is not None and effective == "fix"
-            if spends_day:
-                day_units.take()
             unit, note, code, unreachable, race = _start_unit(
                 launcher,
                 project=gated.project,
@@ -5492,8 +5449,6 @@ def _claim_and_launch(
             )
             blocked = blocked or unreachable
             if unit is None:
-                if spends_day:
-                    day_units.give_back()
                 suffix = ""
                 if unrecord is not None:
                     # A fix round minted a fresh claim above: a refusal
@@ -5534,8 +5489,6 @@ def _claim_and_launch(
             )
             if effective == "fix":
                 started += 1
-                if start_budget is not None:
-                    start_budget -= 1
             continue
         if start_budget is not None and start_budget <= 0:
             rows.append(
@@ -6538,10 +6491,8 @@ def _launching_pass_body(
     data. A claim whose stale row cannot be re-read live fails closed
     instead. The stuck
     sweep restarts or gives up on managed claims the registry has lost,
-    after the fresh claims launch, spending the day budget the fresh
-    claims leave over (floored at zero): each
-    restart counts toward the cap and an exhausted cap leaves the row
-    held. The mirror drains whatever the
+    after the fresh claims launch; restarts never spend the day budget.
+    The mirror drains whatever the
     outbox holds, old backlog and new claims alike; what it cannot push
     stays queued for the next healthy pass. A pass that synced nothing
     at all exits 3 on tracker failures, 1 when the only failures are
@@ -6558,10 +6509,14 @@ def _launching_pass_body(
     resolves `clock`) stamps `pass_end` and measures its `duration_s`
     off the same clock; every other journal stamp stays on `now`, the
     pass's frozen clock. When `day_path` and `max_starts` are
-    set, at most the remaining starts launch and the pass ends with exit
-    1 once the cap stops a start; each launch takes its day-count unit
-    just before it runs and a failed launch gives its unit back, so a
-    crash still leaves the starts counted. `hub` is the injected hub facade
+    set, at most the remaining fresh starts launch and the pass ends
+    with exit 1 once the cap stops a start; only `start` and `research`
+    launches count (resumes, fixes, reviews and restarts stay exempt),
+    0 disables the cap, and a negative value is a usage error (exit 4).
+    Each counted launch takes its day-count unit just before it runs
+    and a failed launch gives its unit back, so a crash still leaves
+    the starts counted; a capped pass also prints one summary line
+    naming the held count, the count and the cap. `hub` is the injected hub facade
     (built CLI-side: `drive` never names the hub module); None means
     single-host, zero hub calls. A facade with an empty host id is
     refused with the usage error (exit 4): a host that cannot name
@@ -6780,18 +6735,24 @@ def _launching_pass_body(
     day_used = 0
     start_budget = None
     day_units = None
+    day_cap = None
     if day_path is not None and max_starts is not None:
-        if max_starts < 0:
-            print("korapy drive: drive.max_starts_per_day must not be negative", file=err)
-            return finish(USAGE)
-        day_today = drivestate._day_string(now)
         try:
-            day_used = read_day_count(day_path, day_today)
-        except JournalError as problem:
+            day_cap = drivestate.resolve_max_starts(max_starts)
+        except ValueError as problem:
             print(f"korapy drive: {problem}", file=err)
             return finish(USAGE)
-        day_units = _DayUnits(day_path, day_today, day_used, err)
-        start_budget = max_starts - day_used
+        if day_cap is None:
+            day_today = None
+        else:
+            day_today = drivestate._day_string(now)
+            try:
+                day_used = read_day_count(day_path, day_today)
+            except JournalError as problem:
+                print(f"korapy drive: {problem}", file=err)
+                return finish(USAGE)
+            day_units = _DayUnits(day_path, day_today, day_used, err)
+            start_budget = day_cap - day_used
     skip_orphans = False
     production_units = gone_s is None
     if production_units:
@@ -7042,7 +7003,7 @@ def _launching_pass_body(
             now=now,
             stale_after=stale_after,
             start_budget=start_budget,
-            day_cap=max_starts,
+            day_cap=day_cap,
             released=authors,
             finished=finished,
             agent_states=agent_states,
@@ -7065,17 +7026,13 @@ def _launching_pass_body(
     except ForeignRepoError as problem:
         print(f"korapy drive: {problem}", file=err)
         return finish(USAGE)
-    stuck_capped = False
     if agent_states is not None:
         defaults = registry.default_config()
         stale = stale_s if stale_s is not None else defaults["stale_s"]
         gone = gone_s if gone_s is not None else defaults["gone_s"]
         launch = restarter if restarter is not None else launcher
-        stuck_budget = None
-        if start_budget is not None:
-            stuck_budget = max(0, start_budget - started)
         try:
-            stuck_restarted, stuck_capped = handle_stuck(
+            stuck_restarted, _ = handle_stuck(
                 store,
                 agent_states=agent_states,
                 stale_s=stale,
@@ -7091,9 +7048,6 @@ def _launching_pass_body(
                 out=out,
                 err=err,
                 events=journal,
-                day_units=day_units,
-                start_budget=stuck_budget,
-                day_cap=max_starts,
                 hub_epoch_of=hub_epoch_of,
                 read_labels=read_labels,
                 hold_label=hold_label,
@@ -7106,18 +7060,24 @@ def _launching_pass_body(
             started += stuck_restarted
         except (board.StoreError, sqlite3.Error) as problem:
             print(f"korapy drive: stuck handling skipped ({problem})", file=err)
-    # Starts and skips already hit the journal as the claim path decided
-    # them, so a later crash keeps them; only the pass-level cap note
-    # lands here, once the stuck sweep has had its say.
-    capped = any(row.code == "cap" for row in final_rows) or stuck_capped
-    if capped:
-        note({"event": "cap", "at": now, "max": max_starts})
     if day_today is not None and day_path is not None:
         total = day_units.total if day_units is not None else day_used + started
         try:
             write_day_count(day_path, day_today, total)
         except OSError as problem:
             print(f"korapy drive: cannot write the day counter: {problem}", file=err)
+    # Starts and skips already hit the journal as the claim path decided
+    # them, so a later crash keeps them; only the pass-level cap note
+    # lands here. A capped pass names the setting, the count and the
+    # UTC-midnight reset in one summary line, so the block is visible
+    # without digging through per-candidate journal lines.
+    capped = any(row.code == "cap" for row in final_rows)
+    if capped:
+        note({"event": "cap", "at": now, "max": max_starts})
+        held = sum(1 for row in final_rows if row.code == "cap")
+        attention = drivestate.day_cap_attention(used=total, cap=day_cap, held=held)
+        if attention is not None:
+            print(f"korapy drive: {attention['detail']}", file=err)
     skipped: dict[str, int] = {}
     for row in final_rows:
         if row.verdict == "skip":
@@ -7309,8 +7269,11 @@ def run_pass(
     own still holds the pass. A plan never releases, so a dry
     run changes nothing. When `journal_path` is set, the non-plan pass journals its
     decisions, restarts and give-ups included; when `day_path` and
-    `max_starts` are set, starts beyond the day's budget become `cap`
-    skips and the pass ends with exit 1. `review_reader`
+    `max_starts` are set, fresh starts beyond the day's budget become
+    `cap` skips, only `start` and `research` launches count (resumes,
+    fixes, reviews and restarts stay exempt, and 0 disables the cap),
+    and the pass ends with exit 1 plus one summary line naming the
+    held count, the count and the cap. `review_reader`
     feeds the gate's fix-round threshold from the ticket session dirs
     (reads only, like the registry); with none the threshold sees no
     records, exactly as before. Only rows in a repository the pass
