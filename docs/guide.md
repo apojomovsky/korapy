@@ -43,10 +43,13 @@ ok  omp        18.14.0  agent runtime (major 18 until the cutover to 19)
 ok  muse       1.4.14   agent runtime (major 1 until the cutover to 2)
 ```
 
-Ten programs are required. An eleventh, `tailscale`, matters only for
-multi-host setups: any network that gives each host an address works.
-`make bootstrap` (needs only `uv`) installs the Python, the locked
-environment and the git hooks, then runs this check. It never uses
+Ten programs are required. Two more are optional: `tailscale` matters
+only for multi-host setups (any network that gives each host an address
+works), and `mergiraf` gives syntax-aware merges through the
+`merge=mergiraf` routing in `.gitattributes` (without it git falls back
+to its line merge). `make bootstrap` (needs only `uv`) installs the
+Python, the locked environment, the git hooks and the merge setup, then
+runs this check. It never uses
 sudo: for anything missing it prints the commands to run yourself and
 exits 1.
 
@@ -482,6 +485,19 @@ keeping the epoch, and logs the reason:
 ```sh
 korapy hub release REPO N --reason TEXT
 ```
+
+In hub mode also install the heartbeat timer next to the drive
+timer, so held claims renew between passes:
+
+```sh
+korapy hub install-timer
+```
+
+That writes the `korapy-hub-heartbeat` user units, reloads the
+manager and enables the timer, which posts a `hub heartbeat
+--once` beat every `hub.heartbeat_s`. The gap is baked at install
+time, so a new gap needs a reinstall. A refused configuration
+exits 4 at once; a down hub retries every beat until it is back.
 
 Workers and reviewers ride the same loop in different roles
 (`worker`, `reviewer`, `triage`, `research`). Resume and fix rounds for

@@ -16,7 +16,7 @@ into "work toward goal X as fast as the dependency graph allows".
 
 Conventions: module, function and file names quoted below were read from
 the tree at design time (`depends_blocked_by` in `github/gh.py`, the
-stored `blocked_by` field, `drive.order` with `milestone_first_for`,
+stored `blocked_by` field, `ordering.order` with `milestone_first_for`,
 `admission.admit`, `korapy decision record`, `korapy snapshot`). Behaviour
 not yet implemented is marked PROPOSED; everything else describes the tree
 as it stands.
@@ -24,7 +24,7 @@ as it stands.
 This doc sequences docs 04, 09, 22 and 29; it revises none of them. Doc
 04 stays the ordering reference, doc 09 the shares reference, doc 22 the
 triage and pipeline reference, doc 29 the wake reference. The notifier
-(reserved number 24, planned) stays the single outbound channel; this doc
+(doc 24) stays the single outbound channel; this doc
 only names what it reports through it.
 
 ## 0. Scope and non-goals
@@ -38,7 +38,7 @@ surface (section 5), and the implementing tickets in order (section 7).
 Non-goals: preempting or stopping running agents; exceeding ceilings,
 shares, budgets or quota; a second triage policy (doc 22 section 4
 stands); a second merge, reviewer or wake path (docs 17, 22 and 29
-stand); the notifier's own transport (number 24, planned); changing what
+stand); the notifier's own transport (doc 24); changing what
 `admission.admit` or the quota gate decide (focus reorders candidates,
 never their verdicts); multi-host arbitration (doc 08 stands: a focus is
 per host, like the loop that reads it).
@@ -107,7 +107,7 @@ what and why.
 
 PROPOSED: one pure function over the rows the store already holds, for
 example `focus.critical_path(rows, focus)`, beside the existing pure
-cores (`drive.order`, `admission.admit`). It spends no GitHub call on any
+cores (`ordering.order`, `admission.admit`). It spends no GitHub call on any
 path: the edges ride the already-fetched listing (the stored
 `blocked_by` refs parsed by `depends_blocked_by`, the board `Blocked by`
 column in board mode, the milestone each listing already carries), and
@@ -176,7 +176,7 @@ raw-text cases.
 
 ## 3. What the scheduler does with it
 
-PROPOSED: the pass post-sorts focus tickets inside `drive.order`, the
+PROPOSED: the pass post-sorts focus tickets inside `ordering.order`, the
 same shape as the `milestone_first_for` post-sort: required kinds first
 (`resume`, `fix`, reviewer takeovers on in-flight work are never
 starved by new starts), then startable primary-path tickets (longest
@@ -254,7 +254,7 @@ PROPOSED, all read-only and all in the same words:
   strings, so the `serve` API and `snapshot` never disagree. No new
   status verb is added: `snapshot` plus `focus show` is the read-only
   surface the ticket's "`korapy status`" visibility means.
-- The notifier (reserved number 24, planned) is the single outbound
+- The notifier (doc 24) is the single outbound
   channel: it reports a focus that cannot advance (the path is blocked
   on a human decision or on quota), once per blocked set, silent until
   the set changes, the same notify-once rule as the doc 29 park states.
@@ -327,7 +327,7 @@ any new GitHub call fails its test.
   (members plus transitive blockers), milestone member with no edges
   but with the marker).
   GitHub calls: none, pinned by refusing tracker fakes.
-- T3: the scheduler. The focus-first post-sort inside `drive.order`
+- T3: the scheduler. The focus-first post-sort inside `ordering.order`
   (required kinds, then startable primary-path tickets longest-chain
   first, then startable secondary-path tickets, then today's order),
   the `drive --plan` reasons (`focus`, `focus-secondary`,
@@ -353,7 +353,7 @@ any new GitHub call fails its test.
 - T5: visibility. The `focus show` output, the snapshot focus rows
   (record, path with stages, slots held, first blocked edge), the
   dashboard strings, and the stalled-focus report through the notifier
-  seam (planned number 24) with the notify-once rule. Tests: rendered
+  seam (doc 24) with the notify-once rule. Tests: rendered
   rows against canned state, once-per-blocked-set notification.
   GitHub calls: none.
 - T6: the reference updates. The `korapy focus` row in `docs/commands.md`

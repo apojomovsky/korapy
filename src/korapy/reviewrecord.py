@@ -28,7 +28,7 @@ import os
 import tempfile
 import time
 
-from korapy import paths, units
+from korapy import paths, prompts, units
 
 #: Where review records live under a ticket's session dir.
 REVIEWS_DIRNAME = "reviews"
@@ -309,7 +309,7 @@ def proving_leaf(record, repo, number, sessions_root=None):
     if not reviewer or not session:
         return None
     try:
-        leaves = paths.ticket_sessions(repo, number, root=sessions_root)
+        leaves = prompts.ticket_sessions(repo, number, root=sessions_root)
     except (paths.PathError, OSError, ValueError):
         return None
     for leaf in leaves:
@@ -423,9 +423,10 @@ def all_records(repo, number, sessions_root=None):
 
     The same scan `latest_record` runs, kept whole: corrupt or
     invalid files are ignored, and records missing their `at` stamp
-    sort first. The snapshot reads the count (the ticket's round)
-    and the latest fix-wanting verdict from this list, so one reader
-    serves both instead of rescanning per question.
+    sort first. Serve's shipped `rounds` is the length of this list
+    (the valid-record count, not the ticket attempt `round`) and the
+    tickets section reads the latest fix-wanting verdict from it, so
+    one reader serves both instead of rescanning per question.
     """
     directory = reviews_dir(repo, number, sessions_root)
     try:
