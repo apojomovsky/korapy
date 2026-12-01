@@ -15,7 +15,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from korapy import admission, drive, drivestate, snapshot
+from korapy import admission, drive, drivestate, registry, snapshot
 from korapy import projects as projects_mod
 from tests.test_drive import policy_source, stored
 from tests.test_drive_claims import FakeLauncher, drive_pass
@@ -23,6 +23,8 @@ from tests.test_drive_stuck import FakeStop
 from tests.test_tracker import FakeTracker, reading
 
 NOW = 20000.0
+WORKER = "drive-host-1-16000-acme--app-7"
+FINISHED = registry.FINISHED
 
 
 def safety_paths(tmp):
@@ -518,6 +520,32 @@ class CrashTest(unittest.TestCase):
             counted = json.load(handle)
         self.assertEqual(counted["starts"], 1)
 
+    def test_crash_path_pass_end_counts_orphan_releases_only(self):
+        store = stored(self.db, [("app", 7, "open"), ("app", 8, "open")])
+        self.addCleanup(store.close)
+        store.claim("app", 7, "drive-host-1-1000-acme--app-7", "host-1", now=NOW - 8000.0)
+        store.claim("app", 8, WORKER, "host-1", now=NOW - 100.0)
+        launcher = FakeLauncher()
+        code, _, err = self.passing(
+            store,
+            launcher,
+            found=[("blue", [("app", 7, "start"), ("app", 8, "start")])],
+            now=NOW,
+            agent_states={WORKER: (FINISHED, NOW)},
+            finished_for={("app", 8): (WORKER, "reviewer", "ok")},
+            crash_after_launch=True,
+        )
+        self.assertEqual(code, 4)
+        self.assertIn("boom", err)
+        entries = journal_lines(self.paths["journal_path"])
+        releases = [entry for entry in entries if entry.get("event") == "release"]
+        self.assertEqual(len(releases), 2)
+        self.assertEqual(sorted(entry["cause"] for entry in releases), ["orphan", "reviewed"])
+        end = entries[-1]
+        self.assertEqual(end["event"], "pass_end")
+        self.assertEqual(end["exit"], 4)
+        self.assertEqual(end["released"], 1)
+
     def test_pass_after_a_crash_reruns_without_relaunching(self):
         store = stored(self.db, [("app", 7, "open"), ("app", 8, "open")])
         self.addCleanup(store.close)
@@ -550,6 +578,31 @@ class CrashTest(unittest.TestCase):
         with open(self.paths["day_path"], encoding="utf-8") as handle:
             counted = json.load(handle)
         self.assertEqual(counted["starts"], 2)
+
+
+class OrphanReleaseCountTest(unittest.TestCase):
+    def test_mixed_release_causes_count_orphans_only(self):
+        events = [
+            {"event": "release", "cause": "orphan", "ticket": "app#7"},
+            {"event": "release", "cause": "reviewed", "ticket": "app#8"},
+            {"event": "release", "cause": "takeover", "ticket": "app#9"},
+            {"event": "release", "cause": "stuck", "ticket": "app#10"},
+            {"event": "release", "cause": "research", "ticket": "app#11"},
+        ]
+        self.assertEqual(drive._orphan_release_count(events), 1)
+
+    def test_non_release_events_and_untagged_releases_count_nothing(self):
+        events = [
+            {"event": "start", "ticket": "app#7"},
+            {"event": "skip", "ticket": "app#8"},
+            {"event": "restart", "ticket": "app#9"},
+            {"event": "give_up", "ticket": "app#10"},
+            {"event": "release", "ticket": "app#11"},
+        ]
+        self.assertEqual(drive._orphan_release_count(events), 0)
+
+    def test_no_events_counts_zero(self):
+        self.assertEqual(drive._orphan_release_count([]), 0)
 
 
 class RotationTest(unittest.TestCase):
