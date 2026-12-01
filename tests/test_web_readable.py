@@ -60,8 +60,10 @@ class SnapshotSchemaUnchanged(ServeCase):
                 "resources",
                 "disk",
                 "drive",
+                "tickets",
                 "attention",
                 "plan",
+                "github",
                 "holds",
             },
         )

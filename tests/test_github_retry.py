@@ -308,6 +308,207 @@ class PacedRunIntegrationTest(unittest.TestCase):
         self.assertEqual(clock.sleeps, [])
 
 
+class GraphqlRun:
+    """A scripted raw `gh` runner: one outcome per call, kwargs accepted."""
+
+    def __init__(self, clock, outcomes):
+        self.clock = clock
+        self.outcomes = list(outcomes)
+        self.calls = []
+
+    def __call__(self, args, **kwargs):
+        self.calls.append((list(args), dict(kwargs)))
+        outcome = self.outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+
+class GraphqlWithResetWaitTest(unittest.TestCase):
+    QUERY = "query Threads($owner: String!) { repository { id } }"
+
+    def test_success_costs_one_read_and_no_rate_limit_read(self):
+        clock = Clock()
+        run = GraphqlRun(clock, [json.dumps({"data": {"repository": {"id": "R_1"}}})])
+        pacer = StubPacer()
+        out = gh.graphql_with_reset_wait(
+            self.QUERY,
+            run=run,
+            pacer=pacer,
+            budget_s=1800.0,
+            now=clock.now,
+            sleep=clock.sleep,
+            owner="example",
+        )
+        self.assertEqual(out, {"repository": {"id": "R_1"}})
+        self.assertEqual(len(run.calls), 1)
+        self.assertEqual(run.calls[0][1], {"paced": True})
+        self.assertEqual(pacer.acquired, [gh.GRAPHQL_CALL_COST])
+        self.assertEqual(pacer.cooldowns, [])
+        self.assertEqual(clock.sleeps, [])
+
+    def test_rate_limit_waits_for_the_graphql_reset_not_the_guess(self):
+        clock = Clock()
+        run = GraphqlRun(
+            clock, [limited("GraphQL: API rate limit exceeded"), rate_limit_payload(clock), None]
+        )
+        pacer = StubPacer()
+        run.outcomes[-1] = json.dumps({"data": {"repository": {"id": "R_1"}}})
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            out = gh.graphql_with_reset_wait(
+                self.QUERY,
+                run=run,
+                pacer=pacer,
+                budget_s=1800.0,
+                now=clock.now,
+                sleep=clock.sleep,
+            )
+        self.assertEqual(out, {"repository": {"id": "R_1"}})
+        # The message guessed nothing; the reported graphql reset is 900s out.
+        self.assertEqual(sum(clock.sleeps), 900.0 + retry.RESET_MARGIN_S)
+        self.assertGreater(len(clock.sleeps), 1)
+        self.assertTrue(all(0.0 < nap <= gh._PACING_NAP_S for nap in clock.sleeps))
+        self.assertEqual(len([c for c, _ in run.calls if c == ["api", "rate_limit"]]), 1)
+        self.assertIn(f"waited {900.0 + retry.RESET_MARGIN_S:g}s", err.getvalue())
+        # The guessed cooldown never lands on the shared bucket.
+        self.assertEqual(pacer.cooldowns, [])
+        # Every attempt, the rate_limit read included, ran paced.
+        self.assertEqual(
+            pacer.acquired, [gh.GRAPHQL_CALL_COST, gh.REST_READ_COST, gh.GRAPHQL_CALL_COST]
+        )
+
+    def test_rest_kind_text_uses_the_core_reset(self):
+        clock = Clock()
+        run = GraphqlRun(clock, [limited(), rate_limit_payload(clock), None])
+        run.outcomes[-1] = json.dumps({"data": {"ok": True}})
+        gh.graphql_with_reset_wait(
+            self.QUERY,
+            run=run,
+            pacer=StubPacer(),
+            budget_s=1800.0,
+            now=clock.now,
+            sleep=clock.sleep,
+        )
+        self.assertEqual(sum(clock.sleeps), 300.0 + retry.RESET_MARGIN_S)
+
+    def test_a_rate_limited_error_body_retries(self):
+        clock = Clock()
+        body = json.dumps({"errors": [{"type": "RATE_LIMITED", "message": "slow down"}]})
+        run = GraphqlRun(clock, [body, rate_limit_payload(clock), None])
+        run.outcomes[-1] = json.dumps({"data": {"ok": True}})
+        out = gh.graphql_with_reset_wait(
+            self.QUERY,
+            run=run,
+            pacer=StubPacer(),
+            budget_s=1800.0,
+            now=clock.now,
+            sleep=clock.sleep,
+        )
+        self.assertEqual(out, {"ok": True})
+        self.assertEqual(sum(clock.sleeps), 900.0 + retry.RESET_MARGIN_S)
+
+    def test_a_mutation_paces_at_mutation_cost(self):
+        clock = Clock()
+        run = GraphqlRun(clock, [json.dumps({"data": {"ok": True}})])
+        pacer = StubPacer()
+        gh.graphql_with_reset_wait(
+            "mutation Add { addProjectV2ItemById { item { id } } }",
+            run=run,
+            pacer=pacer,
+            budget_s=1800.0,
+            now=clock.now,
+            sleep=clock.sleep,
+        )
+        self.assertEqual(pacer.acquired, [gh.GRAPHQL_MUTATION_COST])
+
+    def test_give_up_past_the_budget_names_the_reset(self):
+        clock = Clock()
+        run = GraphqlRun(
+            clock,
+            [
+                limited("GraphQL: API rate limit exceeded"),
+                rate_limit_payload(clock, graphql_in=3600.0),
+            ],
+        )
+        with self.assertRaises(gh.GhError) as caught:
+            gh.graphql_with_reset_wait(
+                self.QUERY,
+                run=run,
+                pacer=StubPacer(),
+                budget_s=60.0,
+                now=clock.now,
+                sleep=clock.sleep,
+            )
+        self.assertEqual(caught.exception.kind, "unavailable")
+        reset_text = retry.reset_text(clock.t + 3600.0)
+        self.assertIn(f"rate limited until {reset_text}", str(caught.exception))
+        self.assertIn("giving up after 60s", str(caught.exception))
+        self.assertEqual(clock.sleeps, [])
+
+    def test_non_rate_limit_errors_are_not_retried(self):
+        clock = Clock()
+        boom = gh.GhError("other", "boom")
+        run = GraphqlRun(clock, [boom])
+        with self.assertRaises(gh.GhError) as caught:
+            gh.graphql_with_reset_wait(
+                self.QUERY,
+                run=run,
+                pacer=StubPacer(),
+                budget_s=1800.0,
+                now=clock.now,
+                sleep=clock.sleep,
+            )
+        self.assertIs(caught.exception, boom)
+        self.assertEqual(len(run.calls), 1)
+
+    def test_a_secondary_limit_has_no_reset_to_wait_for(self):
+        clock = Clock()
+        run = GraphqlRun(
+            clock,
+            [limited("You have exceeded a secondary rate limit"), rate_limit_payload(clock)],
+        )
+        with self.assertRaises(gh.GhError):
+            gh.graphql_with_reset_wait(
+                self.QUERY,
+                run=run,
+                pacer=StubPacer(),
+                budget_s=1800.0,
+                now=clock.now,
+                sleep=clock.sleep,
+            )
+        self.assertEqual(clock.sleeps, [])
+
+    def test_reset_in_the_past_retries_without_sleeping(self):
+        clock = Clock()
+        payload = json.dumps(
+            {"resources": {"core": {"reset": 0}, "graphql": {"reset": int(clock.t - 5)}}}
+        )
+        run = GraphqlRun(clock, [limited("GraphQL: API rate limit exceeded"), payload, None])
+        run.outcomes[-1] = json.dumps({"data": {"ok": True}})
+        out = gh.graphql_with_reset_wait(
+            self.QUERY,
+            run=run,
+            pacer=StubPacer(),
+            budget_s=1800.0,
+            now=clock.now,
+            sleep=clock.sleep,
+        )
+        self.assertEqual(out, {"ok": True})
+        self.assertEqual(clock.sleeps, [])
+
+    def test_a_configured_budget_flows_through_the_graphql_seam(self):
+        clock = Clock()
+        run = GraphqlRun(clock, [limited(), rate_limit_payload(clock, graphql_in=3600.0)])
+        self.addCleanup(gh.reset_default_budget_s)
+        with mock.patch.object(retry, "retry_max_wait_s", return_value=50):
+            with self.assertRaises(gh.GhError) as caught:
+                gh.graphql_with_reset_wait(
+                    self.QUERY, run=run, pacer=StubPacer(), now=clock.now, sleep=clock.sleep
+                )
+        self.assertIn("giving up after 50s", str(caught.exception))
+        self.assertEqual(clock.sleeps, [])
+
+
 class PureResetTest(unittest.TestCase):
     def test_reset_epoch_maps_rest_to_core_and_graphql_to_graphql(self):
         payload = {"resources": {"core": {"reset": 111}, "graphql": {"reset": 222}}}

@@ -35,12 +35,15 @@ touched by a read (section 6).
 ## 1. What the API serves, and what it does not
 
 The single source of truth is the `korapy snapshot --json` document
-(schema version 5 today): `schema_version`, `fleet_header` (host, now,
+(schema version 6 today): `schema_version`, `fleet_header` (host, now,
 `tz_offset_s` and `now_iso` carrying the machine's local offset,
 live/stale/finished counts), `agents` rows (id, project, repo, number,
 runtime, role, profile, model, title, state, the panel facts `derived`,
 `idle_s` and `doing`, started_at, last_seen, note: `title` is the
-ticket's board title, null when the ticket is unknown),
+ticket's board title, null when the ticket is unknown), `tickets` rows
+(repo, number, title, project, pipeline `stage`, `round`, open
+`blocked_by` refs, linked `pull`, `since`, the drive's latest `wait`,
+board `board_status` with `board_matches`),
 `quota` (per
 provider state, windows, read_at, stale, mark, reader, error, plus the
 honest-panel facts `source`, `read_failed` and `error_trimmed`),
@@ -57,11 +60,18 @@ one record reader in `doctorrecord`; `unknown` when no run has been
 recorded, so the poll never runs a check or a GitHub call) and `plan` (the next starts with their named
 waits, identical waits collapsed with a count and the ticket list,
 and the next-pass countdown, `unknown` when the drive journal has no
-reading) and `holds` (the paused/frozen loop with its reason and
-start, the open tickets wearing the hold label with null `by`,
-`since` and `reason` the store does not record, and the claim-held
-area locks: open-pull holders need a tracker read, so the pass-time
-lock stays wider than this list).
+reading), `github` (the GitHub request budget: `buckets` with one
+`remaining`/`limit`/`resets_at` reading per bucket (`rest` for the REST
+core budget, `graphql` for the GraphQL budget), `read_at` for the
+reading, and `pacing` with the pacer's remaining cooldown
+(`cooldown_remaining_s`, `limited`). The reading is the last one the
+`gh` seam recorded into its cache file, so no endpoint makes a GitHub
+call; both buckets read as null with null `read_at` when nothing has
+been recorded yet, rendered as "no reading yet") and `holds` (the
+paused/frozen loop with its reason and start, the open tickets wearing
+the hold label with null `by`, `since` and `reason` the store does not
+record, and the claim-held area locks: open-pull holders need a tracker
+read, so the pass-time lock stays wider than this list).
 `GET /v1/snapshot` returns that
 document unchanged, built by the same `snapshot.build` with the same
 injected views, so the CLI and the API can never disagree.
@@ -159,6 +169,44 @@ the snapshot only summarizes:
   authoritative degraded-state channel; `/v1/health` is only a
   roll-up of those same errors for polling dashboards, never a second
   verdict.
+
+### The tickets section
+
+One row per open ticket (plus tickets closed today) per project,
+sorted by `(project, repo, number)`. The `stage` is one of `queued`,
+`blocked`, `working`, `in review`, `fixing`, `shipping` or `merged`,
+decided by the one pure function in `tickets` from stored evidence
+only: the board row state, its stored `blocked_by` refs resolved
+against the stored ticket states, the store claim plus the live
+worker-agent rows from the registry, the open or merged linked pull
+(relinked offline from the stored pull-request rows), the ticket's
+local review records, and the board's Status column. No GitHub call
+feeds it: the board store, the registry and the session records are
+the whole input. `working` needs the claim plus a live worker
+agent: a stored claim with no live worker (a claim a finished
+reviewer kept, or any orphaned claim between passes) falls back to
+`queued`. A `blocked_by` entry no parser accepts blocks, like the
+dispatch gate, and the row shows it verbatim. `round` counts the
+ticket's attempt: 0 before any work, else 1 plus the fix rounds the
+reviews asked for. `pull` is the open linked pull number (else the
+merged one, else null). `since` is epoch seconds of the newest
+evidence behind the stage (the claim start, the pull update, the
+review time, the close, or the last sync read), null when unknown.
+`wait` is the drive's latest recorded wait reason for the ticket,
+null when the last pass named none. `board_status` carries the
+board's Status text (null when the project maps none) and
+`board_matches` is false exactly when that text says something the
+evidence does not: a review column with no open pull, a shipping
+column with no open pull, a done column with no merge or close, a
+claimed column with no claim or pull, or an available column beside
+a claim or an open pull. `shipped` stays a done word; `ship` and
+`shipping` name work still afloat, so they read against the open
+pull instead. Unrecognized wording never accuses: it reads true. A
+ticket whose board Status disagrees keeps its evidence stage, so
+the drift shows instead of silently winning. The section errors
+(degrading the server, like `drive`) when the store cannot be read;
+a missing store file reads as no tickets, and merged tickets older
+than today live only in the log.
 
 What is NOT served in v1:
 
@@ -354,7 +402,11 @@ design in `08-hub-multihost.md`.
   read never touches the quota ledger or any other launch machinery.
   The `gh` seam is unreachable from any request handler, and a test
   asserts the transitive import closure (section 7). A dashboard that
-  polls forever cannot pace-limit the fleet.
+  polls forever cannot pace-limit the fleet. The `github` section is
+  the one place budget numbers appear, and it still makes no call: it
+  reads the cache file the seam maintains (`github-budget.json` in
+  the state dir, resolved through `paths`), which holds only the
+  numbers, never a token, login or header.
 - Cost bounds: a snapshot is local file reads plus one SQLite query
   set; `tail` is capped at a server side maximum (`serve.tail_max`,
   default 200 lines: a larger `last` is clamped, not refused);
