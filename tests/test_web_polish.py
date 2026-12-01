@@ -160,6 +160,25 @@ class Meters(unittest.TestCase):
         self.assertIn(".meter span", web_text("app.css"))
 
 
+class ProjectShares(unittest.TestCase):
+    """Ticket 793: the capacity card names the fleet shares per project.
+
+    Configured and effective shares render beside the live counts, each
+    guarded so a missing number reads as not reported, never 0.
+    """
+
+    def test_capacity_card_names_the_project_shares(self):
+        body = function_body(web_text("views.js"), "capacityCard")
+        self.assertIn("Project shares", body)
+        self.assertIn("info.shares", body)
+
+    def test_share_numbers_are_finite_guarded(self):
+        body = function_body(web_text("views.js"), "capacityCard")
+        self.assertIn("Array.isArray(info.shares)", body)
+        self.assertIn("Number.isFinite", body)
+        self.assertIn("not reported", body)
+
+
 class StaleQuota(unittest.TestCase):
     """Point 8: a stale provider looks stale, not just reads stale."""
 

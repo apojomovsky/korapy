@@ -1,4 +1,4 @@
-"""The pure core behind `korapy repo rename`: names, backups, blockers.
+"""The pure core behind store backups and `korapy repo rename`: names, backups, blockers.
 
 A renamed tracker repository keeps its issues, so the store's
 `owner/repo` keys must move with it: items, claims, the outbox and the
@@ -10,8 +10,9 @@ only the CLI touches the registry, the units, the settings and git.
 import datetime
 import os
 
-from korapy import drive, registry
+from korapy import registry
 from korapy.github import forge as ghforge
+from korapy.repomaps import is_project_maps, project_tracker_key
 
 #: Backup files the rename verb leaves beside the store.
 BACKUP_PREFIX = "board-backup-"
@@ -51,6 +52,23 @@ def backup_path(store_path, now):
     return os.path.join(os.path.dirname(store_path), backup_name(now))
 
 
+def fresh_backup_path(store_path, now):
+    """A backup path beside ``store_path`` that no backup holds yet.
+
+    The only resolver for the uniquified backup name: the rename verb,
+    the migration backup and the daily backup all go through here, so
+    the ``-N`` counter scheme and the stamp parser in ``_backup_stamp``
+    cannot drift apart.
+    """
+    candidate = backup_path(store_path, now)
+    stem, suffix = os.path.splitext(candidate)
+    extra = 1
+    while os.path.exists(candidate):
+        extra += 1
+        candidate = f"{stem}-{extra}{suffix}"
+    return candidate
+
+
 def _backup_stamp(name):
     """The datetime behind a backup name, or None for a foreign file.
 
@@ -67,6 +85,43 @@ def _backup_stamp(name):
         return datetime.datetime.strptime(base, "%Y%m%dT%H%M%SZ")
     except ValueError:
         return None
+
+
+def newest_backup(directory):
+    """The newest backup path in ``directory``, or None when absent.
+
+    Only backup-shaped names count, so a foreign file is never
+    returned; an unreadable directory holds no backup. The newest is
+    the greatest stamp (a same-stamp ``-N`` counter breaks the tie by
+    name), mirroring ``prune_backups``.
+    """
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return None
+    dated = sorted((stamp, name) for name in names if (stamp := _backup_stamp(name)) is not None)
+    if not dated:
+        return None
+    return os.path.join(directory, dated[-1][1])
+
+
+def daily_backup_due(directory, now):
+    """Whether no backup in ``directory`` carries today's UTC date.
+
+    A same-stamp ``-N`` counter carries no age, so a suffixed backup
+    covers its stamp's day like the unsuffixed one. An unreadable
+    directory reads as due; the backup attempt then reports the error.
+    """
+    today = datetime.datetime.fromtimestamp(now, datetime.timezone.utc).date()
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return True
+    for name in names:
+        stamp = _backup_stamp(name)
+        if stamp is not None and stamp.date() == today:
+            return False
+    return True
 
 
 def prune_backups(directory, keep=BACKUP_KEEP):
@@ -99,7 +154,7 @@ def _short_mapped(project, short, mapping):
     map resolves by name. An ambiguous shared short with no project
     reads as unmapped, so the fail-closed rule decides.
     """
-    if drive._is_project_maps(mapping):
+    if is_project_maps(mapping):
         if project and project in mapping:
             return short in mapping[project]
         trackers = {shorts[short] for shorts in mapping.values() if short in shorts}
@@ -122,7 +177,7 @@ def project_owners(project_shorts, mapping, wanted):
         project
         for project, shorts in (project_shorts or {}).items()
         for short in shorts
-        if drive._project_tracker_key(project, (short, 0), mapping)[0] in wanted
+        if project_tracker_key(project, (short, 0), mapping)[0] in wanted
     }
 
 
@@ -188,7 +243,7 @@ def live_blockers(old, new, *, claims, entries, live_units, mapping, owners=None
             if live_number != number:
                 continue
             if _short_mapped(project, short, mapping):
-                tracker_repo, _ = drive._project_tracker_key(project, (short, live_number), mapping)
+                tracker_repo, _ = project_tracker_key(project, (short, live_number), mapping)
                 if tracker_repo == claim_repo:
                     found.append(f"claim {claim_repo}#{number} by {agent} is held by a live unit")
                     break
@@ -204,7 +259,7 @@ def live_blockers(old, new, *, claims, entries, live_units, mapping, owners=None
         short, number = ticket
         project = (item_entry.get("ticket") or {}).get("project") or None
         if _short_mapped(project, short, mapping):
-            tracker_repo, _ = drive._project_tracker_key(project, ticket, mapping)
+            tracker_repo, _ = project_tracker_key(project, ticket, mapping)
             if tracker_repo in wanted:
                 found.append(f"agent {item_entry['id']} is {state} for {tracker_repo}#{number}")
             continue

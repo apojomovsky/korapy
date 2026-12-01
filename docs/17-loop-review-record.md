@@ -1,8 +1,6 @@
 # 17: reviewers that end with prose and no record
 
-Status: approved (option 1) and implemented: the loop reorders
-the reviewer prompt checklist-first and resumes a recordless
-reviewer once. This doc decides how the loop recovers when a
+Status: built (option 1: the loop reorders the reviewer prompt checklist-first and resumes a recordless reviewer once). This doc decides how the loop recovers when a
 reviewer finishes with a prose verdict and never runs `korapy
 review record`.
 
@@ -164,7 +162,7 @@ parse (the capture drive-id flavor, which `parse_unit`
 refuses) is an explicit no-resume branch with the skip
 standing, so no caller ever defaults to `gen=0` and marks
 the wrong leaf. A file directly under the
-ticket root is refused: `paths._legacy_session` reads any
+ticket root is refused: `prompts._legacy_session` reads any
 direct child file as a legacy generation-0 session, so every
 reprompted ticket would gain a phantom
 `Session(ticket-root, worker-default, 0)` from
@@ -265,8 +263,8 @@ first-wins (`write_record`: a retry with the same reviewer
 and verdict is a no-op, anything else is refused), so the
 gate reads the winner and never a duplicate. Mark placement
 tests use a fake sessions root: with `.reprompted` inside
-the reviewer leaf, `paths._legacy_session` stays false and
-`paths.ticket_sessions` returns the same leaves as without
+the reviewer leaf, the legacy-session check stays false and
+`prompts.ticket_sessions` returns the same leaves as without
 the mark. Runtime side: fake `resume_handle` per
 runtime, reviewer stays read-only after resume (existing
 launch guarantee). No test touches the network, a real
@@ -281,6 +279,37 @@ One to implement this design (prompt reorder, mark,
 runtime, not the loop; one to route the takeoff review HEAD
 check through `mergeup.resolve_commit` or record why not
 (#997).
+
+## 8. Provenance: only a drive-started reviewer session counts
+
+Status: implemented. A record is valid only when its `reviewer`
+names a unit the drive started in a reviewer-role session for
+that ticket (the session leaf's `units.log` proves the start)
+and its `session` lies under that same leaf
+(`reviewrecord.proving_leaf`). The merge gate
+(`merge._check_review`, `merge._check_objectives`) and the
+takeoff review row fail a record no leaf proves, before the
+self-review and verdict checks. The loop's review reader drops
+unproven records the same way, so a forged record reads as
+`review-missing` (with one reprompt) instead of wedging the
+ticket as merge-ready. The gates fail closed: a reviewer the
+drive did not start, including one a coordinator runs outside
+the launch path, never counts until a verb exists that
+registers an external reviewer identity for a ticket.
+
+The reviewer passes its own leaf without spelling a host path:
+every unit carries its session leaf in `KORAPY_SESSION`
+(`launch._env`), `korapy review record --session` defaults to
+it, and the reviewer prompt passes it explicitly. `merge.auto`
+defaults to false, so a pass only merges for a project that
+opts in with `merge.auto = true`; `korapy doctor` warns once
+per opted-in project (`merge-auto:project` rows).
+
+Second layer, operator-owned: protect the default branch with
+a branch ruleset that requires a status check only the
+coordinator identity posts. The core never posts status
+checks itself, so no agent-run process can satisfy that rule
+on its own, even with a proven record in hand.
 
 ## Options:
 

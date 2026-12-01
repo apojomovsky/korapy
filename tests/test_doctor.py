@@ -17,6 +17,10 @@ from unittest import mock
 from korapy import cli, deps, doctor, registry, units
 
 
+def _quiet_git(*argv, **kwargs):
+    raise AssertionError("no git spawn for an explicit tracker.repo")
+
+
 def proc(stdout="", returncode=0):
     return SimpleNamespace(returncode=returncode, stdout=stdout, stderr="")
 
@@ -404,6 +408,109 @@ class StateDirs(unittest.TestCase):
         with mock.patch.object(doctor.os, "unlink", side_effect=FileNotFoundError("gone")):
             self.assertIsNone(doctor.check_state_dirs(env_map))
 
+    def test_new_state_and_config_dirs_are_owner_only(self):
+        import stat
+
+        root = tempfile.mkdtemp(prefix="korapy-doctor-")
+        env_map = {
+            "KORAPY_STATE": os.path.join(root, "state"),
+            "KORAPY_CONFIG": os.path.join(root, "config"),
+        }
+        self.assertIsNone(doctor.check_state_dirs(env_map))
+        for base in (env_map["KORAPY_STATE"], env_map["KORAPY_CONFIG"]):
+            mode = stat.S_IMODE(os.stat(base).st_mode)
+            self.assertEqual(oct(mode), oct(0o700), base)
+
+    def test_a_group_writable_state_dir_fails(self):
+        root = tempfile.mkdtemp(prefix="korapy-doctor-")
+        state = os.path.join(root, "state")
+        config = os.path.join(root, "config")
+        os.makedirs(state)
+        os.makedirs(config)
+        os.chmod(state, 0o775)
+        os.chmod(config, 0o700)
+        error = doctor.check_state_dirs({"KORAPY_STATE": state, "KORAPY_CONFIG": config})
+        self.assertIsNotNone(error)
+        self.assertIn(state, error or "")
+
+    def test_an_owner_only_state_dir_passes(self):
+        root = tempfile.mkdtemp(prefix="korapy-doctor-")
+        state = os.path.join(root, "state")
+        config = os.path.join(root, "config")
+        os.makedirs(state)
+        os.makedirs(config)
+        os.chmod(state, 0o700)
+        os.chmod(config, 0o700)
+        self.assertIsNone(doctor.check_state_dirs({"KORAPY_STATE": state, "KORAPY_CONFIG": config}))
+
+    def test_a_group_writable_shim_fails(self):
+        root = tempfile.mkdtemp(prefix="korapy-doctor-")
+        state = os.path.join(root, "state")
+        config = os.path.join(root, "config")
+        os.makedirs(os.path.join(state, "dispatch"))
+        shim = os.path.join(state, "dispatch", "gh")
+        with open(shim, "w", encoding="utf-8") as handle:
+            handle.write("#!/bin/sh\n")
+        os.chmod(state, 0o700)
+        os.chmod(os.path.join(state, "dispatch"), 0o700)
+        os.chmod(config, 0o700) if os.path.exists(config) else None
+        os.makedirs(config, exist_ok=True)
+        os.chmod(config, 0o700)
+        os.chmod(shim, 0o664)
+        error = doctor.check_state_dirs({"KORAPY_STATE": state, "KORAPY_CONFIG": config})
+        self.assertIsNotNone(error)
+        self.assertIn("gh", error or "")
+
+    def test_a_broken_policy_registry_fails_instead_of_passing(self):
+        root = tempfile.mkdtemp(prefix="korapy-doctor-")
+        state = os.path.join(root, "state")
+        config = os.path.join(root, "config")
+        os.makedirs(state)
+        os.makedirs(config)
+        os.chmod(state, 0o700)
+        os.chmod(config, 0o700)
+        env_map = {"KORAPY_STATE": state, "KORAPY_CONFIG": config}
+        with mock.patch.object(
+            doctor.projects, "policy_sources", side_effect=RuntimeError("corrupt")
+        ):
+            error = doctor.check_state_dirs(env_map)
+        self.assertIsNotNone(error)
+        self.assertIn("policy", error or "")
+
+    def test_a_group_writable_policy_file_fails(self):
+        root = tempfile.mkdtemp(prefix="korapy-doctor-")
+        state = os.path.join(root, "state")
+        config = os.path.join(root, "config")
+        os.makedirs(state)
+        os.makedirs(config)
+        os.chmod(state, 0o700)
+        os.chmod(config, 0o700)
+        policy = os.path.join(root, "policy.py")
+        with open(policy, "w", encoding="utf-8") as handle:
+            handle.write("POLICY = True\n")
+        os.chmod(policy, 0o664)
+        env_map = {"KORAPY_STATE": state, "KORAPY_CONFIG": config}
+        with mock.patch.object(
+            doctor.projects,
+            "policy_sources",
+            return_value=[("blue", "policy:eligible", policy)],
+        ):
+            error = doctor.check_state_dirs(env_map)
+        self.assertIsNotNone(error)
+        self.assertIn(policy, error or "")
+
+    def test_a_group_writable_config_dir_fails(self):
+        root = tempfile.mkdtemp(prefix="korapy-doctor-")
+        state = os.path.join(root, "state")
+        config = os.path.join(root, "config")
+        os.makedirs(state)
+        os.makedirs(config)
+        os.chmod(state, 0o700)
+        os.chmod(config, 0o775)
+        error = doctor.check_state_dirs({"KORAPY_STATE": state, "KORAPY_CONFIG": config})
+        self.assertIsNotNone(error)
+        self.assertIn(config, error or "")
+
     def test_probe_names_carry_the_pid(self):
         seen = []
         real = doctor.paths.atomic_write_text
@@ -421,6 +528,15 @@ class StateDirs(unittest.TestCase):
             self.assertIsNone(doctor.check_state_dirs(env_map))
         self.assertTrue(seen)
         self.assertTrue(all(str(os.getpid()) in path for path in seen))
+
+    def test_a_failed_umask_is_a_usage_error(self):
+        err = io.StringIO()
+        with (
+            mock.patch.object(cli.os, "umask", side_effect=OSError("denied")),
+            redirect_stderr(err),
+        ):
+            self.assertEqual(cli.main(["doctor"]), 4)
+        self.assertIn("umask", err.getvalue())
 
 
 class SettingsResolution(unittest.TestCase):
@@ -587,6 +703,33 @@ class FailClosed(unittest.TestCase):
         )
 
 
+class MergeAutoRows(unittest.TestCase):
+    def test_no_reading_means_no_merge_auto_rows(self):
+        self.assertNotIn("merge-auto:blue", names(doctor.run_checks(env(merge_auto_sites=None))))
+
+    def test_projects_with_auto_merge_off_report_nothing(self):
+        checks = doctor.run_checks(env(merge_auto_sites=(doctor.MergeAutoSite("blue", False),)))
+        self.assertEqual([check for check in checks if "merge-auto" in check.name], [])
+        self.assertEqual(doctor.exit_code(checks), 0)
+
+    def test_an_opted_in_project_warns_without_failing(self):
+        checks = doctor.run_checks(
+            env(
+                merge_auto_sites=(
+                    doctor.MergeAutoSite("blue", True),
+                    doctor.MergeAutoSite("green", False),
+                )
+            )
+        )
+        found = [check for check in checks if check.name.startswith("merge-auto")]
+        self.assertEqual(
+            [(check.name, check.status) for check in found], [("merge-auto:blue", "warn")]
+        )
+        self.assertIn("merge.auto = true", found[0].detail)
+        self.assertTrue(found[0].fix)
+        self.assertEqual(doctor.exit_code(checks), 0)
+
+
 class DriveRows(unittest.TestCase):
     def test_no_reading_means_no_drive_rows(self):
         self.assertEqual(
@@ -697,6 +840,67 @@ class DriveRows(unittest.TestCase):
         found = [check for check in checks if check.name == "drive-projects"]
         self.assertEqual([check.status for check in found], ["ok"])
         self.assertIn("every policy entry resolves", found[0].detail)
+
+    def test_no_operator_reading_means_no_operator_row(self):
+        self.assertNotIn("drive-operators", names(doctor.run_checks(env())))
+
+    def test_matching_operators_is_an_ok_row(self):
+        checks = doctor.run_checks(env(operator_problems=()))
+        found = [check for check in checks if check.name == "drive-operators"]
+        self.assertEqual([check.status for check in found], ["ok"])
+        self.assertEqual(doctor.exit_code(checks), 0)
+
+    def test_a_tracker_operator_disagreement_fails_naming_both_projects(self):
+        checks = doctor.run_checks(
+            env(
+                operator_problems=(
+                    'tracker repo "acme/app" lists different operators in projects '
+                    '"blue" and "green": make tracker.operators agree',
+                )
+            )
+        )
+        found = [check for check in checks if check.name == "drive-operators"]
+        self.assertEqual([check.status for check in found], ["fail"])
+        self.assertIn("blue", found[0].detail)
+        self.assertIn("green", found[0].detail)
+        self.assertIn("acme/app", found[0].detail)
+        self.assertTrue(found[0].fix)
+        self.assertEqual(doctor.exit_code(checks), 1)
+
+    def _ops_registry(self, specs):
+        tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="korapy-doctor-ops-"))
+        config = os.path.join(tmp, "config")
+        os.makedirs(os.path.join(config, "projects.d"))
+        for name, operators in specs:
+            ops = os.path.join(tmp, f"ops-{name}")
+            os.makedirs(ops)
+            rendered = "[" + ", ".join(f'"{login}"' for login in operators) + "]"
+            with open(os.path.join(ops, "korapy.toml"), "w", encoding="utf-8") as handle:
+                handle.write(
+                    '[[repo]]\nname = "app"\ntracker.repo = "acme/app"\n'
+                    f"tracker.operators = {rendered}\n"
+                )
+            with open(
+                os.path.join(config, "projects.d", f"{name}.toml"), "w", encoding="utf-8"
+            ) as handle:
+                handle.write(f'name = "{name}"\nunit_prefix = "{name}-agent"\nroot = "{ops}"\n')
+        kept = {k: v for k, v in os.environ.items() if not k.startswith("KORAPY_")}
+        return tmp, mock.patch.dict(os.environ, dict(kept, KORAPY_CONFIG=config), clear=True)
+
+    def test_load_operator_problems_accepts_one_tracker_with_matching_operators(self):
+        _, patched = self._ops_registry([("blue", ["bot"]), ("green", ["bot"])])
+        with patched:
+            self.assertEqual(doctor.load_operator_problems(git=_quiet_git), [])
+
+    def test_load_operator_problems_reports_a_tracker_with_clashing_operators(self):
+        _, patched = self._ops_registry([("blue", ["bot"]), ("green", ["other"])])
+        with patched:
+            problems = doctor.load_operator_problems(git=_quiet_git)
+        self.assertEqual(len(problems or ()), 1)
+        assert problems is not None
+        self.assertIn("blue", problems[0])
+        self.assertIn("green", problems[0])
+        self.assertIn("acme/app", problems[0])
 
     def test_load_project_policies_reports_each_resolving_entry(self):
         tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="korapy-doctor-policies-"))
@@ -1138,6 +1342,102 @@ class QuotaFreshness(unittest.TestCase):
         self.assertEqual(rows[0].status, "warn")
         self.assertIn("ledger gone", rows[0].detail)
         self.assertEqual(doctor.exit_code(checks), 0)
+
+
+class DrivePassTest(unittest.TestCase):
+    """The `drive-pass` row: quiet unless a pass started with no end past the timeout."""
+
+    T0 = 1_800_000_000.0
+
+    def test_no_reading_carries_no_row(self):
+        checks = doctor.run_checks(env(), now=self.T0)
+        self.assertNotIn("drive-pass", names(checks))
+
+    def test_a_finished_pass_is_quiet(self):
+        checks = doctor.run_checks(env(pass_view={"pending_since": None}), now=self.T0)
+        self.assertNotIn("drive-pass", names(checks))
+
+    def test_a_fresh_unfinished_pass_is_quiet(self):
+        checks = doctor.run_checks(env(pass_view={"pending_since": self.T0 - 60}), now=self.T0)
+        self.assertNotIn("drive-pass", names(checks))
+
+    def test_a_stale_unfinished_pass_warns_naming_the_fix(self):
+        checks = doctor.run_checks(env(pass_view={"pending_since": self.T0 - 3600}), now=self.T0)
+        found = [check for check in checks if check.name == "drive-pass"]
+        self.assertEqual([check.status for check in found], ["warn"])
+        self.assertIn("korapy drive", found[0].fix)
+        self.assertEqual(doctor.exit_code(checks), 0)
+
+
+class LoadPassViewTest(unittest.TestCase):
+    """`load_pass_view` reads the last unfinished pass off the journal."""
+
+    T0 = 1_800_000_000.0
+
+    def view(self, lines=None, missing=False):
+        tmp = tempfile.TemporaryDirectory(prefix="korapy-pass-view-")
+        self.addCleanup(tmp.cleanup)
+        journal = os.path.join(tmp.name, "journal.jsonl")
+        if not missing:
+            with open(journal, "w", encoding="utf-8") as handle:
+                handle.write("".join(line + "\n" for line in (lines or ())))
+        with mock.patch.object(doctor.drivestate, "journal_path", return_value=journal):
+            return doctor.load_pass_view()
+
+    def test_a_missing_journal_is_no_reading(self):
+        self.assertIsNone(self.view(missing=True))
+
+    def test_a_finished_journal_has_no_pending_pass(self):
+        self.assertEqual(
+            self.view(
+                [
+                    json.dumps({"event": "pass_start", "at": self.T0 - 900}),
+                    json.dumps({"event": "pass_end", "at": self.T0 - 500, "exit": 0}),
+                ]
+            ),
+            {"pending_since": None},
+        )
+
+    def test_two_starts_with_no_end_leave_the_latest_pending(self):
+        self.assertEqual(
+            self.view(
+                [
+                    json.dumps({"event": "pass_start", "at": self.T0 - 900}),
+                    "not json",
+                    "",
+                    json.dumps({"event": "pass_start", "at": self.T0 - 100}),
+                ]
+            ),
+            {"pending_since": float(self.T0 - 100)},
+        )
+
+    def test_a_corrupt_pass_end_does_not_clear_the_pending_pass(self):
+        self.assertEqual(
+            self.view(
+                [
+                    json.dumps({"event": "pass_start", "at": self.T0 - 900}),
+                    json.dumps({"event": "pass_end"}),
+                ]
+            ),
+            {"pending_since": float(self.T0 - 900)},
+        )
+
+
+class TransportRow(unittest.TestCase):
+    def test_no_reading_carries_no_row(self):
+        self.assertNotIn("github-transport", names(doctor.run_checks(env())))
+
+    def test_http_names_the_stdlib_transport(self):
+        checks = doctor.run_checks(env(github_transport="http"))
+        rows = {check.name: check for check in checks}
+        self.assertEqual(rows["github-transport"].status, "ok")
+        self.assertIn("stdlib", rows["github-transport"].detail)
+
+    def test_gh_names_the_fallback(self):
+        checks = doctor.run_checks(env(github_transport="gh"))
+        rows = {check.name: check for check in checks}
+        self.assertEqual(rows["github-transport"].status, "ok")
+        self.assertIn("gh subprocess", rows["github-transport"].detail)
 
 
 if __name__ == "__main__":

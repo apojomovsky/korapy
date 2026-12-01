@@ -65,13 +65,25 @@ def _git(args, cwd):
 
 
 def _production_forge(budget_s=None):
-    """The live forge over the production `gh` runner, waiting out resets."""
+    """The live forge over the production `gh` runner, waiting out resets.
+
+    Merges are forge actions: they draw the agent class, spending the
+    reserve the loop's own reads stop at.
+    """
     from korapy.github import forge as ghforge
-    from korapy.github.gh import paced_run_with_reset_wait
+    from korapy.github import gh
 
     if budget_s is None:
-        return ghforge.GithubForge(paced_run_with_reset_wait)
-    return ghforge.GithubForge(lambda args: paced_run_with_reset_wait(args, budget_s=budget_s))
+        return ghforge.GithubForge(
+            lambda args, **kwargs: gh.paced_run_with_reset_wait(
+                args, priority=gh.AGENT_PRIORITY, **kwargs
+            )
+        )
+    return ghforge.GithubForge(
+        lambda args, **kwargs: gh.paced_run_with_reset_wait(
+            args, budget_s=budget_s, priority=gh.AGENT_PRIORITY, **kwargs
+        )
+    )
 
 
 def cmd_merge(args: argparse.Namespace, forge=None) -> int:

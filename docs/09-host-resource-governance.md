@@ -1,7 +1,6 @@
 # 09: host resource governance across projects on one host
 
-Status: approved 2026-11-01, re-scoped after review round 1 to one
-korapy per machine. Implemented by the tickets in section 9.
+Status: partly built (the budget core, settings and ledger ship as `resources.py` and `host_ledger.py`; the rollout tickets in section 9 remain). Approved 2026-11-01, re-scoped after review round 1 to one korapy per machine.
 
 Admission today counts agents (`admission.admit`, `registry.counted_tickets`).
 It knows nothing about CPU or memory. Test suites and builds run by agents
@@ -205,6 +204,19 @@ Fair share between projects: each project is guaranteed its floor; the
 remainder of the host budget splits by weight; a ceiling caps even an idle
 project's neighbor from taking more. A project below its floor is admitted
 past a full pool, exactly like the count floor in `admission.admit`.
+
+Setting the shares: `korapy projects share` shows each project's
+configured share (its weight as a percentage of all weights), its
+effective share (the same fraction after zeroing the projects that
+can start no agent), its live agents and its ceiling; `korapy projects share NAME=PERCENT ...` sets the weights, which must be
+nonnegative, naming every registered project, and are normalised to sum
+to 100. Saying "80% project-a, 20% project-b" means: after every floor,
+80% of the remaining CPU and memory contends for project-a and 20% for
+project-b.
+The share binds when the host is busy and not when it is idle: an
+idle neighbor's unused remainder stays usable, and a project's agent
+count follows from its share divided by its roles' charges. A
+ceiling still caps a project even when its share would allow more.
 
 Priorities: project weights plus role costs only. No per-ticket priority in
 version one: it would need a second ordering over tickets that projects own

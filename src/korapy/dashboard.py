@@ -46,7 +46,7 @@ def _has(signal, text):
     return _SIGNAL[signal].search(text) is not None
 
 
-#: Seconds between drive passes (`korapy-drive.timer` `*:0/5`): the one
+#: Seconds between drive passes (the `korapy-drive.timer` gap): the one
 #: source for the plan band's "next pass in N".
 PLAN_PASS_S = 300
 
@@ -202,43 +202,16 @@ def with_honest_quota(quota_view):
     return out
 
 
-def _doctor_field(row, name):
-    """One doctor check field from a dict row or a `Check` object (pure)."""
-    if isinstance(row, dict):
-        return row.get(name)
-    return getattr(row, name, None)
-
-
 def _doctor_failing(doctor_view):
     """The failing doctor rows for the attention band (pure).
 
-    `doctor_view` is the last recorded doctor result: a list of check
-    rows (dicts or `doctor.Check` values), None when no run has been
-    recorded, or the exception reading the record raised. Only `fail`
-    rows count; each carries its name, detail and fix text, with a
-    missing part reading `unknown`. No reading, a broken reading or a
-    wrong-shaped one reads `"unknown"`, never a reassuring empty list
-    and never an error that would mask the event rows beside it.
+    Reads through `needsyou.doctor_failing`, the one owner of that
+    extraction, so the band and the needs-you list never disagree: a
+    failed doctor read is skipped in both, never an item.
     """
-    if doctor_view is None or isinstance(doctor_view, Exception):
-        return "unknown"
-    if not isinstance(doctor_view, (list, tuple)):
-        return "unknown"
+    from korapy import needsyou
 
-    def _text(row, name):
-        value = _doctor_field(row, name)
-        return value if isinstance(value, str) and value else "unknown"
-
-    failing = []
-    for row in doctor_view:
-        if not isinstance(row, dict) and not hasattr(row, "status"):
-            continue
-        if _doctor_field(row, "status") != "fail":
-            continue
-        failing.append(
-            {"name": _text(row, "name"), "detail": _text(row, "detail"), "fix": _text(row, "fix")}
-        )
-    return failing
+    return needsyou.doctor_failing(doctor_view)
 
 
 def attention(events, doctor_view=None):
@@ -325,18 +298,12 @@ def attention(events, doctor_view=None):
 def _wait_words(ticket, reason):
     """The journal reason without its `ticket: ` prefix (pure).
 
-    The pass journals reasons as full sentences (`repo#41: day cap
-    reached ...`); the band names the ticket separately, so the row
-    carries only the words after the prefix. A missing or empty
-    reason reads `unknown reason`, never a blank.
+    Reads through `needsyou.wait_words`, the one owner of that
+    stripping, so the band and the needs-you list never disagree.
     """
-    if not isinstance(reason, str) or not reason:
-        return "unknown reason"
-    prefix = f"{ticket}: "
-    if reason.startswith(prefix):
-        stripped = reason[len(prefix) :]
-        return stripped if stripped else "unknown reason"
-    return reason
+    from korapy import needsyou
+
+    return needsyou.wait_words(ticket, reason)
 
 
 def plan_projection(drive_view, now):
@@ -352,7 +319,9 @@ def plan_projection(drive_view, now):
     anything else reads `error`, never a coerced ready list. With no starts left the list is
     empty, so the panel reads the empty state instead of naming starts
     that can never start. `next_pass_in_s` counts down from the last
-    pass on the 5-minute timer cadence. A missing drive section reads
+    pass end on the timer gap, falling back to the last pass start
+    while a pass is still running, and reading unknown while a
+    running pass already exceeds the gap. A missing drive section reads
     `unknown`; a broken one reads `error`. A wrong-typed section (or
     wrong-typed counts inside it) reads `error` too, never an empty
     ready list. Neither invents candidates: with no pass data
@@ -447,14 +416,25 @@ def plan_projection(drive_view, now):
             nxt.append(
                 {"what": "start", "ticket": None, "waits": "slot free", "count": target - len(nxt)}
             )
+    ended = drive_view.get("last_pass_end_at")
+    if isinstance(ended, bool) or not isinstance(ended, (int, float)):
+        ended = None
     last = drive_view.get("last_pass_at")
-    if isinstance(last, bool) or not isinstance(last, (int, float)):
+    base = ended if ended is not None else last
+    if isinstance(base, bool) or not isinstance(base, (int, float)):
         countdown = None
     else:
         try:
-            countdown = max(0, int(last + PLAN_PASS_S - float(now)))
+            remaining = base + PLAN_PASS_S - float(now)
         except (TypeError, ValueError, OverflowError):
             countdown = None
+        else:
+            # A pass still running past the gap has no knowable next
+            # start: the timer waits for this run to end first.
+            if ended is None and remaining < 0:
+                countdown = None
+            else:
+                countdown = max(0, int(remaining))
     return {
         "state": "ready",
         "next": nxt,
@@ -462,6 +442,144 @@ def plan_projection(drive_view, now):
         "next_pass_in_s": countdown,
         "starts_remaining": remaining,
     }
+
+
+#: The holds loop when the drive section is missing or broken: every
+#: field reads unknown, never a guessed unpaused loop.
+UNKNOWN_LOOP = {"paused": "unknown", "frozen": "unknown", "reason": "unknown", "since": "unknown"}
+
+
+def _holds_loop(drive_view, holds_view):
+    """The holds `loop` row from the drive section (pure).
+
+    `since` is the freeze record's creation time while frozen (the
+    pause file the freeze holds as fallback), the pause file's
+    modification time while paused, else None. Anything but a bool
+    `paused`/`frozen` pair reads the unknown loop, never a guess.
+    """
+    if not isinstance(drive_view, dict) or "error" in drive_view:
+        return dict(UNKNOWN_LOOP)
+    paused = drive_view.get("paused")
+    frozen = drive_view.get("frozen")
+    if not isinstance(paused, bool) or not isinstance(frozen, bool):
+        return dict(UNKNOWN_LOOP)
+    reason = drive_view.get("pause_reason")
+    if reason is not None and not isinstance(reason, str):
+        return dict(UNKNOWN_LOOP)
+    since = None
+    if isinstance(holds_view, dict):
+        freeze_created = holds_view.get("freeze_created")
+        pause_since = holds_view.get("pause_since")
+        if frozen and _is_time(freeze_created):
+            since = freeze_created
+        elif paused and _is_time(pause_since):
+            since = pause_since
+    return {"paused": paused, "frozen": frozen, "reason": reason, "since": since}
+
+
+def _is_time(value):
+    """Whether `value` is epoch seconds (a bool never counts as one)."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _holds_rows(holds_view):
+    """The collected open board rows, or `"unknown"` when unreadable (pure).
+
+    Malformed rows are skipped, so one bad row never blanks the list.
+    """
+    if not isinstance(holds_view, dict):
+        return "unknown"
+    rows = holds_view.get("rows")
+    if rows == "unknown":
+        return "unknown"
+    if not isinstance(rows, (list, tuple)):
+        return "unknown"
+    kept = []
+    for item in rows:
+        if not isinstance(item, dict):
+            continue
+        repo = item.get("repo")
+        number = item.get("number")
+        labels = item.get("labels")
+        agent = item.get("agent", "")
+        external = item.get("external", False)
+        if (
+            not isinstance(repo, str)
+            or not repo
+            or isinstance(number, bool)
+            or not isinstance(number, int)
+            or not isinstance(labels, list)
+            or not all(isinstance(name, str) for name in labels)
+            or not isinstance(agent, str)
+            or not isinstance(external, bool)
+        ):
+            continue
+        kept.append(
+            {"repo": repo, "number": number, "labels": labels, "agent": agent, "external": external}
+        )
+    return kept
+
+
+def holds(drive_view, holds_view=None):
+    """The holds section: everything stopped on purpose, and why (pure).
+
+    `drive_view` is the snapshot drive section; `holds_view` is the
+    collected holds inputs (`freeze_created`/`pause_since` epoch times,
+    the `hold_label`, open board `rows` as plain dicts, and the
+    `repo_maps`/`project_prefix` maps), None when uncollected, or
+    the exception collecting it raised. No subprocess, no network, no
+    file reads here; the snapshot layer owns collecting, this module
+    owns deriving.
+
+    `loop` carries the pause/freeze state with its reason and start;
+    `tickets` carries one row per open ticket wearing the hold label
+    (`ref`, `project` through the one resolver
+    `repomaps.tracker_project` over the per-project maps, else null;
+    the store records no hold setter, time or note, so `by`, `since`
+    and `reason` read null); `area_locks` carries one row per
+    claim-held area (`area`, holder `ref`). Only claim-held areas
+    list: open-pull holders need a tracker read, so the pass-time
+    lock stays wider than this list. Rows no project drives
+    contribute no area. A missing source reads `unknown` beside the
+    healthy parts, never an error that would degrade the server.
+    """
+    from korapy import eligibility, hold, repomaps
+
+    loop = _holds_loop(drive_view, holds_view)
+    if not isinstance(holds_view, dict):
+        return {"loop": loop, "tickets": "unknown", "area_locks": "unknown"}
+    rows = _holds_rows(holds_view)
+    if rows == "unknown":
+        return {"loop": loop, "tickets": "unknown", "area_locks": "unknown"}
+    label = holds_view.get("hold_label")
+    if not isinstance(label, str):
+        return {"loop": loop, "tickets": "unknown", "area_locks": "unknown"}
+    maps = holds_view.get("repo_maps")
+    prefixes = holds_view.get("project_prefix")
+    if not isinstance(prefixes, dict):
+        prefixes = {}
+    tickets = []
+    locks = []
+    seen = set()
+    for item in rows:
+        ref = f"{item['repo']}#{item['number']}"
+        project = repomaps.tracker_project(item["repo"], maps)
+        if hold.labels_held(item["labels"], label):
+            tickets.append(
+                {"ref": ref, "project": project, "by": None, "since": None, "reason": None}
+            )
+        agent = item["agent"]
+        if agent and not item["external"] and project is not None:
+            prefix = prefixes.get(project)
+            if isinstance(prefix, str) and prefix:
+                for path in eligibility.area_paths(item["labels"], prefix=prefix):
+                    key = (":".join(path), ref)
+                    if key not in seen:
+                        seen.add(key)
+                        locks.append({"area": key[0], "holder": ref})
+    tickets.sort(key=lambda ticket: (ticket["project"] or "", ticket["ref"]))
+    locks.sort(key=lambda lock: (lock["area"], lock["holder"]))
+    return {"loop": loop, "tickets": tickets, "area_locks": locks}
 
 
 def local_offset_s(now=None):
