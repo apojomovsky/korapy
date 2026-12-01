@@ -238,6 +238,9 @@ class NextSourceDiscipline(unittest.TestCase):
             self.assertNotIn("innerHTML", text, name)
             self.assertNotIn("eval(", text, name)
             self.assertNotIn("document.write", text, name)
+            # The SVG namespace names the XML dialect for element
+            # creation only; no request ever uses it.
+            text = text.replace("http://www.w3.org/2000/svg", "")
             self.assertNotIn("http://", text, name)
             self.assertNotIn("https://", text, name)
 
