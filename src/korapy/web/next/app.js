@@ -105,9 +105,11 @@ function statusEl(word, status) {
   return node;
 }
 
-function parseQuery(raw) {
+// The one hash-query reader: every route parses its `?` pairs here,
+// so a repeated key resolves the same way on every view (first wins).
+function hashQuery(raw) {
   const query = {};
-  const at = raw.indexOf("?");
+  const at = (raw || "").indexOf("?");
   if (at === -1) {
     return query;
   }
@@ -125,26 +127,28 @@ function parseQuery(raw) {
   return query;
 }
 
+function queryParam(query, name) {
+  const value = query[name];
+  return value === undefined || value === "" ? null : value;
+}
+
 function parseLogQuery(raw) {
-  const query = (raw || "").split("?")[1] || "";
-  const params = new URLSearchParams(query);
-  const project = params.get("project");
-  const kind = params.get("kind");
+  const query = hashQuery(raw);
   return {
     view: "log",
-    logProject: project === null || project === "" ? null : project,
-    logKind: kind === null || kind === "" ? null : kind,
+    logProject: queryParam(query, "project"),
+    logKind: queryParam(query, "kind"),
   };
 }
 
 function parseRoute(raw) {
-  const query = parseQuery(raw);
+  const query = hashQuery(raw);
   const hash = (raw || "").split("?")[0];
   if (hash === "" || hash === "#" || hash === "#/") {
     return { view: "home" };
   }
   if (hash === "#/tickets") {
-    return { view: "tickets", project: query.project || null };
+    return { view: "tickets", project: queryParam(query, "project") };
   }
   if (hash === "#/limits") {
     return { view: "limits" };
@@ -155,10 +159,10 @@ function parseRoute(raw) {
   if (hash.startsWith("#/t/")) {
     const parts = hash.slice("#/t/".length).split("/");
     if (parts.length === 1 && /^\d+$/.test(parts[0])) {
-      return { view: "ticket", repo: null, number: parts[0], project: query.project || null };
+      return { view: "ticket", repo: null, number: parts[0], project: queryParam(query, "project") };
     }
     if (parts.length === 2 && parts[0] !== "" && /^\d+$/.test(parts[1])) {
-      return { view: "ticket", repo: parts[0], number: parts[1], project: query.project || null };
+      return { view: "ticket", repo: parts[0], number: parts[1], project: queryParam(query, "project") };
     }
   }
   if (hash.startsWith("#/a/")) {
@@ -495,7 +499,11 @@ function cardMeta(doc, rowsByKey, held, row, nowS) {
     appendHeld();
     return meta;
   }
-  if (row.stage === "blocked" && row.blocked_by.length > 0) {
+  if (
+    row.stage === "blocked" &&
+    Array.isArray(row.blocked_by) &&
+    row.blocked_by.length > 0
+  ) {
     meta.appendChild(textEl("span", "by " + row.blocked_by[0]));
     const stage = blockerStage(rowsByKey, row.repo, row.blocked_by[0]);
     if (stage) {
@@ -949,7 +957,7 @@ function renderTimelineList(entries) {
   return list;
 }
 
-async function loadActivity(token) {
+async function loadTimeline(token) {
   const headers = {};
   if (token) {
     headers["Authorization"] = "Bearer " + token;
@@ -965,7 +973,7 @@ function refreshTimeline(pane, doc, row) {
   const key = row.repo + "#" + row.number;
   if (state.activity.key !== key || state.activity.status === "idle") {
     state.activity = { key, status: "loading", entries: [] };
-    loadActivity(readToken()).then(
+    loadTimeline(readToken()).then(
       (data) => {
         if (state.activity.key !== key) {
           return;

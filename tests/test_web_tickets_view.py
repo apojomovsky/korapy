@@ -89,6 +89,7 @@ class TicketsContract(TicketsLoopback):
                 row,
             )
             self.assertIsInstance(row["round"], int)
+            self.assertIsInstance(row["blocked_by"], list, row)
             self.assertTrue(all(isinstance(ref, str) for ref in row["blocked_by"]), row)
             self.assertTrue(row["pull"] is None or isinstance(row["pull"], int), row)
             self.assertTrue(row["since"] is None or isinstance(row["since"], (int, float)), row)
@@ -228,6 +229,54 @@ class AmbiguousNumber(TicketsLoopback):
         self.assertIn("ticketHash(row.repo, row.number)", next_text("app.js"))
 
 
+class TicketsModuleShape(unittest.TestCase):
+    """The tickets module loads: imports resolve and nothing is redeclared.
+
+    The suite cannot execute ES modules, but a module that fails to
+    parse renders nothing at all, so these structural reads stand in:
+    every name `app.js` imports must be exported by the module file it
+    names, and no imported name may also be declared in `app.js`.
+    """
+
+    def test_no_imported_name_is_redeclared(self):
+        import re
+
+        app = next_text("app.js")
+        imported = set()
+        for match in re.finditer(r"import\s*\{(.*?)\}\s*from", app, re.S):
+            for name in match.group(1).split(","):
+                local = name.strip().split(" as ")[0].strip()
+                if local:
+                    imported.add(local)
+        declared = set(re.findall(r"^(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(", app, re.M))
+        self.assertEqual(imported & declared, set(), "imported and redeclared")
+
+    def test_imports_resolve_to_module_exports(self):
+        import re
+
+        app = next_text("app.js")
+        for match in re.finditer(r"import\s*\{(.*?)\}\s*from\s*\"([^\"]+)\"", app, re.S):
+            names = [name.strip().split(" as ")[0].strip() for name in match.group(1).split(",")]
+            names = [name for name in names if name]
+            target = match.group(2)
+            if target.startswith("./"):
+                source = next_text(target[2:])
+            elif target == "../api.js":
+                source = (
+                    resources.files("korapy").joinpath("web/api.js").read_text(encoding="utf-8")
+                )
+            else:
+                self.fail(f"unexpected import target {target}")
+            exported = set(
+                re.findall(
+                    r"export\s+(?:async\s+function|function|const|let|var)\s+([A-Za-z_$][\w$]*)",
+                    source,
+                )
+            )
+            for name in names:
+                self.assertIn(name, exported, f"{target} exports no {name}")
+
+
 class TicketsWords(unittest.TestCase):
     """The view's word table agrees with the server's enums."""
 
@@ -302,6 +351,19 @@ class TicketsSource(unittest.TestCase):
         app = next_text("app.js")
         self.assertIn("state.folded", app)
         self.assertIn("Unfold", app)
+
+    def test_blocked_card_guards_a_missing_blocker_list(self):
+        app = next_text("app.js")
+        self.assertIn("Array.isArray(row.blocked_by)", app)
+
+    def test_one_hash_query_reader_for_every_route(self):
+        app = next_text("app.js")
+        self.assertIn("function hashQuery(raw)", app)
+        self.assertNotIn("parseQuery(", app)
+        # parseLogQuery delegates to the shared reader instead of parsing.
+        self.assertIn("const query = hashQuery(raw);", app)
+        # Link builders still use URLSearchParams; no route parses with it.
+        self.assertEqual(app.count("new URLSearchParams"), 1, "one builder, no parser")
 
     def test_focus_band_stays_hidden_without_a_focus_section(self):
         app = next_text("app.js")
