@@ -15,6 +15,7 @@ import dataclasses
 import io
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import tempfile
@@ -128,16 +129,48 @@ class FakeSystem:
 
 
 class OpsCase(unittest.TestCase):
-    """A temp ops root with two real clones, a fake service manager, and temp dirs."""
+    """A temp ops root with two real clones, a fake service manager, and temp dirs.
+
+    The bare origins, seeds and clones are built once per class; each test
+    copies the template into a fresh temp dir and repoints the clones at
+    its own origins, so tests stay isolated without paying git per test.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.template = tempfile.mkdtemp(prefix="korapy-launch-template-")
+        cls.addClassCleanup(shutil.rmtree, cls.template, True)
+        root = os.path.join(cls.template, "ops")
+        os.makedirs(os.path.join(root, "clones"))
+        for name in REPOS:
+            cls.make_template_clone(root, name)
+        with open(os.path.join(root, settings.PROJECT_FILE), "w", encoding="utf-8") as h:
+            h.write(TOML)
+
+    @classmethod
+    def make_template_clone(cls, root, name):
+        origin = os.path.join(cls.template, f"{name}.git")
+        seed = os.path.join(cls.template, f"seed-{name}")
+        git_in(cls.template, "init", "-q", "--bare", "-b", "main", origin)
+        git_in(cls.template, "init", "-q", "-b", "main", seed)
+        git_in(seed, "commit", "-q", "--allow-empty", "-m", "one")
+        git_in(seed, "remote", "add", "origin", origin)
+        git_in(seed, "push", "-q", "origin", "main")
+        git_in(cls.template, "clone", "-q", origin, os.path.join(root, "clones", name))
 
     def setUp(self):
         self.tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="korapy-launch-"))
+        shutil.copytree(self.template, self.tmp, dirs_exist_ok=True)
         self.root = os.path.join(self.tmp, "ops")
-        os.makedirs(os.path.join(self.root, "clones"))
         for name in REPOS:
-            self.make_clone(name)
-        with open(os.path.join(self.root, settings.PROJECT_FILE), "w", encoding="utf-8") as h:
-            h.write(TOML)
+            git_in(
+                os.path.join(self.root, "clones", name),
+                "remote",
+                "set-url",
+                "origin",
+                os.path.join(self.tmp, f"{name}.git"),
+            )
         kept = {k: v for k, v in os.environ.items() if not k.startswith("KORAPY_")}
         env = dict(kept)
         env.update(
@@ -150,16 +183,6 @@ class OpsCase(unittest.TestCase):
         self.enterContext(mock.patch.object(omp, "binary", return_value="/fake/omp"))
         self.enterContext(mock.patch.object(muse, "binary", return_value="/fake/muse"))
         self.system = FakeSystem()
-
-    def make_clone(self, name):
-        origin = os.path.join(self.tmp, f"{name}.git")
-        seed = os.path.join(self.tmp, f"seed-{name}")
-        git_in(self.tmp, "init", "-q", "--bare", "-b", "main", origin)
-        git_in(self.tmp, "init", "-q", "-b", "main", seed)
-        git_in(seed, "commit", "-q", "--allow-empty", "-m", "one")
-        git_in(seed, "remote", "add", "origin", origin)
-        git_in(seed, "push", "-q", "origin", "main")
-        git_in(self.tmp, "clone", "-q", origin, os.path.join(self.root, "clones", name))
 
     def target(self, repo="lib"):
         return launch.target(self.root, repo)
