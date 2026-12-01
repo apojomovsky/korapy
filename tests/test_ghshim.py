@@ -70,17 +70,19 @@ class FakePacer:
         self.error = error
         self.acquired = []
         self.resources = []
+        self.priorities = []
         self.charged = []
         self.charged_resources = []
         self.cooldowns = []
 
-    def acquire(self, cost=gh.GRAPHQL_CALL_COST, resource=None):
+    def acquire(self, cost=gh.GRAPHQL_CALL_COST, resource=None, priority=None):
         if self.error is not None:
             raise self.error
         self.acquired.append(cost)
         self.resources.append(resource)
+        self.priorities.append(priority)
 
-    def charge(self, cost, resource="graphql"):
+    def charge(self, cost, resource="graphql", priority=None):
         self.charged.append(cost)
         self.charged_resources.append(resource)
 
@@ -501,6 +503,15 @@ class PacingCapTest(unittest.TestCase):
             _, capped = ghshim.pace_before(5.0, "core")
         self.assertTrue(capped)
         self.assertEqual(pacer.charged_resources, ["core"])
+
+    def test_agent_calls_acquire_the_reserved_share(self):
+        # Agent traffic draws the agent class, so it spends the reserve
+        # the loop-class loop reads stop at.
+        pacer = FakePacer()
+        with mock.patch.object(gh, "_pacer", return_value=pacer):
+            _, capped = ghshim.pace_before(3.0)
+        self.assertFalse(capped)
+        self.assertEqual(pacer.priorities, [gh.AGENT_PRIORITY])
 
     def test_capped_call_stays_capped_when_the_charge_cannot_be_written(self):
         # The state dir is a regular file, so acquire and charge both fail.
