@@ -19,6 +19,7 @@ CONFIGURATION = Path(__file__).resolve().parent.parent / "docs" / "configuration
 DOCS_DIR = Path(__file__).resolve().parent.parent / "docs"
 DOCS_INDEX = DOCS_DIR / "README.md"
 DISPATCH_LOOP = Path(__file__).resolve().parent.parent / "docs" / "04-dispatch-loop.md"
+RELEASES = Path(__file__).resolve().parent.parent / "docs" / "30-releases.md"
 README = Path(__file__).resolve().parent.parent / "README.md"
 
 SPAN_RE = re.compile(r"`([^`]*)`")
@@ -438,6 +439,19 @@ class DocsIndex(unittest.TestCase):
         text = DOCS_INDEX.read_text(encoding="utf-8")
         missing = [name for name in numbered if f"]({name})" not in text]
         self.assertEqual(missing, [])
+
+    def test_every_indexed_doc_target_resolves(self):
+        text = DOCS_INDEX.read_text(encoding="utf-8")
+        missing = []
+        for target in LINK_RE.findall(text):
+            if "://" in target or not target.endswith(".md"):
+                continue
+            if not (DOCS_DIR / target).is_file():
+                missing.append(target)
+        self.assertEqual(missing, [])
+
+    def test_the_releases_doc_uses_no_em_dashes(self):
+        self.assertNotIn("\u2014", RELEASES.read_text(encoding="utf-8"))
 
 
 class DocLinks(unittest.TestCase):
