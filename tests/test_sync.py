@@ -184,6 +184,24 @@ class SyncRepoTest(StoreCase):
         row, _ = self.store.item(REPO, 1, now=T0)
         self.assertEqual(row.priority, "urgent")
 
+    def test_spent_rest_budget_stops_the_step_and_keeps_the_cursor(self):
+        from korapy import trackers
+
+        class SpentTracker(FakeTracker):
+            def changes(self, repo, cursor):
+                raise trackers.RestBudgetSpent("rest budget spent (cap 1)")
+
+        self.stored(1, tracker_updated_at=T0 - 100)
+        cursor = tracker.format_cursor(T0 - 100)
+        result = sync.sync_repo(
+            self.store, SpentTracker(), REPO, operators=["alice"], now=T0, cursor=cursor
+        )
+        self.assertEqual(result.items_seen, 0)
+        self.assertEqual(result.cursor, cursor)
+        self.assertEqual(len(result.errors), 1)
+        self.assertIn("rest budget spent", result.errors[0])
+        self.assertIsNone(self.store.get_cursor(REPO, sync.CURSOR_NAME))
+
 
 class ExternalTest(StoreCase):
     def test_stranger_author_is_external(self):
@@ -793,6 +811,31 @@ class SyncAllTest(StoreCase):
         self.assertIn("tracker rejected", refused[0])
         self.assertEqual(store_errors, [])
         self.assertEqual(adopt_errors, [])
+
+    def test_spent_rest_budget_skips_every_repo_without_failing(self):
+        from korapy import trackers
+
+        self.stored(1, tracker_updated_at=T0 - 100)
+        self.stored(2, repo=self.OTHER, tracker_updated_at=T0 - 100)
+        budget = trackers.RestBudget(1)
+        budget.wrap(lambda args: "{}")(["api", "repos/acme/app"])
+        table = {
+            REPO: FakeTracker([reading(number=1, updated_at=T0)]),
+            self.OTHER: FakeTracker([reading(repo=self.OTHER, number=2, updated_at=T0)]),
+        }
+        consulted = []
+
+        def factory(repo):
+            consulted.append(repo)
+            return table[repo]
+
+        self.assertEqual(
+            drive.sync_all(self.store, factory, operators=["alice"], now=T0, rest_budget=budget),
+            (0, [], [], [], [], [], (), ()),
+        )
+        self.assertEqual(consulted, [])
+        self.assertIsNone(self.store.get_cursor(REPO, sync.CURSOR_NAME))
+        self.assertIsNone(self.store.get_cursor(self.OTHER, sync.CURSOR_NAME))
 
 
 class StoreErrorKindTest(StoreCase):

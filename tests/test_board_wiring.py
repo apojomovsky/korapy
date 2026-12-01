@@ -488,6 +488,54 @@ class ProductionTrackersTest(WiringCase):
         self.assertIsNone(problem)
         self.assertIs(getattr(mapping["demo"].tracker, "_run"), carried)
 
+    def test_rest_budget_wraps_the_labels_runner(self):
+        from korapy.github import transport as ghtransport
+
+        budget = trackers.RestBudget(1)
+
+        def fake_transport(args, *rest, **kwargs):
+            return "{}"
+
+        def passthrough(args, *, run, **kwargs):
+            return run(args)
+
+        with mock.patch.object(ghtransport, "http_selected", return_value=True):
+            with mock.patch.object(ghtransport, "HttpTransport", return_value=fake_transport):
+                with mock.patch.object(
+                    trackers, "paced_run_with_reset_wait", side_effect=passthrough
+                ):
+                    mapping, problem = trackers.production_trackers(
+                        self.root, ["app"], git=self.git, rest_budget=budget
+                    )
+                    self.assertIsNone(problem)
+                    run = getattr(mapping["app"].tracker, "_run")
+                    run(["api", "repos/acme/app"])
+                    self.assertEqual(budget.spent, 1)
+                    with self.assertRaises(trackers.RestBudgetSpent):
+                        run(["api", "repos/acme/app"])
+                    self.assertEqual(budget.spent, 1)
+
+    def test_rest_budget_wraps_the_board_runner(self):
+        from korapy.github import transport as ghtransport
+
+        budget = trackers.RestBudget(1)
+
+        def fake_transport(args, *rest, **kwargs):
+            return "{}"
+
+        with mock.patch.object(ghtransport, "http_selected", return_value=True):
+            with mock.patch.object(ghtransport, "HttpTransport", return_value=fake_transport):
+                mapping, problem = trackers.production_trackers(
+                    self.root, ["demo"], git=self.git, rest_budget=budget
+                )
+        self.assertIsNone(problem)
+        run = getattr(mapping["demo"].tracker, "_run")
+        run(["api", "repos/example/demo"])
+        self.assertEqual(budget.spent, 1)
+        with self.assertRaises(trackers.RestBudgetSpent):
+            run(["api", "repos/example/demo"])
+        self.assertEqual(budget.spent, 1)
+
 
 class DoctorFetchTest(unittest.TestCase):
     def test_production_fetch_uses_the_factory(self):
