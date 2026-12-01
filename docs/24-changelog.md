@@ -1,5 +1,7 @@
 # Release changelog
 
+Status: built: `scripts/changelog.py` and `make changelog` ship the generator, the Unreleased refresh, and the 0.1.0 baseline in `CHANGELOG.md`.
+
 `CHANGELOG.md` is generated from Conventional Commit subjects by
 `scripts/changelog.py` (standard library only), in the
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) shape.
