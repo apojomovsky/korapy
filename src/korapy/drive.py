@@ -3115,29 +3115,49 @@ def production_operators(registered, git, *, resolved=None):
     return mapping, None
 
 
-def sync_all(store, tracker_factory, *, operators, now, pulls_max_calls=None, rest_budget=None):
+def sync_all(
+    store,
+    tracker_factory,
+    *,
+    operators,
+    now,
+    pulls_max_calls=None,
+    audit_per_pass=None,
+    rest_budget=None,
+):
     """Sync every repo with cached rows, each through its own tracker.
 
     ``tracker_factory`` maps a tracker repo to its tracker (labels or
     board, built by the one factory); board repos run the feed step then
     the board step, and a complete board poll also adopts the tracker's
     missing issues onto the board through the same reader, while every
-    poll also syncs the Status column from the derived state. Linked
-    pulls for the Status step resolve once per repo through each
+    poll also syncs the Status column from the derived state. After a
+    clean feed step every repo also runs the rolling audit over the
+    least-recently-verified rows, so an item the offset-paged feed
+    skipped heals without a manual audit run. Linked pulls
+    for the Status step resolve once per repo through each
     reader's ``pulls_index`` seam, capped by ``pulls_max_calls`` (None
     reads the ``drive.pulls_max_calls`` host setting, the same budget
-    the gate's linked-pull map spends). ``rest_budget`` (None spends
-    uncapped) stops the walk between repos once the pass spent its
-    ``drive.rest_max_calls`` budget: skipped repos keep their rows and
-    their cursors, so the rest carries to the next pass. Returns
+    the gate's linked-pull map spends); ``audit_per_pass`` caps the
+    rolling audit's re-reads per repo (None reads the
+    ``sync.audit_per_pass`` host setting, 0 or less disables the
+    audit). ``rest_budget`` (None spends uncapped) stops the walk
+    between repos once the pass spent its ``drive.rest_max_calls``
+    budget: skipped repos keep their rows and their cursors, so the
+    rest carries to the next pass. Returns
     (seen, errors, store_errors, refused, adopt_errors, status_errors,
-    adopted, written): the rows applied, one line per tracker/outage
+    adopted, written, audit_errors): the rows the feed and board steps
+    applied (audit re-reads never count, so an idle pass over a seeded
+    store still reads as nothing synced), one line per tracker/outage
     failure, one line per corrupt stored row, one line per refused read
     (a validation rejection the tracker answered, toward exit 1, never
     3), one line per failed board add and one per failed Status write
     (both retried next pass, never counted toward an exit), the
-    ``repo#N`` names the adopt step added, and the ``repo#N`` names the
-    Status step set. A failed repo keeps its rows and its cursor (that
+    ``repo#N`` names the adopt step added, the ``repo#N`` names the
+    Status step set, and the rolling audit's failure lines (tracker,
+    store and refused kinds alike, printed but never counted toward an
+    exit, like adopt and status errors). A failed repo keeps its rows
+    and its cursor (that
     is `sync_repo`'s contract) and the pass moves on to the next repo;
     a repo the factory does not know is an error line, never a silent
     skip. With no factory there is nothing to sync from: no rows move
@@ -3153,7 +3173,7 @@ def sync_all(store, tracker_factory, *, operators, now, pulls_max_calls=None, re
     read setup aborts earlier with exit 4 on a corrupt row anyway.
     """
     if tracker_factory is None:
-        return 0, [], [], [], [], [], (), ()
+        return 0, [], [], [], [], [], (), (), ()
     seen = 0
     errors = []
     store_errors = []
@@ -3162,10 +3182,13 @@ def sync_all(store, tracker_factory, *, operators, now, pulls_max_calls=None, re
     status_errors: list = []
     adopted: list = []
     written: list = []
+    audit_errors: list = []
     try:
         repos = store.repos()
     except (board.StoreError, sqlite3.Error) as err:
-        return 0, [], [f"store repo listing unreadable: {err}"], [], [], [], (), ()
+        return 0, [], [f"store repo listing unreadable: {err}"], [], [], [], (), (), ()
+    if audit_per_pass is None:
+        audit_per_pass = sync.rolling_audit_limit()
     for repo in sorted(repos):
         if rest_budget is not None and rest_budget.exhausted:
             break
@@ -3192,6 +3215,18 @@ def sync_all(store, tracker_factory, *, operators, now, pulls_max_calls=None, re
         errors.extend(result.errors)
         refused.extend(result.refused)
         store_errors.extend(result.store_errors)
+        if not result.errors and not result.refused and not result.store_errors:
+            rolling = sync.audit_repo(
+                store,
+                tracker,
+                repo,
+                operators=ops,
+                now=now,
+                limit=audit_per_pass,
+            )
+            audit_errors.extend(rolling.errors)
+            audit_errors.extend(rolling.refused)
+            audit_errors.extend(rolling.store_errors)
         if not trackers.is_board_tracker(tracker):
             continue
         try:
@@ -3229,6 +3264,7 @@ def sync_all(store, tracker_factory, *, operators, now, pulls_max_calls=None, re
         status_errors,
         tuple(adopted),
         tuple(written),
+        tuple(audit_errors),
     )
 
 
@@ -3627,7 +3663,7 @@ def save_restarts(path, budgets):
     """Persist the budget stamps, atomically. Raises OSError."""
     parent = os.path.dirname(path)
     if parent:
-        os.makedirs(parent, exist_ok=True)
+        paths.ensure_dir(parent)
     paths.atomic_write_text(path, json.dumps(budgets, sort_keys=True))
 
 
@@ -6598,6 +6634,7 @@ def _launching_pass_body(
             sync_status_errors,
             sync_adopted,
             sync_written,
+            sync_audit_errors,
         ) = sync_all(
             store,
             tracker_factory,
@@ -6613,7 +6650,12 @@ def _launching_pass_body(
         print(f"korapy drive: cannot read the store: {problem}", file=err)
         return finish(USAGE)
     for line in (
-        sync_errors + sync_store_errors + sync_refused + sync_adopt_errors + sync_status_errors
+        sync_errors
+        + sync_store_errors
+        + sync_refused
+        + sync_adopt_errors
+        + sync_status_errors
+        + list(sync_audit_errors)
     ):
         print(f"korapy drive: {line}", file=err)
     try:
