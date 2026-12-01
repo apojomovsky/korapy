@@ -338,6 +338,42 @@ class OperatorsAgreementTest(unittest.TestCase):
         self.assertIsNone(problem)
         self.assertEqual(mapping, {"acme/app": ["acme"]})
 
+    def _ops_project(self, name, operators):
+        root = os.path.join(self.tmp.name, f"ops-{name}")
+        os.makedirs(root, exist_ok=True)
+        rendered = "[" + ", ".join(f'"{login}"' for login in operators) + "]"
+        with open(os.path.join(root, "korapy.toml"), "w", encoding="utf-8") as handle:
+            handle.write(
+                '[[repo]]\nname = "app"\ntracker.repo = "acme/app"\n'
+                f"tracker.operators = {rendered}\n"
+            )
+        return projects_mod.Project(name=name, unit_prefix=name + "-agent", root=root)
+
+    def test_two_projects_with_identical_operators_on_one_tracker_are_accepted(self):
+        blue = self._ops_project("blue", ["bot"])
+        green = self._ops_project("green", ["bot"])
+        mapping, problem = drive.production_operators([blue, green], git_ok())
+        self.assertIsNone(problem)
+        self.assertEqual(mapping, {"acme/app": ["bot"]})
+
+    def test_two_projects_with_different_operators_on_one_tracker_is_a_problem(self):
+        blue = self._ops_project("blue", ["bot"])
+        green = self._ops_project("green", ["other"])
+        mapping, problem = drive.production_operators([blue, green], git_ok())
+        self.assertIsNone(mapping)
+        self.assertIsNotNone(problem)
+        assert problem is not None
+        self.assertIn("blue", problem)
+        self.assertIn("green", problem)
+        self.assertIn("acme/app", problem)
+
+    def test_operator_order_and_case_do_not_count_as_a_disagreement(self):
+        blue = self._ops_project("blue", ["Bot", "alice"])
+        green = self._ops_project("green", ["alice", "bot"])
+        mapping, problem = drive.production_operators([blue, green], git_ok())
+        self.assertIsNone(problem)
+        self.assertEqual(mapping, {"acme/app": ["Bot", "alice"]})
+
 
 class RaceTest(unittest.TestCase):
     def setUp(self):

@@ -1,7 +1,6 @@
 # 09: host resource governance across projects on one host
 
-Status: approved 2026-11-01, re-scoped after review round 1 to one
-korapy per machine. Implemented by the tickets in section 9.
+Status: partly built (the budget core, settings and ledger ship as `resources.py` and `host_ledger.py`; the rollout tickets in section 9 remain). Approved 2026-11-01, re-scoped after review round 1 to one korapy per machine.
 
 Admission today counts agents (`admission.admit`, `registry.counted_tickets`).
 It knows nothing about CPU or memory. Test suites and builds run by agents
