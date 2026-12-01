@@ -291,7 +291,7 @@ def cmd_launch(args, seams: Seams) -> int:
         prompt, title = _role_prompt(args, tgt, seams)
     else:
         prompt, title = _read_prompt(args.prompt_file), args.title
-    unit, workdir = launch.launch(
+    unit, workdir, note = launch.launch(
         tgt,
         args.number,
         prompt,
@@ -310,7 +310,7 @@ def cmd_launch(args, seams: Seams) -> int:
         tracker=tracker,
         controllers_read=seams.controllers_read,
     )
-    print(f"launched {unit} in {workdir}")
+    print(f"launched {unit} in {workdir}{note}")
     return OK
 
 
@@ -334,7 +334,7 @@ def cmd_resume(args, seams: Seams) -> int:
         # Linked PRs are not looked up in this ticket.
         return hold.reason(read, (tracker_repo, n), (), hold_label=hold_label)
 
-    unit, workdir = launch.resume(
+    unit, workdir, note = launch.resume(
         tgt,
         args.number,
         args.message,
@@ -352,7 +352,7 @@ def cmd_resume(args, seams: Seams) -> int:
         tracker=_profile_tracker(seams, args, tgt),
         controllers_read=seams.controllers_read,
     )
-    print(f"resumed as {unit} in {workdir}")
+    print(f"resumed as {unit} in {workdir}{note}")
     return OK
 
 
