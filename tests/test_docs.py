@@ -16,6 +16,8 @@ from korapy import cli, settings, snapshot, takeoff
 
 COMMANDS = Path(__file__).resolve().parent.parent / "docs" / "commands.md"
 CONFIGURATION = Path(__file__).resolve().parent.parent / "docs" / "configuration.md"
+DOCS_DIR = Path(__file__).resolve().parent.parent / "docs"
+DOCS_INDEX = DOCS_DIR / "README.md"
 DISPATCH_LOOP = Path(__file__).resolve().parent.parent / "docs" / "04-dispatch-loop.md"
 README = Path(__file__).resolve().parent.parent / "README.md"
 
@@ -318,6 +320,23 @@ class SettingsTable(unittest.TestCase):
 
     def test_the_reference_uses_no_em_dashes(self):
         self.assertNotIn("\u2014", self.text)
+
+
+class DocsIndex(unittest.TestCase):
+    """Every numbered design doc has a row in the docs index table.
+
+    The index (`docs/README.md`) is the map over the design docs; a new
+    `NN-name.md` without a row is invisible to readers browsing the map.
+    Reading the directory and the file touches nothing outside the tree:
+    no subprocess, no network, no state dir.
+    """
+
+    def test_every_numbered_doc_has_an_index_row(self):
+        numbered = sorted(path.name for path in DOCS_DIR.glob("[0-9][0-9]-*.md") if path.is_file())
+        self.assertTrue(numbered, "no numbered docs in docs/")
+        text = DOCS_INDEX.read_text(encoding="utf-8")
+        missing = [name for name in numbered if f"]({name})" not in text]
+        self.assertEqual(missing, [])
 
 
 class DocLinks(unittest.TestCase):
