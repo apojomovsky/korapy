@@ -1163,11 +1163,11 @@ def refresh_stale(pool, ledger, now, *, refresh_after_s, load_reader=accounts.lo
     return fresh, results
 
 
-def _store_labels(store, now):
-    """A `read_labels` seam over cached store rows: reads, never a tracker.
+def store_labels(store, now, *, pull_labels=None):
+    """A `read_labels` seam over cached issues and optional live pull reads.
 
-    Only issue rows exist in the store, so a pull read fails closed as
-    unreadable, like a missing row: the hold gate skips instead of
+    Only issue rows exist in the store, so a pull read without a live
+    reader fails closed like a missing row: the hold gate skips instead of
     passing a ticket whose pull labels it could not see. Linked pulls
     themselves never live in the store; the pass reads them through the
     `index_for` seam, which lists each repository once, and the rows
@@ -1175,6 +1175,8 @@ def _store_labels(store, now):
     """
 
     def read(kind, repo, number):
+        if kind == "pr" and pull_labels is not None:
+            return pull_labels(repo, number)
         if kind != "issue":
             raise board.StoreError(f"unknown item {repo}#{number}: no pull rows in the store")
         found, _ = store.item(repo, number, now=now)
@@ -2142,7 +2144,7 @@ def _read_inputs(
         if hold_label is None:
             hold_label = default_hold_label
     if read_labels is None:
-        read_labels = _store_labels(store, now)
+        read_labels = store_labels(store, now)
     quota_for = dict(quotas) if quotas is not None else {}
     if pool is None and any(project.name not in quota_for for project in registered):
         try:
@@ -6124,7 +6126,7 @@ def production_reprompt_resume(
         def hold_reason_fn(resume_tgt, resume_number):
             _ = (resume_tgt, resume_number)
             return hold.reason(
-                _store_labels(store, now), (repo, number), (), hold_label=project_label
+                store_labels(store, now), (repo, number), (), hold_label=project_label
             )
 
         def list_fn(prefix):
@@ -6222,7 +6224,7 @@ def production_launcher(
             def hold_reason_fn(resume_tgt, resume_number):
                 _ = (resume_tgt, resume_number)
                 return hold.reason(
-                    _store_labels(store, now), (repo, number), (), hold_label=project_label
+                    store_labels(store, now), (repo, number), (), hold_label=project_label
                 )
 
             unit, _, note = launch.resume(
