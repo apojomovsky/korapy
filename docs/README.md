@@ -33,4 +33,4 @@
 | [`guide.md`](guide.md) | the operator's guide: running korapy on one host and driving a fleet with it |
 | [`adr/`](adr/) | decision records |
 
-`00-design.md` and `02-accounts-quota.md` are designs: how the system works and what each slice builds. `01-onboarding.md` records decisions (the R1 to R7 requirements and what each one settled) alongside the flow they shape. New decision records go in `adr/`.
+Each numbered doc carries a `Status` line from a small vocabulary: `built` (the subject ships), `partly built` (what ships and what remains), `design` (no product code ships with that doc). `00-design.md` is the overview; per-slice build state lives on each numbered doc. `01-onboarding.md` records decisions (the R1 to R7 requirements and what each one settled) alongside the flow they shape. New decision records go in `adr/`.

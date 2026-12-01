@@ -202,13 +202,17 @@ def _agents_and_header(registry_view, now=None, board_titles=None, repo_maps=Non
     return header, rows
 
 
-def _capacity(registry_view, settings, host):
-    """`{total_cap, repo_cap, live, by_project, pending}` (pure).
+def _capacity(registry_view, settings, host, project_shares=None):
+    """`{total_cap, repo_cap, live, by_project, pending[, shares]}` (pure).
 
     `live` counts counted tickets, not entries: one ticket holds one slot
     no matter how many entries name it, exactly like
     `registry.counted_tickets`; like it, only this host's entries count.
-    `pending` is not tracked yet and always reads `[]`.
+    `pending` is not tracked yet and always reads `[]`. `shares` rides
+    the fleet shares the registry reports (one row per registered
+    project with its configured and effective share); without
+    registrations the key stays absent, so older collectors keep
+    their shape.
     """
     from korapy import registry
 
@@ -229,13 +233,16 @@ def _capacity(registry_view, settings, host):
     for held in sorted(tickets, key=lambda held: (tickets[held], held[0], held[1])):
         by_project.setdefault(tickets[held], 0)
         by_project[tickets[held]] += 1
-    return {
+    section = {
         "total_cap": total_cap,
         "repo_cap": repo_cap,
         "live": len(tickets),
         "by_project": by_project,
         "pending": [],
     }
+    if project_shares is not None:
+        section["shares"] = project_shares
+    return section
 
 
 def _disk(usage_fn):
@@ -430,6 +437,7 @@ def build(
     doctor_view=None,
     board_titles=None,
     repo_maps=None,
+    project_shares=None,
     github_view=None,
     github_pacing=0.0,
     holds_view=None,
@@ -461,7 +469,8 @@ def build(
     title as null, the way the dashboard read before titles existed.
     `repo_maps` is the per-project short-to-tracker maps the title join
     resolves through; None joins on the ticket spelling as-is.
-    resolves through; None joins on the ticket spelling as-is.
+    `project_shares` rides the fleet share rows into the capacity
+    section; None leaves the key absent.
     `github_view` is the budget `github.budget.load` returns, or None
     when nothing was recorded yet: both buckets then read as None
     ("no reading yet"), never an error, and only budget numbers reach
@@ -509,7 +518,7 @@ def build(
         capacity = _section_error(settings if isinstance(settings, Exception) else registry_view)
     else:
         try:
-            capacity = _capacity(registry_view, settings, host)
+            capacity = _capacity(registry_view, settings, host, project_shares=project_shares)
         except Exception as exc:  # noqa: BLE001 - one broken section must not break the rest
             capacity = _section_error(exc)
     if isinstance(registry_view, Exception):
@@ -995,11 +1004,20 @@ def collect_kwargs() -> dict:
     pressure, pressure_notes = resources.read_pressure()
     notes = list(pressure_notes)
     repo_maps = None
+    project_shares = None
     try:
         registered = projects.load_all()
     except Exception as exc:  # noqa: BLE001 - without names nothing is attributable
         resources_view = exc
     else:
+        try:
+            project_shares = (
+                projects.share_rows(registered, total_cap=resolved["admission.total_cap"])
+                if registered
+                else None
+            )
+        except Exception:  # noqa: BLE001 - unreadable shares hide the key, never the card
+            project_shares = None
         try:
             repo_maps = default_repo_maps(registered)
         except Exception:  # noqa: BLE001 - the title join degrades to same-spelled rows
@@ -1058,6 +1076,7 @@ def collect_kwargs() -> dict:
         "doctor_view": doctor_view,
         "board_titles": board_titles,
         "repo_maps": repo_maps,
+        "project_shares": project_shares,
         "github_view": github_view,
         "github_pacing": github_pacing,
         "holds_view": holds_view,
