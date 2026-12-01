@@ -920,6 +920,204 @@ class OpenTest(unittest.TestCase):
                     ('"v1"', "[]", "repos/app/issues"),
                 )
 
+    def test_migrating_v3_leaves_an_owner_only_backup_at_the_old_version(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-board-") as tmp:
+            path = os.path.join(tmp, "board.sqlite")
+            conn = sqlite3.connect(path)
+            conn.execute(
+                "CREATE TABLE items(repo TEXT NOT NULL, number INTEGER NOT NULL,"
+                " PRIMARY KEY(repo, number))"
+            )
+            conn.execute("PRAGMA user_version=3")
+            conn.commit()
+            conn.close()
+            before = set(os.listdir(tmp))
+            with board.open_store(path) as store:
+                self.assertEqual(store.get_etag("app", "repos/app/issues"), (None, None, ""))
+            added = [
+                name
+                for name in os.listdir(tmp)
+                if name not in before and not name.endswith(("-wal", "-shm", "-journal"))
+            ]
+            self.assertEqual(len(added), 1)
+            backup = os.path.join(tmp, added[0])
+            self.assertEqual(stat.S_IMODE(os.stat(backup).st_mode), 0o600)
+            probe = sqlite3.connect(backup)
+            try:
+                version = probe.execute("PRAGMA user_version").fetchone()[0]
+            finally:
+                probe.close()
+            self.assertEqual(version, 3)
+
+    def test_open_takes_one_owner_only_backup_per_day(self):
+        from korapy import reponame
+
+        def backups(directory):
+            return sorted(
+                name for name in os.listdir(directory) if name.startswith(reponame.BACKUP_PREFIX)
+            )
+
+        with tempfile.TemporaryDirectory(prefix="korapy-board-") as tmp:
+            path = os.path.join(tmp, "board.sqlite")
+            with board.open_store(path):
+                pass
+            with open(
+                os.path.join(tmp, reponame.backup_name(1000.0)), "w", encoding="utf-8"
+            ) as handle:
+                handle.write("x")
+            with board.open_store(path):
+                pass
+            todays = [name for name in backups(tmp) if name != reponame.backup_name(1000.0)]
+            self.assertEqual(len(todays), 1)
+            fresh = os.path.join(tmp, todays[0])
+            self.assertEqual(stat.S_IMODE(os.stat(fresh).st_mode), 0o600)
+            probe = sqlite3.connect(fresh)
+            try:
+                version = probe.execute("PRAGMA user_version").fetchone()[0]
+            finally:
+                probe.close()
+            self.assertEqual(version, board.SCHEMA_VERSION)
+            with board.open_store(path):
+                pass
+            self.assertEqual(backups(tmp), sorted([reponame.backup_name(1000.0)] + todays))
+
+    def test_open_prunes_routine_backups_to_five(self):
+        from korapy import reponame
+
+        with tempfile.TemporaryDirectory(prefix="korapy-board-") as tmp:
+            path = os.path.join(tmp, "board.sqlite")
+            with board.open_store(path):
+                pass
+            for index in range(6):
+                name = reponame.backup_name(1000.0 + index)
+                with open(os.path.join(tmp, name), "w", encoding="utf-8") as handle:
+                    handle.write("x")
+            with board.open_store(path):
+                pass
+            kept = sorted(
+                name for name in os.listdir(tmp) if name.startswith(reponame.BACKUP_PREFIX)
+            )
+            self.assertEqual(len(kept), 5)
+            self.assertNotIn(reponame.backup_name(1000.0), kept)
+            self.assertNotIn(reponame.backup_name(1001.0), kept)
+
+    def test_newer_schema_error_names_resync_and_newest_backup(self):
+        from korapy import reponame
+
+        with tempfile.TemporaryDirectory(prefix="korapy-board-") as tmp:
+            path = os.path.join(tmp, "board.sqlite")
+            conn = sqlite3.connect(path)
+            conn.execute("PRAGMA user_version=999")
+            conn.commit()
+            conn.close()
+            backup = reponame.backup_name(1000.0)
+            with open(os.path.join(tmp, backup), "w", encoding="utf-8") as handle:
+                handle.write("x")
+            with self.assertRaises(board.StoreError) as raised:
+                board.open_store(path)
+            self.assertIn("sync --resync", str(raised.exception))
+            self.assertIn(backup, str(raised.exception))
+
+    def test_open_skips_a_failing_routine_backup(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-board-") as tmp:
+            path = os.path.join(tmp, "board.sqlite")
+            with board.open_store(path):
+                pass
+            with mock.patch.object(
+                board.Store, "backup_into", side_effect=board.StoreError("no room")
+            ):
+                with board.open_store(path) as store:
+                    store.upsert_item(reading(), operators=["alice"], now=1000.0)
+                    row, _ = store.item("app", 7, now=1000.0)
+                    self.assertEqual(row.title, "Title")
+
+    def test_backup_into_removes_a_copy_it_cannot_protect(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-board-") as tmp:
+            path = os.path.join(tmp, "board.sqlite")
+            with board.open_store(path) as store:
+                candidate = os.path.join(tmp, "board-backup-unprotected.sqlite")
+                with mock.patch("os.chmod", side_effect=OSError("denied")):
+                    with self.assertRaises(board.StoreError):
+                        store.backup_into(candidate)
+                self.assertFalse(os.path.exists(candidate))
+
+    def test_backup_into_removes_a_partial_copy_on_write_failure(self):
+        class _FailingConn:
+            def __init__(self, candidate):
+                self._candidate = candidate
+
+            def execute(self, *args):
+                with open(self._candidate, "wb") as handle:
+                    handle.write(b"partial")
+                raise sqlite3.OperationalError("disk full")
+
+        with tempfile.TemporaryDirectory(prefix="korapy-board-") as tmp:
+            candidate = os.path.join(tmp, "board-backup-partial.sqlite")
+            with self.assertRaises(board.StoreError):
+                board.Store(_FailingConn(candidate)).backup_into(candidate)
+            self.assertFalse(os.path.exists(candidate))
+
+    def test_backup_into_keeps_a_pre_existing_file_on_write_failure(self):
+        class _FailingConn:
+            def execute(self, *args):
+                raise sqlite3.OperationalError("disk full")
+
+        with tempfile.TemporaryDirectory(prefix="korapy-board-") as tmp:
+            candidate = os.path.join(tmp, "board-backup-partial.sqlite")
+            with open(candidate, "wb") as handle:
+                handle.write(b"partial")
+            with self.assertRaises(board.StoreError):
+                board.Store(_FailingConn()).backup_into(candidate)
+            with open(candidate, "rb") as handle:
+                self.assertEqual(handle.read(), b"partial")
+
+    def test_backup_into_keeps_the_winners_backup_on_a_lost_name_race(self):
+        class _RacingConn:
+            def execute(self, *args):
+                raise sqlite3.OperationalError("output file already exists")
+
+        with tempfile.TemporaryDirectory(prefix="korapy-board-") as tmp:
+            candidate = os.path.join(tmp, "board-backup-racy.sqlite")
+            with open(candidate, "wb") as handle:
+                handle.write(b"winner")
+            with mock.patch("os.path.exists", return_value=False):
+                with self.assertRaises(board.StoreError):
+                    board.Store(_RacingConn()).backup_into(candidate)
+            with open(candidate, "rb") as handle:
+                self.assertEqual(handle.read(), b"winner")
+
+    def test_failed_migration_backup_leaves_the_old_version(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-board-") as tmp:
+            path = os.path.join(tmp, "board.sqlite")
+            conn = sqlite3.connect(path)
+            conn.execute(
+                "CREATE TABLE items(repo TEXT NOT NULL, number INTEGER NOT NULL,"
+                " PRIMARY KEY(repo, number))"
+            )
+            conn.execute("PRAGMA user_version=3")
+            conn.commit()
+            conn.close()
+            with mock.patch.object(
+                board.Store, "backup_into", side_effect=board.StoreError("no room")
+            ):
+                with self.assertRaises(board.StoreError):
+                    board.open_store(path)
+            probe = sqlite3.connect(path)
+            try:
+                version = probe.execute("PRAGMA user_version").fetchone()[0]
+            finally:
+                probe.close()
+            self.assertEqual(version, 3)
+
+    def test_corrupt_store_error_names_resync_without_a_backup(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-board-") as tmp:
+            path = os.path.join(tmp, "board.sqlite")
+            with open(path, "wb") as handle:
+                handle.write(b"not a database at all")
+            with self.assertRaises(board.StoreError) as raised:
+                board.open_store(path)
+            self.assertIn("sync --resync", str(raised.exception))
+
     def test_migration_writes_a_backup_beside_the_store(self):
         with tempfile.TemporaryDirectory(prefix="korapy-board-") as tmp:
             path = os.path.join(tmp, "board.sqlite")
