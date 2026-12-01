@@ -33,6 +33,7 @@ from korapy import (
     drivestate,
     freeze,
     heavy,
+    hold,
     host_ledger,
     hub,
     launch,
@@ -264,6 +265,13 @@ class Env(NamedTuple):
     #: means the caller has no reading, and then the report carries
     #: no `merge-setup` row.
     merge_setup: mergesetup.MergeSetup | None = None
+    #: The hold label the `held-tickets` row reads through the board
+    #: store seam. None means the caller has no reading, and then the
+    #: report carries no `held-tickets` row.
+    held_label: str | None = None
+    #: Seconds a held ticket may sit unchanged before the
+    #: `held-tickets` row names it, resolved once by production.
+    held_max_age_s: int = hold.DEFAULT_HOLD_MAX_AGE_S
 
 
 def _check_deps(results: Sequence[deps.Result], error: str | None = None) -> list[Check]:
@@ -926,6 +934,62 @@ def check_drive_pass(
     ]
 
 
+#: How many flagged tickets one `held-tickets` row names before counting the rest.
+_SHOWN_HELD = 5
+
+
+def check_held_tickets(label, *, max_age_s, open_store, now) -> list[Check]:
+    """The `held-tickets` attention row from the store's labels.
+
+    No row without a label reading and a store seam. A store read
+    that fails fails the row, like the board rows. Otherwise one warn
+    row names the held tickets carrying priority `high` or above and
+    the tickets idle past `max_age_s`, through the one derivation in
+    `hold` (idle time stands in for held time: the store records no
+    hold start), or one ok row when nothing qualifies. Warn-only, so
+    the row never flips the exit code on its own.
+    """
+    if label is None or open_store is None:
+        return []
+    try:
+        with open_store() as handle:
+            rows = [
+                {
+                    "repo": item.repo,
+                    "number": item.number,
+                    "labels": list(item.labels or []),
+                    "priority": item.priority if isinstance(item.priority, str) else "",
+                    "extra": dict(item.extra) if isinstance(item.extra, dict) else {},
+                    "tracker_updated_at": item.tracker_updated_at,
+                }
+                for item in handle.items(state="open")
+            ]
+    except Exception as err:
+        return [
+            Check(
+                "held-tickets",
+                "fail",
+                f"cannot read the board store: {err}",
+                "make the state dir usable, then run `korapy doctor` again",
+            )
+        ]
+    flagged = hold.attention(rows, hold_label=label, max_age_s=max_age_s, now=now)
+    if not flagged:
+        return [Check("held-tickets", "ok", "no held high-priority or long-held tickets", "")]
+    shown = "; ".join(f"{found['ref']} ({found['reason']})" for found in flagged[:_SHOWN_HELD])
+    rest = len(flagged) - _SHOWN_HELD
+    tail = f" and {rest} more" if rest > 0 else ""
+    tickets = "ticket" if len(flagged) == 1 else "tickets"
+    return [
+        Check(
+            "held-tickets",
+            "warn",
+            f"{len(flagged)} held {tickets} need attention: {shown}{tail}",
+            "review each held ticket, then drop the hold label or close it",
+        )
+    ]
+
+
 def _check_github_transport(value: str | None) -> list[Check]:
     """The GitHub transport row: which runner the loop's reads use.
 
@@ -1346,6 +1410,12 @@ def run_checks(env: Env, *, now: float | None = None) -> list[Check]:
         *_check_area_sites(env.area_sites),
         *_check_merge_auto(env.merge_auto_sites),
         *check_freeze(env.freeze_view, env.freeze_max_age_s),
+        *check_held_tickets(
+            env.held_label,
+            max_age_s=env.held_max_age_s,
+            open_store=env.board_open_store,
+            now=moment,
+        ),
         *_check_readers(env.reader_errors),
         *check_quota(env.quota_view),
         _check_registry(env.registry_rows, env.registry_error),
@@ -2646,6 +2716,20 @@ def production_env() -> Env:
         )
     except KeyError:
         freeze_max_age_s = freeze.DEFAULT_MAX_AGE_S
+    try:
+        held_label = resolved["board.hold_label"] if resolved is not None else hold.HOLD_LABEL
+    except KeyError:
+        held_label = hold.HOLD_LABEL
+    if not isinstance(held_label, str):
+        held_label = hold.HOLD_LABEL
+    try:
+        held_max_age_s = (
+            resolved["board.hold_max_age_s"]
+            if resolved is not None
+            else hold.DEFAULT_HOLD_MAX_AGE_S
+        )
+    except KeyError:
+        held_max_age_s = hold.DEFAULT_HOLD_MAX_AGE_S
     hub_url = _production_hub_url(resolved)
     hub_token = read_hub_token() if hub_url else None
     hub_auth = load_hub_auth(hub_url)
@@ -2692,6 +2776,8 @@ def production_env() -> Env:
         pass_view=load_pass_view(),
         freeze_view=load_freeze_view(resolved),
         freeze_max_age_s=freeze_max_age_s,
+        held_label=held_label,
+        held_max_age_s=held_max_age_s,
         hub_url=hub_url or None,
         hub_auth=hub_auth,
         hub_probe=hub_probe,
