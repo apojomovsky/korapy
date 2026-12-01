@@ -13,8 +13,9 @@ import json
 import os
 import tempfile
 import unittest
+from unittest import mock
 
-from korapy import admission, board, drive, drivehub, reviewrecord
+from korapy import admission, board, drive, drivehub, prompts, reviewrecord
 from korapy import projects as projects_mod
 from korapy import why
 
@@ -419,6 +420,35 @@ class JournalReadTest(unittest.TestCase):
             [],
         )
 
+    def test_missing_journal_state_reads_empty(self):
+        tmp = tempfile.TemporaryDirectory(prefix="korapy-why-journal-")
+        self.addCleanup(tmp.cleanup)
+        missing = os.path.join(tmp.name, "no-such-dir")
+        rows = why.read_ticket_journal(
+            ["owner/app"],
+            12,
+            10,
+            directory=missing,
+            live_path=os.path.join(missing, "journal.jsonl"),
+        )
+        self.assertEqual(rows, [])
+
+    def test_unreadable_journal_file_fails_closed(self):
+        tmp = tempfile.TemporaryDirectory(prefix="korapy-why-journal-")
+        self.addCleanup(tmp.cleanup)
+        with self.assertRaises(why.SetupError) as ctx:
+            why.read_ticket_journal(["owner/app"], 12, 10, directory=tmp.name, live_path=tmp.name)
+        self.assertIn("cannot read the journal file", str(ctx.exception))
+
+    def test_unlistable_archive_dir_fails_closed(self):
+        tmp = tempfile.TemporaryDirectory(prefix="korapy-why-journal-")
+        self.addCleanup(tmp.cleanup)
+        live = os.path.join(tmp.name, "journal.jsonl")
+        self.write(tmp.name, "journal.jsonl", [])
+        with self.assertRaises(why.SetupError) as ctx:
+            why.read_ticket_journal(["owner/app"], 12, 10, directory=live, live_path=live)
+        self.assertIn("cannot list the journal archives", str(ctx.exception))
+
 
 class PausedTest(unittest.TestCase):
     def test_paused_line_does_not_mark_known(self):
@@ -468,6 +498,57 @@ class SetupErrorTest(unittest.TestCase):
             code = args.func(args)
         self.assertEqual(code, 4)
         self.assertIn("the store is gone", err.getvalue())
+
+    def test_plan_failure_reports_without_a_doubled_prefix(self):
+        def fatal(_store, _out, err, **_kwargs):
+            err.write("korapy drive: cannot read Status records: gone\n")
+            return None, None, None, None, "gone"
+
+        setup = why.Setup(
+            store=None,
+            registered=[],
+            pairs=[],
+            inputs={
+                "agent_states": {},
+                "finished_for": {},
+                "agent_roles": {},
+                "agent_tickets": {},
+                "live_units": [],
+                "repo_map": {},
+                "review_reader": None,
+                "driven": set(),
+            },
+        )
+        with mock.patch.object(drive, "plan_rows", fatal):
+            with self.assertRaises(why.SetupError) as ctx:
+                why._production_plan_row(setup, ["owner/app"], 12)
+        self.assertEqual(str(ctx.exception), "cannot read Status records: gone")
+
+
+class ProductionSessionTest(unittest.TestCase):
+    def test_newest_leaf_wins_through_the_session_reader(self):
+        tmp = tempfile.TemporaryDirectory(prefix="korapy-why-session-")
+        self.addCleanup(tmp.cleanup)
+        old = os.path.join(tmp.name, "worker-1")
+        new = os.path.join(tmp.name, "worker-2")
+        os.mkdir(old)
+        os.mkdir(new)
+        os.utime(old, (T0 - 300, T0 - 300))
+        os.utime(new, (T0 - 60, T0 - 60))
+        leaves = [
+            prompts.Session(old, "worker", 1),
+            prompts.Session(new, "worker", 2),
+        ]
+        setup = why.Setup(store=None, registered=[], pairs=[])
+        with mock.patch.object(prompts, "ticket_sessions", lambda _repo, _number: leaves):
+            self.assertEqual(
+                why._production_session(setup, "app", 12),
+                {"path": new, "role": "worker", "gen": 2, "mtime": T0 - 60},
+            )
+
+    def test_bad_ticket_spelling_reads_no_session(self):
+        setup = why.Setup(store=None, registered=[], pairs=[])
+        self.assertIsNone(why._production_session(setup, "", 0))
 
 
 class DriveJsonAloneTest(unittest.TestCase):

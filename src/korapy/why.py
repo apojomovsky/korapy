@@ -22,7 +22,7 @@ import time
 from dataclasses import dataclass
 from typing import Callable
 
-from korapy import board, drive, freeze, paths, registry, reviewrecord, settings
+from korapy import board, drive, freeze, paths, prompts, registry, reviewrecord, settings
 
 OK, NO, USAGE = 0, 1, 4
 
@@ -235,8 +235,10 @@ def read_ticket_journal(trackers, number, last, *, directory=None, live_path=Non
             for name in os.listdir(base)
             if name.startswith(drivestate.JOURNAL_ARCHIVE_PREFIX) and name.endswith(".jsonl")
         )
-    except OSError:
+    except FileNotFoundError:
         names = []
+    except OSError as problem:
+        raise SetupError(f"cannot list the journal archives in {base}: {problem}") from None
     candidates = [os.path.join(base, name) for name in names]
     candidates.append(live_path or drivestate.journal_path(base))
     want = {f"{tracker}#{number}" for tracker in trackers}
@@ -245,8 +247,10 @@ def read_ticket_journal(trackers, number, last, *, directory=None, live_path=Non
         try:
             with open(path, encoding="utf-8") as handle:
                 lines = handle.read().splitlines()
-        except OSError:
+        except FileNotFoundError:
             continue
+        except OSError as problem:
+            raise SetupError(f"cannot read the journal file {path}: {problem}") from None
         for line in lines:
             if not line.strip():
                 continue
@@ -350,6 +354,9 @@ def _production_plan_row(setup, trackers, number):
     )
     if fatal is not None or table is None:
         detail = err.getvalue().strip() or out.getvalue().strip()
+        prefix = "korapy drive: "
+        if detail.startswith(prefix):
+            detail = detail[len(prefix) :]
         raise SetupError(detail or "the plan gate could not run")
     for row in table:
         if row.number == number and row.repo in trackers:
@@ -399,7 +406,7 @@ def _production_agents(setup, repo, number, trackers, local):
 
 def _production_session(setup, local, number):
     try:
-        leaves = paths.ticket_sessions(local, number)
+        leaves = prompts.ticket_sessions(local, number)
     except paths.PathError:
         return None
     best = None
