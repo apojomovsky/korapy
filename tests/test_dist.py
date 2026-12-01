@@ -10,7 +10,10 @@ dashboard request run from it, proving the package data (web assets,
 
 Only loopback and local paths are touched: `git` runs against the
 scratch repo, and the dashboard binds 127.0.0.1 with its state under
-temp dirs.
+temp dirs. Every `uv` call runs with `UV_OFFLINE=1` and an isolated
+`UV_CACHE_DIR` under the scratch root, so the test proves hermeticity
+where the toolchain is cached and fails closed instead of phoning home
+otherwise.
 """
 
 import hashlib
@@ -18,6 +21,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -73,6 +77,25 @@ BUILD_TIMEOUT_S = 300
 RUN_TIMEOUT_S = 60
 
 
+def offline_env(root):
+    """`clean_env` plus an offline, isolated uv setup under `root`.
+
+    `UV_PYTHON` names the interpreter already running the suite: the
+    suite redirects HOME and the XDG dirs to per-run empty dirs, so
+    uv's managed interpreters are invisible in here, and the scratch
+    copy's `.python-version` pin may name an interpreter no search
+    finds. Reusing the running interpreter needs no discovery and no
+    download, on any matrix leg.
+    """
+    env = clean_env()
+    env["UV_OFFLINE"] = "1"
+    env["UV_PYTHON"] = sys.executable
+    cache = Path(root) / "uv-cache"
+    cache.mkdir(parents=True, exist_ok=True)
+    env["UV_CACHE_DIR"] = str(cache)
+    return env
+
+
 def run(argv, cwd, env=None, timeout=RUN_TIMEOUT_S):
     """Run `argv` in `cwd`, returning the completed process."""
     return subprocess.run(
@@ -106,13 +129,15 @@ class MakeDist(unittest.TestCase):
         parsed = version.parse_version(text)
         assert parsed is not None
         cls.version = version.format_version(parsed)
-        built = run(["make", "dist"], cls.copy, timeout=BUILD_TIMEOUT_S)
+        build_env = offline_env(cls.root)
+        built = run(["make", "dist"], cls.copy, env=build_env, timeout=BUILD_TIMEOUT_S)
         assert built.returncode == 0, built.stderr[-2000:]
         cls.dist = cls.copy / "dist"
         cls.wheel = cls.dist / f"korapy-{cls.version}-py3-none-any.whl"
         cls.sdist = cls.dist / f"korapy-{cls.version}.tar.gz"
         cls.venv = cls.root / "scratch"
-        assert run(["uv", "venv", str(cls.venv)], cls.copy, timeout=BUILD_TIMEOUT_S).returncode == 0
+        venv = run(["uv", "venv", str(cls.venv)], cls.copy, env=build_env, timeout=BUILD_TIMEOUT_S)
+        assert venv.returncode == 0, venv.stderr[-2000:]
         cls.korapy = str(cls.venv / "bin" / "korapy")
         installed = run(
             [
@@ -124,12 +149,13 @@ class MakeDist(unittest.TestCase):
                 str(cls.wheel),
             ],
             cls.copy,
+            env=build_env,
             timeout=BUILD_TIMEOUT_S,
         )
         assert installed.returncode == 0, installed.stderr[-2000:]
         cls.state = cls.root / "state"
         cls.state.mkdir()
-        cls.env = clean_env()
+        cls.env = offline_env(cls.root)
         fakebin = write_fake_probes(cls.root / "fakebin")
         cls.env["PATH"] = str(fakebin) + os.pathsep + cls.env.get("PATH", "")
         cls.env["PYTHONUNBUFFERED"] = "1"

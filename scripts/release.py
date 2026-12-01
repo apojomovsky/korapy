@@ -20,7 +20,8 @@ nothing.
 release workflow uses it for the GitHub release notes).
 
 Exit codes follow the repo rule: 0 done, 1 a gate said no (or a release
-step failed), 2 the tag race was lost, 4 usage.
+step failed), 2 the tag race was lost, 3 the remote cannot be read,
+4 usage.
 """
 
 import argparse
@@ -278,6 +279,27 @@ def decide(facts, requested):
     return found
 
 
+def refusal_code(facts, problems):
+    """The exit code for gate refusals: 3 or 1. Pure.
+
+    3 when the refusal means the remote state is unknown (the fetch
+    failed, or a behind/ahead count cannot be read), so automation can
+    tell an unreachable host from a tree that needs attention; 1 for
+    every other gate. Earlier gates (branch, status, dirt) are checked
+    first, so a wrong-branch or dirty tree still exits 1 even when the
+    remote was never contacted.
+    """
+    if (
+        problems
+        and facts.branch == DEFAULT_BRANCH
+        and facts.status_ok
+        and facts.clean
+        and (not facts.fetch_ok or facts.behind is None or facts.ahead is None)
+    ):
+        return 3
+    return 1
+
+
 def plan(facts, requested):
     """`(problems, actions)`: refusals, or the steps a release takes. Pure."""
     problems = decide(facts, requested)
@@ -415,9 +437,16 @@ def collect(cwd, seams):
     head = out.strip() if code == 0 else ""
     code, out = seams.run_git(("rev-parse", "HEAD^{tree}"), cwd)
     tree = out.strip() if code == 0 else ""
-    fetch_code, _ = seams.run_git(("fetch", REMOTE), cwd)
-    fetch_ok = fetch_code == 0
+    # No network before the local gates pass: a wrong branch, an
+    # unreadable status or a dirty tree is refused without contacting
+    # the remote, so even a dry run changes nothing and fetches nothing
+    # until the tree is worth checking. The counts stay unknown, which
+    # the gate refuses; `decide` reports the earlier gate first.
+    fetch_ok = False
     behind = ahead = None
+    if branch == DEFAULT_BRANCH and status_ok and clean:
+        fetch_code, _ = seams.run_git(("fetch", REMOTE), cwd)
+        fetch_ok = fetch_code == 0
     if fetch_ok:
         raw = _lines(seams, ("rev-list", "--count", f"HEAD..{REMOTE}/{DEFAULT_BRANCH}"), cwd)
         if raw is not None:
@@ -553,7 +582,7 @@ def release_main(args, cwd, seams, out):
     if problems:
         for problem in problems:
             print(f"release: {problem}", file=sys.stderr)
-        return 1
+        return refusal_code(facts, problems)
     describe_release(facts, requested, out)
     if args.dry_run:
         tag = tag_name(requested)
@@ -604,6 +633,9 @@ def main(argv=None, cwd=None, seams=None):
     seams = seams or Seams()
     out = lambda line: print(line)
     if args.notes is not None:
+        if args.version is not None:
+            print("release: --notes takes no VERSION: drop one of them", file=sys.stderr)
+            return 4
         return notes_main(args, where, seams)
     if args.version is None:
         print("release: VERSION X.Y.Z required", file=sys.stderr)
