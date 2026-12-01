@@ -188,6 +188,7 @@ def doc_of(**overrides):
         "settings": config(),
         "usage_fn": usage,
         "resources_view": resources_view,
+        "tickets_view": [],
     }
     params.update(overrides)
     return snapshot.build(**params)
@@ -204,7 +205,7 @@ class FullDocument(unittest.TestCase):
         self.assertEqual(
             doc,
             {
-                "schema_version": 5,
+                "schema_version": 6,
                 "fleet_header": {
                     "host": HOST,
                     "now": T0,
@@ -305,6 +306,7 @@ class FullDocument(unittest.TestCase):
                     ]
                 },
                 "drive": {"error": "drive section not collected"},
+                "tickets": [],
                 "attention": {
                     "state": "unknown",
                     "needs_decision": "unknown",
@@ -391,6 +393,7 @@ class FullDocument(unittest.TestCase):
                 "resources",
                 "disk",
                 "drive",
+                "tickets",
                 "attention",
                 "plan",
                 "holds",
@@ -449,7 +452,7 @@ class FullDocument(unittest.TestCase):
             resources_view=made,
             drive_view={"last_exit": 0},
         )
-        self.assertEqual(doc["schema_version"], 5)
+        self.assertEqual(doc["schema_version"], 6)
         self.assertEqual(
             doc["resources"]["pressure"],
             {
@@ -1338,12 +1341,13 @@ class CliExits(unittest.TestCase):
                 "resources",
                 "disk",
                 "drive",
+                "tickets",
                 "attention",
                 "plan",
                 "holds",
             ],
         )
-        self.assertEqual(doc["schema_version"], 5)
+        self.assertEqual(doc["schema_version"], 6)
         self.assertEqual(len(doc["agents"]), 1)
         self.assertEqual(doc["drive"], {"last_exit": 0})
         self.assertEqual(doc["resources"]["schema_version"], 1)
