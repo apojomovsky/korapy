@@ -260,6 +260,7 @@ class OneMapPerPassTest(RepoKeyCase):
         out, err = io.StringIO(), io.StringIO()
         with (
             mock.patch.object(drive, "production_orphan_inputs", side_effect=fake_orphan),
+            mock.patch.object(drive, "foreign_worktree_holders", return_value={}),
             mock.patch.object(
                 drive,
                 "production_repo_maps",
