@@ -134,9 +134,23 @@ class Resolvers(unittest.TestCase):
 
     def test_the_suite_never_resolves_the_real_dirs(self):
         # tests/__init__.py points these at scratch dirs for the whole run.
-        for fn in (paths.state_dir, paths.config_dir, paths.sessions_dir, paths.cache_dir):
+        for fn in (
+            paths.state_dir,
+            paths.config_dir,
+            paths.sessions_dir,
+            paths.cache_dir,
+            paths.github_cache_dir,
+        ):
             with self.subTest(fn.__name__):
                 self.assertFalse(fn().startswith(os.path.join(HOME, ".")), fn())
+
+    def test_the_github_cache_dir_lives_under_the_cache_dir(self):
+        self.assertEqual(paths.github_cache_dir({}), os.path.join(paths.cache_dir({}), "github"))
+        env = {"KORAPY_CACHE": "/o/cache"}
+        self.assertEqual(paths.github_cache_dir(env), "/o/cache/github")
+        self.assertEqual(
+            paths.github_cache_dir({"KORAPY_CACHE": "/o/../o/cache"}), "/o/cache/github"
+        )
 
 
 class RoleSessions(unittest.TestCase):

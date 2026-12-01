@@ -37,6 +37,7 @@ import sys
 from korapy import forge as forge_iface
 from korapy import init, merge, settings, syncli
 from korapy import tracker as iface
+from korapy.github import readcache
 
 OK, NOTHING, RACE, UNREACHABLE, USAGE = 0, 1, 2, 3, 4
 
@@ -70,6 +71,7 @@ def setup_root(
     pools=(),
     board_owner=None,
     board_title=None,
+    cache=None,
 ) -> int:
     """Ensure labels, boards and their mapping on every named repo entry.
 
@@ -118,6 +120,7 @@ def setup_root(
             pools=pools,
             board_owner=board_owner,
             board_title=board_title,
+            cache=cache,
         )
         made += outcome[0]
         failed += outcome[1]
@@ -149,6 +152,7 @@ def _setup_entry(
     pools,
     board_owner,
     board_title,
+    cache=None,
 ):
     """One entry's labels, board, mapping and populate. Returns ``(made, failed, refused, usage)``."""
     try:
@@ -156,7 +160,9 @@ def _setup_entry(
     except ValueError as problem:
         _err(f"[[repo]] {resolved.name}: {problem}", err)
         return (0, 0, 0, 1)
-    made, failed, refused, usage = _setup_labels(resolved, repo_tracker, out, err, plan=plan)
+    made, failed, refused, usage = _setup_labels(
+        resolved, repo_tracker, out, err, plan=plan, cache=cache
+    )
     if failed or usage:
         return (made, failed, refused, usage)
     if resolved.variant == "board" or board:
@@ -191,7 +197,7 @@ def _setup_entry(
     )
 
 
-def _setup_labels(resolved, repo_tracker, out, err, *, plan):
+def _setup_labels(resolved, repo_tracker, out, err, *, plan, cache=None):
     """One entry's label half: ensure, or list what is missing under ``--plan``.
 
     The hold entry is ensured under the entry's resolved
@@ -212,6 +218,8 @@ def _setup_labels(resolved, repo_tracker, out, err, *, plan):
     except iface.TrackerError as problem:
         _err(f"{repo}: {problem}", err)
         return (0, 1, 0, 0)
+    if cache is not None:
+        cache.invalidate_repo_labels(repo)
     out.write(iface.render_ensure(repo, report))
     return (len(report.created), 0, len(report.refused), 0)
 
@@ -434,24 +442,97 @@ def _iso(epoch) -> str:
     return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def pr_state(repo, number, *, forge, out, err, json_mode=False) -> int:
-    """One pull request's state: 0 with the state, 1 when it is missing.
+#: The pull request fields a cache entry carries: the full ``--json``
+#: document, so a hit prints byte-identical output to a live read.
+_PR_FIELDS = (
+    "repo",
+    "number",
+    "state",
+    "base_ref",
+    "base_sha",
+    "head_ref",
+    "head_sha",
+    "author",
+    "from_fork",
+    "labels",
+    "checks_state",
+    "merge_sha",
+    "checks_pending",
+    "body",
+)
 
-    A missing PR is exit 1, never 3: the provider answered. Anything else
-    unusable is 3, a bad repo spelling is 4. Costs one REST read.
+
+def _pr_to_payload(pr) -> dict:
+    """One pull request as a JSON-ready cache payload."""
+    data = {name: getattr(pr, name) for name in _PR_FIELDS}
+    data["labels"] = list(data["labels"])
+    return data
+
+
+def _pr_from_payload(repo, number, payload):
+    """A cached payload back as a pull request, or None (read live).
+
+    Anything short of the full shape is a miss, never a guess: the
+    caller then reads live and overwrites the entry.
     """
-    from korapy import trackers
-
-    if not _repo_ok(repo, "pr-state", err):
-        return USAGE
+    if not isinstance(payload, dict):
+        return None
+    if not set(_PR_FIELDS) <= set(payload):
+        return None
     try:
-        pr = forge.pull_request(repo, number)
-    except forge_iface.ForgeError as exc:
-        if trackers.github_forge.is_not_found(exc):
-            _err(f"pr-state: no such PR: {repo}#{number}", err)
-            return NOTHING
-        _err(f"pr-state: forge unreachable: {exc}", err)
-        return UNREACHABLE
+        labels = payload["labels"]
+        merge_sha = payload["merge_sha"]
+        checks_pending = payload["checks_pending"]
+        body = payload["body"]
+        if (
+            isinstance(payload["number"], bool)
+            or payload["number"] != number
+            or payload["repo"] != repo
+        ):
+            return None
+        if not isinstance(labels, list) or any(not isinstance(name, str) for name in labels):
+            return None
+        if merge_sha is not None and not isinstance(merge_sha, str):
+            return None
+        if isinstance(checks_pending, bool) or not isinstance(checks_pending, int):
+            return None
+        if not isinstance(body, str):
+            return None
+        if not all(
+            isinstance(payload[name], str) for name in ("base_sha", "head_sha", "checks_state")
+        ):
+            return None
+        pr = forge_iface.PullRequest(
+            repo=payload["repo"],
+            number=payload["number"],
+            state=payload["state"],
+            base_ref=payload["base_ref"],
+            base_sha=payload["base_sha"],
+            head_ref=payload["head_ref"],
+            head_sha=payload["head_sha"],
+            author=payload["author"],
+            from_fork=payload["from_fork"],
+            labels=tuple(labels),
+            checks_state=payload["checks_state"],
+            merge_sha=merge_sha,
+            checks_pending=checks_pending,
+            body=body,
+        )
+    except (KeyError, TypeError):
+        return None
+    if (
+        not isinstance(pr.repo, str)
+        or pr.state not in (forge_iface.OPEN, forge_iface.MERGED, forge_iface.CLOSED)
+        or not isinstance(pr.from_fork, bool)
+    ):
+        return None
+    if not all(isinstance(getattr(pr, name), str) for name in ("base_ref", "head_ref", "author")):
+        return None
+    return pr
+
+
+def _render_pr(pr, out, *, json_mode) -> None:
+    """One pull request as the verb prints it: state, or the full document."""
     if json_mode:
         out.write(
             json.dumps(
@@ -475,10 +556,65 @@ def pr_state(repo, number, *, forge, out, err, json_mode=False) -> int:
         )
     else:
         out.write(f"{pr.state}\n")
+
+
+def _production_cache():
+    """The host-shared read cache for the verbs.
+
+    Built on the one ``paths`` resolver with the hashed ``gh`` token as
+    the login memo's tenant key. A cache fault never fails the verb:
+    entries fail open while the verbs below fail closed.
+    """
+    from korapy import paths
+
+    return readcache.ReadCache(
+        paths.github_cache_dir(), token_hash=readcache.production_token_hash()
+    )
+
+
+def pr_state(repo, number, *, forge, out, err, json_mode=False, cache=None) -> int:
+    """One pull request's state: 0 with the state, 1 when it is missing.
+
+    A missing PR is exit 1, never 3: the provider answered. Anything else
+    unusable is 3, a bad repo spelling is 4. Costs one REST read, or
+    nothing on a cache hit within the PR TTL.
+    """
+    from korapy import trackers
+
+    if not _repo_ok(repo, "pr-state", err):
+        return USAGE
+    if cache is not None:
+        try:
+            login = cache.cached_login(forge.current_user)
+        except (forge_iface.ForgeError, ValueError) as exc:
+            _err(f"pr-state: forge unreachable: {exc}", err)
+            return UNREACHABLE
+        pr = _pr_from_payload(repo, number, cache.get_pr(login, repo, number))
+        if pr is None:
+            try:
+                pr = forge.pull_request(repo, number)
+            except forge_iface.ForgeError as exc:
+                if trackers.github_forge.is_not_found(exc):
+                    _err(f"pr-state: no such PR: {repo}#{number}", err)
+                    return NOTHING
+                _err(f"pr-state: forge unreachable: {exc}", err)
+                return UNREACHABLE
+            cache.put_pr(login, repo, number, _pr_to_payload(pr))
+        _render_pr(pr, out, json_mode=json_mode)
+        return OK
+    try:
+        pr = forge.pull_request(repo, number)
+    except forge_iface.ForgeError as exc:
+        if trackers.github_forge.is_not_found(exc):
+            _err(f"pr-state: no such PR: {repo}#{number}", err)
+            return NOTHING
+        _err(f"pr-state: forge unreachable: {exc}", err)
+        return UNREACHABLE
+    _render_pr(pr, out, json_mode=json_mode)
     return OK
 
 
-def pr_merge(repo, number, *, head, method, forge, locker, out, err) -> int:
+def pr_merge(repo, number, *, head, method, forge, locker, out, err, cache=None) -> int:
     """Merge one pull request pinned to ``head`` under the merger lock.
 
     ``locker`` is a required seam (no default to a real lock): production
@@ -527,22 +663,37 @@ def pr_merge(repo, number, *, head, method, forge, locker, out, err) -> int:
         _err(f"pr-merge: {exc}", err)
         return USAGE
     out.write(f"merged {sha}\n")
+    if cache is not None:
+        cache.invalidate_pr(repo, number)
     return OK
 
 
-def issue_labels(repo, number, *, add=None, remove=None, tracker, out, err) -> int:
+def issue_labels(
+    repo, number, *, add=None, remove=None, tracker, out, err, cache=None, current_user=None
+) -> int:
     """One item's labels: list them, or add or remove one loop-owned label.
 
     With neither flag the verb lists one label per line. 0 done; 1 the
     tracker rejected or refused; 3 unreachable; 4 a bad repo, both flags
     at once, or a label outside the loop-owned set. Costs one REST read
-    for a listing, one write for an add or remove.
+    for a listing (or nothing on a cache hit within the labels TTL), one
+    write for an add or remove, plus invalidation with no call.
     """
     if not _repo_ok(repo, "issue-labels", err):
         return USAGE
     if add is not None and remove is not None:
         _err("issue-labels: pass --add or --remove, not both", err)
         return USAGE
+    if add is None and remove is None and cache is not None and current_user is not None:
+        return _issue_labels_cached(
+            repo,
+            number,
+            tracker=tracker,
+            cache=cache,
+            current_user=current_user,
+            out=out,
+            err=err,
+        )
     if add is None and remove is None:
         try:
             found = tracker.item(repo, number)
@@ -570,6 +721,36 @@ def issue_labels(repo, number, *, add=None, remove=None, tracker, out, err) -> i
         _err(f"issue-labels: tracker unreachable: {exc}", err)
         return UNREACHABLE
     out.write(f"{action} {label} {glue} {repo}#{number}\n")
+    if cache is not None:
+        cache.invalidate_labels(repo, number)
+    return OK
+
+
+def _issue_labels_cached(repo, number, *, tracker, cache, current_user, out, err) -> int:
+    """One item's labels from the cache, falling back to a live read.
+
+    A hit lists with no call; a miss lists live and stores the names.
+    Comments are never cached, so the comment verb invalidates nothing.
+    """
+    try:
+        login = cache.cached_login(current_user)
+    except (forge_iface.ForgeError, ValueError) as exc:
+        _err(f"issue-labels: forge unreachable: {exc}", err)
+        return UNREACHABLE
+    names = cache.get_labels(login, repo, number)
+    if names is None:
+        try:
+            found = tracker.item(repo, number)
+        except iface.TrackerRejected as exc:
+            _err(f"issue-labels: {exc}", err)
+            return NOTHING
+        except iface.TrackerError as exc:
+            _err(f"issue-labels: tracker unreachable: {exc}", err)
+            return UNREACHABLE
+        names = list(found.labels)
+        cache.put_labels(login, repo, number, names)
+    for name in names:
+        out.write(f"{name}\n")
     return OK
 
 
@@ -628,18 +809,35 @@ def comment(repo, number, *, body=None, body_file=None, expect=None, tracker, ou
     return OK
 
 
-def rate_limit(*, reader, out, err, json_mode=False) -> int:
+def rate_limit(*, reader, out, err, json_mode=False, cache=None, current_user=None) -> int:
     """The remaining quota and reset per resource: 0 with the reading.
 
     A resource the provider does not name reads as unknown, never a
     guess. Any failure is 3, never 1: the reading has no refusal. Costs
-    one REST read.
+    one REST read, or nothing on a cache hit within the rate-limit TTL.
+    The retry path's own budget read stays live, never cached: a reset
+    decision on a stale reading would wait wrong.
     """
-    try:
-        limits = reader()
-    except Exception as exc:
-        _err(f"rate-limit: tracker unreachable: {exc}", err)
-        return UNREACHABLE
+    limits = None
+    login = None
+    if cache is not None and current_user is not None:
+        try:
+            login = cache.cached_login(current_user)
+        except forge_iface.ForgeError as exc:
+            _err(f"rate-limit: forge unreachable: {exc}", err)
+            return UNREACHABLE
+        except ValueError as exc:
+            _err(f"rate-limit: unusable login: {exc}", err)
+            return USAGE
+        limits = cache.get_rate_limit(login)
+    if limits is None:
+        try:
+            limits = reader()
+        except Exception as exc:
+            _err(f"rate-limit: tracker unreachable: {exc}", err)
+            return UNREACHABLE
+        if login is not None and cache is not None:
+            cache.put_rate_limit(login, limits)
     if json_mode:
         out.write(json.dumps(limits, sort_keys=True) + "\n")
         return OK
@@ -679,6 +877,7 @@ def cmd_setup(args: argparse.Namespace) -> int:
         pools=args.pool or (),
         board_owner=args.board_owner,
         board_title=args.board_title,
+        cache=_production_cache(),
     )
 
 
@@ -800,6 +999,7 @@ def cmd_pr_state(args: argparse.Namespace) -> int:
         out=sys.stdout,
         err=sys.stderr,
         json_mode=args.json,
+        cache=_production_cache(),
     )
 
 
@@ -815,6 +1015,7 @@ def cmd_pr_merge(args: argparse.Namespace) -> int:
         locker=merge.locked,
         out=sys.stdout,
         err=sys.stderr,
+        cache=_production_cache(),
     )
 
 
@@ -829,6 +1030,8 @@ def cmd_issue_labels(args: argparse.Namespace) -> int:
         tracker=trackers.production_tracker(),
         out=sys.stdout,
         err=sys.stderr,
+        cache=_production_cache(),
+        current_user=trackers.production_forge().current_user,
     )
 
 
@@ -855,4 +1058,6 @@ def cmd_rate_limit(args: argparse.Namespace) -> int:
         out=sys.stdout,
         err=sys.stderr,
         json_mode=args.json,
+        cache=_production_cache(),
+        current_user=trackers.production_forge().current_user,
     )
