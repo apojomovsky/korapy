@@ -10,7 +10,13 @@
 // of passing for current. A poll never steals focus: while focus sits
 // inside the view the refresh waits for it to leave.
 
-import { AGENT_STATUSES, QUIET_AFTER_S, STAGES, STUCK_AFTER_S } from "./words.js";
+import {
+  AGENT_STATUSES,
+  PROJECT_MODES,
+  QUIET_AFTER_S,
+  STAGES,
+  STUCK_AFTER_S,
+} from "./words.js";
 import {
   ACTIVITY_CAP,
   ACTIVITY_LIMIT_MAX,
@@ -311,6 +317,19 @@ function ticketsOf(doc) {
 
 function agentsOf(doc) {
   return sectionList(doc, "agents").filter((row) => row && typeof row === "object");
+}
+
+function projectsOf(doc) {
+  if (!doc || typeof doc !== "object") {
+    return new Map();
+  }
+  const modes = new Map();
+  for (const row of sectionList(doc, "projects")) {
+    if (row && typeof row === "object" && typeof row.name === "string") {
+      modes.set(row.name, typeof row.mode === "string" ? row.mode : null);
+    }
+  }
+  return modes;
 }
 
 function holdsOf(doc) {
@@ -622,7 +641,7 @@ function syncStageToggles(root) {
   }
 }
 
-function projectLane(doc, rowsByKey, held, project, rows, nowS, selected) {
+function projectLane(doc, rowsByKey, held, project, rows, nowS, selected, mode) {
   const lane = document.createElement("section");
   lane.className = "project";
   lane.setAttribute("aria-label", project || "No project");
@@ -631,9 +650,9 @@ function projectLane(doc, rowsByKey, held, project, rows, nowS, selected) {
   head.appendChild(textEl("h2", project || "No project"));
   const open = rows.filter((row) => row.stage !== "merged").length;
   const merged = rows.filter((row) => row.stage === "merged").length;
-  head.appendChild(
-    textEl("span", open + " open" + (merged > 0 ? ", " + merged + " merged today" : "")),
-  );
+  const counts = open + " open" + (merged > 0 ? ", " + merged + " merged today" : "");
+  const word = typeof mode === "string" && mode !== "" ? PROJECT_MODES[mode] || mode : null;
+  head.appendChild(textEl("span", word === null ? counts : word + ", " + counts));
   lane.appendChild(head);
   const board = document.createElement("div");
   board.className = "board";
@@ -1168,6 +1187,7 @@ function renderTickets(holder, doc, route, nowS) {
   const rows = ticketsOf(doc);
   const rowsByKey = new Map(rows.map((row) => [row.repo + "#" + row.number, row]));
   const held = holdsOf(doc);
+  const modes = projectsOf(doc);
   const layout = document.createElement("div");
   layout.className = "layout";
   const stack = document.createElement("div");
@@ -1197,6 +1217,7 @@ function renderTickets(holder, doc, route, nowS) {
         rows.filter((row) => (row.project || null) === name),
         nowS,
         selected,
+        name === null ? null : modes.get(name) || null,
       ),
     );
   }

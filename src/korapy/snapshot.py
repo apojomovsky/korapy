@@ -45,7 +45,9 @@ OK, UNREACHABLE, USAGE = 0, 3, 4
 #: Version 7 adds the `held_attention` rows to `attention`: the open
 #: held tickets carrying priority `high` and the tickets idle past
 #: `board.hold_max_age_s`, from the store's labels.
-SCHEMA_VERSION = 7
+#: Version 8 adds the `projects` section: per-project tracker mode
+#: for the Tickets swim lanes.
+SCHEMA_VERSION = 8
 
 #: Sections whose `{"error"}` body marks the server degraded.
 #: The one owner of the section names; `serve` reads through this.
@@ -57,6 +59,7 @@ ERROR_SECTIONS = (
     "disk",
     "drive",
     "tickets",
+    "projects",
     "needs_you",
 )
 
@@ -456,6 +459,7 @@ def build(
     github_pacing=0.0,
     holds_view=None,
     needsyou_view=None,
+    projects_view=None,
 ):
     """The snapshot document from plain data (pure, except disk paths).
 
@@ -498,8 +502,11 @@ def build(
     is the collected needs-you inputs (`needsyou.gather`), or the
     exception collecting them raised; None reads no decisions, never
     an error, since decisions only exist after a sync writes them.
-    Sections fail independently: a broken one reads `{"error": ...}`
-    while the rest still print.
+    `projects_view` is the list `collect_kwargs` builds from
+    `projects.project_modes`, or the exception collecting it raised;
+    None reads the section as not collected. Sections fail
+    independently: a broken one reads `{"error": ...}` while the rest
+    still print.
     """
     from korapy import dashboard
     from korapy.github import budget as github_budget
@@ -568,6 +575,14 @@ def build(
         tickets = tickets_view
     else:
         tickets = _section_error(ValueError(f"tickets section is {type(tickets_view).__name__}"))
+    if projects_view is None:
+        projects = _section_error(ValueError("projects section not collected"))
+    elif isinstance(projects_view, Exception):
+        projects = _section_error(projects_view)
+    elif isinstance(projects_view, list):
+        projects = projects_view
+    else:
+        projects = _section_error(ValueError(f"projects section is {type(projects_view).__name__}"))
     try:
         held = dashboard.held_attention(holds_view, now=now)
     except Exception:  # noqa: BLE001 - the panel never breaks the document
@@ -617,6 +632,7 @@ def build(
         "disk": disk,
         "drive": drive,
         "tickets": tickets,
+        "projects": projects,
         "needs_you": needs_you,
         "attention": attention,
         "plan": plan,
@@ -1119,6 +1135,13 @@ def collect_kwargs() -> dict:
     except Exception as exc:  # noqa: BLE001 - one broken reader must not break the rest
         tickets_view = exc
     try:
+        projects_view = [
+            {"name": name, "mode": mode}
+            for name, mode in sorted(projects.project_modes(projects.load_all()).items())
+        ]
+    except Exception as exc:  # noqa: BLE001 - without names the lanes show counts only
+        projects_view = exc
+    try:
         needsyou_view = needsyou.gather()
     except Exception as exc:  # noqa: BLE001 - one broken reader must not break the rest
         needsyou_view = exc
@@ -1132,6 +1155,7 @@ def collect_kwargs() -> dict:
         "drive_view": drive_view,
         "resources_view": resources_view,
         "tickets_view": tickets_view,
+        "projects_view": projects_view,
         "events_view": events_view,
         "doctor_view": doctor_view,
         "board_titles": board_titles,
@@ -1168,7 +1192,7 @@ def add_parser(sub) -> None:
     """Register `snapshot` on the top-level subparsers."""
     p = sub.add_parser(
         "snapshot",
-        help="one read-only view of the host: agents, quota, capacity, resources, disks, drive, github, tickets, needs_you, attention, plan and holds",
+        help="one read-only view of the host: agents, quota, capacity, resources, disks, drive, github, tickets, projects, needs_you, attention, plan and holds",
     )
     p.add_argument("--json", action="store_true", help="print the stable machine-readable document")
     p.set_defaults(func=cmd_snapshot)

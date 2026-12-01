@@ -111,6 +111,16 @@ class TicketsContract(TicketsLoopback):
             )
             self.assertTrue(row["last_seen"] is None or isinstance(row["last_seen"], (int, float)))
 
+    def test_snapshot_serves_project_modes_for_the_lane_heads(self):
+        server = self.start_server()
+        _, doc = self.fetch(server, "/v1/snapshot")
+        section = doc["projects"]
+        self.assertIsInstance(section, list)
+        self.assertTrue(section)
+        for row in section:
+            self.assertIsInstance(row["name"], str, row)
+            self.assertIn(row["mode"], ("labels", "board", None), row)
+
     def test_holds_carry_the_held_overlay(self):
         server = self.start_server()
         _, doc = self.fetch(server, "/v1/snapshot")
@@ -151,6 +161,11 @@ class TicketsContract(TicketsLoopback):
         )
         self.assertTrue(any(not row["board_matches"] for row in rows), "a board-drift row")
         self.assertTrue(any(row["stage"] == "merged" for row in rows), "a merged-today row")
+
+    def test_fixture_covers_both_project_modes(self):
+        doc = fixture_doc()
+        modes = {row["mode"] for row in doc["projects"]}
+        self.assertEqual(modes, {"labels", "board"})
 
 
 class TwoClickTargets(TicketsLoopback):
@@ -293,6 +308,18 @@ class TicketsWords(unittest.TestCase):
         want = {stage: seconds for stage, seconds in tickets.STUCK_AFTER_S.items()}
         self.assertEqual({stage: int(found[stage]) for stage in want}, want)
 
+    def test_project_modes_match_the_tracker_variants(self):
+        from korapy import trackers
+
+        text = next_text("words.js")
+        import re
+
+        match = re.search(r"PROJECT_MODES\s*=\s*\{(.*?)\};", text, re.S)
+        self.assertIsNotNone(match, "words.js names the project modes")
+        assert match is not None
+        found = set(re.findall(r'"([^"]+)"\s*:', match.group(1)))
+        self.assertEqual(found, set(trackers.VARIANTS))
+
 
 class TicketsSource(unittest.TestCase):
     """The tickets renderer draws from the snapshot, in text nodes."""
@@ -338,6 +365,12 @@ class TicketsSource(unittest.TestCase):
     def test_unmapped_rows_keep_a_lane(self):
         app = next_text("app.js")
         self.assertIn("[...projects, null]", app)
+
+    def test_lane_heads_show_the_project_mode(self):
+        app = next_text("app.js")
+        self.assertIn("projectsOf(doc)", app)
+        self.assertIn("PROJECT_MODES[mode]", app)
+        self.assertIn('" merged today"', app)
 
     def test_failed_timeline_retries_on_the_next_poll(self):
         app = next_text("app.js")
