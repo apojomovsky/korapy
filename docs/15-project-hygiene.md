@@ -229,7 +229,7 @@ registry entry for the ticket is done, no live unit holds it
 (the `units.live_tickets` set over every registered
 `unit_prefix`, the `diskcli.production_live` precedent), and
 the newest mtime under the leaf is older than
-`retention_days`. Ticket identity is `paths.leaf_ticket`, the
+`retention_days`. Ticket identity is `prompts.leaf_ticket`, the
 canonical identity `disk.py` apply uses for the same question:
 a `<ticket>/<role>-<gen>` leaf keys on its parent ticket, and a
 legacy leaf is its own ticket root. Leaves that do not resolve
