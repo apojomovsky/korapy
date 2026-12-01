@@ -1822,6 +1822,82 @@ class HygieneViewTest(unittest.TestCase):
             self.assertIsNone(error)
             self.assertEqual(uncovered, [])
 
+    def write_ops(self, tmp, text):
+        ops = os.path.join(tmp, "ops")
+        os.makedirs(ops, exist_ok=True)
+        with open(os.path.join(ops, "korapy.toml"), "w", encoding="utf-8") as handle:
+            handle.write(text)
+        return ops
+
+    def base_env(self, tmp):
+        cache = os.path.join(tmp, "cache")
+        state = os.path.join(tmp, "state")
+        os.makedirs(cache, exist_ok=True)
+        os.makedirs(state, exist_ok=True)
+        return cache, state, {"KORAPY_CACHE": cache, "KORAPY_STATE": state}
+
+    def test_failed_listing_reads_as_no_reading(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-hygiene-") as tmp:
+            ops = self.write_ops(tmp, '[[repo]]\nname = "acme"\nclone.path = "main"\n')
+            _cache, _state, env_map = self.base_env(tmp)
+
+            def down(args, cwd):
+                raise OSError("git is gone")
+
+            self.assertEqual(
+                doctor.load_hygiene_view(None, root=ops, env=env_map, run=down),
+                (None, None),
+            )
+
+    def test_nested_artifact_with_a_live_worktree_is_uncovered(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-hygiene-") as tmp:
+            ops = self.write_ops(tmp, '[[repo]]\nname = "acme"\nclone.path = "main"\n')
+            cache, _state, env_map = self.base_env(tmp)
+            nested = os.path.join(cache, "acme", "build-1102-slug")
+            os.makedirs(nested)
+            porcelain = "worktree /wt/acme/.worktrees/1102-slug\nbranch refs/heads/feat/1102-slug\n"
+            error, uncovered = doctor.load_hygiene_view(
+                None,
+                root=ops,
+                env=env_map,
+                run=lambda args, cwd: proc(porcelain),
+            )
+            self.assertIsNone(error)
+            self.assertEqual(uncovered, [nested])
+
+    def test_generic_main_token_does_not_hit_other_words(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-hygiene-") as tmp:
+            ops = self.write_ops(tmp, '[[repo]]\nname = "acme"\nclone.path = "main"\n')
+            cache, _state, env_map = self.base_env(tmp)
+            os.makedirs(os.path.join(cache, "domain"))
+            error, uncovered = doctor.load_hygiene_view(
+                None, root=ops, env=env_map, run=lambda args, cwd: proc()
+            )
+            self.assertIsNone(error)
+            self.assertEqual(uncovered, [])
+
+    def test_artifact_below_a_declared_root_is_covered(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-hygiene-") as tmp:
+            ops = self.write_ops(
+                tmp,
+                '[[repo]]\nname = "acme"\nclone.path = "main"\n'
+                "[hygiene.acme-builds]\n"
+                'repo = "acme"\nkind = "dir"\nbase = "cache"\n'
+                'path = "acme/builds"\nselector = "worktree"\n'
+                'owner = "worktree"\ntemplate = "build-{worktree}"\n',
+            )
+            cache, _state, env_map = self.base_env(tmp)
+            os.makedirs(os.path.join(cache, "acme", "builds", "build-1102-slug"))
+            porcelain = "worktree /wt/acme/.worktrees/1102-slug\nbranch refs/heads/feat/1102-slug\n"
+            error, uncovered = doctor.load_hygiene_view(
+                None,
+                root=ops,
+                env=env_map,
+                run=lambda args, cwd: proc(porcelain),
+            )
+            self.assertIsNone(error)
+            self.assertEqual(uncovered, [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -764,21 +764,28 @@ def _template_pattern(template):
     return re.compile(re.escape(head) + "(.+)" + re.escape(tail) + r"\Z")
 
 
-def _expected_names(rule, ticket_worktrees):
-    """`{entry name: [(worktree path, repo)]}` the live worktrees render to."""
+def _render(rule, token):
+    """The entry name one worktree token renders to under `rule`'s template.
+
+    The one rendering: every expected-name lookup and every main-clone
+    exclusion reads through here, so the template maps exactly one way.
+    """
     assert rule.template is not None
     head, _, tail = rule.template.partition("{worktree}")
+    return head + token + tail
+
+
+def _expected_names(rule, ticket_worktrees):
+    """`{entry name: [(worktree path, repo)]}` the live worktrees render to."""
     found: dict[str, list] = {}
     for wt_path, repo in ticket_worktrees:
-        found.setdefault(head + worktree_token(wt_path) + tail, []).append((wt_path, repo))
+        found.setdefault(_render(rule, worktree_token(wt_path)), []).append((wt_path, repo))
     return found
 
 
 def _main_names(rule, mains):
     """The entry names the main clones render to: never candidates."""
-    assert rule.template is not None
-    head, _, tail = rule.template.partition("{worktree}")
-    return {head + worktree_token(main) + tail for main in mains}
+    return {_render(rule, worktree_token(main)) for main in mains}
 
 
 def _plan_worktree(rule, idle, *, now, entries, live, ticket_worktrees, mains, notes):
@@ -1096,11 +1103,13 @@ def apply(
 
     `remove(path)` is the required destruction seam (no default): a
     caller that passes nothing fails closed instead of falling back
-    to a real deletion. Each removal re-plans from a fresh `scan`
-    first and deletes only rows safe in both runs, so a touched entry,
-    a reopened ticket or a reappeared worktree is kept with its fresh
-    reason. Containment mirrors the plan: inside a declared root,
-    never a root itself, never a symlink. Returns a `disk.ApplyResult`.
+    to a real deletion. Each removal re-plans from a fresh `scan`,
+    live set and worktree listing first and deletes only rows safe in
+    both runs, so a touched entry, a live unit or a reappeared
+    worktree is kept with its fresh reason (the registry entries are
+    the plan's snapshot, as in `disk.apply`). Containment mirrors the
+    plan: inside a declared root, never a root itself, never a
+    symlink. Returns a `disk.ApplyResult`.
     """
     grounds = tuple(roots.values())
     fresh, _ = plan(

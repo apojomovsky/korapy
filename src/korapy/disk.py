@@ -197,6 +197,11 @@ def _inside(real, roots):
     return any(real == root or real.startswith(root + os.sep) for root in roots)
 
 
+def _managed(real, managed_roots):
+    """Whether a real path sits at or below a hygiene-managed root."""
+    return any(real == root or real.startswith(root + os.sep) for root in managed_roots)
+
+
 def done_tickets(entries, now):
     """`{(repo, number)}` whose every registry entry is finished or gone.
 
@@ -240,8 +245,9 @@ def plan(
     `(repo, number)` tickets (None when the listing itself failed), and
     `gc_rows` is `[(path, proof, planned)]` carried from `gc.plan`. Paths
     that resolve outside `roots` are dropped with a note, never planned.
-    `managed` is the hygiene rule roots: a sweep subdir at or below one
-    is skipped, so one root is never reported twice (hygiene owns them).
+    `managed` is the hygiene rule roots: a session dir, gc row or sweep
+    subdir at or below one is skipped, so one root is never reported
+    twice (hygiene owns them).
     """
     real_roots = tuple(os.path.realpath(r) for r in roots)
     real_managed = tuple(os.path.realpath(m) for m in managed)
@@ -318,6 +324,8 @@ def plan(
             notes.append(f"dropped {path}: resolves outside a declared root")
             continue
         if not is_dir:
+            continue
+        if _managed(real, real_managed):
             continue
         session_names.add(name)
         parsed = paths.parse_ticket_dirname(name)
@@ -404,6 +412,8 @@ def plan(
         if os.path.islink(gc_path):
             notes.append(f"dropped {gc_path}: is a symlink")
             continue
+        if _managed(real, real_managed):
+            continue
         candidates.append(Candidate(WORKTREE, gc_path, walk(gc_path), proof, True))
 
     subdirs: list[str] = []
@@ -425,7 +435,7 @@ def plan(
                 notes.append(f"dropped {path}: resolves outside a declared root")
                 continue
             real = os.path.realpath(path)
-            if any(real == m or real.startswith(m + os.sep) for m in real_managed):
+            if _managed(real, real_managed):
                 continue
             subdirs.append(path)
     for path in subdirs:

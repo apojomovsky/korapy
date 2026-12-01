@@ -699,6 +699,28 @@ class ManagedSweepTest(DiskCase):
         self.assertFalse(any(c.path == managed for c in planned.candidates))
         self.assertTrue(any(c.path == other and c.kind == "unproven" for c in planned.candidates))
 
+    def test_a_managed_session_leaf_is_skipped(self):
+        path = os.path.join(self.sessions, "demo-7")
+        os.makedirs(path)
+        old = T0 - 20 * 24 * 3600
+        os.utime(path, (old, old))
+        entries = [finished_entry("demo", 7)]
+        bare = self.plan(entries=entries, walk=lambda p: 5)
+        self.assertTrue(any(c.path == path and c.kind == "session" for c in bare.candidates))
+        covered = self.plan(entries=entries, walk=lambda p: 5, managed=(path,))
+        self.assertFalse(any(c.path == path for c in covered.candidates))
+
+    def test_a_managed_gc_row_is_skipped(self):
+        wt = os.path.join(self.tmp.name, "wt")
+        os.makedirs(wt)
+        target = os.path.join(wt, "one")
+        os.makedirs(target)
+        rows = [(target, "landed on main", True)]
+        bare = self.plan(roots=self.roots + (wt,), walk=lambda p: 9, gc_rows=rows)
+        self.assertTrue(any(c.path == target and c.kind == "worktree" for c in bare.candidates))
+        covered = self.plan(roots=self.roots + (wt,), walk=lambda p: 9, gc_rows=rows, managed=(wt,))
+        self.assertFalse(any(c.path == target for c in covered.candidates))
+
 
 class HygieneWireTest(DiskCase):
     def test_to_disk_candidate_preserves_fields(self):

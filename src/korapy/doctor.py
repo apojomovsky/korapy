@@ -30,9 +30,9 @@ from korapy import (
     admission,
     boarddoctor,
     deps,
+    diskcli,
     drivestate,
     freeze,
-    gc,
     heavy,
     hold,
     host_ledger,
@@ -58,7 +58,6 @@ from korapy import (
     settings,
     syncli,
     units,
-    worktrees,
 )
 from korapy import board as store
 
@@ -2193,6 +2192,55 @@ def _read_pressure(reader) -> tuple[float | None, float | None]:
     return (reading.load_per_cpu, reading.mem_available_pct)
 
 
+def _token_hit(name, tokens):
+    """Whether `name` carries a worktree token on a non-alphanumeric boundary.
+
+    Substring matching alone fires on generic main-clone tokens (`main`
+    matches `domain`); the boundary keeps those quiet while ticket
+    tokens (`1102-slug` in `build-1102-slug`) still hit.
+    """
+    return any(
+        re.search(r"(?<![A-Za-z0-9])" + re.escape(token) + r"(?![A-Za-z0-9])", name)
+        for token in tokens
+    )
+
+
+def _uncovered_under(base, tokens, grounds):
+    """Token-carrying paths at the top two levels of `base`, uncovered only.
+
+    Per-ticket artifacts nest one level down (`<base>/<project>/build-<ticket>`),
+    so both the top entries and their immediate children are checked; anything
+    deeper stays out (a full walk is too heavy for a health report). Symlinked
+    dirs are not descended. Paths at or below a declared root are covered.
+    """
+    found = []
+
+    def consider(entry_name, full):
+        if not _token_hit(entry_name, tokens):
+            return
+        real = os.path.realpath(full)
+        if any(real == ground or real.startswith(ground + os.sep) for ground in grounds):
+            return
+        found.append(full)
+
+    try:
+        top = sorted(os.listdir(base))
+    except OSError:
+        return found
+    for entry_name in top:
+        full = os.path.join(base, entry_name)
+        consider(entry_name, full)
+        try:
+            if os.path.islink(full) or not os.path.isdir(full):
+                continue
+            children = sorted(os.listdir(full))
+        except OSError:
+            continue
+        for child in children:
+            consider(child, os.path.join(full, child))
+    return found
+
+
 def load_hygiene_view(settings_error, *, root=None, env=None, run=None):
     """`(error, uncovered)` for the hygiene row, or `(None, None)` with no reading.
 
@@ -2224,55 +2272,28 @@ def load_hygiene_view(settings_error, *, root=None, env=None, run=None):
         if rule.kind == "image":
             return (f"[hygiene.{name}] image rules are not planned yet", None)
     try:
-        hroots = hygiene.declared_roots(hrules, root=root, env=env)
+        resolved = settings.load(root=root, env=env)
+        wt_setting = resolved["git.worktrees"]
+    except (settings.SettingsError, KeyError):
+        wt_setting = None
+    try:
+        hroots = hygiene.declared_roots(hrules, root=root, env=env, worktrees_setting=wt_setting)
     except settings.SettingsError as err:
         return (str(err), None)
-    if run is None:
-        run = gc.git
-    tokens: set[str] = set()
-    try:
-        names = settings.repo_names(root)
-    except settings.SettingsError:
-        names = []
-    for name in names:
-        try:
-            resolved = settings.load(root=root, repo=name, env=env)
-            clone = resolved["clone.path"]
-        except (settings.SettingsError, KeyError):
-            continue
-        if not os.path.isabs(clone):
-            clone = os.path.normpath(os.path.join(root, clone))
-        tokens.add(hygiene.worktree_token(os.path.realpath(clone)))
-        try:
-            proc = run(["worktree", "list", "--porcelain"], cwd=clone)
-        except Exception:  # noqa: BLE001 - an unreachable git only narrows the tokens
-            continue
-        if proc.returncode != 0:
-            continue
-        try:
-            listed = worktrees.parse_worktree_list(proc.stdout or "")
-        except Exception:  # noqa: BLE001 - an unparsable listing only narrows the tokens
-            continue
-        for path in listed:
-            tokens.add(hygiene.worktree_token(path))
+    listing = diskcli.ticket_worktrees(root, wt_setting, run=run)
+    if listing.failed:
+        # A listing that cannot prove which worktrees are gone proves
+        # nothing: no reading beats a half-blind warning.
+        return (None, None)
+    tokens = {hygiene.worktree_token(path) for path, _repo in listing.pairs}
+    tokens.update(hygiene.worktree_token(main) for main in listing.mains)
     if not tokens:
         return (None, [])
     grounds = [os.path.realpath(value) for value in hroots.values()]
     uncovered: list[str] = []
     for base in (paths.cache_dir(env), paths.state_dir(env)):
-        try:
-            names_here = sorted(os.listdir(base))
-        except OSError:
-            continue
-        for entry_name in names_here:
-            if not any(token in entry_name for token in tokens):
-                continue
-            full = os.path.join(base, entry_name)
-            real = os.path.realpath(full)
-            if any(real == ground or real.startswith(ground + os.sep) for ground in grounds):
-                continue
-            uncovered.append(full)
-    return (None, sorted(uncovered))
+        uncovered.extend(_uncovered_under(base, tokens, grounds))
+    return (None, sorted(set(uncovered)))
 
 
 def _load_heavy_lane():
