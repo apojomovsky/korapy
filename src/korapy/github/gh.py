@@ -14,6 +14,7 @@ import signal
 import subprocess
 import threading
 import time
+from typing import cast
 
 #: Marker the pacing shim (the `gh` on agents' PATH) honors: `run` already
 #: charges the shared bucket (and sets the shared cooldown on errors)
@@ -677,17 +678,59 @@ def _note_headers_on(pacer, headers: dict, default_resource: str) -> None:
             note(default_resource, remaining, reset)
 
 
+#: The snapshot bucket each reported resource records into: "core"
+#: is the REST word. An answer naming another resource folds into the
+#: default resource's bucket, like the pacer fallback above.
+_RESOURCE_BUCKETS = {"core": "rest", "rest": "rest", "graphql": "graphql"}
+
+
+def _record_budget(headers: dict, default_resource: str) -> None:
+    """Record one answer's reported numbers in the budget cache file.
+
+    `headers` carries already-lowered names (the `-i` split lowercases,
+    and the transport path lowercases before calling). Only numbers are
+    stored (remaining, limit, reset per bucket), never tokens or headers,
+    and only for the bucket the resource maps to; an answer naming
+    another resource folds into the default resource's bucket.
+    Best-effort: a cache that cannot be written never breaks the call
+    that already answered. Transport values are not guaranteed strings,
+    so unusable values read as no reading instead of raising.
+    """
+    try:
+        remaining = float(headers["x-ratelimit-remaining"])
+        reset = float(headers["x-ratelimit-reset"])
+    except (KeyError, ValueError, TypeError):
+        return
+    try:
+        limit = int(headers["x-ratelimit-limit"])
+    except (KeyError, ValueError, TypeError):
+        limit = None
+    resource = headers.get("x-ratelimit-resource") or default_resource
+    bucket = _RESOURCE_BUCKETS.get(resource, _RESOURCE_BUCKETS.get(default_resource))
+    if bucket is not None:
+        try:
+            from korapy.github import budget as _budget
+
+            _budget.record(bucket, int(remaining), limit, reset)
+        except Exception:
+            pass
+
+
 def _note_rate_limit_headers(pacer, text: str, default_resource: str) -> str:
     """Note one answer's reported rate limit on `pacer`; return its body.
 
     Only an answer carrying both reported headers moves the pacer, and
-    only through `note_reported` (downward only). A pacer double with
-    no such method (older test fakes) simply keeps the body.
+    only through `note_reported` (downward only). The same answer is
+    recorded in the budget cache file for the snapshot's `github`
+    section: only numbers, best-effort, so a cache that cannot be
+    written never breaks the call. A pacer double with no such method
+    (older test fakes) simply keeps the body.
     """
     body, headers = split_rate_limit_headers(text or "")
     if not headers:
         return body
     _note_headers_on(pacer, headers, default_resource)
+    _record_budget(headers, default_resource)
     return body
 
 
@@ -698,14 +741,25 @@ def note_transport_headers(headers: dict, default_resource: str) -> None:
     case); `default_resource` is "core" for REST and "graphql" for the
     GraphQL read. Only an answer carrying both reported headers moves
     the pacer, downward only, the way the subprocess path does through
-    the `-i` text. Best-effort and never raising: a bucket that cannot
-    be written never breaks a call that already answered. The transport
-    calls this for its paced answers (success and failure alike); the
-    subprocess path notes through the `-i` text instead, so both
-    selections learn the same signal (docs/19, section 5).
+    the `-i` text. The same answer is recorded in the budget cache file
+    for the snapshot's `github` section, so a host serving only through
+    the transport still reports a reading instead of "no reading yet".
+    Best-effort and never raising: a bucket that cannot be written never
+    breaks a call that already answered. The transport calls this for
+    its paced answers (success and failure alike); the subprocess path
+    notes through the `-i` text instead, so both selections learn the
+    same signal (docs/19, section 5).
     """
     try:
-        _note_headers_on(_pacer(), headers or {}, default_resource)
+        lowered = {str(key).lower(): value for key, value in dict(headers or {}).items()}
+    except Exception:
+        return
+    try:
+        _note_headers_on(_pacer(), lowered, default_resource)
+    except Exception:
+        pass
+    try:
+        _record_budget(lowered, default_resource)
     except Exception:
         pass
 
@@ -791,6 +845,15 @@ def graphql(
         throttled = is_rate_limited(str(err))
         if throttled:
             active_pacer.cooldown(retry_after_s(str(err)))
+        elif is_rate_limited(err.output):
+            # The errors body rides on a failed run: `gh api graphql`
+            # exits non-zero on any GraphQL `errors` entry, so the
+            # rate-limit answer lives in the output, not the message.
+            # Normalize it so the reset-wait retry sees every form.
+            text = err.output or ""
+            active_pacer.cooldown(retry_after_s(text))
+            err = GhError("unavailable", text, output=text)
+            throttled = True
         _log_call(
             args,
             caller=caller,
@@ -799,7 +862,7 @@ def graphql(
             duration_s=time.monotonic() - start,
             throttled=throttled,
         )
-        raise
+        raise err
     except Exception:
         # A corrupt body still spent the call, so it still logs.
         _log_call(
@@ -1008,6 +1071,55 @@ def paced_run_with_reset_wait(
         now=time.time if now is None else now,
         sleep=time.sleep if sleep is None else sleep,
         stop=stop,
+    )
+
+
+def graphql_with_reset_wait(
+    query: str,
+    run=None,
+    pacer=None,
+    budget_s: float | None = None,
+    now=None,
+    sleep=None,
+    stop=None,
+    **variables,
+) -> dict:
+    """`graphql` under the reset-wait retry (docs/19, section 1).
+
+    Every retried call runs the full `graphql`, so its pacer nap
+    counts against the same wall-clock bound the retry measures. This
+    is the runner the forge merge gate and the board adapters are wired
+    with, so an in-process caller waits the way a script would.
+    `budget_s` defaults to the bound resolved once per process;
+    tests inject a fake clock, sleep, and stop. Like
+    `paced_run_with_reset_wait`, the guessed cooldown never lands
+    while a retry manages the call: the reported reset is the
+    authority, while the bucket still charges and still learns
+    reported counts.
+    """
+    from korapy.github.retry import run_with_reset_wait
+
+    inner_pacer = _ResetWaitPacer(_pacer() if pacer is None else pacer)
+    raw = globals()["run"] if run is None else run
+    args = graphql_args(query, variables)
+
+    def attempt(call_args):
+        if list(call_args) == ["api", "rate_limit"]:
+            return paced_run(list(call_args), run=raw, pacer=inner_pacer)
+        return graphql(query, run=raw, pacer=inner_pacer, **variables)
+
+    # The reset read answers `str` for the helper; the GraphQL attempt
+    # answers the `data` dict, which is what the caller gets back.
+    return cast(
+        dict,
+        run_with_reset_wait(
+            attempt,
+            args,
+            budget_s=_default_budget_s() if budget_s is None else budget_s,
+            now=time.time if now is None else now,
+            sleep=time.sleep if sleep is None else sleep,
+            stop=stop,
+        ),
     )
 
 

@@ -323,6 +323,11 @@ class FullDocument(unittest.TestCase):
                     "next_pass_in_s": "unknown",
                     "starts_remaining": "unknown",
                 },
+                "github": {
+                    "buckets": {"rest": None, "graphql": None},
+                    "read_at": None,
+                    "pacing": {"cooldown_remaining_s": 0.0, "limited": False},
+                },
                 "holds": {
                     "loop": {
                         "paused": "unknown",
@@ -396,6 +401,7 @@ class FullDocument(unittest.TestCase):
                 "tickets",
                 "attention",
                 "plan",
+                "github",
                 "holds",
             ],
         )
@@ -1344,6 +1350,7 @@ class CliExits(unittest.TestCase):
                 "tickets",
                 "attention",
                 "plan",
+                "github",
                 "holds",
             ],
         )
