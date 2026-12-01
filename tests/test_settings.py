@@ -416,10 +416,15 @@ def find_unread_keys(keys, root):
     """Registered keys with no reader under `root`, as a set.
 
     A key counts as read when its quoted literal appears in `src/korapy`
-    outside its `settings.register` call (a direct subscript, an alias
-    constant, a default lookup: all name the key), or when a subscript
-    f-string template covers its namespace. Comments and docstrings
-    never match: only string constants and subscript shapes are walked.
+    outside its `settings.register` call in a read position (a direct
+    subscript, a call argument, a return, a default lookup), or when an
+    alias name bound to the key (`KEY = "a.key"`) is loaded there, or
+    when a subscript f-string template covers its namespace. A bare
+    alias assignment with no load of the name does not count. Comments
+    and docstrings never match: only string constants, name loads, and
+    subscript shapes are walked. The walk is a cheap gate, not a
+    dataflow proof: a name reused for another value in the same file
+    still counts for every key it was bound to there.
     """
     wanted = set(keys)
     read = set()
@@ -431,6 +436,33 @@ def find_unread_keys(keys, root):
         def inside_register(node):
             return any(start <= node.lineno <= end for start, end in spans)
 
+        aliases: dict[str, set[str]] = {}
+        alias_values = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign) and not inside_register(node):
+                value = node.value
+                if (
+                    isinstance(value, ast.Constant)
+                    and isinstance(value.value, str)
+                    and value.value in wanted
+                    and not inside_register(value)
+                ):
+                    targets = [t.id for t in node.targets if isinstance(t, ast.Name)]
+                    if targets:
+                        for target in targets:
+                            aliases.setdefault(target, set()).add(value.value)
+                        alias_values.add((value.lineno, value.col_offset))
+            elif isinstance(node, ast.AnnAssign) and not inside_register(node):
+                value = node.value
+                if (
+                    isinstance(value, ast.Constant)
+                    and isinstance(value.value, str)
+                    and value.value in wanted
+                    and not inside_register(value)
+                ):
+                    if isinstance(node.target, ast.Name):
+                        aliases.setdefault(node.target.id, set()).add(value.value)
+                        alias_values.add((value.lineno, value.col_offset))
         for node in ast.walk(tree):
             if (
                 isinstance(node, ast.Constant)
@@ -438,7 +470,15 @@ def find_unread_keys(keys, root):
                 and node.value in wanted
                 and not inside_register(node)
             ):
-                read.add(node.value)
+                if (node.lineno, node.col_offset) not in alias_values:
+                    read.add(node.value)
+            elif (
+                isinstance(node, ast.Name)
+                and isinstance(node.ctx, ast.Load)
+                and not inside_register(node)
+                and node.id in aliases
+            ):
+                read.update(aliases[node.id])
         templates.update(_subscript_templates(tree))
     for key in wanted - read:
         for template in templates:
@@ -474,6 +514,7 @@ class SettingReaders(unittest.TestCase):
         settings._load_providers()
         unread = find_unread_keys(set(settings.REGISTRY), SRC_ROOT)
         self.assertEqual(unread - set(self.ALLOWLIST), set())
+        self.assertEqual(set(self.ALLOWLIST) - unread, set())
 
     def test_a_new_unread_key_lands_in_the_failing_set(self):
         # End to end, against the real registry and tree: registering one
@@ -537,6 +578,13 @@ class SettingReaderWalk(unittest.TestCase):
             "b.py": 'A_KEY = "a.key"\nvalue = resolved[A_KEY]\n',
         }
         self.assertEqual(self.find(files, ["a.key"]), set())
+
+    def test_a_dead_alias_constant_does_not_count(self):
+        files = {
+            "a.py": 'settings.register("a.key", str, "", "help")\n',
+            "b.py": 'A_KEY = "a.key"\n',
+        }
+        self.assertEqual(self.find(files, ["a.key"]), {"a.key"})
 
     def test_a_dynamic_namespace_read_covers_its_keys(self):
         files = {
