@@ -1711,6 +1711,15 @@ class CommandWordsTest(unittest.TestCase):
         self.assertEqual(ghshim._command_words(["pr", "--help", "merge"]), ["pr", "merge"])
         self.assertEqual(ghshim._command_words(["pr", "-h", "merge"]), ["pr", "merge"])
 
+    def test_version_drops_alone_like_help(self):
+        self.assertEqual(ghshim._command_words(["--version", "pr", "merge"]), ["pr", "merge"])
+        self.assertEqual(ghshim._command_words(["-V", "pr", "merge"]), ["pr", "merge"])
+        self.assertEqual(ghshim._command_words(["--version"]), [])
+        for role in ("worker", "triage", "research", "reviewer"):
+            with self.subTest(role=role):
+                self.assertIsNotNone(ghshim.refusal_for(["--version", "pr", "merge"], role))
+                self.assertIsNone(ghshim.refusal_for(["--version"], role))
+
     def test_unknown_flag_consumes_its_neighbour_like_gh(self):
         self.assertEqual(ghshim._command_words(["pr", "--bogus", "merge"]), ["pr"])
         self.assertEqual(ghshim._command_words(["--version"]), [])

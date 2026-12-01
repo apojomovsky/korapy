@@ -140,7 +140,10 @@ _READ_GROUPS = frozenset({"issue", "pr", "run", "release", "repo", "search", "st
 #: (`group`, `subcommand`) API reads every agent role may run. The list is
 #: closed on purpose: the loop drives every other read through korapy
 #: verbs, which are exempt by parentage, so nothing here needs a
-#: create, edit, close, checkout, clone or download shape. Search stays to
+#: create, edit, close, checkout, clone or download shape. `codespace`
+#: list/view stay unnamed on purpose too: a remote dev-machine listing
+#: is inventory no agent flow needs, so it refuses like any other
+#: unnamed shape. Search stays to
 #: the issue/pr/repo triplets; code and commit search across the account
 #: is not allowlisted. Local reads live with the costing split
 #: (`_is_local`): `auth status` (never with a token flag) and
@@ -209,7 +212,10 @@ _LOCAL_FIRST = {"completion", "help", "--help", "-h", "--version", "-V"}
 #: these booleans drop alone; anything unknown drops its neighbour exactly
 #: like `gh` does, so the command words below are the ones `gh` dispatches.
 #: Help for a refused verb is refused too: it points at the korapy verb.
-_HELP_FLAGS = frozenset({"-h", "--help"})
+#: `--version`/`-V` drop alone the same way, so `gh --version pr merge`
+#: reads as `pr merge` (refused, like its help shape) instead of bare
+#: `merge`; a bare `gh --version` still reads as help text and passes.
+_HELP_FLAGS = frozenset({"-h", "--help", "--version", "-V"})
 
 
 def _command_words(argv):
