@@ -1,0 +1,38 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+# Nothing here may reach past the release: the only write is the
+# release job's own `contents: write` below. No package index, no
+# third-party action, no secret beyond the built-in token: a maintainer
+# pushes the tag, and this workflow only builds, checks and publishes
+# the artifacts for that tag.
+permissions: {}
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+      - name: Build the wheel and the sdist
+        run: make dist
+      - name: The tag matches the package version
+        run: |
+          version="$(uv run --locked python -c 'from korapy.version import package_version; print(package_version())')"
+          test "v$version" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME is not the package version v$version"; exit 1; }
+      - name: Write the release notes from the changelog
+        run: uv run --script scripts/release.py --notes "${GITHUB_REF_NAME#v}" > notes.md
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          pre=""
+          case "$GITHUB_REF_NAME" in v0*) pre="--prerelease";; esac
+          # shellcheck disable=SC2086
+          gh release create "$GITHUB_REF_NAME" dist/korapy-*.whl dist/korapy-*.tar.gz dist/SHA256SUMS --title "$GITHUB_REF_NAME" --notes-file notes.md $pre
