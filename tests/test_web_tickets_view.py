@@ -157,11 +157,12 @@ class TwoClickTargets(TicketsLoopback):
 
     The needs-you links are server-built, so this pins their targets
     against the tickets section: every stuck link names a row the
-    detail can open, and every such row names a cause the answer can
-    link (a blocking ticket, a limit wait, an agent on the ticket, or
-    board drift). The detail's own cause links (`#/t/`, `#/limits`,
-    `#/a/`) are pinned by source below; the answer text is drawn from
-    the row, so no second link resolver exists to drift.
+    detail can open, and every such row names a cause the answer links
+    (a blocking ticket, a limit wait, an agent on the ticket, or board
+    drift, which links the tickets view where the evidence sits). The
+    detail's own cause links (`#/t/`, `#/limits`, `#/a/`, `#/tickets`
+    for drift) are pinned by source below; the answer text is drawn
+    from the row, so no second link resolver exists to drift.
     """
 
     def test_ticket_links_name_rows_with_a_linkable_cause(self):
@@ -269,6 +270,12 @@ class TicketsSource(unittest.TestCase):
         self.assertIn('"#/limits"', app)
         self.assertIn('"#/t/"', app)
         self.assertIn('"#/a/"', app)
+        self.assertIn('"#/tickets"', app)
+
+    def test_board_drift_sentence_links_the_evidence(self):
+        app = next_text("app.js")
+        self.assertIn("Board says ", app)
+        self.assertIn("See the evidence.", app)
 
     def test_bare_number_route_lists_candidates_instead_of_guessing(self):
         app = next_text("app.js")
@@ -286,6 +293,15 @@ class TicketsSource(unittest.TestCase):
     def test_failed_timeline_retries_on_the_next_poll(self):
         app = next_text("app.js")
         self.assertIn('state.activity.status === "failed"', app)
+
+    def test_timeline_refetches_while_the_detail_stays_open(self):
+        app = next_text("app.js")
+        self.assertIn('state.activity.status === "ready"', app)
+
+    def test_phone_folds_survive_a_poll(self):
+        app = next_text("app.js")
+        self.assertIn("state.folded", app)
+        self.assertIn("Unfold", app)
 
     def test_focus_band_stays_hidden_without_a_focus_section(self):
         app = next_text("app.js")

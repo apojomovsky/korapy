@@ -54,6 +54,7 @@ const state = {
   needsToken: false,
   focusInside: false,
   activity: { key: null, status: "idle", entries: [] },
+  folded: new Set(),
 };
 
 function textEl(tag, text) {
@@ -504,10 +505,19 @@ function ticketCards(doc, rowsByKey, held, holder, rows, nowS, selected) {
   }
 }
 
-function stageColumn(doc, rowsByKey, held, rows, stage, nowS, selected) {
+function stageColumn(doc, rowsByKey, held, project, rows, stage, nowS, selected) {
   const column = document.createElement("div");
   column.className = "stage" + (rows.length === 0 ? " is-empty" : "");
   column.setAttribute("data-stage", stage);
+  // Folds are a phone affordance kept in module state, so a poll that
+  // rebuilds the columns never unfolds what the user folded. The set
+  // only ever fills from a visible toggle, so it stays empty (and is
+  // ignored) on desktop widths.
+  const key = (project || "") + "|" + stage;
+  const narrow =
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(max-width: 760px)").matches;
+  const folded = narrow && state.folded.has(key);
   const head = document.createElement("div");
   head.className = "stage__head";
   const name = textEl("span", STAGE_LABELS[stage] || stage);
@@ -520,15 +530,20 @@ function stageColumn(doc, rowsByKey, held, rows, stage, nowS, selected) {
   toggle.className = "btn btn--sm btn--ghost stage__toggle";
   toggle.type = "button";
   toggle.hidden = true;
-  toggle.setAttribute("aria-expanded", "true");
-  toggle.textContent = "Fold";
+  toggle.setAttribute("aria-expanded", folded ? "false" : "true");
+  toggle.textContent = folded ? "Unfold" : "Fold";
   toggle.addEventListener("click", () => {
-    const folded = toggle.getAttribute("aria-expanded") === "false";
-    toggle.setAttribute("aria-expanded", folded ? "true" : "false");
-    toggle.textContent = folded ? "Fold" : "Unfold";
+    const unfolded = toggle.getAttribute("aria-expanded") === "false";
+    if (unfolded) {
+      state.folded.delete(key);
+    } else {
+      state.folded.add(key);
+    }
+    toggle.setAttribute("aria-expanded", unfolded ? "true" : "false");
+    toggle.textContent = unfolded ? "Fold" : "Unfold";
     for (const child of [...column.children]) {
       if (child !== head) {
-        child.hidden = folded ? false : true;
+        child.hidden = unfolded ? false : true;
       }
     }
   });
@@ -540,6 +555,13 @@ function stageColumn(doc, rowsByKey, held, rows, stage, nowS, selected) {
     column.appendChild(empty);
   } else {
     ticketCards(doc, rowsByKey, held, column, rows, nowS, selected);
+  }
+  if (folded) {
+    for (const child of [...column.children]) {
+      if (child !== head) {
+        child.hidden = true;
+      }
+    }
   }
   return column;
 }
@@ -574,6 +596,7 @@ function projectLane(doc, rowsByKey, held, project, rows, nowS, selected) {
         doc,
         rowsByKey,
         held,
+        project,
         rows.filter((row) => row.stage === stage),
         stage,
         nowS,
@@ -691,7 +714,8 @@ function usualUnder(stage) {
 // The one-sentence answer to "why is it stuck", drawn from the row's
 // wait and stage. Every cause it names is a link: a blocking ticket
 // goes to that ticket, a drive wait goes to the limit, an agent on
-// the ticket goes to the agent pane.
+// the ticket goes to the agent pane, board drift goes to the tickets
+// view where the evidence sits.
 function whyAnswer(doc, rowsByKey, row, nowS) {
   const answer = document.createElement("p");
   let empty = true;
@@ -738,8 +762,9 @@ function whyAnswer(doc, rowsByKey, row, nowS) {
     sentence([
       textEl(
         "span",
-        "Board says " + (row.board_status || "nothing") + ", evidence says " + row.stage + ".",
+        "Board says " + (row.board_status || "nothing") + ", evidence says " + row.stage + ". ",
       ),
+      linkEl("See the evidence.", "#/tickets"),
     ]);
   }
   const age = ageText(nowS, row.since);
@@ -1234,8 +1259,17 @@ async function poll() {
   state.offline = false;
   state.needsToken = false;
   // A failed timeline retries on the next good poll instead of
-  // sticking on its error until the ticket changes.
+  // sticking on its error until the ticket changes, and a ready one
+  // refetches while its ticket detail stays open so the entries never
+  // freeze. Both wait for focus to leave: the render below is skipped
+  // while focus sits inside the view.
   if (state.activity.status === "failed") {
+    state.activity = { key: null, status: "idle", entries: [] };
+  }
+  if (
+    parseRoute(window.location.hash).view === "ticket" &&
+    state.activity.status === "ready"
+  ) {
     state.activity = { key: null, status: "idle", entries: [] };
   }
   renderFreshness();
