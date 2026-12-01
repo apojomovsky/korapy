@@ -74,6 +74,33 @@ RESERVED_AGENT_PREFIXES = ("drive-",)
 #: repeated here and a test pins the copies).
 DEFAULT_PULLS_MAX_CALLS = 20
 
+#: Default rows the rolling audit re-reads per repo per pass, after a
+#: clean feed step. The store enumerates oldest-verified first, so every
+#: pass heals the rows the feed skipped longest ago; a failed feed step
+#: skips the audit, so an unreachable tracker costs no extra calls. The
+#: `sync.audit_per_pass` host setting owns this budget: 0 or less
+#: disables the rolling audit.
+AUDIT_PER_PASS = 5
+
+settings.register(
+    "sync.audit_per_pass",
+    int,
+    AUDIT_PER_PASS,
+    "rolling audit rows re-read per repo per pass (default: 5; 0 or less disables the rolling audit)",
+)
+
+
+def rolling_audit_limit(root=None) -> int:
+    """One pass's rolling-audit cap: the `sync.audit_per_pass` setting.
+
+    `root` adds the ops root's project file to the host setting;
+    without one only the host setting resolves. A broken setting
+    raises `settings.SettingsError`, so callers fail the pass as a
+    configuration error instead of silently changing the budget.
+    """
+    return settings.load(root=root)["sync.audit_per_pass"]
+
+
 #: The cursor name this module keeps in the store's cursor table.
 CURSOR_NAME = "tracker"
 

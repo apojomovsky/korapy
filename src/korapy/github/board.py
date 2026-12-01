@@ -1510,10 +1510,27 @@ def _two_alias_data(query, variables, run, pacer, budget_s=None, now=None, sleep
     the retry's bound, clock and sleep through (tests inject fakes). A
     body whose data resolves nothing is returned as-is: the caller
     decides a missing board from the data, with its own message.
+
+    Every read appends one redacted line to the shared call log, the way
+    ``gh.graphql`` does: the caller tag and the query shape ride along,
+    never query text or variables.
     """
     from korapy.github.retry import run_with_reset_wait
 
     active = pacer if pacer is not None else gh._pacer()
+    args = gh.graphql_args(query, variables)
+    start = time.monotonic()
+
+    def _note(exit_code, throttled) -> None:
+        gh._log_call(
+            args,
+            caller="drive",
+            shape=None,
+            exit_code=exit_code,
+            duration_s=time.monotonic() - start,
+            throttled=throttled,
+        )
+
     wrapped = gh._ResetWaitPacer(active)
 
     def attempt(call_args):
@@ -1559,16 +1576,21 @@ def _two_alias_data(query, variables, run, pacer, budget_s=None, now=None, sleep
         )
     except gh.GhError as err:
         text = str(err) or repr(err)
+        _note(1, gh.is_rate_limited(text))
         raise iface.TrackerRateLimited(text, gh.retry_after_s(text)) from err
     except Exception as err:
+        _note(1, False)
         raise iface.TrackerError(f"board unreachable: {err}") from err
     if not isinstance(body, dict):
+        _note(1, False)
         raise iface.TrackerError(f"unusable board answer: {body!r}")
     # The attempt already decided the body's error entries; the caller
     # decides a missing board from the data, with its own message.
     data = body.get("data")
     if data is None or isinstance(data, dict):
+        _note(0, False)
         return data
+    _note(1, False)
     raise iface.TrackerError(f"unusable board answer: {body!r}")
 
 

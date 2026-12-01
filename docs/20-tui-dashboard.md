@@ -1,7 +1,6 @@
 # 20: a ratatui TUI dashboard as a sub-project
 
-Status: design, awaiting maintainer approval. No code ships with
-this doc. It designs a Rust ratatui terminal dashboard that lives
+Status: design, awaiting maintainer approval (no product code ships with this doc). It designs a Rust ratatui terminal dashboard that lives
 in this repository as a sub-project (`tui/`, its own `Cargo.toml`)
 and runs alongside the web dashboard (`12-web-dashboard.md`) as
 another read-only client of the dashboard API
@@ -176,7 +175,7 @@ exactly these routes, all GET, all read-only:
 
 | Route | When | What the TUI does with it |
 | --- | --- | --- |
-| `GET /v1/version` | once at startup, once after any schema warning | reads `{api, schema_version}` (`serve.API_VERSION` is 1 and `snapshot.SCHEMA_VERSION` is 4 in the tree) and compares with the versions it was built for |
+| `GET /v1/version` | once at startup, once after any schema warning | reads `{api, schema_version}` (`serve.API_VERSION` is 1 and `snapshot.SCHEMA_VERSION` is 6 in the tree) and compares with the versions it was built for |
 | `GET /v1/snapshot` | every poll (default 2 s, section 2.2) | the one document the header, attention band and agent list format |
 | `GET /v1/tail?repo=&number=&last=` | on peek focus or `r` while peeked | plain text into the peek pane; `last` at most the server cap (`serve.tail_max`, default 200, larger values clamp server side) |
 | `GET /v1/board?body=0&limit=1` | every poll | reads only `total` and `drift` from the reply envelope |
@@ -286,7 +285,7 @@ The never-derive rule, enforced there:
   as null or absent and render as the no-reading wording in
   section 1.1, and no field is renamed on the way to the screen.
 - The fixture is the contract test: `docs/assets/dashboard-fixture.json`
-  (schema version 4 in the tree) must deserialize into the model
+  (schema version 6 in the tree) must deserialize into the model
   with no error and no field silently dropped that a panel shows
   (section 3.2).
 
@@ -313,7 +312,7 @@ Schema change, detected two ways and handled before rendering:
 1. At startup, and again whenever a snapshot's `schema_version`
    differs from the last one seen, the TUI reads
    `GET /v1/version` and compares `api` and `schema_version`
-   against the pair it was built for (today `api` 1, schema 4,
+   against the pair it was built for (today `api` 1, schema 6,
    named as constants in `model.rs` beside the types).
 2. `api` different from the built-for major: the TUI refuses to
    render fleet data, shows this TUI was built for API 1, the
@@ -425,7 +424,7 @@ real state dir, no `gh`, no systemd). Three layers:
   `docs/assets/dashboard-fixture.json` by a path relative to the
   crate (the Docker build copies it in; a host build reads the
   repository file directly), deserialize it into `model.rs`, and
-  assert the panels' facts survive: `schema_version` 4, four
+  assert the panels' facts survive: `schema_version` 6, four
   agents with their `derived` and `idle_s` values as sent, both
   quota providers including the stale one, `attention` and
   `plan` states, and the `drive` counts. A fixture that stops
@@ -537,7 +536,7 @@ exit code) unless it says so.
 - **T1: the snapshot reader and types.** Create `tui/` (its own
   `Cargo.toml` with `Cargo.lock`, ratatui and its terminal
   backend, `serde`, `serde_json`), `tui/src/model.rs` with the
-  section 2.3 types and the built-for pair (API 1, schema 4),
+  section 2.3 types and the built-for pair (API 1, schema 6),
   and the loopback HTTP client (section 2.2) with `GET
   /v1/version`, `GET /v1/snapshot` (ETag aware) and `GET
   /v1/health`. No screen beyond a one-line as-of footer proving

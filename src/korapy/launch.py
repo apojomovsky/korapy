@@ -212,7 +212,7 @@ def target(root, repo, env=None, flags=None):
 def _leaves(tgt, number):
     """Every leaf session of the ticket, through the one session resolver."""
     try:
-        return paths.ticket_sessions(tgt.repo, number)
+        return prompts.ticket_sessions(tgt.repo, number)
     except paths.PathError as err:
         raise LaunchError(str(err)) from None
 
@@ -220,7 +220,7 @@ def _leaves(tgt, number):
 def _newest(tgt, number, role):
     """The ticket's newest session dir of `role`, or None."""
     try:
-        return paths.newest_session(tgt.repo, number, role)
+        return prompts.newest_session(tgt.repo, number, role)
     except paths.PathError as err:
         raise LaunchError(str(err)) from None
 
@@ -1206,7 +1206,7 @@ def _write_session(
     id and the run's id cannot differ.
     """
     try:
-        os.makedirs(session, exist_ok=True)
+        paths.ensure_dir(session)
         paths.atomic_write_text(os.path.join(session, "prompt.md"), prompt)
         runtimes.record(session, runtime)
         if role is not None:

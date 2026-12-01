@@ -15,6 +15,7 @@ from pathlib import Path
 
 from korapy import snapshot
 from tests.test_serve import DRIVE, ServeCase, healthy_doc
+from tests.test_web_dashboard_651 import function_body, web_text
 from tests.test_snapshot import (
     HOST,
     T0,
@@ -238,6 +239,40 @@ class SnapshotContract(ServeCase):
         self.assertIsInstance(capacity["live"], int)
         self.assertIsInstance(capacity["by_project"], dict)
         self.assertIsInstance(capacity["pending"], list)
+
+    def test_idle_share_row_reads_live_zero(self):
+        # `by_project` only holds projects with a counted ticket, so an
+        # idle project's key is absent; its share row must read live 0
+        # (as the CLI does) rather than "not reported".
+        body = function_body(web_text("views.js"), "capacityCard")
+        self.assertIn("hasOwnProperty.call(shares, item.name)", body)
+
+    def test_capacity_share_rows_shape(self):
+        doc = build_doc()
+        doc["capacity"]["shares"] = [
+            {
+                "name": "project-a",
+                "weight": 80,
+                "configured": 80.0,
+                "effective": 100.0,
+                "ceiling": 3,
+            },
+            {
+                "name": "project-b",
+                "weight": 20,
+                "configured": 20.0,
+                "effective": None,
+                "ceiling": None,
+            },
+        ]
+        capacity = self.snapshot_body(doc)["capacity"]
+        self.assertIsInstance(capacity["shares"], list)
+        for row in capacity["shares"]:
+            self.assertIsInstance(row["name"], str)
+            self.assertTrue(row["weight"] is None or isinstance(row["weight"], (int, float)))
+            for field in ("configured", "effective"):
+                self.assertTrue(row[field] is None or isinstance(row[field], (int, float)))
+            self.assertTrue(row["ceiling"] is None or isinstance(row["ceiling"], int))
 
     def test_disk_paths_shape(self):
         paths = self.snapshot_body(build_doc())["disk"]["paths"]

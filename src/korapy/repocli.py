@@ -50,17 +50,6 @@ def _counts_text(counts):
     )
 
 
-def _backup_target(store_path, now):
-    """A backup path beside the store that no backup holds yet."""
-    target = reponame.backup_path(store_path, now)
-    stem, suffix = os.path.splitext(target)
-    extra = 1
-    while os.path.exists(target):
-        extra += 1
-        target = f"{stem}-{extra}{suffix}"
-    return target
-
-
 def _remove_fresh_backup(path):
     """Remove the backup this run wrote after a refused move. Best effort.
 
@@ -263,7 +252,7 @@ def _rename_body(
         for line in blockers:
             _err(f"  {line}", err)
         return RACE
-    backup = _backup_target(store_path, now)
+    backup = reponame.fresh_backup_path(store_path, now)
     if plan:
         out.write(f"would rename {old} -> {new}: {_counts_text(before)}\n")
         out.write(f"would write backup {backup}\n")

@@ -123,7 +123,7 @@ def write_freeze(path, *, reason, until, now, owned_pause):
     }
     directory = os.path.dirname(path)
     if directory:
-        os.makedirs(directory, exist_ok=True)
+        paths.ensure_dir(directory)
     paths.atomic_write_text(path, json.dumps(payload, sort_keys=True) + "\n")
 
 

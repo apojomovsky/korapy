@@ -1,6 +1,6 @@
 # 01: onboarding a project
 
-Status: slices 1 to 3 built (inline `korapy init` with detection, `korapy.toml`, hooks, the overlay and the host registration, plus `korapy uninit`; and the split layout with `korapy init --ops`/`uninit --ops`); prompts are still design, not built. Decided 2026-10-26: `korapy.toml` at the root, `init` asks with detected defaults (`--yes` and `--set` for headless), `new` scaffolds a minimal language-agnostic repository.
+Status: partly built (slices 1 to 3 ship: inline `korapy init` with detection, `korapy.toml`, hooks, the overlay and the host registration, plus `korapy uninit`, and the split layout with `korapy init --ops`/`uninit --ops`; onboarding prompts remain design). Decided 2026-10-26: `korapy.toml` at the root, `init` asks with detected defaults (`--yes` and `--set` for headless), `new` scaffolds a minimal language-agnostic repository.
 
 korapy should take a project from zero to its first agent in a few commands, whether the project is a repository that already exists or one that does not exist yet. korapy is opinionated about how agents run. It should not be opinionated about the project: its language, its branch names, its labels, its test command or its prompts.
 
