@@ -13,7 +13,7 @@ an error. No writes, no quota ledger, no network here.
 import json
 import os
 
-from korapy import dashboard, paths, runtimes
+from korapy import dashboard, prompts, runtimes
 from korapy.runtimes import tail as runtime_tail
 
 #: Lines one peek returns at most. The one owner of the bound; the
@@ -132,7 +132,7 @@ def read_peek_file(path, max_lines=MAX_LINES, max_bytes=MAX_BYTES):
 def peek_for_ticket(repo, number, role=None, last=None, root=None, env=None):
     """The peek document for one ticket's newest session of `role`.
 
-    The session resolves through `paths.newest_session`, the one
+    The session resolves through `prompts.newest_session`, the one
     session-layout resolver, and its activity file through the
     recorded runtime's adapter, the one activity resolver. Any miss
     along that chain (a bad ticket name, no session, no activity yet,
@@ -140,7 +140,7 @@ def peek_for_ticket(repo, number, role=None, last=None, root=None, env=None):
     the pane states the miss instead of guessing.
     """
     try:
-        session = paths.newest_session(repo, number, role, env=env, root=root)
+        session = prompts.newest_session(repo, number, role, env=env, root=root)
     except Exception:  # noqa: BLE001 - a bad name or role record is a miss, not a crash
         return _not_available()
     if session is None:
