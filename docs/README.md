@@ -34,6 +34,7 @@
 | [`28-conflict-free-flow.md`](28-conflict-free-flow.md) | never blocked by a merge conflict: a conflict radar, a proactive integrator and file-aware scheduling |
 | [`29-coordinator-wake.md`](29-coordinator-wake.md) | korapy waking its own coordinator: the cheap periodic check, the judgment-tier triggers, the budget guards, the coordinator run, park states, the decide-alone list, the upgrade verb, status and failure modes |
 | [`30-releases.md`](30-releases.md) | releases: milestones, versioning and the release policy, the gate and cadence, priority labels, milestone-first ordering, and the first release |
+| [`31-trusted-outside-contributors.md`](31-trusted-outside-contributors.md) | trusted outside contributors: a per-account trust list with levels, so their issues and pull requests join the agents' workflow with terse messages, and the tickets to build it |
 | [`architecture-review.md`](architecture-review.md) | the architecture review: 39 ranked findings across reliability, performance, security, operability, maintainability, tests and product, what must not change, a roadmap in waves, and the decisions it needs |
 | [`guide.md`](guide.md) | the operator's guide: running korapy on one host and driving a fleet with it |
 | [`adr/`](adr/) | decision records |
