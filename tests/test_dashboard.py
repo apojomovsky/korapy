@@ -634,7 +634,7 @@ class PlanBand(unittest.TestCase):
             self.assertEqual(got["state"], "error", repr(bad))
 
     def test_bool_or_non_int_starts_remaining_reads_error(self):
-        for bad in (True, False, "3", 2.5, None):
+        for bad in (True, False, "3", 2.5):
             drive = {
                 "last_pass_at": T0 - 100,
                 "starts_remaining": bad,
@@ -642,6 +642,26 @@ class PlanBand(unittest.TestCase):
             }
             got = dashboard.plan_projection(drive, T0)
             self.assertEqual(got["state"], "error", repr(bad))
+
+    def test_no_cap_lists_every_wait_with_no_filler(self):
+        drive = {
+            "last_pass_at": T0 - 100,
+            "starts_remaining": None,
+            "skipped_by_reason": {"cap": 1},
+            "waits": [
+                {
+                    "ticket": "app#7",
+                    "code": "cap",
+                    "reason": "app#7: day cap reached (1 of 1 today), not started",
+                },
+            ],
+        }
+        got = dashboard.plan_projection(drive, T0)
+        self.assertEqual(got["state"], "ready")
+        self.assertIsNone(got["starts_remaining"])
+        self.assertEqual(len(got["next"]), 1)
+        self.assertEqual(got["next"][0]["ticket"], "app#7")
+        self.assertFalse(any(row["ticket"] is None for row in got["next"]))
 
     def test_wrong_shaped_counts_read_error_not_empty(self):
         drive = {
