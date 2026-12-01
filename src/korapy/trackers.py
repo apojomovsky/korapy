@@ -568,8 +568,10 @@ def _selected_run(variant, resolved, *, etags=None, carried=None, rest_budget=No
     """The tracker's `run` seam for one entry: the transport, or None.
 
     None keeps the caller default (the `gh` subprocess runner): the
-    fallback setting selects it, and every existing fake keeps
-    working. `carried` is the pass's shared transport (built with the
+    board fallback without a pass budget selects it, and every
+    existing fake keeps working. Labels mode without an HTTP
+    transport returns the paced runner bound to the threaded caller,
+    so the re-reads log apart from the loop reads. `carried` is the pass's shared transport (built with the
     pass's etags); with one, every http entry shares it, so the pass
     costs one token subprocess and one keep-alive set. Without one this
     builds one transport, shared when the caller threads it through
@@ -588,7 +590,9 @@ def _selected_run(variant, resolved, *, etags=None, carried=None, rest_budget=No
 
     if not ghtransport.http_selected(resolved):
         if rest_budget is None or variant != "board":
-            return None
+            if variant != "labels":
+                return None
+            return functools.partial(paced_run_with_reset_wait, caller=caller)
         # The raw `gh` runner counts nothing, so the pass budget would
         # never spend: count the board reader's REST (its per-item reads
         # included) against it, the way the transport path counts every

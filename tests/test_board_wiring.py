@@ -580,6 +580,42 @@ class ProductionTrackersTest(WiringCase):
         self.assertEqual(sorted(item.labels), ["priority:high", "ready"])
         self.assertEqual(seen.get("caller"), "drive")
 
+    def test_labels_runner_without_http_tags_the_threaded_caller(self):
+        from korapy.github import transport as ghtransport
+
+        seen = {}
+
+        def paced(args, **kwargs):
+            seen.update(kwargs)
+            return json.dumps(item_payload(7))
+
+        with mock.patch.object(ghtransport, "http_selected", return_value=False):
+            with mock.patch.object(trackers, "paced_run_with_reset_wait", side_effect=paced):
+                mapping, problem = trackers.production_trackers(
+                    self.root, ["app"], git=self.git, caller="profile"
+                )
+                self.assertIsNone(problem)
+                item = mapping["app"].tracker.item("acme/app", 7)
+        self.assertEqual(sorted(item.labels), ["priority:high", "ready"])
+        self.assertEqual(seen.get("caller"), "profile")
+
+    def test_labels_runner_without_http_defaults_to_the_drive_caller(self):
+        from korapy.github import transport as ghtransport
+
+        seen = {}
+
+        def paced(args, **kwargs):
+            seen.update(kwargs)
+            return json.dumps(item_payload(7))
+
+        with mock.patch.object(ghtransport, "http_selected", return_value=False):
+            with mock.patch.object(trackers, "paced_run_with_reset_wait", side_effect=paced):
+                mapping, problem = trackers.production_trackers(self.root, ["app"], git=self.git)
+                self.assertIsNone(problem)
+                item = mapping["app"].tracker.item("acme/app", 7)
+        self.assertEqual(sorted(item.labels), ["priority:high", "ready"])
+        self.assertEqual(seen.get("caller"), "drive")
+
     def test_rest_budget_stops_board_per_item_reads(self):
         """A spent pass budget stops the board poll's per-item REST reads.
 
@@ -1087,3 +1123,40 @@ class GraphqlCallerTagTest(unittest.TestCase):
             node = tracker._fetch_single("PVT_1", "example/demo", 7)
         self.assertEqual(node["id"], "PVTI-7")
         self.assertEqual(seen, ["board", "board"])
+
+    def test_graphql_default_tags_board(self):
+        from korapy.github import board as boardmod
+        from korapy.github import gh
+
+        seen = {}
+
+        def fake_graphql(query, **kwargs):
+            seen.update(kwargs)
+            return {}
+
+        reader = boardmod.BoardReader(
+            config(),
+            lambda args, **kwargs: self.fail("the GraphQL runner owns the call"),
+            pacer=FakePacer(),
+        )
+        with mock.patch.object(gh, "graphql_with_reset_wait", side_effect=fake_graphql):
+            self.assertEqual(reader._graphql("query"), {})
+        self.assertEqual(seen.get("caller"), "board")
+
+    def test_graphql_body_default_tags_board(self):
+        from korapy.github import board as boardmod
+
+        seen = {}
+
+        def fake_two_alias(query, variables, run, pacer, **kwargs):
+            seen.update(kwargs)
+            return {}
+
+        reader = boardmod.BoardReader(
+            config(),
+            lambda args, **kwargs: self.fail("the two-alias runner owns the call"),
+            pacer=FakePacer(),
+        )
+        with mock.patch.object(boardmod, "_two_alias_data", side_effect=fake_two_alias):
+            self.assertEqual(reader._graphql_body("query"), {})
+        self.assertEqual(seen.get("caller"), "board")

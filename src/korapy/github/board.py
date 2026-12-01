@@ -258,7 +258,7 @@ class BoardReader:
         """
         self._issues.seed_forks(known)
 
-    def _graphql_body(self, query, caller="drive", **variables):
+    def _graphql_body(self, query, caller="board", **variables):
         """One paced two-alias read as its tolerant ``data`` payload.
 
         The owner queries ask one login as both halves; the losing half's
@@ -272,7 +272,7 @@ class BoardReader:
         """
         return _two_alias_data(query, variables, self._run, self._pacer, caller=caller)
 
-    def _graphql(self, query, caller="drive", **variables):
+    def _graphql(self, query, caller="board", **variables):
         """One paced GraphQL call as its ``data`` payload, else ``TrackerError``.
 
         A rate limit waits out the reported reset through the
@@ -1541,7 +1541,7 @@ class _BoardForbidden(iface.TrackerError):
 
 
 def _two_alias_data(
-    query, variables, run, pacer, budget_s=None, now=None, sleep=None, stop=None, caller="drive"
+    query, variables, run, pacer, budget_s=None, now=None, sleep=None, stop=None, caller="board"
 ):
     """The ``data`` of a two-alias owner query, tolerating the losing half.
 
@@ -1718,7 +1718,7 @@ def _check_body_errors(body, pacer) -> None:
     raise iface.TrackerError(f"board unreachable: {json.dumps(errors)}")
 
 
-def _mutate(run, pacer, query, caller="drive", **variables):
+def _mutate(run, pacer, query, caller="board", **variables):
     """One paced GraphQL mutation as its ``data`` payload.
 
     The one mutation path every board write goes through, so setup and
@@ -1745,7 +1745,7 @@ def _mutate(run, pacer, query, caller="drive", **variables):
         raise iface.TrackerError(f"board unreachable: {err}") from err
 
 
-def _add_item(run, pacer, project_id, content_id, caller="drive"):
+def _add_item(run, pacer, project_id, content_id, caller="board"):
     """One issue added to the board: its item id, or ``_ItemRefused``.
 
     The one issue add every adopter shares: a temporary move conflict
@@ -1784,7 +1784,7 @@ def _add_item(run, pacer, project_id, content_id, caller="drive"):
         return item_id
 
 
-def add_missing_issues(run, pacer, *, project_id, present, candidates, limit=None, caller="drive"):
+def add_missing_issues(run, pacer, *, project_id, present, candidates, limit=None, caller="board"):
     """Add each missing candidate to the board: the one shared adder.
 
     ``present`` holds the keys already on the board (opaque to this
@@ -1852,7 +1852,7 @@ class GithubBoardProvisioner:
         """The injected pacer, else the machine-wide shared bucket."""
         return self._pacer if self._pacer is not None else gh._pacer()
 
-    def _mutate(self, query, caller="drive", **variables):
+    def _mutate(self, query, caller="board", **variables):
         """One paced GraphQL mutation as its ``data`` payload.
 
         The shared module path above, bound to this provisioner's seam.
@@ -1861,7 +1861,7 @@ class GithubBoardProvisioner:
         """
         return _mutate(self._run, self._pacer, query, caller=caller, **variables)
 
-    def _read(self, query, make_missing, caller="drive", **variables):
+    def _read(self, query, make_missing, caller="board", **variables):
         """One paced GraphQL read as its ``data`` payload, tolerating bodies.
 
         A body that carries GraphQL ``errors`` beside partial ``data``
@@ -1891,7 +1891,7 @@ class GithubBoardProvisioner:
         except Exception as err:
             raise iface.TrackerError(f"board unreachable: {err}") from err
 
-    def _read_owner(self, query, caller="drive", **variables):
+    def _read_owner(self, query, caller="board", **variables):
         """One paced two-alias read as its tolerant ``data`` payload.
 
         The provision lookup asks one login as both halves, the way the
