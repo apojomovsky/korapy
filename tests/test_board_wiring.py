@@ -770,6 +770,26 @@ class RestCallerTagTest(unittest.TestCase):
             self.assertEqual(provisioner._fetch_repo_id("acme/app"), "R_1")
         self.assertEqual(seen.get("caller"), "board")
 
+    def test_per_item_read_tags_board(self):
+        from korapy.github import board as boardmod
+        from korapy.github import gh
+
+        seen = {}
+
+        def paced(args, **kwargs):
+            seen.update(kwargs)
+            return json.dumps(item_payload(7))
+
+        reader = boardmod.BoardReader(
+            config(),
+            lambda args, **kwargs: self.fail("the paced runner owns the call"),
+            pacer=FakePacer(),
+        )
+        with mock.patch.object(gh, "paced_run_with_reset_wait", side_effect=paced):
+            item, _milestone = reader._issues.read_issue("acme/app", 7)
+        self.assertEqual(item.number, 7)
+        self.assertEqual(seen.get("caller"), "board")
+
 
 class GraphqlCallerTagTest(unittest.TestCase):
     """Board-mode GraphQL reads and writes tag `board`.
@@ -1023,3 +1043,47 @@ class GraphqlCallerTagTest(unittest.TestCase):
                 populated = provisioner.populate("PVT_1", "acme/app")
         self.assertEqual(populated.added, ())
         self.assertEqual(seen, ["board"])
+
+    def test_fetch_single_tags_board(self):
+        from korapy.github import gh
+
+        from tests.test_trackers import backed_tracker, single_node, single_payload
+
+        seen = {}
+
+        def fake_graphql(query, **kwargs):
+            seen.update(kwargs)
+            return single_payload([single_node("PVT_1", 7)])
+
+        tracker = backed_tracker(
+            lambda args, **kwargs: self.fail("the GraphQL runner owns the call"),
+        )
+        with mock.patch.object(gh, "graphql_with_reset_wait", side_effect=fake_graphql):
+            node = tracker._fetch_single("PVT_1", "example/demo", 7)
+        self.assertEqual(node["id"], "PVTI-7")
+        self.assertEqual(seen.get("caller"), "board")
+
+    def test_fetch_single_second_page_tags_board(self):
+        from korapy.github import gh
+
+        from tests.test_trackers import backed_tracker, single_node, single_payload
+
+        seen = []
+        pages = [
+            single_payload(
+                [single_node("PVT_OTHER", 7 + i) for i in range(100)], end="C1", more=True
+            ),
+            single_payload([single_node("PVT_1", 7)]),
+        ]
+
+        def fake_graphql(query, **kwargs):
+            seen.append(kwargs.get("caller"))
+            return pages.pop(0)
+
+        tracker = backed_tracker(
+            lambda args, **kwargs: self.fail("the GraphQL runner owns the call"),
+        )
+        with mock.patch.object(gh, "graphql_with_reset_wait", side_effect=fake_graphql):
+            node = tracker._fetch_single("PVT_1", "example/demo", 7)
+        self.assertEqual(node["id"], "PVTI-7")
+        self.assertEqual(seen, ["board", "board"])

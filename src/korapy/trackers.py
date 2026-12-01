@@ -234,9 +234,13 @@ class BoardBackedTracker(BoardTracker):
         after = None
         while True:
             if after is None:
-                payload = self._graphql(_ITEM, owner=owner, name=name, number=number)
+                payload = self._graphql(
+                    _ITEM, owner=owner, name=name, number=number, caller="board"
+                )
             else:
-                payload = self._graphql(_ITEM, owner=owner, name=name, number=number, after=after)
+                payload = self._graphql(
+                    _ITEM, owner=owner, name=name, number=number, after=after, caller="board"
+                )
             nodes, info = self._single_page(payload, repo, number)
             for node in nodes:
                 if self._node_project(node) == project_id:

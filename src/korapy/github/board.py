@@ -215,7 +215,7 @@ def parse_blocked_by(text):
     return refs
 
 
-def _paced_rest(run, pacer):
+def _paced_rest(run, pacer, caller="board"):
     """One REST runner over the raw seam: paced, logged, retried.
 
     The board reader's per-item issue reads pace through the shared
@@ -223,10 +223,12 @@ def _paced_rest(run, pacer):
     exactly like label mode's tracker wiring (which calls the same
     ``paced_run_with_reset_wait``). ``pacer`` is this reader's bucket;
     None reads the shared one, the way the GraphQL path already does.
+    ``caller`` names the call-log tag, shared by every retried line
+    including the reset read.
     """
 
-    def rest(args, **kwargs):
-        return gh.paced_run_with_reset_wait(args, run=run, pacer=pacer, **kwargs)
+    def rest(args, caller=caller, **kwargs):
+        return gh.paced_run_with_reset_wait(args, run=run, pacer=pacer, caller=caller, **kwargs)
 
     return rest
 
