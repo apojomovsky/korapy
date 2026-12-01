@@ -40,7 +40,10 @@ OK, UNREACHABLE, USAGE = 0, 3, 4
 #: records only.
 #: Version 6 adds the `github` request-budget section: the last
 #: recorded rate-limit reading per bucket plus the pacer cooldown.
-SCHEMA_VERSION = 6
+#: Version 7 adds the `held_attention` rows to `attention`: the open
+#: held tickets carrying priority `high` and the tickets idle past
+#: `board.hold_max_age_s`, from the store's labels.
+SCHEMA_VERSION = 7
 
 #: Sections whose `{"error"}` body marks the server degraded.
 #: The one owner of the section names; `serve` reads through this.
@@ -550,7 +553,11 @@ def build(
     else:
         tickets = _section_error(ValueError(f"tickets section is {type(tickets_view).__name__}"))
     try:
-        attention = dashboard.attention(events_view, doctor_view)
+        held = dashboard.held_attention(holds_view, now=now)
+    except Exception:  # noqa: BLE001 - the panel never breaks the document
+        held = "unknown"
+    try:
+        attention = dashboard.attention(events_view, doctor_view, held)
     except Exception as exc:  # noqa: BLE001 - the panel never breaks the document
         attention = {"state": "error", "error": error_text(exc)}
     try:
@@ -863,6 +870,12 @@ def collect_holds_view(resolved, repo_maps):
     if not isinstance(label, str):
         label = hold.HOLD_LABEL
     try:
+        max_age_s = resolved["board.hold_max_age_s"]
+    except Exception:  # noqa: BLE001 - an unregistered key reads the default window
+        max_age_s = hold.DEFAULT_HOLD_MAX_AGE_S
+    if isinstance(max_age_s, bool) or not isinstance(max_age_s, (int, float)):
+        max_age_s = hold.DEFAULT_HOLD_MAX_AGE_S
+    try:
         record = freeze.read_freeze(freeze.freeze_path())
     except Exception:  # noqa: BLE001 - the drive section already reports the broken freeze
         record = None
@@ -902,6 +915,8 @@ def collect_holds_view(resolved, repo_maps):
                     "labels": list(item.labels or []),
                     "agent": item.agent or "",
                     "external": bool(item.external),
+                    "priority": item.priority if isinstance(item.priority, str) else "",
+                    "tracker_updated_at": item.tracker_updated_at,
                 }
                 for item in found
             ]
@@ -911,6 +926,7 @@ def collect_holds_view(resolved, repo_maps):
         "freeze_created": freeze_created,
         "pause_since": pause_since,
         "hold_label": label,
+        "hold_max_age_s": max_age_s,
         "rows": rows,
         "repo_maps": repo_maps if isinstance(repo_maps, dict) else None,
         "project_prefix": prefixes,

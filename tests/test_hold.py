@@ -129,5 +129,88 @@ class ReasonTest(unittest.TestCase):
         self.assertFalse(hold.labels_held("withhold"))
 
 
+NOW = 1_800_000_000.0
+MAX_AGE_S = 14 * 86400
+
+
+def item(repo, number, labels=(), priority="", updated_at=0.0):
+    """One open store row as plain data, shaped like the attention inputs."""
+    return {
+        "repo": repo,
+        "number": number,
+        "labels": list(labels),
+        "priority": priority,
+        "tracker_updated_at": updated_at,
+    }
+
+
+class AttentionTest(unittest.TestCase):
+    def test_held_high_priority_ticket_is_listed(self):
+        got = hold.attention(
+            [item("app", 7, ["hold", "priority:high"], "high", NOW - 100)],
+            now=NOW,
+            max_age_s=MAX_AGE_S,
+        )
+        self.assertEqual(got, [{"ref": "app#7", "reason": "priority high"}])
+
+    def test_long_held_ticket_is_listed(self):
+        got = hold.attention(
+            [item("app", 8, ["hold"], "low", NOW - 21 * 86400)],
+            now=NOW,
+            max_age_s=MAX_AGE_S,
+        )
+        self.assertEqual(got, [{"ref": "app#8", "reason": "held 21 days"}])
+
+    def test_quiet_when_nothing_qualifies(self):
+        rows = [
+            item("app", 7, ["hold"], "low", NOW - 100),
+            item("app", 8, [], "high", NOW - 100),
+            item("app", 9, ["hold"], "low", NOW - MAX_AGE_S),
+        ]
+        self.assertEqual(hold.attention(rows, now=NOW, max_age_s=MAX_AGE_S), [])
+
+    def test_high_priority_wins_over_age_in_one_row(self):
+        got = hold.attention(
+            [item("app", 7, ["hold"], "high", NOW - 30 * 86400)],
+            now=NOW,
+            max_age_s=MAX_AGE_S,
+        )
+        self.assertEqual(got, [{"ref": "app#7", "reason": "priority high"}])
+
+    def test_rows_sort_by_ref(self):
+        rows = [
+            item("app", 9, ["hold"], "low", NOW - 30 * 86400),
+            item("app", 7, ["hold"], "high", NOW - 100),
+        ]
+        self.assertEqual(
+            [found["ref"] for found in hold.attention(rows, now=NOW, max_age_s=MAX_AGE_S)],
+            ["app#7", "app#9"],
+        )
+
+    def test_custom_hold_label(self):
+        rows = [item("app", 7, ["paused"], "high", NOW - 100)]
+        self.assertEqual(
+            hold.attention(rows, hold_label="paused", now=NOW, max_age_s=MAX_AGE_S),
+            [{"ref": "app#7", "reason": "priority high"}],
+        )
+        self.assertEqual(hold.attention(rows, now=NOW, max_age_s=MAX_AGE_S), [])
+
+    def test_malformed_rows_are_skipped(self):
+        rows = [
+            {"repo": "app", "number": 7},
+            {"repo": "", "number": 8, "labels": ["hold"]},
+            {"repo": "app", "number": True, "labels": ["hold"]},
+            "app#9",
+        ]
+        self.assertEqual(hold.attention(rows, now=NOW, max_age_s=MAX_AGE_S), [])
+
+    def test_unreadable_timestamp_never_flags_age(self):
+        rows = [item("app", 7, ["hold"], "low", "soon")]
+        self.assertEqual(hold.attention(rows, now=NOW, max_age_s=MAX_AGE_S), [])
+
+    def test_hold_max_age_setting_default_is_fourteen_days(self):
+        self.assertEqual(settings.REGISTRY["board.hold_max_age_s"].default, 14 * 86400)
+
+
 if __name__ == "__main__":
     unittest.main()

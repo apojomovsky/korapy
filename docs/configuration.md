@@ -177,6 +177,7 @@ what it means. Do not edit this table by hand.
 | `board.add_per_pass` | `20` | missing board issues added per repo per pass (default: 20; 0 or less adopts nothing) |
 | `board.drift_max_age_s` | `600` | seconds a card may stay out of step with its issue before the doctor fails the repo |
 | `board.hold_label` | `'hold'` | label that holds a ticket for a human |
+| `board.hold_max_age_s` | `1209600` | seconds a held ticket may sit unchanged before the attention rows name it |
 | `board.item_max_age_s` | `300` | seconds before a freshness-gated read re-reads a board row live |
 | `board.poll_pages` | `5` | board poll page cap per pass (default: small) |
 | `board.ready` | `''` | issue label dispatch requires when non-empty (empty means every issue is eligible) |

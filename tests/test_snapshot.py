@@ -205,7 +205,7 @@ class FullDocument(unittest.TestCase):
         self.assertEqual(
             doc,
             {
-                "schema_version": 6,
+                "schema_version": 7,
                 "fleet_header": {
                     "host": HOST,
                     "now": T0,
@@ -314,6 +314,7 @@ class FullDocument(unittest.TestCase):
                     "research": "unknown",
                     "coordinator_handled": "unknown",
                     "doctor_failing": "unknown",
+                    "held_attention": "unknown",
                     "items": "unknown",
                 },
                 "plan": {
@@ -458,7 +459,7 @@ class FullDocument(unittest.TestCase):
             resources_view=made,
             drive_view={"last_exit": 0},
         )
-        self.assertEqual(doc["schema_version"], 6)
+        self.assertEqual(doc["schema_version"], 7)
         self.assertEqual(
             doc["resources"]["pressure"],
             {
@@ -1413,7 +1414,7 @@ class CliExits(unittest.TestCase):
                 "holds",
             ],
         )
-        self.assertEqual(doc["schema_version"], 6)
+        self.assertEqual(doc["schema_version"], 7)
         self.assertEqual(len(doc["agents"]), 1)
         self.assertEqual(doc["drive"], {"last_exit": 0})
         self.assertEqual(doc["resources"]["schema_version"], 1)

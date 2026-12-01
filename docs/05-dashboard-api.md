@@ -57,7 +57,11 @@ coordinator-handled count from the event queue, `unknown` when the
 queue has no reading, plus `doctor_failing`: the failing rows of the
 last recorded `korapy doctor` run with their fix text, through the
 one record reader in `doctorrecord`; `unknown` when no run has been
-recorded, so the poll never runs a check or a GitHub call) and `plan` (the next starts with their named
+recorded, so the poll never runs a check or a GitHub call, plus
+`held_attention`: one row per open held ticket carrying priority
+`high` and per held ticket idle past `board.hold_max_age_s`, from the
+store's labels with no GitHub calls (`unknown` when the holds inputs
+have no reading, empty when nothing qualifies)) and `plan` (the next starts with their named
 waits, identical waits collapsed with a count and the ticket list,
 and the next-pass countdown, `unknown` when the drive journal has no
 reading), `github` (the GitHub request budget: `buckets` with one

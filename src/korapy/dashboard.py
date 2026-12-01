@@ -241,7 +241,56 @@ def _doctor_failing(doctor_view):
     return failing
 
 
-def attention(events, doctor_view=None):
+def held_attention(holds_view, *, now):
+    """The held-ticket attention rows from the collected holds inputs (pure).
+
+    One `{"ref", "reason"}` row per open held ticket carrying
+    priority `"high"` or idle past the view's `hold_max_age_s`,
+    through the one derivation in `hold` (idle `tracker_updated_at`
+    stands in for held time: the store records no hold start, so the
+    caller keeps its priority and timestamp beside the rows the holds
+    section already collects). Anything missing or wrong-shaped (no
+    view, no rows, no label, no window, no clock) reads `"unknown"`,
+    never a reassuring empty list.
+    """
+    from korapy import hold
+
+    rows = _holds_rows(holds_view)
+    if rows == "unknown" or not isinstance(holds_view, dict):
+        return "unknown"
+    label = holds_view.get("hold_label")
+    max_age_s = holds_view.get("hold_max_age_s")
+    if (
+        not isinstance(label, str)
+        or isinstance(max_age_s, bool)
+        or not isinstance(max_age_s, (int, float))
+        or isinstance(now, bool)
+        or not isinstance(now, (int, float))
+    ):
+        return "unknown"
+    raw = holds_view.get("rows")
+    extras = {}
+    if isinstance(raw, (list, tuple)):
+        for item in raw:
+            if isinstance(item, dict):
+                extras.setdefault((item.get("repo"), item.get("number")), item)
+    enriched = []
+    for row in rows:
+        extra = extras.get((row["repo"], row["number"]))
+        if not isinstance(extra, dict):
+            extra = {}
+        priority = extra.get("priority")
+        enriched.append(
+            {
+                **row,
+                "priority": priority if isinstance(priority, str) else "",
+                "tracker_updated_at": extra.get("tracker_updated_at"),
+            }
+        )
+    return hold.attention(enriched, hold_label=label, max_age_s=max_age_s, now=now)
+
+
+def attention(events, doctor_view=None, held="unknown"):
     """The attention band from unresolved event rows (pure).
 
     `events` is `coordevents.unresolved` rows, None when uncollected,
@@ -256,6 +305,9 @@ def attention(events, doctor_view=None):
     with its fix text, through the one reader `_doctor_failing`; the
     two sources fail independently, so a missing doctor record reads
     `unknown` beside healthy event rows and the reverse.
+    `held_attention` carries the held high-priority and long-held rows
+    from the store's labels, derived by `held_attention` from the
+    collected holds inputs; `unknown` without a holds reading.
     """
     failing = _doctor_failing(doctor_view)
     if events is None:
@@ -266,6 +318,7 @@ def attention(events, doctor_view=None):
             "research": "unknown",
             "coordinator_handled": "unknown",
             "doctor_failing": failing,
+            "held_attention": held,
             "items": "unknown",
         }
     if isinstance(events, Exception):
@@ -276,6 +329,7 @@ def attention(events, doctor_view=None):
             "research": [],
             "coordinator_handled": 0,
             "doctor_failing": failing,
+            "held_attention": held,
             "items": [],
             "error": str(events) or repr(events),
         }
@@ -287,6 +341,7 @@ def attention(events, doctor_view=None):
             "research": [],
             "coordinator_handled": 0,
             "doctor_failing": failing,
+            "held_attention": held,
             "items": [],
             "error": f"attention events is {type(events).__name__}, want a list of rows",
         }
@@ -318,6 +373,7 @@ def attention(events, doctor_view=None):
         "research": findings,
         "coordinator_handled": handled,
         "doctor_failing": failing,
+        "held_attention": held,
         "items": list(needs) + list(merges) + list(findings),
     }
 
