@@ -379,6 +379,9 @@ TAIL = """# Defaults: uncomment to override.
 # serve.snapshot_ttl_s = 2  # seconds one built snapshot is shared between requests
 # serve.tail_max = 200  # maximum activity lines one tail read returns
 #
+# [sync]
+# sync.audit_per_pass = 5  # rolling audit rows re-read per repo per pass (default: 5; 0 or less disables the rolling audit)
+#
 # [tracker]
 # tracker.operators = []  # tracker logins treated as operators (default: the repository owner only)
 # tracker.repo = ""  # tracker repository as owner/name (default: the clone's origin)
@@ -570,6 +573,9 @@ commits.conventional = false
 # serve.port = 8420  # port to bind (default 8420, a fixed unprivileged port with no common clash; 0 picks a free port for a second or throwaway instance)
 # serve.snapshot_ttl_s = 2  # seconds one built snapshot is shared between requests
 # serve.tail_max = 200  # maximum activity lines one tail read returns
+#
+# [sync]
+# sync.audit_per_pass = 5  # rolling audit rows re-read per repo per pass (default: 5; 0 or less disables the rolling audit)
 #
 # [tracker]
 # tracker.operators = []  # tracker logins treated as operators (default: the repository owner only)

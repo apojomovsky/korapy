@@ -28,6 +28,7 @@ from tests.test_board_reader import (
     select_value,
 )
 from tests.test_tracker import ISO0, pr_payload, reading
+from tests.test_trackers import single_node, single_payload
 
 
 class DeriveTest(unittest.TestCase):
@@ -223,7 +224,7 @@ class FakeStatusReader:
 
 
 class BoardStepReader(FakeStatusReader):
-    """A full pass double: feed, poll and adopt plus the status seams."""
+    """A full pass double: feed, item, poll and adopt plus the status seams."""
 
     board_poll_pages = 5
 
@@ -234,6 +235,12 @@ class BoardStepReader(FakeStatusReader):
 
     def board_schema(self):
         return schema()
+
+    def item(self, repo, number):
+        for found in self._items:
+            if (found.repo, found.number) == (repo, number):
+                return found
+        raise iface.TrackerError(f"unknown item {repo}#{number}")
 
     def changes(self, repo, cursor):
         return [], None
@@ -719,9 +726,17 @@ class DriveStatusTest(unittest.TestCase):
     def test_sync_all_runs_the_status_step(self):
         self.seed(7)
         reader = BoardStepReader([card(7, state="closed", status="Available")])
-        seen, errors, store_errors, refused, adopt_errors, status_errors, adopted, written = (
-            self.drive.sync_all(self.store, lambda repo: reader, operators=["alice"], now=T0)
-        )
+        (
+            seen,
+            errors,
+            store_errors,
+            refused,
+            adopt_errors,
+            status_errors,
+            adopted,
+            written,
+            audit_errors,
+        ) = self.drive.sync_all(self.store, lambda repo: reader, operators=["alice"], now=T0)
         self.assertEqual(reader.writes, [(REPO, 7, "opt-d")])
         self.assertEqual(status_errors, [])
         self.assertEqual(errors, [])
@@ -736,9 +751,17 @@ class DriveStatusTest(unittest.TestCase):
             [card(7, state="closed", status="Available")],
             write_errors={(REPO, 7): iface.TrackerError("locked")},
         )
-        seen, errors, store_errors, refused, adopt_errors, status_errors, adopted, written = (
-            self.drive.sync_all(self.store, lambda repo: reader, operators=["alice"], now=T0)
-        )
+        (
+            seen,
+            errors,
+            store_errors,
+            refused,
+            adopt_errors,
+            status_errors,
+            adopted,
+            written,
+            audit_errors,
+        ) = self.drive.sync_all(self.store, lambda repo: reader, operators=["alice"], now=T0)
         self.assertEqual(reader.writes, [(REPO, 7, "opt-d")])
         self.assertEqual(len(status_errors), 1)
         self.assertIn(f"{REPO}#7", status_errors[0])
@@ -899,10 +922,21 @@ class RealTrackerStatusTest(unittest.TestCase):
         self.script_pulls(run, [pr_payload(9, "Fixes things.\n\nCloses #7")])
         self.script_mutation(run)
         run.add_rest(self.FEED_PATH, [])
+        # The rolling audit re-reads the stored row through the
+        # tracker's single-item seam.
+        run.script("BoardItemByNumber", [single_payload([single_node("PVT_1", 7)])])
         tracker = self.backed_tracker(run)
-        seen, errors, store_errors, refused, adopt_errors, status_errors, adopted, written = (
-            drive.sync_all(self.store, lambda repo: tracker, operators=["alice"], now=T0)
-        )
+        (
+            seen,
+            errors,
+            store_errors,
+            refused,
+            adopt_errors,
+            status_errors,
+            adopted,
+            written,
+            audit_errors,
+        ) = drive.sync_all(self.store, lambda repo: tracker, operators=["alice"], now=T0)
         self.assertEqual(errors, [])
         self.assertEqual(status_errors, [])
         self.assertEqual(
