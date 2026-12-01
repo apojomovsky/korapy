@@ -292,11 +292,24 @@ class DayCapTest(unittest.TestCase):
     def test_capped_pass_starts_nothing_when_nothing_remains(self):
         store = stored(self.db, [("app", 7, "open")])
         self.addCleanup(store.close)
-        code, _, _, launcher = self.passing(
-            store, found=[("blue", [("app", 7, "start")])], max_starts=0
+        drive.write_day_count(
+            self.paths["day_path"], drive._day_string(NOW), self.paths["max_starts"]
         )
+        code, _, _, launcher = self.passing(store, found=[("blue", [("app", 7, "start")])])
         self.assertEqual(code, 1)
         self.assertEqual(launcher.calls, [])
+
+    def test_zero_disables_the_cap_and_writes_no_counter(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        code, out, err, launcher = self.passing(
+            store, found=[("blue", [("app", 7, "start")])], max_starts=0
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(len(launcher.calls), 1)
+        self.assertNotIn("cap", out)
+        self.assertNotIn("cap", err)
+        self.assertFalse(os.path.exists(self.paths["day_path"]))
 
     def test_plan_consumes_no_day_starts(self):
         store = stored(self.db, [("app", 7, "open")])
@@ -468,7 +481,7 @@ class CrashTest(unittest.TestCase):
             counted = json.load(handle)
         self.assertEqual(counted["starts"], 1)
 
-    def test_crash_after_restart_counts_the_restart_and_ends_pass(self):
+    def test_crash_after_restart_counts_only_the_fresh_start_and_ends_pass(self):
         store = stored(self.db, [("app", 7, "open"), ("app", 8, "open")])
         self.addCleanup(store.close)
         store.claim("app", 7, "drive-old-holder-7", "host-1", now=NOW - 5000.0)
@@ -503,7 +516,7 @@ class CrashTest(unittest.TestCase):
         self.assertEqual(end["started"], 2)
         with open(self.paths["day_path"], encoding="utf-8") as handle:
             counted = json.load(handle)
-        self.assertEqual(counted["starts"], 2)
+        self.assertEqual(counted["starts"], 1)
 
     def test_pass_after_a_crash_reruns_without_relaunching(self):
         store = stored(self.db, [("app", 7, "open"), ("app", 8, "open")])
