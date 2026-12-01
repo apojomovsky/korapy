@@ -421,6 +421,7 @@ def gate(
     area_hold_until_merged=True,
     area_fail_open=False,
     blocked_states=None,
+    held_worktrees=None,
 ) -> Gated:
     """The section 3 gate order for one candidate, cheapest first. Pure.
 
@@ -432,7 +433,10 @@ def gate(
     stored `blocked_by` ref to an open same-repo ticket, or to another
     repository or an unresolvable ref, skips with code `blocked`,
     naming the blocker; closed same-repo tickets release it), then claim
-    routing by request kind against the row's holder, then the reviewer
+    routing by request kind against the row's holder, then the foreign
+    worktree hold (`held_worktrees` maps (repo, number) to the live
+    foreign unit holding the ticket's worktree, skipping as
+    foreign-held instead of a fresh start), then the reviewer
     and fix-round readiness from `finished` ({(repo, number): (agent id,
     role, outcome)} for the newest finished entry per ticket), then the
     review threshold and the linked-pull check, then the hold and
@@ -573,6 +577,15 @@ def gate(
                 "claim",
                 f"{ref}: foreign claim by `{holder}`, never touched",
             )
+    held_by = (held_worktrees or {}).get((row.repo, row.number))
+    if held_by is not None:
+        return _skip(
+            candidate,
+            kind,
+            "claim",
+            f"{ref}: claimed by a foreign launcher, unit `{held_by}` holds the worktree, "
+            "start refused",
+        )
 
     newest = (finished or {}).get((row.repo, row.number))
     if _review_missing(holder, newest, reviews, (row.repo, row.number)):
@@ -1338,14 +1351,6 @@ def reprompt_message(repo, number, commit, author) -> str:
     )
 
 
-def _reprompt_mark(repo, number, gen, *, sessions_root=None):
-    """The resume mark path inside one reviewer session leaf."""
-    return os.path.join(
-        paths.role_session_dir(repo, number, "reviewer", gen, root=sessions_root),
-        REPROMPT_MARK,
-    )
-
-
 def _write_reprompt_mark(mark) -> bool:
     """Write the resume mark; False when it cannot be written.
 
@@ -1376,8 +1381,9 @@ def _remote_tip(clone, branch, run):
 def _reprompt_mark_for(repo, number, reviewer, *, tgt, sessions_root):
     """(mark, None) for the finished reviewer session leaf, or (None, refusal).
 
-    Resolves the owning target, the unit prefix and the generation of
-    the finished reviewer session to the resume mark path. Any failure
+    Confirms that the newest reviewer session, which resume will open,
+    started the finished unit. Unit generations count across roles;
+    session generations count only within a role. Any failure
     is a `(outcome, reason)` refusal and the skip stands.
     """
     if tgt is None:
@@ -1398,12 +1404,16 @@ def _reprompt_mark_for(repo, number, reviewer, *, tgt, sessions_root):
             "refused: the reviewer session is unknown",
             "the reviewer session is unknown",
         )
-    _short, _num, gen = parsed
     try:
-        mark = _reprompt_mark(tgt.repo, number, gen, sessions_root=sessions_root)
-    except paths.PathError as err:
+        session_dir = prompts.newest_session(tgt.repo, number, "reviewer", root=sessions_root)
+        if session_dir is not None and reviewer in units.started_units(session_dir):
+            return os.path.join(session_dir, REPROMPT_MARK), None
+    except (paths.PathError, units.UnitsError) as err:
         return None, (f"refused: {err}", "the reviewer session is unknown")
-    return mark, None
+    return None, (
+        "refused: the reviewer session is unknown",
+        "the reviewer session is unknown",
+    )
 
 
 def _reprompt_one(repo, number, reviewer, *, title, tgt, mark, run):
@@ -2366,6 +2376,7 @@ def _gate_all(
     ready_labels=None,
     hold_labels=None,
     hold_disagreements=None,
+    held_worktrees=None,
 ):
     """Eligibility plus the section 3 gate order over every candidate.
 
@@ -2714,6 +2725,7 @@ def _gate_all(
             area_hold_until_merged=area_hold_until_merged,
             area_fail_open=area_fail_open,
             blocked_states=blocked_states,
+            held_worktrees=held_worktrees,
         )
         if suffix:
             verdict = replace(verdict, reason=verdict.reason + suffix)
@@ -2754,6 +2766,7 @@ def plan_rows(
     repo_map=None,
     review_reader=None,
     driven,
+    held_worktrees=None,
 ):
     """The read-only plan's candidate table, without printing it.
 
@@ -2838,6 +2851,7 @@ def plan_rows(
         reviews=reviews,
         review_by_key=review_by_key,
         driven=driven,
+        held_worktrees=held_worktrees,
     )
     log_missing_reviews(out, finished, reviews, _released_rows(items, released), driven=driven)
     table = [
@@ -2878,6 +2892,7 @@ def _pass(
     review_reader=None,
     driven,
     as_json=False,
+    held_worktrees=None,
 ) -> int:
     """One read-only pass: join eligibility to store rows, gate, print.
 
@@ -2931,6 +2946,7 @@ def _pass(
         repo_map=repo_map,
         review_reader=review_reader,
         driven=driven,
+        held_worktrees=held_worktrees,
     )
     if fatal is not None:
         return fatal
@@ -2992,11 +3008,12 @@ def production_plan_inputs(*, now, git=None):
     `(inputs, note, None)` on success, `(None, None, message)` when the
     pass cannot proceed. `inputs` carries `registered`, `resolved`,
     `repo_map`, `agent_states`, `agent_tickets`, `finished_for`,
-    `agent_roles`, `review_reader`, `live_units` and `driven`: the same
-    assembly the plan branch ran inline, so the table and the
-    per-ticket answer gate the same rows. `note` names a degraded
-    live-units read the caller reports without failing (the plan
-    treats finished rows as released); `git` is the local git seam
+    `agent_roles`, `review_reader`, `live_units`, `held_worktrees` and
+    `driven`: the same assembly the plan branch ran inline, so the
+    table and the per-ticket answer gate the same rows. `note` names a
+    degraded live-units or worktree-holders read the caller reports
+    without failing (the plan treats finished rows as released and
+    held worktrees as fresh starts); `git` is the local git seam
     (None reads the host default). Reads only: no sync, no lock, no
     tracker contact.
     """
@@ -3037,22 +3054,26 @@ def production_plan_inputs(*, now, git=None):
     except settings.SettingsError as problem:
         return None, None, str(problem)
     except units.Unreachable as problem:
-        return (
-            {
-                "registered": registered,
-                "resolved": resolved,
-                "repo_map": repo_map,
-                "agent_states": agent_states,
-                "agent_tickets": agent_tickets,
-                "finished_for": finished_for,
-                "agent_roles": agent_roles,
-                "review_reader": review_reader,
-                "live_units": frozenset(),
-                "driven": driven,
-            },
-            f"cannot read live units, plan treats finished rows as released ({problem})",
-            None,
-        )
+        live_units = frozenset()
+        live_note = f"cannot read live units, plan treats finished rows as released ({problem})"
+        live_degraded = True
+    else:
+        live_note = None
+        live_degraded = False
+    if live_degraded:
+        held_worktrees = {}
+        held_note = None
+    else:
+        try:
+            held_worktrees = foreign_worktree_holders(registered, driven, live_units)
+        except units.Unreachable as problem:
+            held_worktrees = {}
+            held_note = (
+                f"cannot read worktree holders, held worktrees show as fresh starts ({problem})"
+            )
+        else:
+            held_note = None
+    note = "; ".join(part for part in (live_note, held_note) if part) or None
     return (
         {
             "registered": registered,
@@ -3064,9 +3085,10 @@ def production_plan_inputs(*, now, git=None):
             "agent_roles": agent_roles,
             "review_reader": review_reader,
             "live_units": live_units,
+            "held_worktrees": held_worktrees,
             "driven": driven,
         },
-        None,
+        note,
         None,
     )
 
@@ -5745,6 +5767,70 @@ def production_orphan_inputs(registered, *, now, path=None, git=None, mapping=No
     return present, live, cfg["gone_s"]
 
 
+def foreign_worktree_holders(registered, driven, live_units, *, run=None, git=None):
+    """{(tracker repo, number): holder unit} for worktrees a live foreign unit holds.
+
+    The plan and claiming passes read this once and gate every
+    candidate through it, so a ticket whose worktree another
+    launcher's live unit holds shows as foreign-held instead of a
+    fresh start. Holder reads go through the same units helpers the
+    one worktree-ownership resolver (`units.live_holder`) is built
+    from, in bulk: every launcher's units, registered or not, never
+    the registry alone. Only worktrees
+    registered in the repo's own clone count, so two projects
+    sharing a ticket number in different repos never confuse each
+    other. A ticket live under a registered prefix (`live_units`)
+    is never foreign: our own live units keep their existing
+    verdicts, and the launch path still refuses them first. A repo
+    whose target or worktree listing fails is skipped, failing open
+    for the display while the launch stays authoritative. An
+    unreachable service manager propagates as `units.Unreachable`.
+    """
+    runner = units.default_run if run is None else run
+    git_runner = worktrees.git if git is None else git
+    pairs = [
+        (project, tracker)
+        for project in registered or ()
+        for tracker in (driven or {}).get(project.name, ())
+    ]
+    if not pairs:
+        return {}
+    listed = units.list_all(run=runner)
+    states = {name: active for name, active, _sub in listed}
+    live = [name for name, active in states.items() if active in units.LIVE_STATES]
+    if not live:
+        return {}
+    dirs = units.unit_workdirs(live, run=runner)
+    if not dirs:
+        return {}
+    rows = [
+        (name, states[name], os.path.realpath(directory) if directory else directory)
+        for name, directory in ((name, dirs.get(name)) for name in live)
+    ]
+    held = {}
+    live_set = set(live_units or ())
+    for project, tracker in pairs:
+        try:
+            short = _local_repo(project.root, tracker, git=git_runner)
+            tgt = launch.target(project.root, short)
+        except (launch.LaunchError, settings.SettingsError):
+            continue
+        proc = git_runner(["worktree", "list", "--porcelain"], tgt.clone)
+        if proc.returncode != 0:
+            continue
+        for path, branch in worktrees.parse_worktree_list(proc.stdout).items():
+            match = worktrees.TICKET_BRANCH_RE.match(branch or "")
+            if not match:
+                continue
+            key = (tracker, int(match.group("number")))
+            if key in live_set or key in held:
+                continue
+            holder = units.holder_of(os.path.realpath(path), rows)
+            if holder is not None:
+                held[key] = holder
+    return held
+
+
 def _reviewer_prompt(root, tgt, number, title, author):
     """A `(workdir, branch) -> text` renderer for the reviewer role.
 
@@ -6236,6 +6322,7 @@ def _launching_pass(
     comments_for=None,
     record_event=None,
     clock=None,
+    held_worktrees=None,
 ) -> int:
     """One claiming pass: sync, release, gate, claim, launch, merge, mirror, print.
 
@@ -6308,6 +6395,7 @@ def _launching_pass(
             reprompt_sessions_root=reprompt_sessions_root,
             comments_for=comments_for,
             record_event=record_event,
+            held_worktrees=held_worktrees,
         )
     except Exception as problem:
         print(f"korapy drive: pass failed: {problem}", file=err)
@@ -6391,6 +6479,7 @@ def _launching_pass_body(
     reprompt_sessions_root=None,
     comments_for=None,
     record_event=None,
+    held_worktrees=None,
 ) -> int:
     """One claiming pass: sync, release, gate, claim, launch, merge, mirror, print.
 
@@ -6673,7 +6762,8 @@ def _launching_pass_body(
             day_units = _DayUnits(day_path, day_today, day_used, err)
             start_budget = day_cap - day_used
     skip_orphans = False
-    if gone_s is None:
+    production_units = gone_s is None
+    if production_units:
         try:
             present_agents, live_units, gone_s = production_orphan_inputs(
                 registered, now=now, mapping=repo_map
@@ -6690,6 +6780,17 @@ def _launching_pass_body(
     else:
         present_agents = frozenset(present_agents or ())
         live_units = frozenset(live_units or ())
+    if held_worktrees is None:
+        held_worktrees = {}
+        if production_units and not skip_orphans:
+            try:
+                held_worktrees = foreign_worktree_holders(registered, driven, live_units)
+            except units.Unreachable as problem:
+                print(
+                    "korapy drive: cannot read worktree holders, "
+                    f"held worktrees gate as fresh starts ({problem})",
+                    file=err,
+                )
     authors = _capture_finished_holders(
         store, agent_states=agent_states, agent_tickets=agent_tickets, err=err
     )
@@ -6852,12 +6953,23 @@ def _launching_pass_body(
             review_by_key=review_by_key,
             driven=driven,
             area_configs=area_configs,
+            held_worktrees=held_worktrees,
         )
     )
     log_missing_reviews(out, finished, reviews, _released_rows(_items, freed), driven=driven)
     if reprompt_resume is not None:
+        missing = missing_review_records(
+            finished, reviews, _released_rows(_items, freed), driven=driven
+        )
+        # A same-pass release keeps the claim ID in `finished`. The role and
+        # outcome carry over only after resolve_finished matches the registry
+        # entry. Reprompt needs that entry's unit name to prove session ownership.
+        finished_units = finished_for or {}
         reprompt_missing_reviews(
-            missing_review_records(finished, reviews, _released_rows(_items, freed), driven=driven),
+            [
+                (repo, number, _finished_agent(finished_units.get((repo, number))) or reviewer)
+                for repo, number, reviewer in missing
+            ],
             finished=finished,
             reviews=reviews,
             titles={(item.repo, item.number): item.title for item in _items},
@@ -7118,6 +7230,7 @@ def run_pass(
     record_event=None,
     clock=None,
     as_json=False,
+    held_worktrees=None,
 ) -> int:
     """One pass: gate and print, or sync, claim, launch, merge, mirror and print.
 
@@ -7282,6 +7395,7 @@ def run_pass(
             review_reader=review_reader,
             driven=driven,
             as_json=as_json,
+            held_worktrees=held_worktrees,
             **args,
         )
     try:
@@ -7329,6 +7443,7 @@ def run_pass(
                 comments_for=comments_for,
                 record_event=record_event,
                 clock=clock,
+                held_worktrees=held_worktrees,
                 **args,
             )
     except LockHeld as held:

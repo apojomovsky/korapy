@@ -684,8 +684,9 @@ class ProductionLauncherStartTest(unittest.TestCase):
         agent = drive.mint_agent("acme/app", 7, host="host-1", now=2000.0)
         unit = launcher("blue", "acme/app", 7, "start", agent, "Title 7", now=2000.0)
         self.assertEqual(unit, "blue-agent-app-7")
-        self.assertEqual(len(self.started), 1)
-        self.assertIn(f"--unit={unit}", self.started[0])
+        starts = [argv for argv in self.started if argv[:1] == ["systemd-run"]]
+        self.assertEqual(len(starts), 1)
+        self.assertIn(f"--unit={unit}", starts[0])
         entries = registry.load_all()
         self.assertEqual([entry["id"] for entry in entries], [unit])
         ticket = entries[0]["ticket"]
@@ -697,8 +698,9 @@ class ProductionLauncherStartTest(unittest.TestCase):
         agent = drive.mint_agent("acme/app", 7, host="host-1", now=2000.0)
         unit = launcher("blue", "acme/app", 7, "research", agent, "Title 7", now=2000.0)
         self.assertEqual(unit, "blue-agent-app-7")
-        self.assertEqual(len(self.started), 1)
-        self.assertIn(f"--unit={unit}", self.started[0])
+        starts = [argv for argv in self.started if argv[:1] == ["systemd-run"]]
+        self.assertEqual(len(starts), 1)
+        self.assertIn(f"--unit={unit}", starts[0])
         entries = registry.load_all()
         self.assertEqual([entry["id"] for entry in entries], [unit])
         self.assertEqual(entries[0]["role"], "research")

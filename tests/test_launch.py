@@ -25,7 +25,7 @@ import uuid
 from types import SimpleNamespace
 from unittest import mock
 
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 
 from korapy import accounts, board, cli, hold, host_ledger, launch, launchcli, models, paths
 from korapy import pressure, profiles, prompts, registry, resources, runtimes
@@ -79,6 +79,7 @@ class FakeSystem:
 
     def __init__(self):
         self.units = {}
+        self.workdirs = {}
         self.started = []
         self.stopped = []
         self.fail = None
@@ -89,6 +90,23 @@ class FakeSystem:
         return [(name, state, "running") for name, state in self.units.items()]
 
     def run(self, argv, timeout=None):
+        if argv[:3] == ["systemctl", "--user", "list-units"]:
+            lines = [f"{name}.service loaded {state} running" for name, state in self.units.items()]
+            return subprocess.CompletedProcess(argv, 0, "".join(line + "\n" for line in lines), "")
+        if argv[:3] == ["systemctl", "--user", "show"]:
+            blocks = []
+            for name in argv[3:]:
+                if name.startswith("--"):
+                    continue
+                short = name[: -len(".service")] if name.endswith(".service") else name
+                blocks.append(
+                    f"Id={short}.service\n"
+                    f"ActiveState={self.units.get(short, 'inactive')}\n"
+                    f"WorkingDirectory={self.workdirs.get(short, '')}"
+                )
+            return subprocess.CompletedProcess(
+                argv, 0, "".join(block + "\n\n" for block in blocks), ""
+            )
         self.started.append(list(argv))
         if self.fail:
             return subprocess.CompletedProcess(argv, 1, "", self.fail)
@@ -99,6 +117,10 @@ class FakeSystem:
         else:
             unit = next(arg.split("=", 1)[1] for arg in argv if arg.startswith("--unit="))
             self.units[unit] = "active"
+            for arg in argv:
+                if arg.startswith("--working-directory="):
+                    self.workdirs[unit] = arg.split("=", 1)[1]
+                    break
         return subprocess.CompletedProcess(argv, 0, "", "")
 
     def stop_fn(self, unit):
@@ -2458,6 +2480,123 @@ class RaceTest(OpsCase):
             units.started_units(session),
             ["korapy-agent-lib-5", "korapy-agent-lib-5-r1", "korapy-agent-lib-5-r2"],
         )
+
+
+class WorktreeHolderTest(OpsCase):
+    """A launch or resume refuses when another launcher's live unit holds the worktree."""
+
+    def worktree(self, repo="lib", number=5, slug="add-the-thing"):
+        return os.path.realpath(
+            os.path.join(self.root, "clones", repo, ".worktrees", f"{number}-{slug}")
+        )
+
+    def start(self, number=5):
+        unit, workdir = launch.launch(
+            self.target("lib"),
+            number,
+            "do the thing",
+            title="feat: add the thing",
+            list_fn=self.system.list_fn,
+            run=self.system.run,
+            usage=roomy,
+            host_ledger_fn=self.system.host_ledger_fn,
+        )
+        with open(
+            os.path.join(self.leaf("lib", number), "chat.jsonl"), "w", encoding="utf-8"
+        ) as handle:
+            handle.write("{}\n")
+        return unit, workdir
+
+    def resume(self, number=5, **kwargs):
+        kwargs.setdefault("hold_reason_fn", _free_hold)
+        kwargs.setdefault("list_fn", self.system.list_fn)
+        kwargs.setdefault("run", self.system.run)
+        kwargs.setdefault("usage", roomy)
+        kwargs.setdefault("host_ledger_fn", self.system.host_ledger_fn)
+        return launch.resume(self.target("lib"), number, "keep going", **kwargs)
+
+    def test_launch_refused_when_a_foreign_live_unit_holds_the_worktree(self):
+        self.system.units["other-launcher-lib-5"] = "active"
+        self.system.workdirs["other-launcher-lib-5"] = self.worktree()
+        with self.assertRaises(units.UnitExists) as caught:
+            self.start()
+        self.assertEqual(caught.exception.exit_code, 2)
+        self.assertIn("other-launcher-lib-5", str(caught.exception))
+        self.assertEqual(self.system.started, [])
+
+    def test_launch_refused_when_the_holder_uses_a_symlinked_worktree_path(self):
+        link = os.path.join(self.tmp, "linked-clone")
+        os.symlink(os.path.join(self.root, "clones", "lib"), link)
+        logical = os.path.join(link, ".worktrees", "5-add-the-thing")
+        self.system.units["other-launcher-lib-5"] = "active"
+        self.system.workdirs["other-launcher-lib-5"] = logical
+        with self.assertRaises(units.UnitExists) as caught:
+            self.start()
+        self.assertEqual(caught.exception.exit_code, 2)
+        self.assertIn("other-launcher-lib-5", str(caught.exception))
+        self.assertEqual(self.system.started, [])
+
+    def test_launch_allowed_when_the_holder_is_inactive(self):
+        self.system.units["other-launcher-lib-5"] = "inactive"
+        self.system.workdirs["other-launcher-lib-5"] = self.worktree()
+        unit, workdir = self.start()
+        self.assertEqual(unit, "korapy-agent-lib-5")
+        self.assertEqual(workdir, self.worktree())
+
+    def test_launch_allowed_when_nothing_holds_the_worktree(self):
+        unit, workdir = self.start()
+        self.assertEqual(unit, "korapy-agent-lib-5")
+        self.assertEqual(workdir, self.worktree())
+
+    def test_launch_refusal_names_the_holder_on_the_cli(self):
+        self.system.units["other-launcher-lib-5"] = "active"
+        self.system.workdirs["other-launcher-lib-5"] = self.worktree()
+        with redirect_stderr(io.StringIO()) as err:
+            code = launchcli.run_verb(
+                [
+                    "launch",
+                    "lib",
+                    "5",
+                    "--prompt-file",
+                    self.prompt_file(),
+                    "--title",
+                    "feat: add the thing",
+                    "--root",
+                    self.root,
+                ],
+                self.system.seams(),
+            )
+        self.assertEqual(code, 2)
+        self.assertIn("other-launcher-lib-5", err.getvalue())
+
+    def test_resume_refused_when_a_foreign_live_unit_holds_the_worktree(self):
+        unit, _ = self.start()
+        self.system.finish(unit)
+        started = len(self.system.started)
+        self.system.units["other-launcher-lib-5"] = "active"
+        self.system.workdirs["other-launcher-lib-5"] = self.worktree()
+        with self.assertRaises(units.UnitExists) as caught:
+            self.resume()
+        self.assertEqual(caught.exception.exit_code, 2)
+        self.assertIn("other-launcher-lib-5", str(caught.exception))
+        self.assertEqual(len(self.system.started), started)
+
+    def test_resume_allowed_when_the_holder_is_the_ticket_own_live_unit(self):
+        unit, workdir = self.start()
+        registry.done(unit)
+        self.assertEqual(self.system.workdirs.get(unit), workdir)
+        self.assertEqual(units.live_holder(workdir, run=self.system.run), unit)
+        blind = lambda prefix: []
+        resumed, _ = self.resume(list_fn=blind)
+        self.assertEqual(resumed, "korapy-agent-lib-5-r1")
+
+    def test_resume_allowed_when_the_holder_is_inactive(self):
+        unit, _ = self.start()
+        self.system.finish(unit)
+        self.system.units["other-launcher-lib-5"] = "inactive"
+        self.system.workdirs["other-launcher-lib-5"] = self.worktree()
+        resumed, _ = self.resume()
+        self.assertEqual(resumed, "korapy-agent-lib-5-r1")
 
 
 class RegistryCapTest(OpsCase):
