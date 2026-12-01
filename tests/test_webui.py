@@ -336,13 +336,15 @@ class SourceDiscipline(unittest.TestCase):
         # sort menu, placeholders) and the caps with it:
         # 82 KB a file, 170 KB total. Ticket 669 adds the doctor row
         # and the peek pane and the caps with it:
-        # 84 KB a file, 172 KB total.
+        # 84 KB a file, 172 KB total. Ticket 793 adds the project
+        # shares to the capacity card and the caps with it:
+        # 85 KB a file, 174 KB total.
         total = 0
         for name in WEB_FILES:
             size = len(web_bytes(name))
-            self.assertLessEqual(size, 84 * 1024, name)
+            self.assertLessEqual(size, 85 * 1024, name)
             total += size
-        self.assertLessEqual(total, 172 * 1024)
+        self.assertLessEqual(total, 174 * 1024)
 
     def test_poll_backoff_table_is_pinned(self):
         text = web_bytes("api.js").decode("utf-8")
