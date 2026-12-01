@@ -574,7 +574,7 @@ def _append_record(path, rec):
     """
     directory = os.path.dirname(path)
     if directory:
-        os.makedirs(directory, exist_ok=True)
+        paths.ensure_dir(directory)
     try:
         if os.path.getsize(path) >= ROTATE_BYTES:
             os.replace(path, path + ".1")

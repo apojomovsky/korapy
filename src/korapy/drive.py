@@ -3523,7 +3523,7 @@ def save_restarts(path, budgets):
     """Persist the budget stamps, atomically. Raises OSError."""
     parent = os.path.dirname(path)
     if parent:
-        os.makedirs(parent, exist_ok=True)
+        paths.ensure_dir(parent)
     paths.atomic_write_text(path, json.dumps(budgets, sort_keys=True))
 
 

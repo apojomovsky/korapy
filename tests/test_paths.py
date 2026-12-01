@@ -349,6 +349,29 @@ class DirModes(unittest.TestCase):
         self.assertEqual(oct(os.stat(target).st_mode & 0o777), oct(paths.DIR_MODE))
         self.assertEqual(paths.DIR_MODE, 0o700)
 
+    def test_ensure_dir_secures_new_parents_under_a_permissive_umask(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        target = os.path.join(tmp.name, "state", "projects", "blue", "coord")
+        old = os.umask(0o022)
+        try:
+            paths.ensure_dir(target)
+        finally:
+            os.umask(old)
+        for part in ("state", os.path.join("state", "projects")):
+            mode = os.stat(os.path.join(tmp.name, part)).st_mode & 0o777
+            self.assertEqual(oct(mode), oct(0o700), part)
+        self.assertEqual(os.stat(target).st_mode & 0o777, 0o700)
+
+    def test_ensure_dir_leaves_an_existing_parent_alone(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        parent = os.path.join(tmp.name, "state")
+        os.mkdir(parent, 0o755)
+        os.chmod(parent, 0o755)
+        paths.ensure_dir(os.path.join(parent, "projects", "blue"))
+        self.assertEqual(os.stat(parent).st_mode & 0o777, 0o755)
+
     def test_file_mode_is_owner_only(self):
         self.assertEqual(paths.FILE_MODE, 0o600)
 

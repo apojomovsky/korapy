@@ -401,15 +401,30 @@ def newest_session(repo, number, role=None, env=None, root=None):
 def ensure_dir(path, mode=DIR_MODE):
     """Create `path` and missing parents with `mode`, like `mkdir -p`.
 
-    The one owner for the converted host writers' directory modes
-    (state and config dirs, the board and hub stores, locks, tokens,
-    the `gh` shim dir): a permissive umask never leaves those trees
-    group-writable. Writers not yet converted still rely on the
-    `cli.main` umask instead. An existing directory is left as-is
-    (never tightened here): the doctor row reports an insecure mode
-    instead of silently changing it.
+    The one owner for host writers' directory modes (state and config
+    dirs, the board and hub stores, locks, tokens, the `gh` shim dir):
+    a permissive umask never leaves those trees group-writable, even
+    when the caller names a nested dir and the top-level state dir does
+    not exist yet. Every level created here carries `mode`; an existing
+    directory is left as-is (never tightened here): the doctor row
+    reports an insecure mode instead of silently changing it.
     """
-    os.makedirs(path, mode=mode, exist_ok=True)
+    target = os.path.normpath(path)
+    missing = []
+    cursor = target
+    while cursor and not os.path.isdir(cursor):
+        missing.append(cursor)
+        parent = os.path.dirname(cursor)
+        if parent == cursor:
+            break
+        cursor = parent
+    for directory in reversed(missing):
+        try:
+            os.mkdir(directory, mode)
+        except FileExistsError:
+            pass
+    if not os.path.isdir(target):
+        raise FileExistsError(f"{target} exists and is not a directory")
     return path
 
 
