@@ -10,6 +10,7 @@ recording fakes. No `gh`, no systemd, no network, no real state dir.
 
 import argparse
 import io
+import json
 import os
 import sqlite3
 import tempfile
@@ -20,7 +21,7 @@ from korapy import board, drive, drivehub, hub, paths, registry, settings, track
 from tests.test_drive import policy_source, stored
 from tests.test_drive_claims import FakeLauncher, drive_pass
 from tests.test_drive_stuck import AGENT, FakeStop, claimed
-from tests.test_tracker import FakeTracker, reading
+from tests.test_tracker import FakeTracker, item_payload, pull_payload, reading
 
 NOW = 2000.0
 HOST = "host-1"
@@ -1305,6 +1306,34 @@ class CmdDriveHubBuildTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIsNotNone(seen.get("driven"))
         self.assertEqual(seen["driven"], {"blue": frozenset({"acme/app"})})
+
+    def test_board_mode_reads_linked_pull_labels_from_repository_rest(self):
+        board_tracker = mock.Mock()
+        entry = trackers.RepoTracker("app", "acme/app", [], "board", board_tracker)
+        payloads = {
+            "repos/acme/app/issues/12": item_payload(
+                12, labels=[{"name": "hold"}], pull_request={}
+            ),
+            "repos/acme/app/pulls/12": pull_payload(12),
+        }
+
+        def run_pass(**kwargs):
+            self.assertEqual(kwargs["read_labels"]("pr", "acme/app", 12), ["hold"])
+            return 0
+
+        with (
+            mock.patch.object(trackers, "production_trackers", return_value=({"app": entry}, None)),
+            mock.patch.object(
+                drivehub,
+                "in_pass_gh_run",
+                side_effect=lambda args, **_: json.dumps(payloads[args[1]]),
+            ) as run,
+            mock.patch.object(drive, "run_pass", side_effect=run_pass),
+        ):
+            code, _logged, errors = self.run_non_plan()
+        self.assertEqual(code, 0, errors)
+        self.assertIn("repos/acme/app/issues/12", run.call_args_list[0].args[0])
+        board_tracker.item.assert_not_called()
 
     def test_non_plan_with_unusable_token_path_is_a_usage_error(self):
         with open(os.path.join(self.config, "config.toml"), "w", encoding="utf-8") as handle:

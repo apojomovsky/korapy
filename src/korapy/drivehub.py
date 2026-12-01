@@ -607,6 +607,13 @@ def cmd_drive(args: argparse.Namespace) -> int:
             override=quota_refresh_override,
         )
         forge = in_pass_forge(resolved=host_settings, carried=pass_transport)
+        # Board-backed item reads target issues. PR labels always live on the repository.
+        pull_tracker = trackers.production_tracker(
+            run=lambda args: in_pass_gh_run(args, run=pass_transport)
+        )
+
+        def pull_labels(repo, number):
+            return list(pull_tracker.item(repo, number).labels)
 
         def record_research_event(project, repo, number, findings_body):
             from korapy import coordevents
@@ -633,6 +640,7 @@ def cmd_drive(args: argparse.Namespace) -> int:
             out=sys.stdout,
             err=sys.stderr,
             hold_label=hold_label,
+            read_labels=drive.store_labels(store, moment, pull_labels=pull_labels),
             projects_fn=lambda: registered,
             tracker_factory=tracker_factory,
             operators=operators,
