@@ -545,10 +545,7 @@ class SettingReaders(unittest.TestCase):
     #: it: wiring a reader or removing the setting deletes the entry.
     #: Entries whose keys gain readers are deleted, not kept: a stale
     #: entry would silently excuse the key if its reader were ever removed.
-    ALLOWLIST = {
-        # No reader in src/korapy; wire a TTL reader or remove the setting.
-        "board.schema_max_age_s": "#947",
-    }
+    ALLOWLIST = {}
 
     def test_every_registered_setting_has_a_reader_or_an_entry(self):
         settings._load_providers()
