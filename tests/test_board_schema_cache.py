@@ -254,6 +254,45 @@ class CachedBoardSchemaTest(unittest.TestCase):
             with self.assertRaises(settings.SettingsError):
                 sync.cached_board_schema(self.store, SchemaTracker(), REPO, now=T0)
 
+    def test_a_cache_write_failure_keeps_the_live_schema(self):
+        tracker = SchemaTracker()
+        with mock.patch.object(
+            self.store, "board_schema_put", side_effect=board.StoreError("locked")
+        ):
+            found = sync.cached_board_schema(self.store, tracker, "example/other", now=T0)
+        self.assertEqual(found, schema())
+        self.assertEqual(tracker.schema_calls, 1)
+        # Nothing was stored, so the next pass reads live again.
+        found = sync.cached_board_schema(self.store, tracker, "example/other", now=T0 + 1)
+        self.assertEqual(found, schema())
+        self.assertEqual(tracker.schema_calls, 2)
+
+    def test_entries_are_independent_per_repo(self):
+        other = "example/other"
+        tracker = SchemaTracker()
+        sync.cached_board_schema(self.store, tracker, REPO, now=T0)
+        refreshed = BoardSchema(project_id="PVT_9", fields={})
+        second = SchemaTracker(result=refreshed)
+        found = sync.cached_board_schema(self.store, second, other, now=T0 + 3600)
+        self.assertEqual(found, refreshed)
+        # The first repo's entry is still fresh: no further call for it.
+        third = SchemaTracker(error=iface.TrackerError("must not be called"))
+        self.assertEqual(sync.cached_board_schema(self.store, third, REPO, now=T0 + 3600), schema())
+        self.assertEqual(third.schema_calls, 0)
+
+    def test_a_future_field_kind_refreshes_every_pass(self):
+        future = BoardSchema(
+            project_id="PVT_1",
+            fields={"board_status": FieldDef(id="F_wf", kind="multi_select", options={})},
+        )
+        tracker = SchemaTracker(result=future)
+        first = sync.cached_board_schema(self.store, tracker, REPO, now=T0)
+        self.assertEqual(first, future)
+        # The stored payload never validates, so every pass reads live.
+        second = sync.cached_board_schema(self.store, tracker, REPO, now=T0 + 1)
+        self.assertEqual(second, future)
+        self.assertEqual(tracker.schema_calls, 2)
+
 
 class BoardStepCacheTest(unittest.TestCase):
     """Two board steps over one store fetch the schema once, not per pass."""
