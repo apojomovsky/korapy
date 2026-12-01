@@ -107,6 +107,25 @@ class BranchGreenGateTest(unittest.TestCase):
         verdict = self.run_gate(gate_input, {REPO: None})
         self.assertNotEqual(verdict.code, "branch-green")
 
+    def test_red_refuses_research(self):
+        gate_input = candidate(kind="research")
+        verdict = self.run_gate(gate_input, {REPO: False})
+        self.assertEqual(verdict.verdict, "skip")
+        self.assertEqual(verdict.code, "branch-green")
+        self.assertIn("default branch", verdict.reason)
+
+    def test_unreadable_refuses_research(self):
+        gate_input = candidate(kind="research")
+        verdict = self.run_gate(gate_input, {REPO: None})
+        self.assertEqual(verdict.verdict, "skip")
+        self.assertEqual(verdict.code, "branch-green")
+
+    def test_green_passes_research(self):
+        gate_input = candidate(kind="research")
+        verdict = self.run_gate(gate_input, {REPO: True})
+        self.assertEqual(verdict.verdict, "research")
+        self.assertEqual(verdict.code, "")
+
     def test_red_allows_claimed_fix_and_review(self):
         for kind in ("fix", "review"):
             with self.subTest(kind=kind):
@@ -244,6 +263,53 @@ class BranchGreenPassTest(unittest.TestCase):
             forge,
         )
         self.assertEqual(forge.calls, [REPO])
+
+    def test_plan_names_branch_green_reason(self):
+        fake_tracker = FakeTracker([reading(repo=REPO, number=7, updated_at=1900.0)])
+        forge = FakeBranchForge(red={REPO})
+        store = stored(self.db, [(REPO, 7, "open")])
+        self.addCleanup(store.close)
+        out, err = io.StringIO(), io.StringIO()
+        code = drive_pass(
+            store,
+            self.lock,
+            out,
+            err,
+            found=[("blue", [(REPO, 7, "start")])],
+            policy_dir=self.policies,
+            fake_tracker=fake_tracker,
+            launcher=FakeLauncher(),
+            forge=forge,
+            now=NOW,
+            plan=True,
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("default branch is red", out.getvalue())
+        self.assertIn("branch-green", out.getvalue())
+
+    def test_repo_without_rows_costs_no_read(self):
+        fake_tracker = FakeTracker([reading(repo=REPO, number=7, updated_at=1900.0)])
+        forge = FakeBranchForge(green={REPO, OTHER})
+        store = stored(self.db, [(REPO, 7, "open")])
+        self.addCleanup(store.close)
+        out, err = io.StringIO(), io.StringIO()
+        launcher = FakeLauncher()
+        code = drive_pass(
+            store,
+            self.lock,
+            out,
+            err,
+            found=[("blue", [(REPO, 7, "start")])],
+            policy_dir=self.policies,
+            fake_tracker=fake_tracker,
+            launcher=launcher,
+            forge=forge,
+            driven={"blue": (REPO, OTHER)},
+            now=NOW,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(forge.calls, [REPO])
+        self.assertIn("branch-green calls 1", out.getvalue())
 
 
 class BranchGreenAutoMergeTest(unittest.TestCase):
@@ -389,9 +455,88 @@ class BranchGreenAutoMergeTest(unittest.TestCase):
         self.assertEqual(merged, [])
         self.assertIn("default branch", err.getvalue())
 
+    def _merge_harness(self, forge):
+        from korapy import reviewrecord
+        from tests.test_reviewrecord import prove_reviewer
+        from korapy.eligibility import LinkedPull
+
+        HEAD = "b" * 40
+        store = stored(self.db, [(REPO, 7, "open")])
+        self.addCleanup(store.close)
+        leaf = prove_reviewer("app", 7, "reviewer-1", self.sessions)
+        reviewrecord.write_record(
+            "app",
+            7,
+            HEAD,
+            reviewer="reviewer-1",
+            author="worker-1",
+            verdict="approve",
+            findings=[],
+            session=leaf,
+            sessions_root=self.sessions,
+        )
+        merged = []
+
+        def merge_run(candidate):
+            merged.append(candidate)
+            return drive.MergeOutcome(merged=True, merge_sha="d" * 40)
+
+        out, err = io.StringIO(), io.StringIO()
+        code = drive_pass(
+            store,
+            self.lock,
+            out,
+            err,
+            found=[("blue", [(REPO, 7, "start")])],
+            policy_dir=self.policies,
+            fake_tracker=FakeTracker([reading(repo=REPO, number=7, updated_at=1900.0)]),
+            launcher=FakeLauncher(),
+            review_reader=lambda repo, number: {
+                "repo": "app",
+                "number": 7,
+                "commit": HEAD,
+                "reviewer": "reviewer-1",
+                "author": "worker-1",
+                "verdict": "approve",
+                "findings": [],
+            },
+            index_for=lambda repo, budget, *, merged_since=None: (
+                {7: (LinkedPull(number=9, state="open"),)},
+                1,
+                True,
+            ),
+            merge_run=merge_run,
+            merge_auto=True,
+            forge=forge,
+            now=NOW,
+        )
+        return code, out, err, merged
+
+    def test_green_allows_auto_merge(self):
+        code, _out, err, merged = self._merge_harness(FakeBranchForge(green={REPO}))
+        self.assertEqual(code, 0)
+        self.assertEqual(len(merged), 1)
+        self.assertNotIn("default branch", err.getvalue())
+
+    def test_red_blocks_only_that_repo_merge(self):
+        from tests.test_forge import FakeForge
+
+        fake = FakeForge(branch_green={REPO: False, OTHER: True})
+        result, calls = drive.branch_green_map([REPO, OTHER], fake, cache={})
+        self.assertEqual(result, {REPO: False, OTHER: True})
+        self.assertEqual(calls, 2)
+
+
+def check_runs_payload(*runs):
+    """A check-runs answer from (status, conclusion) pairs."""
+    return {
+        "total_count": len(runs),
+        "check_runs": [{"status": status, "conclusion": conclusion} for status, conclusion in runs],
+    }
+
 
 class DefaultBranchGreenAdapterTest(unittest.TestCase):
-    def run_branch(self, branch="master", state="success", fail=()):
+    def run_branch(self, branch="master", state="success", runs=(), fail=()):
         calls = []
 
         def run(args):
@@ -403,23 +548,65 @@ class DefaultBranchGreenAdapterTest(unittest.TestCase):
                 return branch
             if key == ("api", "repos/acme/app/commits/master/status"):
                 return json.dumps({"state": state})
+            if key == (
+                "api",
+                "repos/acme/app/commits/master/check-runs?per_page=100",
+            ):
+                return json.dumps(check_runs_payload(*runs))
             raise AssertionError(f"unexpected call {args}")
 
         result = ghforge.GithubForge(run).default_branch_green("acme/app")
         return result, calls
 
-    def test_success_is_green(self):
-        green, calls = self.run_branch(state="success")
+    def test_success_with_no_checks_is_green(self):
+        green, calls = self.run_branch(state="success", runs=())
         self.assertTrue(green)
-        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(calls), 3)
 
-    def test_failure_is_red(self):
-        green, _ = self.run_branch(state="failure")
+    def test_success_with_passing_runs_is_green(self):
+        green, calls = self.run_branch(
+            state="success",
+            runs=[("completed", "success"), ("completed", "neutral"), ("completed", "skipped")],
+        )
+        self.assertTrue(green)
+        self.assertEqual(len(calls), 3)
+
+    def test_success_with_pending_run_is_red(self):
+        green, _ = self.run_branch(
+            state="success", runs=[("completed", "success"), ("in_progress", None)]
+        )
         self.assertFalse(green)
 
-    def test_pending_is_red(self):
-        green, _ = self.run_branch(state="pending")
+    def test_success_with_failing_run_is_red(self):
+        green, _ = self.run_branch(
+            state="success", runs=[("completed", "success"), ("completed", "failure")]
+        )
         self.assertFalse(green)
+
+    def test_failure_with_green_runs_is_red(self):
+        green, _ = self.run_branch(state="failure", runs=[("completed", "success")])
+        self.assertFalse(green)
+
+    def test_pending_with_no_runs_is_red(self):
+        green, _ = self.run_branch(state="pending", runs=())
+        self.assertFalse(green)
+
+    def test_bad_check_runs_shape_is_forge_error(self):
+        def run(args):
+            key = tuple(args)
+            if key == ("api", "repos/acme/app", "--jq", ".default_branch"):
+                return "master"
+            if key == ("api", "repos/acme/app/commits/master/status"):
+                return json.dumps({"state": "success"})
+            if key == (
+                "api",
+                "repos/acme/app/commits/master/check-runs?per_page=100",
+            ):
+                return json.dumps({"check_runs": [{"status": "completed"}]})
+            raise AssertionError(f"unexpected call {args}")
+
+        with self.assertRaises(forgeiface.ForgeError):
+            ghforge.GithubForge(run).default_branch_green("acme/app")
 
     def test_bad_repo_is_forge_error(self):
         with self.assertRaises(forgeiface.ForgeError):
@@ -437,18 +624,21 @@ class DefaultBranchGreenAdapterTest(unittest.TestCase):
 
         fake = FakeForge(branch_green={REPO: True, OTHER: False})
         cache: dict = {}
-        first = drive.branch_green_map([REPO, OTHER], fake, cache=cache)
-        second = drive.branch_green_map([REPO, OTHER], fake, cache=cache)
+        first, first_calls = drive.branch_green_map([REPO, OTHER], fake, cache=cache)
+        second, second_calls = drive.branch_green_map([REPO, OTHER], fake, cache=cache)
         self.assertEqual(first, {REPO: True, OTHER: False})
         self.assertEqual(second, first)
+        self.assertEqual(first_calls, 2)
+        self.assertEqual(second_calls, 0)
         self.assertEqual(sorted(fake.branch_requested), [REPO, OTHER])
 
     def test_branch_map_unreadable_is_none(self):
         from tests.test_forge import FakeForge
 
         fake = FakeForge()
-        result = drive.branch_green_map([REPO], fake, cache={})
+        result, calls = drive.branch_green_map([REPO], fake, cache={})
         self.assertEqual(result, {REPO: None})
+        self.assertEqual(calls, 1)
 
 
 if __name__ == "__main__":

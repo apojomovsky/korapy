@@ -636,22 +636,38 @@ def blocked_refusal(row, states=None) -> str | None:
     return None
 
 
-def branch_green_map(repos, forge, cache=None) -> dict:
-    """`{repo: True | False | None}` for the default-branch gate. Cached.
+def _branch_green_repos(items, union) -> list:
+    """Sorted repos in ``union`` with at least one row in ``items``. Pure.
 
-    One `default_branch_green` read per repository; hits in `cache`
-    (a `{repo: True | False | None}` the pass threads through) cost
+    The default-branch gate only needs the repositories the pass
+    actually holds rows for; a driven repository with no rows costs
+    no check-status read. Callers pass the pass's store rows and its
+    driven union; rows outside the union never reach the gate.
+    """
+    union_set = set(union or ())
+    repos = {item.repo for item in items or () if item.repo in union_set}
+    return sorted(repos)
+
+
+def branch_green_map(repos, forge, cache=None) -> tuple:
+    """``({repo: True | False | None}, calls)`` for the default-branch gate.
+
+    One ``default_branch_green`` read per repository; hits in ``cache``
+    (a ``{repo: True | False | None}`` the pass threads through) cost
     no call. True reads as green, False as red, None as unreadable
     (the forge raised): callers fail closed for fresh starts and
     merges on anything but True, and open for resumes. Never raises.
-    With `forge` None no reads happen and the result is empty; both
-    passes only call this when a forge is present, so an empty result
-    here never reaches the gate (the gate's disabled state is
-    `branch_green=None`, never `{}`).
+    ``calls`` counts the forge reads this call spent, so the pass
+    summary can show them. With ``forge`` None no reads happen and the
+    result is empty; both passes only call this when a forge is
+    present, so an empty result here never reaches the gate (the
+    gate's disabled state is ``branch_green=None``, never ``{}``).
+    The cache lives within one pass only.
     """
     if cache is None:
         cache = {}
     result = {}
+    calls = 0
     for repo in sorted(set(repos)):
         if repo in cache:
             result[repo] = cache[repo]
@@ -664,7 +680,8 @@ def branch_green_map(repos, forge, cache=None) -> dict:
             green = None
         cache[repo] = green
         result[repo] = green
-    return result
+        calls += 1
+    return result, calls
 
 
 def branch_green_refusal(repo, number, branch_green) -> str | None:
@@ -759,8 +776,11 @@ def gate(
     finished research holder never takes over as a reviewer: the
     research finish settles those rows instead. The row pulls are the one
     linked-pull source the policies read too, so the two never
-    disagree and the check costs no second lookup. Directly after it
-    the area lock refuses kind `start` only (a fix or resume
+    disagree and the check costs no second lookup. After those
+    linked-pull checks the default-branch gate refuses fresh `start`
+    and `research` rounds when the repo's default branch is not green
+    (see below). After it the area lock refuses kind `start` only (a
+    fix or resume
     reclassified as a fresh start on an unclaimed row counts as a
     start) when another ticket in the same project's driven set holds
     an overlapping label area: a live claim holds, as does an open
@@ -781,11 +801,11 @@ def gate(
     pulls (None) refuse every kind instead, failing closed like the
     hold labels, so a hold label sitting only on a linked pull is
     never missed; the first read error rides the row and names the
-    cause in the skip. Directly after it the default-branch gate
-    refuses fresh `start` and `research` rounds when the repo's
-    default branch is not green (`branch_green`, `{repo: True | False
-    | None}` once per pass, cached; None as a whole disables the
-    check): red and unreadable both refuse the fresh start with code
+    cause in the skip. The default-branch gate above refuses fresh
+    `start` and `research` rounds when the repo's default branch is
+    not green (`branch_green`, `{repo: True | False | None}` once per
+    pass, cached within the pass; None as a whole disables the check):
+    red and unreadable both refuse the fresh start with code
     `branch-green`, while claimed resume, fix and review rounds bypass
     it, so in-flight work can land the fix.
     """
@@ -2296,7 +2316,7 @@ SUMMARY_KINDS = ("resume", "fix", "review")
 PAST = {"resume": "resumed", "fix": "fixed", "review": "reviewed"}
 
 
-def render(rows, *, label, plan=True, pulls_calls=0, pulls_limited=False):
+def render(rows, *, label, plan=True, pulls_calls=0, pulls_limited=False, branch_calls=0):
     """The candidate table plus the summary line under `label`.
 
     Each row names its project, so two projects requesting the same
@@ -2305,8 +2325,9 @@ def render(rows, *, label, plan=True, pulls_calls=0, pulls_limited=False):
     launches exactly like a start); other proceeding kinds are named
     separately, and skipped rows count toward no kind. The summary
     also names the GitHub calls the pulls lookup spent (`pulls
-    calls`), so a listing regression is visible at once, and flags a
-    lookup that hit its cap (`pulls lookup limited`).
+    calls`) and the default-branch gate spent (`branch-green calls`),
+    so a listing regression is visible at once, and flags a lookup
+    that hit its cap (`pulls lookup limited`).
     """
     lines = []
     for row in rows:
@@ -2323,6 +2344,7 @@ def render(rows, *, label, plan=True, pulls_calls=0, pulls_limited=False):
     summary += f", pulls calls {pulls_calls}"
     if pulls_limited:
         summary += ", pulls lookup limited"
+    summary += f", branch-green calls {branch_calls}"
     lines.append(summary)
     return "\n".join(lines) + "\n"
 
@@ -2999,8 +3021,11 @@ def _pass(
     except (board.StoreError, sqlite3.Error) as problem:
         print(f"korapy drive: cannot read Status records: {problem}", file=err)
         return USAGE
+    branch_calls = 0
     if branch_green is None and forge is not None:
-        branch_green = branch_green_map(union, forge, cache=branch_green_cache)
+        branch_green, branch_calls = branch_green_map(
+            _branch_green_repos(items, union), forge, cache=branch_green_cache
+        )
     gated_rows, problems, _, pulls_calls, pulls_limited, _, _ = _gate_all(
         items,
         registered,
@@ -3035,7 +3060,15 @@ def _pass(
         )
         for gated in gated_rows
     ]
-    out.write(render(table, label=label, pulls_calls=pulls_calls, pulls_limited=pulls_limited))
+    out.write(
+        render(
+            table,
+            label=label,
+            pulls_calls=pulls_calls,
+            pulls_limited=pulls_limited,
+            branch_calls=branch_calls,
+        )
+    )
     for problem in problems:
         print(problem, file=err)
     return USAGE if problems else OK
@@ -6799,8 +6832,13 @@ def _launching_pass_body(
         print(f"korapy drive: cannot read Status records: {problem}", file=err)
         return finish(USAGE)
     area_configs = area_configs_for(registered)
+    branch_calls = 0
     if branch_green is None and forge is not None:
-        branch_green = branch_green_map(_driven_union(driven), forge, cache=branch_green_cache)
+        branch_green, branch_calls = branch_green_map(
+            _branch_green_repos(_items, _driven_union(driven)),
+            forge,
+            cache=branch_green_cache,
+        )
     gated_rows, problems, eligible_keys, pulls_calls, pulls_limited, pulls_by_key, pull_errors = (
         _gate_all(
             _items,
@@ -7033,7 +7071,12 @@ def _launching_pass_body(
     ]
     out.write(
         render(
-            table, label="pass", plan=False, pulls_calls=pulls_calls, pulls_limited=pulls_limited
+            table,
+            label="pass",
+            plan=False,
+            pulls_calls=pulls_calls,
+            pulls_limited=pulls_limited,
+            branch_calls=branch_calls,
         )
     )
     for problem in problems:

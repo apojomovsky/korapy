@@ -69,6 +69,14 @@ def _sha(value, field):
 #: pending; anything unnamed is a ``ForgeError``, never a guess.
 _FAILING_MERGEABLE = frozenset({"blocked", "behind", "unstable", "dirty", "draft", "has_hooks"})
 
+#: Check-run conclusions that read as green on the default branch.
+#: ``success`` is the passing run; ``neutral`` and ``skipped`` are the
+#: provider's non-failing terminal states (a skipped job never fails
+#: the branch). Anything else completed (``failure``, ``timed_out``,
+#: ``cancelled``, ``action_required``, ``startup_failure``, ``stale``)
+#: reads as red, never as green.
+_GREEN_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
+
 
 def _checks_state(payload, number):
     """``"passing"`` | ``"failing"`` | ``"pending"`` for a PR object."""
@@ -105,6 +113,38 @@ def _pending_checks(payload, label):
         if status != "completed":
             pending += 1
     return pending
+
+
+def _check_runs_green(payload, label):
+    """Whether every check run on ``label`` reads as green.
+
+    A run still running (``status`` anything but ``completed``) reads
+    as not green, and a completed run reads as green only when its
+    ``conclusion`` is in ``_GREEN_CONCLUSIONS``. An empty run list
+    reads as green: a branch with no checks has nothing failing it.
+    Anything but a list of objects with a string ``status`` (and, when
+    completed, a string ``conclusion``) is an unusable answer
+    (``ForgeError``), never a guess.
+    """
+    if not isinstance(payload, dict):
+        raise _shape(f"check runs on {label} are not an object")
+    runs = payload.get("check_runs")
+    if not isinstance(runs, list):
+        raise _shape(f"check runs on {label} are not a list")
+    for run in runs:
+        if not isinstance(run, dict):
+            raise _shape(f"check run on {label} is not an object")
+        status = run.get("status")
+        if not isinstance(status, str):
+            raise _shape(f"check run on {label} has no status")
+        if status != "completed":
+            return False
+        conclusion = run.get("conclusion")
+        if not isinstance(conclusion, str):
+            raise _shape(f"check run on {label} has no conclusion")
+        if conclusion not in _GREEN_CONCLUSIONS:
+            return False
+    return True
 
 
 def _merge_sha(payload, number, state):
@@ -372,7 +412,6 @@ class GithubForge:
         self._run = run
         self._pacer = pacer
         self._graphql_run = gh.run if graphql_run is None else graphql_run
-        self._branch_cache: dict[str, str] = {}
 
     def current_user(self) -> str:
         try:
@@ -669,24 +708,29 @@ class GithubForge:
     def default_branch_green(self, repo: str) -> bool:
         """Whether ``repo``'s default branch head is green.
 
-        Resolves the default branch through the cached repo object,
-        then reads its combined commit status. ``success`` reads as
-        green; ``failure``, ``error``, ``pending`` and ``expected``
-        read as not green, so anything but a proven pass fails
-        closed. A missing branch, an empty answer or an unknown state
+        Resolves the default branch through the repo object, then
+        reads both its combined commit status and its check runs. The
+        status ``success`` reads as green while ``failure``,
+        ``error``, ``pending`` and ``expected`` read as not green;
+        the check runs read as green only when every run completed
+        with a green conclusion (an empty run list reads as green, so
+        a branch with no checks has nothing failing it). Both signals
+        must read green, so either one failing closed keeps the gate
+        shut. A missing branch, an empty answer or an unknown state
         is ``ForgeError``, never a guess.
         """
         if not _REPO.fullmatch(repo or ""):
             raise forge.ForgeError(f"unusable forge repo {repo!r}")
         owner, name = repo.split("/", 1)
         try:
-            branch = gh.default_branch(owner, name, gh_run=self._run, cache=self._branch_cache)
+            branch = gh.default_branch(owner, name, gh_run=self._run)
         except Exception as err:
             raise forge.ForgeError(f"forge unreachable for {repo}: {err}") from err
         if not branch:
             raise forge.ForgeError(f"unusable default branch for {repo}")
+        ref = quote(branch, safe="")
         try:
-            payload = json.loads(self._get(f"repos/{repo}/commits/{quote(branch, safe='')}/status"))
+            payload = json.loads(self._get(f"repos/{repo}/commits/{ref}/status"))
         except forge.ForgeError:
             raise
         except Exception as err:
@@ -694,11 +738,19 @@ class GithubForge:
         if not isinstance(payload, dict):
             raise _shape(f"branch status for {repo} is not an object")
         state = payload.get("state")
-        if state == "success":
-            return True
         if state in ("failure", "error", "pending", "expected"):
             return False
-        raise _shape(f"branch status for {repo} is {state!r}")
+        if state != "success":
+            raise _shape(f"branch status for {repo} is {state!r}")
+        try:
+            runs = json.loads(
+                self._get(f"repos/{repo}/commits/{ref}/check-runs?per_page={PER_PAGE}")
+            )
+        except forge.ForgeError:
+            raise
+        except Exception as err:
+            raise forge.ForgeError(f"unusable branch check runs for {repo}: {err}") from err
+        return _check_runs_green(runs, repo)
 
 
 def repo_from_remote_url(url):

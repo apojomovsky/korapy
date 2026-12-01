@@ -1192,10 +1192,14 @@ class CmdDriveHubBuildTest(unittest.TestCase):
         branch_patch = mock.patch.object(
             drive,
             "branch_green_map",
-            side_effect=lambda repos, forge=None, cache=None: {repo: True for repo in repos},
+            side_effect=lambda repos, forge=None, cache=None: (
+                {repo: True for repo in repos},
+                0,
+            ),
         )
         branch_patch.start()
         self.addCleanup(branch_patch.stop)
+        self._branch_patch = branch_patch
 
     def run_plan(self):
         out, err = io.StringIO(), io.StringIO()
@@ -1299,6 +1303,32 @@ class CmdDriveHubBuildTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIsNotNone(seen.get("driven"))
         self.assertEqual(seen["driven"], {"blue": frozenset({"acme/app"})})
+
+    def test_plan_consults_forge_red_refuses_start(self):
+        from tests.test_forge import FakeForge
+
+        fake = FakeForge(branch_green={"acme/app": False})
+        self._branch_patch.stop()
+        self.addCleanup(self._branch_patch.start)
+        with mock.patch.object(drivehub, "in_pass_forge", return_value=fake):
+            code, logged, _errors = self.run_plan()
+        self.assertEqual(code, 0)
+        self.assertIn("acme/app#7", logged)
+        self.assertIn("branch-green", logged)
+        self.assertIn("default branch", logged)
+        self.assertEqual(fake.branch_requested, ["acme/app"])
+
+    def test_plan_without_forge_wiring_would_pass_silently(self):
+        seen = {}
+
+        def spy(*args, **kwargs):
+            seen.update(kwargs)
+            return 0
+
+        with mock.patch.object(drive, "run_pass", side_effect=spy):
+            code, _logged, _errors = self.run_plan()
+        self.assertEqual(code, 0)
+        self.assertIsNotNone(seen.get("forge"))
 
     def test_claiming_pass_hands_a_non_none_driven_to_run_pass(self):
         seen = {}
