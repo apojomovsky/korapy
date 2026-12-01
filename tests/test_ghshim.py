@@ -1450,6 +1450,10 @@ class AllowListTest(unittest.TestCase):
         ["auth", "status", "--show-token"],
         ["auth", "status", "--show-token=true"],
         ["auth", "status", "-t"],
+        # The token flag before the subcommand: normalization drops the
+        # flag and its neighbour together, so the shape must still refuse.
+        ["auth", "--show-token", "status"],
+        ["auth", "-t", "status"],
         ["auth", "git-credential", "store"],
         ["auth", "git-credential"],
         ["alias", "set", "mg", "pr merge"],

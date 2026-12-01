@@ -837,11 +837,22 @@ def _auth_refusal(words, cmd, role):
     every spelling, login, `git-credential` past `get`) is refused.
     """
     rest = cmd[1:]
+    # Before anything else: a token flag anywhere in the raw words
+    # refuses, even when normalization drops the flag and its neighbour
+    # together (`auth --show-token status` reads as bare `auth`, which
+    # the real `gh` rejects today, but a future `gh` could hoist the
+    # flag and print the token).
+    if _shows_token(words):
+        return _refuse(
+            " ".join(cmd[:2]),
+            role,
+            "no korapy verb shows tokens; ask the operator instead of using gh directly",
+        )
     if not rest:
         # Bare `gh auth`: help text, runs nothing.
         return None
     second = rest[0]
-    if second == "status" and not _shows_token(words):
+    if second == "status":
         return None
     # `cmd` (not `words`): flags before the subcommand must not shift
     # the position `gh` dispatches on. This is the credential helper
@@ -849,12 +860,6 @@ def _auth_refusal(words, cmd, role):
     # parentage never applies to it); `store` stays refused below.
     if second == "git-credential" and len(cmd) > 2 and cmd[2] == "get":
         return None
-    if _shows_token(words):
-        return _refuse(
-            " ".join(cmd[:2]),
-            role,
-            "no korapy verb shows tokens; ask the operator instead of using gh directly",
-        )
     return _refuse(
         " ".join(cmd[:2]),
         role,
