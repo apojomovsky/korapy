@@ -1,6 +1,6 @@
 # 22: the loop owns the pipeline
 
-Status: design, awaiting maintainer approval. No code ships with this doc.
+Status: design, awaiting maintainer approval (no product code ships with this doc).
 
 Today a coordinator does the mechanical steps around every pull
 request: queue a reviewer, read its verdict, send blocking findings
