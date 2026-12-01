@@ -1556,14 +1556,6 @@ def reprompt_message(repo, number, commit, author) -> str:
     )
 
 
-def _reprompt_mark(repo, number, gen, *, sessions_root=None):
-    """The resume mark path inside one reviewer session leaf."""
-    return os.path.join(
-        paths.role_session_dir(repo, number, "reviewer", gen, root=sessions_root),
-        REPROMPT_MARK,
-    )
-
-
 def _write_reprompt_mark(mark) -> bool:
     """Write the resume mark; False when it cannot be written.
 
@@ -1594,8 +1586,9 @@ def _remote_tip(clone, branch, run):
 def _reprompt_mark_for(repo, number, reviewer, *, tgt, sessions_root):
     """(mark, None) for the finished reviewer session leaf, or (None, refusal).
 
-    Resolves the owning target, the unit prefix and the generation of
-    the finished reviewer session to the resume mark path. Any failure
+    Confirms that the newest reviewer session, which resume will open,
+    started the finished unit. Unit generations count across roles;
+    session generations count only within a role. Any failure
     is a `(outcome, reason)` refusal and the skip stands.
     """
     if tgt is None:
@@ -1616,12 +1609,16 @@ def _reprompt_mark_for(repo, number, reviewer, *, tgt, sessions_root):
             "refused: the reviewer session is unknown",
             "the reviewer session is unknown",
         )
-    _short, _num, gen = parsed
     try:
-        mark = _reprompt_mark(tgt.repo, number, gen, sessions_root=sessions_root)
-    except paths.PathError as err:
+        session_dir = paths.newest_session(tgt.repo, number, "reviewer", root=sessions_root)
+        if session_dir is not None and reviewer in units.started_units(session_dir):
+            return os.path.join(session_dir, REPROMPT_MARK), None
+    except (paths.PathError, units.UnitsError) as err:
         return None, (f"refused: {err}", "the reviewer session is unknown")
-    return mark, None
+    return None, (
+        "refused: the reviewer session is unknown",
+        "the reviewer session is unknown",
+    )
 
 
 def _reprompt_one(repo, number, reviewer, *, title, tgt, mark, run):
@@ -6411,8 +6408,18 @@ def _launching_pass(
     )
     log_missing_reviews(out, finished, reviews, _released_rows(_items, freed), driven=driven)
     if reprompt_resume is not None:
+        missing = missing_review_records(
+            finished, reviews, _released_rows(_items, freed), driven=driven
+        )
+        # A same-pass release keeps the claim ID in `finished`. The role and
+        # outcome carry over only after resolve_finished matches the registry
+        # entry. Reprompt needs that entry's unit name to prove session ownership.
+        finished_units = finished_for or {}
         reprompt_missing_reviews(
-            missing_review_records(finished, reviews, _released_rows(_items, freed), driven=driven),
+            [
+                (repo, number, _finished_agent(finished_units.get((repo, number))) or reviewer)
+                for repo, number, reviewer in missing
+            ],
             finished=finished,
             reviews=reviews,
             titles={(item.repo, item.number): item.title for item in _items},
