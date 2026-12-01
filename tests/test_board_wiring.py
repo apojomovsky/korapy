@@ -1160,3 +1160,110 @@ class GraphqlCallerTagTest(unittest.TestCase):
         with mock.patch.object(boardmod, "_two_alias_data", side_effect=fake_two_alias):
             self.assertEqual(reader._graphql_body("query"), {})
         self.assertEqual(seen.get("caller"), "board")
+
+
+class SetupCallerTagTest(unittest.TestCase):
+    """The setup verbs' label-half reads log their own verb tag.
+
+    ``github setup`` reads labels as ``github`` and ``board sweep``
+    as ``board``, so neither collides with the loop reads' ``drive``
+    in ``gh-calls``; the threaded tag only touches the labels path, a
+    board entry with a table still builds its board tracker.
+    """
+
+    def labels_entry(self):
+        return trackers.SetupEntry(
+            name="app",
+            tracker_repo="acme/app",
+            operators=["alice"],
+            variant="labels",
+            board=None,
+            max_pages=5,
+            adopt_limit=1,
+        )
+
+    def read_caller(self, entry, **kwargs):
+        seen = {}
+
+        def paced(args, **call_kwargs):
+            seen.update(call_kwargs)
+            return json.dumps(item_payload(7))
+
+        with mock.patch.object(trackers, "paced_run_with_reset_wait", side_effect=paced):
+            item = trackers.setup_tracker(entry, **kwargs).item("acme/app", 7)
+        self.assertEqual(sorted(item.labels), ["priority:high", "ready"])
+        return seen.get("caller")
+
+    def test_labels_half_defaults_to_the_drive_caller(self):
+        self.assertEqual(self.read_caller(self.labels_entry()), "drive")
+
+    def test_labels_half_tags_the_threaded_caller(self):
+        self.assertEqual(self.read_caller(self.labels_entry(), caller="github"), "github")
+
+    def test_board_entry_with_a_table_ignores_the_caller(self):
+        entry = trackers.SetupEntry(
+            name="demo",
+            tracker_repo="example/demo",
+            operators=["alice"],
+            variant="board",
+            board=object(),
+            max_pages=5,
+            adopt_limit=1,
+        )
+        self.assertTrue(trackers.is_board_tracker(trackers.setup_tracker(entry, caller="github")))
+
+    def test_github_setup_wires_the_github_caller(self):
+        import argparse
+
+        from korapy import githubcli
+
+        seen = {}
+
+        def fake_setup_root(root, names, **kwargs):
+            seen.update(kwargs)
+            return 0
+
+        args = argparse.Namespace(
+            repo=[],
+            board=False,
+            populate=False,
+            plan=False,
+            area=None,
+            pool=None,
+            board_owner=None,
+            board_title=None,
+        )
+        with (
+            mock.patch.object(githubcli.settings, "find_root", return_value="/tmp/root"),
+            mock.patch.object(githubcli, "_production_cache", return_value=None),
+            mock.patch.object(githubcli, "setup_root", side_effect=fake_setup_root),
+        ):
+            self.assertEqual(githubcli.cmd_setup(args), 0)
+        self.assertIn("tracker_factory", seen)
+        factory = seen["tracker_factory"]
+        self.assertEqual(factory.keywords.get("caller"), "github")
+        self.assertEqual(self.read_caller(self.labels_entry(), **factory.keywords), "github")
+
+    def test_board_sweep_wires_the_board_caller(self):
+        import argparse
+
+        from korapy import boardcli
+        from korapy import drivestate
+
+        seen = {}
+
+        def fake_sweep_root(root, names, **kwargs):
+            seen.update(kwargs)
+            return 0
+
+        args = argparse.Namespace(repo=[], apply=False)
+        with (
+            mock.patch.object(boardcli.settings, "find_root", return_value="/tmp/root"),
+            mock.patch.object(drivestate, "lock_path", return_value="/tmp/drive.lock"),
+            mock.patch.object(boardcli, "sweep_root", side_effect=fake_sweep_root),
+        ):
+            self.assertEqual(boardcli.cmd_sweep(args), 0)
+        self.assertIn("tracker_factory", seen)
+        factory = seen["tracker_factory"]
+        self.assertEqual(factory.keywords.get("caller"), "board")
+        self.assertEqual(self.read_caller(self.labels_entry(), **factory.keywords), "board")

@@ -31,7 +31,9 @@ from korapy.github.gh import paced_run_with_reset_wait
 DRIVE_MERGE_BUDGET_S = 0
 
 
-def in_pass_gh_run(args, *, run=None, pacer=None, now=None, sleep=None, stop=None):
+def in_pass_gh_run(
+    args, *, caller="drive-merge", run=None, pacer=None, now=None, sleep=None, stop=None
+):
     """One `gh` call for the pass's own forge, with no reset wait.
 
     The same `paced_run_with_reset_wait` the other callers use, but
@@ -39,9 +41,11 @@ def in_pass_gh_run(args, *, run=None, pacer=None, now=None, sleep=None, stop=Non
     next pass. Merges are forge actions, so they draw the agent class,
     spending the reserve the loop's own reads stop at. The call log
     tag is `drive-merge`, apart from the loop reads' `drive`, so
-    `gh-calls` attributes pass merges on their own. `run`, `pacer`,
-    `now`, `sleep` and `stop` are injected for tests and default to
-    the real ones.
+    `gh-calls` attributes pass merges on their own. `caller` is the
+    call-log tag the runner logs (the pass's own forge merges as
+    `drive-merge`; the pass's linked-pull label reads as `drive`).
+    `run`, `pacer`, `now`, `sleep` and `stop` are injected for tests
+    and default to the real ones.
     """
     return paced_run_with_reset_wait(
         args,
@@ -51,7 +55,7 @@ def in_pass_gh_run(args, *, run=None, pacer=None, now=None, sleep=None, stop=Non
         now=now,
         sleep=sleep,
         stop=stop,
-        caller="drive-merge",
+        caller=caller,
         priority=gh.AGENT_PRIORITY,
     )
 
@@ -599,7 +603,9 @@ def cmd_drive(args: argparse.Namespace) -> int:
         # entry runner, so linked-pull reads count toward
         # `drive.rest_max_calls` and stop early once it is spent.
         pull_tracker = trackers.production_tracker(
-            run=rest_budget.wrap(lambda args: in_pass_gh_run(args, run=pass_transport))
+            run=rest_budget.wrap(
+                lambda args: in_pass_gh_run(args, run=pass_transport, caller="drive")
+            )
         )
 
         def pull_labels(repo, number):

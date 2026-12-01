@@ -454,16 +454,22 @@ def setup_entry(root, name, *, git) -> SetupEntry:
     )
 
 
-def setup_tracker(entry, *, run=None, pacer=None) -> iface.Tracker:
+def setup_tracker(entry, *, run=None, pacer=None, caller="drive") -> iface.Tracker:
     """One entry's label-half tracker, built lazily inside the setup loop.
 
     A labels entry and a board entry with a table go through the one
     factory exactly as the passes do; a board entry with no table goes
     through as a labels entry for its label half (labels are repository
     state and need no board), while its board half goes to the
-    provisioner. An unknown variant raises ``ValueError``.
+    provisioner. ``caller`` is the call-log tag the labels runner logs
+    (the ``korapy github`` verbs read as ``github``, the board sweep as
+    ``board``); a board entry with a table ignores it, the way the
+    passes' board readers tag ``board`` at their own sites. An unknown
+    variant raises ``ValueError``.
     """
-    if entry.variant == "board" and entry.board is None:
+    if entry.variant == "labels" or (entry.variant == "board" and entry.board is None):
+        if run is None:
+            run = functools.partial(paced_run_with_reset_wait, caller=caller)
         return build_tracker(
             variant="labels",
             board=None,
