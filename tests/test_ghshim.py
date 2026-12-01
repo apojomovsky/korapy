@@ -165,6 +165,8 @@ class CostTest(unittest.TestCase):
         self.assertEqual(ghshim.cost_for(["pr", "--repo", "o/r", "view", "12"]), 1.0)
         self.assertIsNone(ghshim.cost_for(["auth", "--hostname", "x", "status"]))
         self.assertEqual(ghshim.cost_for(["--repo", "o/r", "api", "repos/x", "-X", "DELETE"]), 5.0)
+        self.assertEqual(ghshim.cost_for(["-Ro/r", "api", "repos/x"]), 1.0)
+        self.assertEqual(ghshim.cost_for(["-Ro/r", "api", "repos/x", "-X", "DELETE"]), 5.0)
 
     def test_local_commands_are_not_paced(self):
         self.assertIsNone(ghshim.cost_for([]))
@@ -1496,6 +1498,7 @@ class AllowListTest(unittest.TestCase):
         ["api", "repos/o/r", "--method", "PATCH", "-f", "x=1"],
         ["api", "repos/o/r", "-f", "x=1"],
         ["--repo", "o/r", "api", "repos/o/r/issues/12", "-X", "DELETE"],
+        ["-Ro/r", "api", "repos/o/r/issues/12", "-X", "DELETE"],
         ["api", "graphql", "-f", "query=mutation { x }"],
         ["api", "graphql", "-F", "query=@q.graphql"],
     ]
@@ -1536,6 +1539,8 @@ class AllowListTest(unittest.TestCase):
         ["auth", "git-credential", "get"],
         ["auth", "--hostname", "example.com", "git-credential", "get"],
         ["api", "repos/o/r/pulls/12"],
+        ["-Ro/r", "api", "repos/o/r"],
+        ["-Ro/r", "api", "repos/o/r/pulls/12", "-X", "GET"],
         ["api", "repos/o/r/pulls/12", "-X", "GET"],
         ["api", "repos/o/r/pulls/12", "--method", "HEAD"],
         ["api", "repos/o/r/pulls/12", "-X", "GET", "-f", "x=1"],
