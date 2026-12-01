@@ -1,6 +1,6 @@
 # 05: the dashboard API (`korapy serve`)
 
-Status: design, not built. This doc fixes a read-only HTTP API over the
+Status: built (S1-S5 ship as `serve.py`; S6 is the takeoff ritual). This doc fixes a read-only HTTP API over the
 fleet state korapy already keeps, served by a new `korapy serve` verb
 from the standard library only. Nothing here changes the snapshot
 schema, the registry, the board store, the coordinator files, quota,
@@ -35,11 +35,15 @@ touched by a read (section 6).
 ## 1. What the API serves, and what it does not
 
 The single source of truth is the `korapy snapshot --json` document
-(schema version 4 today): `schema_version`, `fleet_header` (host, now,
+(schema version 7 today): `schema_version`, `fleet_header` (host, now,
 `tz_offset_s` and `now_iso` carrying the machine's local offset,
 live/stale/finished counts), `agents` rows (id, project, repo, number,
-runtime, role, profile, model, state, the panel facts `derived`,
-`idle_s` and `doing`, started_at, last_seen, note),
+runtime, role, profile, model, title, state, the panel facts `derived`,
+`idle_s` and `doing`, started_at, last_seen, note: `title` is the
+ticket's board title, null when the ticket is unknown), `tickets` rows
+(repo, number, title, project, pipeline `stage`, `round`, open
+`blocked_by` refs, linked `pull`, `since`, the drive's latest `wait`,
+board `board_status` with `board_matches`),
 `quota` (per
 provider state, windows, read_at, stale, mark, reader, error, plus the
 honest-panel facts `source`, `read_failed` and `error_trimmed`),
@@ -56,7 +60,21 @@ one record reader in `doctorrecord`; `unknown` when no run has been
 recorded, so the poll never runs a check or a GitHub call) and `plan` (the next starts with their named
 waits, identical waits collapsed with a count and the ticket list,
 and the next-pass countdown, `unknown` when the drive journal has no
-reading).
+reading), `github` (the GitHub request budget: `buckets` with one
+`remaining`/`limit`/`resets_at` reading per bucket (`rest` for the REST
+core budget, `graphql` for the GraphQL budget), `read_at` for the
+reading, and `pacing` with the pacer's remaining cooldown
+(`cooldown_remaining_s`, `limited`). The reading is the last one the
+`gh` seam recorded into its cache file, so no endpoint makes a GitHub
+call; both buckets read as null with null `read_at` when nothing has
+been recorded yet, rendered as "no reading yet") and `holds` (the
+paused/frozen loop with its reason and start, the open tickets wearing
+the hold label with null `by`, `since` and `reason` the store does not
+record, and the claim-held area locks: open-pull holders need a tracker
+read, so the pass-time lock stays wider than this list), and
+`needs_you` (one item per thing only the human can resolve, across
+every registered project, plus the `verdict` with the counts and the
+one plain sentence: see below).
 `GET /v1/snapshot` returns that
 document unchanged, built by the same `snapshot.build` with the same
 injected views, so the CLI and the API can never disagree.
@@ -105,6 +123,29 @@ the snapshot only summarizes:
   treat it as opaque). Archives (`journal-YYYY-MM-DD.jsonl`) are
   included when the cursor predates the live file, so a consumer that
   polls slowly still sees a continuous log.
+- `GET /v1/activity?since=&limit=`: one feed across every registered
+  project, newest first, plus a `shipped` list for the Home screen.
+  Entries merge each project's journal (`coord.read_entries`, archives
+  included) with its resolved coordinator events
+  (`coordevents.read_events`, resolved rows only), each tagged with
+  its project (`project`) and source (`journal` or `event`); journal
+  rows keep `at`, `holder`, `generation`, `kind`, `refs`, `text`, and
+  event rows keep `at` (the `resolved_at`), `id`, `kind`, `ref`,
+  `evidence`, `state`, `first_seen`, `resolved_at`. `shipped` lists
+  merged tickets with merge time and review rounds, newest first, from
+  local records only: closed board rows (merge time is
+  `tracker_updated_at`, falling back to `fetched_at`) with the
+  review-record count as `rounds` (`repo`, `number`, `title`,
+  `merged_at`, `rounds`). `since` keeps entries at or after that
+  epoch (timeless rows survive); `limit` pages newest first with the
+  same bounds style as the board route (default 100, maximum 1000: a
+  larger value clamps, it never errors), and caps `shipped` to the
+  same length. A non-number or negative `since` or a non-integer or
+  negative `limit` is a `400`. The bounds live as module constants in
+  `serve.py` (`ACTIVITY_LIMIT_DEFAULT`, `ACTIVITY_LIMIT_MAX`), not as
+  settings. In fixture mode the route answers the fixture file's
+  `activity` entry instead of the live host. No tracker or forge call
+  runs on this route, so polling it never touches the GitHub budget.
 - `GET /v1/tail?repo=&number=&last=`: one ticket's rendered agent
   activity via `launch.tail`, plain text, bounded by a server side
   maximum (default 200 lines, see section 6). This is activity lines
@@ -131,6 +172,101 @@ the snapshot only summarizes:
   authoritative degraded-state channel; `/v1/health` is only a
   roll-up of those same errors for polling dashboards, never a second
   verdict.
+
+### The tickets section
+
+One row per open ticket (plus tickets closed today) per project,
+sorted by `(project, repo, number)`. The `stage` is one of `queued`,
+`blocked`, `working`, `in review`, `fixing`, `shipping` or `merged`,
+decided by the one pure function in `tickets` from stored evidence
+only: the board row state, its stored `blocked_by` refs resolved
+against the stored ticket states, the store claim plus the live
+worker-agent rows from the registry, the open or merged linked pull
+(relinked offline from the stored pull-request rows), the ticket's
+local review records, and the board's Status column. No GitHub call
+feeds it: the board store, the registry and the session records are
+the whole input. `working` needs the claim plus a live worker
+agent: a stored claim with no live worker (a claim a finished
+reviewer kept, or any orphaned claim between passes) falls back to
+`queued`. A `blocked_by` entry no parser accepts blocks, like the
+dispatch gate, and the row shows it verbatim. `round` counts the
+ticket's attempt: 0 before any work, else 1 plus the fix rounds the
+reviews asked for. `pull` is the open linked pull number (else the
+merged one, else null). `since` is epoch seconds of the newest
+evidence behind the stage (the claim start, the pull update, the
+review time, the close, or the last sync read), null when unknown.
+`wait` is the drive's latest recorded wait reason for the ticket,
+null when the last pass named none. `board_status` carries the
+board's Status text (null when the project maps none) and
+`board_matches` is false exactly when that text says something the
+evidence does not: a review column with no open pull, a shipping
+column with no open pull, a done column with no merge or close, a
+claimed column with no claim or pull, or an available column beside
+a claim or an open pull. `shipped` stays a done word; `ship` and
+`shipping` name work still afloat, so they read against the open
+pull instead. Unrecognized wording never accuses: it reads true. A
+ticket whose board Status disagrees keeps its evidence stage, so
+the drift shows instead of silently winning. The section errors
+(degrading the server, like `drive`) when the store cannot be read;
+a missing store file reads as no tickets, and merged tickets older
+than today live only in the log.
+
+### The needs-you section
+
+One item per thing only the human can resolve, across every registered
+project (no `--project` needed: the section reads every project the
+host drives), sorted by kind, then project and ref. Each item carries
+`kind` (one of `decision`, `agent-lost`, `agent-failed`, `stuck`,
+`ci-failed`, `limit-blocked`, `doctor`), `project` (null for doctor
+items, which name no ticket), `ref` (`repo#n`, or the check name for
+doctor items), `title`, `why` (the cause in one sentence), `do` (what
+to do in one sentence), `since` (epoch seconds behind the item, null
+when the cause carries no time: decisions, limit waits and doctor
+rows), and `link` (the hash route that shows the cause: the ticket
+detail `#/t/<repo>/<n>`, the agent pane `#/a/<id>`, or `#/limits` for
+limits and doctor rows).
+
+The kinds, each from local evidence only, never a GitHub call:
+
+- `decision`: an open ticket with an Options block (an `Options:` line
+  followed by numbered options, with a `(recommended)` marker when the
+  author names one) or the needs-decision label. The loop will not
+  start it; only the human's answer moves it.
+- `agent-lost`: a stale registry entry (the process is gone, no exit
+  recorded). The `why` adds that the ticket is still claimed, so
+  nothing else picks it up, when the store holds a claim for it.
+- `agent-failed`: a finished entry whose outcome is an error or a
+  timeout.
+- `stuck`: a ticket row whose time in stage (`since`) passed the
+  per-stage constant in `tickets.STUCK_AFTER_S` (two hours for
+  `in review`, longer elsewhere). Merged rows never stick; a row with
+  no `since` never sticks.
+- `ci-failed`: a `shipping` ticket with recorded failed checks and no
+  live agent on it. The check state is an explicit input to the
+  builder; no host writer records it yet, so the kind stays quiet
+  until one lands.
+- `limit-blocked`: a ticket the last pass skipped with a skip code
+  that names a limit (the daily start cap, the provider allowance
+  gate, or an admission verdict). The project and title join through
+  the tickets rows; a wait for a ticket with no row stays unlisted.
+- `doctor`: one item per `fail` row of the last recorded `korapy
+  doctor` run, through the same reader the attention band uses, with
+  its detail as `why` and its fix text as `do`.
+
+What never becomes an item: a section that failed to build stays in
+its own `{"error"}` body (a broken registry skips the agent kinds, a
+broken drive skips the limit kind); a failed doctor read skips the
+doctor kind instead of listing it; and a failed quota build is not
+reported here at all (quota failures surface in the quota section).
+
+`verdict` carries the counts and one plain sentence for the Home
+screen: `needs_you` (the item count), `running` (live agents),
+`waiting` (limit-blocked items), `held` (held tickets plus one for a
+paused or frozen loop), and `sentence` (for example `2 things need
+you (1 running, 1 waiting, 0 held).`, or `Nothing needs you (...)`
+when the list is empty). The section errors (degrading the server,
+like `tickets`) only when its own inputs are wrong-shaped; missing
+inputs skip their kinds instead.
 
 What is NOT served in v1:
 
@@ -210,22 +346,32 @@ the message.
   guard's line (`tests/suiteguard.py` refuses every non-loopback
   address): loopback is the only address the suite can exercise, and
   production should need an explicit decision to go wider.
+- Host rule: on a loopback bind no token is required, so every
+  request, on the dashboard shell as well as the API, must carry a
+  loopback `Host` (`127.0.0.1`, `localhost` or `::1`, with any port);
+  anything else, including a missing or malformed `Host`, answers
+  `421` before routing or auth. A DNS rebinding page reaches the
+  loopback socket with the attacker's `Host`, so the rule stops it
+  before it can read a transcript. A remote bind keeps its token
+  rule below and skips this check; the hub enforces the same rule
+  on its own loopback binds.
 - Token: `<config_dir>/token`, resolved by one helper
   (`paths.api_token_path`, the same "one fact, one place" rule as
   every other path). The file holds one Bearer token. It is read at
   call time, compared in constant time, and never stored or logged;
   like every secret, it is never a setting (`settings.py`:
-  "Secrets are never settings"). On loopback with no token file, the
-  server serves openly: the loopback boundary is the auth, the same
-  posture as the state dir itself. On a non-loopback bind the token is
+  "Secrets are never settings"). On a loopback bind no token file is
+  needed: the Host rule above is the only gate, and it answers before
+  routing or auth. On a non-loopback bind the token is
   required and every request needs `Authorization: Bearer <token>`;
   without it the server answers `401` and logs only the fact of the
   rejection, never the presented value. A token file that exists but
   cannot be read is a configuration error instead (exit 4, section 4),
   on loopback too: failing closed keeps a broken credential from
-  reading as no credential. This matches the milestone 2
-  rule korapy already records: host plus Bearer token, never the
-  network layer, is the authentication.
+  reading as no credential.
+  This matches the milestone 2 rule korapy already records: host
+  plus Bearer token, never the network layer, is the
+  authentication.
 - Token file permissions: created `0600` when `korapy serve
   --new-token` mints one (the only write the verb ever does, to its
   own file); a token file readable beyond its owner warns on stderr
@@ -316,7 +462,11 @@ design in `08-hub-multihost.md`.
   read never touches the quota ledger or any other launch machinery.
   The `gh` seam is unreachable from any request handler, and a test
   asserts the transitive import closure (section 7). A dashboard that
-  polls forever cannot pace-limit the fleet.
+  polls forever cannot pace-limit the fleet. The `github` section is
+  the one place budget numbers appear, and it still makes no call: it
+  reads the cache file the seam maintains (`github-budget.json` in
+  the state dir, resolved through `paths`), which holds only the
+  numbers, never a token, login or header.
 - Cost bounds: a snapshot is local file reads plus one SQLite query
   set; `tail` is capped at a server side maximum (`serve.tail_max`,
   default 200 lines: a larger `last` is clamped, not refused);
@@ -379,12 +529,17 @@ takes injected views):
   every per-row `item()` call in one listing received the same `now`
   (a fake store or clock records the values); journal pagination returns
   a continuous log across the live file boundary using canned archives.
-- Security: non-loopback bind without `--allow-remote` and a token
-  refuses before listening (exit 4, asserted on the parser/validator,
-  not by binding); with token required, a missing or wrong Bearer is
-  `401` and the presented value never appears in logs (asserted with
-  a capturing log handler); `--allow-origin` echoes only configured
-  origins, never `*`.
+- Security: a non-loopback bind without `--allow-remote` or without
+  a token file refuses before listening (exit 4, asserted on the
+  parser/validator, not by binding); with a token required, a missing
+  or wrong Bearer is `401` and the presented value never appears in
+  logs (asserted with a capturing log handler, and a token-required
+  bind skips the Host check); a foreign, missing or malformed `Host`
+  on a loopback bind is `421` before routing or auth, on the
+  dashboard shell as well as the API (asserted with raw loopback
+  sockets carrying a rebinding `Host`, on GET and OPTIONS, for
+  `/v1/peek` and `/v1/snapshot`); `--allow-origin` echoes only
+  configured origins, never `*`.
 - Stream: an SSE response parses as `text/event-stream`, carries ids,
   and resumes from `Last-Event-ID` with no gaps against a canned
   journal; heartbeats arrive within the idle timeout; past

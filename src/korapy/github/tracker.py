@@ -63,6 +63,23 @@ _ALREADY_EXISTS_PHRASE_RE = re.compile(r"already[_-]?exists", re.IGNORECASE)
 _FIELD_PREFIX = {"agent": "agent:", "status": "status:"}
 
 
+def _union_newest(
+    first: list[iface.TrackerItem], second: list[iface.TrackerItem]
+) -> list[iface.TrackerItem]:
+    """Both feed walks' items, deduplicated newest-wins, oldest first.
+
+    Pure: the re-walk repeats the same ``since``, so an item updated
+    between the walks reads twice with two stamps; the newer reading
+    wins and the pass upserts in stable order.
+    """
+    by_key: dict[tuple[str, int], iface.TrackerItem] = {}
+    for item in (*first, *second):
+        key = (item.repo, item.number)
+        if key not in by_key or by_key[key].updated_at < item.updated_at:
+            by_key[key] = item
+    return sorted(by_key.values(), key=lambda item: item.updated_at)
+
+
 def priority_of(names) -> str:
     """The highest-ranked ``priority:*`` suffix in ``names``, else ``""``.
 
@@ -223,6 +240,17 @@ class GithubTracker:
         except Exception as err:
             raise self._write_error(err) from err
 
+    def seed_forks(self, known: dict[tuple[str, int], bool]) -> None:
+        """Prime the fork cache from the store's persisted flags.
+
+        A fork origin never changes, so a flag the store already holds
+        stays authoritative: the next ``_from_fork`` for that pull
+        request spends no ``pulls/{n}`` read. Seeding never overrides a
+        flag this tracker already read live in this pass.
+        """
+        for key, flag in known.items():
+            self._forks.setdefault(key, bool(flag))
+
     def _from_fork(self, repo, number) -> bool:
         """Whether PR ``number`` comes from a fork, cached per tracker.
 
@@ -345,8 +373,8 @@ class GithubTracker:
             raise _fail(f"page is not a list: {path}")
         return payload
 
-    def _feed(self, repo, since):
-        """Every issues-feed payload for ``repo`` since ``since`` (or all).
+    def _feed_pages(self, repo, since):
+        """Each issues-feed page for ``repo`` since ``since`` (or all), in order.
 
         Pages until a short page ends the list. A missing or malformed
         page is a ``TrackerError``, never a partial feed: a truncated
@@ -359,11 +387,35 @@ class GithubTracker:
         while True:
             path = base if page == 1 else f"{base}&page={page}"
             entries = self._page(path)
-            for entry in entries:
-                yield entry
+            yield entries
             if len(entries) < PER_PAGE:
                 return
             page += 1
+
+    def _feed(self, repo, since):
+        """Every issues-feed payload for ``repo`` since ``since`` (or all).
+
+        Pages until a short page ends the list. A missing or malformed
+        page is a ``TrackerError``, never a partial feed: a truncated
+        feed would read deleted items as still open.
+        """
+        for entries in self._feed_pages(repo, since):
+            for entry in entries:
+                yield entry
+
+    def _walk(self, repo, since):
+        """One feed walk as ``(items, multi_page)``, else ``TrackerError``.
+
+        ``multi_page`` is True when the walk needed more than one page:
+        offset paging shifts the later pages when an item updates
+        mid-walk, so the caller re-walks on the settled order.
+        """
+        found: list[iface.TrackerItem] = []
+        pages = 0
+        for entries in self._feed_pages(repo, since):
+            pages += 1
+            found.extend(self._parse(repo, entry) for entry in entries)
+        return found, pages > 1
 
     def item(self, repo: str, number: int) -> iface.TrackerItem:
         found, _ = self.read_issue(repo, number)
@@ -390,8 +442,17 @@ class GithubTracker:
     def changes(self, repo: str, cursor: str | None) -> tuple[list[iface.TrackerItem], str]:
         """Items updated since ``cursor``, and the cursor of the newest
         one seen. ``since`` is inclusive, so re-delivery of the newest
-        item is expected and harmless: the store upsert is idempotent."""
-        found = [self._parse(repo, entry) for entry in self._feed(repo, cursor)]
+        item is expected and harmless: the store upsert is idempotent.
+        A walk that needs more than one page walks once more from the
+        same cursor and unions both walks newest-wins: an item updated
+        mid-walk jumps to the tail and shifts the later offsets by one,
+        so the first walk skips one item that would sit below the
+        advanced cursor for good; the second walk runs on the settled
+        order and delivers it. A single-page walk costs no second walk,
+        and a failed re-walk fails closed, never partial."""
+        found, multi_page = self._walk(repo, cursor)
+        if multi_page:
+            found = _union_newest(found, self._walk(repo, cursor)[0])
         if not found:
             # Nothing newer: keep the cursor, or the beginning of time
             # when there is none yet. Either way it never moves backwards.
@@ -406,9 +467,19 @@ class GithubTracker:
         return found, iface.format_cursor(newest)
 
     def items(self, repo: str):
-        """Every item, oldest first, for a full resync."""
-        for entry in self._feed(repo, None):
-            yield self._parse(repo, entry)
+        """Every item, oldest first, for a full resync.
+
+        A listing that needs more than one page walks once more from
+        the start and unions both walks newest-wins, like the feed: an
+        item updated mid-walk jumps to the tail and shifts the later
+        offsets by one, so the first walk skips one item the resync
+        would then wrongly mark absent. A single-page listing costs no
+        second walk.
+        """
+        found, multi_page = self._walk(repo, None)
+        if multi_page:
+            found = _union_newest(found, self._walk(repo, None)[0])
+        yield from found
 
     def pulls_index(
         self, repo: str, max_calls: int, *, merged_since: float | None = None

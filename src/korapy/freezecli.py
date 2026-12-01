@@ -28,7 +28,7 @@ def _production_live_total():
 
 def cmd_start(args, *, live_total, sleep, now, out, err, freeze_file, pause_file):
     """Hold the pause, drain the agents, record the freeze."""
-    from korapy import freeze, units
+    from korapy import freeze, paths, units
 
     try:
         freeze.parse_until_refs(list(args.until or ()))
@@ -39,8 +39,8 @@ def cmd_start(args, *, live_total, sleep, now, out, err, freeze_file, pause_file
     try:
         directory = os.path.dirname(freeze_file)
         if directory:
-            os.makedirs(directory, exist_ok=True)
-        created = os.open(freeze_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+            paths.ensure_dir(directory)
+        created = os.open(freeze_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, paths.FILE_MODE)
         os.close(created)
     except FileExistsError:
         print("korapy freeze: a freeze is already active", file=err)
@@ -60,7 +60,9 @@ def cmd_start(args, *, live_total, sleep, now, out, err, freeze_file, pause_file
         )
         if owned:
             try:
-                created_pause = os.open(pause_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+                created_pause = os.open(
+                    pause_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, paths.FILE_MODE
+                )
             except FileExistsError:
                 owned = False
                 freeze.write_freeze(
@@ -198,7 +200,7 @@ def cmd_freeze(
     pause_file=None,
 ):
     """Run the verb. Seams default to the live host; tests pass fakes."""
-    from korapy import drive, freeze
+    from korapy import drivestate, freeze
     from korapy import paths as paths_mod
     from korapy import projects
 
@@ -210,7 +212,7 @@ def cmd_freeze(
         if freeze_file is None:
             freeze_file = freeze.freeze_path()
         if pause_file is None:
-            pause_file = drive.pause_path()
+            pause_file = drivestate.pause_path()
     except paths_mod.PathError as problem:
         print(f"korapy freeze: {problem}", file=err)
         return USAGE

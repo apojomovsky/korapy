@@ -5,20 +5,208 @@ H1 ships two verbs: `add-host` mints a host id and its bearer token
 `remove-host`, `release` and `rotate-token`. H6 adds three operations
 verbs: `export` writes the movable state as JSON (hosts, claims with
 epochs, no token material), `import` loads it into a fresh hub, and
-`backup` copies the database file. Every verb acts on the hub database
-from `paths.hub_db_path`, never on a worker host's state. Exit codes
-follow the public table: 0 ok, 2 a held port, 4 a usage or
+`backup` copies the database file. `heartbeat` renews this host's held
+claims every `hub.heartbeat_s` (`--once` posts one beat), and
+`install-timer` installs the user timer that posts that beat beside
+the drive timer. Every verb except `heartbeat` and `install-timer`
+acts on the hub database from `paths.hub_db_path`, never on a worker
+host's state; `heartbeat` reads the worker's board store instead and
+never touches the hub database. Exit codes follow the public table:
+0 ok, 2 a held port, 3 the hub is unreachable, 4 a usage or
 configuration error.
 """
 
 import argparse
 import errno
 import json
+import os
 import signal
 import sys
 import time
 
-OK, RACE, USAGE = 0, 2, 4
+OK, RACE, DOWN, USAGE = 0, 2, 3, 4
+
+#: The user timer that posts one heartbeat beat per gap, and the
+#: service it starts. One fact, one place: the install step writes
+#: these exact file names, and the timer pairs with the service by
+#: the shared basename, exactly like the drive units.
+HEARTBEAT_TIMER_NAME = "korapy-hub-heartbeat.timer"
+HEARTBEAT_SERVICE_NAME = "korapy-hub-heartbeat.service"
+
+
+def heartbeat_service_text(korapy_bin=None) -> str:
+    """The shipped heartbeat service unit: one `--once` beat, then exit. Pure.
+
+    `korapy_bin` is the binary the unit starts; None resolves the
+    shipped `make install` location from the drive units, so the one
+    binary fact stays in one place. The service posts exactly one
+    beat: the timer refires it every `hub.heartbeat_s`, so a hung
+    beat never blocks the next one and no daemon needs
+    supervising. The long-lived `korapy hub heartbeat` daemon stays
+    for foreground runs only; the operated path is this unit.
+    """
+    if korapy_bin is None:
+        from korapy import drive
+
+        korapy_bin = drive.TIMER_KORAPY_BIN
+    return (
+        "[Unit]\n"
+        "Description=post one hub heartbeat beat (one shot, then exit)\n"
+        "\n"
+        "[Service]\n"
+        "Type=oneshot\n"
+        f"ExecStart={korapy_bin} hub heartbeat --once\n"
+    )
+
+
+def heartbeat_timer_text(beat_s) -> str:
+    """The shipped heartbeat timer unit: one beat per `hub.heartbeat_s`. Pure.
+
+    `beat_s` is the `OnUnitInactiveSec=` gap in seconds, baked from
+    the `hub.heartbeat_s` setting at install time, so a changed gap
+    needs a reinstall, exactly like `drive.period`. A non-positive
+    gap raises `drive.TimerError` (exit 4) before anything is
+    written: the seam fails closed no matter which caller passes it.
+    There is no catch-up: a beat that outlasts the gap delays the
+    next one instead of stacking behind it.
+    """
+    from korapy import drive
+
+    if isinstance(beat_s, bool) or not isinstance(beat_s, int) or beat_s <= 0:
+        raise drive.TimerError(f"hub.heartbeat_s {beat_s!r} must be a positive number of seconds")
+    return (
+        "[Unit]\n"
+        "Description=post a hub heartbeat beat every hub.heartbeat_s\n"
+        "\n"
+        "[Timer]\n"
+        f"OnUnitInactiveSec={beat_s}s\n"
+        "\n"
+        "[Install]\n"
+        "WantedBy=timers.target\n"
+    )
+
+
+def heartbeat_unit_paths(env=None) -> tuple:
+    """(service path, timer path) the heartbeat install step writes. Pure.
+
+    The directory is the drive timer's systemd user dir: one
+    resolver for the dir, different file names for the units.
+    """
+    from korapy import drive
+
+    directory = drive.timer_dir(env)
+    return (
+        os.path.join(directory, HEARTBEAT_SERVICE_NAME),
+        os.path.join(directory, HEARTBEAT_TIMER_NAME),
+    )
+
+
+def _heartbeat_systemctl(args, run):
+    """Run one `systemctl --user` step of the heartbeat install: raise on failure.
+
+    A dead bus or a missing binary raises `units.Unreachable` (exit
+    3); any other failure raises `drive.TimerError` (exit 4) naming
+    the step. The heartbeat install owns this seam, exactly like the
+    drive install owns its own: no module but `drive` itself reaches
+    a private `drive._` name.
+    """
+    from korapy import drive, units
+
+    import subprocess
+
+    argv = ["systemctl", "--user", *args]
+    try:
+        proc = run(argv, timeout=drive.TIMER_TIMEOUT_S)
+    except (OSError, subprocess.SubprocessError) as err:
+        raise units.Unreachable(f"cannot run {' '.join(argv)}: {err}") from err
+    if proc.returncode == 127:
+        detail = (proc.stderr or "").strip() or "systemctl not found (exit 127)"
+        raise units.Unreachable(f"cannot run {' '.join(argv)}: {detail}")
+    if proc.returncode != 0:
+        tail = ((proc.stderr or "").strip().splitlines() or ["failed"])[-1]
+        if "failed to connect to bus" in tail.lower() or "no medium found" in tail.lower():
+            raise units.Unreachable(f"cannot run {' '.join(argv)}: {tail}")
+        raise drive.TimerError(f"cannot run {' '.join(argv)}: {tail}")
+
+
+def install_heartbeat_timer(*, env=None, run=None, korapy_bin=None, beat_s) -> tuple:
+    """Install and enable the heartbeat timer: the one explicit operator step.
+
+    Writes the service and timer units, reloads the manager, then
+    `enable --now` the timer. Returns the (service, timer) paths.
+    Only this function writes or enables heartbeat units: beats never
+    call it, and the CLI reaches it only through
+    `korapy hub install-timer`. The gap is the `hub.heartbeat_s`
+    value the caller resolved; a reinstall picks up a changed gap,
+    overwriting hand edits, exactly like the drive timer. A refused
+    gap writes nothing. A dead bus or a missing binary raises
+    `units.Unreachable` (exit 3); any other failure raises
+    `drive.TimerError` (exit 4) naming the step.
+    """
+    from korapy import drive, paths, units
+
+    if run is None:
+        run = units.default_run
+    if korapy_bin is None:
+        korapy_bin = drive.TIMER_KORAPY_BIN
+    text = heartbeat_timer_text(beat_s)
+    directory = drive.timer_dir(env)
+    try:
+        os.makedirs(directory, exist_ok=True)
+    except OSError as err:
+        raise drive.TimerError(f"cannot create {directory}: {err}") from None
+    service_path, timer_path = heartbeat_unit_paths(env)
+    try:
+        paths.atomic_write_text(service_path, heartbeat_service_text(korapy_bin))
+        paths.atomic_write_text(timer_path, text)
+    except OSError as err:
+        raise drive.TimerError(f"cannot write the heartbeat timer units: {err}") from None
+    _heartbeat_systemctl(["daemon-reload"], run)
+    _heartbeat_systemctl(["enable", "--now", HEARTBEAT_TIMER_NAME], run)
+    return service_path, timer_path
+
+
+def cmd_install_heartbeat_timer(args: argparse.Namespace) -> int:
+    """Install and enable the heartbeat timer: the explicit operator step.
+
+    The only path that writes or enables heartbeat units. Beats never
+    reach it: the `hub` verb calls it only for `install-timer`. The
+    gap comes from the `hub.heartbeat_s` setting, resolved here: a
+    reinstall picks up a changed gap. Single-host mode (no `hub.url`)
+    or a missing host id refuses with exit 4 before anything is
+    written: a timer whose every beat would fail closed is never
+    installed.
+    """
+    from korapy import drive, settings, units
+
+    _ = args
+    try:
+        resolved = settings.load()
+    except settings.SettingsError as problem:
+        _err(str(problem))
+        return USAGE
+    if not str(resolved["hub.url"] or "").strip():
+        _err("hub.url is empty: heartbeat needs a hub, register this host first")
+        return USAGE
+    if not str(resolved["hub.host_id"] or "").strip():
+        _err("hub.host_id is empty: heartbeat needs an id, register this host first")
+        return USAGE
+    beat_s = resolved["hub.heartbeat_s"]
+    if isinstance(beat_s, bool) or not isinstance(beat_s, int) or beat_s <= 0:
+        _err(f"hub.heartbeat_s {beat_s!r} must be a positive number of seconds")
+        return USAGE
+    try:
+        service_path, timer_path = install_heartbeat_timer(beat_s=beat_s)
+    except units.Unreachable as problem:
+        _err(str(problem))
+        return DOWN
+    except drive.TimerError as problem:
+        _err(str(problem))
+        return USAGE
+    sys.stdout.write(
+        f"installed {service_path}\ninstalled {timer_path}\nenabled {HEARTBEAT_TIMER_NAME}\n"
+    )
+    return OK
 
 
 def _err(text: str) -> None:
@@ -261,11 +449,120 @@ def cmd_backup(args: argparse.Namespace) -> int:
     return OK
 
 
+def _beat_once(mode, store, stop_unit) -> int:
+    from korapy import drive
+
+    try:
+        mode.heartbeat(
+            store,
+            stop_unit=stop_unit,
+            out=sys.stdout,
+            err=sys.stderr,
+            now=time.time(),
+        )
+    except drive.HubGone as gone:
+        print(f"korapy hub heartbeat: hub unreachable, keeping held work ({gone})")
+        return DOWN
+    except drive.HubConfigError as problem:
+        _err(str(problem))
+        return USAGE
+    return OK
+
+
+def cmd_heartbeat(args: argparse.Namespace) -> int:
+    from korapy import board, drive, drivehub, paths, projects, settings
+    from korapy import syncli
+
+    try:
+        resolved = settings.load()
+    except settings.SettingsError as err:
+        _err(str(err))
+        return USAGE
+    if not str(resolved["hub.url"] or "").strip():
+        _err("hub.url is empty: heartbeat needs a hub, register this host first")
+        return USAGE
+    if not str(resolved["hub.host_id"] or "").strip():
+        _err("hub.host_id is empty: heartbeat needs an id, register this host first")
+        return USAGE
+    beat_s = resolved["hub.heartbeat_s"]
+    if isinstance(beat_s, bool) or not isinstance(beat_s, int) or beat_s <= 0:
+        _err(f"hub.heartbeat_s {beat_s!r} must be a positive number of seconds")
+        return USAGE
+    try:
+        store = board.open_store()
+    except board.StoreError as err:
+        _err(str(err))
+        return USAGE
+    with store:
+        try:
+            mode = drivehub.hub_mode_for(resolved, token_path=paths.hub_token_path())
+        except (drive.HubConfigError, paths.PathError) as problem:
+            _err(str(problem))
+            return USAGE
+        try:
+            registered = projects.load_all()
+        except projects.ProjectsError as problem:
+            _err(str(problem))
+            return USAGE
+        try:
+            entries: dict = {}
+            for project in registered:
+                try:
+                    names = settings.repo_names(project.root)
+                except settings.SettingsError as err:
+                    _err(str(err))
+                    return USAGE
+                operators, problem = syncli.repo_operators(project.root, names, syncli._git)
+                if problem is not None:
+                    _err(str(problem))
+                    return USAGE
+                entries[project.root] = operators
+            repo_map = drive.production_repo_maps(registered, resolved=entries)
+        except settings.SettingsError as problem:
+            _err(str(problem))
+            return USAGE
+        stop_unit = drive.production_stopper(registered, mapping=repo_map)
+        if args.once:
+            return _beat_once(mode, store, stop_unit)
+
+        # The daemon loop contract: refused configuration exits 4 at
+        # once (before the first beat above, or instead of the next
+        # one), never retried and never slept on. A down hub instead
+        # retries every beat: the daemon prints one line and sleeps
+        # `hub.heartbeat_s`, so renewals resume on their own when the
+        # hub is back, inside the lease. Ctrl-C and SIGTERM both stop
+        # the daemon with exit 0.
+        def _stop(signum, frame) -> None:
+            raise SystemExit(0)
+
+        previous = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGTERM, _stop)
+        try:
+            while True:
+                try:
+                    result = _beat_once(mode, store, stop_unit)
+                except KeyboardInterrupt:
+                    return OK
+                if result == USAGE:
+                    return USAGE
+                try:
+                    time.sleep(beat_s)
+                except KeyboardInterrupt:
+                    return OK
+        finally:
+            if previous is not None:
+                signal.signal(signal.SIGTERM, previous)
+
+
 def cmd_hub(args: argparse.Namespace) -> int:
     if args.hub_verb == "add-host":
         return cmd_add_host(args)
     if args.hub_verb == "serve":
         return cmd_serve(args)
+    if args.hub_verb == "heartbeat":
+        return cmd_heartbeat(args)
+    if args.hub_verb == "install-timer":
+        return cmd_install_heartbeat_timer(args)
     if args.hub_verb == "remove-host":
         return cmd_remove_host(args)
     if args.hub_verb == "release":
@@ -302,6 +599,19 @@ def add_parser(sub) -> None:
     p.add_argument("--reason", default="", help="why the claim is released (logged)")
     p = verbs.add_parser("rotate-token", help="revoke one host's token and mint its replacement")
     p.add_argument("--id", required=True, help="stable operator-assigned host id")
+    p = verbs.add_parser(
+        "heartbeat",
+        help="renew this host's held hub claims every hub.heartbeat_s (one beat with --once)",
+    )
+    p.add_argument(
+        "--once",
+        action="store_true",
+        help="post one heartbeat beat and exit",
+    )
+    p = verbs.add_parser(
+        "install-timer",
+        help="install the heartbeat timer: post `hub heartbeat --once` every hub.heartbeat_s",
+    )
     p = verbs.add_parser("serve", help="run the hub claim service")
     p.add_argument("--bind", default="127.0.0.1", help="address to bind (default 127.0.0.1)")
     p.add_argument(

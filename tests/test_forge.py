@@ -1513,6 +1513,44 @@ class ReviewThreadsTest(unittest.TestCase):
         with self.assertRaises(forge.ForgeError):
             adapter.review_threads("acme/lib", 7)
 
+    def test_rate_limit_retries_after_the_reported_reset(self):
+        from korapy.github import gh
+        from tests.test_board_fields import FakePacer
+
+        data = threads_data(decision="APPROVED")
+        calls = []
+
+        def fake_run(args, **kwargs):
+            calls.append(list(args))
+            if list(args) == ["api", "rate_limit"]:
+                return json.dumps({"resources": {"core": {"reset": 0}, "graphql": {"reset": 1000}}})
+            if len([c for c in calls if c != ["api", "rate_limit"]]) == 1:
+                raise gh.GhError("unavailable", "GraphQL: API rate limit exceeded")
+            return json.dumps({"data": data})
+
+        pacer = FakePacer()
+        adapter = ghforge.GithubForge(fake_run, pacer=pacer, graphql_run=fake_run)
+        threads = adapter.review_threads("acme/lib", 7)
+        # The GraphQL reset already passed, so the retry ran at once.
+        self.assertFalse(threads.change_requested)
+        self.assertEqual(len([c for c in calls if c != ["api", "rate_limit"]]), 2)
+        self.assertIn(["api", "rate_limit"], calls)
+        self.assertEqual(pacer.cooldowns, [])
+
+    def test_unreadable_reset_gives_up_as_forge_error(self):
+        from korapy.github import gh
+        from tests.test_board_fields import FakePacer
+
+        def fake_run(args, **kwargs):
+            if list(args) == ["api", "rate_limit"]:
+                raise RuntimeError("no route for rate_limit")
+            raise gh.GhError("unavailable", "GraphQL: API rate limit exceeded")
+
+        adapter = ghforge.GithubForge(fake_run, pacer=FakePacer(), graphql_run=fake_run)
+        with self.assertRaises(forge.ForgeError) as caught:
+            adapter.review_threads("acme/lib", 7)
+        self.assertIn("giving up after", str(caught.exception))
+
     def test_bad_repo_never_calls_the_runner(self):
         adapter, run = self.adapter(threads_data(decision="APPROVED"))
         with self.assertRaises(forge.ForgeError):

@@ -15,6 +15,7 @@ import dataclasses
 import io
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import tempfile
@@ -27,7 +28,7 @@ from unittest import mock
 from contextlib import redirect_stdout
 
 from korapy import accounts, board, cli, hold, host_ledger, launch, launchcli, models, paths
-from korapy import pressure, profiles, registry, resources, runtimes
+from korapy import pressure, profiles, prompts, registry, resources, runtimes
 from korapy import settings, units
 from korapy.runtimes import muse, omp
 from tests.test_profiles_launch import FakeStore
@@ -128,16 +129,48 @@ class FakeSystem:
 
 
 class OpsCase(unittest.TestCase):
-    """A temp ops root with two real clones, a fake service manager, and temp dirs."""
+    """A temp ops root with two real clones, a fake service manager, and temp dirs.
+
+    The bare origins, seeds and clones are built once per class; each test
+    copies the template into a fresh temp dir and repoints the clones at
+    its own origins, so tests stay isolated without paying git per test.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.template = tempfile.mkdtemp(prefix="korapy-launch-template-")
+        cls.addClassCleanup(shutil.rmtree, cls.template, True)
+        root = os.path.join(cls.template, "ops")
+        os.makedirs(os.path.join(root, "clones"))
+        for name in REPOS:
+            cls.make_template_clone(root, name)
+        with open(os.path.join(root, settings.PROJECT_FILE), "w", encoding="utf-8") as h:
+            h.write(TOML)
+
+    @classmethod
+    def make_template_clone(cls, root, name):
+        origin = os.path.join(cls.template, f"{name}.git")
+        seed = os.path.join(cls.template, f"seed-{name}")
+        git_in(cls.template, "init", "-q", "--bare", "-b", "main", origin)
+        git_in(cls.template, "init", "-q", "-b", "main", seed)
+        git_in(seed, "commit", "-q", "--allow-empty", "-m", "one")
+        git_in(seed, "remote", "add", "origin", origin)
+        git_in(seed, "push", "-q", "origin", "main")
+        git_in(cls.template, "clone", "-q", origin, os.path.join(root, "clones", name))
 
     def setUp(self):
         self.tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="korapy-launch-"))
+        shutil.copytree(self.template, self.tmp, dirs_exist_ok=True)
         self.root = os.path.join(self.tmp, "ops")
-        os.makedirs(os.path.join(self.root, "clones"))
         for name in REPOS:
-            self.make_clone(name)
-        with open(os.path.join(self.root, settings.PROJECT_FILE), "w", encoding="utf-8") as h:
-            h.write(TOML)
+            git_in(
+                os.path.join(self.root, "clones", name),
+                "remote",
+                "set-url",
+                "origin",
+                os.path.join(self.tmp, f"{name}.git"),
+            )
         kept = {k: v for k, v in os.environ.items() if not k.startswith("KORAPY_")}
         env = dict(kept)
         env.update(
@@ -150,16 +183,6 @@ class OpsCase(unittest.TestCase):
         self.enterContext(mock.patch.object(omp, "binary", return_value="/fake/omp"))
         self.enterContext(mock.patch.object(muse, "binary", return_value="/fake/muse"))
         self.system = FakeSystem()
-
-    def make_clone(self, name):
-        origin = os.path.join(self.tmp, f"{name}.git")
-        seed = os.path.join(self.tmp, f"seed-{name}")
-        git_in(self.tmp, "init", "-q", "--bare", "-b", "main", origin)
-        git_in(self.tmp, "init", "-q", "-b", "main", seed)
-        git_in(seed, "commit", "-q", "--allow-empty", "-m", "one")
-        git_in(seed, "remote", "add", "origin", origin)
-        git_in(seed, "push", "-q", "origin", "main")
-        git_in(self.tmp, "clone", "-q", origin, os.path.join(self.root, "clones", name))
 
     def target(self, repo="lib"):
         return launch.target(self.root, repo)
@@ -175,7 +198,7 @@ class OpsCase(unittest.TestCase):
 
     def leaf(self, repo, number, role="worker"):
         """The ticket's newest session leaf of `role`; None when never launched."""
-        return paths.newest_session(repo, number, role)
+        return prompts.newest_session(repo, number, role)
 
     def worktrees_of(self, repo):
         clone = os.path.join(self.root, "clones", repo)
@@ -360,6 +383,85 @@ class MaxTimeTest(OpsCase):
         )
         self.assertEqual(closed, [unit])
         self.assertEqual(self.entry(unit)["outcome"], "timed-out")
+
+
+class ModelAndRoleTest(OpsCase):
+    """Ticket 847: agent rows always carry model, role and title.
+
+    Every launch path records `model` and `role` in the registry
+    entry; `role` is never null for a launched agent (a launch with
+    no role runs as the worker role and records it).
+    """
+
+    def start(self, number=5, **kwargs):
+        kwargs.setdefault("title", "feat: add the thing")
+        return launch.launch(
+            self.target("lib"),
+            number,
+            "do the thing",
+            list_fn=self.system.list_fn,
+            run=self.system.run,
+            usage=roomy,
+            host_ledger_fn=self.system.host_ledger_fn,
+            **kwargs,
+        )
+
+    def entry(self, unit):
+        (found,) = [item for item in registry.load_all() if item["id"] == unit]
+        return found
+
+    def test_a_worker_launch_without_a_role_records_worker(self):
+        unit, _ = self.start(number=5)
+        self.assertEqual(self.entry(unit)["role"], "worker")
+
+    def test_a_worker_launch_records_the_model_refinement(self):
+        unit, _ = self.start(number=6, model="provider-a/model-1")
+        found = self.entry(unit)
+        self.assertEqual(found["role"], "worker")
+        self.assertEqual(found["model"], "provider-a/model-1")
+
+    def test_a_reviewer_launch_records_reviewer(self):
+        unit, _ = self.start(number=7, role="reviewer", model="provider-a/model-1")
+        found = self.entry(unit)
+        self.assertEqual(found["role"], "reviewer")
+        self.assertEqual(found["model"], "provider-a/model-1")
+
+    def test_a_resume_records_the_session_role_and_model(self):
+        unit, _ = self.start(number=8, model="provider-a/model-1")
+        session = self.leaf("lib", 8)
+        with open(os.path.join(session, "chat.jsonl"), "w", encoding="utf-8") as handle:
+            handle.write(
+                json.dumps(
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": [
+                                {
+                                    "type": "toolCall",
+                                    "name": "bash",
+                                    "intent": "run the tests",
+                                    "arguments": {},
+                                }
+                            ],
+                        }
+                    }
+                )
+                + "\n"
+            )
+        self.system.finish(unit)
+        resumed, _ = launch.resume(
+            self.target("lib"),
+            8,
+            "keep going",
+            hold_reason_fn=_free_hold,
+            list_fn=self.system.list_fn,
+            run=self.system.run,
+            usage=roomy,
+            host_ledger_fn=self.system.host_ledger_fn,
+        )
+        found = self.entry(resumed)
+        self.assertEqual(found["role"], "worker")
+        self.assertEqual(found["model"], "provider-a/model-1")
 
 
 class AdmitTest(OpsCase):
@@ -1343,6 +1445,12 @@ class PushEnvTest(OpsCase):
                 found[key] = value
         return found
 
+    def test_the_unit_env_names_the_agent_and_its_session(self):
+        unit, _ = self.start()
+        env = self.setenv(self.system.started[-1])
+        self.assertEqual(env["KORAPY_AGENT_ID"], unit)
+        self.assertEqual(env["KORAPY_SESSION"], self.leaf("lib", 5))
+
     def test_the_fallback_env_reaches_the_unit(self):
         unit, _ = self.start()
         env = self.setenv(self.system.started[-1])
@@ -1356,6 +1464,7 @@ class PushEnvTest(OpsCase):
         with mock.patch.object(runtimes, "get", return_value=FakeAdapter()):
             _, _ = self.start(number=6, role="reviewer")
         env = self.setenv(self.system.started[-1])
+        self.assertEqual(env["KORAPY_SESSION"], self.leaf("lib", 6, role="reviewer"))
         self.assertEqual(env["GIT_CONFIG_COUNT"], "4")
         self.assertEqual(env["GIT_TERMINAL_PROMPT"], "0")
 
@@ -1631,11 +1740,11 @@ class ReviewerWiringTest(OpsCase):
         (found,) = [e for e in registry.load_all() if e["id"] == unit]
         self.assertEqual(found["role"], "reviewer")
 
-    def test_a_launch_without_a_role_records_no_role(self):
+    def test_a_launch_without_a_role_records_worker(self):
         _, unit = self.start(None)
         self.assertFalse(os.path.exists(os.path.join(self.leaf("lib", 5), "role")))
         (found,) = [e for e in registry.load_all() if e["id"] == unit]
-        self.assertIsNone(found["role"])
+        self.assertEqual(found["role"], "worker")
 
     def test_the_cli_role_flag_records_the_role_in_the_registry(self):
         out, err = io.StringIO(), io.StringIO()
@@ -1695,7 +1804,7 @@ class ReviewerWiringTest(OpsCase):
             )
         self.assertEqual(len(self.system.started), before)
 
-    def test_a_relaunch_without_a_role_leaves_the_reviewer_record_alone(self):
+    def test_a_relaunch_without_a_role_starts_a_worker_generation(self):
         _, unit = self.start("reviewer")
         self.system.finish(unit)
         _, relaunched = self.start(None)
@@ -1703,7 +1812,7 @@ class ReviewerWiringTest(OpsCase):
             self.assertEqual(h.read(), "reviewer\n")
         self.assertFalse(os.path.exists(os.path.join(self.leaf("lib", 5), "role")))
         (found,) = [e for e in registry.load_all() if e["id"] == relaunched]
-        self.assertIsNone(found["role"])
+        self.assertEqual(found["role"], "worker")
 
     def test_resume_uses_the_role_reread_under_the_spawn_lock(self):
         class ResumableAdapter(FakeAdapter):
@@ -2599,11 +2708,11 @@ class RoleSessionIsolationTest(OpsCase):
 
     def test_a_reviewer_launch_keeps_the_worker_session(self):
         worker_unit, _ = self.start("worker", prompt="worker prompt")
-        worker_session = paths.newest_session("lib", 5, "worker")
+        worker_session = prompts.newest_session("lib", 5, "worker")
         self.assertIsNotNone(worker_session)
         self.system.finish(worker_unit)
         _, _ = self.start("reviewer", prompt="reviewer prompt")
-        reviewer_session = paths.newest_session("lib", 5, "reviewer")
+        reviewer_session = prompts.newest_session("lib", 5, "reviewer")
         self.assertIsNotNone(reviewer_session)
         self.assertNotEqual(worker_session, reviewer_session)
         self.assertEqual(self.read(worker_session, "prompt.md").splitlines()[0], "worker prompt")
@@ -2615,7 +2724,7 @@ class RoleSessionIsolationTest(OpsCase):
         self.system.finish(worker_unit)
         reviewer_unit, _ = self.start("reviewer")
         self.system.finish(reviewer_unit)
-        with open(os.path.join(paths.newest_session("lib", 5, "worker"), "chat.jsonl"), "w") as h:
+        with open(os.path.join(prompts.newest_session("lib", 5, "worker"), "chat.jsonl"), "w") as h:
             h.write(json.dumps({"message": {"role": "assistant", "content": "worker work"}}) + "\n")
         resumed, _ = launch.resume(
             self.target("lib"),
@@ -2635,7 +2744,9 @@ class RoleSessionIsolationTest(OpsCase):
         self.system.finish(worker_unit)
         reviewer_unit, _ = self.start("reviewer")
         self.system.finish(reviewer_unit)
-        with open(os.path.join(paths.newest_session("lib", 5, "reviewer"), "chat.jsonl"), "w") as h:
+        with open(
+            os.path.join(prompts.newest_session("lib", 5, "reviewer"), "chat.jsonl"), "w"
+        ) as h:
             h.write(
                 json.dumps({"message": {"role": "assistant", "content": "review notes"}}) + "\n"
             )
@@ -2679,7 +2790,7 @@ class RoleSessionIsolationTest(OpsCase):
     def test_a_legacy_single_dir_session_resumes_as_the_worker(self):
         worker_unit, _ = self.start("worker")
         self.system.finish(worker_unit)
-        with open(os.path.join(paths.newest_session("lib", 5, "worker"), "chat.jsonl"), "w") as h:
+        with open(os.path.join(prompts.newest_session("lib", 5, "worker"), "chat.jsonl"), "w") as h:
             h.write(json.dumps({"message": {"role": "assistant", "content": "legacy work"}}) + "\n")
         resumed, _ = launch.resume(
             self.target("lib"),
@@ -2759,7 +2870,7 @@ runtime = "muse"
         self.assertEqual((code, err), (0, ""))
         unit = out.split()[1]
         self.assertEqual(self.registered_runtime(unit), "muse")
-        session = paths.newest_session("lib", 5, "worker")
+        session = prompts.newest_session("lib", 5, "worker")
         with open(os.path.join(session, "runtime"), encoding="utf-8") as handle:
             self.assertEqual(handle.read(), "muse\n")
 
@@ -2887,7 +2998,7 @@ runtime = "muse"
             tracker=FakeTracker([]),
         )
         self.assertEqual((code, err), (0, ""))
-        recorded = profiles.recorded_profile(paths.newest_session("lib", 5, "worker"))
+        recorded = profiles.recorded_profile(prompts.newest_session("lib", 5, "worker"))
         self.assertIsNotNone(recorded)
         assert recorded is not None
         self.assertEqual(recorded.name, "fast")
@@ -2920,7 +3031,7 @@ runtime = "muse"
             tracker=FakeTracker([]),
         )
         self.assertEqual((code, err), (0, ""))
-        session = paths.newest_session("lib", 5, "worker")
+        session = prompts.newest_session("lib", 5, "worker")
         with open(os.path.join(session, "muse.json"), encoding="utf-8") as handle:
             self.assertEqual(json.load(handle)["reasoning_effort"], "low")
         argv = self.system.started[-1]
@@ -2943,7 +3054,7 @@ runtime = "muse"
             tracker=FakeTracker([]),
         )
         self.assertEqual((code, err), (0, ""))
-        session = paths.newest_session("lib", 5, "worker")
+        session = prompts.newest_session("lib", 5, "worker")
         with open(os.path.join(session, "options.json"), encoding="utf-8") as handle:
             self.assertEqual(json.load(handle), {"auto_approve": False})
         self.assertNotIn("--auto-approve", self.system.started[-1])
@@ -2973,7 +3084,7 @@ runtime = "muse"
             tracker=FakeTracker([]),
         )
         self.assertEqual((code, err), (0, ""))
-        session = paths.newest_session("lib", 5, "worker")
+        session = prompts.newest_session("lib", 5, "worker")
         with open(os.path.join(session, "muse.json"), encoding="utf-8") as handle:
             config = json.load(handle)
         self.assertEqual(config["reasoning_effort"], "medium")
@@ -3039,7 +3150,7 @@ runtime = "muse"
         code, out, _ = self.verb("launch", "lib", "5", "--role", "worker", "--title", "feat: go")
         self.assertEqual(code, 0)
         self.system.finish(out.split()[1])
-        leaf = paths.newest_session("lib", 5, "worker")
+        leaf = prompts.newest_session("lib", 5, "worker")
         with open(os.path.join(leaf, "chat.jsonl"), "w", encoding="utf-8") as handle:
             handle.write(json.dumps({"message": {"role": "assistant", "content": "work"}}) + "\n")
         with open(os.path.join(leaf, "options.json"), "w", encoding="utf-8") as handle:
@@ -3092,7 +3203,7 @@ runtime = "muse"
             tracker=FakeTracker([]),
         )
         self.assertEqual((code, err), (0, ""))
-        session = paths.newest_session("lib", 5, "worker")
+        session = prompts.newest_session("lib", 5, "worker")
         with open(os.path.join(session, "muse.json"), encoding="utf-8") as handle:
             self.assertEqual(json.load(handle)["reasoning_effort"], "low")
         argv = self.system.started[-1]
@@ -3131,7 +3242,7 @@ runtime = "muse"
             tracker=FakeTracker([]),
         )
         self.assertEqual((code, err), (0, ""))
-        session = paths.newest_session("lib", 5, "worker")
+        session = prompts.newest_session("lib", 5, "worker")
         with open(os.path.join(session, "muse.json"), encoding="utf-8") as handle:
             self.assertNotIn("reasoning_effort", json.load(handle))
         argv = self.system.started[-1]
@@ -3207,7 +3318,7 @@ runtime = "muse"
             tracker=FakeTracker([]),
         )
         self.assertEqual((code, err), (0, ""))
-        session = paths.newest_session("lib", 5, "worker")
+        session = prompts.newest_session("lib", 5, "worker")
         with open(os.path.join(session, "muse.json"), encoding="utf-8") as handle:
             self.assertEqual(json.load(handle)["reasoning_effort"], "medium")
         argv = self.system.started[-1]
@@ -3246,7 +3357,7 @@ runtime = "muse"
             tracker=None,
         )
         self.system.finish(unit)
-        session = paths.newest_session("lib", 5, "worker")
+        session = prompts.newest_session("lib", 5, "worker")
         recorded = profiles.recorded_profile(session)
         self.assertIsNotNone(recorded)
         assert recorded is not None
@@ -3281,7 +3392,7 @@ runtime = "muse"
         code, out, _ = self.verb("launch", "lib", "5", "--role", "worker", "--title", "feat: go")
         self.assertEqual(code, 0)
         self.system.finish(out.split()[1])
-        session = paths.newest_session("lib", 5, "worker")
+        session = prompts.newest_session("lib", 5, "worker")
         with open(os.path.join(session, "chat.jsonl"), "w", encoding="utf-8") as handle:
             handle.write(json.dumps({"message": {"role": "assistant", "content": "work"}}) + "\n")
         with open(os.path.join(session, "muse_session_id"), "w", encoding="utf-8") as handle:
@@ -3297,7 +3408,7 @@ runtime = "muse"
         code, out, _ = self.verb("launch", "lib", "5", "--role", "worker", "--title", "feat: go")
         self.assertEqual(code, 0)
         self.system.finish(out.split()[1])
-        session = paths.newest_session("lib", 5, "worker")
+        session = prompts.newest_session("lib", 5, "worker")
         with open(os.path.join(session, "chat.jsonl"), "w", encoding="utf-8") as handle:
             handle.write(json.dumps({"message": {"role": "assistant", "content": "work"}}) + "\n")
         code, _, err = self.verb(
@@ -3339,7 +3450,7 @@ runtime = "muse"
             tracker=FakeTracker([]),
         )
         self.assertEqual((code, err), (0, ""))
-        recorded = profiles.recorded_profile(paths.newest_session("lib", 5, "worker"))
+        recorded = profiles.recorded_profile(prompts.newest_session("lib", 5, "worker"))
         self.assertIsNotNone(recorded)
         assert recorded is not None
         self.assertEqual(recorded.name, "slow")
@@ -3379,7 +3490,7 @@ runtime = "muse"
         code, out, _ = self.verb("launch", "lib", "5", "--role", "worker", "--title", "feat: go")
         self.assertEqual(code, 0)
         self.system.finish(out.split()[1])
-        with open(os.path.join(paths.newest_session("lib", 5, "worker"), "chat.jsonl"), "w") as h:
+        with open(os.path.join(prompts.newest_session("lib", 5, "worker"), "chat.jsonl"), "w") as h:
             h.write(json.dumps({"message": {"role": "assistant", "content": "work"}}) + "\n")
         code, out, err = self.verb(
             "resume",
@@ -3460,7 +3571,7 @@ runtime = "muse"
         )
         self.assertEqual(code, 0)
         self.system.finish(out.split()[1])
-        session = paths.newest_session("lib", 5, "worker")
+        session = prompts.newest_session("lib", 5, "worker")
         with open(os.path.join(session, "chat.jsonl"), "w", encoding="utf-8") as handle:
             handle.write(json.dumps({"message": {"role": "assistant", "content": "work"}}) + "\n")
 
@@ -3534,7 +3645,7 @@ runtime = "muse"
             tracker=FakeTracker([]),
         )
         self.assertEqual((code, err), (0, ""))
-        session = paths.newest_session("lib", 5, "worker")
+        session = prompts.newest_session("lib", 5, "worker")
         with open(os.path.join(session, "muse.json"), encoding="utf-8") as handle:
             self.assertEqual(json.load(handle)["reasoning_effort"], "medium")
         argv = self.system.started[-1]

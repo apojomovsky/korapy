@@ -192,6 +192,22 @@ def primary(chains, role=DEFAULT_ROLE):
     return chain[0]
 
 
+def missing_default_chain(runtime, chains) -> bool:
+    """Whether runs on `runtime` with `chains` silently use its default model.
+
+    True when the runtime falls back to its own default model
+    (`runtimes.DEFAULT_MODEL_RUNTIMES`) and no `[models.default]` chain
+    is declared. The doctor warns on it and `init` writes a placeholder
+    for it; both go through here, so the two agree on which runtimes
+    have a default model.
+    """
+    from korapy import runtimes
+
+    if runtime not in runtimes.DEFAULT_MODEL_RUNTIMES:
+        return False
+    return not (chains or {}).get(DEFAULT_ROLE)
+
+
 def bare_id(entry):
     """The model id without its provider prefix: the part after the first `/`.
 

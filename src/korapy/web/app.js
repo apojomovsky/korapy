@@ -59,7 +59,7 @@ import {
 // The document schema this shell renders. Newer documents proceed
 // (additive); older or missing ones render as unsupported. Pinned
 // by the suite against the server's own schema number.
-const EXPECTED_SCHEMA_VERSION = 4;
+const EXPECTED_SCHEMA_VERSION = 7;
 
 let seenMs = null;
 let failures = 0;

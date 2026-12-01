@@ -44,6 +44,12 @@ REGISTERED_NOTE = "(registered agent, counts until its heartbeat goes stale)"
 #: The unit's environment entry that names the agent, read by the agent's hooks.
 AGENT_ID_VAR = "KORAPY_AGENT_ID"
 
+#: The unit's environment entry naming its own session leaf, read by
+#: `korapy review record` as the default `--session`: the gate binds
+#: a record to the session that wrote it, so the reviewer passes its
+#: own leaf without spelling a host path.
+SESSION_VAR = "KORAPY_SESSION"
+
 #: The session file holding the prompt role the launch ran with, so a
 #: resume runs the same reviewer mode. Absent for prompt-file launches
 #: and for sessions launched before roles were recorded.
@@ -206,7 +212,7 @@ def target(root, repo, env=None, flags=None):
 def _leaves(tgt, number):
     """Every leaf session of the ticket, through the one session resolver."""
     try:
-        return paths.ticket_sessions(tgt.repo, number)
+        return prompts.ticket_sessions(tgt.repo, number)
     except paths.PathError as err:
         raise LaunchError(str(err)) from None
 
@@ -214,7 +220,7 @@ def _leaves(tgt, number):
 def _newest(tgt, number, role):
     """The ticket's newest session dir of `role`, or None."""
     try:
-        return paths.newest_session(tgt.repo, number, role)
+        return prompts.newest_session(tgt.repo, number, role)
     except paths.PathError as err:
         raise LaunchError(str(err)) from None
 
@@ -554,6 +560,7 @@ def unproven(tgt, number, *, list_fn):
 def _env(adapter, session, unit, extra=None):
     env = dict(adapter.env(session))
     env[AGENT_ID_VAR] = unit
+    env[SESSION_VAR] = session
     if extra:
         env.update(extra)
     return env
@@ -1074,7 +1081,7 @@ def launch(
             unit,
             number,
             model,
-            role,
+            session_role,
             runtime=session_runtime,
             profile=selection.profile.name,
             limit_s=limit_s,
@@ -1199,7 +1206,7 @@ def _write_session(
     id and the run's id cannot differ.
     """
     try:
-        os.makedirs(session, exist_ok=True)
+        paths.ensure_dir(session)
         paths.atomic_write_text(os.path.join(session, "prompt.md"), prompt)
         runtimes.record(session, runtime)
         if role is not None:
@@ -1448,12 +1455,14 @@ def resume(
                 controllers_read,
             ),
         )
+        # A resumed agent always records its role: the session's own when
+        # it names one, else the resume's (worker when no role was asked).
         _register_started(
             tgt,
             unit,
             number,
             model,
-            recorded,
+            recorded or role,
             runtime=session_runtime,
             profile=profile_name,
             limit_s=limit_s,
