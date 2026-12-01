@@ -1,8 +1,6 @@
 # 17: reviewers that end with prose and no record
 
-Status: approved (option 1) and implemented: the loop reorders
-the reviewer prompt checklist-first and resumes a recordless
-reviewer once. This doc decides how the loop recovers when a
+Status: built (option 1: the loop reorders the reviewer prompt checklist-first and resumes a recordless reviewer once). This doc decides how the loop recovers when a
 reviewer finishes with a prose verdict and never runs `korapy
 review record`.
 
@@ -145,7 +143,7 @@ reviewer itself would record a self-review, which
 `write_record` refuses.
 
 Mark: one empty `.reprompted` file in the newest reviewer
-session leaf resolved by `paths.newest_session`. The pass
+session leaf resolved by `prompts.newest_session`. The pass
 uses the finished reviewer unit from the registry, including
 when it released a drive claim in the same pass. It verifies
 that `units.log` in the leaf recorded that unit. If the leaf
@@ -245,8 +243,8 @@ first-wins (`write_record`: a retry with the same reviewer
 and verdict is a no-op, anything else is refused), so the
 gate reads the winner and never a duplicate. Mark placement
 tests use a fake sessions root: with `.reprompted` inside
-the reviewer leaf, `paths._legacy_session` stays false and
-`paths.ticket_sessions` returns the same leaves as without
+the reviewer leaf, `prompts._legacy_session` stays false and
+`prompts.ticket_sessions` returns the same leaves as without
 the mark. Runtime side: fake `resume_handle` per
 runtime, reviewer stays read-only after resume (existing
 launch guarantee). No test touches the network, a real

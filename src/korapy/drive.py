@@ -1392,7 +1392,7 @@ def _reprompt_mark_for(repo, number, reviewer, *, tgt, sessions_root):
             "the reviewer session is unknown",
         )
     try:
-        session_dir = paths.newest_session(tgt.repo, number, "reviewer", root=sessions_root)
+        session_dir = prompts.newest_session(tgt.repo, number, "reviewer", root=sessions_root)
         if session_dir is not None and reviewer in units.started_units(session_dir):
             return os.path.join(session_dir, REPROMPT_MARK), None
     except (paths.PathError, units.UnitsError) as err:
