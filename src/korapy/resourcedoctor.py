@@ -660,6 +660,47 @@ def slice_drift(expected: resources.Usage, props: Mapping[str, str]) -> list[str
     return drifts
 
 
+def _borrowed_cap(limits: resources.Limits, project: str, state: ResourceReadings):
+    """The most `project`'s slice may hold through idle-share borrowing.
+
+    Every other registered project lending its full unused share on
+    top of the fair share, the project's own ceiling capping the sum:
+    the same formula a launch writes into the slice, with nothing
+    charged, so any slice a launch could have written reads within it.
+    """
+    others = [name for name in state.shares if name != project]
+    return resources.share_cap(limits, project, state.now, idle=others)
+
+
+def _within_borrowed(base: resources.Usage, top, props: Mapping[str, str]) -> bool:
+    """Whether kernel limits sit between the fair share and the borrowed cap.
+
+    A launch writes the borrowed cap while a lender stays idle, so a
+    slice above its fair share is no drift while idle lending could
+    grant it. Below the fair share, or above what lending grants,
+    still drifts: the next launch of that project reconciles it. A
+    zero share borrows nothing (its ceiling caps the sum at zero), so
+    any limit set there still drifts.
+    """
+    for dim, prop, divisor, _word in _READERS:
+        have = _actual_number(props.get(prop), divisor)
+        low = _want(getattr(base, dim, None))
+        high = _want(getattr(top, dim, None))
+        if have is None:
+            if low is not None:
+                return False
+            continue
+        if low is None:
+            if high is None or round(have) > round(high):
+                return False
+            continue
+        if round(have) < round(low):
+            return False
+        if high is None or round(have) > round(high):
+            return False
+    return True
+
+
 def _check_slices(state: ResourceReadings) -> ResourceRow | None:
     """Existing slices against their budgets; no row without a budget to compare.
 
@@ -671,6 +712,9 @@ def _check_slices(state: ResourceReadings) -> ResourceRow | None:
     A cleared budget applies nothing: stale limits stay until the operator
     stops the slice by hand. A zero share applies nothing either, and no
     launch ever reconciles it, so its fix names only the hand stop.
+    A slice within its borrowed cap is no drift either: while a lender
+    stays idle every launch re-borrows, so the row would warn forever;
+    the ok detail annotates how many slices include borrowed share.
     Mixed drift names the project a launch still reconciles and sends
     the zero-share slice to a hand stop. When no drifted slice names
     a project a launch reconciles, the fix keeps the generic launch
@@ -717,6 +761,7 @@ def _check_slices(state: ResourceReadings) -> ResourceRow | None:
     drifts: list[str] = []
     drifted: list[str] = []
     matched = 0
+    borrowed = 0
     missing = 0
     for name in sorted(expected):
         props = state.slices.get(name)
@@ -725,6 +770,11 @@ def _check_slices(state: ResourceReadings) -> ResourceRow | None:
             continue
         matched += 1
         found = slice_drift(expected[name], props)
+        if found and name in owners:
+            top = _borrowed_cap(limits, owners[name], state)
+            if _within_borrowed(expected[name], top, props):
+                borrowed += 1
+                continue
         if found:
             drifted.append(name)
         drifts.extend(f"slice {name}: {drift}" for drift in found)
@@ -768,6 +818,10 @@ def _check_slices(state: ResourceReadings) -> ResourceRow | None:
         detail = "1 resource slice matches its budget"
     else:
         detail = f"{matched} resource slices match their budget"
+    if borrowed == 1:
+        detail += "; 1 includes borrowed idle share"
+    elif borrowed:
+        detail += f"; {borrowed} include borrowed idle share"
     if missing:
         detail += f"; {missing} missing (created on next launch)"
     return ResourceRow("resources-slices", "ok", detail, "")

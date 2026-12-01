@@ -678,7 +678,10 @@ class SliceDrift(unittest.TestCase):
 
     def test_mixed_drift_names_the_reconcilable_project(self):
         state = readings(
-            shares={"web": R.Share(weight=1.0), "shadow": R.Share(weight=0)},
+            shares={
+                "web": R.Share(weight=1.0),
+                "shadow": R.Share(weight=0, cpu_ceiling_m=0, memory_ceiling_mb=0),
+            },
             slices={
                 "korapy.slice": props("16777216000", "8000000"),
                 "korapy-web.slice": props("8589934592", "8000000"),
@@ -722,6 +725,94 @@ class SliceDrift(unittest.TestCase):
         self.assertIn("korapy-api.slice", row.detail)
         self.assertIn("launch an agent", row.fix)
         self.assertIn("hand stop", row.fix)
+
+    def two_halves(self):
+        return {"a": R.Share(weight=1.0), "b": R.Share(weight=1.0)}
+
+    def test_a_slice_holding_borrowed_idle_share_is_ok(self):
+        """A borrower keeps the lender's whole share while it stays idle."""
+        state = readings(
+            shares=self.two_halves(),
+            slices={
+                "korapy.slice": props("16777216000", "8000000"),
+                "korapy-a.slice": props("8388608000", "4000000"),
+                "korapy-b.slice": props("16777216000", "8000000"),
+            },
+        )
+        row = by_name(resourcedoctor.check(state))["resources-slices"]
+        self.assertEqual(row.status, "ok")
+        self.assertIn("borrowed idle share", row.detail)
+        self.assertNotIn("korapy-b.slice", row.detail)
+
+    def test_a_weightless_share_without_a_ceiling_borrows(self):
+        """Weight zero keeps only the floor, but no ceiling caps borrowing."""
+        state = readings(
+            shares={"web": R.Share(weight=1.0), "shadow": R.Share(weight=0)},
+            slices={
+                "korapy.slice": props("16777216000", "8000000"),
+                "korapy-web.slice": props("16777216000", "8000000"),
+                "korapy-shadow.slice": props("16777216000", "8000000"),
+            },
+        )
+        row = by_name(resourcedoctor.check(state))["resources-slices"]
+        self.assertEqual(row.status, "ok")
+        self.assertIn("borrowed idle share", row.detail)
+
+    def test_a_slice_partially_into_borrowed_share_is_ok(self):
+        state = readings(
+            shares=self.two_halves(),
+            slices={
+                "korapy.slice": props("16777216000", "8000000"),
+                "korapy-a.slice": props("8388608000", "4000000"),
+                "korapy-b.slice": props("12582912000", "6000000"),
+            },
+        )
+        row = by_name(resourcedoctor.check(state))["resources-slices"]
+        self.assertEqual(row.status, "ok")
+        self.assertIn("borrowed idle share", row.detail)
+
+    def test_a_slice_below_its_fair_share_still_warns(self):
+        state = readings(
+            shares=self.two_halves(),
+            slices={
+                "korapy.slice": props("16777216000", "8000000"),
+                "korapy-a.slice": props("8388608000", "4000000"),
+                "korapy-b.slice": props("8388608000", "2000000"),
+            },
+        )
+        row = by_name(resourcedoctor.check(state))["resources-slices"]
+        self.assertEqual(row.status, "warn")
+        self.assertIn("korapy-b.slice", row.detail)
+        self.assertIn("reconcile on the next launch", row.detail)
+
+    def test_a_slice_above_what_lending_grants_still_warns(self):
+        state = readings(
+            shares=self.two_halves(),
+            slices={
+                "korapy.slice": props("16777216000", "8000000"),
+                "korapy-a.slice": props("8388608000", "4000000"),
+                "korapy-b.slice": props("16777216000", "9000000"),
+            },
+        )
+        row = by_name(resourcedoctor.check(state))["resources-slices"]
+        self.assertEqual(row.status, "warn")
+        self.assertIn("korapy-b.slice", row.detail)
+        self.assertIn("reconcile on the next launch", row.detail)
+
+    def test_the_host_slice_never_borrows(self):
+        """Only project slices lend: a shrunk host slice still warns."""
+        state = readings(
+            shares=self.two_halves(),
+            slices={
+                "korapy.slice": props("8388608000", "4000000"),
+                "korapy-a.slice": props("8388608000", "4000000"),
+                "korapy-b.slice": props("8388608000", "4000000"),
+            },
+        )
+        row = by_name(resourcedoctor.check(state))["resources-slices"]
+        self.assertEqual(row.status, "warn")
+        self.assertIn("korapy.slice", row.detail)
+        self.assertNotIn("borrowed", row.detail)
 
 
 class ParseShow(unittest.TestCase):
