@@ -35,8 +35,8 @@ touched by a read (section 6).
 ## 1. What the API serves, and what it does not
 
 The single source of truth is the `korapy snapshot --json` document
-(schema version 8 today): `schema_version`, `fleet_header` (host, now,
-`tz_offset_s`, `now_iso` carrying the machine's local offset, `stale_s`
+(schema version 9 today): `schema_version`, `fleet_header` (host, now,
+`tz_offset_s` and `now_iso` carrying the machine's local offset, `stale_s`
 carrying the registry's quiet bound in seconds,
 live/stale/finished counts), `agents` rows (id, project, repo, number,
 runtime, role, profile, model, title, state, the panel facts `derived`,
@@ -80,7 +80,8 @@ record, and the claim-held area locks: open-pull holders need a tracker
 read, so the pass-time lock stays wider than this list), and
 `needs_you` (one item per thing only the human can resolve, across
 every registered project, plus the `verdict` with the counts and the
-one plain sentence: see below), and `limits` (the Limits view's
+one plain sentence: see below), `projects` (per-project tracker
+`mode` for the Tickets swim lanes), and `limits` (the Limits view's
 `verdict` chips plus one `so_what` sentence per metered card:
 provider allowance, GitHub budget, slots and host, disk; derived from
 the snapshot's own sections by `korapy.limits`, with the effective

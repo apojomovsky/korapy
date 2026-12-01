@@ -92,6 +92,7 @@ def healthy_doc():
         DRIVE,
         resources_view=resources_view,
         tickets_view=[],
+        projects_view=[],
     )
 
 
