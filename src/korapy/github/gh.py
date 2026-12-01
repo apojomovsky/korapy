@@ -14,6 +14,7 @@ import signal
 import subprocess
 import threading
 import time
+from typing import cast
 
 #: Marker the pacing shim (the `gh` on agents' PATH) honors: `run` already
 #: charges the shared bucket (and sets the shared cooldown on errors)
@@ -758,6 +759,15 @@ def graphql(query: str, run=None, pacer=None, caller="drive", **variables) -> di
         throttled = is_rate_limited(str(err))
         if throttled:
             active_pacer.cooldown(retry_after_s(str(err)))
+        elif is_rate_limited(err.output):
+            # The errors body rides on a failed run: `gh api graphql`
+            # exits non-zero on any GraphQL `errors` entry, so the
+            # rate-limit answer lives in the output, not the message.
+            # Normalize it so the reset-wait retry sees every form.
+            text = err.output or ""
+            active_pacer.cooldown(retry_after_s(text))
+            err = GhError("unavailable", text, output=text)
+            throttled = True
         _log_call(
             args,
             caller=caller,
@@ -766,7 +776,7 @@ def graphql(query: str, run=None, pacer=None, caller="drive", **variables) -> di
             duration_s=time.monotonic() - start,
             throttled=throttled,
         )
-        raise
+        raise err
     except Exception:
         # A corrupt body still spent the call, so it still logs.
         _log_call(
@@ -969,6 +979,55 @@ def paced_run_with_reset_wait(
         now=time.time if now is None else now,
         sleep=time.sleep if sleep is None else sleep,
         stop=stop,
+    )
+
+
+def graphql_with_reset_wait(
+    query: str,
+    run=None,
+    pacer=None,
+    budget_s: float | None = None,
+    now=None,
+    sleep=None,
+    stop=None,
+    **variables,
+) -> dict:
+    """`graphql` under the reset-wait retry (docs/19, section 1).
+
+    Every retried call runs the full `graphql`, so its pacer nap
+    counts against the same wall-clock bound the retry measures. This
+    is the runner the forge merge gate and the board adapters are wired
+    with, so an in-process caller waits the way a script would.
+    `budget_s` defaults to the bound resolved once per process;
+    tests inject a fake clock, sleep, and stop. Like
+    `paced_run_with_reset_wait`, the guessed cooldown never lands
+    while a retry manages the call: the reported reset is the
+    authority, while the bucket still charges and still learns
+    reported counts.
+    """
+    from korapy.github.retry import run_with_reset_wait
+
+    inner_pacer = _ResetWaitPacer(_pacer() if pacer is None else pacer)
+    raw = globals()["run"] if run is None else run
+    args = graphql_args(query, variables)
+
+    def attempt(call_args):
+        if list(call_args) == ["api", "rate_limit"]:
+            return paced_run(list(call_args), run=raw, pacer=inner_pacer)
+        return graphql(query, run=raw, pacer=inner_pacer, **variables)
+
+    # The reset read answers `str` for the helper; the GraphQL attempt
+    # answers the `data` dict, which is what the caller gets back.
+    return cast(
+        dict,
+        run_with_reset_wait(
+            attempt,
+            args,
+            budget_s=_default_budget_s() if budget_s is None else budget_s,
+            now=time.time if now is None else now,
+            sleep=time.sleep if sleep is None else sleep,
+            stop=stop,
+        ),
     )
 
 
