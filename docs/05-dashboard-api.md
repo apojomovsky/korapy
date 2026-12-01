@@ -110,6 +110,29 @@ the snapshot only summarizes:
   treat it as opaque). Archives (`journal-YYYY-MM-DD.jsonl`) are
   included when the cursor predates the live file, so a consumer that
   polls slowly still sees a continuous log.
+- `GET /v1/activity?since=&limit=`: one feed across every registered
+  project, newest first, plus a `shipped` list for the Home screen.
+  Entries merge each project's journal (`coord.read_entries`, archives
+  included) with its resolved coordinator events
+  (`coordevents.read_events`, resolved rows only), each tagged with
+  its project (`project`) and source (`journal` or `event`); journal
+  rows keep `at`, `holder`, `generation`, `kind`, `refs`, `text`, and
+  event rows keep `at` (the `resolved_at`), `id`, `kind`, `ref`,
+  `evidence`, `state`, `first_seen`, `resolved_at`. `shipped` lists
+  merged tickets with merge time and review rounds, newest first, from
+  local records only: closed board rows (merge time is
+  `tracker_updated_at`, falling back to `fetched_at`) with the
+  review-record count as `rounds` (`repo`, `number`, `title`,
+  `merged_at`, `rounds`). `since` keeps entries at or after that
+  epoch (timeless rows survive); `limit` pages newest first with the
+  same bounds style as the board route (default 100, maximum 1000: a
+  larger value clamps, it never errors), and caps `shipped` to the
+  same length. A non-number or negative `since` or a non-integer or
+  negative `limit` is a `400`. The bounds live as module constants in
+  `serve.py` (`ACTIVITY_LIMIT_DEFAULT`, `ACTIVITY_LIMIT_MAX`), not as
+  settings. In fixture mode the route answers the fixture file's
+  `activity` entry instead of the live host. No tracker or forge call
+  runs on this route, so polling it never touches the GitHub budget.
 - `GET /v1/tail?repo=&number=&last=`: one ticket's rendered agent
   activity via `launch.tail`, plain text, bounded by a server side
   maximum (default 200 lines, see section 6). This is activity lines
