@@ -23,7 +23,7 @@ import threading
 import unittest
 from importlib import resources
 
-from korapy import serve, webui
+from korapy import needsyou, serve, tickets, webui
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 DESIGN = ROOT / "docs" / "assets" / "ui-redesign"
@@ -33,6 +33,7 @@ NEXT_FILES = (
     "index.html",
     "agent.js",
     "app.js",
+    "home.js",
     "words.js",
     "tokens.css",
     "components.css",
@@ -43,6 +44,7 @@ NEXT_CONTENT_TYPES = {
     "index.html": "text/html; charset=utf-8",
     "agent.js": "text/javascript; charset=utf-8",
     "app.js": "text/javascript; charset=utf-8",
+    "home.js": "text/javascript; charset=utf-8",
     "words.js": "text/javascript; charset=utf-8",
     "tokens.css": "text/css; charset=utf-8",
     "components.css": "text/css; charset=utf-8",
@@ -58,15 +60,6 @@ CSP = (
 
 STAGES = ["queued", "blocked", "working", "in review", "fixing", "shipping", "merged"]
 AGENT_STATUSES = ["running", "quiet", "lost", "failed", "ended"]
-NEEDS_YOU_KINDS = [
-    "decision",
-    "agent-lost",
-    "agent-failed",
-    "stuck",
-    "ci-failed",
-    "limit-blocked",
-    "doctor",
-]
 RETIRED_WORDS = ["stale", "stalled", "active", "live", "unheld", "confirmed", "claimed"]
 
 
@@ -164,7 +157,7 @@ class NextDocumentServing(NextCase):
 
     def test_each_asset_returns_table_bytes_with_security_headers(self):
         server = self.start_server(self.trivial_doc)
-        for name in ("app.js", "words.js", "tokens.css", "components.css", "theme.js"):
+        for name in ("app.js", "home.js", "words.js", "tokens.css", "components.css", "theme.js"):
             status, headers, body = self.fetch(server, "GET", f"/ui/next/{name}")
             self.assertEqual(status, 200, name)
             self.assertEqual(body, next_bytes(name), name)
@@ -236,8 +229,14 @@ class NextDocumentServing(NextCase):
 
 class NextSourceDiscipline(unittest.TestCase):
     def test_no_dangerous_sinks_or_external_references_in_next_sources(self):
-        for name in ("app.js", "words.js", "theme.js", "index.html"):
+        for name in ("app.js", "home.js", "words.js", "theme.js", "index.html"):
             text = next_bytes(name).decode("utf-8")
+            if name == "home.js":
+                # The one allowed URL-shaped literal: the SVG element
+                # namespace for the limit meters, an identifier that is
+                # never fetched. Exactly one site may name it.
+                self.assertEqual(text.count('"http://www.w3.org/2000/svg"'), 1)
+                text = text.replace('"http://www.w3.org/2000/svg"', "")
             self.assertNotIn("innerHTML", text, name)
             self.assertNotIn("eval(", text, name)
             self.assertNotIn("document.write", text, name)
@@ -248,7 +247,7 @@ class NextSourceDiscipline(unittest.TestCase):
             self.assertNotIn("https://", text, name)
 
     def test_snapshot_now_is_the_only_clock_in_next_js(self):
-        for name in ("app.js", "words.js"):
+        for name in ("app.js", "home.js", "words.js"):
             text = next_bytes(name).decode("utf-8")
             self.assertNotIn("Date.now()", text, name)
         app = next_bytes("app.js").decode("utf-8")
@@ -256,7 +255,7 @@ class NextSourceDiscipline(unittest.TestCase):
         self.assertTrue("now_iso" in app or '"now"' in app, "freshness reads the snapshot now")
 
     def test_no_inline_style_vector_in_next_sources(self):
-        for name in ("app.js", "words.js", "theme.js", "index.html"):
+        for name in ("app.js", "home.js", "words.js", "theme.js", "index.html"):
             text = next_bytes(name).decode("utf-8")
             self.assertNotIn(".style", text, name)
             self.assertNotIn("style=", text, name)
@@ -281,7 +280,7 @@ class NextSourceDiscipline(unittest.TestCase):
 
     def test_only_the_theme_preference_touches_storage(self):
         found = set()
-        for name in ("app.js", "words.js", "theme.js", "index.html"):
+        for name in ("app.js", "home.js", "words.js", "theme.js", "index.html"):
             text = next_bytes(name).decode("utf-8")
             found.update(re.findall(r"korapy\.[A-Za-z_]+", text))
         self.assertEqual(found, {"korapy.theme"})
@@ -368,9 +367,17 @@ class NextSourceDiscipline(unittest.TestCase):
         self.assertIsNotNone(found, "STAGES")
         assert found is not None
         stages = re.findall(r'"([^"]+)"', found.group(1))
-        self.assertEqual(stages, STAGES)
+        # The stages are the server's vocabulary, not a copy of it: a
+        # new server stage fails here until the word table learns it.
+        self.assertEqual(stages, list(tickets.STAGES))
+        self.assertEqual(STAGES, list(tickets.STAGES))
         self.assertEqual(keys_of("AGENT_STATUSES"), AGENT_STATUSES)
-        self.assertEqual(keys_of("NEEDS_YOU_KINDS"), NEEDS_YOU_KINDS)
+        # The kinds are the server's vocabulary, not a copy of it: a new
+        # server kind fails here until the word table learns its meaning.
+        self.assertEqual(keys_of("NEEDS_YOU_KINDS"), list(needsyou.KINDS))
+        # The quiet bound is the snapshot header's, read through
+        # quietBound in the agent module: no third copy lives here.
+        self.assertNotIn("QUIET_AFTER_S", text)
 
     def test_retired_words_are_absent_from_words(self):
         text = next_bytes("words.js").decode("utf-8")
@@ -396,6 +403,21 @@ class NextVisualSystem(unittest.TestCase):
         body = match.group(1)
         self.assertIsNotNone(re.search(r"min-width\s*:\s*var\(--tap\)", body))
         self.assertIsNotNone(re.search(r"height\s*:\s*var\(--tap\)", body))
+
+    def test_phone_verdict_pills_and_card_actions_meet_the_tap_target(self):
+        text = next_bytes("components.css").decode("utf-8")
+        at = text.find("@media (max-width: 760px)")
+        self.assertGreater(at, -1)
+        block = self._media_block(text, at)
+        # Bare links carry the verdict pills and the card actions: on
+        # phones they get the full tap height with centered content.
+        for selector in (r"\.verdict__chips a", r"\.card__action"):
+            match = re.search(selector + r"\s*\{([^}]*)\}", block)
+            self.assertIsNotNone(match, "the phone block sizes " + selector)
+            assert match is not None
+            body = match.group(1)
+            self.assertIsNotNone(re.search(r"min-height\s*:\s*var\(--tap\)", body), selector)
+            self.assertIsNotNone(re.search(r"align-items\s*:\s*center", body), selector)
 
     def test_shipped_files_are_byte_identical_to_the_design_copies(self):
         for name in ("tokens.css", "components.css", "theme.js"):

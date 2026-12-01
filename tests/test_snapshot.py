@@ -625,6 +625,14 @@ class SectionErrors(unittest.TestCase):
         self.assertEqual(doc["capacity"]["live"], 0)
         self.assertEqual(doc["capacity"]["by_project"], {})
 
+    def test_quiet_bound_rides_the_header_when_given(self):
+        doc = doc_of(stale_s=900)
+        self.assertEqual(doc["fleet_header"]["stale_s"], 900)
+
+    def test_quiet_bound_key_is_absent_by_default(self):
+        doc = doc_of()
+        self.assertNotIn("stale_s", doc["fleet_header"])
+
 
 class ProjectsSection(unittest.TestCase):
     def test_projects_section_lists_modes(self):
@@ -683,7 +691,7 @@ class CapacityShares(unittest.TestCase):
             mock.patch("korapy.settings.load", return_value=resolved_settings()),
             mock.patch("korapy.projects.load_all", return_value=[]),
             mock.patch("korapy.units.list_units", return_value=[]),
-            mock.patch("korapy.registry.config", return_value={"count_toward_cap": True}),
+            mock.patch("korapy.registry.config", return_value=registry.default_config()),
             mock.patch("korapy.registry.visible", return_value=default_rows()),
             mock.patch("korapy.accounts.providers", return_value=[]),
             mock.patch("korapy.quota_ledger.load", return_value={}),

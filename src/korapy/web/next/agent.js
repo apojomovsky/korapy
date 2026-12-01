@@ -13,10 +13,21 @@
 import { AGENT_STATUSES } from "./words.js";
 import { PEEK_POLL_MS, loadPeek } from "../api.js";
 
-// Seconds of quiet before a live agent reads as quiet instead of
-// running. The only owner of the threshold; the pane is its only
-// reader.
+// Seconds of silence before a live agent reads quiet. The fallback
+// when a snapshot predates the header stamp below, kept equal to the
+// registry default by the suite. Every view reads the bound through
+// quietBound, so tuning registry.stale_s moves all views together.
 export const QUIET_AFTER_S = 600;
+
+// The quiet bound in force: the snapshot header's, else the fallback.
+export function quietBound(doc) {
+  const header = doc && typeof doc === "object" ? doc.fleet_header : null;
+  const bound = header && typeof header === "object" ? header.stale_s : null;
+  if (typeof bound === "number" && Number.isFinite(bound) && bound > 0) {
+    return bound;
+  }
+  return QUIET_AFTER_S;
+}
 
 // The miss wordings, stated in words per the spec: an unknown id names
 // the miss, and a not-available peek states the miss, never a blank.
@@ -36,11 +47,13 @@ export function findAgent(doc, id) {
   return null;
 }
 
-// The pane status word for a registry row, from the section-2 table:
-// stale reads lost, finished reads ended (or failed on a bad outcome),
-// live reads running (or quiet past the threshold). Anything else
-// reads unknown, never a retired word and never a guess.
-export function agentStatus(row) {
+// One agent's status word from the registry state, the outcome guess
+// and the silence since its last output. The single classifier for
+// every view: the Home running list, the shell's tickets cards and
+// this pane all import it, so stale reads lost everywhere (the
+// section-2 table) and a new state can never split the views. The
+// shown words read through AGENT_STATUSES, the one table of words.
+export function agentStatus(row, quietAfterS = QUIET_AFTER_S) {
   let word = "unknown";
   if (row !== null && typeof row === "object") {
     if (row.state === "finished") {
@@ -51,12 +64,14 @@ export function agentStatus(row) {
       }
     } else if (row.state === "stale") {
       word = "lost";
-    } else if (row.state === "live") {
-      if (typeof row.idle_s === "number" && row.idle_s >= QUIET_AFTER_S) {
-        word = "quiet";
-      } else {
-        word = "running";
-      }
+    } else if (
+      typeof row.idle_s === "number" &&
+      Number.isFinite(row.idle_s) &&
+      row.idle_s >= quietAfterS
+    ) {
+      word = "quiet";
+    } else {
+      word = "running";
     }
   }
   return Object.hasOwn(AGENT_STATUSES, word) ? word : "unknown";
@@ -244,7 +259,7 @@ function outSeconds(agent, nowS) {
 export function buildAgentPane(holder, ctx) {
   const agent = ctx.agent;
   const ref = ticketRef(agent);
-  const status = agentStatus(agent);
+  const status = agentStatus(agent, quietBound(ctx.doc));
 
   const heading = textEl("h1", "Agent " + (ref === null ? String(agent.id) : ref));
   heading.className = "visually-hidden";
@@ -428,7 +443,7 @@ export function buildAgentPane(holder, ctx) {
 export function updateAgentPane(refs, ctx) {
   const agent = ctx.agent;
   const stage = stageFor(ctx.doc, agent);
-  const status = agentStatus(agent);
+  const status = agentStatus(agent, quietBound(ctx.doc));
   const ref = ticketRef(agent);
   refs.refEl.textContent = ref === null ? String(agent.id) : ref;
   refs.roleEl.textContent = roleName(agent);

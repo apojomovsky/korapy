@@ -584,10 +584,10 @@ def fixture_activity(path: str) -> dict:
 
 
 #: Volatile stamps the change token ignores: the serving host stamps a
-#: fresh `now` (and per-reading `read_at`) on every build, which is
-#: staleness data, not a store change. Dropping them keeps an idle
-#: stream idle until real content moves.
-VOLATILE_KEYS = frozenset({"now", "read_at"})
+#: fresh `now`, the fleet header's local-time `now_iso`, and per-reading
+#: `read_at` on every build, which is staleness data, not a store change.
+#: Dropping them keeps an idle stream idle until real content moves.
+VOLATILE_KEYS = frozenset({"now", "now_iso", "read_at"})
 
 
 def _stable(obj):

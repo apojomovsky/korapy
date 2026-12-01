@@ -34,10 +34,6 @@ export const STUCK_AFTER_S = {
   "shipping": 14400,
 };
 
-// Seconds without agent output before a live agent reads as quiet.
-// UI-only: the server ships raw idle seconds, the view draws the word.
-export const QUIET_AFTER_S = 900;
-
 // Tracker mode per project, as the snapshot's `projects` section
 // names it ("labels" or "board"). The lane head shows the mode word
 // from here, never the raw enum.
