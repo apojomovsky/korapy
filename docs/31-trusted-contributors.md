@@ -187,9 +187,10 @@ triage proposal, each through direct tracker calls admitted at
 `known` at their call sites, all routed through the same helper);
 worker and fix launches, and the
 agent/status writes they need, admit `trusted` and above, so the
-claim path and the mirror admit `trusted` and above (`release` and
-`adopt_claim` keep their no-raise behaviour at every level, which is
-what lets section 8 drain in-flight runs); the ready-made policy
+claim path and the mirror admit `trusted` and above (`release` of a
+correctly-held claim and `adopt_claim` keep their no-raise behaviour
+at every level, holder/epoch mismatch still raising `Claimed`, which
+is what lets section 8 drain in-flight runs); the ready-made policy
 selects `trusted` rows and above (selection leads to a worker
 claim; `known` rows stay readable, triageable and reviewable but
 never selectable for start).
@@ -225,7 +226,10 @@ runs. The rule per level:
 - `known` and `trusted`: local test runs happen only after a
   maintainer has seen the current head diff (recorded as a comment
   from an operator login, reusing the operators comparison, on that
-  exact head sha), or inside the sandbox below.
+  exact head sha, carrying an explicit attestation marker, for
+  example a `seen-head` line stating the diff was reviewed; any
+  other operator comment on the sha does not count), or inside the
+  sandbox below.
   Nothing runs in the agent's normal worktree with its token, ever.
 - `flow`: test runs happen only inside the sandbox, even when a
   maintainer saw the diff. Volume is higher and approval is
