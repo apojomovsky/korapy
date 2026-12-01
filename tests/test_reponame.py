@@ -320,6 +320,25 @@ class BackupNameTest(unittest.TestCase):
             handle.write("x")
         self.assertFalse(reponame.daily_backup_due(tmp.name, 200000.0))
 
+    def test_fresh_backup_path_uniquifies_a_clash(self):
+        import tempfile
+
+        from korapy import reponame
+
+        tmp = tempfile.TemporaryDirectory(prefix="korapy-rename-fresh-")
+        self.addCleanup(tmp.cleanup)
+        store_path = os.path.join(tmp.name, "board.sqlite")
+        first = reponame.fresh_backup_path(store_path, 1000.0)
+        with open(first, "w", encoding="utf-8") as handle:
+            handle.write("x")
+        second = reponame.fresh_backup_path(store_path, 1000.0)
+        self.assertNotEqual(first, second)
+        self.assertTrue(second.endswith("-2.sqlite"))
+        self.assertEqual(
+            reponame._backup_stamp(os.path.basename(second)),
+            reponame._backup_stamp(os.path.basename(first)),
+        )
+
     def test_suffixed_stamp_parses(self):
         from korapy import reponame
 
@@ -1078,10 +1097,10 @@ class RenameRootCase(TempStoreTest):
         self.assertEqual(self.backups(), [])
 
     def test_clobbered_backup_target_is_never_removed(self):
-        from korapy import repocli
+        from korapy import repocli, reponame
 
         self.setUpStore()
-        target = repocli._backup_target(self.path, NOW)
+        target = reponame.fresh_backup_path(self.path, NOW)
 
         class ClobberedStore(LosingStore):
             def backup_into(self, path):

@@ -1031,6 +1031,16 @@ class OpenTest(unittest.TestCase):
                     row, _ = store.item("app", 7, now=1000.0)
                     self.assertEqual(row.title, "Title")
 
+    def test_backup_into_removes_a_copy_it_cannot_protect(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-board-") as tmp:
+            path = os.path.join(tmp, "board.sqlite")
+            with board.open_store(path) as store:
+                candidate = os.path.join(tmp, "board-backup-unprotected.sqlite")
+                with mock.patch("os.chmod", side_effect=OSError("denied")):
+                    with self.assertRaises(board.StoreError):
+                        store.backup_into(candidate)
+                self.assertFalse(os.path.exists(candidate))
+
     def test_corrupt_store_error_names_resync_without_a_backup(self):
         with tempfile.TemporaryDirectory(prefix="korapy-board-") as tmp:
             path = os.path.join(tmp, "board.sqlite")

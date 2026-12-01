@@ -850,9 +850,11 @@ code.
 Every migration leaves an owner-only backup beside the store before
 bumping the schema version, and a quiet day leaves one daily backup;
 only the newest five are kept (`board-backup-*.sqlite` beside
-`board.sqlite`). When the store fails to open, the error names the
-newest backup and the rebuild command: while the loop is held,
-restore the backup file over the store, or rebuild with
+`board.sqlite`). A routine backup that cannot be written is skipped
+quietly and retried on the next open, so it never blocks a pass; the
+gap only matters at restore time. When the store fails to open, the
+error names the newest backup and the rebuild command: while the loop
+is held, restore the backup file over the store, or rebuild with
 `korapy sync --resync`.
 
 Back up the store while the loop is quiet. Pause the timer's effect

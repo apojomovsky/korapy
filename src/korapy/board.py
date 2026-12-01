@@ -1162,9 +1162,10 @@ class Store:
         clobbers one. ``VACUUM INTO`` takes no bound filename, so the
         path rides as a quoted literal. The backup lands owner-only
         like the store itself: ``VACUUM INTO`` follows the process
-        umask, so the mode is tightened after the copy. Raises
-        ``StoreError`` when the snapshot cannot be written or
-        protected.
+        umask, so the mode is tightened after the copy, and a copy
+        that cannot be tightened is removed again, so no world-readable
+        residue stays beside the store. Raises ``StoreError`` when the
+        snapshot cannot be written or protected.
         """
         literal = "'" + str(path).replace("'", "''") + "'"
         try:
@@ -1174,6 +1175,10 @@ class Store:
         try:
             os.chmod(path, 0o600)
         except OSError as err:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
             raise StoreError(f"cannot protect the board backup at {path}: {err}") from err
         return path
 
@@ -1196,25 +1201,6 @@ class Store:
             )
 
 
-def _fresh_backup_path(target, now):
-    """A backup path beside ``target`` that no backup holds yet.
-
-    The name is the store-backup name (one fact, one place),
-    uniquified when the second would clash. The import stays local so
-    this module never pulls the backup core's heavy imports in at
-    load time.
-    """
-    from korapy import reponame
-
-    candidate = reponame.backup_path(target, now)
-    stem, suffix = os.path.splitext(candidate)
-    extra = 1
-    while os.path.exists(candidate):
-        extra += 1
-        candidate = f"{stem}-{extra}{suffix}"
-    return candidate
-
-
 def _backup_before_migrate(store, target):
     """Snapshot the store beside itself before migrating, and prune old backups.
 
@@ -1224,7 +1210,7 @@ def _backup_before_migrate(store, target):
     """
     from korapy import reponame
 
-    candidate = _fresh_backup_path(target, time.time())
+    candidate = reponame.fresh_backup_path(target, time.time())
     store.backup_into(candidate)
     reponame.prune_backups(os.path.dirname(target) or ".")
     return candidate
@@ -1241,7 +1227,11 @@ def maybe_daily_backup(store, target, now=None):
     routine copy is skipped and the open proceeds, because the store
     itself is healthy and a concurrent opener may hold the only
     backup lock. The migration backup stays fail-closed instead,
-    since a migration rewrites the file.
+    since a migration rewrites the file. The skip is silent by
+    design: no log, counter or doctor row records it, and the failed
+    copy leaves no residue, so the next open simply retries. A gap
+    only matters at restore time, when the open error names the
+    newest backup that did succeed.
     """
     from korapy import reponame
 
@@ -1249,7 +1239,7 @@ def maybe_daily_backup(store, target, now=None):
     directory = os.path.dirname(target) or "."
     if not reponame.daily_backup_due(directory, moment):
         return None
-    candidate = _fresh_backup_path(target, moment)
+    candidate = reponame.fresh_backup_path(target, moment)
     try:
         store.backup_into(candidate)
     except StoreError:

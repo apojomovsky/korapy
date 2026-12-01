@@ -52,6 +52,23 @@ def backup_path(store_path, now):
     return os.path.join(os.path.dirname(store_path), backup_name(now))
 
 
+def fresh_backup_path(store_path, now):
+    """A backup path beside ``store_path`` that no backup holds yet.
+
+    The only resolver for the uniquified backup name: the rename verb,
+    the migration backup and the daily backup all go through here, so
+    the ``-N`` counter scheme and the stamp parser in ``_backup_stamp``
+    cannot drift apart.
+    """
+    candidate = backup_path(store_path, now)
+    stem, suffix = os.path.splitext(candidate)
+    extra = 1
+    while os.path.exists(candidate):
+        extra += 1
+        candidate = f"{stem}-{extra}{suffix}"
+    return candidate
+
+
 def _backup_stamp(name):
     """The datetime behind a backup name, or None for a foreign file.
 
