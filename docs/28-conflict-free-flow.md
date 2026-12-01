@@ -1,6 +1,6 @@
 # 28: never blocked by a merge conflict
 
-Status: design, awaiting maintainer approval. No code ships with this doc.
+Status: design, awaiting maintainer approval (no product code ships with this doc).
 
 All contributions come from one host, so everything needed to predict
 a conflict is local: every active branch is in the same git object
@@ -99,10 +99,13 @@ radar never disturbs a live agent's tree, not even by reading it.
 
 Publish in three places. A snapshot row per ticket (beside the drive
 section `snapshot.py` builds): the classification against the default
-branch and the list of real edges. PROPOSED: `korapy why <ticket>`
-prints one ticket's edges with the overlapping paths and hunks, for
-the agent and the operator. The needs-you list names only real
-conflicts that have outlived a grace period, PROPOSED
+branch, the list of real edges, and the count and pair names still
+`unknown` under the pair cap, so "not computed" never reads as
+"clean". PROPOSED: `korapy why <ticket>` prints one ticket's edges
+with the overlapping paths and hunks, plus its `unknown` pairs, for
+the agent and the operator. `unknown` never pages the needs-you
+list; only real conflicts do, and only after they have outlived a
+grace period, PROPOSED
 `drive.conflict_grace_s` (default 3600 seconds, resolved through
 `settings` like every other drive tunable, default in
 [`configuration.md`](configuration.md)): fresh overlap is the
@@ -130,10 +133,12 @@ drivers from `.gitattributes` (mergiraf for the languages it
 supports, `union` for append-only files) and rerere enabled, then run
 the fast check: the same gate a push runs (the type check plus the
 affected tests, planned through `affected.py`, never the whole
-suite). Only a merge that completes cleanly is kept: merge exit 0
-and a green fast check commits the merge-up in the branch; anything
-else is aborted (`git merge --abort`), the branch left byte-identical,
-and the abort recorded in the journal and the snapshot row. A kept
+suite). The merge runs with `git merge --no-commit`, so nothing
+is committed before the check. Only a merge that completes cleanly
+is kept: merge exit 0 and a green fast check commits the merge-up in
+the branch; anything else is aborted (`git merge --abort`), the
+branch left byte-identical, and the abort recorded in the journal
+and the snapshot row. A kept
 merge-up stays local until ship: pushing it now would spend a CI run
 per master move on every branch, and section 4 pushes the merged head
 anyway.
@@ -210,8 +215,11 @@ the pre-stack head the integrator recorded before stacking (section 7
 ticket 6 makes that recording mandatory, so unwind is one command and
 never a reconstruction). The loop never runs that reset on a live
 tree: it rides the resume path to the owning agent, which first
-proves a clean tree (`git status --porcelain` empty) or stashes, so
-no uncommitted work is lost, per the proof-before-removal rule.
+proves a clean tree (`git status --porcelain` empty) or stashes, then
+resets, then pops the stash to restore the in-progress edits; if the
+pop conflicts the unwind stops and the conflict is a precise task
+under section 2. No uncommitted work is lost, per the
+proof-before-removal rule.
 Reworked (a new head): the later branch
 merges the new head; any new conflict is a precise task under section
 2. Squash merges compose with stacking without history rewriting.
@@ -320,7 +328,8 @@ every ticket below: the radar and the integrator are all local git).
    in temp repos: disjoint files clean, disjoint hunks in one file
    clean, same-hunk edits real, driver-attributed paths
    auto-resolvable, one-sided driver declarations real, rename pairs
-   as one path. No GitHub calls.
+   as one path, seam failure (merge-tree error) reads as real.
+   No GitHub calls.
 2. Radar pass. Per-pass derivation over the driven rows (branch
    against default, pairwise over non-empty touch sets under the
    pair cap), the live touch sets, the snapshot
@@ -330,8 +339,9 @@ every ticket below: the radar and the integrator are all local git).
    fresh overlap off the needs-you list. Tests
    in temp repos with three branches: clean, driver and real edges
    each reported; fresh real overlap absent from needs-you, aged
-   overlap present. Cost: n plus at most m(m-1)/2 local merge-trees
-   under the cap, zero GitHub calls.
+   overlap present; over-cap pairs read as unknown, stay visible in
+   the row, and stay off needs-you. Cost: n plus at most
+   m(m-1)/2 local merge-trees under the cap, zero GitHub calls.
 3. Idle-branch integrator. Merge-up with drivers and rerere, the fast
    check (type check plus affected tests), keep-or-abort with the
    branch byte-identical on abort, and the journal plus snapshot
@@ -358,19 +368,22 @@ every ticket below: the radar and the integrator are all local git).
    `ships_after` edge read only by the merge step (never the
    `blocked_by` gate ref), mandatory pre-stack head recording,
    agent-side unwind to the recorded head on rejection with a
-   clean-tree proof or stash first, re-merge on rework, squash
-   composition through the default branch. Tests in temp repos for
-   each case. Zero GitHub calls.
+   clean-tree proof or stash first and a stash pop after the reset
+   (a conflicting pop stops the unwind as a precise task),
+   re-merge on rework, squash composition through the default branch.
+   Tests in temp repos for each case. Zero GitHub calls.
 7. Ship step and CI auto-update. Merge-before-push ordering, the
    behind-tip derivation from the checks read, automatic merge-up
    plus push plus rerun with no human or agent step. Tests with a
    fake forge: a move during CI derives the update, pending checks
    still derive nothing, refused merges keep the doc 22 `merging`
    behavior. Per-merge price unchanged from doc 19.
-8. Surfaces. The snapshot conflicts rows, PROPOSED `korapy why
-   <ticket>`, and the grace-gated needs-you list. Tests render pure
-   data. The new verb updates `docs/commands.md` in the same PR (the
-   reference owns every verb). Zero GitHub calls.
+8. Surfaces. The snapshot conflicts rows (real edges plus the
+   `unknown` count and pairs), PROPOSED `korapy why <ticket>`
+   (edges plus `unknown` pairs), and the grace-gated needs-you list
+   (real only, `unknown` never pages). Tests render pure data. The
+   new verb updates `docs/commands.md` in the same PR (the reference
+   owns every verb). Zero GitHub calls.
 
 ## Options:
 
