@@ -1,13 +1,42 @@
 """Directory resolvers and atomic writes."""
 
+import inspect
 import json
 import os
 import tempfile
 import unittest
 
 from korapy import paths
+from korapy import units
 
 HOME = os.path.expanduser("~")
+
+
+class NameGrammar(unittest.TestCase):
+    """The name grammar lives in one place: `paths.REPO_NAME`.
+
+    Unit prefixes, well-formed unit names, ticket dirs and role
+    session dirs all build from it, so one edit changes every reader
+    and no second literal can drift.
+    """
+
+    def test_prefix_is_the_shared_pattern(self):
+        self.assertIs(units._PREFIX, paths.REPO_NAME)
+
+    def test_compound_patterns_build_from_the_shared_grammar(self):
+        for pattern in (
+            units._WELL_FORMED,
+            units._TAIL,
+            paths._TICKET_DIR_RE,
+            paths._ROLE_SESSION_RE,
+        ):
+            with self.subTest(pattern=pattern.pattern):
+                self.assertIn(paths.REPO_NAME.pattern, pattern.pattern)
+
+    def test_the_grammar_literal_appears_only_once(self):
+        literal = r"[A-Za-z0-9_][A-Za-z0-9_.-]*"
+        sources = inspect.getsource(paths) + inspect.getsource(units)
+        self.assertEqual(sources.count(literal), 1)
 
 
 class Resolvers(unittest.TestCase):

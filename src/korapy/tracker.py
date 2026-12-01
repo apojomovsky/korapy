@@ -137,6 +137,24 @@ BOOTSTRAP_LABELS = (
 )
 
 
+def bootstrap_labels(hold_label: str | None = None) -> tuple[BootstrapLabel, ...]:
+    """The effective bootstrap set for a project. Pure.
+
+    The one resolver for which labels setup bootstraps: `hold_label`
+    carries the project's resolved `board.hold_label` and substitutes
+    the hold entry's name, keeping its description, so setup, the gate
+    and the policy agree on one label. None or empty reads as the
+    default, failing closed: the hold never opts out through this
+    parameter.
+    """
+    if not hold_label:
+        return BOOTSTRAP_LABELS
+    return tuple(
+        BootstrapLabel(hold_label, label.description) if label.name == HOLD_LABEL else label
+        for label in BOOTSTRAP_LABELS
+    )
+
+
 class LabelReport(NamedTuple):
     """The idempotent ensure outcome for one repository.
 
@@ -306,24 +324,29 @@ class Tracker(Protocol):
         """
         ...
 
-    def ensure_labels(self, repo: str) -> LabelReport:
+    def ensure_labels(self, repo: str, *, hold_label: str | None = None) -> LabelReport:
         """Create the missing bootstrap labels on ``repo``, leave the rest alone.
 
         Idempotent: missing labels are created, existing labels are left
         byte-identical (never overwritten with an edited color or
         description), and labels the account may not create are reported
-        as refused. A failed call raises ``TrackerError``; a rate-limit
-        answer raises ``TrackerRateLimited`` with the seconds to wait.
+        as refused. `hold_label` carries the entry's resolved
+        `board.hold_label` (None reads as the default): the hold entry
+        is created under that name. A failed call raises ``TrackerError``;
+        a rate-limit answer raises ``TrackerRateLimited`` with the
+        seconds to wait.
         """
         ...
 
-    def missing_labels(self, repo: str) -> tuple[str, ...]:
+    def missing_labels(self, repo: str, *, hold_label: str | None = None) -> tuple[str, ...]:
         """Names of the bootstrap labels absent on ``repo``, in bootstrap order.
 
         Read-only: one label listing, never a create, so `doctor` can
-        check the board labels without changing them. A failed call
-        raises ``TrackerError``; a rate-limit answer raises
-        ``TrackerRateLimited`` with the seconds to wait.
+        check the board labels without changing them. `hold_label`
+        carries the entry's resolved `board.hold_label` (None reads as
+        the default). A failed call raises ``TrackerError``; a
+        rate-limit answer raises ``TrackerRateLimited`` with the seconds
+        to wait.
         """
         ...
 

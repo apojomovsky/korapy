@@ -1200,12 +1200,37 @@ class LabelBootstrap(unittest.TestCase):
             path=self.parent, git=git, forge=forge, tracker=tracker, create_remote=True
         )
         self.assertEqual((code, err), (0, ""))
-        self.assertIn(("ensure_labels", f"operator/{FIXTURE}"), tracker.calls)
+        self.assertIn(("ensure_labels", f"operator/{FIXTURE}", "hold"), tracker.calls)
         self.assertIn(f"created label ready on operator/{FIXTURE}\n", out)
         self.assertIn(f"created label priority:backlog on operator/{FIXTURE}\n", out)
         self.assertLess(out.index("created remote"), out.index("created label ready"))
         self.assertLess(out.index("set origin to"), out.index("created label ready"))
         self.assertIn("next: korapy doctor", out)
+
+    def test_bootstrap_labels_reads_the_configured_hold_label(self):
+        with open(os.path.join(self.parent, "korapy.toml"), "w", encoding="utf-8") as handle:
+            handle.write(
+                '[[repo]]\nname = "demo"\ntracker.repo = "acme/demo"\n'
+                '\n[repo.board]\nhold_label = "paused"\n'
+            )
+        self.assertEqual(new._resolved_hold_label(self.parent, "demo"), "paused")
+        tracker = FakeTracker()
+        with redirect_stdout(io.StringIO()) as out:
+            changed, refused = new._bootstrap_labels(
+                "acme/demo", tracker, hold_label=new._resolved_hold_label(self.parent, "demo")
+            )
+        self.assertTrue(changed)
+        self.assertFalse(refused)
+        self.assertIn(("ensure_labels", "acme/demo", "paused"), tracker.calls)
+        self.assertIn("created label paused on acme/demo\n", out.getvalue())
+        self.assertNotIn("created label hold on acme/demo\n", out.getvalue())
+
+    def test_bootstrap_labels_without_a_setting_reads_the_default_hold(self):
+        self.assertIsNone(new._resolved_hold_label(self.parent, "missing"))
+        tracker = FakeTracker()
+        with redirect_stdout(io.StringIO()):
+            new._bootstrap_labels("acme/demo", tracker, hold_label=None)
+        self.assertIn(("ensure_labels", "acme/demo", None), tracker.calls)
 
     def test_refused_labels_are_exit_1_with_fix_lines(self):
         git = FakeGit(root=self.parent, status="?? README.md\n")
@@ -1278,7 +1303,7 @@ class LabelBootstrap(unittest.TestCase):
             resume=True,
         )
         self.assertEqual((code, err), (0, ""))
-        self.assertIn(("ensure_labels", f"operator/{FIXTURE}"), tracker.calls)
+        self.assertIn(("ensure_labels", f"operator/{FIXTURE}", "hold"), tracker.calls)
         self.assertIn(f"created label ready on operator/{FIXTURE}\n", out)
 
     def test_conflicting_origin_never_reaches_the_labels(self):

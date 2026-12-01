@@ -192,15 +192,20 @@ def _setup_entry(
 
 
 def _setup_labels(resolved, repo_tracker, out, err, *, plan):
-    """One entry's label half: ensure, or list what is missing under ``--plan``."""
+    """One entry's label half: ensure, or list what is missing under ``--plan``.
+
+    The hold entry is ensured under the entry's resolved
+    `board.hold_label`, never a fixed literal.
+    """
     repo = resolved.tracker_repo
+    hold_label = resolved.hold_label
     try:
         if plan:
-            missing = repo_tracker.missing_labels(repo)
+            missing = repo_tracker.missing_labels(repo, hold_label=hold_label)
             for name in missing:
                 out.write(f"would create label {name} on {repo}\n")
             return (len(missing), 0, 0, 0)
-        report = repo_tracker.ensure_labels(repo)
+        report = repo_tracker.ensure_labels(repo, hold_label=hold_label)
     except iface.TrackerRejected as problem:
         _err(f"{repo}: {problem}", err)
         return (0, 0, 1, 0)

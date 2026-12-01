@@ -46,7 +46,6 @@ from collections.abc import Callable
 from typing import NamedTuple
 
 from korapy import forge as iface, mergeup, paths, prose, reviewrecord, settings
-from korapy.github import gh
 
 #: The version stamped on every `--json` document.
 SCHEMA_VERSION = 1
@@ -436,7 +435,7 @@ def _check_comments(threads, error: str) -> Check:
     return Check("comments", OK_S, "no unresolved threads and no unanswered change request")
 
 
-def _check_objectives(body, ticket_number: int, record, ticket_repo: str) -> Check:
+def _check_objectives(forge, body, ticket_number: int, record, ticket_repo: str) -> Check:
     """The body links the ticket and the record's findings are settled.
 
     Pure over the PR body and the approving review record, plus the
@@ -483,7 +482,7 @@ def _check_objectives(body, ticket_number: int, record, ticket_repo: str) -> Che
             f"the {record.get('verdict')} record still wants a fix round: "
             "answer its findings with a new commit and a fresh review",
         )
-    if ticket_number not in gh.body_linked_issue_numbers(body or ""):
+    if ticket_number not in forge.linked_issues(body or ""):
         return Check(
             "objectives",
             FAIL,
@@ -533,6 +532,7 @@ def _check_tests(files, error: str, labels) -> Check:
 
 
 def _evaluate(
+    forge,
     ticket_repo: str,
     ticket_number: int,
     pr: iface.PullRequest,
@@ -580,7 +580,7 @@ def _evaluate(
     checks.append(_check_review(ticket_repo, ticket_number, record, found, head))
     if full:
         checks.append(_check_comments(threads, threads_error))
-        checks.append(_check_objectives(pr.body, ticket_number, record, ticket_repo))
+        checks.append(_check_objectives(forge, pr.body, ticket_number, record, ticket_repo))
         checks.append(_check_tests(files, files_error, pr.labels))
     if "checks" in skip_set:
         checks.append(Check("checks", SKIPPED, "skipped by --skip checks"))
@@ -714,6 +714,7 @@ def _read_and_evaluate(
         except iface.ForgeError as err:
             files_error = str(err)
     return _evaluate(
+        forge,
         ticket_repo,
         ticket_number,
         pr,

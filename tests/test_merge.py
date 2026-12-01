@@ -511,6 +511,38 @@ class CoreTest(MergeCase):
         self.assertEqual(len(fake.calls), 1)
 
 
+class BodyReadsTest(unittest.TestCase):
+    """The body link and review record live on the forge interface.
+
+    Merge reads both through its forge object, never through a
+    provider helper; the reference syntax stays in ``gh`` behind the
+    adapter, so the gates can never disagree on a link.
+    """
+
+    def test_objectives_reads_the_link_through_the_forge(self):
+        source = inspect.getsource(merge)
+        self.assertIn("forge.linked_issues", source)
+        self.assertNotIn("body_linked_issue_numbers", source)
+        self.assertNotIn("from korapy.github import gh", source)
+
+    def test_adapter_and_fake_agree_on_links(self):
+        from korapy.github import forge as ghforge
+
+        run = lambda args: (_ for _ in ()).throw(AssertionError("no network reads here"))
+        adapter = ghforge.GithubForge(run)
+        fake = FakeForge()
+        bodies = [
+            "Fix.\n\nCloses #7\n\n## Review\n\nNo findings\n",
+            "Partial.\n\nRefs #8\n",
+            "No link here.\n",
+            "",
+        ]
+        for body in bodies:
+            with self.subTest(body=body):
+                self.assertEqual(adapter.linked_issues(body), fake.linked_issues(body))
+                self.assertEqual(adapter.has_review_section(body), fake.has_review_section(body))
+
+
 class MethodSettingTest(unittest.TestCase):
     def resolve(self, **kw):
         kw.setdefault("env", {})

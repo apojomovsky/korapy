@@ -1687,7 +1687,7 @@ def _repo_site(
     except Exception as err:  # noqa: BLE001 - a failed factory is report data
         return repodoctor.RepoSite(name, origin, push=push, cause=str(err))
     try:
-        missing = repo_tracker.missing_labels(tracker_repo)
+        missing = repo_tracker.missing_labels(tracker_repo, hold_label=resolved["board.hold_label"])
     except Exception as err:  # noqa: BLE001 - a failed read is report data
         return repodoctor.RepoSite(name, origin, push=push, cause=str(err))
     try:

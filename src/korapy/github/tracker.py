@@ -25,7 +25,9 @@ PER_PAGE: int = 100
 
 #: The bootstrap label colors, a provider detail the interface never
 #: sees. Every `BOOTSTRAP_LABELS` name has an entry here; the ensure
-#: tests assert the two agree.
+#: tests assert the two agree. A substituted hold label (a project
+#: with a custom `board.hold_label`) falls back to the hold color at
+#: ensure time: the color names the hold, whatever the label reads.
 _BOOTSTRAP_COLORS = {
     "ready": "0e8a16",
     "needs-triage": "fbca04",
@@ -674,14 +676,19 @@ class GithubTracker:
             raise _fail(f"bad label {payload!r} on {repo}")
         return name
 
-    def missing_labels(self, repo: str) -> tuple[str, ...]:
+    def missing_labels(self, repo: str, *, hold_label: str | None = None) -> tuple[str, ...]:
         """Names of the bootstrap labels absent on ``repo``, in bootstrap order.
 
         Read-only: one paged label listing, never a create. Shares the
         listing (and its fail-closed shape checks) with `ensure_labels`.
+        `hold_label` substitutes the hold entry through the shared
+        `iface.bootstrap_labels` resolver, so a custom hold reads as
+        missing until setup creates it.
         """
         have = self._list_label_names(repo)
-        return tuple(label.name for label in iface.BOOTSTRAP_LABELS if label.name not in have)
+        return tuple(
+            label.name for label in iface.bootstrap_labels(hold_label) if label.name not in have
+        )
 
     def canonical_repo(self, repo: str) -> str:
         """The tracker's canonical `owner/name` for ``repo``.
@@ -702,11 +709,14 @@ class GithubTracker:
             raise _fail(f"bad canonical name {name!r} for {repo}")
         return name
 
-    def ensure_labels(self, repo: str) -> iface.LabelReport:
+    def ensure_labels(self, repo: str, *, hold_label: str | None = None) -> iface.LabelReport:
         """Create the missing bootstrap labels on ``repo``, leave the rest alone.
 
         Missing labels are created with the adapter's colors; existing
-        labels are left byte-identical, never overwritten. A 403 on a
+        labels are left byte-identical, never overwritten. `hold_label`
+        substitutes the hold entry through the shared
+        `iface.bootstrap_labels` resolver; a substituted name takes the
+        hold color, the fixed names take their own. A 403 on a
         create reads as refused (the account may not create labels in
         someone else's organisation) and the pass continues; a 422
         already-exists on a create reads as kept once the label reads
@@ -715,7 +725,7 @@ class GithubTracker:
         """
         have = self._list_label_names(repo)
         created, kept, refused = [], [], []
-        for wanted in iface.BOOTSTRAP_LABELS:
+        for wanted in iface.bootstrap_labels(hold_label):
             if wanted.name in have:
                 kept.append(wanted.name)
                 continue
@@ -729,7 +739,7 @@ class GithubTracker:
                         "-f",
                         f"name={wanted.name}",
                         "-f",
-                        f"color={_BOOTSTRAP_COLORS[wanted.name]}",
+                        f"color={_BOOTSTRAP_COLORS.get(wanted.name, _BOOTSTRAP_COLORS[iface.HOLD_LABEL])}",
                         "-f",
                         f"description={wanted.description}",
                     ]

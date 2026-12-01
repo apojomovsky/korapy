@@ -5,6 +5,7 @@ and the remote read (`ls_remote`) and the check commands (`run_cmd`)
 are injected fakes. No `gh`, no network, no real state dirs.
 """
 
+import inspect
 import io
 import json
 import os
@@ -18,6 +19,7 @@ from unittest import mock
 
 from korapy import heavy, leakcli, reviewrecord, settings, takeoff
 from korapy.gitenv import clean_env
+from tests.test_forge import FakeForge
 from tests.test_reviewrecord import prove_reviewer
 
 REPO = "myrepo"
@@ -204,6 +206,7 @@ class TakeoffCase(unittest.TestCase):
             "ls_remote": self.ls_remote,
             "run_cmd": self.run_cmd,
             "heavy_run": self.heavy_run,
+            "forge": FakeForge(),
         }
         params.update(kwargs)
         return takeoff.run_takeoff(self.work, **params)
@@ -280,6 +283,7 @@ class TakeoffCase(unittest.TestCase):
             ls_remote=self.ls_remote,
             run_cmd=self.run_cmd,
             heavy_run=self.heavy_run,
+            forge=FakeForge(),
         )
         self.assertEqual(result.exit_code, 1)
         self.assertEqual(self.status(result, "worktree"), "fail")
@@ -1276,12 +1280,20 @@ class TakeoffCase(unittest.TestCase):
                 ls_remote=self.ls_remote,
                 run_cmd=self.run_cmd,
                 heavy_run=self.heavy_run,
+                forge=FakeForge(),
             )
 
     def test_seams_have_no_default(self):
         run = getattr(takeoff, "run_takeoff")
         with self.assertRaises(TypeError):
             run(self.work)
+
+    def test_body_reads_the_link_and_record_through_the_forge(self):
+        source = inspect.getsource(takeoff)
+        self.assertIn("forge.linked_issues", source)
+        self.assertIn("forge.has_review_section", source)
+        self.assertNotIn("gh.body_linked_issue_numbers", source)
+        self.assertNotIn("gh.has_review_record", source)
 
     def test_settings_are_registered(self):
         self.assertEqual(settings.REGISTRY["checks.takeoff"].default, [])

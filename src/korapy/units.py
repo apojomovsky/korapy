@@ -40,12 +40,14 @@ settings.register(
     "agents.unit_prefix", str, "korapy-agent-", "prefix of transient agent unit names"
 )
 
-_PREFIX = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
+#: The unit prefix and project grammar: the shared `paths.REPO_NAME`
+#: pattern, never a second literal.
+_PREFIX = paths.REPO_NAME
 _TAIL = re.compile(
     rf"(?P<repo>{paths.REPO_NAME.pattern})-(?P<number>[1-9][0-9]*)"
     r"(?:-r(?P<gen>[1-9][0-9]*))?"
 )
-_WELL_FORMED = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*-[1-9][0-9]*(?:-r[1-9][0-9]*)?")
+_WELL_FORMED = re.compile(rf"{paths.REPO_NAME.pattern}-[1-9][0-9]*(?:-r[1-9][0-9]*)?")
 _GEN = re.compile(r"-r([1-9][0-9]*)$")
 
 

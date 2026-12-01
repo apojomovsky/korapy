@@ -2,6 +2,7 @@
 
 import inspect
 import io
+import json
 import os
 import shutil
 import stat
@@ -907,7 +908,7 @@ class FlagsCase(Fixture):
                     self.assertIn(f"{leaf} = ", rendered)
                 else:
                     setting = settings.REGISTRY[key]
-                    self.assertIn(f"# {key} = {init._toml(setting.default)}", rendered)
+                    self.assertIn(f"# {key} = {json.dumps(setting.default)}", rendered)
 
 
 class ErrorsCase(Fixture):

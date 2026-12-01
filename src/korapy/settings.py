@@ -17,6 +17,7 @@ Secrets are never settings: tokens and keys are read at call time from
 their own stores. Nothing in the registry holds one.
 """
 
+import json
 import os
 import re
 import tomllib
@@ -823,6 +824,24 @@ def load(root=None, repo=None, env=None, flags=None):
         host_name=host_path,
         project_name=project_path or PROJECT_FILE,
     )
+
+
+def toml_scalar(value):
+    """`value` as TOML: one scalar writer for every file korapy writes.
+
+    Booleans render as `true`/`false`, integers plain, strings as basic
+    strings with their escapes rendered. Anything else is a `TypeError`:
+    only scalars ride along here, never a table or list. The one
+    writer behind `init`'s entry rendering and `profiles`' selection
+    rendering, so the two can never disagree on an escape.
+    """
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, str):
+        return json.dumps(value)
+    raise TypeError(f"not a TOML scalar: {value!r}")
 
 
 def render(resolved, origin=False):

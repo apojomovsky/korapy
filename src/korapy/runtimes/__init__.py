@@ -61,6 +61,11 @@ class Runtime(Protocol):
     """What the rest of korapy asks of a runtime adapter."""
 
     name: str
+    #: Exact process names that run on this adapter (`comm`, an `argv[0]`
+    #: basename, or the head of a rewritten process title). `coord`
+    #: reads these to name the holder's runtime, so the mapping lives
+    #: with the adapter it names, never a second table.
+    process_names: tuple[str, ...]
 
     def argv(
         self,
