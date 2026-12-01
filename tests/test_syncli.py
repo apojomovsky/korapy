@@ -161,6 +161,53 @@ class ExitCodeTest(SyncRootCase):
         self.assertIn("tracker rejected", self.err.getvalue())
         self.assertEqual(self.store.get_cursor(REPO, sync.BOARD_CURSOR_NAME), old)
 
+    def test_broken_schema_age_setting_exits_4_not_3(self):
+        with open(os.path.join(self.root, "korapy.toml"), "w", encoding="utf-8") as handle:
+            handle.write(
+                '[[repo]]\nname = "app"\ntracker.repo = "acme/app"\ntracker.variant = "board"\n'
+            )
+
+        class BoardTracker(FakeTracker):
+            board_poll_pages = 5
+
+            def board_schema(self):
+                raise AssertionError("the broken setting fails before any schema read")
+
+            def poll(self, schema, *, after=None, max_pages=5, stored=None):
+                raise AssertionError("the broken setting fails before any poll")
+
+        with mock.patch.dict(os.environ, {"KORAPY_BOARD_SCHEMA_MAX_AGE_S": "many"}):
+            code = self.run_sync(BoardTracker())
+        self.assertEqual(code, 4)
+        self.assertIn("KORAPY_BOARD_SCHEMA_MAX_AGE_S", self.err.getvalue())
+
+    def test_board_step_schema_age_failure_exits_4_not_3(self):
+        # The schema-age read itself fails (the earlier settings reads
+        # passed): the board step propagates the configuration error
+        # and the pass refuses instead of logging an outage line.
+        with open(os.path.join(self.root, "korapy.toml"), "w", encoding="utf-8") as handle:
+            handle.write(
+                '[[repo]]\nname = "app"\ntracker.repo = "acme/app"\ntracker.variant = "board"\n'
+            )
+
+        class BoardTracker(FakeTracker):
+            board_poll_pages = 5
+
+            def board_schema(self):
+                raise AssertionError("the patched limit fails before any schema read")
+
+            def poll(self, schema, *, after=None, max_pages=5, stored=None):
+                return [], None
+
+        with mock.patch.object(
+            sync,
+            "schema_max_age_limit",
+            side_effect=settings.SettingsError("board.schema_max_age_s is broken"),
+        ):
+            code = self.run_sync(BoardTracker())
+        self.assertEqual(code, 4)
+        self.assertIn("board.schema_max_age_s", self.err.getvalue())
+
     def test_partial_errors_still_exit_0(self):
         fake = FakeTracker(
             [
@@ -465,6 +512,42 @@ class WiringTest(SyncRootCase):
         doc = json.loads(self.out.getvalue())
         self.assertEqual(doc["seen"], 0)
         self.assertTrue(doc["repos"]["app"]["errors"])
+
+
+class HoldLabelDisagreementTest(unittest.TestCase):
+    """The shared-tracker hold-label judge names both sides.
+
+    Pure over plain claims: two projects mapping one tracker repo
+    with different `board.hold_label` values disagree, and the
+    problem names both projects, the repo and both values. Anything
+    else agrees.
+    """
+
+    def test_no_claims_agree(self):
+        self.assertIsNone(syncli.hold_label_disagreement([]))
+
+    def test_a_single_project_is_unaffected(self):
+        self.assertIsNone(syncli.hold_label_disagreement([("blue", REPO, "paused")]))
+
+    def test_matching_labels_on_one_tracker_agree(self):
+        claims = [("blue", REPO, "paused"), ("green", REPO, "paused")]
+        self.assertIsNone(syncli.hold_label_disagreement(claims))
+
+    def test_different_repos_never_share_a_label(self):
+        claims = [("blue", REPO, "paused"), ("green", "acme/other", "hold")]
+        self.assertIsNone(syncli.hold_label_disagreement(claims))
+
+    def test_clashing_labels_name_both_projects_and_both_values(self):
+        problem = syncli.hold_label_disagreement(
+            [("blue", REPO, "paused"), ("green", REPO, "hold")]
+        )
+        self.assertIsNotNone(problem)
+        assert problem is not None
+        self.assertIn("blue", problem)
+        self.assertIn("green", problem)
+        self.assertIn(REPO, problem)
+        self.assertIn("paused", problem)
+        self.assertIn("hold", problem)
 
 
 class ParserTest(unittest.TestCase):

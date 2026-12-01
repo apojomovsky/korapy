@@ -340,6 +340,7 @@ def classify(returncode, stderr_text, stream_text):
 
 class Muse:
     name = NAME
+    process_names: tuple[str, ...] = ("claude", "muse")
     argv = staticmethod(argv)
     env = staticmethod(env)
     write_config = staticmethod(write_config)

@@ -35,15 +35,18 @@ import tempfile
 
 from korapy import paths, tracker
 from korapy.runtimes import muse as muse_adapter
+from korapy.runtimes import omp as omp_adapter
 
 COORD_TTL_S = 900
 LEASE_DIRNAME = "coord"
 LEASE_NAME = "lease.json"
 LOCK_NAME = "lease.lock"
 
-# Parent-process names to registry runtime names: the holder's runtime reads
-# the way the agent registry records it, so one namespace names every agent.
-_RUNTIME_NAMES = {"claude": "muse", "muse": "muse", "omp": "omp"}
+#: The adapters `find_holder` recognizes, muse first: the holder's
+#: runtime reads the way the agent registry records it, so one
+#: namespace names every agent. Exact names come from each adapter's
+#: `process_names`; the versioned muse binary matches by prefix below.
+_ADAPTERS = (muse_adapter.RUNTIME, omp_adapter.RUNTIME)
 
 
 class LeaseHeldError(Exception):
@@ -191,13 +194,12 @@ def _runtime_of(comm, argv0):
         head = argv0.split()
         if head:
             names.add(os.path.basename(head[0]))
-    if "claude" in names or "muse" in names:
-        return _RUNTIME_NAMES["muse"]
+    for adapter in _ADAPTERS:
+        if not set(adapter.process_names).isdisjoint(names):
+            return adapter.name
     prefix = muse_adapter.BINARY_PREFIX
     if any(name.startswith(prefix) and len(name) > len(prefix) for name in names):
-        return _RUNTIME_NAMES["muse"]
-    if "omp" in names:
-        return _RUNTIME_NAMES["omp"]
+        return muse_adapter.NAME
     return None
 
 

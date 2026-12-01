@@ -249,6 +249,7 @@ def activity_file(session_dir):
 
 class Omp:
     name = NAME
+    process_names: tuple[str, ...] = ("omp",)
     argv = staticmethod(argv)
     env = staticmethod(env)
     write_config = staticmethod(write_config)

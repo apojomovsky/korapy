@@ -67,7 +67,7 @@ from korapy import (
 from korapy import drivestate, repomaps, syncli
 from korapy import tracker as iface
 from korapy.eligibility import LinkedPull
-from korapy.ordering import GateInput, milestone_suffix, order, priority_rank
+from korapy.ordering import GateInput, milestone_suffix, order
 
 OK, NO, RACE, UNREACHABLE, USAGE = 0, 1, 2, 3, 4
 
@@ -421,6 +421,7 @@ def gate(
     area_hold_until_merged=True,
     area_fail_open=False,
     blocked_states=None,
+    held_worktrees=None,
 ) -> Gated:
     """The section 3 gate order for one candidate, cheapest first. Pure.
 
@@ -432,7 +433,10 @@ def gate(
     stored `blocked_by` ref to an open same-repo ticket, or to another
     repository or an unresolvable ref, skips with code `blocked`,
     naming the blocker; closed same-repo tickets release it), then claim
-    routing by request kind against the row's holder, then the reviewer
+    routing by request kind against the row's holder, then the foreign
+    worktree hold (`held_worktrees` maps (repo, number) to the live
+    foreign unit holding the ticket's worktree, skipping as
+    foreign-held instead of a fresh start), then the reviewer
     and fix-round readiness from `finished` ({(repo, number): (agent id,
     role, outcome)} for the newest finished entry per ticket), then the
     review threshold and the linked-pull check, then the hold and
@@ -573,6 +577,15 @@ def gate(
                 "claim",
                 f"{ref}: foreign claim by `{holder}`, never touched",
             )
+    held_by = (held_worktrees or {}).get((row.repo, row.number))
+    if held_by is not None:
+        return _skip(
+            candidate,
+            kind,
+            "claim",
+            f"{ref}: claimed by a foreign launcher, unit `{held_by}` holds the worktree, "
+            "start refused",
+        )
 
     newest = (finished or {}).get((row.repo, row.number))
     if _review_missing(holder, newest, reviews, (row.repo, row.number)):
@@ -1340,14 +1353,6 @@ def reprompt_message(repo, number, commit, author) -> str:
     )
 
 
-def _reprompt_mark(repo, number, gen, *, sessions_root=None):
-    """The resume mark path inside one reviewer session leaf."""
-    return os.path.join(
-        paths.role_session_dir(repo, number, "reviewer", gen, root=sessions_root),
-        REPROMPT_MARK,
-    )
-
-
 def _write_reprompt_mark(mark) -> bool:
     """Write the resume mark; False when it cannot be written.
 
@@ -1378,8 +1383,9 @@ def _remote_tip(clone, branch, run):
 def _reprompt_mark_for(repo, number, reviewer, *, tgt, sessions_root):
     """(mark, None) for the finished reviewer session leaf, or (None, refusal).
 
-    Resolves the owning target, the unit prefix and the generation of
-    the finished reviewer session to the resume mark path. Any failure
+    Confirms that the newest reviewer session, which resume will open,
+    started the finished unit. Unit generations count across roles;
+    session generations count only within a role. Any failure
     is a `(outcome, reason)` refusal and the skip stands.
     """
     if tgt is None:
@@ -1400,12 +1406,16 @@ def _reprompt_mark_for(repo, number, reviewer, *, tgt, sessions_root):
             "refused: the reviewer session is unknown",
             "the reviewer session is unknown",
         )
-    _short, _num, gen = parsed
     try:
-        mark = _reprompt_mark(tgt.repo, number, gen, sessions_root=sessions_root)
-    except paths.PathError as err:
+        session_dir = prompts.newest_session(tgt.repo, number, "reviewer", root=sessions_root)
+        if session_dir is not None and reviewer in units.started_units(session_dir):
+            return os.path.join(session_dir, REPROMPT_MARK), None
+    except (paths.PathError, units.UnitsError) as err:
         return None, (f"refused: {err}", "the reviewer session is unknown")
-    return mark, None
+    return None, (
+        "refused: the reviewer session is unknown",
+        "the reviewer session is unknown",
+    )
 
 
 def _reprompt_one(repo, number, reviewer, *, title, tgt, mark, run):
@@ -2261,6 +2271,84 @@ def ready_labels_for(registered):
     return labels
 
 
+def hold_labels_for(registered):
+    """Per-project `board.hold_label`: `({name: label}, {name: [labels]})`. Pure lookup.
+
+    The one resolver for a pass: the plan and claiming passes resolve
+    once and pass each project's value to its policy and gate, so the
+    setting never resolves twice two ways in one pass. Each entry
+    resolves through the REPO layer (the same layer setup, `new` and
+    `doctor` read), so an entry's `[repo.board] hold_label` reaches the
+    policy and the gate; a project with no entries reads the top-level
+    value. A project whose settings fail to load is left out of both
+    maps like the area configs: the caller falls back to the shared
+    hold label for it, and the quota read the main loop already does
+    reports the same file, so this reader adds no second problem for
+    it. A project whose entries disagree has no single label: it stays
+    out of the labels map and is named in the disagreements map (`{name:
+    sorted labels}`), so the pass skips its rows with one loud problem
+    instead of driving them under the wrong label.
+    """
+    labels = {}
+    disagreed = {}
+    for project in registered:
+        try:
+            names = settings.repo_names(project.root)
+        except settings.SettingsError:
+            continue
+        try:
+            if names:
+                found = {
+                    settings.load(root=project.root, repo=name)["board.hold_label"]
+                    for name in names
+                }
+                if len(found) != 1:
+                    disagreed[project.name] = sorted(found)
+                    continue
+                labels[project.name] = found.pop()
+            else:
+                labels[project.name] = settings.load(root=project.root)["board.hold_label"]
+        except settings.SettingsError:
+            continue
+    return labels, disagreed
+
+
+def shared_hold_label_problem(registered, git, *, resolved=None) -> str | None:
+    """The cross-project hold-label disagreement, or None when every shared repo agrees.
+
+    One claim per `[[repo]]` entry: the entry's tracker repo (through
+    the shared `syncli.repo_operators` mapping, the same mapping the
+    operator check reads) with the entry's resolved `board.hold_label`
+    (the same REPO-layer read `hold_labels_for`, setup, `new` and the
+    doctor use). Judged through the shared `syncli.hold_label_disagreement`,
+    the same judge the doctor report reads, so the pass and the report
+    never disagree. A repo entry that does not resolve, or whose label
+    does not load, contributes no claim: the project, repo and quota
+    rows already carry those failures. `resolved` maps each registered
+    root to its already-resolved entries (every root in `registered`
+    must have one); with none, the builder resolves its own.
+    """
+    claims = []
+    for project in registered:
+        if resolved is None:
+            try:
+                names = settings.repo_names(project.root)
+            except settings.SettingsError:
+                return None
+            entries, problem = syncli.repo_operators(project.root, names, git)
+            if problem is not None or entries is None:
+                return None
+        else:
+            entries = resolved[project.root]
+        for name, (tracker_repo, _ops) in entries.items():
+            try:
+                label = settings.load(root=project.root, repo=name)["board.hold_label"]
+            except settings.SettingsError:
+                continue
+            claims.append((project.name, tracker_repo, label))
+    return syncli.hold_label_disagreement(claims)
+
+
 def _gate_all(
     items,
     registered,
@@ -2288,6 +2376,9 @@ def _gate_all(
     driven,
     area_configs=None,
     ready_labels=None,
+    hold_labels=None,
+    hold_disagreements=None,
+    held_worktrees=None,
 ):
     """Eligibility plus the section 3 gate order over every candidate.
 
@@ -2365,6 +2456,12 @@ def _gate_all(
     for the opted-in project names its milestone in the reason
     (`milestone none` for unmilestoned rows, and a bad-due note when
     the stored due date is outside ISO shape), so `--plan` shows it.
+    `hold_disagreements` ({project name: its conflicting
+    `board.hold_label` values}, resolved once per pass beside the
+    labels) fails a project closed: the pre-pass spends no pulls
+    lookups on its rows, and the main loop reports the conflict and
+    skips the project, so no row is selected or gated under the
+    shared fallback label. None reads as no disputes.
     Nothing is written.
     """
     if driven is None:
@@ -2399,9 +2496,16 @@ def _gate_all(
         area_configs = area_configs_for(registered)
     if ready_labels is None:
         ready_labels = ready_labels_for(registered)
+    if hold_labels is None:
+        hold_labels, resolved = hold_labels_for(registered)
+        if hold_disagreements is None:
+            hold_disagreements = resolved
+    if hold_disagreements is None:
+        hold_disagreements = {}
+    hold_for = hold_labels.get
     milestone_projects = {name for name, on in milestone_first_for(registered).items() if on}
     if index_for is not None:
-        wanted: set = set()
+        wanted: dict = {}
         for project in registered:
             policy = policies.get(project.name)
             if policy is None:
@@ -2412,23 +2516,32 @@ def _gate_all(
                 # skips it too instead of reading it as opted out and
                 # spending pulls lookups its rows never use.
                 continue
+            if project.name in hold_disagreements:
+                # Entries disagree on the hold label: the main loop
+                # reports the conflict and skips the project, so the
+                # pre-pass spends no pulls lookups on rows the pass
+                # never uses.
+                continue
+            label = hold_for(project.name, hold_label)
             try:
                 requests = policy.eligible(
                     eligibility.rows_from_items(items, review_by_key=review_by_key),
                     now=now,
                     ready=ready_labels[project.name],
+                    hold_label=label,
                 )
             except eligibility.EligibilityError:
                 continue
             for request in requests:
-                wanted.add((request.repo, request.number))
+                wanted.setdefault((request.repo, request.number), []).append(label)
         pre_by_key = _released_rows(
             items, released, claims_by_key=claims_by_key, review_by_key=review_by_key
         )
         fetch_keys = {
             key
-            for key in wanted
-            if key[0] in union and pulls_check_needed(pre_by_key.get(key), hold_label=hold_label)
+            for key, labels in wanted.items()
+            if key[0] in union
+            and any(pulls_check_needed(pre_by_key.get(key), hold_label=label) for label in labels)
         }
         if any(prefix for prefix, _, _ in area_configs.values()):
             for project in registered:
@@ -2493,6 +2606,13 @@ def _gate_all(
         if project.name in policy_errors:
             problems.append(f"korapy drive: {policy_errors[project.name]}")
             continue
+        if project.name in hold_disagreements:
+            values = ", ".join(repr(value) for value in hold_disagreements[project.name])
+            problems.append(
+                f"korapy drive: project {project.name}: conflicting board.hold_label "
+                f"entries ({values}), skipping its rows until they agree"
+            )
+            continue
         policy = policies.get(project.name)
         if policy is None:
             print(
@@ -2512,6 +2632,7 @@ def _gate_all(
                 project_rows,
                 now=now,
                 ready=ready_labels.get(project.name, ""),
+                hold_label=hold_for(project.name, hold_label),
             )
         except eligibility.EligibilityError as problem:
             problems.append(f"korapy drive: {problem}")
@@ -2589,7 +2710,7 @@ def _gate_all(
         verdict = gate(
             candidate,
             read_labels=read_labels,
-            hold_label=hold_label,
+            hold_label=hold_for(candidate.project, hold_label),
             live=live_set,
             limits=limits,
             quota_source=quota_for.get(candidate.project, EMPTY_QUOTA),
@@ -2606,6 +2727,7 @@ def _gate_all(
             area_hold_until_merged=area_hold_until_merged,
             area_fail_open=area_fail_open,
             blocked_states=blocked_states,
+            held_worktrees=held_worktrees,
         )
         if suffix:
             verdict = replace(verdict, reason=verdict.reason + suffix)
@@ -2646,6 +2768,7 @@ def plan_rows(
     repo_map=None,
     review_reader=None,
     driven,
+    held_worktrees=None,
 ):
     """The read-only plan's candidate table, without printing it.
 
@@ -2707,6 +2830,7 @@ def plan_rows(
     except (board.StoreError, sqlite3.Error) as problem:
         print(f"korapy drive: cannot read Status records: {problem}", file=err)
         return None, [], 0, False, USAGE
+    hold_labels, hold_disagreements = hold_labels_for(registered)
     gated_rows, problems, _, pulls_calls, pulls_limited, _, _ = _gate_all(
         items,
         registered,
@@ -2719,6 +2843,8 @@ def plan_rows(
         ledger_data=ledger_data,
         read_labels=read_labels,
         hold_label=hold_label,
+        hold_labels=hold_labels,
+        hold_disagreements=hold_disagreements,
         released=released,
         finished=finished,
         agent_roles=agent_roles,
@@ -2727,6 +2853,7 @@ def plan_rows(
         reviews=reviews,
         review_by_key=review_by_key,
         driven=driven,
+        held_worktrees=held_worktrees,
     )
     log_missing_reviews(out, finished, reviews, _released_rows(items, released), driven=driven)
     table = [
@@ -2767,6 +2894,7 @@ def _pass(
     review_reader=None,
     driven,
     as_json=False,
+    held_worktrees=None,
 ) -> int:
     """One read-only pass: join eligibility to store rows, gate, print.
 
@@ -2820,6 +2948,7 @@ def _pass(
         repo_map=repo_map,
         review_reader=review_reader,
         driven=driven,
+        held_worktrees=held_worktrees,
     )
     if fatal is not None:
         return fatal
@@ -2881,11 +3010,12 @@ def production_plan_inputs(*, now, git=None):
     `(inputs, note, None)` on success, `(None, None, message)` when the
     pass cannot proceed. `inputs` carries `registered`, `resolved`,
     `repo_map`, `agent_states`, `agent_tickets`, `finished_for`,
-    `agent_roles`, `review_reader`, `live_units` and `driven`: the same
-    assembly the plan branch ran inline, so the table and the
-    per-ticket answer gate the same rows. `note` names a degraded
-    live-units read the caller reports without failing (the plan
-    treats finished rows as released); `git` is the local git seam
+    `agent_roles`, `review_reader`, `live_units`, `held_worktrees` and
+    `driven`: the same assembly the plan branch ran inline, so the
+    table and the per-ticket answer gate the same rows. `note` names a
+    degraded live-units or worktree-holders read the caller reports
+    without failing (the plan treats finished rows as released and
+    held worktrees as fresh starts); `git` is the local git seam
     (None reads the host default). Reads only: no sync, no lock, no
     tracker contact.
     """
@@ -2907,6 +3037,9 @@ def production_plan_inputs(*, now, git=None):
     _, problem = production_operators(registered, run, resolved=resolved)
     if problem is not None:
         return None, None, problem
+    problem = shared_hold_label_problem(registered, run, resolved=resolved)
+    if problem is not None:
+        return None, None, problem
     try:
         repo_map = production_repo_maps(registered, resolved=resolved)
         agent_states, _, agent_tickets = production_stuck_inputs(
@@ -2923,22 +3056,26 @@ def production_plan_inputs(*, now, git=None):
     except settings.SettingsError as problem:
         return None, None, str(problem)
     except units.Unreachable as problem:
-        return (
-            {
-                "registered": registered,
-                "resolved": resolved,
-                "repo_map": repo_map,
-                "agent_states": agent_states,
-                "agent_tickets": agent_tickets,
-                "finished_for": finished_for,
-                "agent_roles": agent_roles,
-                "review_reader": review_reader,
-                "live_units": frozenset(),
-                "driven": driven,
-            },
-            f"cannot read live units, plan treats finished rows as released ({problem})",
-            None,
-        )
+        live_units = frozenset()
+        live_note = f"cannot read live units, plan treats finished rows as released ({problem})"
+        live_degraded = True
+    else:
+        live_note = None
+        live_degraded = False
+    if live_degraded:
+        held_worktrees = {}
+        held_note = None
+    else:
+        try:
+            held_worktrees = foreign_worktree_holders(registered, driven, live_units)
+        except units.Unreachable as problem:
+            held_worktrees = {}
+            held_note = (
+                f"cannot read worktree holders, held worktrees show as fresh starts ({problem})"
+            )
+        else:
+            held_note = None
+    note = "; ".join(part for part in (live_note, held_note) if part) or None
     return (
         {
             "registered": registered,
@@ -2950,9 +3087,10 @@ def production_plan_inputs(*, now, git=None):
             "agent_roles": agent_roles,
             "review_reader": review_reader,
             "live_units": live_units,
+            "held_worktrees": held_worktrees,
             "driven": driven,
         },
-        None,
+        note,
         None,
     )
 
@@ -3030,7 +3168,13 @@ def sync_all(
     except (board.StoreError, sqlite3.Error) as err:
         return 0, [], [f"store repo listing unreadable: {err}"], [], [], [], (), (), ()
     if audit_per_pass is None:
-        audit_per_pass = sync.rolling_audit_limit()
+        try:
+            audit_per_pass = sync.rolling_audit_limit()
+        except settings.SettingsError as err:
+            # The host setting is unreadable, so no repo can audit:
+            # report it as the pass's store line (exit 4 with nothing
+            # synced) instead of raising past the caller.
+            return 0, [], [str(err)], [], [], [], (), (), ()
     for repo in sorted(repos):
         if rest_budget is not None and rest_budget.exhausted:
             break
@@ -3072,11 +3216,14 @@ def sync_all(
         if not trackers.is_board_tracker(tracker):
             continue
         try:
-            schema = tracker.board_schema()
+            schema = sync.cached_board_schema(store, tracker, repo, now=now)
         except iface.TrackerRejected as err:
             refused.append(f"{repo}: {err}")
             continue
-        except (iface.TrackerError, settings.SettingsError) as err:
+        except settings.SettingsError as err:
+            store_errors.append(f"{repo}: {err}")
+            continue
+        except iface.TrackerError as err:
             errors.append(f"{repo}: {err}")
             continue
         board_result = sync.sync_board_repo(
@@ -4005,12 +4152,11 @@ def handle_stuck(
     out,
     err,
     events=None,
-    day_units=None,
-    start_budget=None,
-    day_cap=None,
     hub_epoch_of=None,
     read_labels=None,
     hold_label=hold.HOLD_LABEL,
+    hold_labels=None,
+    hold_disagreements=None,
     requested=None,
     agent_tickets=None,
     driven,
@@ -4035,6 +4181,11 @@ def handle_stuck(
     claim fences correctly), except unreadable labels, which fail
     closed with the claim kept, and except rows with a live unit, which
     keep their claim with a logbook line whatever the eligibility says.
+    A claim whose owning project's entries disagree on `board.hold_label`
+    (`hold_disagreements`, resolved once per pass beside the labels)
+    keeps its claim with a logbook line: the re-check cannot name the
+    owning entry's label, so it refuses to judge instead of restarting
+    under the wrong one.
     A ticket with a finished registry entry (from `entry_for_claim`,
     by ticket with `agent_tickets`, never by holder id) is never
     restarted: the claim is kept for the reviewer takeover. Finished
@@ -4066,18 +4217,10 @@ def handle_stuck(
     deferred and the claim is kept. A failed decision write keeps the
     claim for a later pass, and only stop-plus-launch restarts (plus
     fresh fix rounds in the claim path) are recorded, so resumes never
-    consume the budget. `start_budget` is the day's remaining starts
-    (None means no day cap): each stop-plus-launch restart spends one.
-    The day cap gates after the restart budget, the project gate and
-    the seam gates: a row past its restart budget still gives up and
-    releases at the cap, and only a row that would actually have
-    restarted is left held with a day-cap line. `day_cap` names the
-    cap in that line (`cap_label` renders it when it is None).
-    `capped` is True when at least one would-be restart was refused
-    by the day cap. When `day_units` is set, each stop-plus-launch
-    takes its unit just before the launch and gives it back when the
-    launch fails; with none the local `start_budget` alone is spent,
-    exactly as before. When `events` is a
+    consume the budget. Restarts never spend the daily start cap: only
+    fresh `start` and `research` launches in the claim path count, so
+    the sweep restarts whatever the cap says. `capped` is always False,
+    kept so callers keep unpacking the pair. When `events` is a
     list, each restart and give-up appends its journal entry through
     the pass journal writer. The loop-head listing retries transient
     sqlite locks and a single unreadable claim is left held with a
@@ -4114,17 +4257,16 @@ def handle_stuck(
                     file=out,
                 )
                 continue
-        if stuck_project is not None:
-            owner = stuck_project(claim.repo, claim.number)
-            if owner is not None:
-                allowed = driven.get(owner)
-                if allowed is None or claim.repo not in allowed:
-                    print(
-                        f"{ref}: repository {claim.repo!r} "
-                        f"is not driven by project {owner!r}, left held",
-                        file=out,
-                    )
-                    continue
+        owner = stuck_project(claim.repo, claim.number) if stuck_project is not None else None
+        if owner is not None:
+            allowed = driven.get(owner)
+            if allowed is None or claim.repo not in allowed:
+                print(
+                    f"{ref}: repository {claim.repo!r} "
+                    f"is not driven by project {owner!r}, left held",
+                    file=out,
+                )
+                continue
         seen = entry_for_claim(claim, agent_states=agent_states, agent_tickets=agent_tickets)
         if seen is None or not isinstance(seen[2], (int, float)):
             known, age = False, float("inf")
@@ -4142,10 +4284,16 @@ def handle_stuck(
         if verdict == "watch":
             print(f"{ref}: {observed}, watching once more", file=out)
             continue
+        if owner is not None and owner in (hold_disagreements or {}):
+            print(
+                f"{ref}: project {owner!r} has conflicting board.hold_label entries, left held",
+                file=out,
+            )
+            continue
         refusal = restart_refusal(
             item,
             read_labels=read_labels,
-            hold_label=hold_label,
+            hold_label=(hold_labels or {}).get(owner, hold_label) if owner else hold_label,
             requested=requested,
             linked=[(item.repo, pull.number) for pull in getattr(item, "pulls", None) or ()],
         )
@@ -4206,10 +4354,6 @@ def handle_stuck(
         launch = restarter
         if stop_unit is None or launch is None:
             print(f"{ref}: stuck but the stop or launch seam is missing, left held", file=out)
-            continue
-        if start_budget is not None and start_budget - restarted <= 0:
-            print(f"{ref}: day cap reached {cap_label(day_cap)}, not restarted", file=out)
-            capped = True
             continue
         try:
             claim = store.refresh_claim(claim.repo, claim.number, claim.agent, claim.epoch, now=now)
@@ -4274,15 +4418,11 @@ def handle_stuck(
             continue
         title = item.title if item.title else ref
         restart_kind = "research" if iface.RESEARCH in (item.labels or ()) else "start"
-        if day_units is not None:
-            day_units.take()
         try:
             unit = launch(
                 project, claim.repo, claim.number, restart_kind, claim.agent, title, now=now
             )
         except Exception as problem:
-            if day_units is not None:
-                day_units.give_back()
             unrecord()
             print(f"{ref}: restart launch failed ({problem}), claim kept", file=out)
             continue
@@ -4772,11 +4912,11 @@ def _claim_and_launch(
     registry entry by ticket through the one resolver) is a reviewer,
     the row is skipped with the claim kept, and the fix is scheduled
     on a later pass after the reviewer finishes and is released. A fresh
-    restart first gates on the day cap, then on the restart budget:
+    fix round first gates on the restart budget:
     past the budget the row routes to the give-up path exactly as the
     stuck sweep does (decision writes through `tracker_factory`, then
     release; a failed write or a missing tracker keeps the claim). A
-    fresh restart that fits the budget persists one stamp before it
+    fresh fix round that fits the budget persists one stamp before it
     releases, reclaims or launches anything, exactly as the stuck
     sweep does: a stamp the pass cannot persist skips the row with
     the claim kept and never launches, and a release, reclaim or
@@ -4786,9 +4926,9 @@ def _claim_and_launch(
     None); `out`, `err` and `events` carry the give-up lines,
     budget warnings and journal entries. Every start and skip lands in
     `events` as it is decided (the pass hands a write-through list, so
-    a later crash keeps them). When `day_units` is set, each launch
-    that spends the day budget takes its unit just before it runs and
-    gives it back when the launch fails; with none the local
+    a later crash keeps them). When `day_units` is set, each fresh
+    launch that spends the day budget takes its unit just before it
+    runs and gives it back when the launch fails; with none the local
     `start_budget` alone is spent, exactly as before. A lost race (exit 2 from the
     store) becomes a skip naming the holder and the pass moves on; a
     launch through `launcher` appends the unit or the failure to the
@@ -4802,9 +4942,11 @@ def _claim_and_launch(
     feed the reviewer author. With no `launcher` the pass stops after
     claiming and records that, releasing a reviewer claim again like a
     failed launch, so no row counts as launched. The day
-    cap counts `start`, `research`, `review` and fresh `fix` launches:
-    each one starts a new agent. A `resume` reuses the holder's claim
-    and stays exempt. When `start_budget` is not None, at most that many launch;
+    cap counts only fresh `start` and `research` launches. A `resume`
+    reuses the holder's claim, a `fix` sends back work already in
+    flight, a `review` follows a finished worker, and a stuck restart
+    reuses its agent id: all four stay exempt. When `start_budget`
+    is not None, at most that many fresh launches run;
     further ones become `cap` skips naming `day_cap`, and each launch
     spends one from the local budget. In hub mode (`hub` given) every
     fresh claim is proposed to the hub first and the local store
@@ -4910,19 +5052,6 @@ def _claim_and_launch(
                     )
                 )
                 continue
-            if start_budget is not None and start_budget <= 0:
-                rows.append(
-                    Gated(
-                        project=gated.project,
-                        repo=gated.repo,
-                        number=gated.number,
-                        kind=gated.kind,
-                        verdict="skip",
-                        reason=f"{ref}: day cap reached {cap_label(day_cap)}, not started",
-                        code="cap",
-                    )
-                )
-                continue
             try:
                 taking = store.claim_of(gated.repo, gated.number)
             except (board.StoreError, sqlite3.Error) as err:
@@ -5010,8 +5139,6 @@ def _claim_and_launch(
                     )
                 )
                 continue
-            if day_units is not None:
-                day_units.take()
             unit, note, code, unreachable, _ = _start_unit(
                 launcher,
                 project=gated.project,
@@ -5025,8 +5152,6 @@ def _claim_and_launch(
             )
             blocked = blocked or unreachable
             if unit is None:
-                if day_units is not None:
-                    day_units.give_back()
                 suffix = _release_reviewer_claim(store, gated.repo, gated.number, agent, now=now)
                 rows.append(
                     Gated(
@@ -5053,8 +5178,6 @@ def _claim_and_launch(
                 )
             )
             started += 1
-            if start_budget is not None:
-                start_budget -= 1
             continue
         if gated.kind in ("resume", "fix"):
             try:
@@ -5160,19 +5283,6 @@ def _claim_and_launch(
                 title = current.title if current is not None and current.title else ref
                 agent = holder
             else:
-                if start_budget is not None and start_budget <= 0:
-                    rows.append(
-                        Gated(
-                            project=gated.project,
-                            repo=gated.repo,
-                            number=gated.number,
-                            kind=effective,
-                            verdict="skip",
-                            reason=f"{ref}: day cap reached {cap_label(day_cap)}, not started",
-                            code="cap",
-                        )
-                    )
-                    continue
                 if not restart_allowed(stamps, now=now):
                     tracker = None
                     if tracker_factory is not None:
@@ -5334,9 +5444,6 @@ def _claim_and_launch(
                     )
                 )
                 continue
-            spends_day = day_units is not None and effective == "fix"
-            if spends_day:
-                day_units.take()
             unit, note, code, unreachable, race = _start_unit(
                 launcher,
                 project=gated.project,
@@ -5349,8 +5456,6 @@ def _claim_and_launch(
             )
             blocked = blocked or unreachable
             if unit is None:
-                if spends_day:
-                    day_units.give_back()
                 suffix = ""
                 if unrecord is not None:
                     # A fix round minted a fresh claim above: a refusal
@@ -5391,8 +5496,6 @@ def _claim_and_launch(
             )
             if effective == "fix":
                 started += 1
-                if start_budget is not None:
-                    start_budget -= 1
             continue
         if start_budget is not None and start_budget <= 0:
             rows.append(
@@ -5666,6 +5769,70 @@ def production_orphan_inputs(registered, *, now, path=None, git=None, mapping=No
     return present, live, cfg["gone_s"]
 
 
+def foreign_worktree_holders(registered, driven, live_units, *, run=None, git=None):
+    """{(tracker repo, number): holder unit} for worktrees a live foreign unit holds.
+
+    The plan and claiming passes read this once and gate every
+    candidate through it, so a ticket whose worktree another
+    launcher's live unit holds shows as foreign-held instead of a
+    fresh start. Holder reads go through the same units helpers the
+    one worktree-ownership resolver (`units.live_holder`) is built
+    from, in bulk: every launcher's units, registered or not, never
+    the registry alone. Only worktrees
+    registered in the repo's own clone count, so two projects
+    sharing a ticket number in different repos never confuse each
+    other. A ticket live under a registered prefix (`live_units`)
+    is never foreign: our own live units keep their existing
+    verdicts, and the launch path still refuses them first. A repo
+    whose target or worktree listing fails is skipped, failing open
+    for the display while the launch stays authoritative. An
+    unreachable service manager propagates as `units.Unreachable`.
+    """
+    runner = units.default_run if run is None else run
+    git_runner = worktrees.git if git is None else git
+    pairs = [
+        (project, tracker)
+        for project in registered or ()
+        for tracker in (driven or {}).get(project.name, ())
+    ]
+    if not pairs:
+        return {}
+    listed = units.list_all(run=runner)
+    states = {name: active for name, active, _sub in listed}
+    live = [name for name, active in states.items() if active in units.LIVE_STATES]
+    if not live:
+        return {}
+    dirs = units.unit_workdirs(live, run=runner)
+    if not dirs:
+        return {}
+    rows = [
+        (name, states[name], os.path.realpath(directory) if directory else directory)
+        for name, directory in ((name, dirs.get(name)) for name in live)
+    ]
+    held = {}
+    live_set = set(live_units or ())
+    for project, tracker in pairs:
+        try:
+            short = _local_repo(project.root, tracker, git=git_runner)
+            tgt = launch.target(project.root, short)
+        except (launch.LaunchError, settings.SettingsError):
+            continue
+        proc = git_runner(["worktree", "list", "--porcelain"], tgt.clone)
+        if proc.returncode != 0:
+            continue
+        for path, branch in worktrees.parse_worktree_list(proc.stdout).items():
+            match = worktrees.TICKET_BRANCH_RE.match(branch or "")
+            if not match:
+                continue
+            key = (tracker, int(match.group("number")))
+            if key in live_set or key in held:
+                continue
+            holder = units.holder_of(os.path.realpath(path), rows)
+            if holder is not None:
+                held[key] = holder
+    return held
+
+
 def _reviewer_prompt(root, tgt, number, title, author):
     """A `(workdir, branch) -> text` renderer for the reviewer role.
 
@@ -5745,7 +5912,9 @@ def _reprompt_target(registered, driven, stuck_project):
     return resolve
 
 
-def production_reprompt_resume(registered, *, store, hold_label, now):
+def production_reprompt_resume(
+    registered, *, store, hold_label, now, hold_labels=None, hold_disagreements=None
+):
     """A `reprompt_missing_reviews` resume over the existing launch path.
 
     Returns `resume_one(repo, number, tgt, message)`: the unit name of
@@ -5754,17 +5923,31 @@ def production_reprompt_resume(registered, *, store, hold_label, now):
     resume), the store-backed hold check, and the production seams;
     a held ticket or a missing session raises before anything is
     made, and the caller keeps the skip. `tgt` is the already-resolved
-    launch target, so this never resolves settings twice.
+    launch target, so this never resolves settings twice. `hold_labels`
+    maps a project name to its resolved `board.hold_label` (the claiming
+    pass resolves it once); the check uses the owning project's label,
+    falling back to `hold_label`. A project in `hold_disagreements`
+    (its entries disagree, resolved once per pass beside the labels)
+    raises instead of resuming: the check cannot name the owning
+    entry's label.
     """
 
     def resume_one(repo, number, tgt, message):
         project = projects.for_root(tgt.root, registered)
         if project is None:
             raise launch.LaunchError(f"{repo}#{number}: unknown project for ops root {tgt.root!r}")
+        if project.name in (hold_disagreements or {}):
+            raise launch.LaunchError(
+                f"{repo}#{number}: project {project.name!r} has conflicting "
+                "board.hold_label entries, no resume"
+            )
+        project_label = (hold_labels or {}).get(project.name, hold_label)
 
         def hold_reason_fn(resume_tgt, resume_number):
             _ = (resume_tgt, resume_number)
-            return hold.reason(store_labels(store, now), (repo, number), (), hold_label=hold_label)
+            return hold.reason(
+                store_labels(store, now), (repo, number), (), hold_label=project_label
+            )
 
         def list_fn(prefix):
             return units.list_units(prefix, run=units.default_run)
@@ -5786,7 +5969,9 @@ def production_reprompt_resume(registered, *, store, hold_label, now):
     return resume_one
 
 
-def production_launcher(registered, *, store=None, hold_label=None):
+def production_launcher(
+    registered, *, store=None, hold_label=None, hold_labels=None, hold_disagreements=None
+):
     """The launch handoff over the existing launch path.
 
     Returns `launch_one(project, repo, number, kind, agent, title, *,
@@ -5801,7 +5986,13 @@ def production_launcher(registered, *, store=None, hold_label=None):
     through `launch.launch` (or `launch.resume`) with the production
     seams. A review without an author, a resume without the store-backed
     hold check, and an unknown project all raise `LaunchError` before
-    anything is made. Failures raise with the public exit code.
+    anything is made. `hold_labels` maps a project name to its resolved
+    `board.hold_label` (the claiming pass resolves it once); a resume
+    checks the launching project's label, falling back to `hold_label`.
+    A resume for a project in `hold_disagreements` (its entries
+    disagree, resolved once per pass beside the labels) raises instead
+    of resuming: the check cannot name the owning entry's label.
+    Failures raise with the public exit code.
     """
 
     def launch_one(project, repo, number, kind, agent, title, *, now, author=None):
@@ -5814,6 +6005,11 @@ def production_launcher(registered, *, store=None, hold_label=None):
             )
         if kind == "resume" and (store is None or hold_label is None):
             raise launch.LaunchError(f"{repo}#{number}: a resume needs the store hold check")
+        if kind == "resume" and project in (hold_disagreements or {}):
+            raise launch.LaunchError(
+                f"{repo}#{number}: project {project!r} has conflicting "
+                "board.hold_label entries, no resume"
+            )
         entry = next((item for item in registered if item.name == project), None)
         if entry is None:
             raise launch.LaunchError(f"unknown project {project!r} for {repo}#{number}")
@@ -5839,11 +6035,12 @@ def production_launcher(registered, *, store=None, hold_label=None):
             return unit
         if kind == "resume":
             # Validated above: a resume always has the store hold check.
+            project_label = (hold_labels or {}).get(project, hold_label)
 
             def hold_reason_fn(resume_tgt, resume_number):
                 _ = (resume_tgt, resume_number)
                 return hold.reason(
-                    store_labels(store, now), (repo, number), (), hold_label=hold_label
+                    store_labels(store, now), (repo, number), (), hold_label=project_label
                 )
 
             unit, _ = launch.resume(
@@ -6127,6 +6324,7 @@ def _launching_pass(
     comments_for=None,
     record_event=None,
     clock=None,
+    held_worktrees=None,
 ) -> int:
     """One claiming pass: sync, release, gate, claim, launch, merge, mirror, print.
 
@@ -6199,6 +6397,7 @@ def _launching_pass(
             reprompt_sessions_root=reprompt_sessions_root,
             comments_for=comments_for,
             record_event=record_event,
+            held_worktrees=held_worktrees,
         )
     except Exception as problem:
         print(f"korapy drive: pass failed: {problem}", file=err)
@@ -6282,6 +6481,7 @@ def _launching_pass_body(
     reprompt_sessions_root=None,
     comments_for=None,
     record_event=None,
+    held_worktrees=None,
 ) -> int:
     """One claiming pass: sync, release, gate, claim, launch, merge, mirror, print.
 
@@ -6301,10 +6501,8 @@ def _launching_pass_body(
     data. A claim whose stale row cannot be re-read live fails closed
     instead. The stuck
     sweep restarts or gives up on managed claims the registry has lost,
-    after the fresh claims launch, spending the day budget the fresh
-    claims leave over (floored at zero): each
-    restart counts toward the cap and an exhausted cap leaves the row
-    held. The mirror drains whatever the
+    after the fresh claims launch; restarts never spend the day budget.
+    The mirror drains whatever the
     outbox holds, old backlog and new claims alike; what it cannot push
     stays queued for the next healthy pass. A pass that synced nothing
     at all exits 3 on tracker failures, 1 when the only failures are
@@ -6321,10 +6519,14 @@ def _launching_pass_body(
     resolves `clock`) stamps `pass_end` and measures its `duration_s`
     off the same clock; every other journal stamp stays on `now`, the
     pass's frozen clock. When `day_path` and `max_starts` are
-    set, at most the remaining starts launch and the pass ends with exit
-    1 once the cap stops a start; each launch takes its day-count unit
-    just before it runs and a failed launch gives its unit back, so a
-    crash still leaves the starts counted. `hub` is the injected hub facade
+    set, at most the remaining fresh starts launch and the pass ends
+    with exit 1 once the cap stops a start; only `start` and `research`
+    launches count (resumes, fixes, reviews and restarts stay exempt),
+    0 disables the cap, and a negative value is a usage error (exit 4).
+    Each counted launch takes its day-count unit just before it runs
+    and a failed launch gives its unit back, so a crash still leaves
+    the starts counted; a capped pass also prints one summary line
+    naming the held count, the count and the cap. `hub` is the injected hub facade
     (built CLI-side: `drive` never names the hub module); None means
     single-host, zero hub calls. A facade with an empty host id is
     refused with the usage error (exit 4): a host that cannot name
@@ -6543,20 +6745,27 @@ def _launching_pass_body(
     day_used = 0
     start_budget = None
     day_units = None
+    day_cap = None
     if day_path is not None and max_starts is not None:
-        if max_starts < 0:
-            print("korapy drive: drive.max_starts_per_day must not be negative", file=err)
-            return finish(USAGE)
-        day_today = drivestate._day_string(now)
         try:
-            day_used = read_day_count(day_path, day_today)
-        except JournalError as problem:
+            day_cap = drivestate.resolve_max_starts(max_starts)
+        except ValueError as problem:
             print(f"korapy drive: {problem}", file=err)
             return finish(USAGE)
-        day_units = _DayUnits(day_path, day_today, day_used, err)
-        start_budget = max_starts - day_used
+        if day_cap is None:
+            day_today = None
+        else:
+            day_today = drivestate._day_string(now)
+            try:
+                day_used = read_day_count(day_path, day_today)
+            except JournalError as problem:
+                print(f"korapy drive: {problem}", file=err)
+                return finish(USAGE)
+            day_units = _DayUnits(day_path, day_today, day_used, err)
+            start_budget = day_cap - day_used
     skip_orphans = False
-    if gone_s is None:
+    production_units = gone_s is None
+    if production_units:
         try:
             present_agents, live_units, gone_s = production_orphan_inputs(
                 registered, now=now, mapping=repo_map
@@ -6573,6 +6782,17 @@ def _launching_pass_body(
     else:
         present_agents = frozenset(present_agents or ())
         live_units = frozenset(live_units or ())
+    if held_worktrees is None:
+        held_worktrees = {}
+        if production_units and not skip_orphans:
+            try:
+                held_worktrees = foreign_worktree_holders(registered, driven, live_units)
+            except units.Unreachable as problem:
+                print(
+                    "korapy drive: cannot read worktree holders, "
+                    f"held worktrees gate as fresh starts ({problem})",
+                    file=err,
+                )
     authors = _capture_finished_holders(
         store, agent_states=agent_states, agent_tickets=agent_tickets, err=err
     )
@@ -6707,6 +6927,7 @@ def _launching_pass_body(
         print(f"korapy drive: cannot read Status records: {problem}", file=err)
         return finish(USAGE)
     area_configs = area_configs_for(registered)
+    hold_labels, hold_disagreements = hold_labels_for(registered)
     gated_rows, problems, eligible_keys, pulls_calls, pulls_limited, pulls_by_key, pull_errors = (
         _gate_all(
             _items,
@@ -6720,6 +6941,8 @@ def _launching_pass_body(
             ledger_data=ledger_data,
             read_labels=read_labels,
             hold_label=hold_label,
+            hold_labels=hold_labels,
+            hold_disagreements=hold_disagreements,
             released=freed,
             finished=finished,
             agent_roles=agent_roles,
@@ -6732,12 +6955,23 @@ def _launching_pass_body(
             review_by_key=review_by_key,
             driven=driven,
             area_configs=area_configs,
+            held_worktrees=held_worktrees,
         )
     )
     log_missing_reviews(out, finished, reviews, _released_rows(_items, freed), driven=driven)
     if reprompt_resume is not None:
+        missing = missing_review_records(
+            finished, reviews, _released_rows(_items, freed), driven=driven
+        )
+        # A same-pass release keeps the claim ID in `finished`. The role and
+        # outcome carry over only after resolve_finished matches the registry
+        # entry. Reprompt needs that entry's unit name to prove session ownership.
+        finished_units = finished_for or {}
         reprompt_missing_reviews(
-            missing_review_records(finished, reviews, _released_rows(_items, freed), driven=driven),
+            [
+                (repo, number, _finished_agent(finished_units.get((repo, number))) or reviewer)
+                for repo, number, reviewer in missing
+            ],
             finished=finished,
             reviews=reviews,
             titles={(item.repo, item.number): item.title for item in _items},
@@ -6789,7 +7023,7 @@ def _launching_pass_body(
             now=now,
             stale_after=stale_after,
             start_budget=start_budget,
-            day_cap=max_starts,
+            day_cap=day_cap,
             released=authors,
             finished=finished,
             agent_states=agent_states,
@@ -6812,17 +7046,13 @@ def _launching_pass_body(
     except ForeignRepoError as problem:
         print(f"korapy drive: {problem}", file=err)
         return finish(USAGE)
-    stuck_capped = False
     if agent_states is not None:
         defaults = registry.default_config()
         stale = stale_s if stale_s is not None else defaults["stale_s"]
         gone = gone_s if gone_s is not None else defaults["gone_s"]
         launch = restarter if restarter is not None else launcher
-        stuck_budget = None
-        if start_budget is not None:
-            stuck_budget = max(0, start_budget - started)
         try:
-            stuck_restarted, stuck_capped = handle_stuck(
+            stuck_restarted, _ = handle_stuck(
                 store,
                 agent_states=agent_states,
                 stale_s=stale,
@@ -6838,12 +7068,11 @@ def _launching_pass_body(
                 out=out,
                 err=err,
                 events=journal,
-                day_units=day_units,
-                start_budget=stuck_budget,
-                day_cap=max_starts,
                 hub_epoch_of=hub_epoch_of,
                 read_labels=read_labels,
                 hold_label=hold_label,
+                hold_labels=hold_labels,
+                hold_disagreements=hold_disagreements,
                 requested=eligible_keys,
                 agent_tickets=agent_tickets,
                 driven=driven,
@@ -6851,18 +7080,24 @@ def _launching_pass_body(
             started += stuck_restarted
         except (board.StoreError, sqlite3.Error) as problem:
             print(f"korapy drive: stuck handling skipped ({problem})", file=err)
-    # Starts and skips already hit the journal as the claim path decided
-    # them, so a later crash keeps them; only the pass-level cap note
-    # lands here, once the stuck sweep has had its say.
-    capped = any(row.code == "cap" for row in final_rows) or stuck_capped
-    if capped:
-        note({"event": "cap", "at": now, "max": max_starts})
     if day_today is not None and day_path is not None:
         total = day_units.total if day_units is not None else day_used + started
         try:
             write_day_count(day_path, day_today, total)
         except OSError as problem:
             print(f"korapy drive: cannot write the day counter: {problem}", file=err)
+    # Starts and skips already hit the journal as the claim path decided
+    # them, so a later crash keeps them; only the pass-level cap note
+    # lands here. A capped pass names the setting, the count and the
+    # UTC-midnight reset in one summary line, so the block is visible
+    # without digging through per-candidate journal lines.
+    capped = any(row.code == "cap" for row in final_rows)
+    if capped:
+        note({"event": "cap", "at": now, "max": max_starts})
+        held = sum(1 for row in final_rows if row.code == "cap")
+        attention = drivestate.day_cap_attention(used=total, cap=day_cap, held=held)
+        if attention is not None:
+            print(f"korapy drive: {attention['detail']}", file=err)
     skipped: dict[str, int] = {}
     for row in final_rows:
         if row.verdict == "skip":
@@ -6997,6 +7232,7 @@ def run_pass(
     record_event=None,
     clock=None,
     as_json=False,
+    held_worktrees=None,
 ) -> int:
     """One pass: gate and print, or sync, claim, launch, merge, mirror and print.
 
@@ -7053,8 +7289,11 @@ def run_pass(
     own still holds the pass. A plan never releases, so a dry
     run changes nothing. When `journal_path` is set, the non-plan pass journals its
     decisions, restarts and give-ups included; when `day_path` and
-    `max_starts` are set, starts beyond the day's budget become `cap`
-    skips and the pass ends with exit 1. `review_reader`
+    `max_starts` are set, fresh starts beyond the day's budget become
+    `cap` skips, only `start` and `research` launches count (resumes,
+    fixes, reviews and restarts stay exempt, and 0 disables the cap),
+    and the pass ends with exit 1 plus one summary line naming the
+    held count, the count and the cap. `review_reader`
     feeds the gate's fix-round threshold from the ticket session dirs
     (reads only, like the registry); with none the threshold sees no
     records, exactly as before. Only rows in a repository the pass
@@ -7158,6 +7397,7 @@ def run_pass(
             review_reader=review_reader,
             driven=driven,
             as_json=as_json,
+            held_worktrees=held_worktrees,
             **args,
         )
     try:
@@ -7205,6 +7445,7 @@ def run_pass(
                 comments_for=comments_for,
                 record_event=record_event,
                 clock=clock,
+                held_worktrees=held_worktrees,
                 **args,
             )
     except LockHeld as held:

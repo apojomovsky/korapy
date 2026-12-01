@@ -1,4 +1,4 @@
-.PHONY: help bootstrap deps sync setup-hooks test test-matrix format lint typecheck audit check pre-pr-check install changelog
+.PHONY: help bootstrap deps sync setup-hooks test test-matrix format lint typecheck audit check pre-pr-check install dist release changelog
 
 PYTHONS ?= 3.11 3.14
 UNITTEST = python -m unittest discover -t . -s tests
@@ -71,6 +71,16 @@ pre-pr-check: ## Takeoff ritual: PR_BODY=<file> required, TEST=1 also runs the s
 
 install: ## Install the korapy CLI for your user from this checkout (uv tool)
 	uv tool install --reinstall .
+
+dist: ## Build the wheel and the sdist with uv, writing SHA256SUMS next to them
+	@trap 'rm -f src/korapy/_build_info.py' EXIT; \
+	commit=$$(git rev-parse HEAD 2>/dev/null || true); \
+	if [ -n "$$commit" ]; then printf 'BUILD_COMMIT = "%s"\n' "$$commit"; else printf 'BUILD_COMMIT = None\n'; fi > src/korapy/_build_info.py; \
+	uv build --clear
+	cd dist && sha256sum korapy-*.whl korapy-*.tar.gz > SHA256SUMS
+
+release: ## Cut a release: VERSION=X.Y.Z required, DRY=1 prints without changing
+	uv run --script scripts/release.py $(if $(DRY),--dry-run) $(VERSION)
 
 changelog: ## Regenerate only the Unreleased section of CHANGELOG.md from the history
 	uv run --script scripts/changelog.py update --relative-links

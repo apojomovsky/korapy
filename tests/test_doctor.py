@@ -902,6 +902,71 @@ class DriveRows(unittest.TestCase):
         self.assertIn("green", problems[0])
         self.assertIn("acme/app", problems[0])
 
+    def test_no_hold_label_reading_means_no_hold_label_row(self):
+        self.assertNotIn("drive-hold-labels", names(doctor.run_checks(env())))
+
+    def test_matching_hold_labels_is_an_ok_row(self):
+        checks = doctor.run_checks(env(hold_label_problems=()))
+        found = [check for check in checks if check.name == "drive-hold-labels"]
+        self.assertEqual([check.status for check in found], ["ok"])
+        self.assertEqual(doctor.exit_code(checks), 0)
+
+    def test_a_tracker_hold_label_disagreement_fails_naming_both_values(self):
+        checks = doctor.run_checks(
+            env(
+                hold_label_problems=(
+                    'tracker repo "acme/app" uses different board.hold_label values '
+                    'in projects "blue" ("paused") and "green" ("hold"): '
+                    "make board.hold_label agree",
+                )
+            )
+        )
+        found = [check for check in checks if check.name == "drive-hold-labels"]
+        self.assertEqual([check.status for check in found], ["fail"])
+        self.assertIn("blue", found[0].detail)
+        self.assertIn("green", found[0].detail)
+        self.assertIn("acme/app", found[0].detail)
+        self.assertIn("paused", found[0].detail)
+        self.assertIn("hold", found[0].detail)
+        self.assertTrue(found[0].fix)
+        self.assertEqual(doctor.exit_code(checks), 1)
+
+    def _hold_registry(self, specs):
+        tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="korapy-doctor-hold-"))
+        config = os.path.join(tmp, "config")
+        os.makedirs(os.path.join(config, "projects.d"))
+        for name, hold_label in specs:
+            ops = os.path.join(tmp, f"ops-{name}")
+            os.makedirs(ops)
+            with open(os.path.join(ops, "korapy.toml"), "w", encoding="utf-8") as handle:
+                handle.write(
+                    '[[repo]]\nname = "app"\ntracker.repo = "acme/app"\n\n[repo.board]\n'
+                    f'hold_label = "{hold_label}"\n'
+                )
+            with open(
+                os.path.join(config, "projects.d", f"{name}.toml"), "w", encoding="utf-8"
+            ) as handle:
+                handle.write(f'name = "{name}"\nunit_prefix = "{name}-agent"\nroot = "{ops}"\n')
+        kept = {k: v for k, v in os.environ.items() if not k.startswith("KORAPY_")}
+        return tmp, mock.patch.dict(os.environ, dict(kept, KORAPY_CONFIG=config), clear=True)
+
+    def test_load_hold_label_problems_accepts_matching_labels(self):
+        _, patched = self._hold_registry([("blue", "paused"), ("green", "paused")])
+        with patched:
+            self.assertEqual(doctor.load_hold_label_problems(git=_quiet_git), [])
+
+    def test_load_hold_label_problems_reports_clashing_labels(self):
+        _, patched = self._hold_registry([("blue", "paused"), ("green", "hold")])
+        with patched:
+            problems = doctor.load_hold_label_problems(git=_quiet_git)
+        self.assertEqual(len(problems or ()), 1)
+        assert problems is not None
+        self.assertIn("blue", problems[0])
+        self.assertIn("green", problems[0])
+        self.assertIn("acme/app", problems[0])
+        self.assertIn("paused", problems[0])
+        self.assertIn("hold", problems[0])
+
     def test_load_project_policies_reports_each_resolving_entry(self):
         tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="korapy-doctor-policies-"))
         ops = os.path.join(tmp, "ops")

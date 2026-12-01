@@ -204,17 +204,18 @@ class BoardBackedTracker(BoardTracker):
         """
         self._issues.remove_label(repo, number, label)
 
-    def ensure_labels(self, repo: str) -> iface.LabelReport:
+    def ensure_labels(self, repo: str, *, hold_label: str | None = None) -> iface.LabelReport:
         """The bootstrap labels, through the REST adapter.
 
         Labels live on the repository whatever the tracker variant, so
-        a board repo bootstraps through the same adapter call.
+        a board repo bootstraps through the same adapter call. The
+        resolved `board.hold_label` rides along to the adapter.
         """
-        return self._issues.ensure_labels(repo)
+        return self._issues.ensure_labels(repo, hold_label=hold_label)
 
-    def missing_labels(self, repo: str) -> tuple[str, ...]:
+    def missing_labels(self, repo: str, *, hold_label: str | None = None) -> tuple[str, ...]:
         """Names of the bootstrap labels absent on ``repo``, through the adapter."""
-        return self._issues.missing_labels(repo)
+        return self._issues.missing_labels(repo, hold_label=hold_label)
 
     def canonical_repo(self, repo: str) -> str:
         """The tracker's canonical name, through the REST adapter.
@@ -413,6 +414,7 @@ class SetupEntry(NamedTuple):
     board: object  # the resolved board table, or None
     max_pages: int  # the resolved board poll cap
     adopt_limit: int  # the resolved per-repo-per-pass adopt cap
+    hold_label: str = iface.HOLD_LABEL  # the resolved board.hold_label
 
 
 def setup_entry(root, name, *, git) -> SetupEntry:
@@ -442,6 +444,7 @@ def setup_entry(root, name, *, git) -> SetupEntry:
         board=resolved.board,
         max_pages=resolved["board.poll_pages"],
         adopt_limit=resolved["board.add_per_pass"],
+        hold_label=resolved["board.hold_label"],
     )
 
 

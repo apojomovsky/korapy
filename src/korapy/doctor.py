@@ -236,6 +236,11 @@ class Env(NamedTuple):
     #: no reading, and then the report carries no `drive-operators`
     #: row.
     operator_problems: Sequence[str] | None = None
+    #: Hold-label disagreements on tracker repos shared across
+    #: registered projects, gathered once by production. None means
+    #: the caller has no reading, and then the report carries no
+    #: `drive-hold-labels` row.
+    hold_label_problems: Sequence[str] | None = None
     #: Per-project area-lock readings, gathered once by production.
     #: None means the caller has no reading, and then the report
     #: carries no `area:*` rows.
@@ -257,6 +262,12 @@ class Env(NamedTuple):
     #: caller has no reading, and then the report carries no
     #: `drive-pass` row.
     pass_view: Mapping[str, object] | None = None
+    #: The daily start cap reading: the dict `load_day_cap_view`
+    #: returns (with `used`, `cap` and `held`), the `{"error": ...}`
+    #: refusal for a bad setting, or None. None means the caller has
+    #: no reading, or the cap is off, and then the report carries no
+    #: `drive-cap` row.
+    day_cap_view: Mapping[str, object] | None = None
     #: The selected GitHub transport (`"http"` or `"gh"`), resolved
     #: once by production. None means the caller has no reading, and
     #: then the report carries no `github-transport` row.
@@ -483,6 +494,36 @@ def _check_drive_operators(problems: Sequence[str] | None) -> list[Check]:
             "drive-operators",
             "ok",
             "every tracker repo shared across projects agrees on operators",
+            "",
+        )
+    ]
+
+
+def _check_drive_hold_labels(problems: Sequence[str] | None) -> list[Check]:
+    """The `drive-hold-labels` row: no row without a reading.
+
+    None means the caller has no reading: no row. A disagreement
+    fails: two projects map one tracker repo with different
+    `board.hold_label` values, so the pass refuses (exit 4) naming
+    both projects and both values. No disagreement is ok.
+    """
+    if problems is None:
+        return []
+    if problems:
+        return [
+            Check(
+                "drive-hold-labels",
+                "fail",
+                "; ".join(problems),
+                "make board.hold_label agree on the shared tracker repo,"
+                " then run `korapy doctor` again",
+            )
+        ]
+    return [
+        Check(
+            "drive-hold-labels",
+            "ok",
+            "every tracker repo shared across projects agrees on the hold label",
             "",
         )
     ]
@@ -932,6 +973,39 @@ def check_drive_pass(
             "check whether a drive pass is still running, then run `korapy drive` again",
         )
     ]
+
+
+def check_day_cap(view: Mapping[str, object] | None, *, now=None) -> list[Check]:
+    """The `drive-cap` attention row: fail while the cap is blocking.
+
+    No row without a reading, with the cap off, while fresh starts
+    remain, or while the cap holds nothing. A bad setting fails naming
+    it. Otherwise one fail row names the setting, the count and the
+    UTC-midnight reset, through the one wording in
+    `drivestate.day_cap_attention`, so the row and the pass summary
+    line never disagree. Fail (not warn) on a blocking cap, so the
+    existing fail-only attention seam (`needsyou.doctor_failing`, read
+    by the dashboard band and the needs-you list) carries it; the exit
+    code follows the documented failing-check rule.
+    """
+    _ = now
+    if view is None or not isinstance(view, dict):
+        return []
+    if "error" in view:
+        return [
+            Check(
+                "drive-cap",
+                "fail",
+                f"drive.max_starts_per_day {view['error']}",
+                "set drive.max_starts_per_day to 0 for no cap or a positive integer",
+            )
+        ]
+    attention = drivestate.day_cap_attention(
+        used=view.get("used"), cap=view.get("cap"), held=view.get("held", 0)
+    )
+    if attention is None:
+        return []
+    return [Check("drive-cap", "fail", attention["detail"], attention["fix"])]
 
 
 #: How many flagged tickets one `held-tickets` row names before counting the rest.
@@ -1402,11 +1476,13 @@ def run_checks(env: Env, *, now: float | None = None) -> list[Check]:
         *_check_drive_timer(env.timer_state),
         *_check_drive_projects(env.project_problems, env.project_policies),
         *_check_drive_operators(env.operator_problems),
+        *_check_drive_hold_labels(env.hold_label_problems),
         *check_drive_pass(
             env.pass_view,
             now=moment,
             timeout_s=drivestate.SERVICE_TIMEOUT_START_SEC,
         ),
+        *check_day_cap(env.day_cap_view),
         *_check_area_sites(env.area_sites),
         *_check_merge_auto(env.merge_auto_sites),
         *check_freeze(env.freeze_view, env.freeze_max_age_s),
@@ -1866,7 +1942,7 @@ def _repo_site(
     except Exception as err:  # noqa: BLE001 - a failed factory is report data
         return repodoctor.RepoSite(name, origin, push=push, cause=str(err))
     try:
-        missing = repo_tracker.missing_labels(tracker_repo)
+        missing = repo_tracker.missing_labels(tracker_repo, hold_label=resolved["board.hold_label"])
     except Exception as err:  # noqa: BLE001 - a failed read is report data
         return repodoctor.RepoSite(name, origin, push=push, cause=str(err))
     try:
@@ -2349,6 +2425,57 @@ def load_pass_view() -> dict | None:
     return {"pending_since": pending}
 
 
+def load_day_cap_view(resolved=None) -> dict | None:
+    """The daily start cap reading for the live report, or None.
+
+    `{"used", "cap", "held"}` from the raw
+    `drive.max_starts_per_day` setting, the day counter and the last
+    pass's cap skips; None with no reading, no journal yet, or the
+    cap off (0). A bad setting reads as `{"error": ...}` so the row
+    fails naming it. Only the CLI calls this; tests inject the view
+    directly.
+    """
+    try:
+        cfg = resolved if resolved is not None else settings.load(root=None)
+    except settings.SettingsError:
+        return None
+    try:
+        raw = cfg["drive.max_starts_per_day"]
+    except KeyError:
+        return None
+    try:
+        cap = drivestate.resolve_max_starts(raw)
+    except ValueError:
+        return {"error": "must not be negative"}
+    if cap is None:
+        return None
+    moment = time.time()
+    try:
+        used = drivestate.read_day_count(drivestate.day_path(), drivestate._day_string(moment))
+    except (OSError, drivestate.JournalError):
+        return None
+    held = 0
+    try:
+        status = drivestate.drive_status(
+            now=moment,
+            max_starts=raw,
+            journal_path=drivestate.journal_path(),
+            pause_path=drivestate.pause_path(),
+            freeze_path=freeze.freeze_path(),
+            day_path=drivestate.day_path(),
+            lock_path=drivestate.lock_path(),
+        )
+    except (OSError, ValueError, drivestate.JournalError):
+        status = None
+    if isinstance(status, dict):
+        skipped = status.get("skipped_by_reason")
+        if isinstance(skipped, dict):
+            count = skipped.get("cap", 0)
+            if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
+                held = count
+    return {"used": used, "cap": cap, "held": held}
+
+
 def load_project_problems() -> list[str]:
     """The registry problems for the live report: bad files and policy
     entries that do not resolve. A gathering failure is one problem
@@ -2399,6 +2526,45 @@ def load_operator_problems(*, git) -> list[str] | None:
         for _name, (tracker_repo, ops) in entries.items():
             claims.append((project.name, tracker_repo, ops))
     problem = syncli.operator_disagreement(claims)
+    return [problem] if problem is not None else []
+
+
+def load_hold_label_problems(*, git) -> list[str] | None:
+    """Hold-label disagreements on shared tracker repos, or None without a reading.
+
+    Resolves every registered project's hold label per `[[repo]]`
+    entry through the REPO layer (the same layer `hold_labels_for`,
+    setup and `new` read) and judges the claims through
+    `syncli.hold_label_disagreement`, the same judge the dispatch
+    pass reads, so the report and the pass never disagree. A registry
+    that does not load, entries that do not resolve, or a label that
+    does not load is None (no row: the projects, repo, quota or held
+    rows already carry the failure), never a guess and never a
+    traceback. `git` is the required origin seam (tests pass a fake);
+    an entry that needs the origin spawns through it, but an explicit
+    `tracker.repo` never does. Only the CLI calls this; tests inject
+    `hold_label_problems` directly or call this with a fake git.
+    """
+    try:
+        registered = projects.load_all()
+    except (projects.ProjectsError, paths.PathError, settings.SettingsError, OSError):
+        return None
+    claims = []
+    for project in registered:
+        try:
+            names = settings.repo_names(project.root)
+        except settings.SettingsError:
+            return None
+        entries, problem = syncli.repo_operators(project.root, names, git)
+        if problem is not None or entries is None:
+            return None
+        for name, (tracker_repo, _ops) in entries.items():
+            try:
+                label = settings.load(root=project.root, repo=name)["board.hold_label"]
+            except settings.SettingsError:
+                continue
+            claims.append((project.name, tracker_repo, label))
+    problem = syncli.hold_label_disagreement(claims)
     return [problem] if problem is not None else []
 
 
@@ -2707,6 +2873,7 @@ def production_env() -> Env:
     )
     project_problems, project_policies = load_project_report()
     operator_problems = load_operator_problems(git=production_git)
+    hold_label_problems = load_hold_label_problems(git=production_git)
     area_sites = load_area_report()
     merge_auto_sites = load_merge_auto_report()
     timer_state = load_timer_state()
@@ -2770,10 +2937,12 @@ def production_env() -> Env:
         project_problems=project_problems,
         project_policies=project_policies,
         operator_problems=operator_problems,
+        hold_label_problems=hold_label_problems,
         area_sites=area_sites,
         merge_auto_sites=merge_auto_sites,
         timer_state=timer_state,
         pass_view=load_pass_view(),
+        day_cap_view=load_day_cap_view(resolved),
         freeze_view=load_freeze_view(resolved),
         freeze_max_age_s=freeze_max_age_s,
         held_label=held_label,

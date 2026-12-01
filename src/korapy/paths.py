@@ -179,6 +179,10 @@ def github_budget_path(env=None):
     return os.path.join(state_dir(env), "github-budget.json")
 
 
+#: The shared name grammar: a leading letter, digit or underscore,
+#: then letters, digits, `_`, `.` or `-`. The one exported pattern
+#: every repo, unit and session-dir name shares: readers build their
+#: own full patterns from `REPO_NAME.pattern`, never a second literal.
 REPO_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
 
 
@@ -210,7 +214,7 @@ def ticket_session_dir(repo, number, env=None, root=None):
 
 
 #: One ticket root directly under the sessions dir: `<repo>-<number>`.
-_TICKET_DIR_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*-[1-9][0-9]*")
+_TICKET_DIR_RE = re.compile(rf"{REPO_NAME.pattern}-[1-9][0-9]*")
 
 
 def parse_ticket_dirname(name):

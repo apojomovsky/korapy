@@ -495,6 +495,7 @@ def cmd_drive(args: argparse.Namespace) -> int:
                 review_reader=inputs["review_reader"],
                 driven=inputs["driven"],
                 as_json=getattr(args, "json", False),
+                held_worktrees=inputs["held_worktrees"],
             )
         try:
             registered = projects.load_all()
@@ -514,6 +515,10 @@ def cmd_drive(args: argparse.Namespace) -> int:
                 return drive.USAGE
             resolved[project.root] = entries
         operators, problem = drive.production_operators(registered, syncli._git, resolved=resolved)
+        if problem is not None:
+            print(f"korapy drive: {problem}", file=sys.stderr)
+            return drive.USAGE
+        problem = drive.shared_hold_label_problem(registered, syncli._git, resolved=resolved)
         if problem is not None:
             print(f"korapy drive: {problem}", file=sys.stderr)
             return drive.USAGE
@@ -584,6 +589,7 @@ def cmd_drive(args: argparse.Namespace) -> int:
             override=quota_refresh_override,
         )
         forge = in_pass_forge(resolved=host_settings, carried=pass_transport)
+        hold_labels, hold_disagreements = drive.hold_labels_for(registered)
         # Board-backed item reads target issues. PR labels always live on the repository.
         pull_tracker = trackers.production_tracker(
             run=lambda args: in_pass_gh_run(args, run=pass_transport)
@@ -621,7 +627,13 @@ def cmd_drive(args: argparse.Namespace) -> int:
             projects_fn=lambda: registered,
             tracker_factory=tracker_factory,
             operators=operators,
-            launcher=drive.production_launcher(registered, store=store, hold_label=hold_label),
+            launcher=drive.production_launcher(
+                registered,
+                store=store,
+                hold_label=hold_label,
+                hold_labels=hold_labels,
+                hold_disagreements=hold_disagreements,
+            ),
             agent_states=stuck_states,
             stale_s=stuck_stale,
             stop_unit=drive.production_stopper(registered, mapping=repo_map),
@@ -646,7 +658,12 @@ def cmd_drive(args: argparse.Namespace) -> int:
             quota_refresh_after_s=quota_refresh_after_s,
             merge_run=lambda candidate: merge_candidate_run(candidate, forge),
             reprompt_resume=drive.production_reprompt_resume(
-                registered, store=store, hold_label=hold_label, now=moment
+                registered,
+                store=store,
+                hold_label=hold_label,
+                now=moment,
+                hold_labels=hold_labels,
+                hold_disagreements=hold_disagreements,
             ),
             comments_for=drive.research_comments_for(tracker_factory),
             record_event=record_research_event,

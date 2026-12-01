@@ -664,6 +664,24 @@ class GithubForge:
                 return index
             page += 1
 
+    def linked_issues(self, body: str) -> list[int]:
+        """Ticket numbers a PR body links: closes first, then refs. Pure.
+
+        The single reader every gate uses: the close-keyword and
+        `Refs` syntax stays in ``korapy.github.gh``, this method only
+        carries it onto the forge interface.
+        """
+        return gh.body_linked_issue_numbers(body or "")
+
+    def has_review_section(self, body: str) -> bool:
+        """Whether a PR body carries a non-empty review-gate record. Pure.
+
+        The single reader every gate uses: the review-section syntax
+        stays in ``korapy.github.gh``, this method only carries it
+        onto the forge interface.
+        """
+        return gh.has_review_record(body or "")
+
 
 def repo_from_remote_url(url):
     """``owner/name`` from a GitHub remote URL, else ``None``.

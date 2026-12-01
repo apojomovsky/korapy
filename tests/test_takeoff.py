@@ -5,6 +5,7 @@ and the remote read (`ls_remote`) and the check commands (`run_cmd`)
 are injected fakes. No `gh`, no network, no real state dirs.
 """
 
+import inspect
 import io
 import json
 import os
@@ -16,8 +17,9 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
-from korapy import heavy, leakcli, reviewrecord, settings, takeoff
+from korapy import heavy, leakcli, mergeup, reviewrecord, settings, takeoff
 from korapy.gitenv import clean_env
+from tests.test_forge import FakeForge
 from tests.test_reviewrecord import prove_reviewer
 
 REPO = "myrepo"
@@ -204,6 +206,7 @@ class TakeoffCase(unittest.TestCase):
             "ls_remote": self.ls_remote,
             "run_cmd": self.run_cmd,
             "heavy_run": self.heavy_run,
+            "forge": FakeForge(),
         }
         params.update(kwargs)
         return takeoff.run_takeoff(self.work, **params)
@@ -280,6 +283,7 @@ class TakeoffCase(unittest.TestCase):
             ls_remote=self.ls_remote,
             run_cmd=self.run_cmd,
             heavy_run=self.heavy_run,
+            forge=FakeForge(),
         )
         self.assertEqual(result.exit_code, 1)
         self.assertEqual(self.status(result, "worktree"), "fail")
@@ -627,6 +631,34 @@ class TakeoffCase(unittest.TestCase):
         result = self.gate()
         found = [c for c in result.checks if c.name == "review"][0]
         self.assertEqual(found.status, "ok")
+
+    def test_review_check_resolves_head_through_resolve_commit(self):
+        seen = []
+        real = mergeup.resolve_commit
+
+        def spying(commit, cwd):
+            seen.append((commit, cwd))
+            return real(commit, cwd)
+
+        with mock.patch.object(mergeup, "resolve_commit", side_effect=spying):
+            result = self.gate()
+        self.assertEqual(self.status(result, "review"), "ok")
+        self.assertEqual(seen, [("HEAD", self.work)])
+
+    def test_unresolvable_head_fails_the_review_check(self):
+        real = mergeup.resolve_commit
+
+        def failing(commit, cwd):
+            if commit == "HEAD":
+                return None
+            return real(commit, cwd)
+
+        with mock.patch.object(mergeup, "resolve_commit", side_effect=failing):
+            result = self.gate()
+        found = [c for c in result.checks if c.name == "review"][0]
+        self.assertEqual(found.status, "fail")
+        self.assertIn("HEAD", found.detail)
+        self.assertEqual(result.exit_code, 1)
 
     def test_body_with_a_literal_newline_fails(self):
         self.write_body(f"Closes #{NUMBER} with a literal \\n escape\n\n## Review\nok\n")
@@ -1276,12 +1308,20 @@ class TakeoffCase(unittest.TestCase):
                 ls_remote=self.ls_remote,
                 run_cmd=self.run_cmd,
                 heavy_run=self.heavy_run,
+                forge=FakeForge(),
             )
 
     def test_seams_have_no_default(self):
         run = getattr(takeoff, "run_takeoff")
         with self.assertRaises(TypeError):
             run(self.work)
+
+    def test_body_reads_the_link_and_record_through_the_forge(self):
+        source = inspect.getsource(takeoff)
+        self.assertIn("forge.linked_issues", source)
+        self.assertIn("forge.has_review_section", source)
+        self.assertNotIn("gh.body_linked_issue_numbers", source)
+        self.assertNotIn("gh.has_review_record", source)
 
     def test_settings_are_registered(self):
         self.assertEqual(settings.REGISTRY["checks.takeoff"].default, [])

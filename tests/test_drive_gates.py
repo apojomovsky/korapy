@@ -15,7 +15,18 @@ import tempfile
 import unittest
 from unittest import mock
 
-from korapy import accounts, admission, board, drive, eligibility, policies, projects, registry
+from korapy import (
+    accounts,
+    admission,
+    board,
+    drive,
+    eligibility,
+    ordering,
+    policies,
+    projects,
+    registry,
+)
+from korapy import tracker as iface
 from korapy.eligibility import LinkedPull, StartRequest, TicketRow
 from korapy.github import tracker as ghtracker
 from tests.test_drive import driven_for, policy_source, stored
@@ -94,15 +105,26 @@ class ManagedAgentTest(unittest.TestCase):
 
 
 class PriorityRankTest(unittest.TestCase):
+    """The priority rank lives in one place: `tracker.priority_rank`.
+
+    The dispatch sort and the policy weights both read it, so the two
+    can never disagree; `drive` keeps no second formula.
+    """
+
     def test_higher_first_following_the_tracker_order(self):
-        ranks = [drive.priority_rank(name) for name in ("urgent", "high", "normal", "low")]
+        ranks = [iface.priority_rank(name) for name in ("urgent", "high", "normal", "low")]
         self.assertEqual(ranks, sorted(ranks, reverse=True))
         self.assertEqual(len(set(ranks)), 4)
 
     def test_unknown_priorities_sort_last(self):
-        self.assertEqual(drive.priority_rank(""), 0)
-        self.assertEqual(drive.priority_rank("someday"), 0)
-        self.assertGreater(drive.priority_rank("low"), 0)
+        self.assertEqual(iface.priority_rank(""), 0)
+        self.assertEqual(iface.priority_rank("someday"), 0)
+        self.assertGreater(iface.priority_rank("low"), 0)
+
+    def test_drive_keeps_no_second_formula(self):
+        self.assertFalse(hasattr(drive, "priority_rank"))
+        self.assertFalse(hasattr(ordering, "priority_rank"))
+        self.assertIn("tracker.priority_rank", inspect.getsource(ordering._section3_key))
 
 
 class RouteKindTest(unittest.TestCase):
@@ -445,6 +467,42 @@ class ClaimRoutingTest(unittest.TestCase):
         )
         self.assertEqual((gated.verdict, gated.code), ("skip", "hold"))
         self.assertNotIn("takes over", gated.reason)
+
+
+class HeldWorktreeGateTest(unittest.TestCase):
+    def test_an_unclaimed_start_on_a_held_worktree_skips_as_foreign_held(self):
+        gated = gate(entry(), held_worktrees={("app", 7): "other-launcher-app-7"})
+        self.assertEqual((gated.verdict, gated.code), ("skip", "claim"))
+        self.assertIn("other-launcher-app-7", gated.reason)
+        self.assertIn("foreign", gated.reason)
+
+    def test_a_held_worktree_skips_for_every_unclaimed_kind(self):
+        for kind in ("start", "research", "resume", "fix", "review"):
+            with self.subTest(kind=kind):
+                gated = gate(entry(kind=kind), held_worktrees={("app", 7): "other-launcher-app-7"})
+                self.assertEqual((gated.verdict, gated.code), ("skip", "claim"))
+                self.assertIn("other-launcher-app-7", gated.reason)
+
+    def test_a_foreign_claim_still_wins_over_the_held_worktree(self):
+        gated = gate(
+            entry(kind="fix", row_=row(agent="operator-hand")),
+            held_worktrees={("app", 7): "other-launcher-app-7"},
+        )
+        self.assertEqual((gated.verdict, gated.code), ("skip", "claim"))
+        self.assertIn("foreign claim", gated.reason)
+
+    def test_a_different_repo_or_number_is_not_held(self):
+        maps = ({("app", 8): "other-launcher-app-8"}, {("lib", 7): "other-launcher-lib-7"})
+        for held in maps:
+            with self.subTest(held=held):
+                gated = gate(entry(), held_worktrees=held)
+                self.assertEqual((gated.verdict, gated.kind), ("start", "start"))
+                self.assertIn("fresh start", gated.reason)
+
+    def test_no_held_map_starts_as_before(self):
+        gated = gate(entry())
+        self.assertEqual((gated.verdict, gated.kind), ("start", "start"))
+        self.assertIn("fresh start", gated.reason)
 
 
 class HoldGateTest(unittest.TestCase):

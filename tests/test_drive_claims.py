@@ -567,6 +567,19 @@ class ProductionLauncherTest(unittest.TestCase):
             launcher("blue", "app", 7, "resume", "drive-x", "Title", now=2000.0)
         self.assertIn("hold check", str(ctx.exception))
 
+    def test_a_resume_for_a_disagreeing_project_is_refused(self):
+        from korapy import launch
+
+        launcher = drive.production_launcher(
+            [],
+            store=object(),
+            hold_label="hold",
+            hold_disagreements={"blue": ["paused", "stopped"]},
+        )
+        with self.assertRaises(launch.LaunchError) as ctx:
+            launcher("blue", "app", 7, "resume", "drive-x", "Title", now=2000.0)
+        self.assertIn("conflicting", str(ctx.exception))
+
     def test_unknown_project_is_a_launch_error(self):
         from korapy import launch
 
@@ -671,8 +684,9 @@ class ProductionLauncherStartTest(unittest.TestCase):
         agent = drive.mint_agent("acme/app", 7, host="host-1", now=2000.0)
         unit = launcher("blue", "acme/app", 7, "start", agent, "Title 7", now=2000.0)
         self.assertEqual(unit, "blue-agent-app-7")
-        self.assertEqual(len(self.started), 1)
-        self.assertIn(f"--unit={unit}", self.started[0])
+        starts = [argv for argv in self.started if argv[:1] == ["systemd-run"]]
+        self.assertEqual(len(starts), 1)
+        self.assertIn(f"--unit={unit}", starts[0])
         entries = registry.load_all()
         self.assertEqual([entry["id"] for entry in entries], [unit])
         ticket = entries[0]["ticket"]
@@ -684,8 +698,9 @@ class ProductionLauncherStartTest(unittest.TestCase):
         agent = drive.mint_agent("acme/app", 7, host="host-1", now=2000.0)
         unit = launcher("blue", "acme/app", 7, "research", agent, "Title 7", now=2000.0)
         self.assertEqual(unit, "blue-agent-app-7")
-        self.assertEqual(len(self.started), 1)
-        self.assertIn(f"--unit={unit}", self.started[0])
+        starts = [argv for argv in self.started if argv[:1] == ["systemd-run"]]
+        self.assertEqual(len(starts), 1)
+        self.assertIn(f"--unit={unit}", starts[0])
         entries = registry.load_all()
         self.assertEqual([entry["id"] for entry in entries], [unit])
         self.assertEqual(entries[0]["role"], "research")

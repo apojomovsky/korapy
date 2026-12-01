@@ -526,6 +526,84 @@ class VerdictCounts(unittest.TestCase):
         self.assertEqual(section["verdict"]["held"], 0)
 
 
+class ShortToTrackerJoins(unittest.TestCase):
+    """Ticket 970: joins resolve through the short-to-tracker maps.
+
+    Agent rows key under the registry short spelling while claims,
+    failed checks and ticket rows key under the tracker spelling. The
+    joins resolve through `repomaps.project_tracker_key`, so a short
+    repo still matches its tracker-spelled store row.
+    """
+
+    @staticmethod
+    def maps():
+        return {"proj-a": {"short-a": "owner/repo-a"}}
+
+    def test_stale_agent_on_a_short_matches_a_tracker_claim(self):
+        section = build(
+            agents=[
+                agent_row(
+                    repo="short-a",
+                    number=1,
+                    state="stale",
+                    derived="stalled",
+                )
+            ],
+            collected={
+                "decisions": [],
+                "claims": {("owner/repo-a", 1)},
+                "failed_checks": {},
+            },
+            repo_maps=self.maps(),
+        )
+        self.assertIn("still claimed", item_of(section, "agent-lost")["why"])
+
+    def test_a_live_agent_on_a_short_clears_a_tracker_ci_failed(self):
+        section = build(
+            tickets=[
+                ticket_row(
+                    repo="owner/repo-a",
+                    number=1,
+                    stage="shipping",
+                    pull=9,
+                    since=T0 - 60,
+                )
+            ],
+            agents=[agent_row(repo="short-a", number=1, state="live")],
+            collected={
+                "decisions": [],
+                "claims": set(),
+                "failed_checks": {("owner/repo-a", 1): None},
+            },
+            repo_maps=self.maps(),
+        )
+        self.assertEqual([item for item in section["items"] if item["kind"] == "ci-failed"], [])
+
+    def test_a_projectless_agent_on_a_shared_short_never_guesses(self):
+        maps = {
+            "proj-a": {"short-a": "owner/repo-a"},
+            "proj-b": {"short-a": "owner/other"},
+        }
+        section = build(
+            agents=[
+                agent_row(
+                    repo="short-a",
+                    number=1,
+                    state="stale",
+                    derived="stalled",
+                    project=None,
+                )
+            ],
+            collected={
+                "decisions": [],
+                "claims": {("owner/repo-a", 1)},
+                "failed_checks": {},
+            },
+            repo_maps=maps,
+        )
+        self.assertNotIn("still claimed", item_of(section, "agent-lost")["why"])
+
+
 class SectionErrors(unittest.TestCase):
     def test_broken_sections_skip_their_kinds_but_keep_the_rest(self):
         section = build(

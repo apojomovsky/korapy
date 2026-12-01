@@ -836,6 +836,44 @@ class SyncAllTest(StoreCase):
         self.assertEqual((seen, errors, store_errors, refused, audit_errors), (0, [], [], [], ()))
         self.assertFalse([call for call in fake.calls if call[0] == "item"])
 
+    def test_broken_schema_age_setting_is_a_store_line_not_an_outage(self):
+        from tests.test_board_wiring import FakeBoardTracker
+
+        self.stored(1, tracker_updated_at=T0 - 100)
+        fake = FakeBoardTracker(
+            [reading(number=1, updated_at=T0)],
+            board_items=[reading(number=1, updated_at=T0)],
+        )
+        with mock.patch.object(
+            sync,
+            "schema_max_age_limit",
+            side_effect=settings.SettingsError("board.schema_max_age_s is broken"),
+        ):
+            seen, errors, store_errors, refused, _, _, _, _, audit_errors = drive.sync_all(
+                self.store, lambda repo: fake, operators=["alice"], now=T0
+            )
+        # The drive pass has no ops root, so the host setting stays
+        # broken for every repo: the board step reports it as a store
+        # line (exit 4 with nothing synced), never an outage line, and
+        # the schema is never read live.
+        self.assertEqual(errors, [])
+        self.assertEqual(len(store_errors), 1)
+        self.assertIn("board.schema_max_age_s", store_errors[0])
+        self.assertEqual(fake.board_calls, [])
+
+    def test_broken_env_audit_default_is_a_store_line(self):
+        # One broken env value poisons every settings load, so the
+        # audit default itself fails before any repo runs: the pass
+        # reports the line instead of raising past the caller.
+        self.stored(1, tracker_updated_at=T0 - 100)
+        fake = FakeTracker([reading(number=1, updated_at=T0)])
+        with mock.patch.dict(os.environ, {"KORAPY_BOARD_SCHEMA_MAX_AGE_S": "many"}):
+            result = drive.sync_all(self.store, lambda repo: fake, operators=["alice"], now=T0)
+        seen, errors, store_errors, refused, _, _, _, _, _ = result
+        self.assertEqual((seen, errors, refused), (0, [], []))
+        self.assertEqual(len(store_errors), 1)
+        self.assertIn("KORAPY_BOARD_SCHEMA_MAX_AGE_S", store_errors[0])
+
     def test_pass_skips_audit_when_the_feed_failed(self):
         self.stored(1, tracker_updated_at=T0 - 100)
         fake = FakeTracker([reading(number=1, updated_at=T0)])
