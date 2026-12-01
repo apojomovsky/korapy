@@ -8,6 +8,7 @@
 // of passing for current.
 
 import { STAGES } from "./words.js";
+import { TOKEN_KEY } from "../api.js";
 
 const POLL_MS = 5000;
 const TICK_MS = 1000;
@@ -92,7 +93,7 @@ function snapshotNow(header) {
 
 function readToken() {
   try {
-    return window.localStorage.getItem("korapy.token") || null;
+    return window.localStorage.getItem(TOKEN_KEY) || null;
   } catch {
     return null;
   }

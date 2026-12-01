@@ -1821,6 +1821,9 @@ a.tcard:hover { border-color: var(--border-strong); color: var(--text); text-dec
   .btn { height: var(--tap); padding: 0 var(--sp-4); font-size: var(--fs-md); }
   .btn--sm { height: 2.25rem; }
 
+  /* The theme toggle stays in the top bar on phones: full tap targets. */
+  .seg button { min-width: var(--tap); height: var(--tap); }
+
   .needs { padding: var(--sp-3); }
   .need {
     grid-template-columns: 2rem minmax(0, 1fr);

@@ -226,8 +226,8 @@ class NextDocumentServing(NextCase):
 
 
 class NextSourceDiscipline(unittest.TestCase):
-    def test_no_dangerous_sinks_or_external_references_in_next_js(self):
-        for name in ("app.js", "words.js", "theme.js"):
+    def test_no_dangerous_sinks_or_external_references_in_next_sources(self):
+        for name in ("app.js", "words.js", "theme.js", "index.html"):
             text = next_bytes(name).decode("utf-8")
             self.assertNotIn("innerHTML", text, name)
             self.assertNotIn("eval(", text, name)
@@ -243,11 +243,25 @@ class NextSourceDiscipline(unittest.TestCase):
         self.assertIn("fleet_header", app)
         self.assertTrue("now_iso" in app or '"now"' in app, "freshness reads the snapshot now")
 
-    def test_no_inline_style_vector_in_next_js(self):
-        for name in ("app.js", "words.js", "theme.js"):
+    def test_no_inline_style_vector_in_next_sources(self):
+        for name in ("app.js", "words.js", "theme.js", "index.html"):
             text = next_bytes(name).decode("utf-8")
             self.assertNotIn(".style", text, name)
             self.assertNotIn("style=", text, name)
+
+    def test_token_key_has_a_single_resolver(self):
+        app = next_bytes("app.js").decode("utf-8")
+        self.assertIn('import { TOKEN_KEY } from "../api.js"', app)
+        for name in NEXT_FILES:
+            text = next_bytes(name).decode("utf-8")
+            self.assertNotIn('"korapy.token"', text, name)
+
+    def test_only_the_theme_preference_touches_storage(self):
+        found = set()
+        for name in ("app.js", "words.js", "theme.js", "index.html"):
+            text = next_bytes(name).decode("utf-8")
+            found.update(re.findall(r"korapy\.[A-Za-z_]+", text))
+        self.assertEqual(found, {"korapy.theme"})
 
     def test_no_external_references_in_next_html_or_css(self):
         for name in ("index.html", "tokens.css", "components.css"):
@@ -348,6 +362,18 @@ class NextSourceDiscipline(unittest.TestCase):
 
 
 class NextVisualSystem(unittest.TestCase):
+    def test_phone_segmented_buttons_meet_the_tap_target(self):
+        text = next_bytes("components.css").decode("utf-8")
+        at = text.find("@media (max-width: 760px)")
+        self.assertGreater(at, -1)
+        block = self._media_block(text, at)
+        match = re.search(r"\.seg button\s*\{([^}]*)\}", block)
+        self.assertIsNotNone(match, "the phone block sizes .seg button")
+        assert match is not None
+        body = match.group(1)
+        self.assertIsNotNone(re.search(r"min-width\s*:\s*var\(--tap\)", body))
+        self.assertIsNotNone(re.search(r"height\s*:\s*var\(--tap\)", body))
+
     def test_shipped_files_are_byte_identical_to_the_design_copies(self):
         for name in ("tokens.css", "components.css", "theme.js"):
             shipped = next_bytes(name)
