@@ -602,6 +602,64 @@ class AdmissionGateTest(unittest.TestCase):
         self.assertIn("floor", gated.reason)
 
 
+class LoadGateTest(unittest.TestCase):
+    """No fresh agent starts while the host load sits above the factor.
+
+    The load skip reports like any other refusal, so `drive --plan`
+    and the pass summary name it; resumes and fixes are never gated by
+    it, and unknown load never blocks.
+    """
+
+    def test_a_quiet_host_starts(self):
+        gated = gate(entry(), load_per_cpu=0.4, max_load_factor=1.2)
+        self.assertEqual((gated.verdict, gated.code), ("start", ""))
+
+    def test_a_hot_host_skips_a_fresh_start(self):
+        gated = gate(entry(), load_per_cpu=2.5, max_load_factor=1.2)
+        self.assertEqual((gated.verdict, gated.code), ("skip", "load"))
+        self.assertIn("host load 2.5 per cpu above max 1.2", gated.reason)
+        self.assertIn("app#7", gated.reason)
+
+    def test_a_hot_host_skips_research_too(self):
+        gated = gate(entry(kind="research"), load_per_cpu=2.5, max_load_factor=1.2)
+        self.assertEqual((gated.verdict, gated.code), ("skip", "load"))
+
+    def test_a_hot_host_still_resumes_and_fixes(self):
+        # A resume or fix with a holder keeps its kind; a holderless one
+        # routes to a fresh start (and waits like one).
+        held = row(agent="drive-host-1-x")
+        for kind in ("resume", "fix"):
+            with self.subTest(kind=kind):
+                gated = gate(
+                    entry(kind=kind, row_=held),
+                    load_per_cpu=2.5,
+                    max_load_factor=1.2,
+                    live=frozenset({("blue", "app", 7)}),
+                )
+                self.assertNotEqual(gated.code, "load")
+        for kind in ("review", "restart"):
+            with self.subTest(kind=kind):
+                gated = gate(
+                    entry(kind=kind),
+                    load_per_cpu=2.5,
+                    max_load_factor=1.2,
+                    live=frozenset({("blue", "app", 7)}),
+                )
+                self.assertNotEqual(gated.code, "load")
+
+    def test_a_holderless_resume_routes_to_a_fresh_start_and_waits(self):
+        gated = gate(entry(kind="resume"), load_per_cpu=2.5, max_load_factor=1.2)
+        self.assertEqual((gated.verdict, gated.code), ("skip", "load"))
+
+    def test_unknown_load_never_blocks(self):
+        gated = gate(entry(), load_per_cpu=None, max_load_factor=1.2)
+        self.assertEqual((gated.verdict, gated.code), ("start", ""))
+
+    def test_an_unusable_factor_is_a_configuration_error(self):
+        with self.assertRaises(admission.LimitsError):
+            gate(entry(), load_per_cpu=0.1, max_load_factor=0)
+
+
 def exhausted_ledger(provider, now):
     return {
         "readings": {provider: {"windows": {"hour": {"used_pct": 100}}, "read_at": now}},

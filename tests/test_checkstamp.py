@@ -70,38 +70,47 @@ class Status(unittest.TestCase):
                 self.assertEqual(status(text), "corrupt")
 
 
-class TwoStamps(unittest.TestCase):
-    """The pre-push stamp and the matrix stamp stay deliberately separate.
+class OneProof(unittest.TestCase):
+    """One proof per tree: every later stage reads the same stamp.
 
-    Both prove "the suite passed for this tree", but for different gates:
-    the pre-push hook stamps `<tree> <hook-digest>` under the git dir with
-    no expiry (its suite runs on one interpreter at push time), while the
-    matrix stamps `<tree> <pythons...> <epoch>` under the cache dir with a
-    24h expiry (its suite runs once per interpreter at check time). These
-    pins stop a later merge from silently unifying or confusing them: a
-    pre-push-shaped line must never read as matrix proof.
+    The stamp records the interpreter set that ran; a reader needing a
+    subset reuses a superset's proof, so the pinned local run, the
+    matrix, the takeoff ritual and the push gate all share one file.
+    A subset proof never covers a superset need, and a hook-shaped
+    line is corrupt, never proof.
     """
 
-    def test_the_two_stamps_live_in_different_places(self):
-        from korapy import push
+    def covers(self, text, *, required=("3.14",)):
+        return checkstamp.stamp_covers(text, TREE, required, NOW)
 
-        self.assertNotEqual(push.STAMP_NAME, checkstamp.STAMP_NAME)
-        self.assertEqual(
-            os.path.dirname(checkstamp.stamp_path({"KORAPY_CACHE": "/tmp/c"})),
-            "/tmp/c",
-        )
+    def test_a_pinned_stamp_covers_the_pinned_need(self):
+        self.assertTrue(self.covers(fresh_text(pythons=["3.14"])))
 
-    def test_a_pre_push_shaped_line_never_proves_the_matrix(self):
+    def test_a_matrix_stamp_covers_the_pinned_need(self):
+        self.assertTrue(self.covers(fresh_text()))
+
+    def test_a_pinned_stamp_never_covers_the_matrix_need(self):
+        text = fresh_text(pythons=["3.14"])
+        self.assertFalse(checkstamp.stamp_covers(text, TREE, ["3.11", "3.14"], NOW))
+
+    def test_a_missing_stamp_covers_nothing(self):
+        self.assertFalse(self.covers(""))
+        self.assertFalse(self.covers(None))
+
+    def test_a_hook_shaped_line_is_corrupt_never_proof(self):
         digest = "d" * 40
-        self.assertEqual(status(f"{TREE} {digest}\n"), "corrupt")
+        self.assertFalse(self.covers(f"{TREE} {digest}\n"))
 
-    def test_only_the_matrix_stamp_expires(self):
-        from korapy import push
-
-        self.assertGreater(checkstamp.STAMP_MAX_AGE_S, 0)
-        self.assertFalse(hasattr(push, "STAMP_MAX_AGE_S"))
+    def test_a_stale_stamp_covers_nothing(self):
         old = NOW - checkstamp.STAMP_MAX_AGE_S - 1
-        self.assertEqual(status(fresh_text(now=old)), "stale")
+        self.assertFalse(self.covers(fresh_text(now=old)))
+
+    def test_a_foreign_tree_covers_nothing(self):
+        self.assertFalse(self.covers(fresh_text(tree=OTHER_TREE)))
+
+    def test_no_required_interpreters_covers_nothing(self):
+        self.assertFalse(checkstamp.stamp_covers(fresh_text(), TREE, None, NOW))
+        self.assertFalse(checkstamp.stamp_covers(fresh_text(), TREE, [], NOW))
 
 
 def matrix_section():
@@ -143,16 +152,54 @@ class MatrixIsolation(unittest.TestCase):
         self.assertLess(section.index("tree_after"), section.index(checkstamp.STAMP_NAME))
 
 
+def pinned_section():
+    lines = (
+        (Path(__file__).resolve().parent.parent / "Makefile")
+        .read_text(encoding="utf-8")
+        .splitlines()
+    )
+    start = next(i for i, line in enumerate(lines) if line.startswith("test-pinned:"))
+    end = next(
+        (
+            i
+            for i in range(start + 1, len(lines))
+            if lines[i] and not lines[i].startswith((" ", "\t"))
+        ),
+        len(lines),
+    )
+    return "\n".join(lines[start:end])
+
+
+class PinnedIsolation(unittest.TestCase):
+    """The pinned proof run is isolated the same way the matrix run is."""
+
+    def test_the_pinned_run_gets_a_private_log_dir(self):
+        self.assertIn("mktemp -d", pinned_section())
+
+    def test_the_pinned_run_stamps_the_pinned_interpreter(self):
+        self.assertIn("$(PINNED)", pinned_section())
+
+    def test_a_tree_changed_mid_run_gets_no_stamp(self):
+        section = pinned_section()
+        self.assertIn("tree_after", section)
+        self.assertLess(section.index("tree_after"), section.index(checkstamp.STAMP_NAME))
+
+    def test_the_pinned_run_only_stamps_a_clean_tree(self):
+        self.assertIn("git status --porcelain", pinned_section())
+
+    def test_the_pinned_run_takes_a_lane_slot(self):
+        self.assertIn("$(LANE_TESTS)", pinned_section())
+
+
 class TreeHashAgreement(unittest.TestCase):
     """Every `HEAD^{tree}` resolver must spell the same invocation."""
 
-    def test_all_four_resolvers_name_the_same_tree(self):
+    def test_all_three_resolvers_name_the_same_tree(self):
         root = Path(__file__).resolve().parent.parent
         holders = [
             root / "Makefile",
             root / "scripts" / "pre_pr_check.py",
             root / "src" / "korapy" / "push.py",
-            root / ".githooks" / "pre-push",
         ]
         for holder in holders:
             with self.subTest(holder=holder.name):
@@ -178,11 +225,11 @@ class SuiteCommandAgreement(unittest.TestCase):
 
 
 class MatrixPythonsAgreement(unittest.TestCase):
-    """The hook's proof check covers the interpreters `make check` stamps.
+    """The proof check covers the interpreters the matrix stamps.
 
     The Makefile owns `PYTHONS`; `checkstamp.MATRIX_PYTHONS` repeats it
-    for the pre-push hook, which cannot query make at push time. The two
-    must agree, or a matrix proof would read as foreign interpreters.
+    for the gates that cannot query make at gate time. The two must
+    agree, or a matrix proof would read as foreign interpreters.
     """
 
     def test_the_matrix_pythons_match_the_makefile(self):
@@ -197,6 +244,25 @@ class MatrixPythonsAgreement(unittest.TestCase):
         )
 
 
+class PinnedPythonAgreement(unittest.TestCase):
+    """The local gates need the pinned interpreter `make check` stamps.
+
+    `.python-version` owns it; `checkstamp.LOCAL_PYTHONS` repeats it
+    for the pre-push hook and the takeoff ritual, which cannot query
+    make at gate time. The two must agree, or a pinned proof would
+    read as foreign interpreters.
+    """
+
+    def test_the_pinned_python_matches_the_version_file(self):
+        root = Path(__file__).resolve().parent.parent
+        pinned = (root / ".python-version").read_text(encoding="utf-8").split()
+        self.assertEqual(pinned, list(checkstamp.LOCAL_PYTHONS))
+
+    def test_the_makefile_derives_its_pinned_proof_from_the_version_file(self):
+        makefile = Path(__file__).resolve().parent.parent / "Makefile"
+        self.assertIn(".python-version", makefile.read_text(encoding="utf-8"))
+
+
 class StampPath(unittest.TestCase):
     def test_the_stamp_lives_under_the_cache_dir(self):
         env = {"KORAPY_CACHE": "/tmp/cache-for-a-stamp-test"}
@@ -209,9 +275,9 @@ class StampPath(unittest.TestCase):
         makefile = Path(__file__).resolve().parent.parent / "Makefile"
         self.assertIn(checkstamp.STAMP_NAME, makefile.read_text(encoding="utf-8"))
 
-    def test_the_makefile_passes_its_pythons_to_pre_pr_check(self):
+    def test_the_makefile_passes_the_pinned_python_to_pre_pr_check(self):
         makefile = Path(__file__).resolve().parent.parent / "Makefile"
-        self.assertIn('--pythons "$(PYTHONS)"', makefile.read_text(encoding="utf-8"))
+        self.assertIn('--pythons "$(PINNED)"', makefile.read_text(encoding="utf-8"))
 
     def test_the_makefile_only_stamps_a_clean_tree(self):
         makefile = Path(__file__).resolve().parent.parent / "Makefile"

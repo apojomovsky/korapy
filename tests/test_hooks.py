@@ -151,7 +151,11 @@ class PrePush(Repo):
         # repo has a one-test suite that passes, so only the force guard
         # decides (an empty suite exits 5 on Python 3.12+). The suite is
         # tracked, like in a real checkout: untracked files count as a
-        # dirty tree, which must run the suite.
+        # dirty tree, which must run the suite. The shared proof lives in
+        # a scratch cache dir, never the real one.
+        self.cache = Path(self.tmp.name) / "cache"
+        self.cache.mkdir(exist_ok=True)
+        self.env = dict(self.env, KORAPY_CACHE=str(self.cache))
         (self.repo / "tests").mkdir()
         (self.repo / "tests" / "__init__.py").write_text("")
         (self.repo / "tests" / "test_ok.py").write_text(
@@ -188,25 +192,27 @@ class PrePush(Repo):
         r = git(self.repo, "push", "-q", "--force", "origin", "master", env=env)
         self.assertEqual(r.returncode, 0, r.stderr)
 
-    def test_a_second_push_of_the_same_tree_skips_the_suite(self):
+    def test_a_second_push_of_the_same_tree_reuses_the_proof(self):
+        # The setUp push ran the full suite (the scratch plan helper is
+        # unavailable without PYTHONPATH) and stamped the pinned proof, so
+        # pushing the same tree again reuses it: a retry after a dropped
+        # connection never pays for the suite twice.
         r = git(self.repo, "push", "origin", "master:copy", env=self.env)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("suite already passed for this tree", r.stdout + r.stderr)
+        self.assertIn("reusing the green proof", r.stdout + r.stderr)
+        self.assertNotIn("running the whole suite", r.stdout + r.stderr)
 
-    def test_a_new_tree_runs_the_suite_again(self):
+    def test_a_new_tree_runs_the_gate_again(self):
         self.commit("chore: three", name="h")
         r = git(self.repo, "push", "origin", "master", env=self.env)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertNotIn("suite already passed", r.stdout + r.stderr)
+        self.assertNotIn("reusing the green proof", r.stdout + r.stderr)
 
-    def test_the_hook_and_korapy_push_share_the_stamp_name(self):
-        from korapy import push
-
-        lines = [
-            l for l in (HOOKS / "pre-push").read_text().splitlines() if l.startswith("stamp_file=")
-        ]
-        self.assertEqual(len(lines), 1)
-        self.assertIn("/" + push.STAMP_NAME + '"', lines[0])
+    def test_the_hook_reads_and_writes_the_shared_proof(self):
+        text = (HOOKS / "pre-push").read_text()
+        self.assertIn("push.hook_decision()", text)
+        self.assertIn("push.record_pass()", text)
+        self.assertNotIn("korapy-pre-push-stamp", text)
 
     def test_deleting_a_remote_branch_is_refused(self):
         r = git(self.repo, "push", "-q", "origin", ":master", env=self.env)
@@ -214,12 +220,13 @@ class PrePush(Repo):
         self.assertIn("refusing", r.stderr)
 
 
-class MatrixProof(PrePush):
-    """The pre-push hook reuses a fresh green-matrix proof for the same tree.
+class SharedProof(PrePush):
+    """The pre-push hook reuses the one shared proof for the same tree.
 
-    The hook resolves the proof the way the takeoff does: the matrix
-    stamp under the cache dir, for the identical tree, interpreter set
-    and a clean tree. Anything else runs the suite as before.
+    The hook resolves the proof the way the takeoff does: the shared
+    stamp under the cache dir, for the identical tree, covering the
+    pinned interpreter, and a clean tree. Anything else runs the suite
+    as before. Only a full-suite pass stamps; a skip writes nothing.
     """
 
     def setUp(self):
@@ -230,10 +237,8 @@ class MatrixProof(PrePush):
 
         self.checkstamp = checkstamp
         self.time = time
-        self.cache = Path(self.tmp.name) / "cache"
-        self.cache.mkdir(exist_ok=True)
         src = Path(__file__).resolve().parent.parent / "src"
-        self.proof_env = dict(self.env, PYTHONPATH=str(src), KORAPY_CACHE=str(self.cache))
+        self.proof_env = dict(self.env, PYTHONPATH=str(src))
 
     def write_stamp(self, tree=None, pythons="3.11 3.14", now=None):
         if tree is None:
@@ -244,12 +249,19 @@ class MatrixProof(PrePush):
     def push(self, *args):
         return git(self.repo, "push", *args, env=self.proof_env)
 
-    def test_a_fresh_matrix_proof_for_a_new_tree_skips_the_suite(self):
+    def test_a_fresh_proof_for_a_new_tree_skips_the_suite(self):
         self.commit("chore: three", name="h")
         self.write_stamp()
         r = self.push("origin", "master")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("green matrix", r.stdout + r.stderr)
+        self.assertIn("green proof", r.stdout + r.stderr)
+
+    def test_a_pinned_proof_skips_the_suite(self):
+        self.commit("chore: three", name="h")
+        self.write_stamp(pythons="3.14")
+        r = self.push("origin", "master")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("green proof", r.stdout + r.stderr)
 
     def test_a_push_with_no_python_change_skips_tests_and_typecheck(self):
         self.commit("chore: three", name="h")
@@ -257,20 +269,17 @@ class MatrixProof(PrePush):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("skipping tests and the type check", r.stdout + r.stderr)
 
-    def test_a_matrix_skip_leaves_the_own_stamp_on_the_older_tree(self):
+    def test_a_proof_skip_writes_no_git_stamp(self):
         self.commit("chore: three", name="h")
         self.write_stamp()
         self.assertEqual(self.push("origin", "master").returncode, 0)
-        stamp = (self.repo / ".git" / "korapy-pre-push-stamp").read_text(encoding="utf-8")
-        tree = git(self.repo, "rev-parse", "HEAD^{tree}", env=self.env).stdout.strip()
-        self.assertNotIn(tree, stamp)
+        self.assertFalse((self.repo / ".git" / "korapy-pre-push-stamp").exists())
 
-    def test_a_missing_matrix_proof_runs_the_suite(self):
+    def test_a_missing_proof_runs_the_suite(self):
         self.commit("chore: three", name="h")
         r = self.push("origin", "master")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertNotIn("green matrix", r.stdout + r.stderr)
-        self.assertNotIn("suite already passed", r.stdout + r.stderr)
+        self.assertNotIn("green proof", r.stdout + r.stderr)
 
     def test_a_dirty_tree_with_a_fresh_proof_runs_the_suite(self):
         self.commit("chore: three", name="h")
@@ -278,12 +287,27 @@ class MatrixProof(PrePush):
         (self.repo / "loose").write_text("uncommitted")
         r = self.push("origin", "master")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertNotIn("green matrix", r.stdout + r.stderr)
+        self.assertNotIn("green proof", r.stdout + r.stderr)
 
-    def test_a_dirty_tree_with_an_own_stamp_runs_the_suite(self):
-        # The setUp push minted the own stamp for this tree. An untracked
-        # failing test keeps the tree hash but dirties the working tree,
-        # so the hook must run the suite and the push must fail.
+    def test_a_full_suite_pass_stamps_the_shared_proof(self):
+        # A dirty tree runs the whole suite through the test lane; the pass
+        # stamps the pinned proof, so the retry on the same clean tree
+        # reuses it instead of running the suite again.
+        self.commit("chore: three", name="h")
+        (self.repo / "loose").write_text("uncommitted")
+        r = self.push("origin", "master")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("green proof", r.stdout + r.stderr)
+        (self.repo / "loose").unlink()
+        r = self.push("origin", "master:copy")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("green proof", r.stdout + r.stderr)
+
+    def test_a_dirty_tree_with_a_broken_suite_fails_the_push(self):
+        # An untracked failing test keeps the tree hash but dirties the
+        # working tree, so the hook must run the suite and the push must
+        # fail, even with a fresh proof for the tree.
+        self.write_stamp()
         (self.repo / "tests" / "test_broken_untracked.py").write_text(
             "import unittest\n\nclass Broken(unittest.TestCase):\n"
             "    def test_broken(self):\n        self.fail('untracked')\n"
@@ -292,36 +316,35 @@ class MatrixProof(PrePush):
         # The hook exits 2; git reports the refused push as 1.
         self.assertNotEqual(r.returncode, 0, r.stderr)
         self.assertIn("test suite failed", r.stdout + r.stderr)
-        self.assertNotIn("suite already passed", r.stdout + r.stderr)
-        self.assertNotIn("green matrix", r.stdout + r.stderr)
+        self.assertNotIn("green proof", r.stdout + r.stderr)
 
-    def test_a_stale_matrix_proof_runs_the_suite(self):
+    def test_a_stale_proof_runs_the_suite(self):
         self.commit("chore: three", name="h")
         self.write_stamp(now=self.time.time() - self.checkstamp.STAMP_MAX_AGE_S - 1)
         r = self.push("origin", "master")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertNotIn("green matrix", r.stdout + r.stderr)
+        self.assertNotIn("green proof", r.stdout + r.stderr)
 
-    def test_a_matrix_proof_for_another_tree_runs_the_suite(self):
+    def test_a_proof_for_another_tree_runs_the_suite(self):
         self.write_stamp()
         self.commit("chore: three", name="h")
         r = self.push("origin", "master")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertNotIn("green matrix", r.stdout + r.stderr)
+        self.assertNotIn("green proof", r.stdout + r.stderr)
 
-    def test_a_corrupt_matrix_proof_runs_the_suite(self):
+    def test_a_corrupt_proof_runs_the_suite(self):
         self.commit("chore: three", name="h")
         (self.cache / self.checkstamp.STAMP_NAME).write_text("not-a-stamp\n", encoding="utf-8")
         r = self.push("origin", "master")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertNotIn("green matrix", r.stdout + r.stderr)
+        self.assertNotIn("green proof", r.stdout + r.stderr)
 
-    def test_a_matrix_proof_for_other_interpreters_runs_the_suite(self):
+    def test_a_subset_proof_runs_the_suite(self):
         self.commit("chore: three", name="h")
         self.write_stamp(pythons="3.11")
         r = self.push("origin", "master")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertNotIn("green matrix", r.stdout + r.stderr)
+        self.assertNotIn("green proof", r.stdout + r.stderr)
 
 
 class SubsetPush(PrePush):
