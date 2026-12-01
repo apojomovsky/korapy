@@ -9,7 +9,8 @@ protection. Three layers:
   recorded and exits 1, the way an unreachable service would.
 * git: the real git behind a wrapper that refuses network verbs (push, fetch,
   pull, ls-remote, clone, archive --remote, submodule) against any remote
-  that is not a local path.
+  that is not a local path. All-absolute-local operands take a shell fast
+  path past the Python helper; everything else still goes through it.
 * sockets: connect, connect_ex, sendto, create_connection and getaddrinfo
   refuse every non-loopback address, which covers urllib (quota readers,
   the fleet API) in-process.
@@ -257,6 +258,46 @@ def _write_script(path, body):
     os.chmod(path, 0o755)
 
 
+# Shell predicate for the git shim's fast path: true when argv names only
+# absolute local paths, so the shim can skip the Python helper. Anything
+# else (a URL, scp-like or host:path remote, a relative path, a remote
+# name, a refspec, or no operand at all, where the configured remote would
+# decide) returns false and still goes through the guard. A colon anywhere
+# refuses the fast path outright: every network spelling carries one.
+_LOCAL_ONLY_SH = """\
+_korapy_git_local_only() {
+  for _korapy_git_a in "$@"; do
+    case "$_korapy_git_a" in
+      *:* ) return 1 ;;
+    esac
+  done
+  _korapy_git_skip=0
+  _korapy_git_seen=0
+  _korapy_git_hit=0
+  for _korapy_git_a in "$@"; do
+    if [ "$_korapy_git_skip" = 1 ]; then
+      _korapy_git_skip=0
+      continue
+    fi
+    if [ "$_korapy_git_seen" = 0 ]; then
+      case "$_korapy_git_a" in
+        -C|-c|--git-dir|--work-tree|--namespace) _korapy_git_skip=1 ;;
+        -*) ;;
+        *) _korapy_git_seen=1 ;;
+      esac
+    else
+      case "$_korapy_git_a" in
+        -*) ;;
+        /*) _korapy_git_hit=1 ;;
+        *) return 1 ;;
+      esac
+    fi
+  done
+  [ "$_korapy_git_hit" = 1 ]
+}
+"""
+
+
 def _tool_shim(tool, log):
     return (
         f'printf \'%s\\t%s %s\\n\' "${{{CALLER_ENV}:-<no-test>}}" {tool} "$*"'
@@ -269,9 +310,12 @@ def _tool_shim(tool, log):
 def _git_shim(log, real):
     helper = os.path.abspath(__file__)
     return (
-        'case " $* " in\n'
+        _LOCAL_ONLY_SH + 'case " $* " in\n'
         '  *" push "* | *" fetch "* | *" pull "* | *" ls-remote "* | *" clone "*'
         ' | *" archive "* | *" submodule "*)'
+        '    if _korapy_git_local_only "$@"; then\n'
+        f'      exec {shlex.quote(real)} "$@"\n'
+        "    fi\n"
         f"    exec {shlex.quote(sys.executable)} {shlex.quote(helper)} "
         f'{shlex.quote(log)} {shlex.quote(real)} "$@" ;;\n'
         "esac\n"
