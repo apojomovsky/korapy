@@ -36,7 +36,11 @@ ALLOWED = {
     # The host caps live in settings; the admit verdict itself is pure.
     "admission": {"settings"},
     # The board hold label lives in settings; the predicate is pure.
-    "hold": {"settings"},
+    # The held-ticket attention rows read the effective priority
+    # through board and the rank bar from the shared tracker
+    # vocabulary; both stay function-deferred, so hold still loads
+    # without the GitHub adapters.
+    "hold": {"settings", "board", "tracker"},
     # The freshness default lives in accounts, the gate knobs in
     # settings; the provider and role states are pure.
     "quota": {"accounts", "settings"},
