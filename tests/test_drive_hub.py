@@ -1189,6 +1189,9 @@ class CmdDriveHubBuildTest(unittest.TestCase):
         units_patch = mock.patch("korapy.units.list_units", return_value=[])
         units_patch.start()
         self.addCleanup(units_patch.stop)
+        all_patch = mock.patch("korapy.units.list_all", return_value=[])
+        all_patch.start()
+        self.addCleanup(all_patch.stop)
 
     def run_plan(self):
         out, err = io.StringIO(), io.StringIO()
