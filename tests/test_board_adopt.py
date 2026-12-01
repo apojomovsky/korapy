@@ -444,6 +444,7 @@ class DriveAdoptTest(unittest.TestCase):
             adopted,
             written,
             audit_errors,
+            _failed,
         ) = drive.sync_all(self.store, lambda repo: by_repo[repo], operators=["alice"], now=T0)
         self.assertEqual(first.adopt_calls[0]["limit"], 20)
         self.assertEqual(second.adopt_calls[0]["limit"], 20)
@@ -467,6 +468,7 @@ class DriveAdoptTest(unittest.TestCase):
             adopted,
             written,
             audit_errors,
+            _failed,
         ) = drive.sync_all(self.store, lambda repo: fake, operators=["alice"], now=T0)
         self.assertEqual(errors, [])
         self.assertEqual(refused, [])
