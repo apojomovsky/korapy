@@ -592,6 +592,16 @@
     "text": "running the board sync"
    },
    {
+    "project": "proj-b",
+    "source": "journal",
+    "at": "2026-11-07T19:25:00-03:00",
+    "holder": "agent-b2",
+    "generation": 1,
+    "kind": "note",
+    "refs": ["repo-b#7"],
+    "text": "waiting on the review slot"
+   },
+   {
     "project": "proj-a",
     "source": "event",
     "at": "2026-11-07T19:20:00-03:00",

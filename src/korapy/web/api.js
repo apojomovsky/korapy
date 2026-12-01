@@ -483,3 +483,32 @@ export function capJournal(entries, start) {
   }
   return { entries, start };
 }
+
+// Merged activity feed (new UI log view) access. The route answers
+// newest first with the board route's bounds (default 100, maximum
+// 1000: a larger value clamps, it never errors); the view pages back
+// by growing `limit` and holds at most ACTIVITY_CAP nodes in the DOM.
+// Named here (not in the view) so the suite can pin the numbers
+// against the route's own bounds without a JS runner.
+export const ACTIVITY_PAGE = 100;
+export const ACTIVITY_CAP = 300;
+export const ACTIVITY_LIMIT_MAX = 1000;
+
+// One page of the merged feed, newest first: journal and resolved
+// events of every registered project, each tagged with its project,
+// plus the shipped list. `limit` grows as the view pages older;
+// `since` keeps entries at or after that epoch for polls.
+export function loadActivity(token, { limit = ACTIVITY_PAGE, since = null } = {}) {
+  const params = new URLSearchParams();
+  params.set("limit", String(limit));
+  if (since !== null && since !== undefined) {
+    params.set("since", String(since));
+  }
+  return fetchJson("/v1/activity?" + params.toString(), token);
+}
+
+// Keep the newest window past the DOM cap, dropping the oldest rows
+// the operator already paged past.
+export function capActivity(entries) {
+  return entries.slice(0, ACTIVITY_CAP);
+}

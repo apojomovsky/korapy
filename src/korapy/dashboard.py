@@ -369,8 +369,10 @@ def plan_projection(drive_view, now):
     pass, else the skip codes, else `slot free`). Identical waits
     collapse into one row with a count and the ticket list (every
     waited ticket, in journal order); free slots collapse into one
-    `slot free` row with a count. The remaining count is an int;
-    anything else reads `error`, never a coerced ready list. With no starts left the list is
+    `slot free` row with a count. The remaining count is an int, or
+    None when the daily cap is off (then every waited ticket lists,
+    with no `slot free` filler); anything else reads `error`, never
+    a coerced ready list. With no starts left the list is
     empty, so the panel reads the empty state instead of naming starts
     that can never start. `next_pass_in_s` counts down from the last
     pass end on the timer gap, falling back to the last pass start
@@ -415,9 +417,14 @@ def plan_projection(drive_view, now):
     if not isinstance(drive_view, dict):
         return _shape_error(f"is {type(drive_view).__name__}")
     raw_remaining = drive_view.get("starts_remaining", 0)
-    if isinstance(raw_remaining, bool) or not isinstance(raw_remaining, int):
-        return _shape_error(f"starts_remaining is {type(raw_remaining).__name__}")
-    remaining = max(0, raw_remaining)
+    if raw_remaining is None:
+        # No daily cap: every waited ticket may start, with no free-slot
+        # filler (free slots are unbounded, so the row would mislead).
+        remaining: int | None = None
+    else:
+        if isinstance(raw_remaining, bool) or not isinstance(raw_remaining, int):
+            return _shape_error(f"starts_remaining is {type(raw_remaining).__name__}")
+        remaining = max(0, raw_remaining)
     skipped = drive_view.get("skipped_by_reason")
     if skipped is None:
         skipped = {}
@@ -459,7 +466,11 @@ def plan_projection(drive_view, now):
                 groups.append(row)
     waits = sorted({str(row["waits"]) for row in groups})
     groups = groups[:3]
-    if not remaining:
+    if remaining is None:
+        # No daily cap: every waited ticket may start, with no free-slot
+        # filler (free slots are unbounded, so the row would mislead).
+        nxt = [dict({"what": "start"}, **row) for row in groups]
+    elif not remaining:
         nxt = []
     else:
         nxt = [dict({"what": "start"}, **row) for row in groups]
@@ -479,16 +490,16 @@ def plan_projection(drive_view, now):
         countdown = None
     else:
         try:
-            remaining = base + PLAN_PASS_S - float(now)
+            gap_left = base + PLAN_PASS_S - float(now)
         except (TypeError, ValueError, OverflowError):
             countdown = None
         else:
             # A pass still running past the gap has no knowable next
             # start: the timer waits for this run to end first.
-            if ended is None and remaining < 0:
+            if ended is None and gap_left < 0:
                 countdown = None
             else:
-                countdown = max(0, int(remaining))
+                countdown = max(0, int(gap_left))
     return {
         "state": "ready",
         "next": nxt,
