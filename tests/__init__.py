@@ -152,10 +152,10 @@ with open(os.path.join(_SUITE_HOME, ".gitconfig"), "w", encoding="utf-8") as _ha
         "[init]\n"
         "\tdefaultBranch = master\n"
     )
-#: Ignore `/etc/gitconfig` for direct git calls: with the suite HOME,
-#: only the file above decides user-level git state. (Fixture calls via
-#: `clean_env()` drop `GIT_*` and re-enable the system file; the global
-#: config stays the suite file either way.)
+#: Ignore `/etc/gitconfig` for every git call in the run: with the suite
+#: HOME, only the file above decides user-level git state. `clean_env()`
+#: preserves this flag, so fixture calls via `clean_env()` skip the
+#: system file the same way direct calls do.
 os.environ["GIT_CONFIG_NOSYSTEM"] = "1"
 #: A second global gitconfig would silently replace the file above, so
 #: no outer `GIT_CONFIG_GLOBAL`/`GIT_CONFIG_SYSTEM` survives into the run.

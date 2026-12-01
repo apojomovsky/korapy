@@ -9,9 +9,11 @@ signing setup (AGENTS.md: no test touches the outside world).
 import os
 import shutil
 import subprocess
+import tempfile
 import unittest
 
 import tests
+from korapy.gitenv import clean_env
 
 #: The environment roots the suite must keep inside its temp root.
 ISOLATED_ROOTS = (
@@ -59,6 +61,23 @@ class SuiteHome(unittest.TestCase):
 
     def test_the_system_git_config_is_ignored(self):
         self.assertEqual(os.environ.get("GIT_CONFIG_NOSYSTEM"), "1")
+
+    def test_the_system_git_config_is_ignored_on_the_clean_env_path(self):
+        # Fixture git calls run under clean_env(), so the flag must
+        # survive it: without it, /etc/gitconfig rejoins the lookup.
+        env = clean_env()
+        self.assertEqual(env.get("GIT_CONFIG_NOSYSTEM"), "1")
+        with tempfile.TemporaryDirectory() as outside:
+            proc = subprocess.run(
+                ["git", "config", "--list"],
+                cwd=outside,
+                capture_output=True,
+                text=True,
+                check=False,
+                env=env,
+            )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(sorted(proc.stdout.splitlines()), MINIMAL_GLOBAL_CONFIG)
 
     def test_no_competing_global_gitconfig_override(self):
         for var in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"):
