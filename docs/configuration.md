@@ -40,7 +40,10 @@ registers with one file per host in
 `~/.config/korapy/projects.d/<name>.toml`, naming its `unit_prefix`,
 its ops `root`, its guaranteed `floor` of slots and its `ceiling` of
 slots; the `[resources]` share beside them is described under Host
-budget below. The full onboarding flow is in [`guide.md`](guide.md)
+budget below. Change the shares with `korapy projects share` rather
+than editing weights by hand: the set rewrites each named registration
+file, keeping every setting but dropping hand-written comments. The full
+onboarding flow is in [`guide.md`](guide.md)
 and [`01-onboarding.md`](01-onboarding.md).
 
 ## The accounts file
