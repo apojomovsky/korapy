@@ -27,6 +27,7 @@
 | [`22-loop-owns-the-pipeline.md`](22-loop-owns-the-pipeline.md) | the loop owning the pipeline: per-ticket stages with one transition function, send-back and merge rules, triage-agent intake, and the migration that retires the coordinator's mechanical daemon |
 | [`23-usage-and-quota.md`](23-usage-and-quota.md) | a tool-agnostic usage and quota interface that knows models: family-keyed states, per-ticket spend, first muse, then a second provider |
 | [`27-web-ui-redesign.md`](27-web-ui-redesign.md) | the web UI redesign: twelve confusions found, one vocabulary, four views with wireframes, a visual system, static mockups, data gaps, migration and the tickets to build it |
+| [`30-releases.md`](30-releases.md) | releases: milestones, versioning and the release policy, the gate and cadence, priority labels, milestone-first ordering, and the first release |
 | [`architecture-review.md`](architecture-review.md) | the architecture review: 39 ranked findings across reliability, performance, security, operability, maintainability, tests and product, what must not change, a roadmap in waves, and the decisions it needs |
 | [`guide.md`](guide.md) | the operator's guide: running korapy on one host and driving a fleet with it |
 | [`adr/`](adr/) | decision records |

@@ -17,6 +17,8 @@ from korapy import cli, settings, snapshot, takeoff
 COMMANDS = Path(__file__).resolve().parent.parent / "docs" / "commands.md"
 CONFIGURATION = Path(__file__).resolve().parent.parent / "docs" / "configuration.md"
 DISPATCH_LOOP = Path(__file__).resolve().parent.parent / "docs" / "04-dispatch-loop.md"
+DOCS_README = Path(__file__).resolve().parent.parent / "docs" / "README.md"
+RELEASES = Path(__file__).resolve().parent.parent / "docs" / "30-releases.md"
 README = Path(__file__).resolve().parent.parent / "README.md"
 
 SPAN_RE = re.compile(r"`([^`]*)`")
@@ -318,6 +320,40 @@ class SettingsTable(unittest.TestCase):
 
     def test_the_reference_uses_no_em_dashes(self):
         self.assertNotIn("\u2014", self.text)
+
+
+class DocsIndex(unittest.TestCase):
+    """`docs/README.md` indexes every numbered design doc, with live targets.
+
+    The index is the map to the design docs: a numbered doc with no row
+    is unreachable from it, and a row pointing at a missing file sends
+    readers nowhere. Both drift silently, so the index owns the check.
+    """
+
+    NUMBERED = re.compile(r"^[0-9]{2}-.*\\.md$")
+
+    @classmethod
+    def setUpClass(cls):
+        cls.text = DOCS_README.read_text(encoding="utf-8")
+
+    def test_every_numbered_doc_has_an_index_row(self):
+        docs = DOCS_README.parent
+        numbered = sorted(path.name for path in docs.glob("*.md") if self.NUMBERED.match(path.name))
+        missing = [name for name in numbered if f"]({name})" not in self.text]
+        self.assertEqual(missing, [])
+
+    def test_every_indexed_doc_target_resolves(self):
+        docs = DOCS_README.parent
+        missing = []
+        for target in LINK_RE.findall(self.text):
+            if "://" in target or not target.endswith(".md"):
+                continue
+            if not (docs / target).is_file():
+                missing.append(target)
+        self.assertEqual(missing, [])
+
+    def test_the_releases_doc_uses_no_em_dashes(self):
+        self.assertNotIn("\u2014", RELEASES.read_text(encoding="utf-8"))
 
 
 class DocLinks(unittest.TestCase):
