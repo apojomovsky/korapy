@@ -150,6 +150,17 @@ def api_token_path(env=None):
     return os.path.join(config_dir(env), "token")
 
 
+def github_budget_path(env=None):
+    """The last recorded GitHub request budget: `<state>/github-budget.json`.
+
+    The one resolver for the budget cache file: the `gh` seam records
+    its rate-limit readings here, and the snapshot reads them back.
+    Only budget numbers, never tokens, logins or headers.
+    """
+    env = os.environ if env is None else env
+    return os.path.join(state_dir(env), "github-budget.json")
+
+
 REPO_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
 
 

@@ -38,6 +38,8 @@ OK, UNREACHABLE, USAGE = 0, 3, 4
 #: Version 6 adds the `tickets` section: one pipeline stage per open
 #: ticket (plus tickets closed today) from the board store and local
 #: records only.
+#: Version 6 adds the `github` request-budget section: the last
+#: recorded rate-limit reading per bucket plus the pacer cooldown.
 SCHEMA_VERSION = 6
 
 #: Sections whose `{"error"}` body marks the server degraded.
@@ -47,9 +49,11 @@ ERROR_SECTIONS = ("agents", "quota", "capacity", "resources", "disk", "drive", "
 #: Panel sections that never degrade the server: they read their own
 #: `{"state"}` (`ready`, `unknown` or `error`) instead of the section
 #: `{"error"}` body, so a missing source reads `unknown`, never a
-#: failed section. The one owner of the panel names; the docs gate
-#: reads through this with `ERROR_SECTIONS`.
-PANEL_SECTIONS = ("attention", "plan", "holds")
+#: failed section. `github` likewise never errors: with no reading
+#: recorded both buckets read as None ("no reading yet"). The one
+#: owner of the panel names; the docs gate reads through this with
+#: `ERROR_SECTIONS`.
+PANEL_SECTIONS = ("attention", "plan", "github", "holds")
 
 
 def _err(text):
@@ -198,13 +202,17 @@ def _agents_and_header(registry_view, now=None, board_titles=None, repo_maps=Non
     return header, rows
 
 
-def _capacity(registry_view, settings, host):
-    """`{total_cap, repo_cap, live, by_project, pending}` (pure).
+def _capacity(registry_view, settings, host, project_shares=None):
+    """`{total_cap, repo_cap, live, by_project, pending[, shares]}` (pure).
 
     `live` counts counted tickets, not entries: one ticket holds one slot
     no matter how many entries name it, exactly like
     `registry.counted_tickets`; like it, only this host's entries count.
-    `pending` is not tracked yet and always reads `[]`.
+    `pending` is not tracked yet and always reads `[]`. `shares` rides
+    the fleet shares the registry reports (one row per registered
+    project with its configured and effective share); without
+    registrations the key stays absent, so older collectors keep
+    their shape.
     """
     from korapy import registry
 
@@ -225,13 +233,16 @@ def _capacity(registry_view, settings, host):
     for held in sorted(tickets, key=lambda held: (tickets[held], held[0], held[1])):
         by_project.setdefault(tickets[held], 0)
         by_project[tickets[held]] += 1
-    return {
+    section = {
         "total_cap": total_cap,
         "repo_cap": repo_cap,
         "live": len(tickets),
         "by_project": by_project,
         "pending": [],
     }
+    if project_shares is not None:
+        section["shares"] = project_shares
+    return section
 
 
 def _disk(usage_fn):
@@ -426,6 +437,9 @@ def build(
     doctor_view=None,
     board_titles=None,
     repo_maps=None,
+    project_shares=None,
+    github_view=None,
+    github_pacing=0.0,
     holds_view=None,
 ):
     """The snapshot document from plain data (pure, except disk paths).
@@ -455,14 +469,21 @@ def build(
     title as null, the way the dashboard read before titles existed.
     `repo_maps` is the per-project short-to-tracker maps the title join
     resolves through; None joins on the ticket spelling as-is.
-    `holds_view` is the collected holds inputs (`collect_holds_view`),
-    or the exception collecting them raised; None reads the loop as
-    unknown and the lists as unknown, since the panel is additive and
-    must not degrade the server. Sections fail
+    `project_shares` rides the fleet share rows into the capacity
+    section; None leaves the key absent.
+    `github_view` is the budget `github.budget.load` returns, or None
+    when nothing was recorded yet: both buckets then read as None
+    ("no reading yet"), never an error, and only budget numbers reach
+    the section. `github_pacing` is the pacer's remaining cooldown in
+    seconds. `holds_view` is the collected holds inputs
+    (`collect_holds_view`), or the exception collecting them raised;
+    None reads the loop as unknown and the lists as unknown, since the
+    panel is additive and must not degrade the server. Sections fail
     independently: a broken one reads `{"error": ...}` while the rest
     still print.
     """
     from korapy import dashboard
+    from korapy.github import budget as github_budget
 
     if usage_fn is None:
         usage_fn = shutil.disk_usage
@@ -497,7 +518,7 @@ def build(
         capacity = _section_error(settings if isinstance(settings, Exception) else registry_view)
     else:
         try:
-            capacity = _capacity(registry_view, settings, host)
+            capacity = _capacity(registry_view, settings, host, project_shares=project_shares)
         except Exception as exc:  # noqa: BLE001 - one broken section must not break the rest
             capacity = _section_error(exc)
     if isinstance(registry_view, Exception):
@@ -537,6 +558,10 @@ def build(
     except Exception as exc:  # noqa: BLE001 - the panel never breaks the document
         plan = {"state": "error", "error": error_text(exc)}
     try:
+        github = github_budget.section(github_view, github_pacing)
+    except Exception:  # noqa: BLE001 - the budget section never breaks the document
+        github = github_budget.section(None, 0.0)
+    try:
         holds = dashboard.holds(drive_view, holds_view)
     except Exception:  # noqa: BLE001 - the panel never breaks the document
         holds = {
@@ -556,6 +581,7 @@ def build(
         "tickets": tickets,
         "attention": attention,
         "plan": plan,
+        "github": github,
         "holds": holds,
     }
 
@@ -712,6 +738,26 @@ def _show(doc):
     else:
         _err(
             f"drive: {drive.get('error', 'unreadable') if isinstance(drive, dict) else 'unreadable'}"
+        )
+    github = doc.get("github")
+    if isinstance(github, dict) and isinstance(github.get("buckets"), dict):
+        bits = []
+        for name in ("rest", "graphql"):
+            bucket = github["buckets"].get(name) or {}
+            if bucket.get("remaining") is None:
+                bits.append(f"{name}: no reading yet")
+            else:
+                limit = bucket.get("limit")
+                bits.append(
+                    f"{name} {bucket.get('remaining')}/{limit if limit is not None else '?'}"
+                )
+        pacing = github.get("pacing") or {}
+        if pacing.get("limited"):
+            bits.append(f"cooldown {pacing.get('cooldown_remaining_s')}s")
+        print(f"github: {', '.join(bits)}")
+    else:
+        _err(
+            f"github: {github.get('error', 'unreadable') if isinstance(github, dict) else 'unreadable'}"
         )
     holds = doc.get("holds")
     if isinstance(holds, dict) and "loop" in holds:
@@ -947,14 +993,31 @@ def collect_kwargs() -> dict:
         board_titles = default_board_titles()
     except Exception:  # noqa: BLE001 - titles degrade to null, like the old UI
         board_titles = None
+    try:
+        from korapy.github import budget as github_budget_mod
+
+        github_view = github_budget_mod.load()
+        github_pacing = github_budget_mod.cooldown_remaining()
+    except Exception:  # noqa: BLE001 - a bad cache reads as no reading, never fatal
+        github_view = None
+        github_pacing = 0.0
     pressure, pressure_notes = resources.read_pressure()
     notes = list(pressure_notes)
     repo_maps = None
+    project_shares = None
     try:
         registered = projects.load_all()
     except Exception as exc:  # noqa: BLE001 - without names nothing is attributable
         resources_view = exc
     else:
+        try:
+            project_shares = (
+                projects.share_rows(registered, total_cap=resolved["admission.total_cap"])
+                if registered
+                else None
+            )
+        except Exception:  # noqa: BLE001 - unreadable shares hide the key, never the card
+            project_shares = None
         try:
             repo_maps = default_repo_maps(registered)
         except Exception:  # noqa: BLE001 - the title join degrades to same-spelled rows
@@ -1013,6 +1076,9 @@ def collect_kwargs() -> dict:
         "doctor_view": doctor_view,
         "board_titles": board_titles,
         "repo_maps": repo_maps,
+        "project_shares": project_shares,
+        "github_view": github_view,
+        "github_pacing": github_pacing,
         "holds_view": holds_view,
     }
 
@@ -1041,7 +1107,7 @@ def add_parser(sub) -> None:
     """Register `snapshot` on the top-level subparsers."""
     p = sub.add_parser(
         "snapshot",
-        help="one read-only view of the host: agents, quota, capacity, resources, disks, drive, tickets, attention, plan and holds",
+        help="one read-only view of the host: agents, quota, capacity, resources, disks, drive, github, tickets, attention, plan and holds",
     )
     p.add_argument("--json", action="store_true", help="print the stable machine-readable document")
     p.set_defaults(func=cmd_snapshot)

@@ -323,6 +323,11 @@ class FullDocument(unittest.TestCase):
                     "next_pass_in_s": "unknown",
                     "starts_remaining": "unknown",
                 },
+                "github": {
+                    "buckets": {"rest": None, "graphql": None},
+                    "read_at": None,
+                    "pacing": {"cooldown_remaining_s": 0.0, "limited": False},
+                },
                 "holds": {
                     "loop": {
                         "paused": "unknown",
@@ -396,6 +401,7 @@ class FullDocument(unittest.TestCase):
                 "tickets",
                 "attention",
                 "plan",
+                "github",
                 "holds",
             ],
         )
@@ -580,6 +586,65 @@ class SectionErrors(unittest.TestCase):
         doc = doc_of(registry_view=rows, settings=config(count=False))
         self.assertEqual(doc["capacity"]["live"], 0)
         self.assertEqual(doc["capacity"]["by_project"], {})
+
+
+class CapacityShares(unittest.TestCase):
+    """Ticket 793: the capacity section carries the fleet shares.
+
+    `project_shares` rides the snapshot from the registry so the
+    dashboard names each project's configured and effective share
+    beside its live agents. Without registrations the key stays
+    absent, so older collectors keep their shape.
+    """
+
+    def shares(self):
+        return [
+            {
+                "name": "project-a",
+                "weight": 80,
+                "configured": 80.0,
+                "effective": 100.0,
+                "ceiling": 3,
+            },
+            {
+                "name": "project-b",
+                "weight": 20,
+                "configured": 20.0,
+                "effective": 0.0,
+                "ceiling": 0,
+            },
+        ]
+
+    def test_shares_ride_the_capacity_section(self):
+        doc = doc_of(project_shares=self.shares())
+        self.assertEqual(doc["capacity"]["shares"], self.shares())
+        self.assertIn("by_project", doc["capacity"])
+
+    def test_no_shares_means_no_key(self):
+        doc = doc_of()
+        self.assertNotIn("shares", doc["capacity"])
+
+    def test_an_empty_registry_collects_no_shares(self):
+        with (
+            mock.patch("korapy.snapshot._settings_root", return_value=None),
+            mock.patch("korapy.settings.load", return_value=resolved_settings()),
+            mock.patch("korapy.projects.load_all", return_value=[]),
+            mock.patch("korapy.units.list_units", return_value=[]),
+            mock.patch("korapy.registry.config", return_value={"count_toward_cap": True}),
+            mock.patch("korapy.registry.visible", return_value=default_rows()),
+            mock.patch("korapy.accounts.providers", return_value=[]),
+            mock.patch("korapy.quota_ledger.load", return_value={}),
+            mock.patch("korapy.quotacli.snapshot", return_value=quota_view()),
+            mock.patch("korapy.drivestate.drive_status", return_value={}),
+            mock.patch("korapy.coordevents.unresolved", return_value=[]),
+            mock.patch("korapy.doctorrecord.load_last_checks", return_value=None),
+            mock.patch("korapy.resources.read_pressure", return_value=(doc_pressure(), [])),
+            mock.patch("korapy.snapshot.default_measured", return_value=None),
+            mock.patch("korapy.snapshot.default_board_titles", return_value={}),
+            mock.patch("korapy.snapshot.default_repo_maps", return_value={}),
+        ):
+            kwargs = snapshot.collect_kwargs()
+        self.assertIsNone(kwargs["project_shares"])
 
 
 class AgentTitleTest(unittest.TestCase):
@@ -1344,6 +1409,7 @@ class CliExits(unittest.TestCase):
                 "tickets",
                 "attention",
                 "plan",
+                "github",
                 "holds",
             ],
         )
