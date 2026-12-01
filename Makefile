@@ -1,4 +1,4 @@
-.PHONY: help bootstrap deps sync setup-hooks test test-matrix format lint typecheck audit check pre-pr-check install dist release
+.PHONY: help bootstrap deps sync setup-hooks test test-matrix format lint typecheck audit check pre-pr-check install dist release changelog
 
 PYTHONS ?= 3.11 3.14
 UNITTEST = python -m unittest discover -t . -s tests
@@ -80,3 +80,6 @@ dist: ## Build the wheel and the sdist with uv, writing SHA256SUMS next to them
 
 release: ## Cut a release: VERSION=X.Y.Z required, DRY=1 prints without changing
 	uv run --script scripts/release.py $(if $(DRY),--dry-run) $(VERSION)
+
+changelog: ## Regenerate only the Unreleased section of CHANGELOG.md from the history
+	uv run --script scripts/changelog.py update --relative-links
