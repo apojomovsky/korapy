@@ -322,6 +322,14 @@ class ItemTest(unittest.TestCase):
         with self.assertRaises(tracker.TrackerError):
             self.adapter.item("acme/app", 9)
 
+    def test_deleted_fork_repo_reads_external(self):
+        payload = item_payload(9)
+        payload["pull_request"] = {}
+        self.gh.add("repos/acme/app/issues/9", payload)
+        self.gh.add("repos/acme/app/pulls/9", {"head": {"repo": None}})
+        found = self.adapter.item("acme/app", 9)
+        self.assertTrue(found.from_fork)
+
     def test_a_closed_pull_request_in_the_feed_reads_closed(self):
         payload = item_payload(9, state="closed")
         payload["pull_request"] = {"url": "https://example.com/pulls/9"}

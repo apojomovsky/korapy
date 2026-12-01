@@ -129,6 +129,40 @@ class SyncRepoTest(StoreCase):
         self.assertEqual(len(result.errors), 1)
         self.assertIsNone(self.store.item(REPO, 9, now=T0)[0])
 
+    def test_deleted_fork_repo_syncs_as_external_and_advances_cursor(self):
+        from tests.test_tracker import FakeRun, item_payload
+
+        from korapy.github import tracker as ghtracker
+
+        gh = FakeRun()
+        cursor = tracker.format_cursor(T0 - 100)
+        gh.add(
+            f"repos/{REPO}/issues?state=all&sort=updated&direction=asc&per_page=100&since={cursor}",
+            [
+                item_payload(
+                    9,
+                    pull_request={},
+                    updated_at=tracker.format_cursor(T0),
+                )
+            ],
+        )
+        gh.add(f"repos/{REPO}/pulls/9", {"head": {"repo": None}})
+        result = sync.sync_repo(
+            self.store,
+            ghtracker.GithubTracker(gh),
+            REPO,
+            operators=["alice"],
+            now=T0,
+            cursor=cursor,
+        )
+        self.assertEqual(result.items_seen, 1)
+        self.assertEqual(result.errors, ())
+        self.assertEqual(result.cursor, tracker.format_cursor(T0))
+        self.assertIsNone(self.store.item(REPO, 9, now=T0)[0])
+        snapshot = {(row.repo, row.number): row for row in self.store.poll_snapshot()}
+        self.assertTrue(snapshot[(REPO, 9)].from_fork)
+        self.assertTrue(snapshot[(REPO, 9)].external)
+
     def test_rejected_feed_is_refused_not_an_error(self):
         class RejectingTracker(FakeTracker):
             def changes(self, repo, cursor):

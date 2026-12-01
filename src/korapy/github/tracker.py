@@ -240,7 +240,10 @@ class GithubTracker:
         The pulls endpoint alone carries ``head.repo``. A fork status
         that cannot be read is a ``TrackerError``, never a guess: the
         read fails and the item is re-read next pass instead of turning
-        external for good. Only a successful read is cached.
+        external for good. Only a successful read is cached. A
+        successful read whose source repository was deleted answers
+        ``head.repo`` null; that shape never heals, so it reads as
+        from a fork instead of failing every pass.
         """
         key = (repo, number)
         if key not in self._forks:
@@ -251,14 +254,21 @@ class GithubTracker:
             except ValueError as err:
                 raise _fail(f"pull {repo}#{number} is not JSON: {err}") from err
             fork = None
+            deleted = False
             if isinstance(payload, dict):
                 head = payload.get("head")
-                head_repo = head.get("repo") if isinstance(head, dict) else None
-                if isinstance(head_repo, dict):
-                    fork = head_repo.get("fork")
-            if not isinstance(fork, bool):
-                raise _fail(f"pull {repo}#{number} has no fork flag")
-            self._forks[key] = fork
+                if isinstance(head, dict):
+                    head_repo = head.get("repo")
+                    if head_repo is None and "repo" in head:
+                        deleted = True
+                    elif isinstance(head_repo, dict):
+                        fork = head_repo.get("fork")
+            if deleted:
+                self._forks[key] = True
+            else:
+                if not isinstance(fork, bool):
+                    raise _fail(f"pull {repo}#{number} has no fork flag")
+                self._forks[key] = fork
         return self._forks[key]
 
     def _parse(self, repo, payload, *, forks=True) -> iface.TrackerItem:
