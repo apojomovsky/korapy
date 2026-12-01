@@ -736,6 +736,7 @@ class DriveStatusTest(unittest.TestCase):
             adopted,
             written,
             audit_errors,
+            _failed,
         ) = self.drive.sync_all(self.store, lambda repo: reader, operators=["alice"], now=T0)
         self.assertEqual(reader.writes, [(REPO, 7, "opt-d")])
         self.assertEqual(status_errors, [])
@@ -761,6 +762,7 @@ class DriveStatusTest(unittest.TestCase):
             adopted,
             written,
             audit_errors,
+            _failed,
         ) = self.drive.sync_all(self.store, lambda repo: reader, operators=["alice"], now=T0)
         self.assertEqual(reader.writes, [(REPO, 7, "opt-d")])
         self.assertEqual(len(status_errors), 1)
@@ -936,6 +938,7 @@ class RealTrackerStatusTest(unittest.TestCase):
             adopted,
             written,
             audit_errors,
+            _failed,
         ) = drive.sync_all(self.store, lambda repo: tracker, operators=["alice"], now=T0)
         self.assertEqual(errors, [])
         self.assertEqual(status_errors, [])

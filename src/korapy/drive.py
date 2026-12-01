@@ -3132,7 +3132,10 @@ def sync_all(
     audit). ``rest_budget`` (None spends uncapped) stops the walk
     between repos once the pass spent its ``drive.rest_max_calls``
     budget: skipped repos keep their rows and their cursors, so the
-    rest carries to the next pass. Returns
+    rest carries to the next pass. A budget-skipped repo is not marked
+    failed, so the scans still decide from its kept rows that pass;
+    under chronic saturation those trailing repos age without bound
+    while the scans decide on them. Returns
     (seen, errors, store_errors, refused, adopt_errors, status_errors,
     adopted, written, audit_errors): the rows the feed and board steps
     applied (audit re-reads never count, so an idle pass over a seeded
@@ -3144,12 +3147,22 @@ def sync_all(
     ``repo#N`` names the adopt step added, the ``repo#N`` names the
     Status step set, and the rolling audit's failure lines (tracker,
     store and refused kinds alike, printed but never counted toward an
-    exit, like adopt and status errors). A failed repo keeps its rows
-    and its cursor (that
-    is `sync_repo`'s contract) and the pass moves on to the next repo;
-    a repo the factory does not know is an error line, never a silent
-    skip. With no factory there is nothing to sync from: no rows move
-    and no errors are reported.
+    exit, like adopt and status errors). The tenth element names the
+    repos whose feed or board step failed with a tracker outage, whose
+    feed or board read was refused, or that have no tracker at all: a
+    failed repo keeps its rows and its
+    cursor (that
+    is `sync_repo`'s contract) and the pass moves on to the next repo,
+    so those rows are unverified this pass and the release and stuck
+    steps refuse them instead of deciding from them. A refused read
+    still exits 1, never 3: the tracker answered. But a refused feed
+    or board read verifies nothing, so its repo counts as failed; a
+    listing that rejects every pass would otherwise age rows without
+    bound. Post-read refuseds (adopt or Status lines after fresh
+    upserts) stay verified: the poll proved the rows current. A repo
+    the factory does not know is an error line, never
+    a silent skip. With no factory there is nothing to sync from: no
+    rows move and no errors are reported.
 
     The repo list itself parses no row JSON (`Store.repos`), so one
     corrupt row cannot hide the healthy repos; each repo's rows are then
@@ -3161,7 +3174,7 @@ def sync_all(
     read setup aborts earlier with exit 4 on a corrupt row anyway.
     """
     if tracker_factory is None:
-        return 0, [], [], [], [], [], (), (), ()
+        return 0, [], [], [], [], [], (), (), (), ()
     seen = 0
     errors = []
     store_errors = []
@@ -3171,10 +3184,11 @@ def sync_all(
     adopted: list = []
     written: list = []
     audit_errors: list = []
+    failed: set = set()
     try:
         repos = store.repos()
     except (board.StoreError, sqlite3.Error) as err:
-        return 0, [], [f"store repo listing unreadable: {err}"], [], [], [], (), (), ()
+        return 0, [], [f"store repo listing unreadable: {err}"], [], [], [], (), (), (), ()
     if audit_per_pass is None:
         try:
             audit_per_pass = sync.rolling_audit_limit()
@@ -3182,7 +3196,7 @@ def sync_all(
             # The host setting is unreadable, so no repo can audit:
             # report it as the pass's store line (exit 4 with nothing
             # synced) instead of raising past the caller.
-            return 0, [], [str(err)], [], [], [], (), (), ()
+            return 0, [], [str(err)], [], [], [], (), (), (), ()
     for repo in sorted(repos):
         if rest_budget is not None and rest_budget.exhausted:
             break
@@ -3190,6 +3204,7 @@ def sync_all(
             tracker = tracker_factory(repo)
         except KeyError:
             errors.append(f"{repo}: no tracker for this repo, skipped")
+            failed.add(repo)
             continue
         try:
             store.items(repo=repo)
@@ -3209,6 +3224,8 @@ def sync_all(
         errors.extend(result.errors)
         refused.extend(result.refused)
         store_errors.extend(result.store_errors)
+        if result.errors or result.read_refused:
+            failed.add(repo)
         if not result.errors and not result.refused and not result.store_errors:
             rolling = sync.audit_repo(
                 store,
@@ -3233,6 +3250,7 @@ def sync_all(
             continue
         except iface.TrackerError as err:
             errors.append(f"{repo}: {err}")
+            failed.add(repo)
             continue
         board_result = sync.sync_board_repo(
             store,
@@ -3252,6 +3270,8 @@ def sync_all(
         status_errors.extend(board_result.status_errors)
         adopted.extend(board_result.adopted)
         written.extend(board_result.status_written)
+        if board_result.errors or board_result.read_refused:
+            failed.add(repo)
     return (
         seen,
         errors,
@@ -3262,6 +3282,7 @@ def sync_all(
         tuple(adopted),
         tuple(written),
         tuple(audit_errors),
+        tuple(sorted(failed)),
     )
 
 
@@ -3273,7 +3294,8 @@ def refresh_row(store, tracker_factory, repo, number, *, operators, now, stale_a
     not be read: the claim path fails closed instead of deciding from
     the stale row. With no factory there is no live check to run, so
     the cached row stands. The live check goes through the repo's own
-    tracker from the factory, so a board row re-reads through the board.
+    tracker from the factory, so a board row re-reads through the
+    board.
     """
     ref = f"{repo}#{number}"
     try:
@@ -3374,6 +3396,38 @@ def _research_awaiting_settlement(item, claim, finished) -> bool:
     return _finished_role(newest) == "research" and _finished_agent(newest) == claim.agent
 
 
+def _repo_unverified(repo, sync_failed_repos) -> bool:
+    """Whether `repo`'s rows are unverified this pass.
+
+    The one predicate every non-claim decision reads: a repo whose
+    sync step failed (a tracker outage, or no tracker to sync from)
+    keeps its old rows and its old cursor, so orphan release, stuck
+    handling and the finished-holder capture refuse those rows
+    instead of deciding from a world that may have changed. Fresh
+    claims need no check here: `refresh_row` already fails closed on
+    a stale row.
+    """
+    return sync_failed_repos is not None and repo in sync_failed_repos
+
+
+def _refused_repos_with_rows(store, sync_failed_repos) -> list:
+    """Sorted failed repos still holding rows, for the refusal lines.
+
+    One resolver for which unverified repos a step actually refused:
+    the intersection of the failed set with the repos holding rows.
+    The listing parses no row JSON, so one corrupt row cannot hide
+    the healthy repos; when even the listing fails, every failed repo
+    is reported so the step still fails visibly.
+    """
+    if not sync_failed_repos:
+        return []
+    try:
+        present = set(store.repos())
+    except (board.StoreError, sqlite3.Error):
+        return sorted(sync_failed_repos)
+    return sorted(set(sync_failed_repos) & present)
+
+
 def _orphan_claims(
     store,
     *,
@@ -3384,11 +3438,15 @@ def _orphan_claims(
     agent_states=None,
     agent_tickets=None,
     finished=None,
+    sync_failed_repos=None,
 ):
     """The provably-dead claims, in store order. Pure reads.
 
     The scan half of `release_orphans`: each store row whose claim the
-    orphan rule calls dead, resolved through the one resolver. A
+    orphan rule calls dead, resolved through the one resolver. Rows in
+    `sync_failed_repos` are refused: their repo's sync step failed, so
+    the rows are unverified this pass and the caller reports them
+    instead of releasing them. A
     finished research row awaiting settlement is never an orphan,
     whatever its age: its verdict is settled through its comments,
     and only `finished` (the pass's newest finished entry per ticket)
@@ -3400,6 +3458,8 @@ def _orphan_claims(
     def scan():
         found = []
         for item in store.items():
+            if _repo_unverified(item.repo, sync_failed_repos):
+                continue
             claim = store.claim_of(item.repo, item.number)
             if _research_awaiting_settlement(item, claim, finished):
                 continue
@@ -3431,10 +3491,13 @@ def release_orphans(
     agent_states=None,
     agent_tickets=None,
     finished=None,
+    sync_failed_repos=None,
 ) -> int:
     """Release every provably-dead claim, one logbook line each.
 
-    Returns the released count. The scan runs first, through the
+    Rows in `sync_failed_repos` are refused with one logbook line per
+    repo, claims kept: their repo's sync step failed, so the rows are
+    unverified this pass. Returns the released count. The scan runs first, through the
     shared retry policy; each found claim's agent and epoch then go
     straight from the scan into `Store.release`, which releases
     only on a matching agent plus epoch and raises `Claimed`
@@ -3462,7 +3525,10 @@ def release_orphans(
         agent_states=agent_states,
         agent_tickets=agent_tickets,
         finished=finished,
+        sync_failed_repos=sync_failed_repos,
     )
+    for repo in _refused_repos_with_rows(store, sync_failed_repos):
+        print(f"orphan recovery refused {repo}: sync failed, claims kept", file=out)
     released = 0
     for claim in orphans:
         ref = f"{claim.repo}#{claim.number}"
@@ -3695,14 +3761,23 @@ def classify_stuck(*, known, age, unit_live, stale_s, gone_s):
     return "watch"
 
 
-def _stuck_rows(store):
+def _stuck_rows(store, *, sync_failed_repos=None):
     """The store rows for the stuck sweep, tolerating transient locks.
 
-    Scans through the shared retry policy, then raises for the caller
-    to skip the sweep with every claim kept. Store errors (corrupt
+    Rows in `sync_failed_repos` are refused: their repo's sync step
+    failed, so the rows are unverified this pass and the caller
+    reports them instead of restarting them. Scans through the shared
+    retry policy, then raises for the caller to skip the sweep with
+    every claim kept. Store errors (corrupt
     rows) raise at once: a retry cannot heal them.
     """
-    return list(_retry_scan(store.items))
+
+    def scan():
+        return [
+            item for item in store.items() if not _repo_unverified(item.repo, sync_failed_repos)
+        ]
+
+    return list(_retry_scan(scan))
 
 
 def give_up_body(repo, number, *, observed, restarts):
@@ -3794,12 +3869,15 @@ def holder_role(holder, repo, number, *, agent_states, agent_tickets, agent_role
     return (agent_roles or {}).get(entry[0])
 
 
-def _finished_claims(store, agent_states, agent_tickets=None):
+def _finished_claims(store, agent_states, agent_tickets=None, *, sync_failed_repos=None):
     """Managed claims with a finished registry entry. Pure reads.
 
     The scan `finished_holders` reads: each store row whose holder is
     a managed agent whose ticket has a finished entry, resolved through
-    `entry_for_claim`. A missing state map reads as nothing finished.
+    `entry_for_claim`. Rows in `sync_failed_repos` are refused: their
+    repo's sync step failed, so the rows are unverified this pass and
+    the reviewer takeover waits for a later pass. A missing state map
+    reads as nothing finished.
     The scan runs through the shared retry policy; a persistent
     failure propagates for the caller to skip the step with every
     claim kept.
@@ -3808,6 +3886,8 @@ def _finished_claims(store, agent_states, agent_tickets=None):
     def scan():
         found = []
         for item in store.items():
+            if _repo_unverified(item.repo, sync_failed_repos):
+                continue
             claim = store.claim_of(item.repo, item.number)
             if claim is None or not claim.agent or not is_managed_agent(claim.agent):
                 continue
@@ -3851,10 +3931,13 @@ def reviewed_claims(authors, finished, live_units=None) -> dict:
     return found
 
 
-def release_reviewed(store, *, claims, live_units, now, out, events=None) -> dict:
+def release_reviewed(
+    store, *, claims, live_units, now, out, events=None, sync_failed_repos=None
+) -> dict:
     """Release reviewed claims, never touching a live unit. Returns the freed map.
 
-    `claims` is {(repo, number): agent} from `reviewed_claims`: rows a
+    Claims in `sync_failed_repos` are skipped with a logbook line,
+    claims kept. `claims` is {(repo, number): agent} from `reviewed_claims`: rows a
     reviewer already reviewed, free for a fix round. Each claim is
     re-read live first: a changed holder is left held, and a ticket
     with a live unit keeps its claim with a logbook line, whatever the
@@ -3875,6 +3958,9 @@ def release_reviewed(store, *, claims, live_units, now, out, events=None) -> dic
     released = {}
     for (repo, number), agent in (claims or {}).items():
         ref = f"{repo}#{number}"
+        if _repo_unverified(repo, sync_failed_repos):
+            print(f"{ref}: sync failed, reviewer release skipped, claim kept", file=out)
+            continue
         if (repo, number) in live:
             print(f"{ref}: finished reviewer `{agent}` with a live unit, claim kept", file=out)
             continue
@@ -3912,27 +3998,36 @@ def release_reviewed(store, *, claims, live_units, now, out, events=None) -> dic
     return released
 
 
-def finished_holders(store, *, agent_states, agent_tickets=None) -> dict:
+def finished_holders(store, *, agent_states, agent_tickets=None, sync_failed_repos=None) -> dict:
     """{(repo, number): worker id} for finished managed holders. Pure reads.
 
     The pass captures the pre-takeover worker ids before any reviewer
     takes over, so a reviewer start in the same pass can pass the
     worker id as its author. Scans with `_finished_claims`, resolving
     each holder through `entry_for_claim`; a missing state map reads
-    as nothing finished, so the map is empty.
+    as nothing finished, so the map is empty. Rows in
+    `sync_failed_repos` are refused: the reviewer takeover waits for a
+    later pass.
     """
     return {
         (claim.repo, claim.number): claim.agent
-        for claim in _finished_claims(store, agent_states, agent_tickets)
+        for claim in _finished_claims(
+            store, agent_states, agent_tickets, sync_failed_repos=sync_failed_repos
+        )
     }
 
 
-def _capture_finished_holders(store, *, agent_states, agent_tickets=None, err) -> dict:
+def _capture_finished_holders(
+    store, *, agent_states, agent_tickets=None, err, sync_failed_repos=None
+) -> dict:
     """The pre-takeover worker ids for this pass, never raising.
 
     Both passes read this capture: the launching pass before any
     reviewer takes over, the plan pass to show the verdicts the real
-    pass would print. A missing state map reads as nothing finished.
+    pass would print. Rows in `sync_failed_repos` are refused with one
+    log line per repo, so the reviewer takeover waits for a later pass
+    instead of deciding from unverified rows. A missing state map reads
+    as nothing finished.
     A persistent store failure skips the capture with one log line and
     reads as nothing finished, so the pass continues with every claim
     kept instead of failing the pass.
@@ -3940,10 +4035,18 @@ def _capture_finished_holders(store, *, agent_states, agent_tickets=None, err) -
     if agent_states is None:
         return {}
     try:
-        return finished_holders(store, agent_states=agent_states, agent_tickets=agent_tickets)
+        captured = finished_holders(
+            store,
+            agent_states=agent_states,
+            agent_tickets=agent_tickets,
+            sync_failed_repos=sync_failed_repos,
+        )
     except (board.StoreError, sqlite3.Error) as problem:
         print(f"korapy drive: finished holder capture skipped ({problem})", file=err)
         return {}
+    for repo in _refused_repos_with_rows(store, sync_failed_repos):
+        print(f"korapy drive: finished holder capture refused {repo}: sync failed", file=err)
+    return captured
 
 
 def _finished_outcome(value) -> str | None:
@@ -4186,6 +4289,7 @@ def handle_stuck(
     requested=None,
     agent_tickets=None,
     driven,
+    sync_failed_repos=None,
 ):
     """Restart or give up on stuck managed claims. Returns (restarted, capped).
 
@@ -4217,6 +4321,9 @@ def handle_stuck(
     restarted: the claim is kept for the reviewer takeover. Finished
     rows still enter the sweep, so a withdrawn or held finished row
     with a dead unit releases through the eligibility re-check above.
+    Rows in `sync_failed_repos` never enter the sweep: their repo's
+    sync step failed, so the rows are unverified this pass and one
+    logbook line per repo reports the refusal with every claim kept.
     In hub mode `hub_epoch_of` maps
     (repo, number) to the hub row's fencing epoch (None when the hub
     shows no row); a local epoch the hub superseded skips instead of
@@ -4260,7 +4367,9 @@ def handle_stuck(
     budgets = load_restarts(restarts_path) if restarts_path is not None else {}
     restarted = 0
     capped = False
-    for item in _stuck_rows(store):
+    for repo in _refused_repos_with_rows(store, sync_failed_repos):
+        print(f"{repo}: sync failed, stuck handling refused, claim kept", file=out)
+    for item in _stuck_rows(store, sync_failed_repos=sync_failed_repos):
         try:
             claim = store.claim_of(item.repo, item.number)
         except (board.StoreError, sqlite3.Error) as problem:
@@ -6585,7 +6694,10 @@ def _launching_pass_body(
     tracker answers with a validation rejection is refused, not
     unreachable: its line is reported and the pass continues on store
     data. A claim whose stale row cannot be re-read live fails closed
-    instead. The stuck
+    instead. A repo whose sync step failed keeps unverified rows, and
+    the orphan, reviewed-claim and stuck steps refuse those rows with
+    one line per repo, claims kept, while the other repos still decide.
+    The stuck
     sweep restarts or gives up on managed claims the registry has lost,
     after the fresh claims launch; restarts never spend the day budget.
     The mirror drains whatever the
@@ -6756,6 +6868,7 @@ def _launching_pass_body(
             sync_adopted,
             sync_written,
             sync_audit_errors,
+            sync_failed,
         ) = sync_all(
             store,
             tracker_factory,
@@ -6779,6 +6892,7 @@ def _launching_pass_body(
         + list(sync_audit_errors)
     ):
         print(f"korapy drive: {line}", file=err)
+    failed_repos = frozenset(sync_failed or ())
     try:
         drift_remaining = len(store.drift_flags())
     except (board.StoreError, sqlite3.Error):
@@ -6880,7 +6994,11 @@ def _launching_pass_body(
                     file=err,
                 )
     authors = _capture_finished_holders(
-        store, agent_states=agent_states, agent_tickets=agent_tickets, err=err
+        store,
+        agent_states=agent_states,
+        agent_tickets=agent_tickets,
+        err=err,
+        sync_failed_repos=failed_repos,
     )
     finished = resolve_finished(
         finished_for, authors, agent_states=agent_states, agent_tickets=agent_tickets
@@ -6895,6 +7013,7 @@ def _launching_pass_body(
                 now=now,
                 out=out,
                 events=journal,
+                sync_failed_repos=failed_repos,
             )
         except (board.StoreError, sqlite3.Error) as problem:
             print(f"korapy drive: finished reconciliation skipped ({problem})", file=err)
@@ -6919,6 +7038,7 @@ def _launching_pass_body(
                 agent_states=agent_states,
                 agent_tickets=agent_tickets,
                 finished=finished,
+                sync_failed_repos=failed_repos,
             )
         except (board.StoreError, sqlite3.Error) as problem:
             print(f"korapy drive: orphan recovery skipped ({problem})", file=err)
@@ -7163,6 +7283,7 @@ def _launching_pass_body(
                 requested=eligible_keys,
                 agent_tickets=agent_tickets,
                 driven=driven,
+                sync_failed_repos=failed_repos,
             )
             started += stuck_restarted
         except (board.StoreError, sqlite3.Error) as problem:
