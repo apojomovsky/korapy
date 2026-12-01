@@ -10,17 +10,13 @@
 // of passing for current. A poll never steals focus: while focus sits
 // inside the view the refresh waits for it to leave.
 
+import { PROJECT_MODES, STAGES, STUCK_AFTER_S } from "./words.js";
 import {
-  AGENT_STATUSES,
-  PROJECT_MODES,
-  QUIET_AFTER_S,
-  STAGES,
-  STUCK_AFTER_S,
-} from "./words.js";
-import {
+  agentStatus,
   buildAgentPane,
   findAgent,
   formatSpan,
+  quietBound,
   renderUnknownPane,
   stopPeek,
   ticketRefOf,
@@ -458,29 +454,10 @@ function agentFor(doc, repo, number) {
   );
 }
 
-// The agent status word for a snapshot agent row. The agent pane reuses
-// this one function, so cards and detail never disagree. A needs-you
-// item (lost, failed) outranks the row: the caller checks it first,
-// because the row alone cannot tell quiet from lost.
-function agentStatus(row) {
-  let status = "quiet";
-  if (row && typeof row === "object") {
-    if (row.derived === "failed") {
-      status = "failed";
-    } else if (row.state === "finished") {
-      status = "ended";
-    } else if (row.state === "live") {
-      status =
-        typeof row.idle_s === "number" && row.idle_s > QUIET_AFTER_S ? "quiet" : "running";
-    } else if (row.state === "stale") {
-      status = "quiet";
-    }
-  }
-  if (!Object.hasOwn(AGENT_STATUSES, status)) {
-    return "quiet";
-  }
-  return status;
-}
+// The status word for a snapshot agent row comes from the shared
+// classifier in the agent pane module, so cards, Home and detail
+// never disagree. A needs-you item (lost, failed) outranks the row:
+// the caller checks it first.
 
 function ticketProjects(doc) {
   const names = new Set();
@@ -536,11 +513,10 @@ function blockerStage(rowsByKey, repo, ref) {
   return row ? row.stage : null;
 }
 
-// The "lost" comparison below is defensive: agentStatus never returns
-// it today (a row alone cannot tell quiet from lost), so lost tone
-// currently arrives through the needs-you path; the comparison keeps
-// cards correct if agentStatus ever learns the lost word.
-function cardTone(row, agent, needs) {
+// A stale row reads lost straight from the shared classifier (the
+// section-2 table), so a working ticket whose agent is gone renders
+// the error tone even before its needs-you item arrives.
+function cardTone(row, agent, needs, quietAfterS) {
   if (row.stage === "merged") {
     return "ok";
   }
@@ -550,7 +526,11 @@ function cardTone(row, agent, needs) {
   if (needs.length > 0) {
     return "you";
   }
-  if (agent && (agentStatus(agent) === "lost" || agentStatus(agent) === "failed")) {
+  if (
+    agent &&
+    (agentStatus(agent, quietAfterS) === "lost" ||
+      agentStatus(agent, quietAfterS) === "failed")
+  ) {
     return "err";
   }
   return null;
@@ -560,7 +540,7 @@ function ticketHash(repo, number) {
   return "#/t/" + repo + "/" + String(number);
 }
 
-function cardMeta(doc, rowsByKey, held, row, nowS) {
+function cardMeta(doc, rowsByKey, held, row, nowS, quietAfterS) {
   const meta = textEl("span", "");
   meta.className = "tcard__meta";
   const agent = agentFor(doc, row.repo, row.number);
@@ -576,7 +556,7 @@ function cardMeta(doc, rowsByKey, held, row, nowS) {
     status = "failed";
     words = "failed" + (stageAge(nowS, failed.since) ? " " + stageAge(nowS, failed.since) : "");
   } else if (agent && row.stage === "working") {
-    status = agentStatus(agent);
+    status = agentStatus(agent, quietAfterS);
     const age = stageAge(nowS, agent.started_at) || stageAge(nowS, agent.last_seen);
     words = status + (age ? " " + age : "");
   }
@@ -636,12 +616,15 @@ function cardMeta(doc, rowsByKey, held, row, nowS) {
 }
 
 function ticketCards(doc, rowsByKey, held, holder, rows, nowS, selected) {
+  // One header read per render: every card on the lane shares the
+  // bound the snapshot stamps, like the Home view does.
+  const quietAfterS = quietBound(doc);
   for (const row of rows) {
     const card = document.createElement("a");
     card.className = "tcard";
     card.setAttribute("href", ticketHash(row.repo, row.number));
     const agent = agentFor(doc, row.repo, row.number);
-    const tone = cardTone(row, agent, needsFor(doc, row.repo + "#" + row.number));
+    const tone = cardTone(row, agent, needsFor(doc, row.repo + "#" + row.number), quietAfterS);
     if (tone) {
       card.setAttribute("data-tone", tone);
     }
@@ -654,7 +637,7 @@ function ticketCards(doc, rowsByKey, held, holder, rows, nowS, selected) {
     title.className = "tcard__title";
     card.appendChild(ref);
     card.appendChild(title);
-    card.appendChild(cardMeta(doc, rowsByKey, held, row, nowS));
+    card.appendChild(cardMeta(doc, rowsByKey, held, row, nowS, quietAfterS));
     holder.appendChild(card);
   }
 }
@@ -1403,6 +1386,11 @@ function renderHomeView() {
 function refreshHomeView() {
   const holder = document.getElementById("view");
   const print = fingerprint(state.doc);
+  // An unchanged print skips the rebuild, so ages on a quiet fleet
+  // freeze until the next content change. That is accepted: touching
+  // them in place would rebuild the verdict live region this skip
+  // protects, while the freshness line above keeps ticking every
+  // second. Any real change or view switch re-renders.
   if (print !== null && print === state.homePrint) {
     return;
   }

@@ -5,7 +5,8 @@
 // text. Every age derives from the snapshot's own now, never the browser
 // clock. Data reaches the DOM as text nodes only.
 
-import { STAGES, AGENT_STATUSES } from "./words.js";
+import { STAGES } from "./words.js";
+import { agentStatus, quietBound } from "./agent.js";
 import { isErrorSection } from "../api.js";
 import {
   bandFor,
@@ -16,22 +17,6 @@ import {
   formatResetLine,
   parseEpoch,
 } from "../fmt.js";
-
-// Seconds of silence before a running agent reads quiet. The bound
-// ships in the snapshot header from the registry's own setting; the
-// constant is only the fallback for a header built before it shipped,
-// kept equal to the registry default by the suite.
-export const QUIET_AFTER_S = 600;
-
-// The quiet bound in force: the snapshot header's, else the fallback.
-export function quietBound(doc) {
-  const header = doc && typeof doc === "object" ? doc.fleet_header : null;
-  const bound = header && typeof header === "object" ? header.stale_s : null;
-  if (typeof bound === "number" && Number.isFinite(bound) && bound > 0) {
-    return bound;
-  }
-  return QUIET_AFTER_S;
-}
 
 // Every snapshot section the Home view reads. An {"error"} body in any
 // of them renders a data problem line under the verdict, never a
@@ -81,38 +66,11 @@ function safeHash(href, fallback) {
   return fallback;
 }
 
-// One agent's status word from the registry state, the old derived
-// guess and the silence between outputs. The shown words read through
-// AGENT_STATUSES, the one table of agent words.
 // Presentation order for Running now: running work first, then quiet,
 // then the ones needing the human, failed last. Ended rows never reach
-// the list; they fold into one line.
+// the list; they fold into one line. The status word itself comes from
+// the shared classifier in the agent pane module.
 const STATUS_RANK = { running: 0, quiet: 1, lost: 2, failed: 3 };
-
-export function agentStatus(row, quietAfterS = QUIET_AFTER_S) {
-  let status = "running";
-  if (row && typeof row === "object") {
-    if (row.state === "stale") {
-      status = "lost";
-    } else if (row.state === "finished") {
-      if (row.derived === "failed" || row.derived === "timed-out") {
-        status = "failed";
-      } else {
-        status = "ended";
-      }
-    } else if (
-      typeof row.idle_s === "number" &&
-      Number.isFinite(row.idle_s) &&
-      row.idle_s >= quietAfterS
-    ) {
-      status = "quiet";
-    }
-  }
-  if (!Object.hasOwn(AGENT_STATUSES, status)) {
-    return "running";
-  }
-  return status;
-}
 
 // A needs-you kind in title words, derived from its key: no new word.
 function kindTitle(kind) {

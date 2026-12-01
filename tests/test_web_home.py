@@ -20,6 +20,7 @@ import unittest
 from importlib import resources
 
 from korapy import needsyou, registry, serve, webui
+from tests.test_web_agent_detail import js_body
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 FIXTURE = ROOT / "docs" / "assets" / "dashboard-fixture.json"
@@ -191,7 +192,11 @@ class HomeSourceDiscipline(unittest.TestCase):
     def test_words_come_from_the_word_table(self):
         text = self.text()
         self.assertIn("STAGES", text)
-        self.assertIn("AGENT_STATUSES", text)
+        # Agent words reach Home through the shared classifier, which
+        # itself reads AGENT_STATUSES: one owner, no per-view copies.
+        imports = re.findall(r'import\s*\{([^}]*)\}\s*from\s*"\./agent\.js"', text)
+        self.assertTrue(any("agentStatus" in chunk for chunk in imports))
+        self.assertIsNone(re.search(r"function agentStatus\(", text))
         # Server state reads (row.state/row.derived) are the snapshot's
         # own vocabulary, never shown words; strip them before asserting
         # the retired UI words stay out of the view.
@@ -277,14 +282,38 @@ class HomeSourceDiscipline(unittest.TestCase):
         )
 
     def test_quiet_bound_reads_the_snapshot_header(self):
-        text = self.text()
-        self.assertIn("quietBound", text)
-        self.assertIn("stale_s", text)
-        match = re.search(r"QUIET_AFTER_S = (\d+)", text)
+        agent = resources.files("korapy").joinpath("web/next/agent.js").read_bytes().decode("utf-8")
+        self.assertIn("quietBound", agent)
+        self.assertIn("stale_s", agent)
+        match = re.search(r"QUIET_AFTER_S = (\d+)", agent)
         self.assertIsNotNone(match, "QUIET_AFTER_S")
         assert match is not None
         # The fallback is the registry default, not a second copy of it.
         self.assertEqual(int(match.group(1)), registry.default_config()["stale_s"])
+        home = self.text()
+        # Home reads the bound through the shared helper, so an
+        # operator tuning registry.stale_s moves every view together.
+        self.assertIn("quietBound", home)
+        self.assertIsNone(re.search(r"QUIET_AFTER_S\s*=", home))
+
+    def test_agent_status_has_a_single_shared_owner(self):
+        agent = resources.files("korapy").joinpath("web/next/agent.js").read_bytes().decode("utf-8")
+        shell = resources.files("korapy").joinpath("web/next/app.js").read_bytes().decode("utf-8")
+        home = self.text()
+        # The classifier lives once, in the agent pane module; Home and
+        # the shell import it instead of keying states themselves, so a
+        # new state can never split the views.
+        self.assertIn("export function agentStatus(", agent)
+        for text, name in ((home, "home.js"), (shell, "app.js")):
+            self.assertIsNone(re.search(r"function agentStatus\(", text), name)
+            imports = re.findall(r'import\s*\{([^}]*)\}\s*from\s*"\./agent\.js"', text)
+            self.assertTrue(any("agentStatus" in chunk for chunk in imports), name)
+        # The one classifier maps stale to lost, per the section-2 table.
+        body = js_body(agent, "export function agentStatus(")
+        self.assertIsNotNone(
+            re.search(r'===\s*"stale"\s*\)\s*\{\s*word\s*=\s*"lost"', body),
+            "stale reads lost",
+        )
 
 
 class HomeContract(unittest.TestCase):

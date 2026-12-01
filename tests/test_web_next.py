@@ -375,6 +375,9 @@ class NextSourceDiscipline(unittest.TestCase):
         # The kinds are the server's vocabulary, not a copy of it: a new
         # server kind fails here until the word table learns its meaning.
         self.assertEqual(keys_of("NEEDS_YOU_KINDS"), list(needsyou.KINDS))
+        # The quiet bound is the snapshot header's, read through
+        # quietBound in the agent module: no third copy lives here.
+        self.assertNotIn("QUIET_AFTER_S", text)
 
     def test_retired_words_are_absent_from_words(self):
         text = next_bytes("words.js").decode("utf-8")
@@ -400,6 +403,21 @@ class NextVisualSystem(unittest.TestCase):
         body = match.group(1)
         self.assertIsNotNone(re.search(r"min-width\s*:\s*var\(--tap\)", body))
         self.assertIsNotNone(re.search(r"height\s*:\s*var\(--tap\)", body))
+
+    def test_phone_verdict_pills_and_card_actions_meet_the_tap_target(self):
+        text = next_bytes("components.css").decode("utf-8")
+        at = text.find("@media (max-width: 760px)")
+        self.assertGreater(at, -1)
+        block = self._media_block(text, at)
+        # Bare links carry the verdict pills and the card actions: on
+        # phones they get the full tap height with centered content.
+        for selector in (r"\.verdict__chips a", r"\.card__action"):
+            match = re.search(selector + r"\s*\{([^}]*)\}", block)
+            self.assertIsNotNone(match, "the phone block sizes " + selector)
+            assert match is not None
+            body = match.group(1)
+            self.assertIsNotNone(re.search(r"min-height\s*:\s*var\(--tap\)", body), selector)
+            self.assertIsNotNone(re.search(r"align-items\s*:\s*center", body), selector)
 
     def test_shipped_files_are_byte_identical_to_the_design_copies(self):
         for name in ("tokens.css", "components.css", "theme.js"):
