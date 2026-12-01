@@ -84,20 +84,24 @@ Prompt (`prompts.py`, `prompts/reviewer.md`): the record
 command becomes checklist item one, with the same exact
 command template, before the findings and summary steps. One
 template, one place: the resume message in `drive.py` reuses
-the PROPOSED new `prompts.review_record_command` builder's
-string, never a second copy (`prompts.py` today exposes only
-`render()`, so the builder is new code under the PROPOSED
-convention; AGENTS.md "One fact, one place", and a test pins
-the two identical). The same builder also serves the fix hint in
-`takeoff.py` `_check_review`, whose hand-written
-`--verdict <approve|block>` has drifted from `VERDICTS`
-(`reviewrecord.py`) and `prompts/reviewer.md`; the agreement
-test pins all three spellings, so the hint cannot drift
-again.
+`prompts.review_record_command(repo, number, commit, author)`'s
+string, never a second copy (AGENTS.md "One fact, one place",
+and a test pins the two identical). The builder renders the
+verdict alternation from `reviewrecord.VERDICTS`, so the
+spelling cannot drift again, and it takes no reviewer id: no
+caller knows one at render time. The prompt template carries
+the builder's output with placeholders, the resume message
+carries it with pinned values, and the fix hint in
+`takeoff.py` `_check_review` carries it with
+` --reviewer <reviewer-id>` appended for the coordinator
+shell. Three separate pins keep them honest: template
+against the builder, message against the builder, and hint
+against the builder plus the suffix.
 
-Loop (`drive.py`): PROPOSED pure helper
-`needs_reprompt(finished, reviews, reprompted)` beside
-`_review_missing`, sharing its inputs plus the reprompt mark;
+Loop (`drive.py`): pure helper
+`needs_reprompt(holder, newest, reviews, key, reprompted)`
+beside `_review_missing`, sharing its per-ticket inputs plus
+the reprompt mark set;
 PROPOSED planning step that turns a `review-missing` skip
 with no mark into one resume request carrying the exact
 command (commit pinned to the ticket branch tip read fresh
@@ -114,8 +118,13 @@ the loop launches from), and passes it as a full SHA so
 `reviewcli._commit` takes it verbatim. All three tip reads,
 the plan-time pin, the pre-resume revalidation and the
 post-resume revalidation, go through that same helper;
-`drive.py` reads no remote tip today, so the resume path
-adds no second resolver for the tip fact. When the tip
+within `drive.py` the resume path adds no second resolver
+for the remote-tip fact (`drive.py` read no remote tip
+before this change). `takeoff._check_review` still resolves
+the local HEAD through its own `takeoff._git`
+(`takeoff.py`), not `mergeup.resolve_commit`: pre-existing,
+out of scope here (filed separately as a follow-up cleanup
+issue). When the tip
 cannot be read, or the tip moved between the pin and the
 pre-resume revalidation, no resume is spent, the skip
 stands, and the ticket waits for a fresh review of the new
@@ -166,9 +175,10 @@ children, and `_role_leaves` still sees the same
 `<role>-<gen>` dir with its prompt; `latest_record` scans
 only `reviews/`, so it never sees the mark. The mark leaves
 with the leaf under the existing session gc proofs, and a
-resume preserves it (nothing on the resume path deletes the
-leaf; config is rewritten only on a flagged resume, and the
-mark file itself is never touched), so the post-resume pass
+resume preserves it (a flagless resume only adds the
+message file, so the mark survives; config is rewritten only
+on a flagged resume, and the mark file itself is never
+touched), so the post-resume pass
 still reads "already reprompted" and never spends a second
 resume. The mark is
 written before the resume is requested; a crash between mark
@@ -215,14 +225,17 @@ resume all stay behind the current seams.
 
 ## 6. Test plan (fakes at the existing seams)
 
-Pure core first: `needs_reprompt` over plain data (finished
-entry, review map, mark set) covering reviewer-ok with no
-record and no mark (true), mark present (false), non-`ok`
+Pure core first: `needs_reprompt(holder, newest, reviews,
+key, reprompted)` over plain data covering reviewer-ok with
+no record and no mark (true), mark present (false), non-`ok`
 outcome (false, never a protocol failure), record present
-(false), worker role (false). Agreement test: the resume
-message's command string, the prompt template's, and the
-`_check_review` fix hint all equal the one builder's output
-for `VERDICTS`, so the three cannot drift.
+(false), worker role (false). Agreement tests: the prompt
+template carries the builder's output rendered with
+placeholders, the resume message carries it rendered with
+pinned values, and the `_check_review` fix hint carries it
+with ` --reviewer <reviewer-id>` appended; the builder's
+verdict alternation follows `reviewrecord.VERDICTS`, so no
+spelling can drift.
 
 Drive plan tests with a fake `launch.resume` at the existing
 seam: missing-record pass requests exactly one resume with
@@ -264,7 +277,9 @@ honest.
 One to implement this design (prompt reorder, mark,
 `needs_reprompt`, plan wiring, tests); one for the sandbox
 `ruff` spawn failure seen in the same run, against the
-runtime, not the loop.
+runtime, not the loop; one to route the takeoff review HEAD
+check through `mergeup.resolve_commit` or record why not
+(filed separately as a follow-up cleanup issue).
 
 ## 8. Provenance: only a drive-started reviewer session counts
 
