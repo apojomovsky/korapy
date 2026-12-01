@@ -185,6 +185,27 @@ class ReleaseOrphansTest(unittest.TestCase):
         assert held is not None
         self.assertEqual(held.agent, AGENT)
 
+    def test_the_release_event_carries_the_orphan_cause(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        made = claimed(store, "app", 7)
+        events: list = []
+        out = io.StringIO()
+        released = drive.release_orphans(store, now=NOW, out=out, events=events, **orphan_kwargs())
+        self.assertEqual(released, 1)
+        self.assertEqual(
+            events,
+            [
+                {
+                    "event": "release",
+                    "at": NOW,
+                    "ticket": "app#7",
+                    "agent": made.agent,
+                    "cause": "orphan",
+                }
+            ],
+        )
+
     def test_release_keeps_the_epoch_for_the_next_claim(self):
         store = stored(self.db, [("app", 7, "open")])
         self.addCleanup(store.close)

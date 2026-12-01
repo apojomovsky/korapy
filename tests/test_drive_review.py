@@ -481,6 +481,40 @@ class ReviewPassTest(unittest.TestCase):
         self.assertEqual(found.agent, agent)
         self.assertEqual(found.epoch, made.epoch + 1)
 
+    def test_the_takeover_release_event_carries_the_takeover_cause(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        made = claimed(store, "app", 7)
+        fake = FakeTracker([reading(repo="app", number=7, updated_at=1900.0)])
+        launcher = FakeLauncher()
+        journal_path = os.path.join(self.tmp.name, "journal.jsonl")
+        code, _, _ = self.run_review(
+            store,
+            [("blue", [("app", 7, "review")])],
+            fake,
+            launcher,
+            agent_states={WORKER: (FINISHED, NOW - 10.0)},
+            journal_path=journal_path,
+            now=NOW,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(len(launcher.calls), 1)
+        with open(journal_path, encoding="utf-8") as handle:
+            entries = [json.loads(line) for line in handle.read().splitlines() if line.strip()]
+        releases = [entry for entry in entries if entry.get("event") == "release"]
+        self.assertEqual(
+            releases,
+            [
+                {
+                    "event": "release",
+                    "at": NOW,
+                    "ticket": "app#7",
+                    "agent": made.agent,
+                    "cause": "takeover",
+                }
+            ],
+        )
+
     def test_a_reviewer_takes_over_a_finished_drive_id_claim(self):
         store = stored(self.db, [("app", 7, "open")])
         self.addCleanup(store.close)
