@@ -880,6 +880,57 @@ class PaginationTest(unittest.TestCase):
         )
         self.assertEqual([item.number for item in self.adapter.items("acme/app")], [1, 2, 3])
 
+    def test_items_single_page_costs_no_second_walk(self):
+        self.pages("acme/app", [item_payload(1)])
+        self.assertEqual([item.number for item in self.adapter.items("acme/app")], [1])
+        self.assertEqual(
+            self.gh.paths(),
+            ["repos/acme/app/issues?state=all&sort=updated&direction=asc&per_page=2"],
+        )
+
+    def test_items_multipage_walk_unions_a_second_walk(self):
+        self.pages(
+            "acme/app",
+            [item_payload(1), item_payload(2)],
+            [item_payload(3, updated_at=ISO1)],
+        )
+        self.assertEqual([item.number for item in self.adapter.items("acme/app")], [1, 2, 3])
+        base = "repos/acme/app/issues?state=all&sort=updated&direction=asc&per_page=2"
+        self.assertEqual(self.gh.paths(), [base, f"{base}&page=2", base, f"{base}&page=2"])
+
+    def test_items_multipage_walk_heals_an_item_skipped_by_a_mid_walk_shift(self):
+        # Like the feed: an item updated mid-listing jumps to the tail
+        # and shifts the later offsets by one, so the first walk misses
+        # one item the resync would then wrongly mark absent. The
+        # re-walk runs on the settled order and delivers it.
+        t_new = "2026-10-28T14:00:00Z"
+        first = [
+            [item_payload(1), item_payload(2)],
+            [item_payload(4, updated_at=ISO1), item_payload(1, updated_at=t_new)],
+            [],
+        ]
+        second = [
+            [item_payload(2), item_payload(3)],
+            [item_payload(4, updated_at=ISO1), item_payload(1, updated_at=t_new)],
+            [],
+        ]
+        script = first + second
+        calls = []
+
+        def run(args):
+            calls.append(list(args))
+            return json.dumps(script.pop(0))
+
+        self.assertEqual(
+            [item.number for item in ghtracker.GithubTracker(run).items("acme/app")],
+            [2, 3, 4, 1],
+        )
+        base = "repos/acme/app/issues?state=all&sort=updated&direction=asc&per_page=2"
+        self.assertEqual(
+            [call[1] for call in calls],
+            [base, f"{base}&page=2", f"{base}&page=3"] * 2,
+        )
+
     def test_feed_marks_pull_request_entries_as_pr(self):
         pr = item_payload(9)
         pr["pull_request"] = {"url": "https://example.com/pulls/9"}

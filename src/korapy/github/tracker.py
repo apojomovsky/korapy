@@ -467,9 +467,19 @@ class GithubTracker:
         return found, iface.format_cursor(newest)
 
     def items(self, repo: str):
-        """Every item, oldest first, for a full resync."""
-        for entry in self._feed(repo, None):
-            yield self._parse(repo, entry)
+        """Every item, oldest first, for a full resync.
+
+        A listing that needs more than one page walks once more from
+        the start and unions both walks newest-wins, like the feed: an
+        item updated mid-walk jumps to the tail and shifts the later
+        offsets by one, so the first walk skips one item the resync
+        would then wrongly mark absent. A single-page listing costs no
+        second walk.
+        """
+        found, multi_page = self._walk(repo, None)
+        if multi_page:
+            found = _union_newest(found, self._walk(repo, None)[0])
+        yield from found
 
     def pulls_index(
         self, repo: str, max_calls: int, *, merged_since: float | None = None

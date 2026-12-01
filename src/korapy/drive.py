@@ -2993,7 +2993,7 @@ def production_operators(registered, git, *, resolved=None):
     return mapping, None
 
 
-def sync_all(store, tracker_factory, *, operators, now, pulls_max_calls=None):
+def sync_all(store, tracker_factory, *, operators, now, pulls_max_calls=None, audit_per_pass=None):
     """Sync every repo with cached rows, each through its own tracker.
 
     ``tracker_factory`` maps a tracker repo to its tracker (labels or
@@ -3007,18 +3007,23 @@ def sync_all(store, tracker_factory, *, operators, now, pulls_max_calls=None):
     for the Status step resolve once per repo through each
     reader's ``pulls_index`` seam, capped by ``pulls_max_calls`` (None
     reads the ``drive.pulls_max_calls`` host setting, the same budget
-    the gate's linked-pull map spends). Returns
+    the gate's linked-pull map spends); ``audit_per_pass`` caps the
+    rolling audit's re-reads per repo (None reads the
+    ``sync.audit_per_pass`` host setting, 0 or less disables the
+    audit). Returns
     (seen, errors, store_errors, refused, adopt_errors, status_errors,
-    adopted, written, audit_errors): the rows applied, one line per
-    tracker/outage failure, one line per corrupt stored row, one line
-    per refused read (a validation rejection the tracker answered,
-    toward exit 1, never 3), one line per failed board add and one per
-    failed Status write (both retried next pass, never counted toward
-    an exit), the ``repo#N`` names the adopt step added, the ``repo#N``
-    names the Status step set, and the rolling audit's failure lines
-    (tracker, store and refused kinds alike, printed but never counted
-    toward an exit, like adopt and status errors). A failed repo keeps
-    its rows and its cursor (that
+    adopted, written, audit_errors): the rows the feed and board steps
+    applied (audit re-reads never count, so an idle pass over a seeded
+    store still reads as nothing synced), one line per tracker/outage
+    failure, one line per corrupt stored row, one line per refused read
+    (a validation rejection the tracker answered, toward exit 1, never
+    3), one line per failed board add and one per failed Status write
+    (both retried next pass, never counted toward an exit), the
+    ``repo#N`` names the adopt step added, the ``repo#N`` names the
+    Status step set, and the rolling audit's failure lines (tracker,
+    store and refused kinds alike, printed but never counted toward an
+    exit, like adopt and status errors). A failed repo keeps its rows
+    and its cursor (that
     is `sync_repo`'s contract) and the pass moves on to the next repo;
     a repo the factory does not know is an error line, never a silent
     skip. With no factory there is nothing to sync from: no rows move
@@ -3048,6 +3053,8 @@ def sync_all(store, tracker_factory, *, operators, now, pulls_max_calls=None):
         repos = store.repos()
     except (board.StoreError, sqlite3.Error) as err:
         return 0, [], [f"store repo listing unreadable: {err}"], [], [], [], (), (), ()
+    if audit_per_pass is None:
+        audit_per_pass = sync.rolling_audit_limit()
     for repo in sorted(repos):
         try:
             tracker = tracker_factory(repo)
@@ -3079,9 +3086,8 @@ def sync_all(store, tracker_factory, *, operators, now, pulls_max_calls=None):
                 repo,
                 operators=ops,
                 now=now,
-                limit=sync.AUDIT_PER_PASS,
+                limit=audit_per_pass,
             )
-            seen += rolling.items_seen
             audit_errors.extend(rolling.errors)
             audit_errors.extend(rolling.refused)
             audit_errors.extend(rolling.store_errors)

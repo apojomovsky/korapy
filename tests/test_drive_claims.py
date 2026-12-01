@@ -1324,7 +1324,11 @@ class AgentHostTest(unittest.TestCase):
         def fake_load(*args, **kwargs):
             root = kwargs.get("root", args[0] if args else None)
             if root is None:
-                return {"drive.agent_host": agent_host, "drive.fix_round_threshold": "normal"}
+                return {
+                    "drive.agent_host": agent_host,
+                    "drive.fix_round_threshold": "normal",
+                    "sync.audit_per_pass": 5,
+                }
             return real_load(*args, **kwargs)
 
         store = stored(self.db, [("app", 7, "open")])

@@ -5,7 +5,8 @@ import sqlite3
 import tempfile
 import unittest
 from typing import Any
-from korapy import board, drive, eligibility, policies, sync, tracker
+from unittest import mock
+from korapy import board, drive, eligibility, policies, settings, sync, tracker
 from tests.test_tracker import FakeTracker, reading
 
 
@@ -547,6 +548,22 @@ class ResyncAdoptionTest(StoreCase):
     def test_the_pulls_budget_default_agrees_with_the_loop(self):
         self.assertEqual(sync.DEFAULT_PULLS_MAX_CALLS, drive.DEFAULT_PULLS_MAX_CALLS)
 
+    def test_the_audit_default_is_the_registered_setting(self):
+        settings._load_providers()
+        self.assertEqual(settings.REGISTRY["sync.audit_per_pass"].default, sync.AUDIT_PER_PASS)
+
+    def test_the_audit_limit_resolves_the_host_setting(self):
+        self.assertEqual(sync.rolling_audit_limit(), sync.AUDIT_PER_PASS)
+        with mock.patch.dict(os.environ, {"KORAPY_SYNC_AUDIT_PER_PASS": "2"}):
+            self.assertEqual(sync.rolling_audit_limit(), 2)
+        with mock.patch.dict(os.environ, {"KORAPY_SYNC_AUDIT_PER_PASS": "0"}):
+            self.assertEqual(sync.rolling_audit_limit(), 0)
+
+    def test_a_broken_audit_setting_is_a_configuration_error(self):
+        with mock.patch.dict(os.environ, {"KORAPY_SYNC_AUDIT_PER_PASS": "many"}):
+            with self.assertRaises(settings.SettingsError):
+                sync.rolling_audit_limit()
+
 
 class UnreadableListingStore:
     """A store whose repo listing and rows cannot be read."""
@@ -606,8 +623,9 @@ class SyncAllTest(StoreCase):
             operators=["alice"],
             now=T0,
         )
-        # Each row is applied twice: once by the feed, once by the
-        # rolling audit of the least-recently-verified rows.
+        # Each row is applied once by the feed; the rolling audit of
+        # the least-recently-verified rows re-reads them without
+        # counting, so only feed and board applications drive the exit.
         self.assertEqual(
             (
                 seen,
@@ -620,7 +638,7 @@ class SyncAllTest(StoreCase):
                 written,
                 audit_errors,
             ),
-            (4, [], [], [], [], [], (), (), ()),
+            (2, [], [], [], [], [], (), (), ()),
         )
         self.assertEqual(self.store.get_cursor(REPO, sync.CURSOR_NAME), tracker.format_cursor(T0))
         self.assertEqual(
@@ -652,10 +670,11 @@ class SyncAllTest(StoreCase):
             operators=["alice"],
             now=T0,
         )
-        # The healthy repo's row is applied twice (feed plus rolling
-        # audit); the corrupt repo's feed already failed, so its audit
-        # is skipped and its one store line stands alone.
-        self.assertEqual(seen, 2)
+        # The healthy repo's row is applied once by the feed (the
+        # rolling audit re-reads without counting); the corrupt repo's
+        # feed already failed, so its audit is skipped and its one
+        # store line stands alone.
+        self.assertEqual(seen, 1)
         self.assertEqual(errors, [])
         self.assertEqual(refused, [])
         self.assertEqual(adopt_errors, [])
@@ -729,7 +748,8 @@ class SyncAllTest(StoreCase):
     def test_pass_audits_the_rows_the_feed_skipped(self):
         # The offset-paged feed can skip an item for good; the rolling
         # audit re-reads the least-recently-verified rows each pass, so
-        # a skipped close still heals without a manual --audit run.
+        # a skipped close still heals without a manual --audit run. The
+        # healing re-read does not count as synced.
         self.stored(1, tracker_updated_at=T0 - 100)
 
         class SkippingFeedTracker(FakeTracker):
@@ -746,7 +766,7 @@ class SyncAllTest(StoreCase):
         )
         row, _ = self.store.item(REPO, 1, now=T0)
         self.assertEqual(row.state, "closed")
-        self.assertEqual(seen, 1)
+        self.assertEqual(seen, 0)
         self.assertEqual(errors, [])
         self.assertEqual(audit_errors, ())
         self.assertIn(("item", REPO, 1), fake.calls)
@@ -766,6 +786,37 @@ class SyncAllTest(StoreCase):
         drive.sync_all(self.store, lambda repo: fake, operators=["alice"], now=T0)
         reread = [call for call in fake.calls if call[0] == "item"]
         self.assertEqual(len(reread), sync.AUDIT_PER_PASS)
+
+    def test_pass_audit_honours_a_custom_cap(self):
+        for number in range(1, 8):
+            self.stored(number, tracker_updated_at=T0 - 100)
+
+        class SkippingFeedTracker(FakeTracker):
+            def changes(self, repo, cursor):
+                self.calls.append(("changes", repo, cursor))
+                return [], cursor
+
+        fake = SkippingFeedTracker(
+            [reading(number=number, updated_at=T0) for number in range(1, 8)]
+        )
+        drive.sync_all(self.store, lambda repo: fake, operators=["alice"], now=T0, audit_per_pass=2)
+        reread = [call for call in fake.calls if call[0] == "item"]
+        self.assertEqual(len(reread), 2)
+
+    def test_pass_audit_can_be_disabled(self):
+        self.stored(1, tracker_updated_at=T0 - 100)
+
+        class SkippingFeedTracker(FakeTracker):
+            def changes(self, repo, cursor):
+                self.calls.append(("changes", repo, cursor))
+                return [], cursor
+
+        fake = SkippingFeedTracker([reading(number=1, updated_at=T0)])
+        seen, errors, store_errors, refused, _, _, _, _, audit_errors = drive.sync_all(
+            self.store, lambda repo: fake, operators=["alice"], now=T0, audit_per_pass=0
+        )
+        self.assertEqual((seen, errors, store_errors, refused, audit_errors), (0, [], [], [], ()))
+        self.assertFalse([call for call in fake.calls if call[0] == "item"])
 
     def test_pass_skips_audit_when_the_feed_failed(self):
         self.stored(1, tracker_updated_at=T0 - 100)
@@ -874,7 +925,9 @@ class SyncAllTest(StoreCase):
             operators=["alice"],
             now=T0,
         )
-        self.assertEqual(seen, 1)
+        # The rolling audit re-reads the stored row but never counts
+        # it, so the refused board step reads as nothing synced.
+        self.assertEqual(seen, 0)
         self.assertEqual(errors, [])
         self.assertEqual(len(refused), 1)
         self.assertIn("tracker rejected", refused[0])
