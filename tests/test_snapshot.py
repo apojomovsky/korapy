@@ -188,6 +188,7 @@ def doc_of(**overrides):
         "settings": config(),
         "usage_fn": usage,
         "resources_view": resources_view,
+        "tickets_view": [],
     }
     params.update(overrides)
     return snapshot.build(**params)
@@ -204,7 +205,7 @@ class FullDocument(unittest.TestCase):
         self.assertEqual(
             doc,
             {
-                "schema_version": 5,
+                "schema_version": 6,
                 "fleet_header": {
                     "host": HOST,
                     "now": T0,
@@ -305,6 +306,7 @@ class FullDocument(unittest.TestCase):
                     ]
                 },
                 "drive": {"error": "drive section not collected"},
+                "tickets": [],
                 "attention": {
                     "state": "unknown",
                     "needs_decision": "unknown",
@@ -320,6 +322,11 @@ class FullDocument(unittest.TestCase):
                     "waits": "unknown",
                     "next_pass_in_s": "unknown",
                     "starts_remaining": "unknown",
+                },
+                "github": {
+                    "buckets": {"rest": None, "graphql": None},
+                    "read_at": None,
+                    "pacing": {"cooldown_remaining_s": 0.0, "limited": False},
                 },
                 "holds": {
                     "loop": {
@@ -391,8 +398,10 @@ class FullDocument(unittest.TestCase):
                 "resources",
                 "disk",
                 "drive",
+                "tickets",
                 "attention",
                 "plan",
+                "github",
                 "holds",
             ],
         )
@@ -449,7 +458,7 @@ class FullDocument(unittest.TestCase):
             resources_view=made,
             drive_view={"last_exit": 0},
         )
-        self.assertEqual(doc["schema_version"], 5)
+        self.assertEqual(doc["schema_version"], 6)
         self.assertEqual(
             doc["resources"]["pressure"],
             {
@@ -1397,12 +1406,14 @@ class CliExits(unittest.TestCase):
                 "resources",
                 "disk",
                 "drive",
+                "tickets",
                 "attention",
                 "plan",
+                "github",
                 "holds",
             ],
         )
-        self.assertEqual(doc["schema_version"], 5)
+        self.assertEqual(doc["schema_version"], 6)
         self.assertEqual(len(doc["agents"]), 1)
         self.assertEqual(doc["drive"], {"last_exit": 0})
         self.assertEqual(doc["resources"]["schema_version"], 1)
