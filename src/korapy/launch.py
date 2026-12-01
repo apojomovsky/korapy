@@ -543,6 +543,41 @@ def unproven(tgt, number, *, list_fn):
     return seen
 
 
+def _logged_units(tgt, number):
+    """Every unit the ticket's session logs prove this ticket started.
+
+    The proof-of-ownership set: the holder gate fires only on live
+    holders outside it, so resuming the session a still-running unit
+    of our own runs never trips on itself.
+    """
+    logged = set()
+    for session in _leaves(tgt, number):
+        logged.update(units.started_units(session.path))
+    return logged
+
+
+def _foreign_holder(tgt, number, workdir, *, run):
+    """The live unit holding `workdir` that this ticket did not start, else None.
+
+    The holder comes from the one worktree-ownership resolver
+    (`units.live_holder`), which sees every launcher's units, not
+    only the registry. A holder the ticket's own logs prove ours
+    reads as ours: admission already refuses a live unit of our own,
+    so the gate stays silent for it and the start proceeds.
+    """
+    holder = units.live_holder(os.path.realpath(workdir), run=run)
+    if holder is None or holder in _logged_units(tgt, number):
+        return None
+    return holder
+
+
+def _held_refusal(tgt, number, holder, workdir):
+    """The UnitExists (exit 2) refusal for a worktree a live unit holds."""
+    return units.UnitExists(
+        f"#{number} of {tgt.repo} worktree {workdir} is held by live unit {holder}"
+    )
+
+
 def _env(adapter, session, unit, extra=None):
     env = dict(adapter.env(session))
     env[AGENT_ID_VAR] = unit
@@ -995,6 +1030,9 @@ def launch(
             controllers_read=controllers_read,
             idle=idle,
         )
+        held_by = _foreign_holder(tgt, number, workdir, run=run)
+        if held_by is not None:
+            raise _held_refusal(tgt, number, held_by, workdir)
         prompt = prompts.with_heartbeat(prompt)
         leaves = _leaves(tgt, number)
         try:
@@ -1359,6 +1397,9 @@ def resume(
             controllers_read=controllers_read,
             idle=idle,
         )
+        held_by = _foreign_holder(tgt, number, workdir, run=run)
+        if held_by is not None:
+            raise _held_refusal(tgt, number, held_by, workdir)
         # A concurrent launch of this ticket may have added a newer
         # generation between the pre-lock read and this lock: resolve
         # the newest session again here, so the mode started is the

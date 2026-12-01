@@ -203,6 +203,174 @@ class ListTest(unittest.TestCase):
         self.assertEqual(units.live_tickets(PREFIX, []), set())
 
 
+class HolderTest(unittest.TestCase):
+    def test_holder_of_returns_the_live_unit_on_the_worktree(self):
+        rows = [
+            ("other-launcher-lib-5", "active", "/ops/clones/lib/.worktrees/5-add-the-thing"),
+            ("korapy-agent-lib-6", "active", "/ops/clones/lib/.worktrees/6-other"),
+        ]
+        self.assertEqual(
+            units.holder_of("/ops/clones/lib/.worktrees/5-add-the-thing", rows),
+            "other-launcher-lib-5",
+        )
+
+    def test_holder_of_ignores_inactive_units(self):
+        rows = [
+            ("other-launcher-lib-5", "inactive", "/w/5-x"),
+            ("dead-launcher-lib-5", "failed", "/w/5-x"),
+        ]
+        self.assertIsNone(units.holder_of("/w/5-x", rows))
+
+    def test_holder_of_ignores_other_worktrees_and_missing_dirs(self):
+        rows = [
+            ("u1", "active", "/w/6-y"),
+            ("u2", "active", None),
+            ("u3", "active", ""),
+        ]
+        self.assertIsNone(units.holder_of("/w/5-x", rows))
+
+    def test_holder_of_compares_normalized_paths(self):
+        rows = [("u1", "active", "/w/5-x/")]
+        self.assertEqual(units.holder_of("/w/5-x", rows), "u1")
+
+    def test_holder_of_returns_none_when_nothing_holds_it(self):
+        self.assertIsNone(units.holder_of("/w/5-x", []))
+
+    def test_holder_of_names_the_first_live_unit_when_two_hold_one_worktree(self):
+        rows = [
+            ("first-u", "active", "/w/5-x"),
+            ("second-u", "active", "/w/5-x"),
+        ]
+        self.assertEqual(units.holder_of("/w/5-x", rows), "first-u")
+
+    def test_list_all_lists_every_unit_without_a_prefix_filter(self):
+        fake = FakeRun(
+            done(
+                [],
+                stdout=(
+                    "other-launcher-lib-5.service loaded active running foreign\n"
+                    "korapy-agent-lib-5.service loaded inactive dead ours\n"
+                ),
+            )
+        )
+        self.assertEqual(
+            units.list_all(run=fake),
+            [
+                ("other-launcher-lib-5", "active", "running"),
+                ("korapy-agent-lib-5", "inactive", "dead"),
+            ],
+        )
+        self.assertEqual(
+            fake.calls,
+            [
+                [
+                    "systemctl",
+                    "--user",
+                    "list-units",
+                    "--all",
+                    "--no-legend",
+                    "--no-pager",
+                    "--plain",
+                ]
+            ],
+        )
+
+    def test_list_all_failures_are_unreachable(self):
+        for fake in (
+            FakeRun(error=OSError("no bus")),
+            FakeRun(done([], returncode=1, stderr="Failed to connect to bus")),
+            FakeRun(done([], stdout="garbage\n")),
+        ):
+            with self.subTest(fake=fake), self.assertRaises(units.Unreachable):
+                units.list_all(run=fake)
+
+    def test_unit_workdirs_reads_one_batched_show(self):
+        stdout = (
+            "Id=other-launcher-lib-5.service\n"
+            "ActiveState=active\n"
+            "WorkingDirectory=/w/5-x\n"
+            "\n"
+            "Id=korapy-agent-lib-6.service\n"
+            "ActiveState=active\n"
+            "WorkingDirectory=\n"
+        )
+        fake = FakeRun(done([], stdout=stdout))
+        self.assertEqual(
+            units.unit_workdirs(["other-launcher-lib-5", "korapy-agent-lib-6"], run=fake),
+            {"other-launcher-lib-5": "/w/5-x"},
+        )
+        self.assertEqual(
+            fake.calls,
+            [
+                [
+                    "systemctl",
+                    "--user",
+                    "show",
+                    "--property=Id,ActiveState,WorkingDirectory",
+                    "other-launcher-lib-5",
+                    "korapy-agent-lib-6",
+                ]
+            ],
+        )
+
+    def test_unit_workdirs_with_no_names_makes_no_call(self):
+        fake = FakeRun(done([], stdout=""))
+        self.assertEqual(units.unit_workdirs([], run=fake), {})
+        self.assertEqual(fake.calls, [])
+
+    def test_unit_workdirs_failure_is_unreachable(self):
+        with self.assertRaises(units.Unreachable):
+            units.unit_workdirs(["u1"], run=FakeRun(error=OSError("no bus")))
+
+    def test_live_holder_returns_the_live_holder(self):
+        listing = (
+            "other-launcher-lib-5.service loaded active running foreign\n"
+            "korapy-agent-lib-5.service loaded inactive dead ours\n"
+        )
+        show = "Id=other-launcher-lib-5.service\nActiveState=active\nWorkingDirectory=/w/5-x\n"
+
+        def run(argv, timeout=None):
+            if argv[2] == "list-units":
+                return done(argv, stdout=listing)
+            self.assertEqual(argv[2], "show")
+            return done(argv, stdout=show)
+
+        self.assertEqual(units.live_holder("/w/5-x", run=run), "other-launcher-lib-5")
+
+    def test_live_holder_matches_through_a_symlinked_dir(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-holder-") as tmp:
+            real = os.path.join(tmp, "real", "5-x")
+            os.makedirs(real)
+            link = os.path.join(tmp, "link")
+            os.symlink(os.path.join(tmp, "real"), link)
+            logical = os.path.join(link, "5-x")
+            listing = "other-launcher-lib-5.service loaded active running foreign\n"
+            show = (
+                f"Id=other-launcher-lib-5.service\nActiveState=active\nWorkingDirectory={logical}\n"
+            )
+
+            def run(argv, timeout=None):
+                if argv[2] == "list-units":
+                    return done(argv, stdout=listing)
+                return done(argv, stdout=show)
+
+            self.assertEqual(units.live_holder(real, run=run), "other-launcher-lib-5")
+
+    def test_live_holder_is_none_when_nothing_live_holds_it(self):
+        listing = "korapy-agent-lib-5.service loaded inactive dead ours\n"
+
+        def run(argv, timeout=None):
+            if argv[2] == "list-units":
+                return done(argv, stdout=listing)
+            raise AssertionError(f"no live units: show must not run, got {argv}")
+
+        self.assertIsNone(units.live_holder("/w/5-x", run=run))
+
+    def test_live_holder_unreachable_propagates(self):
+        with self.assertRaises(units.Unreachable):
+            units.live_holder("/w/5-x", run=FakeRun(error=OSError("no bus")))
+
+
 class SpawnLockTest(Dirs):
     def test_lock_is_held_inside_and_released_after(self):
         with mock.patch.dict(os.environ, {"KORAPY_STATE": self.session("state")}):
@@ -896,6 +1064,8 @@ class SealTest(unittest.TestCase):
             found,
             {
                 ("units.py", "systemctl", "list_units"),
+                ("units.py", "systemctl", "list_all"),
+                ("units.py", "systemctl", "unit_workdirs"),
                 ("units.py", "systemctl", STOP_NAME),
                 ("units.py", "systemctl", "slice_set_property_argv"),
                 ("units.py", "systemctl", "slice_start_argv"),
