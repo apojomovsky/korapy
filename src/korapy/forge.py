@@ -181,6 +181,15 @@ class Forge(Protocol):
         something unusable."""
         ...
 
+    def default_branch_green(self, repo: str) -> bool:
+        """Whether ``repo``'s default branch is green. Raises ``ForgeError``
+        when the forge is unreachable or answers something unusable.
+
+        True reads as passing checks on the default branch head; False
+        reads as failing or still running, so callers fail closed on
+        anything but green. Only the adapters know provider shapes."""
+        ...
+
     def merge(self, repo: str, number: int, *, head_sha: str, method: str) -> str:
         """Merge PR ``number`` and return the merge commit SHA.
 

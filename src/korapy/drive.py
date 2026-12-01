@@ -636,6 +636,57 @@ def blocked_refusal(row, states=None) -> str | None:
     return None
 
 
+def branch_green_map(repos, forge, cache=None) -> dict:
+    """`{repo: True | False | None}` for the default-branch gate. Cached.
+
+    One `default_branch_green` read per repository; hits in `cache`
+    (a `{repo: True | False | None}` the pass threads through) cost
+    no call. True reads as green, False as red, None as unreadable
+    (the forge raised): callers fail closed for fresh starts and
+    merges on anything but True, and open for resumes. Never raises.
+    With `forge` None no reads happen and the result is empty; both
+    passes only call this when a forge is present, so an empty result
+    here never reaches the gate (the gate's disabled state is
+    `branch_green=None`, never `{}`).
+    """
+    if cache is None:
+        cache = {}
+    result = {}
+    for repo in sorted(set(repos)):
+        if repo in cache:
+            result[repo] = cache[repo]
+            continue
+        if forge is None:
+            continue
+        try:
+            green = forge.default_branch_green(repo)
+        except Exception:
+            green = None
+        cache[repo] = green
+        result[repo] = green
+    return result
+
+
+def branch_green_refusal(repo, number, branch_green) -> str | None:
+    """The default-branch skip reason for a fresh start, else None. Pure.
+
+    `branch_green` maps repos to True (green), False (red) or None
+    (unreadable); None as a whole disables the check. A fresh start
+    proceeds only on True: red pauses it, and an unreadable status
+    fails closed for it too, naming the cause in the `--plan` reason.
+    Resumes never reach this check.
+    """
+    if branch_green is None:
+        return None
+    green = branch_green.get(repo, None)
+    if green is True:
+        return None
+    ref = f"{repo}#{number}"
+    if green is False:
+        return f"{ref}: default branch is red, fresh start refused"
+    return f"{ref}: default branch status unreadable, fresh start refused"
+
+
 def gate(
     candidate,
     *,
@@ -657,6 +708,7 @@ def gate(
     area_hold_until_merged=True,
     area_fail_open=False,
     blocked_states=None,
+    branch_green=None,
 ) -> Gated:
     """The section 3 gate order for one candidate, cheapest first. Pure.
 
@@ -729,7 +781,13 @@ def gate(
     pulls (None) refuse every kind instead, failing closed like the
     hold labels, so a hold label sitting only on a linked pull is
     never missed; the first read error rides the row and names the
-    cause in the skip.
+    cause in the skip. Directly after it the default-branch gate
+    refuses fresh `start` and `research` rounds when the repo's
+    default branch is not green (`branch_green`, `{repo: True | False
+    | None}` once per pass, cached; None as a whole disables the
+    check): red and unreadable both refuse the fresh start with code
+    `branch-green`, while claimed resume, fix and review rounds bypass
+    it, so in-flight work can land the fix.
     """
     if candidate.request is None:
         row = candidate.row
@@ -885,6 +943,11 @@ def gate(
                 "row",
                 f"{ref}: board shows in review at last sync, not a fresh start, skipped",
             )
+
+    if kind in ("start", "research"):
+        refusal = branch_green_refusal(row.repo, row.number, branch_green)
+        if refusal is not None:
+            return _skip(candidate, kind, "branch-green", refusal)
 
     if kind == "start" and area_prefix:
         refusal = area_refusal(
@@ -2491,6 +2554,7 @@ def _gate_all(
     driven,
     area_configs=None,
     ready_labels=None,
+    branch_green=None,
 ):
     """Eligibility plus the section 3 gate order over every candidate.
 
@@ -2809,6 +2873,7 @@ def _gate_all(
             area_hold_until_merged=area_hold_until_merged,
             area_fail_open=area_fail_open,
             blocked_states=blocked_states,
+            branch_green=branch_green,
         )
         if suffix:
             verdict = replace(verdict, reason=verdict.reason + suffix)
@@ -2849,6 +2914,9 @@ def _pass(
     repo_map=None,
     review_reader=None,
     driven,
+    branch_green=None,
+    forge=None,
+    branch_green_cache=None,
 ) -> int:
     """One read-only pass: join eligibility to store rows, gate, print.
 
@@ -2931,6 +2999,8 @@ def _pass(
     except (board.StoreError, sqlite3.Error) as problem:
         print(f"korapy drive: cannot read Status records: {problem}", file=err)
         return USAGE
+    if branch_green is None and forge is not None:
+        branch_green = branch_green_map(union, forge, cache=branch_green_cache)
     gated_rows, problems, _, pulls_calls, pulls_limited, _, _ = _gate_all(
         items,
         registered,
@@ -2951,6 +3021,7 @@ def _pass(
         reviews=reviews,
         review_by_key=review_by_key,
         driven=driven,
+        branch_green=branch_green,
     )
     log_missing_reviews(out, finished, reviews, _released_rows(items, released), driven=driven)
     table = [
@@ -6145,6 +6216,9 @@ def _launching_pass(
     comments_for=None,
     record_event=None,
     clock=None,
+    branch_green=None,
+    forge=None,
+    branch_green_cache=None,
 ) -> int:
     """One claiming pass: sync, release, gate, claim, launch, merge, mirror, print.
 
@@ -6217,6 +6291,9 @@ def _launching_pass(
             reprompt_sessions_root=reprompt_sessions_root,
             comments_for=comments_for,
             record_event=record_event,
+            branch_green=branch_green,
+            forge=forge,
+            branch_green_cache=branch_green_cache,
         )
     except Exception as problem:
         print(f"korapy drive: pass failed: {problem}", file=err)
@@ -6300,6 +6377,9 @@ def _launching_pass_body(
     reprompt_sessions_root=None,
     comments_for=None,
     record_event=None,
+    branch_green=None,
+    forge=None,
+    branch_green_cache=None,
 ) -> int:
     """One claiming pass: sync, release, gate, claim, launch, merge, mirror, print.
 
@@ -6719,6 +6799,8 @@ def _launching_pass_body(
         print(f"korapy drive: cannot read Status records: {problem}", file=err)
         return finish(USAGE)
     area_configs = area_configs_for(registered)
+    if branch_green is None and forge is not None:
+        branch_green = branch_green_map(_driven_union(driven), forge, cache=branch_green_cache)
     gated_rows, problems, eligible_keys, pulls_calls, pulls_limited, pulls_by_key, pull_errors = (
         _gate_all(
             _items,
@@ -6744,6 +6826,7 @@ def _launching_pass_body(
             review_by_key=review_by_key,
             driven=driven,
             area_configs=area_configs,
+            branch_green=branch_green,
         )
     )
     log_missing_reviews(out, finished, reviews, _released_rows(_items, freed), driven=driven)
@@ -6915,7 +6998,28 @@ def _launching_pass_body(
         if candidate is not None:
             auto = _auto_merge_projects(registered, merge_auto, err)
             if auto.get(candidate.project, False):
-                _attempt_auto_merge(merge_run, candidate, err)
+                green = (
+                    (branch_green or {}).get(candidate.forge_repo, None)
+                    if branch_green is not None
+                    else None
+                )
+                if branch_green is not None and green is not True:
+                    if green is False:
+                        print(
+                            f"korapy drive: not merged {candidate.forge_repo}#{candidate.pr_number} "
+                            f"for {candidate.ticket_repo}#{candidate.number}: "
+                            "default branch is red, auto-merge paused",
+                            file=err,
+                        )
+                    else:
+                        print(
+                            f"korapy drive: not merged {candidate.forge_repo}#{candidate.pr_number} "
+                            f"for {candidate.ticket_repo}#{candidate.number}: "
+                            "default branch status unreadable, auto-merge paused",
+                            file=err,
+                        )
+                else:
+                    _attempt_auto_merge(merge_run, candidate, err)
     table = [
         Candidate(
             project=gated.project,
@@ -7008,6 +7112,9 @@ def run_pass(
     comments_for=None,
     record_event=None,
     clock=None,
+    branch_green=None,
+    forge=None,
+    branch_green_cache=None,
 ) -> int:
     """One pass: gate and print, or sync, claim, launch, merge, mirror and print.
 
@@ -7166,6 +7273,9 @@ def run_pass(
             repo_map=repo_map,
             review_reader=review_reader,
             driven=driven,
+            branch_green=branch_green,
+            forge=forge,
+            branch_green_cache=branch_green_cache,
             **args,
         )
     try:
@@ -7213,6 +7323,9 @@ def run_pass(
                 comments_for=comments_for,
                 record_event=record_event,
                 clock=clock,
+                branch_green=branch_green,
+                forge=forge,
+                branch_green_cache=branch_green_cache,
                 **args,
             )
     except LockHeld as held:

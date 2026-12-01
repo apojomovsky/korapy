@@ -520,6 +520,7 @@ def cmd_drive(args: argparse.Namespace) -> int:
                     file=sys.stderr,
                 )
                 planned_live = frozenset()
+            plan_forge = in_pass_forge(resolved=host_settings)
             return drive.run_pass(
                 plan=True,
                 store=store,
@@ -538,6 +539,7 @@ def cmd_drive(args: argparse.Namespace) -> int:
                 repo_map=repo_map,
                 review_reader=planned_reviews,
                 driven=driven,
+                forge=plan_forge,
             )
         try:
             registered = projects.load_all()
@@ -680,6 +682,7 @@ def cmd_drive(args: argparse.Namespace) -> int:
             pool=quota_pool,
             quota_refresh_after_s=quota_refresh_after_s,
             merge_run=lambda candidate: merge_candidate_run(candidate, forge),
+            forge=forge,
             reprompt_resume=drive.production_reprompt_resume(
                 registered, store=store, hold_label=hold_label, now=moment
             ),

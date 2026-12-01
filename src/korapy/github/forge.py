@@ -14,6 +14,7 @@ when a merge is evaluated.
 
 import json
 import re
+from urllib.parse import quote
 
 from korapy import forge, paths
 from korapy.github import gh
@@ -371,6 +372,7 @@ class GithubForge:
         self._run = run
         self._pacer = pacer
         self._graphql_run = gh.run if graphql_run is None else graphql_run
+        self._branch_cache: dict[str, str] = {}
 
     def current_user(self) -> str:
         try:
@@ -663,6 +665,40 @@ class GithubForge:
             if len(payload) < PER_PAGE:
                 return index
             page += 1
+
+    def default_branch_green(self, repo: str) -> bool:
+        """Whether ``repo``'s default branch head is green.
+
+        Resolves the default branch through the cached repo object,
+        then reads its combined commit status. ``success`` reads as
+        green; ``failure``, ``error``, ``pending`` and ``expected``
+        read as not green, so anything but a proven pass fails
+        closed. A missing branch, an empty answer or an unknown state
+        is ``ForgeError``, never a guess.
+        """
+        if not _REPO.fullmatch(repo or ""):
+            raise forge.ForgeError(f"unusable forge repo {repo!r}")
+        owner, name = repo.split("/", 1)
+        try:
+            branch = gh.default_branch(owner, name, gh_run=self._run, cache=self._branch_cache)
+        except Exception as err:
+            raise forge.ForgeError(f"forge unreachable for {repo}: {err}") from err
+        if not branch:
+            raise forge.ForgeError(f"unusable default branch for {repo}")
+        try:
+            payload = json.loads(self._get(f"repos/{repo}/commits/{quote(branch, safe='')}/status"))
+        except forge.ForgeError:
+            raise
+        except Exception as err:
+            raise forge.ForgeError(f"unusable branch status for {repo}: {err}") from err
+        if not isinstance(payload, dict):
+            raise _shape(f"branch status for {repo} is not an object")
+        state = payload.get("state")
+        if state == "success":
+            return True
+        if state in ("failure", "error", "pending", "expected"):
+            return False
+        raise _shape(f"branch status for {repo} is {state!r}")
 
 
 def repo_from_remote_url(url):
