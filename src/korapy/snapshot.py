@@ -2,7 +2,7 @@
 
 Composes what already exists and adds no new state: the agent registry,
 the quota pool and ledger, the admission caps, the resource charges, the
-host disks and the drive status. Every
+host disks, the drive status and the ticket pipeline stages. Every
 section is read independently, so one unreadable section errors while the
 rest still print. Exits 0 when the document printed (even with section
 errors), 3 when nothing at all could be read, 4 on a usage or settings
@@ -35,11 +35,14 @@ OK, UNREACHABLE, USAGE = 0, 3, 4
 #: Version 5 adds the `holds` section: the paused/frozen loop with
 #: its reason and start, the open tickets wearing the hold label, and
 #: the claim-held area locks.
-SCHEMA_VERSION = 5
+#: Version 6 adds the `tickets` section: one pipeline stage per open
+#: ticket (plus tickets closed today) from the board store and local
+#: records only.
+SCHEMA_VERSION = 6
 
 #: Sections whose `{"error"}` body marks the server degraded.
 #: The one owner of the section names; `serve` reads through this.
-ERROR_SECTIONS = ("agents", "quota", "capacity", "resources", "disk", "drive")
+ERROR_SECTIONS = ("agents", "quota", "capacity", "resources", "disk", "drive", "tickets")
 
 #: Panel sections that never degrade the server: they read their own
 #: `{"state"}` (`ready`, `unknown` or `error`) instead of the section
@@ -418,6 +421,7 @@ def build(
     usage_fn=None,
     drive_view=None,
     resources_view=None,
+    tickets_view=None,
     events_view=None,
     doctor_view=None,
     board_titles=None,
@@ -437,7 +441,10 @@ def build(
     error, since nothing collected it. `resources_view` is the dict
     `resources_section` returns, or the exception reading it raised;
     None reads as a section error too, and a broken registry errors it
-    like the capacity section. `events_view` is the `coordevents`
+    like the capacity section. `tickets_view` is the list
+    `tickets.build_section` returns, or the exception reading it raised;
+    None reads as a section error too, since nothing collected it.
+    `events_view` is the `coordevents`
     unresolved rows (or the exception reading them raised); None reads
     the attention panel as `unknown`, never an error, since the panel
     is additive and must not degrade the server. `doctor_view` is the
@@ -513,6 +520,14 @@ def build(
         drive = drive_view
     else:
         drive = _section_error(ValueError(f"drive section is {type(drive_view).__name__}"))
+    if tickets_view is None:
+        tickets = _section_error(ValueError("tickets section not collected"))
+    elif isinstance(tickets_view, Exception):
+        tickets = _section_error(tickets_view)
+    elif isinstance(tickets_view, list):
+        tickets = tickets_view
+    else:
+        tickets = _section_error(ValueError(f"tickets section is {type(tickets_view).__name__}"))
     try:
         attention = dashboard.attention(events_view, doctor_view)
     except Exception as exc:  # noqa: BLE001 - the panel never breaks the document
@@ -538,6 +553,7 @@ def build(
         "resources": resources,
         "disk": disk,
         "drive": drive,
+        "tickets": tickets,
         "attention": attention,
         "plan": plan,
         "holds": holds,
@@ -860,11 +876,11 @@ def collect_kwargs() -> dict:
 
     One shared helper so the `snapshot` verb and `serve.collect`
     cannot diverge: settings load, registry config, validated limits,
-    the host budget, and the registry, quota, drive, board and pressure
-    readers in that order. Settings and limit errors propagate;
-    section readers fail into the returned values, never raise. The
-    budget, pressure and slice readers never touch the ledger: the
-    hub path built from this report cannot write it.
+    the host budget, and the registry, quota, drive, board, pressure
+    and tickets readers in that order. Settings and limit errors
+    propagate; section readers fail into the returned values, never
+    raise. The budget, pressure and slice readers never touch the
+    ledger: the hub path built from this report cannot write it.
     """
     from korapy import (
         accounts,
@@ -879,6 +895,7 @@ def collect_kwargs() -> dict:
         registry,
         resources,
         settings,
+        tickets,
         units,
     )
 
@@ -975,6 +992,13 @@ def collect_kwargs() -> dict:
         holds_view = collect_holds_view(resolved, repo_maps)
     except Exception as exc:  # noqa: BLE001 - one broken reader must not break the rest
         holds_view = exc
+    try:
+        tickets_view = tickets.build_section(
+            now=now,
+            **tickets.gather(now=now, drive_view=drive_view),
+        )
+    except Exception as exc:  # noqa: BLE001 - one broken reader must not break the rest
+        tickets_view = exc
     return {
         "now": now,
         "host": host,
@@ -984,6 +1008,7 @@ def collect_kwargs() -> dict:
         "usage_fn": shutil.disk_usage,
         "drive_view": drive_view,
         "resources_view": resources_view,
+        "tickets_view": tickets_view,
         "events_view": events_view,
         "doctor_view": doctor_view,
         "board_titles": board_titles,
@@ -1016,7 +1041,7 @@ def add_parser(sub) -> None:
     """Register `snapshot` on the top-level subparsers."""
     p = sub.add_parser(
         "snapshot",
-        help="one read-only view of the host: agents, quota, capacity, resources, disks, drive, attention, plan and holds",
+        help="one read-only view of the host: agents, quota, capacity, resources, disks, drive, tickets, attention, plan and holds",
     )
     p.add_argument("--json", action="store_true", help="print the stable machine-readable document")
     p.set_defaults(func=cmd_snapshot)
