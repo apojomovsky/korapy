@@ -58,7 +58,9 @@ every derivation in that pass. The branch-against-default
 computation runs for every active branch; the pairwise computation
 runs only over active branches with a non-empty live touch set, and
 is capped at a fixed per-pass maximum pair count (overflow pairs
-read as unknown, never as clean), so a long tail of idle open pulls
+read as unknown, never as clean), pairs considered in sorted
+(branch-name, branch-name) order so the unknown set is deterministic
+across passes, so a long tail of idle open pulls
 cannot turn the pass quadratic: a few dozen `merge-tree` calls at
 most, each local and far below a second.
 
@@ -133,12 +135,14 @@ drivers from `.gitattributes` (mergiraf for the languages it
 supports, `union` for append-only files) and rerere enabled, then run
 the fast check: the same gate a push runs (the type check plus the
 affected tests, planned through `affected.py`, never the whole
-suite). The merge runs with `git merge --no-commit`, so nothing
-is committed before the check. Only a merge that completes cleanly
-is kept: merge exit 0 and a green fast check commits the merge-up in
-the branch; anything else is aborted (`git merge --abort`), the
-branch left byte-identical, and the abort recorded in the journal
-and the snapshot row. A kept
+suite). The merge runs with `git merge --no-commit --no-ff`, so nothing
+is committed before the check and a strictly-behind branch never
+fast-forwards past it (`--no-commit` alone still moves the ref on a
+fast-forward, leaving no merge to abort). Only a merge that
+completes cleanly is kept: merge exit 0 and a green fast check
+commits the merge-up in the branch; anything else is aborted
+(`git merge --abort`), the branch left byte-identical, and the abort
+recorded in the journal and the snapshot row. A kept
 merge-up stays local until ship: pushing it now would spend a CI run
 per master move on every branch, and section 4 pushes the merged head
 anyway.
@@ -339,14 +343,17 @@ every ticket below: the radar and the integrator are all local git).
    fresh overlap off the needs-you list. Tests
    in temp repos with three branches: clean, driver and real edges
    each reported; fresh real overlap absent from needs-you, aged
-   overlap present; over-cap pairs read as unknown, stay visible in
+   overlap present; over-cap pairs read as unknown in sorted pair
+   order (assert the exact unknown pairs), stay visible in
    the row, and stay off needs-you. Cost: n plus at most
    m(m-1)/2 local merge-trees under the cap, zero GitHub calls.
 3. Idle-branch integrator. Merge-up with drivers and rerere, the fast
    check (type check plus affected tests), keep-or-abort with the
    branch byte-identical on abort, and the journal plus snapshot
    record. Tests in temp repos: clean merge kept, conflicting merge
-   aborted with the record, failing fast check aborts. Cost: one
+   aborted with the record, failing fast check aborts (including a
+   strictly-behind branch where the fast check fails: the head stays
+   unmoved). Cost: one
    local merge per idle branch per default-tip move, zero GitHub
    calls.
 4. Live-agent message. The next-safe-point order through the
