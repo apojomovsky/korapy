@@ -216,6 +216,20 @@ class SpawnLockTest(Dirs):
                 fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 fcntl.flock(other, fcntl.LOCK_UN)
 
+    def test_lock_creates_an_owner_only_state_dir_under_a_permissive_umask(self):
+        import stat
+
+        state = os.path.join(self.tmp, "state")
+        previous = os.umask(0o022)
+        try:
+            with mock.patch.dict(os.environ, {"KORAPY_STATE": state}):
+                with units.spawn_lock():
+                    pass
+        finally:
+            os.umask(previous)
+        mode = stat.S_IMODE(os.stat(state).st_mode)
+        self.assertEqual(oct(mode), oct(0o700), state)
+
 
 class UnitArgvTest(unittest.TestCase):
     def test_exact_argv_with_env_items_and_passthrough(self):

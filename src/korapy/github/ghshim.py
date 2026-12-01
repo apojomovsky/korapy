@@ -175,7 +175,7 @@ def install_shim(directory=None, state=None):
     """
     target_dir = shim_dir() if directory is None else directory
     state_dir = paths.state_dir() if state is None else state
-    os.makedirs(target_dir, exist_ok=True)
+    paths.ensure_dir(target_dir)
     target = os.path.join(target_dir, SHIM_NAME)
     body = (
         "#!/bin/sh\n"
@@ -185,7 +185,7 @@ def install_shim(directory=None, state=None):
         f'exec {shlex.quote(sys.executable)} -P -m korapy.github.gh_shim "$@"\n'
     )
     paths.atomic_write_text(target, body)
-    os.chmod(target, 0o755)
+    os.chmod(target, paths.SHIM_MODE)
     return target
 
 
@@ -574,7 +574,7 @@ def _append_record(path, rec):
     """
     directory = os.path.dirname(path)
     if directory:
-        os.makedirs(directory, exist_ok=True)
+        paths.ensure_dir(directory)
     try:
         if os.path.getsize(path) >= ROTATE_BYTES:
             os.replace(path, path + ".1")
