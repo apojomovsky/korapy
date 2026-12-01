@@ -358,6 +358,13 @@ def set_weights(changes: dict[str, int | float], config_dir: str | None = None) 
     are a ProjectsError (exit 4), and a refused change writes nothing.
     Returns one `{name, old, new}` row per changed project with the
     configured shares before and after, sorted by name.
+
+    Every text is staged and every target checked writable before the
+    first write, so a refusal writes nothing; once writes start they run
+    file by file, so an I/O failure names the failed file and may leave
+    earlier files rewritten, and a concurrent edit in the same window is
+    last-writer-wins. Re-running the same set converges: each weight is
+    a pure function of the inputs.
     """
     found = load_all(config_dir)
     if not changes:
@@ -388,8 +395,9 @@ def set_weights(changes: dict[str, int | float], config_dir: str | None = None) 
         weights = dict(changes)
     else:
         weights = {name: value / total * 100 for name, value in changes.items()}
-    old_rows = {row["name"]: row for row in share_rows(found, total_cap=_total_cap())}
+    old_rows = {row["name"]: row for row in share_rows(found, total_cap=total_cap())}
     directory = projects_dir(config_dir)
+    staged = []
     for name in sorted(weights):
         (project,) = [entry for entry in found if entry.name == name]
         table = dict(project.resources or {})
@@ -403,9 +411,12 @@ def set_weights(changes: dict[str, int | float], config_dir: str | None = None) 
             eligibility=project.eligibility,
             resources=table,
         )
-        path = os.path.join(directory, f"{name}.toml")
+        staged.append((os.path.join(directory, f"{name}.toml"), _registration_text(updated)))
+    for path, _text in staged:
+        _check_writable(path)
+    for path, text in staged:
         try:
-            paths.atomic_write_text(path, _registration_text(updated))
+            paths.atomic_write_text(path, text)
         except OSError as err:
             raise ProjectsError(f"{path}: cannot write the registration: {err}") from None
     reread = {entry.name: entry for entry in load_all(config_dir)}
@@ -414,7 +425,7 @@ def set_weights(changes: dict[str, int | float], config_dir: str | None = None) 
         if table is None or table.get("weight") != weight:
             raise ProjectsError(f"{name}: the share write did not round-trip")
     new_rows = {
-        row["name"]: row for row in share_rows(list(reread.values()), total_cap=_total_cap())
+        row["name"]: row for row in share_rows(list(reread.values()), total_cap=total_cap())
     }
     return [
         {"name": name, "old": old_rows[name]["configured"], "new": new_rows[name]["configured"]}
@@ -422,9 +433,24 @@ def set_weights(changes: dict[str, int | float], config_dir: str | None = None) 
     ]
 
 
-def _total_cap() -> int:
-    """The host `admission.total_cap` the effective shares contend for."""
+def total_cap() -> int:
+    """The host `admission.total_cap` the effective shares contend for.
+
+    The one resolver for the contendable total: the share verb, the
+    registry check and the share set all read it here, never through a
+    second `settings.load` spelling.
+    """
     return settings.load(root=None)["admission.total_cap"]
+
+
+def _check_writable(path: str) -> None:
+    """Refuse an unwritable registration target before any write (exit 4)."""
+    if os.path.exists(path):
+        writable = os.access(path, os.W_OK)
+    else:
+        writable = os.access(os.path.dirname(path) or ".", os.W_OK)
+    if not writable:
+        raise ProjectsError(f"{path}: cannot write the registration: permission denied")
 
 
 def for_root(root: str | None, registered: list[Project] | None = None) -> Project | None:
@@ -534,7 +560,7 @@ def check_and_sources(
     except ProjectsError as err:
         return [str(err)], []
     try:
-        total = settings.load(root=None)["admission.total_cap"]
+        total = total_cap()
     except settings.SettingsError as err:
         return [str(err)], []
     problems = []

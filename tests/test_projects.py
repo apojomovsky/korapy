@@ -10,7 +10,7 @@ import unittest
 from contextlib import redirect_stdout
 from unittest import mock
 
-from korapy import admission, cli, launch, projects, registry, settings, units
+from korapy import admission, cli, init, launch, paths, projects, registry, settings, units
 from tests.test_reviewrecord import git_in
 
 
@@ -973,6 +973,40 @@ class SetWeightsTest(HostCase):
         else:  # pragma: no cover - the raise above always fires
             self.fail("set_weights did not refuse an unknown project")
 
+    def test_an_unwritable_target_writes_nothing(self):
+        self.write_project("project-a")
+        self.write_project("project-b")
+        with mock.patch.object(paths, "atomic_write_text") as writer:
+            with mock.patch.object(os, "access", return_value=False):
+                with self.assertRaises(projects.ProjectsError) as ctx:
+                    projects.set_weights({"project-a": 80, "project-b": 20})
+        self.assertIn("project-a", str(ctx.exception))
+        writer.assert_not_called()
+        self.assertEqual(self.weight_of("project-a"), 1)
+        self.assertEqual(self.weight_of("project-b"), 1)
+
+    def test_a_mid_set_write_failure_names_the_file(self):
+        self.write_project("project-a")
+        self.write_project("project-b")
+        real = paths.atomic_write_text
+        calls = []
+
+        def flaky(path, text):
+            calls.append(path)
+            if len(calls) > 1:
+                raise OSError("disk full")
+            return real(path, text)
+
+        with mock.patch.object(paths, "atomic_write_text", side_effect=flaky):
+            with self.assertRaises(projects.ProjectsError) as ctx:
+                projects.set_weights({"project-a": 80, "project-b": 20})
+        self.assertIn("project-b", str(ctx.exception))
+        # The same set converges once the write works again.
+        changed = projects.set_weights({"project-a": 80, "project-b": 20})
+        self.assertEqual([row["name"] for row in changed], ["project-a", "project-b"])
+        self.assertEqual(self.weight_of("project-a"), 80)
+        self.assertEqual(self.weight_of("project-b"), 20)
+
 
 class ProjectsShareVerbTest(HostCase):
     def run_projects(self, *argv):
@@ -1087,6 +1121,40 @@ class ProjectsShareVerbTest(HostCase):
         self.assertEqual(code, 4)
         self.assertIn("project-b", err)
 
+    def test_share_set_refuses_a_repeated_project(self):
+        self.write_project("project-a")
+        self.write_project("project-b")
+        code, _, err = self.run_projects("share", "project-a=80", "project-a=10", "project-b=20")
+        self.assertEqual(code, 4)
+        self.assertIn("project-a", err)
+        weights = {
+            entry.name: (entry.resources or {}).get("weight", 1) for entry in projects.load_all()
+        }
+        self.assertEqual(weights, {"project-a": 1, "project-b": 1})
+
+    def test_share_show_reports_host_unreachable_as_exit_3(self):
+        self.write_project("project-a")
+
+        def _down(prefix):
+            raise units.Unreachable("cannot list units: refused")
+
+        self.list_fn = _down
+        code, _, err = self.run_projects("share")
+        self.assertEqual(code, 3)
+        self.assertIn("refused", err)
+
+    def test_share_set_reports_host_unreachable_as_exit_3(self):
+        self.write_project("project-a")
+        self.write_project("project-b")
+
+        def _down(prefix):
+            raise units.Unreachable("cannot list units: refused")
+
+        self.list_fn = _down
+        code, _, err = self.run_projects("share", "--json", "project-a=80", "project-b=20")
+        self.assertEqual(code, 3)
+        self.assertIn("refused", err)
+
     def test_share_refuses_words_and_bad_values(self):
         self.write_project("project-a")
         for argv in (
@@ -1108,6 +1176,29 @@ class ProjectsShareVerbTest(HostCase):
         self.assertEqual(code, 0)
         self.assertIn("floor=0 ceiling=3 live=1", out)
         self.assertNotIn("configured=", out)
+
+
+class TomlQuotingAgreementTest(unittest.TestCase):
+    """Registration strings quote the way `init` writes them.
+
+    The quoting is one shared fact: `projects._toml_text` repeats what
+    `init._toml` does for strings, so this test pins the copies to
+    agreeing on every awkward string.
+    """
+
+    def test_string_quoting_agrees_with_init(self):
+        for text in (
+            "",
+            "project-a",
+            "with space",
+            'quote " inside',
+            "back\\slash",
+            "tab\there",
+            "newline\nhere",
+            "uni→code",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(projects._toml_text(text), init._toml(text))
 
 
 if __name__ == "__main__":

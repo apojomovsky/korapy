@@ -656,7 +656,11 @@ function capacityCard(capacity) {
     const shareLine = (row) => {
       const item = row && typeof row === "object" ? row : {};
       const label = typeof item.name === "string" && item.name ? item.name : "-";
-      const live = shares[item.name];
+      // `by_project` only holds projects with a counted ticket: a missing
+      // key means the project is idle at zero, like the CLI's live count.
+      const live = Object.prototype.hasOwnProperty.call(shares, item.name)
+        ? shares[item.name]
+        : 0;
       const liveWord =
         typeof live === "number" && Number.isFinite(live) ? String(live) : "not reported";
       const ceiling =

@@ -15,6 +15,7 @@ from pathlib import Path
 
 from korapy import snapshot
 from tests.test_serve import DRIVE, ServeCase, healthy_doc
+from tests.test_web_dashboard_651 import function_body, web_text
 from tests.test_snapshot import (
     HOST,
     T0,
@@ -238,6 +239,13 @@ class SnapshotContract(ServeCase):
         self.assertIsInstance(capacity["live"], int)
         self.assertIsInstance(capacity["by_project"], dict)
         self.assertIsInstance(capacity["pending"], list)
+
+    def test_idle_share_row_reads_live_zero(self):
+        # `by_project` only holds projects with a counted ticket, so an
+        # idle project's key is absent; its share row must read live 0
+        # (as the CLI does) rather than "not reported".
+        body = function_body(web_text("views.js"), "capacityCard")
+        self.assertIn("hasOwnProperty.call(shares, item.name)", body)
 
     def test_capacity_share_rows_shape(self):
         doc = build_doc()

@@ -175,6 +175,12 @@ def cmd_projects_share(items: list, json_flag: bool = False) -> int:
                     file=sys.stderr,
                 )
                 return USAGE
+            if name in changes:
+                print(
+                    f"korapy projects: {name!r} is named twice",
+                    file=sys.stderr,
+                )
+                return USAGE
             try:
                 changes[name] = projects.parse_share(text, f"korapy projects share {item}")
             except projects.ProjectsError as err:
@@ -189,9 +195,10 @@ def cmd_projects_share(items: list, json_flag: bool = False) -> int:
             print(f"korapy: {err}", file=sys.stderr)
             return USAGE
         if json_flag:
-            rows = _share_rows_with_live(projects.load_all())
-            if rows is None:
-                return USAGE
+            try:
+                rows = _share_rows_with_live(projects.load_all())
+            except (units.UnitsError, settings.SettingsError) as err:
+                return getattr(err, "exit_code", USAGE)
             print(json.dumps({"changed": changed, "shares": rows}, indent=2, sort_keys=True))
             return OK
         for row in changed:
@@ -200,9 +207,10 @@ def cmd_projects_share(items: list, json_flag: bool = False) -> int:
                 f"{projects.format_share(row['old'])} -> {projects.format_share(row['new'])}"
             )
         return OK
-    rows = _share_rows_with_live(registered)
-    if rows is None:
-        return USAGE
+    try:
+        rows = _share_rows_with_live(registered)
+    except (units.UnitsError, settings.SettingsError) as err:
+        return getattr(err, "exit_code", USAGE)
     if json_flag:
         print(json.dumps({"shares": rows}, indent=2, sort_keys=True))
         return OK
@@ -217,16 +225,13 @@ def cmd_projects_share(items: list, json_flag: bool = False) -> int:
 
 
 def _share_rows_with_live(registered):
-    """Share rows with live counts, or None after printing the failure."""
+    """Share rows with live counts; failures print once and keep their exit code."""
+    counts = _projects_live_counts(registered)
     try:
-        counts = _projects_live_counts(registered)
-    except (units.UnitsError, settings.SettingsError):
-        return None
-    try:
-        total = settings.load(root=None)["admission.total_cap"]
+        total = projects.total_cap()
     except settings.SettingsError as err:
         print(f"korapy: {err}", file=sys.stderr)
-        return None
+        raise
     return [
         {**row, "live": counts.get(row["name"], 0)}
         for row in projects.share_rows(registered, total_cap=total)
