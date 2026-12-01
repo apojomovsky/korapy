@@ -100,3 +100,47 @@ def project_tracker_key(project, ticket, mapping):
     if isinstance(mapping, Mapping):
         return tracker_key(ticket, mapping)
     return tracker_key(ticket, dict(mapping or ()))
+
+
+def tracker_project(repo, maps):
+    """The project driving tracker `repo`, or None. Pure.
+
+    `maps` is the per-project short-to-tracker maps
+    (`production_repo_maps`): the project whose entries name the
+    tracker. Zero or ambiguous claimants read None, never a guess,
+    so a repo shared across projects attributes to no project. A
+    flat map names no project and always reads None.
+    """
+    if not isinstance(repo, str) or not repo:
+        return None
+    if not is_project_maps(maps):
+        return None
+    found = [name for name, shorts in maps.items() if repo in shorts.values()]
+    return found[0] if len(found) == 1 else None
+
+
+def area_configs_for(registered):
+    """Per-project (prefix, hold_until_merged, fail_open). Pure lookup.
+
+    The one resolver for a pass: the drive pass resolves once and
+    threads the map into its gate params and the claiming pass, and
+    the snapshot holds collector reads the prefixes through the same
+    map, so a project setting never resolves twice two ways in one
+    read. A project whose settings fail to load is left out of the
+    map and reads as opted out: the same broken file already fails
+    the pass through the quota settings the main loop resolves for
+    that project, so this reader adds no second problem for the same
+    file.
+    """
+    configs = {}
+    for project in registered:
+        try:
+            resolved = settings.load(root=project.root)
+        except settings.SettingsError:
+            continue
+        configs[project.name] = (
+            resolved["drive.area_prefix"],
+            resolved["drive.area_hold_until_merged"],
+            resolved["drive.area_fail_open"],
+        )
+    return configs
