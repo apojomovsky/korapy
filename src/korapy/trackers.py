@@ -9,6 +9,7 @@ too: paced REST for label mode, the raw ``gh`` runner for board mode
 shared bucket).
 """
 
+import functools
 from typing import NamedTuple
 
 from korapy import boardstatus
@@ -233,9 +234,13 @@ class BoardBackedTracker(BoardTracker):
         after = None
         while True:
             if after is None:
-                payload = self._graphql(_ITEM, owner=owner, name=name, number=number)
+                payload = self._graphql(
+                    _ITEM, owner=owner, name=name, number=number, caller="board"
+                )
             else:
-                payload = self._graphql(_ITEM, owner=owner, name=name, number=number, after=after)
+                payload = self._graphql(
+                    _ITEM, owner=owner, name=name, number=number, after=after, caller="board"
+                )
             nodes, info = self._single_page(payload, repo, number)
             for node in nodes:
                 if self._node_project(node) == project_id:
@@ -449,16 +454,22 @@ def setup_entry(root, name, *, git) -> SetupEntry:
     )
 
 
-def setup_tracker(entry, *, run=None, pacer=None) -> iface.Tracker:
+def setup_tracker(entry, *, run=None, pacer=None, caller="drive") -> iface.Tracker:
     """One entry's label-half tracker, built lazily inside the setup loop.
 
     A labels entry and a board entry with a table go through the one
     factory exactly as the passes do; a board entry with no table goes
     through as a labels entry for its label half (labels are repository
     state and need no board), while its board half goes to the
-    provisioner. An unknown variant raises ``ValueError``.
+    provisioner. ``caller`` is the call-log tag the labels runner logs
+    (the ``korapy github`` verbs read as ``github``, the board sweep as
+    ``board``); a board entry with a table ignores it, the way the
+    passes' board readers tag ``board`` at their own sites. An unknown
+    variant raises ``ValueError``.
     """
-    if entry.variant == "board" and entry.board is None:
+    if entry.variant == "labels" or (entry.variant == "board" and entry.board is None):
+        if run is None:
+            run = functools.partial(paced_run_with_reset_wait, caller=caller)
         return build_tracker(
             variant="labels",
             board=None,
@@ -544,25 +555,29 @@ def production_board_provisioner(*, run=None, pacer=None) -> GithubBoardProvisio
     return GithubBoardProvisioner(gh.run if run is None else run, pacer=pacer)
 
 
-def _paced_over(transport, priority=gh.LOOP_PRIORITY):
+def _paced_over(transport, priority=gh.LOOP_PRIORITY, caller="drive"):
     """The labels-mode paced runner over one transport (one pass's sharing).
 
     ``priority`` is the bucket class the runner draws: the pass's own
-    trackers read as loop, the forge-action verbs as agent.
+    trackers read as loop, the forge-action verbs as agent. ``caller``
+    is the call-log tag the runner logs: the pass's own trackers read
+    as ``drive``, the ``korapy github`` verbs as ``github``.
     """
 
     def run(args):
-        return paced_run_with_reset_wait(args, run=transport, priority=priority)
+        return paced_run_with_reset_wait(args, run=transport, priority=priority, caller=caller)
 
     return run
 
 
-def _selected_run(variant, resolved, *, etags=None, carried=None, rest_budget=None):
+def _selected_run(variant, resolved, *, etags=None, carried=None, rest_budget=None, caller="drive"):
     """The tracker's `run` seam for one entry: the transport, or None.
 
     None keeps the caller default (the `gh` subprocess runner): the
-    fallback setting selects it, and every existing fake keeps
-    working. `carried` is the pass's shared transport (built with the
+    board fallback without a pass budget selects it, and every
+    existing fake keeps working. Labels mode without an HTTP
+    transport returns the paced runner bound to the threaded caller,
+    so the re-reads log apart from the loop reads. `carried` is the pass's shared transport (built with the
     pass's etags); with one, every http entry shares it, so the pass
     costs one token subprocess and one keep-alive set. Without one this
     builds one transport, shared when the caller threads it through
@@ -571,7 +586,9 @@ def _selected_run(variant, resolved, *, etags=None, carried=None, rest_budget=No
     and per-item REST at its own site). `etags` is ignored when
     `carried` is given. `rest_budget` (None counts nothing) wraps the
     entry's runner, so the pass's REST spend lands on one budget no
-    matter the mode or transport. The import stays local: this
+    matter the mode or transport. `caller` is the call-log tag the
+    paced labels runner logs (board mode tags `board` at its own
+    sites). The import stays local: this
     module loads under `settings`, so a top-level transport import
     would cycle.
     """
@@ -579,7 +596,9 @@ def _selected_run(variant, resolved, *, etags=None, carried=None, rest_budget=No
 
     if not ghtransport.http_selected(resolved):
         if rest_budget is None or variant != "board":
-            return None
+            if variant != "labels":
+                return None
+            return functools.partial(paced_run_with_reset_wait, caller=caller)
         # The raw `gh` runner counts nothing, so the pass budget would
         # never spend: count the board reader's REST (its per-item reads
         # included) against it, the way the transport path counts every
@@ -593,36 +612,45 @@ def _selected_run(variant, resolved, *, etags=None, carried=None, rest_budget=No
         carried = rest_budget.wrap(carried)
     if variant == "board":
         return carried
-    return _paced_over(carried)
+    return _paced_over(carried, caller=caller)
 
 
-def _agent_run(args, **kwargs):
+def _agent_run(args, caller="github", **kwargs):
     """One forge-action call over the production runner, on the agent class.
 
-    The `korapy github` verbs and `korapy merge` spend the reserve the
-    loop's own reads stop at, so a productive call never loses to
-    bookkeeping reads.
+    The `korapy github` verbs spend the reserve the loop's own reads
+    stop at, so a productive call never loses to bookkeeping reads.
+    `caller` is the call-log tag the runner logs, shared by every
+    retried line including the reset read; the `korapy github` verbs
+    log `github`, apart from the loop reads' `drive`.
     """
-    return paced_run_with_reset_wait(args, priority=gh.AGENT_PRIORITY, **kwargs)
+    return paced_run_with_reset_wait(args, priority=gh.AGENT_PRIORITY, caller=caller, **kwargs)
 
 
-def production_forge(*, run=None):
+def production_forge(*, run=None, caller="github"):
     """One forge over the production paced runner, for the `korapy github` verbs.
 
     The verbs take plain `owner/name` spellings instead of entries, so no
     settings resolution runs; the forge is still the shared paced runner
     with the reset-wait retry, the way an in-process caller waits. Verb
-    calls draw the agent class, spending the reserve. Tests pass a fake
-    forge to the verbs instead.
+    calls draw the agent class, spending the reserve. `caller` is the
+    call-log tag the forge logs (REST and the review-threads GraphQL
+    read alike), so `gh-calls` attributes each verb on its own; the
+    `korapy github` verbs log `github`, apart from the loop reads'
+    `drive`. Tests pass a fake forge to the verbs instead.
     """
     from korapy.github import transport as ghtransport
 
     if run is None and ghtransport.http_selected():
         carried = ghtransport.HttpTransport()
         return github_forge.GithubForge(
-            _paced_over(carried, gh.AGENT_PRIORITY), graphql_run=carried
+            _paced_over(carried, gh.AGENT_PRIORITY, caller=caller),
+            graphql_run=carried,
+            caller=caller,
         )
-    return github_forge.GithubForge(_agent_run if run is None else run)
+    if run is None:
+        run = functools.partial(_agent_run, caller=caller)
+    return github_forge.GithubForge(run, caller=caller)
 
 
 def production_tracker(*, run=None) -> iface.Tracker:
@@ -636,7 +664,9 @@ def production_tracker(*, run=None) -> iface.Tracker:
     from korapy.github import transport as ghtransport
 
     if run is None and ghtransport.http_selected():
-        return GithubTracker(_paced_over(ghtransport.HttpTransport(), gh.AGENT_PRIORITY))
+        return GithubTracker(
+            _paced_over(ghtransport.HttpTransport(), gh.AGENT_PRIORITY, caller="github")
+        )
     return GithubTracker(_agent_run if run is None else run)
 
 
@@ -653,7 +683,7 @@ def production_rate_limit(*, run=None) -> dict:
 
 
 def production_trackers(
-    root, names, *, git, entries=None, etags=None, carried=None, rest_budget=None
+    root, names, *, git, entries=None, etags=None, carried=None, rest_budget=None, caller="drive"
 ) -> tuple[dict[str, RepoTracker], str | None]:
     """``({entry name: RepoTracker}, None)`` for one ops root, or ``({}, problem)``.
 
@@ -672,6 +702,9 @@ def production_trackers(
     shared by its own entries (``etags`` is ignored when ``carried``
     is given). ``rest_budget`` (None counts nothing) wraps each
     entry's runner, so the pass's REST spend lands on one budget.
+    ``caller`` is the call-log tag the paced labels runner logs (the
+    drive pass reads as ``drive``); board mode tags ``board`` at its
+    own sites.
     """
     from korapy import settings, syncli
     from korapy.github import transport as ghtransport
@@ -701,7 +734,12 @@ def production_trackers(
                 adopt_limit=resolved["board.add_per_pass"],
                 status_limit=resolved["board.status_per_pass"],
                 run=_selected_run(
-                    variant, resolved, etags=etags, carried=shared, rest_budget=rest_budget
+                    variant,
+                    resolved,
+                    etags=etags,
+                    carried=shared,
+                    rest_budget=rest_budget,
+                    caller=caller,
                 ),
             )
         except (ValueError, settings.SettingsError) as err:
