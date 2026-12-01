@@ -43,18 +43,23 @@ Non-goals: changing what the loop owns (doc 22 stands), what a wake-up
 is (doc 29 stands), the event queue shape (`coordevents` stands), the
 decision record shape (`decision.record` stands), or the dashboard
 panels; ntfy and any later adapter (each arrives behind the same
-interface, never a new one); a webhook or any inbound server (answers
-arrive by long poll, section 1); replying to the maintainer in chat
+interface, never a new one); no inbound server in the proposed
+long-poll design (answers arrive by long poll, section 1; option 2 in
+section 7 records the webhook alternative, which would need its own
+design); replying to the maintainer in chat
 (the notifier sends outward and records answers; conversation stays
 where it is).
 
 ## 1. The interface and its adapters
 
-PROPOSED: one interface, two functions beside the existing pure cores:
+PROPOSED: one interface, two functions beside the existing pure cores.
+Transports are built by factories that inject their dependencies, so
+the signatures stay dependency-free:
 
-- `send(text, options=()) -> receipt`, where `options` is an ordered
-  tuple of option strings and `receipt` carries the transport's
-  message id plus the dedupe key from section 2.
+- `send(text, options=(), key=None) -> receipt`, where `options` is
+  an ordered tuple of option strings, `key` is the notification's
+  `(category, ref, state)` dedupe key from `select` (section 2), and
+  `receipt` echoes that key plus the transport's message id.
 - `poll(cursor) -> (answers, cursor)`, where each answer carries a
   message id, the option-list generation and the chosen option index
   (section 1, Telegram), and the responder tag the transport reports.
@@ -79,16 +84,19 @@ yet),
 One seam per tool: the Telegram adapter owns exactly one injectable
 HTTP function, for example `post_json(url, payload)`, used for both
 `sendMessage` and `getUpdates`. Tests inject fakes there; no test
-touches the network, per the suite guard. The adapter never shells
+touches the network, per the suite guard. The URL and the payload at
+this seam are secret-bearing (the token travels in the URL path), so
+they are never logged; fakes use placeholder tokens and fixtures
+assert no token shape. The adapter never shells
 out, never calls `gh`, and never imports the tracker or the forge: it
 is handed rendered text, not ticket objects.
 
 Adapters:
 
 - stdout (ships first, for tests and headless runs): prints the text
-  with numbered options to stdout and reads the answer line from a
-  given reader (stdin on a real run). Every golden test in section 6
-  runs through this adapter.
+  with numbered options to stdout and reads the answer line from its
+  constructor-injected reader (stdin on a real run, a fake reader in
+  tests). Every golden test in section 6 runs through this adapter.
 - Telegram (the first real adapter): `sendMessage` with an inline
   keyboard, one button per option, numbered in the text with the
   recommended option marked (section 2). `callback_data` carries only
@@ -158,7 +166,9 @@ Recovery messages obey the same controls as any send (section 3):
 category stays silent, quiet hours defer the recovery to the window's
 end, and a recovery counts against `max_per_hour` and `max_per_day`
 like any send. A recovery refused by a cap or deferred by quiet
-hours is retried on a later run; it is never dropped silently.
+hours persists in the sent state beside unsent keys and is retried on
+a later run; it is never dropped silently. Pending recoveries are sent
+before new keys when caps leave room for only some sends.
 
 Only one notify run holds the send path at a time, like doc 29
 section 8: the run takes a single-instance lock (PROPOSED
@@ -182,7 +192,8 @@ what blocks on them.
 
 Every control below is a setting resolved only through `settings`
 like every `drive.*` and `quota.*` key, and every refusal exits 1 and
-counts against the counters the status output shows:
+counts against the counters the `notify digest` footer and the
+one-line-per-send log show (refusals and deferrals counted by reason):
 
 - PROPOSED `notify.enabled`, default false, is the kill switch:
   waking is off until the maintainer turns it on, and false keeps
@@ -280,14 +291,17 @@ docs-freshness rule.
   fake except through the seam.
 - T4: the controls. `notify.enabled` default false, quiet hours
   deferral, per-category mute, the hourly and daily caps with
-  counters, `notify.min_interval_s` per key, and the one-line-per-send
-  log, plus the single-instance lock (loser exits 2, section 2).
+  counters, `notify.min_interval_s` per key, the one-line-per-send
+  log, the digest footer reporting the counters, plus the
+  single-instance lock (loser exits 2, section 2).
   Acceptance: disabled sends nothing; a muted category exits 1; a send
   inside quiet hours defers to the window's end, exits 1 with reason
   `deferred-quiet`, and consumes no hourly or daily cap until actually
-  sent; caps refuse with counters; a re-reported key stays silent
+  sent; caps refuse with counters visible in the digest footer and
+  the log; a re-reported key stays silent
   inside the interval; a recovery obeys mute, quiet hours and the caps
-  like any send and is retried, never dropped; an overlapping run
+  like any send, persists in the sent state when refused or deferred,
+  is sent before new keys, and is retried, never dropped; an overlapping run
   exits 2 and sends nothing; each send appends exactly one log line
   with no secret in it.
 - T5: secrets and the doctor row. `notify_credentials_path` through
@@ -315,6 +329,6 @@ line, one recommended):
 
 Options:
 1. long-poll getUpdates, no inbound port (recommended)
-2. webhook receiver behind korapy serve
+2. webhook receiver (needs its own design)
 3. plain-text replies instead of buttons
 
