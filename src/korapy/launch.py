@@ -1169,6 +1169,32 @@ def _recorded_runtime_config(session):
     return raw
 
 
+def _check_kept_runtime(profile_name, runtime, kept, session):
+    """Refuse a flagged resume that would carry recorded extras onto another runtime.
+
+    `runtime` is the resumed run's effective runtime and `kept` the launch's
+    recorded `--runtime-config`. A resume that stays on the session's recorded
+    runtime re-applies the extras verbatim, free-form keys included; a resume
+    onto another runtime re-validates them against the new adapter's schema,
+    so one runtime's keys never land in another's config. Unknown keys fail
+    exit 4 naming the key and the runtime, instead of silently running
+    without them. Refusing rewrites nothing: validation runs before the
+    session config and the profile record are touched.
+    """
+    if not kept:
+        return
+    if runtime == runtimes.recorded(session):
+        return
+    try:
+        profiles.validate_options(profile_name, runtime, kept)
+    except profiles.ProfileError as err:
+        raise LaunchError(
+            f"cannot resume onto runtime {runtime!r} with the launch's "
+            f"recorded runtime config: {err}; "
+            f"resume without --profile/--runtime or start a fresh launch"
+        ) from None
+
+
 def _session_config(adapter, options, runtime_config, chains):
     """The per-launch config: profile options under `--runtime-config`, chains on top.
 
@@ -1260,9 +1286,13 @@ def resume(
     or `--runtime` also rebuilds the session config from the new
     profile's options, the launch's recorded `--runtime-config` (still
     winning over the new options) and chains through `_session_config`;
-    any other resume keeps the recorded setup. The new adapter's resume
-    handle is checked before anything is rewritten, so a refused flagged
-    resume leaves the session untouched. A lone `--runtime` still needs a
+    any other resume keeps the recorded setup. When the resumed run
+    switches runtimes, the recorded extras are re-validated against the
+    new runtime's schema first: unknown keys refuse the resume (exit 4)
+    naming the key and the runtime, so one runtime's keys never land in
+    another's config. The new adapter's resume handle is checked before
+    anything is rewritten, so a refused flagged resume leaves the session
+    untouched. A lone `--runtime` still needs a
     selected profile to refine: with no declared or selected profile the
     missing default fails fast (exit 4) the same way a launch does.
     The reviewer mode is the one the launch ran with: a resumed reviewer
@@ -1380,6 +1410,7 @@ def resume(
             if profile is not None or runtime is not None:
                 try:
                     kept = _recorded_runtime_config(session)
+                    _check_kept_runtime(selection.profile.name, selection.runtime, kept, session)
                     adapter.write_config(
                         session,
                         _session_config(adapter, selection.profile.options, kept, selection.chains),
