@@ -115,10 +115,11 @@ marked pre-release while the major version is 0.
 
 Two make targets drive this from a checkout: `make dist` builds the
 wheel and the sdist into `dist/` with `SHA256SUMS` beside them;
-`make release VERSION=X.Y.Z` (with `DRY=1` for a dry run) gates on a
-clean tree in sync with the remote, a version past the last tag, a
-curated changelog section and a fresh `make check` proof, then commits
-`chore(release): vX.Y.Z`, tags it, and prints the push command.
+`make release VERSION=X.Y.Z` (with `DRY=1` for a dry run) fetches the
+remote first, then gates on a clean tree in sync with it, a version
+past the last tag, a curated changelog section and a fresh `make check`
+proof, then bumps the version, re-locks with `uv lock`, commits both
+files as `chore(release): vX.Y.Z`, tags it, and prints the push command.
 It exits 0 on a release (or a clean dry run), 1 when a gate says no or
 a release step fails, 2 when the tag appeared mid-release, and 4 on
 usage. Installing a named release and rolling back to the previous wheel are

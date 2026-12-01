@@ -6,14 +6,15 @@
 """Cut a release: `make release VERSION=X.Y.Z [DRY=1]`.
 
 Refuses (exit 1, one reason per line) unless the tree is releasable:
-on the default branch, clean, in sync with the remote, the version
-greater than the last tag, the tag not taken yet, CHANGELOG.md carrying
-a section for the version with a curated Highlights paragraph, and a
-fresh green-matrix proof for this tree (`make check` stamps one).
-Then it bumps the `pyproject.toml` version, commits
-`chore(release): vX.Y.Z`, creates the annotated tag `vX.Y.Z`, and prints
-the one command that pushes both. `--dry-run` prints everything it
-would do and changes nothing.
+on the default branch, clean, freshly fetched and in sync with the
+remote, the version greater than the last tag, the tag not taken yet,
+CHANGELOG.md carrying a section for the version with a curated
+Highlights paragraph, and a fresh green-matrix proof for this tree
+(`make check` stamps one). Then it bumps the `pyproject.toml` version,
+re-locks with `uv lock`, commits both files as `chore(release): vX.Y.Z`,
+creates the annotated tag `vX.Y.Z`, and prints the one command that
+pushes both. `--dry-run` prints everything it would do and changes
+nothing.
 
 `--notes VERSION` prints the changelog section for the version (the
 release workflow uses it for the GitHub release notes).
@@ -39,6 +40,7 @@ DEFAULT_BRANCH = "master"
 REMOTE = "origin"
 CHANGELOG_NAME = "CHANGELOG.md"
 PYPROJECT_NAME = "pyproject.toml"
+UV_LOCK_NAME = "uv.lock"
 
 #: A version section starts here; the next `## [` line (or EOF) ends it.
 SECTION_RE = re.compile(r"^## \[(?P<version>[^\]]+)\].*$", re.MULTILINE)
@@ -160,12 +162,21 @@ class ReleaseFacts:
     changelog: str | None
     stamp_text: str
     now: float
+    status_ok: bool = True
+    fetch_ok: bool = True
 
 
 @dataclasses.dataclass(frozen=True)
 class WriteVersion:
     path: str
     text: str
+
+
+@dataclasses.dataclass(frozen=True)
+class UvLock:
+    """Re-lock after the version bump, so the tagged tree stays fresh."""
+
+    command: str = "uv lock"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -198,8 +209,14 @@ def decide(facts, requested):
             f"git checkout {DEFAULT_BRANCH}"
         )
         return found
+    if not facts.status_ok:
+        found.append("git status failed: git could not read the tree state")
+        return found
     if not facts.clean:
         found.append("uncommitted changes: commit or stash them")
+        return found
+    if not facts.fetch_ok:
+        found.append(f"git fetch {REMOTE} failed: the remote state is unknown")
         return found
     if facts.behind is None:
         found.append(f"{REMOTE}/{DEFAULT_BRANCH} does not resolve: git fetch {REMOTE}")
@@ -270,6 +287,7 @@ def plan(facts, requested):
     message = f"chore(release): {tag}"
     actions = [
         WriteVersion(path=PYPROJECT_NAME, text=""),
+        UvLock(),
         GitCommit(message=message),
         GitTag(name=tag, message=tag),
         PrintPush(command=push_command(tag)),
@@ -281,6 +299,22 @@ def default_git(args, cwd):
     """The git seam: `(returncode, stdout)` for `git args` in `cwd`."""
     proc = subprocess.run(
         ["git", *args],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        env=gitenv.clean_env(),
+    )
+    return proc.returncode, proc.stdout
+
+
+def default_run(args, cwd):
+    """The run seam: `(returncode, stdout)` for `args` in `cwd`.
+
+    Today the only step through it is `uv lock` after the version bump;
+    it stays generic so later release steps reuse the same fake.
+    """
+    proc = subprocess.run(
+        list(args),
         cwd=cwd,
         capture_output=True,
         text=True,
@@ -303,9 +337,10 @@ def write_file(path, text):
 
 @dataclasses.dataclass
 class Seams:
-    """The injectable edges: git, files, stamp and clock."""
+    """The injectable edges: git, subprocess runs, files, stamp and clock."""
 
     git: Callable | None = None
+    run: Callable | None = None
     read: Callable | None = None
     write: Callable | None = None
     now: Callable | None = None
@@ -314,6 +349,8 @@ class Seams:
     def __post_init__(self):
         if self.git is None:
             self.git = default_git
+        if self.run is None:
+            self.run = default_run
         if self.read is None:
             self.read = read_file
         if self.write is None:
@@ -327,6 +364,11 @@ class Seams:
         git = self.git
         assert git is not None
         return git(args, cwd)
+
+    def run_cmd(self, args, cwd):
+        run = self.run
+        assert run is not None
+        return run(args, cwd)
 
     def read_path(self, path):
         read = self.read
@@ -357,26 +399,36 @@ def _lines(seams, args, cwd):
 
 
 def collect(cwd, seams):
-    """Gather the release facts in `cwd`. The only impure step."""
+    """Gather the release facts in `cwd`. The only impure step.
+
+    The remote state is read fresh: `git fetch` runs before the
+    behind/ahead counts, so a stale tracking ref never passes the
+    in-sync gate. A failed fetch (or failed counts) leaves the counts
+    unknown and the gate refuses.
+    """
     code, out = seams.run_git(("rev-parse", "--abbrev-ref", "HEAD"), cwd)
     branch = out.strip() if code == 0 else ""
     code, out = seams.run_git(("status", "--porcelain"), cwd)
-    clean = code == 0 and not out.strip()
+    status_ok = code == 0
+    clean = status_ok and not out.strip()
     code, out = seams.run_git(("rev-parse", "HEAD"), cwd)
     head = out.strip() if code == 0 else ""
     code, out = seams.run_git(("rev-parse", "HEAD^{tree}"), cwd)
     tree = out.strip() if code == 0 else ""
+    fetch_code, _ = seams.run_git(("fetch", REMOTE), cwd)
+    fetch_ok = fetch_code == 0
     behind = ahead = None
-    raw = _lines(seams, ("rev-list", "--count", f"HEAD..{REMOTE}/{DEFAULT_BRANCH}"), cwd)
-    if raw is not None:
-        try:
-            behind = int(raw.strip())
-            raw_ahead = _lines(
-                seams, ("rev-list", "--count", f"{REMOTE}/{DEFAULT_BRANCH}..HEAD"), cwd
-            )
-            ahead = int(raw_ahead.strip()) if raw_ahead is not None else None
-        except ValueError:
-            behind = ahead = None
+    if fetch_ok:
+        raw = _lines(seams, ("rev-list", "--count", f"HEAD..{REMOTE}/{DEFAULT_BRANCH}"), cwd)
+        if raw is not None:
+            try:
+                behind = int(raw.strip())
+                raw_ahead = _lines(
+                    seams, ("rev-list", "--count", f"{REMOTE}/{DEFAULT_BRANCH}..HEAD"), cwd
+                )
+                ahead = int(raw_ahead.strip()) if raw_ahead is not None else None
+            except ValueError:
+                behind = ahead = None
     code, out = seams.run_git(("tag", "--list", "v*"), cwd)
     tags = tuple(out.split()) if code == 0 else None
     try:
@@ -398,6 +450,8 @@ def collect(cwd, seams):
         changelog=changelog,
         stamp_text=stamp_text,
         now=seams.now_s(),
+        status_ok=status_ok,
+        fetch_ok=fetch_ok,
     )
 
 
@@ -435,10 +489,19 @@ def apply(actions, requested, cwd, seams, out):
             out(
                 f"release: wrote version {version_mod.format_version(requested)} to {PYPROJECT_NAME}"
             )
-        elif isinstance(action, GitCommit):
-            code, detail = seams.run_git(("add", PYPROJECT_NAME), cwd)
+        elif isinstance(action, UvLock):
+            code, detail = seams.run_cmd(("uv", "lock"), cwd)
             if code != 0:
-                fail(f"git add {PYPROJECT_NAME} failed: {detail.strip() or f'exit {code}'}")
+                fail(f"uv lock failed: {detail.strip() or f'exit {code}'}")
+                return 1
+            out("release: re-locked: uv lock refreshed uv.lock")
+        elif isinstance(action, GitCommit):
+            code, detail = seams.run_git(("add", PYPROJECT_NAME, UV_LOCK_NAME), cwd)
+            if code != 0:
+                fail(
+                    f"git add {PYPROJECT_NAME} {UV_LOCK_NAME} failed: "
+                    f"{detail.strip() or f'exit {code}'}"
+                )
                 return 1
             code, detail = seams.run_git(("commit", "-m", action.message), cwd)
             if code != 0:
@@ -497,6 +560,7 @@ def release_main(args, cwd, seams, out):
         out(
             f"release: would write version {version_mod.format_version(requested)} to {PYPROJECT_NAME}"
         )
+        out("release: would re-lock: uv lock refreshes uv.lock")
         out(f"release: would commit: chore(release): {tag}")
         out(f"release: would tag: {tag}")
         out(f"release: push with: {push_command(tag)}")

@@ -84,6 +84,19 @@ class FakeGit:
         return self.script.get(args, (0, ""))
 
 
+class FakeRun:
+    """Scripted subprocess runs: {(args): (returncode, stdout)}, recorded."""
+
+    def __init__(self, script=None):
+        self.script = {tuple(args): out for args, out in (script or {}).items()}
+        self.calls = []
+
+    def __call__(self, args, cwd):
+        args = tuple(args)
+        self.calls.append((args, cwd))
+        return self.script.get(args, (0, ""))
+
+
 class FakeFiles:
     """A dict filesystem: missing reads raise OSError, writes record."""
 
@@ -101,17 +114,19 @@ class FakeFiles:
         self.files[path] = text
 
 
-def seams_for(git=None, files=None, stamp=None, now=NOW):
+def seams_for(git=None, files=None, stamp=None, now=NOW, run=None):
     git = FakeGit(git or {})
     stored = FakeFiles(files or {})
+    runner = FakeRun(run or {})
     seams = release.Seams(
         git=git,
+        run=runner,
         read=stored.read,
         write=stored.write,
         now=lambda: now,
         stamp=(lambda: stamp) if stamp is not None else lambda: "",
     )
-    return seams, git, stored
+    return seams, git, stored, runner
 
 
 def run_main(argv, seams, cwd="/repo"):
@@ -302,15 +317,25 @@ class Decide(unittest.TestCase):
     def test_the_plan_lists_commit_tag_and_push(self):
         problems, actions = release.plan(good_facts(), (0, 2, 0))
         self.assertEqual(problems, [])
-        self.assertEqual(len(actions), 4)
-        write, commit, tag, push = actions
+        self.assertEqual(len(actions), 5)
+        write, lock, commit, tag, push = actions
         assert isinstance(write, release.WriteVersion)
+        assert isinstance(lock, release.UvLock)
         assert isinstance(commit, release.GitCommit)
         assert isinstance(tag, release.GitTag)
         assert isinstance(push, release.PrintPush)
         self.assertEqual(commit.message, "chore(release): v0.2.0")
         self.assertEqual(tag.name, "v0.2.0")
         self.assertEqual(push.command, "git push origin master v0.2.0")
+
+    def test_a_failed_status_refuses_with_its_own_line(self):
+        (problem,) = release.decide(good_facts(status_ok=False, clean=False), (0, 2, 0))
+        self.assertIn("git status failed", problem)
+
+    def test_a_failed_fetch_refuses_with_its_own_line(self):
+        facts = good_facts(fetch_ok=False, behind=None, ahead=None)
+        (problem,) = release.decide(facts, (0, 2, 0))
+        self.assertIn("git fetch origin failed", problem)
 
 
 class Collect(unittest.TestCase):
@@ -321,6 +346,7 @@ class Collect(unittest.TestCase):
                 ("status", "--porcelain"): (0, ""),
                 ("rev-parse", "HEAD"): (0, "abc123\n"),
                 ("rev-parse", "HEAD^{tree}"): (0, TREE + "\n"),
+                ("fetch", "origin"): (0, ""),
                 ("rev-list", "--count", "HEAD..origin/master"): (0, "0\n"),
                 ("rev-list", "--count", "origin/master..HEAD"): (0, "0\n"),
                 ("tag", "--list", "v*"): (0, "v0.1.0\n"),
@@ -336,9 +362,64 @@ class Collect(unittest.TestCase):
         facts = release.collect("/repo", seams)
         self.assertEqual(facts.branch, "master")
         self.assertTrue(facts.clean)
+        self.assertTrue(facts.status_ok)
+        self.assertTrue(facts.fetch_ok)
+        self.assertIn(("fetch", "origin"), [call for call, _ in git.calls])
         self.assertEqual(facts.tags, ("v0.1.0",))
         self.assertEqual(facts.changelog, CHANGELOG)
         self.assertEqual(release.decide(facts, (0, 2, 0)), [])
+
+    def test_a_failed_fetch_leaves_the_counts_unknown(self):
+        git = FakeGit(
+            {
+                ("rev-parse", "--abbrev-ref", "HEAD"): (0, "master\n"),
+                ("status", "--porcelain"): (0, ""),
+                ("rev-parse", "HEAD"): (0, "abc123\n"),
+                ("rev-parse", "HEAD^{tree}"): (0, TREE + "\n"),
+                ("fetch", "origin"): (1, "fatal: unable to connect\n"),
+                ("rev-list", "--count", "HEAD..origin/master"): (0, "0\n"),
+                ("rev-list", "--count", "origin/master..HEAD"): (0, "0\n"),
+                ("tag", "--list", "v*"): (0, "v0.1.0\n"),
+            }
+        )
+        seams = release.Seams(
+            git=git,
+            read=lambda path: CHANGELOG,
+            write=lambda path, text: None,
+            now=lambda: NOW,
+            stamp=lambda: fresh_stamp(),
+        )
+        facts = release.collect("/repo", seams)
+        self.assertFalse(facts.fetch_ok)
+        self.assertIsNone(facts.behind)
+        self.assertIsNone(facts.ahead)
+        (problem,) = release.decide(facts, (0, 2, 0))
+        self.assertIn("git fetch origin failed", problem)
+
+    def test_a_failed_status_is_not_reported_as_dirt(self):
+        git = FakeGit(
+            {
+                ("rev-parse", "--abbrev-ref", "HEAD"): (0, "master\n"),
+                ("status", "--porcelain"): (1, "fatal: index lock exists\n"),
+                ("rev-parse", "HEAD"): (0, "abc123\n"),
+                ("rev-parse", "HEAD^{tree}"): (0, TREE + "\n"),
+                ("fetch", "origin"): (0, ""),
+                ("rev-list", "--count", "HEAD..origin/master"): (0, "0\n"),
+                ("rev-list", "--count", "origin/master..HEAD"): (0, "0\n"),
+                ("tag", "--list", "v*"): (0, "v0.1.0\n"),
+            }
+        )
+        seams = release.Seams(
+            git=git,
+            read=lambda path: CHANGELOG,
+            write=lambda path, text: None,
+            now=lambda: NOW,
+            stamp=lambda: fresh_stamp(),
+        )
+        facts = release.collect("/repo", seams)
+        self.assertFalse(facts.status_ok)
+        (problem,) = release.decide(facts, (0, 2, 0))
+        self.assertIn("git status failed", problem)
 
     def test_a_failed_tag_list_reads_as_unknown(self):
         git = FakeGit(
@@ -394,7 +475,7 @@ class Collect(unittest.TestCase):
 
 class DryRun(unittest.TestCase):
     def test_a_dry_run_changes_nothing(self):
-        seams, git, stored = seams_for(
+        seams, git, stored, runner = seams_for(
             git={
                 ("rev-parse", "--abbrev-ref", "HEAD"): (0, "master\n"),
                 ("status", "--porcelain"): (0, ""),
@@ -412,16 +493,56 @@ class DryRun(unittest.TestCase):
         )
         code, out, err = run_main(["0.2.0", "--dry-run"], seams)
         self.assertEqual(code, 0, err)
+        self.assertIn("would re-lock: uv lock refreshes uv.lock", out)
         self.assertIn("would commit: chore(release): v0.2.0", out)
         self.assertIn("would tag: v0.2.0", out)
         self.assertIn("push with: git push origin master v0.2.0", out)
         self.assertEqual(stored.writes, {})
+        self.assertEqual(runner.calls, [])
         mutating = [call for call in git.calls if call[0][:1] in (("commit",), ("tag",))]
         mutating = [call for call in mutating if call[0] != ("tag", "--list", "v*")]
         self.assertEqual(mutating, [])
 
+    def test_a_failed_fetch_refuses_before_any_change(self):
+        seams, git, stored, runner = seams_for(
+            git={
+                ("rev-parse", "--abbrev-ref", "HEAD"): (0, "master\n"),
+                ("status", "--porcelain"): (0, ""),
+                ("rev-parse", "HEAD"): (0, "abc123\n"),
+                ("rev-parse", "HEAD^{tree}"): (0, TREE + "\n"),
+                ("fetch", "origin"): (1, "fatal: unable to connect\n"),
+                ("tag", "--list", "v*"): (0, "v0.1.0\n"),
+            },
+            files={"/repo/CHANGELOG.md": CHANGELOG},
+            stamp=fresh_stamp(),
+        )
+        code, out, err = run_main(["0.2.0", "--dry-run"], seams)
+        self.assertEqual(code, 1)
+        self.assertIn("git fetch origin failed", err)
+        self.assertEqual(stored.writes, {})
+        self.assertEqual(runner.calls, [])
+
+    def test_a_failed_status_refuses_before_any_change(self):
+        seams, git, stored, runner = seams_for(
+            git={
+                ("rev-parse", "--abbrev-ref", "HEAD"): (0, "master\n"),
+                ("status", "--porcelain"): (1, "fatal: index lock exists\n"),
+                ("rev-parse", "HEAD"): (0, "abc123\n"),
+                ("rev-parse", "HEAD^{tree}"): (0, TREE + "\n"),
+                ("fetch", "origin"): (0, ""),
+                ("tag", "--list", "v*"): (0, "v0.1.0\n"),
+            },
+            files={"/repo/CHANGELOG.md": CHANGELOG},
+            stamp=fresh_stamp(),
+        )
+        code, out, err = run_main(["0.2.0", "--dry-run"], seams)
+        self.assertEqual(code, 1)
+        self.assertIn("git status failed", err)
+        self.assertNotIn("uncommitted changes", err)
+        self.assertEqual(stored.writes, {})
+
     def test_a_refusal_reports_and_changes_nothing(self):
-        seams, git, stored = seams_for(
+        seams, git, stored, runner = seams_for(
             git={
                 ("rev-parse", "--abbrev-ref", "HEAD"): (0, "master\n"),
                 ("status", "--porcelain"): (0, " M pyproject.toml\n"),
@@ -440,21 +561,21 @@ class DryRun(unittest.TestCase):
         self.assertEqual(stored.writes, {})
 
     def test_a_missing_version_is_a_usage_error(self):
-        seams, _, _ = seams_for()
+        seams, _, _, _ = seams_for()
         code, _, err = run_main([], seams)
         self.assertEqual(code, 4)
         self.assertIn("VERSION", err)
 
     def test_a_bad_version_is_a_usage_error(self):
-        seams, _, _ = seams_for()
+        seams, _, _, _ = seams_for()
         code, _, err = run_main(["nope"], seams)
         self.assertEqual(code, 4)
         self.assertIn("X.Y.Z", err)
 
 
 class RealRun(unittest.TestCase):
-    def test_a_run_bumps_commits_tags_and_prints_the_push(self):
-        seams, git, stored = seams_for(
+    def test_a_run_bumps_relocks_commits_tags_and_prints_the_push(self):
+        seams, git, stored, runner = seams_for(
             git={
                 ("rev-parse", "--abbrev-ref", "HEAD"): (0, "master\n"),
                 ("status", "--porcelain"): (0, ""),
@@ -463,24 +584,41 @@ class RealRun(unittest.TestCase):
                 ("rev-list", "--count", "HEAD..origin/master"): (0, "0\n"),
                 ("rev-list", "--count", "origin/master..HEAD"): (0, "0\n"),
                 ("tag", "--list", "v*"): (0, "v0.1.0\n"),
-                ("add", "pyproject.toml"): (0, ""),
+                ("add", "pyproject.toml", "uv.lock"): (0, ""),
                 ("commit", "-m", "chore(release): v0.2.0"): (0, ""),
                 ("tag", "-a", "v0.2.0", "-m", "v0.2.0"): (0, ""),
             },
             files={
                 "/repo/CHANGELOG.md": CHANGELOG,
                 "/repo/pyproject.toml": '[project]\nversion = "0.1.0"\n',
+                "/repo/uv.lock": 'version = "0.1.0"\n',
             },
             stamp=fresh_stamp(),
         )
+        lock_calls = []
+
+        def fake_lock(args, cwd):
+            lock_calls.append(tuple(args))
+            if tuple(args) == ("uv", "lock"):
+                stored.files["/repo/uv.lock"] = stored.files["/repo/uv.lock"].replace(
+                    "0.1.0", "0.2.0"
+                )
+                return 0, ""
+            raise AssertionError(f"unexpected run: {args!r}")
+
+        seams.run = fake_lock
         code, out, err = run_main(["0.2.0"], seams)
         self.assertEqual(code, 0, err)
         self.assertIn('version = "0.2.0"', stored.files["/repo/pyproject.toml"])
+        self.assertIn("0.2.0", stored.files["/repo/uv.lock"])
+        self.assertIn(("uv", "lock"), lock_calls)
+        self.assertIn("release: re-locked: uv lock refreshed uv.lock", out)
+        self.assertIn(("add", "pyproject.toml", "uv.lock"), [call for call, _ in git.calls])
         self.assertIn("release: push with: git push origin master v0.2.0", out)
         self.assertIn(("commit", "-m", "chore(release): v0.2.0"), [c for c, _ in git.calls])
 
-    def test_a_failed_add_refuses_with_exit_1(self):
-        seams, git, stored = seams_for(
+    def test_a_failed_lock_refuses_with_exit_1(self):
+        seams, git, stored, runner = seams_for(
             git={
                 ("rev-parse", "--abbrev-ref", "HEAD"): (0, "master\n"),
                 ("status", "--porcelain"): (0, ""),
@@ -489,7 +627,32 @@ class RealRun(unittest.TestCase):
                 ("rev-list", "--count", "HEAD..origin/master"): (0, "0\n"),
                 ("rev-list", "--count", "origin/master..HEAD"): (0, "0\n"),
                 ("tag", "--list", "v*"): (0, "v0.1.0\n"),
-                ("add", "pyproject.toml"): (1, "fatal: pathspec failed\n"),
+            },
+            files={
+                "/repo/CHANGELOG.md": CHANGELOG,
+                "/repo/pyproject.toml": '[project]\nversion = "0.1.0"\n',
+            },
+            stamp=fresh_stamp(),
+            run={("uv", "lock"): (1, "error: the lockfile is out of date\n")},
+        )
+        code, out, err = run_main(["0.2.0"], seams)
+        self.assertEqual(code, 1)
+        self.assertIn("release: uv lock failed", err)
+        self.assertNotIn("release: push with:", out)
+        committed = [call for call, _ in git.calls if call[:1] == ("commit",)]
+        self.assertEqual(committed, [])
+
+    def test_a_failed_add_refuses_with_exit_1(self):
+        seams, git, stored, runner = seams_for(
+            git={
+                ("rev-parse", "--abbrev-ref", "HEAD"): (0, "master\n"),
+                ("status", "--porcelain"): (0, ""),
+                ("rev-parse", "HEAD"): (0, "abc123\n"),
+                ("rev-parse", "HEAD^{tree}"): (0, TREE + "\n"),
+                ("rev-list", "--count", "HEAD..origin/master"): (0, "0\n"),
+                ("rev-list", "--count", "origin/master..HEAD"): (0, "0\n"),
+                ("tag", "--list", "v*"): (0, "v0.1.0\n"),
+                ("add", "pyproject.toml", "uv.lock"): (1, "fatal: pathspec failed\n"),
             },
             files={
                 "/repo/CHANGELOG.md": CHANGELOG,
@@ -499,11 +662,11 @@ class RealRun(unittest.TestCase):
         )
         code, out, err = run_main(["0.2.0"], seams)
         self.assertEqual(code, 1)
-        self.assertIn("release: git add pyproject.toml failed", err)
+        self.assertIn("release: git add pyproject.toml uv.lock failed", err)
         self.assertNotIn("release: push with:", out)
 
     def test_a_failed_commit_refuses_with_exit_1(self):
-        seams, git, stored = seams_for(
+        seams, git, stored, runner = seams_for(
             git={
                 ("rev-parse", "--abbrev-ref", "HEAD"): (0, "master\n"),
                 ("status", "--porcelain"): (0, ""),
@@ -512,7 +675,7 @@ class RealRun(unittest.TestCase):
                 ("rev-list", "--count", "HEAD..origin/master"): (0, "0\n"),
                 ("rev-list", "--count", "origin/master..HEAD"): (0, "0\n"),
                 ("tag", "--list", "v*"): (0, "v0.1.0\n"),
-                ("add", "pyproject.toml"): (0, ""),
+                ("add", "pyproject.toml", "uv.lock"): (0, ""),
                 ("commit", "-m", "chore(release): v0.2.0"): (1, "fatal: hook declined\n"),
             },
             files={
@@ -527,7 +690,7 @@ class RealRun(unittest.TestCase):
         self.assertNotIn("release: push with:", out)
 
     def test_a_failed_tag_loses_the_race_with_exit_2(self):
-        seams, git, stored = seams_for(
+        seams, git, stored, runner = seams_for(
             git={
                 ("rev-parse", "--abbrev-ref", "HEAD"): (0, "master\n"),
                 ("status", "--porcelain"): (0, ""),
@@ -536,7 +699,7 @@ class RealRun(unittest.TestCase):
                 ("rev-list", "--count", "HEAD..origin/master"): (0, "0\n"),
                 ("rev-list", "--count", "origin/master..HEAD"): (0, "0\n"),
                 ("tag", "--list", "v*"): (0, "v0.1.0\n"),
-                ("add", "pyproject.toml"): (0, ""),
+                ("add", "pyproject.toml", "uv.lock"): (0, ""),
                 ("commit", "-m", "chore(release): v0.2.0"): (0, ""),
                 ("tag", "-a", "v0.2.0", "-m", "v0.2.0"): (
                     128,
@@ -556,7 +719,7 @@ class RealRun(unittest.TestCase):
         self.assertNotIn("release: push with:", out)
 
     def test_a_vanished_version_line_refuses_with_exit_1(self):
-        seams, git, stored = seams_for(
+        seams, git, stored, runner = seams_for(
             git={
                 ("rev-parse", "--abbrev-ref", "HEAD"): (0, "master\n"),
                 ("status", "--porcelain"): (0, ""),
@@ -580,7 +743,7 @@ class RealRun(unittest.TestCase):
         self.assertEqual(mutating, [])
 
     def test_a_plan_without_a_push_command_refuses(self):
-        seams, _, _ = seams_for()
+        seams, _, _, _ = seams_for()
         lines = []
         code = release.apply([], (0, 2, 0), "/repo", seams, lines.append)
         self.assertEqual(code, 1)
@@ -588,26 +751,26 @@ class RealRun(unittest.TestCase):
 
 class Notes(unittest.TestCase):
     def test_notes_print_the_section(self):
-        seams, _, _ = seams_for(files={"/repo/CHANGELOG.md": CHANGELOG})
+        seams, _, _, _ = seams_for(files={"/repo/CHANGELOG.md": CHANGELOG})
         code, out, err = run_main(["--notes", "0.2.0"], seams)
         self.assertEqual(code, 0, err)
         self.assertTrue(out.startswith("### Highlights"))
         self.assertNotIn("## [0.2.0]", out)
 
     def test_notes_without_a_section_refuse(self):
-        seams, _, _ = seams_for(files={"/repo/CHANGELOG.md": CHANGELOG})
+        seams, _, _, _ = seams_for(files={"/repo/CHANGELOG.md": CHANGELOG})
         code, _, err = run_main(["--notes", "9.9.9"], seams)
         self.assertEqual(code, 1)
         self.assertIn("[9.9.9]", err)
 
     def test_notes_without_a_changelog_refuse(self):
-        seams, _, _ = seams_for(files={})
+        seams, _, _, _ = seams_for(files={})
         code, _, err = run_main(["--notes", "0.2.0"], seams)
         self.assertEqual(code, 1)
         self.assertIn("CHANGELOG.md", err)
 
     def test_notes_with_a_bad_version_are_a_usage_error(self):
-        seams, _, _ = seams_for()
+        seams, _, _, _ = seams_for()
         code, _, err = run_main(["--notes", "nope"], seams)
         self.assertEqual(code, 4)
 
