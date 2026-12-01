@@ -828,16 +828,34 @@ korapy sync --push
 
 ## Upgrading, backups, and where state lives
 
-Upgrade from a fresh checkout, the reverse of install:
+Quiesce the loop before an upgrade: hold the dispatch loop until no
+agent is live, reinstall from a fresh checkout, check health, then
+resume:
 
 ```sh
+korapy freeze start --reason upgrade
 make install
+korapy doctor
+korapy freeze end
 ```
 
-That reinstalls the tool in place. korapy supports one major version
-of each agent runtime at a time, so a runtime cutover is a single
-change: upgrade the runtime, re-run `korapy deps`, and read what the
-doctor says before the next pass.
+`freeze start` stops new starts at once and waits, reporting each
+poll, until no agent of a registered project is live, then records
+the freeze with its reason. `doctor` must read all ok before the next
+pass runs, and `freeze end` resumes dispatch. The shims agents exec
+run from the same checkout, so never `make install` under a running
+loop: an upgrade landing mid-pass can strand live agents on the old
+code.
+
+Every migration leaves an owner-only backup beside the store before
+bumping the schema version, and a quiet day leaves one daily backup;
+only the newest five are kept (`board-backup-*.sqlite` beside
+`board.sqlite`). A routine backup that cannot be written is skipped
+quietly and retried on the next open, so it never blocks a pass; the
+gap only matters at restore time. When the store fails to open, the
+error names the newest backup and the rebuild command: while the loop
+is held, restore the backup file over the store, or rebuild with
+`korapy sync --resync`.
 
 Back up the store while the loop is quiet. Pause the timer's effect
 with the pause file (the loop section above), wait for any live pass
@@ -863,7 +881,8 @@ Where state lives, so the copy covers it:
   `~/.config/korapy/`): `config.toml`, `accounts.toml`, the
   `projects.d/` registrations, and the dashboard API token file.
 - The state dir (`korapy paths state`): the board store
-  (`board.sqlite`), the drive lock, pause file and day counter, the
+  (`board.sqlite`) and its `board-backup-*.sqlite` backups, the
+  drive lock, pause file and day counter, the
   drive journal (`drive/journal.jsonl`), the quota ledger
   (`quota.json`), and the sessions tree. Never hand-edit the store:
   the pass, `sync` and `mirror` own its writes.

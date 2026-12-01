@@ -107,6 +107,16 @@ def cache_dir(env=None):
     return _resolve("KORAPY_CACHE", "XDG_CACHE_HOME", "~/.cache", env)
 
 
+def github_cache_dir(env=None):
+    """The host-shared GitHub read cache: `<cache>/github`, resolved here only.
+
+    The one resolver for the read cache root (docs/19, section 3): every
+    cache key builds under it, so no second copy of the location exists.
+    """
+    env = os.environ if env is None else env
+    return os.path.join(cache_dir(env), "github")
+
+
 def sessions_dir(env=None):
     """One directory per agent session: `KORAPY_SESSIONS`, else `<state>/sessions`."""
     env = os.environ if env is None else env
