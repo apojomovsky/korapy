@@ -95,6 +95,45 @@ class RecordReading(unittest.TestCase):
                 gh._note_rate_limit_headers(FakePacer(), '{"data": {}}', "core")
                 self.assertIsNone(budget.load())
 
+    def test_transport_mapping_records_the_budget(self):
+        from korapy.github import budget
+
+        with tempfile.TemporaryDirectory(prefix="korapy-budget-") as tmp:
+            with mock.patch.dict(os.environ, {"KORAPY_STATE": tmp}):
+                with mock.patch.object(gh, "_pacer", return_value=FakePacer()):
+                    gh.note_transport_headers(
+                        {
+                            "X-RateLimit-Limit": "5000",
+                            "X-RateLimit-Remaining": "4842",
+                            "X-RateLimit-Reset": "1800003600",
+                            "X-RateLimit-Resource": "core",
+                        },
+                        "core",
+                    )
+                    recorded = budget.load()
+        self.assertIsNotNone(recorded)
+        self.assertEqual(
+            recorded["buckets"]["rest"],
+            {"remaining": 4842, "limit": 5000, "resets_at": 1800003600.0},
+        )
+        self.assertIsNone(recorded["buckets"]["graphql"])
+
+    def test_transport_mapping_with_unusable_values_records_nothing(self):
+        from korapy.github import budget
+
+        with tempfile.TemporaryDirectory(prefix="korapy-budget-") as tmp:
+            with mock.patch.dict(os.environ, {"KORAPY_STATE": tmp}):
+                with mock.patch.object(gh, "_pacer", return_value=FakePacer()):
+                    gh.note_transport_headers(
+                        {
+                            "X-RateLimit-Limit": None,
+                            "X-RateLimit-Remaining": None,
+                            "X-RateLimit-Reset": None,
+                        },
+                        "core",
+                    )
+                    self.assertIsNone(budget.load())
+
 
 class SnapshotSection(unittest.TestCase):
     def recorded(self):
