@@ -766,9 +766,16 @@ def _show(doc):
             f" started {drive.get('started', 0)} skipped {skipped_total}"
             f" released {drive.get('released', 0)} gave up {drive.get('gave_up', 0)}"
         )
+        cap = drive.get("max_starts_per_day")
+        if cap is None:
+            cap_words = f"  {drive.get('starts_today', 0)} starts today (no daily cap)"
+        else:
+            cap_words = (
+                f"  {drive.get('starts_today', 0)}/{cap} starts today"
+                f" ({drive.get('starts_remaining', 0)} remaining)"
+            )
         print(
-            f"  {drive.get('starts_today', 0)}/{drive.get('max_starts_per_day', 0)} starts today"
-            f" ({drive.get('starts_remaining', 0)} remaining)"
+            cap_words
             + ("  paused: " + str(drive.get("pause_reason")) if drive.get("paused") else "")
             + ("  lock held" if drive.get("lock_held") else "")
         )
