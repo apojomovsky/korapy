@@ -19,7 +19,7 @@ import threading
 import unittest
 from importlib import resources
 
-from korapy import serve, webui
+from korapy import needsyou, registry, serve, webui
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 FIXTURE = ROOT / "docs" / "assets" / "dashboard-fixture.json"
@@ -42,20 +42,12 @@ HOME_SECTIONS = (
     "disk",
     "drive",
     "plan",
+    "holds",
     "attention",
 )
 
 STAGES = ["queued", "blocked", "working", "in review", "fixing", "shipping", "merged"]
 AGENT_STATUSES = ["running", "quiet", "lost", "failed", "ended"]
-NEEDS_YOU_KINDS = [
-    "decision",
-    "agent-lost",
-    "agent-failed",
-    "stuck",
-    "ci-failed",
-    "limit-blocked",
-    "doctor",
-]
 RETIRED_WORDS = ["stale", "stalled", "active", "live", "unheld", "confirmed", "claimed"]
 EXTRA_STATUSES = ["you", "ok", "warn"]
 
@@ -200,7 +192,6 @@ class HomeSourceDiscipline(unittest.TestCase):
         text = self.text()
         self.assertIn("STAGES", text)
         self.assertIn("AGENT_STATUSES", text)
-        self.assertIn("NEEDS_YOU_KINDS", text)
         # Server state reads (row.state/row.derived) are the snapshot's
         # own vocabulary, never shown words; strip them before asserting
         # the retired UI words stay out of the view.
@@ -235,6 +226,50 @@ class HomeSourceDiscipline(unittest.TestCase):
         self.assertIn("renderHome", shell)
         self.assertIn("refreshHomeView", shell)
 
+    def test_home_route_render_restores_the_focused_link(self):
+        shell = resources.files("korapy").joinpath("web/next/app.js").read_bytes().decode("utf-8")
+        # Both the route render and the poll refresh rebuild the view,
+        # so both restore focus to the link that had it.
+        self.assertEqual(shell.count("restoreHomeFocus(holder, key);"), 2)
+        self.assertIn("homeFocusKey", shell)
+
+    def test_word_table_kinds_match_the_server_kinds(self):
+        words = resources.files("korapy").joinpath("web/next/words.js").read_bytes().decode("utf-8")
+        match = re.search(r"NEEDS_YOU_KINDS\s*=\s*\{(.*?)\};", words, re.S)
+        self.assertIsNotNone(match, "NEEDS_YOU_KINDS")
+        assert match is not None
+        keys = re.findall(r'"([^"]+)"\s*:', match.group(1))
+        # The kinds are the server's vocabulary, not a copy of it: a new
+        # server kind fails here until the word table learns its meaning.
+        self.assertEqual(keys, list(needsyou.KINDS))
+
+    def test_unknown_needs_you_kinds_render_under_their_raw_text(self):
+        text = self.text()
+        # No gating on the word table: any non-empty string kind renders.
+        self.assertNotIn("NEEDS_YOU_KINDS", text)
+        self.assertIn('typeof item.kind === "string"', text)
+
+    def test_agents_list_uses_plain_list_roles(self):
+        text = self.text()
+        self.assertIn('setAttribute("role", "list")', text)
+        self.assertIn('setAttribute("role", "listitem")', text)
+        self.assertNotIn("listbox", text)
+        self.assertNotIn('"option"', text)
+
+    def test_agent_links_name_the_agent(self):
+        text = self.text()
+        self.assertIn('"Open agent " + id', text)
+
+    def test_quiet_bound_reads_the_snapshot_header(self):
+        text = self.text()
+        self.assertIn("quietBound", text)
+        self.assertIn("stale_s", text)
+        match = re.search(r"QUIET_AFTER_S = (\d+)", text)
+        self.assertIsNotNone(match, "QUIET_AFTER_S")
+        assert match is not None
+        # The fallback is the registry default, not a second copy of it.
+        self.assertEqual(int(match.group(1)), registry.default_config()["stale_s"])
+
 
 class HomeContract(unittest.TestCase):
     """Every field the Home view reads exists over the fixture."""
@@ -253,7 +288,7 @@ class HomeContract(unittest.TestCase):
         items = self.doc["needs_you"]["items"]
         self.assertTrue(items)
         for item in items:
-            self.assertIn(item["kind"], NEEDS_YOU_KINDS)
+            self.assertIn(item["kind"], needsyou.KINDS)
             for key in ("ref", "title", "why", "do", "link"):
                 self.assertIsInstance(item[key], str, (item, key))
                 self.assertTrue(item[key], (item, key))
@@ -331,7 +366,8 @@ class HomeVariants(unittest.TestCase):
         doc = fixture_doc()
         doc["attention"] = {"error": "attention section failed"}
         doc["quota"] = {"error": "quota section failed"}
-        for section in ("attention", "quota"):
+        doc["holds"] = {"error": "holds section failed"}
+        for section in ("attention", "quota", "holds"):
             body = doc[section]
             self.assertEqual(set(body), {"error"})
         text = home_bytes().decode("utf-8")

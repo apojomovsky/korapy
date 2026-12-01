@@ -456,6 +456,7 @@ def build(
     github_pacing=0.0,
     holds_view=None,
     needsyou_view=None,
+    stale_s=None,
 ):
     """The snapshot document from plain data (pure, except disk paths).
 
@@ -497,6 +498,9 @@ def build(
     is the collected needs-you inputs (`needsyou.gather`), or the
     exception collecting them raised; None reads no decisions, never
     an error, since decisions only exist after a sync writes them.
+    `stale_s` is the registry's quiet bound in seconds, stamped on the
+    fleet header for clients that derive quiet agents; None leaves the
+    key absent, like `project_shares`.
     Sections fail independently: a broken one reads `{"error": ...}`
     while the rest still print.
     """
@@ -525,6 +529,8 @@ def build(
                 header["now_iso"] = dashboard.now_iso(now)
             except Exception:  # noqa: BLE001 - a broken clock never breaks the header
                 header["now_iso"] = "unknown"
+            if stale_s is not None:
+                header["stale_s"] = stale_s
     if isinstance(quota_view, Exception):
         quota = _section_error(quota_view)
     else:
@@ -1139,6 +1145,7 @@ def collect_kwargs() -> dict:
         "github_pacing": github_pacing,
         "holds_view": holds_view,
         "needsyou_view": needsyou_view,
+        "stale_s": cfg["stale_s"],
     }
 
 

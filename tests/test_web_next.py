@@ -23,7 +23,7 @@ import threading
 import unittest
 from importlib import resources
 
-from korapy import serve, webui
+from korapy import needsyou, serve, webui
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 DESIGN = ROOT / "docs" / "assets" / "ui-redesign"
@@ -58,15 +58,6 @@ CSP = (
 
 STAGES = ["queued", "blocked", "working", "in review", "fixing", "shipping", "merged"]
 AGENT_STATUSES = ["running", "quiet", "lost", "failed", "ended"]
-NEEDS_YOU_KINDS = [
-    "decision",
-    "agent-lost",
-    "agent-failed",
-    "stuck",
-    "ci-failed",
-    "limit-blocked",
-    "doctor",
-]
 RETIRED_WORDS = ["stale", "stalled", "active", "live", "unheld", "confirmed", "claimed"]
 
 
@@ -373,7 +364,9 @@ class NextSourceDiscipline(unittest.TestCase):
         stages = re.findall(r'"([^"]+)"', found.group(1))
         self.assertEqual(stages, STAGES)
         self.assertEqual(keys_of("AGENT_STATUSES"), AGENT_STATUSES)
-        self.assertEqual(keys_of("NEEDS_YOU_KINDS"), NEEDS_YOU_KINDS)
+        # The kinds are the server's vocabulary, not a copy of it: a new
+        # server kind fails here until the word table learns its meaning.
+        self.assertEqual(keys_of("NEEDS_YOU_KINDS"), list(needsyou.KINDS))
 
     def test_retired_words_are_absent_from_words(self):
         text = next_bytes("words.js").decode("utf-8")

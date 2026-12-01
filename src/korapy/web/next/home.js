@@ -5,7 +5,7 @@
 // text. Every age derives from the snapshot's own now, never the browser
 // clock. Data reaches the DOM as text nodes only.
 
-import { STAGES, AGENT_STATUSES, NEEDS_YOU_KINDS } from "./words.js";
+import { STAGES, AGENT_STATUSES } from "./words.js";
 import { isErrorSection } from "../api.js";
 import {
   bandFor,
@@ -17,9 +17,21 @@ import {
   parseEpoch,
 } from "../fmt.js";
 
-// Seconds of silence before a running agent reads quiet. It matches the
-// registry's own stale bound, the one liveness cut on this host.
+// Seconds of silence before a running agent reads quiet. The bound
+// ships in the snapshot header from the registry's own setting; the
+// constant is only the fallback for a header built before it shipped,
+// kept equal to the registry default by the suite.
 export const QUIET_AFTER_S = 600;
+
+// The quiet bound in force: the snapshot header's, else the fallback.
+export function quietBound(doc) {
+  const header = doc && typeof doc === "object" ? doc.fleet_header : null;
+  const bound = header && typeof header === "object" ? header.stale_s : null;
+  if (typeof bound === "number" && Number.isFinite(bound) && bound > 0) {
+    return bound;
+  }
+  return QUIET_AFTER_S;
+}
 
 // Every snapshot section the Home view reads. An {"error"} body in any
 // of them renders a data problem line under the verdict, never a
@@ -77,7 +89,7 @@ function safeHash(href, fallback) {
 // the list; they fold into one line.
 const STATUS_RANK = { running: 0, quiet: 1, lost: 2, failed: 3 };
 
-export function agentStatus(row) {
+export function agentStatus(row, quietAfterS = QUIET_AFTER_S) {
   let status = "running";
   if (row && typeof row === "object") {
     if (row.state === "stale") {
@@ -91,7 +103,7 @@ export function agentStatus(row) {
     } else if (
       typeof row.idle_s === "number" &&
       Number.isFinite(row.idle_s) &&
-      row.idle_s >= QUIET_AFTER_S
+      row.idle_s >= quietAfterS
     ) {
       status = "quiet";
     }
@@ -262,7 +274,15 @@ function openLabel(item) {
     return "Open " + item.ref;
   }
   if (link.startsWith("#/a/")) {
-    return "Open agent";
+    // Name the agent so two agent rows never share a link name.
+    const raw = link.slice("#/a/".length);
+    let id = raw;
+    try {
+      id = decodeURIComponent(raw);
+    } catch {
+      id = raw;
+    }
+    return id ? "Open agent " + id : "Open agent";
   }
   return "Open limits";
 }
@@ -283,15 +303,21 @@ function needsSection(doc, nowMs) {
   const body = sectionOk(doc, "needs_you");
   const items =
     body && typeof body === "object" && Array.isArray(body.items) ? body.items : null;
-  const known =
+  // A kind the word table never saw still renders under its raw kind
+  // text, so a new server kind never vanishes silently while the
+  // verdict sentence still counts it.
+  const shown =
     items === null
       ? []
       : items.filter(
           (item) =>
-            item && typeof item === "object" && Object.hasOwn(NEEDS_YOU_KINDS, item.kind),
+            item &&
+            typeof item === "object" &&
+            typeof item.kind === "string" &&
+            item.kind !== "",
         );
   if (items !== null) {
-    const count = textEl("span", String(known.length), "count");
+    const count = textEl("span", String(shown.length), "count");
     count.setAttribute("data-tone", "you");
     head.appendChild(count);
   }
@@ -300,7 +326,7 @@ function needsSection(doc, nowMs) {
     section.appendChild(textEl("p", "The list failed to build.", "t3"));
     return section;
   }
-  if (known.length === 0) {
+  if (shown.length === 0) {
     const calm = document.createElement("div");
     calm.setAttribute("class", "all-clear");
     const line = document.createElement("p");
@@ -317,7 +343,7 @@ function needsSection(doc, nowMs) {
   }
   const list = document.createElement("ol");
   list.setAttribute("class", "needs__list");
-  for (const item of known) {
+  for (const item of shown) {
     const row = document.createElement("li");
     row.setAttribute("class", "need");
     const icon = document.createElement("span");
@@ -409,22 +435,26 @@ function runningSection(doc, nowMs) {
   title.setAttribute("id", "run-h");
   head.appendChild(title);
   const rows = sectionOk(doc, "agents");
+  const quietAfterS = quietBound(doc);
   const listed = Array.isArray(rows)
     ? rows
         .filter(
-          (row) => row && typeof row === "object" && agentStatus(row) !== "ended",
+          (row) => row && typeof row === "object" && agentStatus(row, quietAfterS) !== "ended",
         )
         .sort(
           (a, b) =>
-            (STATUS_RANK[agentStatus(a)] ?? 4) - (STATUS_RANK[agentStatus(b)] ?? 4),
+            (STATUS_RANK[agentStatus(a, quietAfterS)] ?? 4) -
+            (STATUS_RANK[agentStatus(b, quietAfterS)] ?? 4),
         )
     : null;
   const ended = Array.isArray(rows)
-    ? rows.filter((row) => row && typeof row === "object" && agentStatus(row) === "ended")
+    ? rows.filter(
+        (row) => row && typeof row === "object" && agentStatus(row, quietAfterS) === "ended",
+      )
     : [];
-  const active = listed === null ? 0 : listed.filter((row) => agentStatus(row) === "running" || agentStatus(row) === "quiet").length;
-  const lost = listed === null ? 0 : listed.filter((row) => agentStatus(row) === "lost").length;
-  const failed = listed === null ? 0 : listed.filter((row) => agentStatus(row) === "failed").length;
+  const active = listed === null ? 0 : listed.filter((row) => agentStatus(row, quietAfterS) === "running" || agentStatus(row, quietAfterS) === "quiet").length;
+  const lost = listed === null ? 0 : listed.filter((row) => agentStatus(row, quietAfterS) === "lost").length;
+  const failed = listed === null ? 0 : listed.filter((row) => agentStatus(row, quietAfterS) === "failed").length;
   let meta = active + " running";
   if (lost > 0) {
     meta += ", " + lost + " lost";
@@ -452,7 +482,7 @@ function runningSection(doc, nowMs) {
   }
   const list = document.createElement("div");
   list.setAttribute("class", "agents");
-  list.setAttribute("role", "listbox");
+  list.setAttribute("role", "list");
   list.setAttribute("aria-label", "Agents");
   const headRow = document.createElement("div");
   headRow.setAttribute("class", "agents__head eyebrow");
@@ -462,12 +492,11 @@ function runningSection(doc, nowMs) {
   }
   list.appendChild(headRow);
   for (const row of listed) {
-    const status = agentStatus(row);
+    const status = agentStatus(row, quietAfterS);
     const id = typeof row.id === "string" && row.id ? row.id : null;
     const node = document.createElement(id ? "a" : "div");
     node.setAttribute("class", "agent");
-    node.setAttribute("role", "option");
-    node.setAttribute("aria-selected", "false");
+    node.setAttribute("role", "listitem");
     if (id) {
       node.setAttribute("href", "#/a/" + encodeURIComponent(id));
     }

@@ -35,6 +35,7 @@ from korapy import (
     netbind,
     paths,
     projects,
+    registry,
     serve,
     settings,
     snapshot,
@@ -439,7 +440,7 @@ class CollectDivergence(unittest.TestCase):
             mock.patch("korapy.settings.load", return_value=resolved),
             mock.patch("korapy.projects.load_all", return_value=[]),
             mock.patch("korapy.units.list_units", return_value=[]),
-            mock.patch("korapy.registry.config", return_value={"count_toward_cap": True}),
+            mock.patch("korapy.registry.config", return_value=registry.default_config()),
             mock.patch("korapy.registry.visible", return_value=registry_view),
             mock.patch("korapy.accounts.providers", return_value=["prov-a"]),
             mock.patch("korapy.quota_ledger.load", return_value={"ledger": True}),
@@ -1106,7 +1107,7 @@ class CollectWiring(unittest.TestCase):
             mock.patch("korapy.settings.load", return_value=resolved),
             mock.patch("korapy.projects.load_all", return_value=[]),
             mock.patch("korapy.units.list_units", return_value=[]),
-            mock.patch("korapy.registry.config", return_value={"count_toward_cap": True}),
+            mock.patch("korapy.registry.config", return_value=registry.default_config()),
             mock.patch("korapy.registry.visible", return_value=registry_view),
             mock.patch("korapy.accounts.providers", return_value=["prov-a"]),
             mock.patch("korapy.quota_ledger.load", return_value={"ledger": True}),
@@ -2391,7 +2392,7 @@ class StreamSettings(unittest.TestCase):
 
 class DigestVolatility(unittest.TestCase):
     def test_volatile_keys_constant_names_now_and_read_at(self):
-        self.assertEqual(serve.VOLATILE_KEYS, frozenset({"now", "read_at"}))
+        self.assertEqual(serve.VOLATILE_KEYS, frozenset({"now", "now_iso", "read_at"}))
 
     def test_digest_ignores_top_level_volatile_keys(self):
         self.assertEqual(
@@ -2402,6 +2403,11 @@ class DigestVolatility(unittest.TestCase):
     def test_digest_ignores_nested_read_at(self):
         before = {"quota": {"prov": {"read_at": 1.0, "stale": False}}}
         after = {"quota": {"prov": {"read_at": 2.0, "stale": False}}}
+        self.assertEqual(serve._digest(before), serve._digest(after))
+
+    def test_digest_ignores_restamped_header_now_iso(self):
+        before = {"fleet_header": {"host": "host-1", "now_iso": "2026-01-01T00:00:00.000001+00:00"}}
+        after = {"fleet_header": {"host": "host-1", "now_iso": "2026-01-01T00:00:01.000002+00:00"}}
         self.assertEqual(serve._digest(before), serve._digest(after))
 
     def test_digest_moves_on_real_change(self):
@@ -2415,11 +2421,17 @@ class TickingBuilder:
 
     def __init__(self):
         self.n = 0
+        self.tick = 0
 
     def __call__(self):
+        self.tick += 1
         return {
             "schema_version": 1,
-            "fleet_header": {"host": "host-1", "now": time.time()},
+            "fleet_header": {
+                "host": "host-1",
+                "now": time.time(),
+                "now_iso": f"2026-01-01T00:00:00.{self.tick:06d}+00:00",
+            },
             "quota": {"prov": {"read_at": time.time(), "stale": False}},
             "n": self.n,
         }

@@ -229,10 +229,33 @@ function fingerprint(doc) {
   }
 }
 
+// The focused in-page link, if any: a poll or an anchor hop rebuilds
+// the view from scratch, so the focused link is found again by its
+// href and given focus back instead of dropping it to the body.
+function homeFocusKey(holder) {
+  const active = document.activeElement;
+  if (active && holder.contains(active) && active.getAttribute) {
+    return active.getAttribute("href");
+  }
+  return null;
+}
+
+function restoreHomeFocus(holder, key) {
+  if (!key) {
+    return;
+  }
+  const next = holder.querySelector('[href="' + CSS.escape(key) + '"]');
+  if (next) {
+    next.focus({ preventScroll: true });
+  }
+}
+
 function renderHomeView() {
   const holder = document.getElementById("view");
+  const key = homeFocusKey(holder);
   renderHome(holder, state.doc, state.snapshotNowS);
   state.homePrint = fingerprint(state.doc);
+  restoreHomeFocus(holder, key);
 }
 
 function refreshHomeView() {
@@ -241,19 +264,10 @@ function refreshHomeView() {
   if (print !== null && print === state.homePrint) {
     return;
   }
-  const active = document.activeElement;
-  const key =
-    active && holder.contains(active) && active.getAttribute
-      ? active.getAttribute("href")
-      : null;
+  const key = homeFocusKey(holder);
   renderHome(holder, state.doc, state.snapshotNowS);
   state.homePrint = print;
-  if (key) {
-    const next = holder.querySelector('[href="' + CSS.escape(key) + '"]');
-    if (next) {
-      next.focus({ preventScroll: true });
-    }
-  }
+  restoreHomeFocus(holder, key);
 }
 
 function renderView(route) {
