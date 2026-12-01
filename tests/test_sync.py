@@ -164,6 +164,53 @@ class SyncRepoTest(StoreCase):
         self.assertTrue(snapshot[(REPO, 9)].from_fork)
         self.assertTrue(snapshot[(REPO, 9)].external)
 
+    def test_successful_pr_reading_heals_a_guessed_flag(self):
+        self.stored(9, kind="pr", from_fork=True, tracker_updated_at=T0 - 100)
+        rows = {(row.repo, row.number): row for row in self.store.poll_snapshot()}
+        self.assertTrue(rows[(REPO, 9)].external)
+        feed = FakeTracker(
+            [reading(repo=REPO, number=9, kind="pr", from_fork=False, updated_at=T0)]
+        )
+        result = sync.sync_repo(self.store, feed, REPO, operators=["alice"], now=T0, cursor=None)
+        self.assertEqual(result.items_seen, 1)
+        self.assertEqual(result.errors, ())
+        rows = {(row.repo, row.number): row for row in self.store.poll_snapshot()}
+        self.assertFalse(rows[(REPO, 9)].from_fork)
+        self.assertFalse(rows[(REPO, 9)].external)
+
+    def test_failed_lookup_keeps_a_correct_row_and_cursor(self):
+        from tests.test_tracker import FakeRun, item_payload
+
+        from korapy.github import tracker as ghtracker
+
+        self.stored(9, kind="pr", from_fork=False, tracker_updated_at=T0 - 100)
+        rows = {(row.repo, row.number): row for row in self.store.poll_snapshot()}
+        self.assertFalse(rows[(REPO, 9)].external)
+        gh = FakeRun()
+        cursor = tracker.format_cursor(T0 - 100)
+        gh.add(
+            f"repos/{REPO}/issues?state=all&sort=updated&direction=asc&per_page=100&since={cursor}",
+            [item_payload(10, pull_request={}, updated_at=tracker.format_cursor(T0))],
+        )
+        gh.fail(f"repos/{REPO}/pulls/10")
+        result = sync.sync_repo(
+            self.store,
+            ghtracker.GithubTracker(gh),
+            REPO,
+            operators=["alice"],
+            now=T0,
+            cursor=cursor,
+        )
+        self.assertEqual(result.items_seen, 0)
+        self.assertEqual(result.cursor, cursor)
+        self.assertEqual(len(result.errors), 1)
+        rows = {(row.repo, row.number): row for row in self.store.poll_snapshot()}
+        self.assertEqual(
+            (rows[(REPO, 9)].title, rows[(REPO, 9)].from_fork, rows[(REPO, 9)].external),
+            ("Title", False, False),
+        )
+        self.assertNotIn((REPO, 10), rows)
+
     def test_rejected_feed_is_refused_not_an_error(self):
         class RejectingTracker(FakeTracker):
             def changes(self, repo, cursor):
