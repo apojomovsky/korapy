@@ -104,6 +104,32 @@ verbs is [`guide.md`](guide.md); every setting they read is listed in
 
 `korapy takeoff` gates a worktree on eight checks: the remote base (read fresh with `git ls-remote`, never from a local tracking ref), the ticket worktree (under the `git.worktrees` root, on a `git.branch` ticket branch, clean, merged up with the base), the commit rules (`git.commits.conventional`), the em-dash rule (`checks.no_em_dash`), the PR body link and review record, the leak guard, the approving review record on the head commit (`review.required`), and the `checks.takeoff` commands (`checks.test` by default, `--test` adds it when it is not already listed; a command that runs past `checks.timeout_s`, 1800 seconds by default, fails the check). A command that a project's `[heavy]` table lists runs through the heavy lane instead of beside it: in a transient scope with CPU and memory limits from the lane budget, with role `takeoff`, recording one ledger row per run with the host cores, memory and interpreter; an unlisted command runs as before. Takeoff exits 0 when every check passes, 1 on a failure, 3 when the remote cannot be read or a lane scope cannot be created, and 4 on usage or configuration. Each check reports `ok`, `FAIL` (with its fix line), `skipped`, or `planned`; rows that echo repository content are scrubbed with the leak guard's terms, so takeoff output never names a private term and is safe to paste into a PR. Repeatable `--skip NAME` waives one policy check (`commits`, `em-dash`, `body`, `leak`, `review` or `checks`) and records the skip: the `--json` row carries `skipped_by: "flag"` with detail `skipped by --skip NAME`, and the text line reads `takeoff NAME: skipped - skipped by --skip NAME`. A skip turned off in config reports `skipped_by: "config"` instead. The identity checks (`base`, `worktree`) establish what is being gated and cannot be skipped, and an unknown check name is refused; both are exit 4. `--plan` reports each configured command as a `planned` row with the command string as detail, without running anything; exit codes mirror the resolved rows.
 
+## Release
+
+`korapy --version` prints the installed version and the commit it was
+built from, for example `korapy 0.2.0 (commit 01234567...)`. The
+version lives once in `pyproject.toml`; the build commit is stamped at
+build time and otherwise read from the checkout. Every pushed `v*` tag
+builds the wheel and the sdist on a clean runner, checks the tag
+equals the package version, and publishes a GitHub release carrying the
+wheel, the sdist, `SHA256SUMS` and the changelog section; releases stay
+marked pre-release while the major version is 0.
+
+Two make targets drive this from a checkout: `make dist` builds the
+wheel and the sdist into `dist/` with `SHA256SUMS` beside them;
+`make release VERSION=X.Y.Z` (with `DRY=1` for a dry run) fetches the
+remote first, then gates on a clean tree in sync with it, a version
+past the last tag, a curated changelog section and a fresh `make check`
+proof, then bumps the version, re-locks with `uv lock`, commits both
+files as `chore(release): vX.Y.Z`, tags it, and prints the push command.
+It exits 0 on a release (or a clean dry run), 1 when a gate says no or
+a release step fails, 2 when the tag appeared mid-release, 3 when the
+remote cannot be read (the fetch failed or its state is unknown), and 4
+on usage. A wrong branch, an unreadable status or a dirty tree is
+refused before any fetch, so even a dry run contacts the remote only
+once the local gates pass. Installing a named release and rolling back to the previous wheel are
+in the [guide's upgrading section](guide.md#upgrading-backups-and-where-state-lives).
+
 ## Exit codes
 
 Exit codes are a public interface; scripts branch on them.
