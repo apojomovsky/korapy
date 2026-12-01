@@ -1010,6 +1010,7 @@ def paced_run_with_reset_wait(
     now=None,
     sleep=None,
     stop=None,
+    caller="drive",
 ) -> str:
     """`paced_run` under the reset-wait retry (docs/19, section 1).
 
@@ -1018,6 +1019,7 @@ def paced_run_with_reset_wait(
     is the runner the forge and tracker adapters are wired with in
     production, so an in-process caller waits the way a script would.
     `budget_s` defaults to the bound resolved once per process;
+    `caller` names the call-log tag (default `"drive"`);
     tests inject a fake clock, sleep, and stop.
     """
     from korapy.github.retry import run_with_reset_wait
@@ -1025,7 +1027,7 @@ def paced_run_with_reset_wait(
     active_pacer = _ResetWaitPacer(_pacer() if pacer is None else pacer)
     return run_with_reset_wait(
         lambda call_args: paced_run(
-            call_args, cost=cost, timeout=timeout, run=run, pacer=active_pacer
+            call_args, cost=cost, timeout=timeout, run=run, pacer=active_pacer, caller=caller
         ),
         list(args),
         budget_s=_default_budget_s() if budget_s is None else budget_s,

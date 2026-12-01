@@ -307,6 +307,46 @@ class PacedRunIntegrationTest(unittest.TestCase):
         self.assertIn("giving up after 50s", str(caught.exception))
         self.assertEqual(clock.sleeps, [])
 
+    def test_the_caller_tag_threads_through_to_the_paced_call(self):
+        clock = Clock()
+        seen = {}
+
+        def fake_paced(args, **kwargs):
+            seen.update(kwargs)
+            return "ok"
+
+        with mock.patch.object(gh, "paced_run", side_effect=fake_paced):
+            out = gh.paced_run_with_reset_wait(
+                ["api", "repos/acme/lib/pulls/7"],
+                run=lambda args, **kwargs: "unused",
+                pacer=StubPacer(),
+                budget_s=1800.0,
+                now=clock.now,
+                sleep=clock.sleep,
+                caller="merge",
+            )
+        self.assertEqual(out, "ok")
+        self.assertEqual(seen.get("caller"), "merge")
+
+    def test_the_caller_tag_defaults_to_drive(self):
+        clock = Clock()
+        seen = {}
+
+        def fake_paced(args, **kwargs):
+            seen.update(kwargs)
+            return "ok"
+
+        with mock.patch.object(gh, "paced_run", side_effect=fake_paced):
+            gh.paced_run_with_reset_wait(
+                ["api", "repos/acme/lib/pulls/7"],
+                run=lambda args, **kwargs: "unused",
+                pacer=StubPacer(),
+                budget_s=1800.0,
+                now=clock.now,
+                sleep=clock.sleep,
+            )
+        self.assertEqual(seen.get("caller"), "drive")
+
 
 class GraphqlRun:
     """A scripted raw `gh` runner: one outcome per call, kwargs accepted."""
