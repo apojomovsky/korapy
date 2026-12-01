@@ -308,7 +308,7 @@ class BackedEnsureTest(unittest.TestCase):
     def test_ensure_runs_the_rest_label_calls(self):
         calls = []
 
-        def run(args):
+        def run(args, **kwargs):
             calls.append(list(args))
             if list(args) == ["api", f"repos/{REPO}/labels?per_page=100&page=1"]:
                 return "[]"
