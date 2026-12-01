@@ -155,8 +155,10 @@ numbers: the handle is the most it exposes.
 
 The same map answers who may be named in a session under #1027, who
 the loop picks up, who a reviewer reviews, and who gets which
-message. Listed accounts may be named in a session at or below
-their level without a fresh maintainer approval each time; unlisted
+message. A session may touch a listed account's items only when a
+maintainer-written prompt names that account in that session; the
+list is then consulted only as the level ceiling (work proceeds at
+or below the listed level), never as the authorizer. Unlisted
 accounts still need the maintainer to name them explicitly in that
 session. No second list exists: no session allowlist, no reviewer
 allowlist, no notifier allowlist.
@@ -174,9 +176,11 @@ mapping)`, returning the level name or the empty string, with the
 mapping from section 2's single parser. Each gate consults it with
 the item's author and the repo's trust map before refusing, at its
 own minimum level: reviewer launches admit `known` and above (a
-review writes only the review record and the one comment, through
-direct tracker calls admitted at `known` at their call sites, all
-routed through the same helper); worker and fix launches, and the
+review writes only the review record and the one comment, and
+`known`-level triage writes only the seen label and the derived
+triage proposal, each through direct tracker calls admitted at
+`known` at their call sites, all routed through the same helper);
+worker and fix launches, and the
 agent/status writes they need, admit `trusted` and above, so the
 claim path and the mirror admit `trusted` and above (`release` and
 `adopt_claim` keep their no-raise behaviour at every level, which is
@@ -190,9 +194,11 @@ membership; order and repeats never count), so no call site
 reimplements the comparison and the two can never drift.
 
 Anything below the gate's level refuses exactly as today, with the
-same exit codes and the same drop reasons (a revoked write drops as
-`trust-revoked`, section 8, so the journal tells it apart from
-`external`).
+same exit codes and the same drop reasons (a revoked queued write
+drops as `trust-revoked`, section 8, so the journal tells it apart
+from `external`; direct tracker call sites instead re-evaluate
+`trust_level` before each write and refuse with exit 1 once the
+level is gone).
 
 The `TicketRow` contract in doc 04 section 2 gains one PROPOSED
 plain-data field, for example `trust: str`, carrying the level name
@@ -255,7 +261,10 @@ author is `flow`; the section 4 path filter passes on the head
 diff; the diff-size limit passes (PROPOSED `trust.max_diff_lines`,
 default 2000 added plus removed lines, registered and documented
 beside `tracker.trust`); and the held run belongs to the reviewed
-head sha. When any condition fails, or the level is below `flow`,
+head sha. `trust.max_diff_lines` is global: one host-wide value
+under the `trust.` prefix applying the same limit to every repo,
+while `tracker.trust` stays per-`[[repo]]`. When any condition
+fails, or the level is below `flow`,
 the loop never calls it: it records a "needs you: approve
 workflows" attention item (dashboard attention band and notifier
 channel, docs/24) and the pull request waits. Approval is once per
@@ -287,11 +296,17 @@ paths. No @-mention is needed: the author is notified already.
   checks green on this head. A maintainer merges.`
 - merged with thanks: `Merged. Thanks for the contribution.`
   (posted by the loop after it observes the human merge.)
+- sent back to a human: `Needs a maintainer: <reason>. Automation
+  stops here.` (path-filter hit or red CI at `flow`; the only
+  template section 4 may trigger.)
 
 Cap: at most one comment per stage transition and at most six
 comments per pull request in total. Further events update only the
 review record and the derived ticket. The cap is enforced beside
-the renderer (counted in the review record), with tests.
+the renderer (counted in the review record), with tests. Priority
+under the cap goes to terminal states: sent-back and ready-for-merge
+are always posted, and an earlier non-terminal stage comment is
+skipped instead once six are posted.
 
 ## 7. Issues from trusted accounts
 
@@ -309,9 +324,11 @@ applies them only after confirmation. The list grants visibility at
 - Compromised account: removing or lowering the entry stops all new
   work on the next pass: no new claims, launches, approvals, or
   comments. In-flight runs are not killed by the trust pass itself:
-  a run already launched finishes, its further tracker writes drop
-  with reason `trust-revoked`, and the stuck sweep releases the
-  claim at the pass end like any claim whose eligibility withdrew.
+  a run already launched finishes, its queued tracker writes drop
+  with reason `trust-revoked`, its direct tracker call sites
+  re-check `trust_level` before each write and refuse (exit 1) once
+  the level is gone, and the stuck sweep releases the claim at
+  the pass end like any claim whose eligibility withdrew.
   Compromise differs from ordinary removal in one respect: for a
   suspected compromise the maintainer additionally freezes the loop
   (`korapy freeze start`) and stops the ticket's live agents
@@ -367,7 +384,9 @@ clone of another project):
    policy, reviewer-takeover verdicts, session naming (#1027) and
    workflow approval, plus the `TicketRow.trust` field, with tests
    proving a trusted row passes at its level, an unlisted login
-   refuses exactly as today (exit 1), and a malformed entry exits 4.
+   refuses exactly as today (exit 1), a malformed entry exits 4,
+   and a `known`-only triage label lands through the admitted
+   direct-call path.
 3. Execution and approval: the sandbox, the path filter, the
    diff-size limit, and the forge approval call, with tests proving
    approval happens only at `flow` with a clean filter and a small
