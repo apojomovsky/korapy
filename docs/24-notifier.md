@@ -56,8 +56,12 @@ PROPOSED: one interface, two functions beside the existing pure cores:
   tuple of option strings and `receipt` carries the transport's
   message id plus the dedupe key from section 2.
 - `poll(cursor) -> (answers, cursor)`, where each answer carries a
-  message id, the chosen option index, and the responder tag the
-  transport reports.
+  message id, the option-list generation and the chosen option index
+  (section 1, Telegram), and the responder tag the transport reports.
+  The answer path verifies the responder against the configured
+  credentials (section 4) before mapping an answer onto
+  `decision.record`: an answer from anyone else is ignored, logged
+  without its body, and records nothing.
 
 What the maintainer reads is rendered by pure functions over plain
 data: `select(items) -> [notification]` picks the notifiable rows from
@@ -66,9 +70,11 @@ buttons)` builds the message text and the numbered option buttons. The
 send path only reads files, calls `select`, `render`, and at most one
 transport call; the answer path only maps an answer onto one
 `decision.record` call (section 2). Exit codes follow the public table:
-0 sent (or an answer recorded), 1 nothing to send (empty, muted,
-quiet hours, or capped: a gate said no), 3 the transport is
-unreachable, 4 usage or configuration.
+0 sent (or an answer recorded), 1 nothing to send yet (empty, muted,
+capped, or deferred to the end of quiet hours: a gate said no or not
+yet),
+2 a concurrent notify run lost the single-instance lock (section 2),
+3 the transport is unreachable, 4 usage or configuration.
 
 One seam per tool: the Telegram adapter owns exactly one injectable
 HTTP function, for example `post_json(url, payload)`, used for both
@@ -86,12 +92,20 @@ Adapters:
 - Telegram (the first real adapter): `sendMessage` with an inline
   keyboard, one button per option, numbered in the text with the
   recommended option marked (section 2). `callback_data` carries only
-  the message id and the option index (opaque, within the transport's
-  size limit): no ticket refs, no decision text, no secrets. Answers
-  arrive through long-poll `getUpdates` with a stored cursor: no
-  inbound port, no public URL, nothing to serve. A newer option list
-  for the same message id supersedes the old one; tapping a stale
-  button answers nothing and reports which message is current.
+  the message id, an option-list generation counter, and the option
+  index (opaque, compact, within the transport's 64-byte size limit):
+  no ticket refs, no decision text, no secrets. The send path stores
+  `(message id -> generation, option list)` beside the sent state
+  (section 2); editing the option list in place reuses the message id
+  with the next generation. Answers arrive through long-poll
+  `getUpdates` with a stored cursor: no inbound port, no public URL,
+  nothing to serve. The index-to-text mapping happens at answer time
+  against the stored option list for the tapped generation: a tap
+  whose generation no longer matches the stored one is stale, answers
+  nothing, and reports which message is current. The adapter accepts
+  only answers whose chat matches the configured chat id (section 4);
+  anything else is ignored and logged without its body, and records
+  nothing (section 2).
 - Later adapters (ntfy and others) implement the same two functions.
   A second interface for a second transport is a bug, even when the
   two agree today.
@@ -114,8 +128,12 @@ a tapped answer and a typed `korapy decision record` of the same option
 land the same record, and a retry of either posts nothing twice.
 
 (b) The fleet cannot make progress, each with its evidence, each
-deduplicated by a key of `(category, ref, state)` beside the event
-queue's own `(kind, ref, state)` dedupe:
+deduplicated by a key of `(category, ref, state)` derived from the
+event queue's own `(kind, ref, state)` dedupe (section 5 and T6 pin
+the mapping). The sent state and the poll cursor live in files
+resolved through exactly one helper each in `paths` (PROPOSED
+`notify_sent_state_path` and `notify_poll_cursor_path`, defaulting
+under the state dir), beside the queue's own state:
 
 1. the loop stopped or failing (a drive pass error row or a stopped
    timer the doctor names);
@@ -131,7 +149,26 @@ A key notifies once, then stays silent for PROPOSED
 re-report it. When the key clears, one recovery message goes out
 (`recovered: <category> <ref>`), and the key is forgotten. Silence
 between the first message and the recovery is the feature: a stuck
-ticket sends two messages total, not one per pass.
+ticket sends two messages total, not one per pass. A cleared key
+starts a new episode: a re-appearing cause notifies anew at once,
+with the interval reset.
+
+Recovery messages obey the same controls as any send (section 3):
+`notify.enabled` false sends nothing (no recovery either), a muted
+category stays silent, quiet hours defer the recovery to the window's
+end, and a recovery counts against `max_per_hour` and `max_per_day`
+like any send. A recovery refused by a cap or deferred by quiet
+hours is retried on a later run; it is never dropped silently.
+
+Only one notify run holds the send path at a time, like doc 29
+section 8: the run takes a single-instance lock (PROPOSED
+`notify_lock_path` through `paths`, beside the sent state) around
+the check-then-send, so two overlapping runs cannot both pass the
+dedupe check and double-send. The loser records `race-lost`, sends
+nothing, and exits 2. Pruning reuses the queue's own proof: a sent
+key is removed only after its recovery is sent, and the poll cursor
+advances only past processed answers, so nothing not yet delivered
+is ever deleted.
 
 (c) Nothing else pushes. Merges, reviews, new PRs and routine events
 never notify; the digest covers them on demand: PROPOSED `korapy
@@ -153,7 +190,11 @@ counts against the counters the status output shows:
 - PROPOSED `notify.quiet_hours`, default `23:00-07:00` local: sends
   inside the window wait for the window's end (decisions included;
   the digest stays readable). The window is one setting in one place,
-  read by the send path and reported by the status output.
+  read by the send path and reported by the status output. A deferred
+  send exits 1 with reason `deferred-quiet` and counts the deferral in
+  the status counters; it counts against `max_per_hour` and
+  `max_per_day` only when it is actually sent after the window, never
+  while waiting.
 - PROPOSED `notify.muted`, default empty: per-category mute
   (`decision`, `stuck`, `quota`, `budget`, `loop`). A muted category
   reads as nothing to send, never as an error.
@@ -180,8 +221,10 @@ copy; the value is never stored, never logged, and never leaves the
 host except toward the transport. A missing or unreadable file refuses
 the send with exit 4 (configuration), naming the path but nothing in
 it. The public repository contains no ids: no token, no chat id, no
-bot name. The leak scan asserts the tree carries no token-shaped
-secret, like every other secret the tree refuses.
+bot name. PROPOSED: the leak scan asserts the tree carries no
+token-shaped secret, like every other secret the tree refuses
+(T5 extends the staged scan, which today covers em-dash, conflict
+markers, emails, IPs and home paths).
 
 ## 5. One source with the dashboard
 
@@ -227,18 +270,26 @@ docs-freshness rule.
 - T3: the Telegram adapter and the answer path. `sendMessage` with
   the inline keyboard through the injected seam; `getUpdates` long
   poll with a stored cursor; tapping maps onto one in-process
-  `decision.record` call with the option text. Acceptance with fakes:
-  one tap records exactly the comment a typed record would post
-  (whole-line check, label removal, logbook); a stale button answers
-  nothing and names the current message; no call passes the refusing
-  network fake except through the seam.
+  `decision.record` call with the option text, mapped at answer time
+  against the stored option list for the tapped generation. Acceptance
+  with fakes: one tap records exactly the comment a typed record would
+  post (whole-line check, label removal, logbook); a stale-generation
+  tap answers nothing and names the current message; an answer from a
+  chat other than the configured chat id is ignored, logged without
+  its body, and records nothing; no call passes the refusing network
+  fake except through the seam.
 - T4: the controls. `notify.enabled` default false, quiet hours
   deferral, per-category mute, the hourly and daily caps with
   counters, `notify.min_interval_s` per key, and the one-line-per-send
-  log. Acceptance: disabled sends nothing; a muted category exits 1;
-  caps refuse with counters; a re-reported key stays silent inside the
-  interval; each send appends exactly one log line with no secret in
-  it.
+  log, plus the single-instance lock (loser exits 2, section 2).
+  Acceptance: disabled sends nothing; a muted category exits 1; a send
+  inside quiet hours defers to the window's end, exits 1 with reason
+  `deferred-quiet`, and consumes no hourly or daily cap until actually
+  sent; caps refuse with counters; a re-reported key stays silent
+  inside the interval; a recovery obeys mute, quiet hours and the caps
+  like any send and is retried, never dropped; an overlapping run
+  exits 2 and sends nothing; each send appends exactly one log line
+  with no secret in it.
 - T5: secrets and the doctor row. `notify_credentials_path` through
   `paths`, read at call time, mode 0600, missing file exits 4 naming
   the path; a `notify-credentials` doctor row (fail when enabled
@@ -248,10 +299,14 @@ docs-freshness rule.
   fixture.
 - T6: the shared source and recovery. Notifier and `attention` agree
   on canned inputs (a test feeds both and diffs the lists); one
-  recovery message per cleared key; the sent-state file shape and its
-  pruning beside the queue's own pruning. Acceptance: identical lists
-  for identical inputs; a cleared key sends exactly one `recovered`
-  line; a re-appearing key notifies anew.
+  recovery message per cleared key; the sent-state and cursor files
+  through `notify_sent_state_path` and `notify_poll_cursor_path`
+  (section 2) with pruning that deletes a sent key only after its
+  recovery is sent. Acceptance: identical lists for identical inputs;
+  every `(category, ref, state)` key maps onto its `(kind, ref, state)`
+  queue row and back; a cleared key sends exactly one `recovered`
+  line; a re-appearing key notifies anew at once with the interval
+  reset; pruning never deletes a key whose recovery is still unsent.
 
 ## 7. Options
 
