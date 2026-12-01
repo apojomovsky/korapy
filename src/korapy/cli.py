@@ -103,26 +103,36 @@ def cmd_paths(args: argparse.Namespace) -> int:
     return OK
 
 
+def _projects_live_counts(registered):
+    """`{name: live}` per registered project, from the host registry settings."""
+    if not registered:
+        return {}
+    try:
+        return launch.project_live_counts(registered, units.list_units, registry.config())
+    except units.UnitsError as err:
+        print(f"korapy: {err}", file=sys.stderr)
+        raise
+    except settings.SettingsError as err:
+        print(f"korapy: {err}", file=sys.stderr)
+        raise
+
+
 def cmd_projects(args: argparse.Namespace) -> int:
     import json
 
+    if getattr(args, "projects_verb", None) == "share":
+        return cmd_projects_share(
+            list(getattr(args, "assignments", None) or []), json_flag=args.json
+        )
     try:
         registered = projects.load_all()
     except projects.ProjectsError as err:
         print(f"korapy: {err}", file=sys.stderr)
         return USAGE
     try:
-        counts = (
-            launch.project_live_counts(registered, units.list_units, registry.config())
-            if registered
-            else {}
-        )
-    except units.UnitsError as err:
-        print(f"korapy: {err}", file=sys.stderr)
-        return err.exit_code
-    except settings.SettingsError as err:
-        print(f"korapy: {err}", file=sys.stderr)
-        return USAGE
+        counts = _projects_live_counts(registered)
+    except (units.UnitsError, settings.SettingsError) as err:
+        return getattr(err, "exit_code", USAGE)
     rows = [
         {
             "name": project.name,
@@ -144,6 +154,83 @@ def cmd_projects(args: argparse.Namespace) -> int:
             f"floor={row['floor']} ceiling={ceiling} live={row['live']}"
         )
     return OK
+
+
+def cmd_projects_share(items: list, json_flag: bool = False) -> int:
+    """Show or set the fleet shares between projects (percentages of weight)."""
+    import json
+
+    try:
+        registered = projects.load_all()
+    except projects.ProjectsError as err:
+        print(f"korapy: {err}", file=sys.stderr)
+        return USAGE
+    if items:
+        changes = {}
+        for item in items:
+            name, sep, text = item.partition("=")
+            if not sep or not name or not text:
+                print(
+                    f"korapy projects: {item!r} is not NAME=VALUE",
+                    file=sys.stderr,
+                )
+                return USAGE
+            try:
+                changes[name] = projects.parse_share(text, f"korapy projects share {item}")
+            except projects.ProjectsError as err:
+                print(f"korapy: {err}", file=sys.stderr)
+                return USAGE
+        try:
+            changed = projects.set_weights(changes)
+        except projects.ProjectsError as err:
+            print(f"korapy: {err}", file=sys.stderr)
+            return USAGE
+        except settings.SettingsError as err:
+            print(f"korapy: {err}", file=sys.stderr)
+            return USAGE
+        if json_flag:
+            rows = _share_rows_with_live(projects.load_all())
+            if rows is None:
+                return USAGE
+            print(json.dumps({"changed": changed, "shares": rows}, indent=2, sort_keys=True))
+            return OK
+        for row in changed:
+            print(
+                f"{row['name']}: "
+                f"{projects.format_share(row['old'])} -> {projects.format_share(row['new'])}"
+            )
+        return OK
+    rows = _share_rows_with_live(registered)
+    if rows is None:
+        return USAGE
+    if json_flag:
+        print(json.dumps({"shares": rows}, indent=2, sort_keys=True))
+        return OK
+    for row in rows:
+        ceiling = "none" if row["ceiling"] is None else row["ceiling"]
+        print(
+            f"{row['name']} configured={projects.format_share(row['configured'])} "
+            f"effective={projects.format_share(row['effective'])} "
+            f"live={row['live']} ceiling={ceiling}"
+        )
+    return OK
+
+
+def _share_rows_with_live(registered):
+    """Share rows with live counts, or None after printing the failure."""
+    try:
+        counts = _projects_live_counts(registered)
+    except (units.UnitsError, settings.SettingsError):
+        return None
+    try:
+        total = settings.load(root=None)["admission.total_cap"]
+    except settings.SettingsError as err:
+        print(f"korapy: {err}", file=sys.stderr)
+        return None
+    return [
+        {**row, "live": counts.get(row["name"], 0)}
+        for row in projects.share_rows(registered, total_cap=total)
+    ]
 
 
 def cmd_prose(args: argparse.Namespace) -> int:
@@ -219,6 +306,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="the registered projects and their live agents (counted with the host registry settings)",
     )
     p.add_argument("--json", action="store_true", help="print the stable document")
+    project_verbs = p.add_subparsers(dest="projects_verb", required=False)
+    share = project_verbs.add_parser(
+        "share",
+        help="show or set the fleet shares between projects (weight percentages)",
+    )
+    share.add_argument("--json", action="store_true", help="print the stable document")
+    share.add_argument(
+        "assignments",
+        nargs="*",
+        help="NAME=VALUE ...: set the shares (percentages, normalised to 100)",
+    )
     p.set_defaults(func=cmd_projects)
     from korapy import budget
     from korapy.diffscope import BASE_HELP

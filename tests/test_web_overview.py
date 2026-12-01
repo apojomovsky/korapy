@@ -239,6 +239,33 @@ class SnapshotContract(ServeCase):
         self.assertIsInstance(capacity["by_project"], dict)
         self.assertIsInstance(capacity["pending"], list)
 
+    def test_capacity_share_rows_shape(self):
+        doc = build_doc()
+        doc["capacity"]["shares"] = [
+            {
+                "name": "project-a",
+                "weight": 80,
+                "configured": 80.0,
+                "effective": 100.0,
+                "ceiling": 3,
+            },
+            {
+                "name": "project-b",
+                "weight": 20,
+                "configured": 20.0,
+                "effective": None,
+                "ceiling": None,
+            },
+        ]
+        capacity = self.snapshot_body(doc)["capacity"]
+        self.assertIsInstance(capacity["shares"], list)
+        for row in capacity["shares"]:
+            self.assertIsInstance(row["name"], str)
+            self.assertTrue(row["weight"] is None or isinstance(row["weight"], (int, float)))
+            for field in ("configured", "effective"):
+                self.assertTrue(row[field] is None or isinstance(row[field], (int, float)))
+            self.assertTrue(row["ceiling"] is None or isinstance(row["ceiling"], int))
+
     def test_disk_paths_shape(self):
         paths = self.snapshot_body(build_doc())["disk"]["paths"]
         self.assertIsInstance(paths, list)

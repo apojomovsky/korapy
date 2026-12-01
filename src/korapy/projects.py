@@ -8,6 +8,7 @@ tickets. Launch admission reads the registry, so one project's agents
 count against the host total no matter which project starts them.
 """
 
+import json
 import math
 import os
 import re
@@ -233,6 +234,197 @@ def load_all(config_dir: str | None = None) -> list[Project]:
         seen[project.unit_prefix] = project.name
         found.append(project)
     return sorted(found, key=lambda project: project.name)
+
+
+def _weight_of(table: dict) -> float:
+    """The `[resources]` weight a share table carries, defaulting to one."""
+    return table.get("weight", 1)
+
+
+def _percent(part: float, whole: float) -> float | None:
+    """`part` of `whole` as a percentage, None when the whole is zero."""
+    if whole <= 0:
+        return None
+    return part / whole * 100
+
+
+def share_rows(found: list[Project], *, total_cap: int) -> list[dict]:
+    """Each project's fleet share as percentages, sorted by name (pure).
+
+    `configured` is the project's `[resources]` weight as a share of
+    all registered weights; `effective` is the same share after
+    `budget_shares` zeroes the projects that can start no agent (a
+    ceiling of 0, or a host total of 0), the share each project would
+    actually contend for right now. Either reads None when its whole
+    is zero. Neither touches the disk, the clock or the ledger: the
+    `projects` verb and the dashboard panel both read this one
+    resolver.
+    """
+    configured_total = math.fsum(_weight_of(dict(project.resources or {})) for project in found)
+    live = budget_shares(found, total_cap=total_cap)
+    effective_total = math.fsum(_weight_of(table) for table in live.values())
+    rows = []
+    for project in sorted(found, key=lambda project: project.name):
+        weight = _weight_of(dict(project.resources or {}))
+        rows.append(
+            {
+                "name": project.name,
+                "weight": weight,
+                "configured": _percent(weight, configured_total),
+                "effective": _percent(_weight_of(live[project.name]), effective_total),
+                "ceiling": project.ceiling,
+            }
+        )
+    return rows
+
+
+def format_share(value: float | None) -> str:
+    """A share percentage for the terminal: `80%`, `33.3%` or `unknown`."""
+    if value is None:
+        return "unknown"
+    if value == int(value):
+        return f"{int(value)}%"
+    return f"{value:.1f}%"
+
+
+_INT_RE = re.compile(r"[+-]?\d+")
+
+
+def parse_share(text: str, where: str) -> int | float:
+    """A `NAME=VALUE` share amount: an int for an integer spelling, else a float.
+
+    Anything else (an empty, non-numeric, non-finite or negative
+    value) is a ProjectsError naming `where`, so the verb reports it
+    as a usage error (exit 4).
+    """
+    try:
+        number: int | float = int(text) if _INT_RE.fullmatch(text) else float(text)
+    except ValueError:
+        raise _fail(where, f"share {text!r} must be a number of zero or more") from None
+    if isinstance(number, bool) or not math.isfinite(number) or number < 0:
+        raise _fail(where, f"share {text!r} must be a number of zero or more")
+    return number
+
+
+def _toml_text(value: str) -> str:
+    """A TOML string on one line, quoted the way `init` writes them."""
+    return json.dumps(value)
+
+
+def _registration_text(project: Project) -> str:
+    """The canonical text of one registration file.
+
+    The one writer behind `set_weights`: every setting the strict
+    reader accepts round-trips (name, prefix, root, floor, ceiling,
+    eligibility and the `[resources]` share table with its nonzero
+    floors and set ceilings), so a share change rewrites the file
+    without dropping a setting. Hand-written comments do not
+    round-trip; settings always do.
+    """
+    lines = [
+        f"name = {_toml_text(project.name)}",
+        f"unit_prefix = {_toml_text(project.unit_prefix)}",
+        f"root = {_toml_text(project.root)}",
+        f"floor = {project.floor}",
+    ]
+    if project.ceiling is not None:
+        lines.append(f"ceiling = {project.ceiling}")
+    if project.eligibility is not None:
+        lines.append(f"eligibility = {_toml_text(project.eligibility)}")
+    table = project.resources or {}
+    if table:
+        lines.append("")
+        lines.append("[resources]")
+        lines.append(f"weight = {table.get('weight', 1)!r}")
+        for key in ("cpu_floor_m", "memory_floor_mb", "pids_floor"):
+            if table.get(key, 0):
+                lines.append(f"{key} = {table[key]}")
+        for key in ("cpu_ceiling_m", "memory_ceiling_mb", "pids_ceiling"):
+            if table.get(key) is not None:
+                lines.append(f"{key} = {table[key]}")
+    return "\n".join(lines) + "\n"
+
+
+def set_weights(changes: dict[str, int | float], config_dir: str | None = None) -> list[dict]:
+    """Set registration weights from share numbers, and report old and new shares.
+
+    Values are percentages summing to 100, or any positive numbers
+    normalised to 100; every registered project must be named, so one
+    set always leaves the fleet summing to 100. The write goes through
+    this registry module (the one resolver for registrations): each
+    named file is rewritten by `_registration_text` and read back, so a
+    failed write surfaces here. Unknown or missing names, an empty
+    change, a bad number and a change leaving every project at zero
+    are a ProjectsError (exit 4), and a refused change writes nothing.
+    Returns one `{name, old, new}` row per changed project with the
+    configured shares before and after, sorted by name.
+    """
+    found = load_all(config_dir)
+    if not changes:
+        raise ProjectsError("no shares to set: name at least one project as NAME=VALUE")
+    names = {project.name for project in found}
+    for name in sorted(changes):
+        if name not in names:
+            want = ", ".join(sorted(names)) or "no registered project"
+            raise ProjectsError(f"unknown project {name!r}: expected one of {want}")
+    missing = sorted(names - set(changes))
+    if missing:
+        raise ProjectsError(
+            "share must name every registered project: "
+            f"missing {', '.join(missing)} (want NAME=VALUE for each)"
+        )
+    for name, value in changes.items():
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+            or value < 0
+        ):
+            raise ProjectsError(f"share for {name} must be a number of zero or more")
+    total = math.fsum(float(value) for value in changes.values())
+    if total <= 0:
+        raise ProjectsError("refusing a share set that leaves every project at zero")
+    if math.isclose(total, 100.0, rel_tol=1e-9, abs_tol=1e-9):
+        weights = dict(changes)
+    else:
+        weights = {name: value / total * 100 for name, value in changes.items()}
+    old_rows = {row["name"]: row for row in share_rows(found, total_cap=_total_cap())}
+    directory = projects_dir(config_dir)
+    for name in sorted(weights):
+        (project,) = [entry for entry in found if entry.name == name]
+        table = dict(project.resources or {})
+        table["weight"] = weights[name]
+        updated = Project(
+            name=project.name,
+            unit_prefix=project.unit_prefix,
+            root=project.root,
+            floor=project.floor,
+            ceiling=project.ceiling,
+            eligibility=project.eligibility,
+            resources=table,
+        )
+        path = os.path.join(directory, f"{name}.toml")
+        try:
+            paths.atomic_write_text(path, _registration_text(updated))
+        except OSError as err:
+            raise ProjectsError(f"{path}: cannot write the registration: {err}") from None
+    reread = {entry.name: entry for entry in load_all(config_dir)}
+    for name, weight in weights.items():
+        table = reread[name].resources
+        if table is None or table.get("weight") != weight:
+            raise ProjectsError(f"{name}: the share write did not round-trip")
+    new_rows = {
+        row["name"]: row for row in share_rows(list(reread.values()), total_cap=_total_cap())
+    }
+    return [
+        {"name": name, "old": old_rows[name]["configured"], "new": new_rows[name]["configured"]}
+        for name in sorted(weights)
+    ]
+
+
+def _total_cap() -> int:
+    """The host `admission.total_cap` the effective shares contend for."""
+    return settings.load(root=None)["admission.total_cap"]
 
 
 def for_root(root: str | None, registered: list[Project] | None = None) -> Project | None:
