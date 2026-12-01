@@ -111,6 +111,9 @@ class GarbageMemTotal(unittest.TestCase):
             "MemTotal: 8000000.5 kB\nMemAvailable: 4400000 kB\n",
             "MemTotal: 8000000 kB\nMemAvailable: -4 kB\n",
             "MemTotal: nope kB\nMemTotal: 8000000 kB\nMemAvailable: 4400000 kB\n",
+            "MemTotal: 8000000 kB\nMemTotal: nope kB\nMemAvailable: 4400000 kB\n",
+            "MemTotal: 8000000 kB\nMemAvailable: 4400000 kB\nMemAvailable: nope kB\n",
+            "MemTotal: 8000000 kB\nMemAvailable: nope kB\nMemAvailable: 4400000 kB\n",
         ]
         for meminfo in meminfos:
             with self.subTest(meminfo=meminfo):
