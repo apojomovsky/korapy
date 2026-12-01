@@ -124,6 +124,9 @@ class NextAgentSourceDiscipline(unittest.TestCase):
             self.assertNotIn("innerHTML", text, name)
             self.assertNotIn("eval(", text, name)
             self.assertNotIn("document.write", text, name)
+            # The SVG namespace names the XML dialect for element
+            # creation only; no request ever uses it.
+            text = text.replace("http://www.w3.org/2000/svg", "")
             self.assertNotIn("http://", text, name)
             self.assertNotIn("https://", text, name)
 
@@ -228,6 +231,40 @@ class NextAgentSourceDiscipline(unittest.TestCase):
     def test_router_still_covers_the_section_3_agent_route(self):
         app = next_text("app.js")
         self.assertIn('"#/a/"', app)
+
+    def test_pane_carries_the_sheet_and_wide_classes(self):
+        body = js_body(next_text("agent.js"), "export function buildAgentPane(")
+        self.assertIn('"card pane pane--sheet pane--wide"', body)
+
+    def test_opener_is_captured_before_the_old_view_goes(self):
+        body = js_body(next_text("app.js"), "function renderAgentRoute(route)")
+        start = body.find("const opener = document.activeElement")
+        self.assertGreater(start, -1)
+        window = body[start : start + 400]
+        self.assertLess(window.find("holder.replaceChildren()"), window.find("buildAgentPane("))
+
+    def test_refs_carry_no_dead_ticketed_field(self):
+        self.assertNotIn("ticketed:", next_text("agent.js"))
+
+    def test_ticketless_pane_disables_the_pause_button(self):
+        body = js_body(next_text("agent.js"), "export function buildAgentPane(")
+        null_branch = body.find("if (ref === null) {")
+        self.assertGreater(null_branch, -1)
+        window = body[null_branch : null_branch + 400]
+        self.assertIn("pauseButton.disabled = true", window)
+
+    def test_agent_id_is_decoded_off_the_hash(self):
+        route = js_body(next_text("app.js"), "function parseRoute(raw)")
+        self.assertIn("decodeAgentId", route)
+        self.assertIn("decodeURIComponent", next_text("app.js"))
+
+    def test_shell_freshness_shares_the_pane_duration(self):
+        app = next_text("app.js")
+        imports = re.findall(r'import\s*\{([^}]*)\}\s*from\s*"\./agent\.js"', app)
+        self.assertTrue(imports, "app.js imports from ./agent.js")
+        self.assertIn("formatSpan", " ".join(imports))
+        self.assertIsNone(re.search(r"function formatAge\(", app))
+        self.assertIn("formatSpan(state.ageS)", app)
 
 
 class NextAgentFixtureContract(NextAgentCase):

@@ -12,6 +12,7 @@ import { STAGES } from "./words.js";
 import {
   buildAgentPane,
   findAgent,
+  formatSpan,
   renderUnknownPane,
   stopPeek,
   ticketRefOf,
@@ -104,6 +105,17 @@ function parseLogQuery(raw) {
   };
 }
 
+// The pane id off the hash: copy-link encodes it, so the router
+// decodes it back. A hand-typed hash no encoder ever wrote keeps
+// its raw slice instead of missing the pane.
+function decodeAgentId(raw) {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
 function parseRoute(raw) {
   const hash = (raw || "").split("?")[0];
   if (hash === "" || hash === "#" || hash === "#/") {
@@ -128,9 +140,9 @@ function parseRoute(raw) {
     }
   }
   if (hash.startsWith("#/a/")) {
-    const id = hash.slice("#/a/".length);
-    if (id !== "" && id.indexOf("/") === -1) {
-      return { view: "agent", id };
+    const raw = hash.slice("#/a/".length);
+    if (raw !== "" && raw.indexOf("/") === -1) {
+      return { view: "agent", id: decodeAgentId(raw) };
     }
   }
   return { view: "home", notice: "Unknown view. Showing Home instead." };
@@ -166,26 +178,11 @@ function formatTime(nowS) {
   return pad(date.getHours()) + ":" + pad(date.getMinutes()) + ":" + pad(date.getSeconds());
 }
 
-function formatAge(ageS) {
-  if (ageS < 60) {
-    return ageS + " s";
-  }
-  const mins = Math.floor(ageS / 60);
-  if (mins < 60) {
-    return mins + " min";
-  }
-  const hours = Math.floor(mins / 60);
-  if (hours < 48) {
-    return hours + " h";
-  }
-  return Math.floor(hours / 24) + " d";
-}
-
 function freshnessText() {
   if (state.snapshotNowS === null) {
     return "data as of --";
   }
-  return "data as of " + formatTime(state.snapshotNowS) + ", " + formatAge(state.ageS) + " old";
+  return "data as of " + formatTime(state.snapshotNowS) + ", " + formatSpan(state.ageS) + " old";
 }
 
 function renderFreshness() {
@@ -208,7 +205,7 @@ function renderOffline() {
     banner.textContent = "Cannot reach the server; no data yet.";
   } else {
     banner.textContent =
-      "Cannot reach the server; showing data from " + formatAge(state.ageS) + " ago.";
+      "Cannot reach the server; showing data from " + formatSpan(state.ageS) + " ago.";
   }
 }
 
@@ -272,9 +269,9 @@ function renderAgentRoute(route) {
     return;
   }
   if (paneAgentId !== route.id || paneRefs === null) {
+    const opener = document.activeElement;
     stopPeek();
     holder.replaceChildren();
-    const opener = document.activeElement;
     agentOpener =
       opener instanceof HTMLElement && opener.tagName === "A" ? opener : null;
     paneRefs = buildAgentPane(holder, {

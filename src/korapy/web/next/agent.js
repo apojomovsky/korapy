@@ -117,7 +117,9 @@ export function capFirst(word) {
 }
 
 // A duration in pane words: running for reads a duration, never an
-// age. Missing data reads not reported, never a busy zero.
+// age. Missing data reads not reported, never a busy zero. The
+// shell's freshness line renders through this too, so the two agree
+// by construction instead of each keeping a copy.
 export function formatSpan(totalS) {
   if (typeof totalS !== "number" || !Number.isFinite(totalS)) {
     return "not reported";
@@ -252,7 +254,7 @@ export function buildAgentPane(holder, ctx) {
   // is one card; the phone sheet and the wide-pane facts grid come
   // from components.css unchanged.
   const pane = document.createElement("aside");
-  pane.className = "card pane pane--wide";
+  pane.className = "card pane pane--sheet pane--wide";
   pane.setAttribute("aria-label", "Agent " + (ref === null ? String(agent.id) : ref));
 
   const back = textEl("a", "Back");
@@ -364,6 +366,7 @@ export function buildAgentPane(holder, ctx) {
   pane.appendChild(facts);
   pane.appendChild(buttons);
   if (ref === null) {
+    pauseButton.disabled = true;
     const noTicket = textEl("p", NO_TICKET_TEXT);
     pane.appendChild(noTicket);
   } else {
@@ -391,7 +394,6 @@ export function buildAgentPane(holder, ctx) {
     announce,
     barStatus,
     footEl,
-    ticketed: ref !== null,
   };
   updateAgentPane(refs, ctx);
 
