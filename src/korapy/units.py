@@ -182,17 +182,21 @@ def list_units(prefix, run=default_run):
 
 
 def list_all(run=default_run):
-    """[(unit, active state, sub state)] for every user unit, any launcher.
+    """[(unit, active state, sub state)] for every user service unit, any launcher.
 
     The listing behind the worktree-holder check: another launcher's
-    units never parse under our prefix, so the filtered `list_units`
-    cannot see them. Same failure shape: Unreachable when the query
-    cannot run, fails, or prints an unknown line.
+    services never parse under our prefix, so the filtered `list_units`
+    cannot see them. Only services are listed and kept: a mount like
+    the root `-.mount` can never reach the batched `show`, where its
+    leading dash would read as an option. Same failure shape:
+    Unreachable when the query cannot run, fails, or prints an unknown
+    line.
     """
     argv = [
         "systemctl",
         "--user",
         "list-units",
+        "--type=service",
         "--all",
         "--no-legend",
         "--no-pager",
@@ -204,15 +208,22 @@ def list_all(run=default_run):
         raise Unreachable(f"cannot list units: {err}") from err
     if proc.returncode != 0:
         raise Unreachable(f"cannot list units: {(proc.stderr or '').strip()}")
-    return _parse_listed(proc.stdout)
+    rows = _parse_listed(proc.stdout)
+    # The raw unit token per parsed row, in order: every non-blank
+    # line yields exactly one of each, so the two line up and any
+    # other type drops out even when the server ignores the filter.
+    tokens = [line.split()[0] for line in (proc.stdout or "").splitlines() if line.strip()]
+    return [row for row, token in zip(rows, tokens) if token.endswith(".service")]
 
 
 def unit_workdirs(names, run=default_run):
     """{unit: working directory} for the named units, in one batched read.
 
-    Units with no working directory are absent. Raises Unreachable
-    when the query cannot run or fails; a missing property reads as
-    absent, never as an error.
+    Units with no working directory are absent. The names ride after
+    `--`, so a name starting with a dash (like the root `-.mount`)
+    can never read as an option. Raises Unreachable when the query
+    cannot run or fails; a missing property reads as absent, never as
+    an error.
     """
     names = list(names)
     if not names:
@@ -222,6 +233,7 @@ def unit_workdirs(names, run=default_run):
         "--user",
         "show",
         "--property=Id,ActiveState,WorkingDirectory",
+        "--",
         *names,
     ]
     try:
@@ -264,10 +276,10 @@ def holder_of(workdir, rows):
 def live_holder(workdir, *, run=default_run):
     """The live unit holding `workdir` as its working directory, else None.
 
-    The one resolver for worktree ownership: it lists every user unit
-    (any launcher, registered or not) and reads each live one's
-    working directory, so a unit no registry knows still blocks a
-    conflicting start. Both sides resolve symlinks before comparing,
+    The one resolver for worktree ownership: it lists every user
+    service unit (any launcher, registered or not) and reads each
+    live one's working directory, so a unit no registry knows still
+    blocks a conflicting start. Both sides resolve symlinks before comparing,
     so a symlinked project dir never hides a holder. Raises
     Unreachable when systemd cannot be asked or answers in an unknown
     shape: a start that cannot prove the worktree free fails closed.

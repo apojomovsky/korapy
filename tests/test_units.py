@@ -23,6 +23,33 @@ def done(argv, returncode=0, stdout="", stderr=""):
     return subprocess.CompletedProcess(argv, returncode, stdout, stderr)
 
 
+def show_like_systemd(argv, workdirs):
+    """`show` output the way the server answers it: names come after `--`.
+
+    A token starting with a dash before the separator is an invalid
+    option, so a caller that forgets the separator fails like production.
+    `workdirs` maps the short unit name to its working directory.
+    """
+    names = []
+    options_done = False
+    for token in argv[3:]:
+        if token == "--":
+            options_done = True
+        elif options_done:
+            names.append(token)
+        elif token.startswith("--"):
+            continue
+        elif token.startswith("-"):
+            return done(argv, returncode=1, stderr="systemctl: invalid option")
+    blocks = []
+    for name in names:
+        short = name[: -len(".service")] if name.endswith(".service") else name
+        blocks.append(
+            f"Id={short}.service\nActiveState=active\nWorkingDirectory={workdirs.get(short, '')}"
+        )
+    return done(argv, stdout="".join(block + "\n\n" for block in blocks))
+
+
 class FakeRun:
     """Records each argv and answers with a canned result or raises one."""
 
@@ -243,11 +270,14 @@ class HolderTest(unittest.TestCase):
         ]
         self.assertEqual(units.holder_of("/w/5-x", rows), "first-u")
 
-    def test_list_all_lists_every_unit_without_a_prefix_filter(self):
+    def test_list_all_lists_only_service_units(self):
         fake = FakeRun(
             done(
                 [],
                 stdout=(
+                    "-.mount loaded active mounted Root Mount\n"
+                    "system.slice loaded active active System Slice\n"
+                    "dbus.socket loaded active listening D-Bus Socket\n"
                     "other-launcher-lib-5.service loaded active running foreign\n"
                     "korapy-agent-lib-5.service loaded inactive dead ours\n"
                 ),
@@ -267,6 +297,7 @@ class HolderTest(unittest.TestCase):
                     "systemctl",
                     "--user",
                     "list-units",
+                    "--type=service",
                     "--all",
                     "--no-legend",
                     "--no-pager",
@@ -307,6 +338,7 @@ class HolderTest(unittest.TestCase):
                     "--user",
                     "show",
                     "--property=Id,ActiveState,WorkingDirectory",
+                    "--",
                     "other-launcher-lib-5",
                     "korapy-agent-lib-6",
                 ]
@@ -321,6 +353,25 @@ class HolderTest(unittest.TestCase):
     def test_unit_workdirs_failure_is_unreachable(self):
         with self.assertRaises(units.Unreachable):
             units.unit_workdirs(["u1"], run=FakeRun(error=OSError("no bus")))
+
+    def test_unit_workdirs_failure_names_the_cause(self):
+        with self.assertRaises(units.Unreachable) as caught:
+            units.unit_workdirs(["u1"], run=FakeRun(done([], returncode=1, stderr="D-Bus boom")))
+        self.assertIn("cannot read unit directories", str(caught.exception))
+        self.assertIn("boom", str(caught.exception))
+
+    def test_unit_workdirs_passes_dash_names_after_the_separator(self):
+        """A strict server: any dash token before `--` is an invalid option."""
+        calls = []
+
+        def run(argv, timeout=None):
+            calls.append(list(argv))
+            return show_like_systemd(argv, {"other-launcher-lib-5": "/w/5-x"})
+
+        found = units.unit_workdirs(["-.mount", "other-launcher-lib-5"], run=run)
+        self.assertEqual(found, {"other-launcher-lib-5": "/w/5-x"})
+        (show_argv,) = calls
+        self.assertLess(show_argv.index("--"), show_argv.index("-.mount"))
 
     def test_live_holder_returns_the_live_holder(self):
         listing = (
@@ -369,6 +420,52 @@ class HolderTest(unittest.TestCase):
     def test_live_holder_unreachable_propagates(self):
         with self.assertRaises(units.Unreachable):
             units.live_holder("/w/5-x", run=FakeRun(error=OSError("no bus")))
+
+    def test_live_holder_reads_past_the_root_mount_unit(self):
+        """The real `list-units --all --plain` shape, root mount first.
+
+        Padded columns like the server prints them: the mount, a slice
+        and a socket must never reach the batched `show`, and no name
+        starting with a dash may sit before the `--` separator.
+        """
+        listing = (
+            "-.mount                       loaded active   mounted   Root Mount\n"
+            "system.slice                   loaded active   active    System Slice\n"
+            "dbus.socket                    loaded active   listening D-Bus Socket\n"
+            "other-launcher-lib-5.service   loaded active   running   foreign\n"
+            "korapy-agent-lib-6.service     loaded inactive dead      ours\n"
+        )
+        calls = []
+
+        def run(argv, timeout=None):
+            calls.append(list(argv))
+            if argv[2] == "list-units":
+                return done(argv, stdout=listing)
+            self.assertEqual(argv[2], "show")
+            return show_like_systemd(argv, {"other-launcher-lib-5": "/w/5-x"})
+
+        self.assertEqual(units.live_holder("/w/5-x", run=run), "other-launcher-lib-5")
+        shows = [argv for argv in calls if argv[2] == "show"]
+        self.assertEqual(len(shows), 1)
+        names = shows[0][shows[0].index("--") + 1 :]
+        self.assertEqual(names, ["other-launcher-lib-5"])
+        self.assertNotIn("-.mount", shows[0])
+
+    def test_live_holder_propagates_a_failed_show_read(self):
+        """Fail closed: an unreadable directory read refuses, never proceeds."""
+
+        def run(argv, timeout=None):
+            if argv[2] == "list-units":
+                return done(
+                    argv,
+                    stdout="other-launcher-lib-5.service loaded active running foreign\n",
+                )
+            return done(argv, returncode=1, stderr="D-Bus boom")
+
+        with self.assertRaises(units.Unreachable) as caught:
+            units.live_holder("/w/5-x", run=run)
+        self.assertIn("cannot read unit directories", str(caught.exception))
+        self.assertIn("boom", str(caught.exception))
 
 
 class SpawnLockTest(Dirs):

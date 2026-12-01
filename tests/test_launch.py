@@ -2670,6 +2670,26 @@ class WorktreeHolderTest(OpsCase):
         self.assertEqual(code, 2)
         self.assertIn("other-launcher-lib-5", err.getvalue())
 
+    def test_launch_refuses_when_the_holder_show_read_fails(self):
+        self.system.units["other-launcher-lib-5"] = "active"
+        real_run = self.system.run
+
+        def run(argv, timeout=None):
+            if argv[2] == "show":
+                return subprocess.CompletedProcess(argv, 1, "", "systemctl: invalid option")
+            return real_run(argv, timeout=timeout)
+
+        self.system.run = run
+        try:
+            with self.assertRaises(units.Unreachable) as caught:
+                self.start()
+        finally:
+            self.system.run = real_run
+        self.assertEqual(caught.exception.exit_code, 3)
+        self.assertIn("cannot read unit directories", str(caught.exception))
+        self.assertIn("invalid option", str(caught.exception))
+        self.assertEqual(self.system.started, [])
+
     def test_resume_refused_when_a_foreign_live_unit_holds_the_worktree(self):
         unit, _ = self.start()
         self.system.finish(unit)
