@@ -39,8 +39,11 @@ def fixture_doc():
 
 class TicketsLoopback(unittest.TestCase):
     def start_server(self):
+        return self.start_server_with(None)
+
+    def start_server_with(self, doc):
         server = serve.make_server(
-            build=serve.fixture_build(str(FIXTURE)),
+            build=(lambda: doc) if doc is not None else serve.fixture_build(str(FIXTURE)),
             activity_fixture=serve.fixture_activity(str(FIXTURE)),
             quiet=True,
         )
@@ -196,6 +199,34 @@ class TwoClickTargets(TicketsLoopback):
             self.assertTrue(cause, f"detail for {link} names no linkable cause")
 
 
+class AmbiguousNumber(TicketsLoopback):
+    """`#/t/<n>` with one number in two repos lists both candidates.
+
+    The fixture keeps every number unique, so this serves a variant
+    sharing one number across `repo-a` and `repo-b`: the server half
+    of the disambiguation branch (both candidates present with the
+    fields the detail list links), while source pins each candidate
+    link to the full `#/t/<repo>/<n>` ref.
+    """
+
+    def test_shared_number_serves_both_candidates(self):
+        doc = fixture_doc()
+        rows = [dict(row) for row in doc["tickets"]]
+        first = next(row for row in rows if row["repo"] == "repo-a")
+        second = next(row for row in rows if row["repo"] == "repo-b")
+        second["number"] = first["number"]
+        server = self.start_server_with(dict(doc, tickets=rows))
+        status, served = self.fetch(server, "/v1/snapshot")
+        self.assertEqual(status, 200)
+        candidates = [row for row in served["tickets"] if row["number"] == first["number"]]
+        self.assertEqual({row["repo"] for row in candidates}, {"repo-a", "repo-b"})
+        for row in candidates:
+            self.assertTrue(row["title"], row)
+
+    def test_candidates_link_to_the_full_ref(self):
+        self.assertIn("ticketHash(row.repo, row.number)", next_text("app.js"))
+
+
 class TicketsWords(unittest.TestCase):
     """The view's word table agrees with the server's enums."""
 
@@ -247,6 +278,14 @@ class TicketsSource(unittest.TestCase):
     def test_card_highlight_follows_the_resolved_row(self):
         app = next_text("app.js")
         self.assertIn("resolveTicket(doc, route).row", app)
+
+    def test_unmapped_rows_keep_a_lane(self):
+        app = next_text("app.js")
+        self.assertIn("[...projects, null]", app)
+
+    def test_failed_timeline_retries_on_the_next_poll(self):
+        app = next_text("app.js")
+        self.assertIn('state.activity.status === "failed"', app)
 
     def test_focus_band_stays_hidden_without_a_focus_section(self):
         app = next_text("app.js")

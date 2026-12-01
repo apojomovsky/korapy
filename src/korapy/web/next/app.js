@@ -1106,7 +1106,12 @@ function renderTickets(holder, doc, route, nowS) {
     route.view === "ticket" ? resolveTicket(doc, route).row : null;
   const selected =
     resolved !== null ? { repo: resolved.repo, number: resolved.number } : null;
-  const lanes = projects.length > 0 ? projects : [null];
+  // Rows without a project still need a lane: on a partially mapped
+  // host the unmapped repos would otherwise lose every card.
+  const unmapped = rows.some(
+    (row) => !(typeof row.project === "string" && row.project !== ""),
+  );
+  const lanes = projects.length > 0 ? (unmapped ? [...projects, null] : projects) : [null];
   for (const name of lanes) {
     if (project !== null && name !== project) {
       continue;
@@ -1228,6 +1233,11 @@ async function poll() {
   state.ageS = 0;
   state.offline = false;
   state.needsToken = false;
+  // A failed timeline retries on the next good poll instead of
+  // sticking on its error until the ticket changes.
+  if (state.activity.status === "failed") {
+    state.activity = { key: null, status: "idle", entries: [] };
+  }
   renderFreshness();
   renderOffline();
   if (!state.focusInside) {
