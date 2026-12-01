@@ -1,7 +1,6 @@
 # 23: a tool-agnostic usage and quota interface that knows models
 
-Status: design, awaiting maintainer approval. No code ships with
-this doc. It designs one usage and quota interface that every tool
+Status: design, awaiting maintainer approval (no product code ships with this doc). It designs one usage and quota interface that every tool
 reports through and every gate reads from, with quota states keyed
 by model family (AR-20) and spend attributed per ticket (AR-31),
 first for muse, then for a second provider. Implementation waits

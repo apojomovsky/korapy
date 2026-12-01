@@ -170,7 +170,7 @@ class SyncFanOutTest(WiringCase):
         )
         self.assertEqual(demo.board_calls[0], "schema")
         self.assertEqual(demo.board_calls[1], ("poll", None, 5))
-        self.assertEqual(app.calls, [("changes", APP, None)])
+        self.assertEqual(app.calls, [("changes", APP, None), ("item", APP, 1)])
 
     def test_board_detail_lands_in_json_but_label_repos_do_not_carry_it(self):
         app = FakeTracker([reading(repo=APP, number=1, updated_at=T0)])
@@ -487,6 +487,54 @@ class ProductionTrackersTest(WiringCase):
             )
         self.assertIsNone(problem)
         self.assertIs(getattr(mapping["demo"].tracker, "_run"), carried)
+
+    def test_rest_budget_wraps_the_labels_runner(self):
+        from korapy.github import transport as ghtransport
+
+        budget = trackers.RestBudget(1)
+
+        def fake_transport(args, *rest, **kwargs):
+            return "{}"
+
+        def passthrough(args, *, run, **kwargs):
+            return run(args)
+
+        with mock.patch.object(ghtransport, "http_selected", return_value=True):
+            with mock.patch.object(ghtransport, "HttpTransport", return_value=fake_transport):
+                with mock.patch.object(
+                    trackers, "paced_run_with_reset_wait", side_effect=passthrough
+                ):
+                    mapping, problem = trackers.production_trackers(
+                        self.root, ["app"], git=self.git, rest_budget=budget
+                    )
+                    self.assertIsNone(problem)
+                    run = getattr(mapping["app"].tracker, "_run")
+                    run(["api", "repos/acme/app"])
+                    self.assertEqual(budget.spent, 1)
+                    with self.assertRaises(trackers.RestBudgetSpent):
+                        run(["api", "repos/acme/app"])
+                    self.assertEqual(budget.spent, 1)
+
+    def test_rest_budget_wraps_the_board_runner(self):
+        from korapy.github import transport as ghtransport
+
+        budget = trackers.RestBudget(1)
+
+        def fake_transport(args, *rest, **kwargs):
+            return "{}"
+
+        with mock.patch.object(ghtransport, "http_selected", return_value=True):
+            with mock.patch.object(ghtransport, "HttpTransport", return_value=fake_transport):
+                mapping, problem = trackers.production_trackers(
+                    self.root, ["demo"], git=self.git, rest_budget=budget
+                )
+        self.assertIsNone(problem)
+        run = getattr(mapping["demo"].tracker, "_run")
+        run(["api", "repos/example/demo"])
+        self.assertEqual(budget.spent, 1)
+        with self.assertRaises(trackers.RestBudgetSpent):
+            run(["api", "repos/example/demo"])
+        self.assertEqual(budget.spent, 1)
 
 
 class DoctorFetchTest(unittest.TestCase):

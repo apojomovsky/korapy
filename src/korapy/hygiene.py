@@ -30,7 +30,7 @@ import os
 from dataclasses import dataclass
 from typing import NamedTuple
 
-from korapy import disk, heavy, paths, registry, settings, worktrees
+from korapy import disk, heavy, paths, prompts, registry, settings, worktrees
 
 #: The fixed vocabulary of directory bases. Each resolves through its
 #: existing helper; anything else is exit 4, never a guessed dir.
@@ -494,7 +494,7 @@ def _session_eligible(rule, entries, roots, notes):
     `reviews` record dir is never a candidate (review evidence is
     append-only proof), and a leaf whose ticket belongs to another
     repo is skipped with a note, never a candidate under this rule.
-    Ticket identity is `paths.leaf_ticket`, so a `<ticket>/<role>-<gen>`
+    Ticket identity is `prompts.leaf_ticket`, so a `<ticket>/<role>-<gen>`
     leaf keys on its parent ticket. An unreadable
     mtime is a `hygiene-session` keep row, the `disk.py` session
     precedent, never a `hygiene-dir` row.
@@ -511,7 +511,7 @@ def _session_eligible(rule, entries, roots, notes):
                 f"dropped {found.path}: reviews record dirs are never candidates (rule {rule.name})"
             )
             continue
-        parsed = paths.leaf_ticket(found.path)
+        parsed = prompts.leaf_ticket(found.path)
         if parsed is not None and parsed[0] != rule.repo:
             notes.append(
                 f"dropped {found.path}: belongs to repo {parsed[0]!r}, rule is for {rule.repo!r}"
@@ -538,7 +538,7 @@ def _plan_session(rule, idle, *, now, entries, live, notes):
     The `disk.py` session proof unchanged: the registry entry for the
     ticket is done, no live unit holds it, and the newest mtime under
     the leaf is older than `retention_days`. Leaves that do not
-    resolve to a ticket through `paths.leaf_ticket`, or resolve but
+    resolve to a ticket through `prompts.leaf_ticket`, or resolve but
     hold no registry entry, are `disk.UNPROVEN` keep rows. A
     `<ticket>/<role>-<gen>` leaf keys on its parent ticket. A `None`
     live set (the listing itself failed) keeps every leaf with its
@@ -551,7 +551,7 @@ def _plan_session(rule, idle, *, now, entries, live, notes):
     for found in idle:
         assert found.mtime is not None
         name = os.path.basename(found.path)
-        parsed = paths.leaf_ticket(found.path)
+        parsed = prompts.leaf_ticket(found.path)
         ticket = None
         if parsed is not None:
             if parsed in done:

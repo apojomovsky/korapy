@@ -16,8 +16,9 @@ from korapy import cli, settings, snapshot, takeoff
 
 COMMANDS = Path(__file__).resolve().parent.parent / "docs" / "commands.md"
 CONFIGURATION = Path(__file__).resolve().parent.parent / "docs" / "configuration.md"
+DOCS_DIR = Path(__file__).resolve().parent.parent / "docs"
+DOCS_INDEX = DOCS_DIR / "README.md"
 DISPATCH_LOOP = Path(__file__).resolve().parent.parent / "docs" / "04-dispatch-loop.md"
-DOCS_README = Path(__file__).resolve().parent.parent / "docs" / "README.md"
 RELEASES = Path(__file__).resolve().parent.parent / "docs" / "30-releases.md"
 README = Path(__file__).resolve().parent.parent / "README.md"
 
@@ -322,33 +323,130 @@ class SettingsTable(unittest.TestCase):
         self.assertNotIn("\u2014", self.text)
 
 
-class DocsIndex(unittest.TestCase):
-    """`docs/README.md` indexes every numbered design doc, with live targets.
+def status_paragraph(path):
+    """The `Status:` paragraph of a numbered design doc, as one line.
 
-    The index is the map to the design docs: a numbered doc with no row
-    is unreachable from it, and a row pointing at a missing file sends
-    readers nowhere. Both drift silently, so the index owns the check.
+    The paragraph starts at the first line beginning with `Status:`
+    within the doc header and runs to the first blank line, joined
+    with single spaces. Numbered design docs (`docs/NN-name.md`) each
+    carry one; the vocabulary is `built`, `partly built` and `design`
+    (see `docs/README.md`), so a reader can trust whether the subject
+    ships without reading the whole doc.
+    """
+    lines = path.read_text(encoding="utf-8").splitlines()
+    start = next(index for index, line in enumerate(lines[:15]) if line.startswith("Status:"))
+    paragraph = []
+    for line in lines[start:]:
+        if not line.strip():
+            break
+        paragraph.append(line.strip())
+    return " ".join(paragraph)
+
+
+def numbered_design_docs():
+    """Every numbered design doc the status vocabulary covers."""
+    return sorted(DOCS_DIR.glob("[0-9][0-9]-*.md"))
+
+
+class DesignDocStatuses(unittest.TestCase):
+    """Numbered design docs use the small status vocabulary, honestly.
+
+    `built` means the subject ships, `partly built` names what ships
+    and what remains, `design` means no product code ships with the
+    doc. A free-form denial (`No code ships with this doc`) once
+    contradicted the tree while code shipped; the vocabulary plus
+    these checks keep that from recurring.
     """
 
-    NUMBERED = re.compile(r"^[0-9]{2}-.*\\.md$")
+    BUILT_EVIDENCE = ("#", "ticket", "section", "`")
 
-    @classmethod
-    def setUpClass(cls):
-        cls.text = DOCS_README.read_text(encoding="utf-8")
+    def test_every_numbered_doc_has_a_status_paragraph(self):
+        docs = numbered_design_docs()
+        self.assertTrue(docs, "no numbered docs in docs/")
+        missing = []
+        for path in docs:
+            try:
+                status_paragraph(path)
+            except StopIteration:
+                missing.append(path.name)
+        self.assertEqual(missing, [])
+
+    def test_status_uses_the_vocabulary(self):
+        bad = []
+        for path in numbered_design_docs():
+            paragraph = status_paragraph(path)
+            if not paragraph.startswith(
+                ("Status: built", "Status: partly built", "Status: design")
+            ):
+                bad.append(f"{path.name}: {paragraph[:80]}")
+        self.assertEqual(bad, [])
+
+    def test_design_means_no_product_code(self):
+        bad = []
+        for path in numbered_design_docs():
+            paragraph = status_paragraph(path)
+            if paragraph.startswith("Status: design") and (
+                "no product code ships with this doc" not in paragraph.lower()
+            ):
+                bad.append(path.name)
+        self.assertEqual(bad, [])
+
+    def test_built_names_its_evidence(self):
+        bad = []
+        for path in numbered_design_docs():
+            paragraph = status_paragraph(path)
+            if paragraph.startswith(("Status: built", "Status: partly built")):
+                lowered = paragraph.lower()
+                if not any(token in lowered for token in self.BUILT_EVIDENCE):
+                    bad.append(path.name)
+        self.assertEqual(bad, [])
+
+    def test_built_denies_no_code(self):
+        denials = ("no code ships", "not built", "no product code ships", "nothing built")
+        bad = []
+        for path in numbered_design_docs():
+            paragraph = status_paragraph(path)
+            if paragraph.startswith(("Status: built", "Status: partly built")):
+                lowered = paragraph.lower()
+                found = [denial for denial in denials if denial in lowered]
+                if found:
+                    bad.append(f"{path.name}: {found}")
+        self.assertEqual(bad, [])
+
+    def test_partly_built_points_at_the_rest(self):
+        bad = []
+        for path in numbered_design_docs():
+            paragraph = status_paragraph(path)
+            if paragraph.startswith("Status: partly built"):
+                lowered = paragraph.lower()
+                if "remain" not in lowered and "track the rest" not in lowered:
+                    bad.append(path.name)
+        self.assertEqual(bad, [])
+
+
+class DocsIndex(unittest.TestCase):
+    """Every numbered design doc has a row in the docs index table.
+
+    The index (`docs/README.md`) is the map over the design docs; a new
+    `NN-name.md` without a row is invisible to readers browsing the map.
+    Reading the directory and the file touches nothing outside the tree:
+    no subprocess, no network, no state dir.
+    """
 
     def test_every_numbered_doc_has_an_index_row(self):
-        docs = DOCS_README.parent
-        numbered = sorted(path.name for path in docs.glob("*.md") if self.NUMBERED.match(path.name))
-        missing = [name for name in numbered if f"]({name})" not in self.text]
+        numbered = sorted(path.name for path in DOCS_DIR.glob("[0-9][0-9]-*.md") if path.is_file())
+        self.assertTrue(numbered, "no numbered docs in docs/")
+        text = DOCS_INDEX.read_text(encoding="utf-8")
+        missing = [name for name in numbered if f"]({name})" not in text]
         self.assertEqual(missing, [])
 
     def test_every_indexed_doc_target_resolves(self):
-        docs = DOCS_README.parent
+        text = DOCS_INDEX.read_text(encoding="utf-8")
         missing = []
-        for target in LINK_RE.findall(self.text):
+        for target in LINK_RE.findall(text):
             if "://" in target or not target.endswith(".md"):
                 continue
-            if not (docs / target).is_file():
+            if not (DOCS_DIR / target).is_file():
                 missing.append(target)
         self.assertEqual(missing, [])
 

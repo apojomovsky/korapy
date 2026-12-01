@@ -1,7 +1,6 @@
 # 18: area locks for the dispatch loop
 
-Status: design, awaiting maintainer approval. No code ships with
-this doc. It decides how the loop refuses to run two agents in
+Status: partly built (the pure helper and the gate ship as `eligibility.py`, `drive.py` and `snapshot.py`; the ticket-3 doc updates remain). It decides how the loop refuses to run two agents in
 overlapping areas of one project at once. Implementation waits
 for approval and follows the tickets in section 6.
 

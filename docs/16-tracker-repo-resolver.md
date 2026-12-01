@@ -1,7 +1,6 @@
 # 16: one tracker-repo resolver for `[[repo]]` entries
 
-Status: design, awaiting maintainer approval. No code ships with
-this doc. It names the one helper that answers "which tracker repo
+Status: partly built (the `driven_repos` resolver ships in `drive.py`; the rollout tickets in section 7 track the rest). It names the one helper that answers "which tracker repo
 does this `[[repo]]` entry feed", collapses the two out-of-tree
 resolvers onto it, and leaves the drive-side map exactly as the
 drive ticket left it. Implementation waits for approval and

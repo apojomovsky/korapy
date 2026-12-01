@@ -281,6 +281,96 @@ class DoctorRow(unittest.TestCase):
         self.assertEqual(len(got["doctor_failing"]), 1)
 
 
+def held_view(**overrides):
+    """A collected holds view with the attention inputs, quiet by default."""
+    found = {
+        "freeze_created": None,
+        "pause_since": None,
+        "hold_label": "hold",
+        "hold_max_age_s": 14 * 86400,
+        "rows": [],
+        "repo_maps": {},
+        "project_prefix": {},
+    }
+    found.update(overrides)
+    return found
+
+
+def held_row(repo, number, labels=(), priority="", age_s=0, extra=None):
+    """One collected open board row with the attention inputs."""
+    return {
+        "repo": repo,
+        "number": number,
+        "labels": list(labels),
+        "agent": "",
+        "external": False,
+        "priority": priority,
+        "extra": dict(extra) if isinstance(extra, dict) else {},
+        "tracker_updated_at": T0 - age_s,
+    }
+
+
+class HeldAttention(unittest.TestCase):
+    def test_held_high_priority_and_long_held_rows_list(self):
+        view = held_view(
+            rows=[
+                held_row("app", 7, ["hold", "priority:high"], "high", 100),
+                held_row("app", 8, ["hold"], "low", 21 * 86400),
+            ]
+        )
+        self.assertEqual(
+            dashboard.held_attention(view, now=T0),
+            [
+                {"ref": "app#7", "reason": "priority high"},
+                {"ref": "app#8", "reason": "held 21 days"},
+            ],
+        )
+
+    def test_quiet_store_reads_empty(self):
+        view = held_view(rows=[held_row("app", 7, ["hold"], "low", 100)])
+        self.assertEqual(dashboard.held_attention(view, now=T0), [])
+
+    def test_missing_source_reads_unknown(self):
+        self.assertEqual(dashboard.held_attention(None, now=T0), "unknown")
+        self.assertEqual(dashboard.held_attention(held_view(rows="unknown"), now=T0), "unknown")
+        self.assertEqual(dashboard.held_attention(held_view(hold_label=None), now=T0), "unknown")
+
+    def test_unreadable_clock_reads_unknown(self):
+        view = held_view(rows=[held_row("app", 7, ["hold", "priority:high"], "high", 100)])
+        self.assertEqual(dashboard.held_attention(view, now="soon"), "unknown")
+        self.assertEqual(dashboard.held_attention(view, now=True), "unknown")
+        self.assertEqual(dashboard.held_attention(view, now=None), "unknown")
+
+    def test_unreadable_window_reads_the_default(self):
+        view = held_view(
+            hold_max_age_s="junk",
+            rows=[held_row("app", 8, ["hold"], "low", 21 * 86400)],
+        )
+        self.assertEqual(
+            dashboard.held_attention(view, now=T0),
+            [{"ref": "app#8", "reason": "held 21 days"}],
+        )
+
+    def test_board_rank_only_high_priority_flags(self):
+        view = held_view(rows=[held_row("app", 7, ["hold"], "", 100, {"priority": "high"})])
+        self.assertEqual(
+            dashboard.held_attention(view, now=T0),
+            [{"ref": "app#7", "reason": "priority high"}],
+        )
+
+    def test_attention_carries_the_held_rows(self):
+        rows = [{"ref": "app#7", "reason": "priority high"}]
+        got = dashboard.attention([], None, rows)
+        self.assertEqual(got["state"], "ready")
+        self.assertEqual(got["held_attention"], rows)
+        self.assertEqual(got["items"], [])
+
+    def test_attention_reads_unknown_beside_missing_events(self):
+        got = dashboard.attention(None, None, [])
+        self.assertEqual(got["state"], "unknown")
+        self.assertEqual(got["held_attention"], [])
+
+
 class PlanBand(unittest.TestCase):
     def test_unknown_when_drive_missing(self):
         got = dashboard.plan_projection(None, T0)

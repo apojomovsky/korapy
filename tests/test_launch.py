@@ -15,6 +15,7 @@ import dataclasses
 import io
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import tempfile
@@ -27,7 +28,7 @@ from unittest import mock
 from contextlib import redirect_stdout
 
 from korapy import accounts, board, cli, hold, host_ledger, launch, launchcli, models, paths
-from korapy import pressure, profiles, registry, resources, runtimes
+from korapy import pressure, profiles, prompts, registry, resources, runtimes
 from korapy import settings, units
 from korapy.runtimes import muse, omp
 from tests.test_profiles_launch import FakeStore
@@ -128,16 +129,48 @@ class FakeSystem:
 
 
 class OpsCase(unittest.TestCase):
-    """A temp ops root with two real clones, a fake service manager, and temp dirs."""
+    """A temp ops root with two real clones, a fake service manager, and temp dirs.
+
+    The bare origins, seeds and clones are built once per class; each test
+    copies the template into a fresh temp dir and repoints the clones at
+    its own origins, so tests stay isolated without paying git per test.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.template = tempfile.mkdtemp(prefix="korapy-launch-template-")
+        cls.addClassCleanup(shutil.rmtree, cls.template, True)
+        root = os.path.join(cls.template, "ops")
+        os.makedirs(os.path.join(root, "clones"))
+        for name in REPOS:
+            cls.make_template_clone(root, name)
+        with open(os.path.join(root, settings.PROJECT_FILE), "w", encoding="utf-8") as h:
+            h.write(TOML)
+
+    @classmethod
+    def make_template_clone(cls, root, name):
+        origin = os.path.join(cls.template, f"{name}.git")
+        seed = os.path.join(cls.template, f"seed-{name}")
+        git_in(cls.template, "init", "-q", "--bare", "-b", "main", origin)
+        git_in(cls.template, "init", "-q", "-b", "main", seed)
+        git_in(seed, "commit", "-q", "--allow-empty", "-m", "one")
+        git_in(seed, "remote", "add", "origin", origin)
+        git_in(seed, "push", "-q", "origin", "main")
+        git_in(cls.template, "clone", "-q", origin, os.path.join(root, "clones", name))
 
     def setUp(self):
         self.tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="korapy-launch-"))
+        shutil.copytree(self.template, self.tmp, dirs_exist_ok=True)
         self.root = os.path.join(self.tmp, "ops")
-        os.makedirs(os.path.join(self.root, "clones"))
         for name in REPOS:
-            self.make_clone(name)
-        with open(os.path.join(self.root, settings.PROJECT_FILE), "w", encoding="utf-8") as h:
-            h.write(TOML)
+            git_in(
+                os.path.join(self.root, "clones", name),
+                "remote",
+                "set-url",
+                "origin",
+                os.path.join(self.tmp, f"{name}.git"),
+            )
         kept = {k: v for k, v in os.environ.items() if not k.startswith("KORAPY_")}
         env = dict(kept)
         env.update(
@@ -150,16 +183,6 @@ class OpsCase(unittest.TestCase):
         self.enterContext(mock.patch.object(omp, "binary", return_value="/fake/omp"))
         self.enterContext(mock.patch.object(muse, "binary", return_value="/fake/muse"))
         self.system = FakeSystem()
-
-    def make_clone(self, name):
-        origin = os.path.join(self.tmp, f"{name}.git")
-        seed = os.path.join(self.tmp, f"seed-{name}")
-        git_in(self.tmp, "init", "-q", "--bare", "-b", "main", origin)
-        git_in(self.tmp, "init", "-q", "-b", "main", seed)
-        git_in(seed, "commit", "-q", "--allow-empty", "-m", "one")
-        git_in(seed, "remote", "add", "origin", origin)
-        git_in(seed, "push", "-q", "origin", "main")
-        git_in(self.tmp, "clone", "-q", origin, os.path.join(self.root, "clones", name))
 
     def target(self, repo="lib"):
         return launch.target(self.root, repo)
@@ -175,7 +198,7 @@ class OpsCase(unittest.TestCase):
 
     def leaf(self, repo, number, role="worker"):
         """The ticket's newest session leaf of `role`; None when never launched."""
-        return paths.newest_session(repo, number, role)
+        return prompts.newest_session(repo, number, role)
 
     def worktrees_of(self, repo):
         clone = os.path.join(self.root, "clones", repo)
@@ -2685,11 +2708,11 @@ class RoleSessionIsolationTest(OpsCase):
 
     def test_a_reviewer_launch_keeps_the_worker_session(self):
         worker_unit, _ = self.start("worker", prompt="worker prompt")
-        worker_session = paths.newest_session("lib", 5, "worker")
+        worker_session = prompts.newest_session("lib", 5, "worker")
         self.assertIsNotNone(worker_session)
         self.system.finish(worker_unit)
         _, _ = self.start("reviewer", prompt="reviewer prompt")
-        reviewer_session = paths.newest_session("lib", 5, "reviewer")
+        reviewer_session = prompts.newest_session("lib", 5, "reviewer")
         self.assertIsNotNone(reviewer_session)
         self.assertNotEqual(worker_session, reviewer_session)
         self.assertEqual(self.read(worker_session, "prompt.md").splitlines()[0], "worker prompt")
@@ -2701,7 +2724,7 @@ class RoleSessionIsolationTest(OpsCase):
         self.system.finish(worker_unit)
         reviewer_unit, _ = self.start("reviewer")
         self.system.finish(reviewer_unit)
-        with open(os.path.join(paths.newest_session("lib", 5, "worker"), "chat.jsonl"), "w") as h:
+        with open(os.path.join(prompts.newest_session("lib", 5, "worker"), "chat.jsonl"), "w") as h:
             h.write(json.dumps({"message": {"role": "assistant", "content": "worker work"}}) + "\n")
         resumed, _ = launch.resume(
             self.target("lib"),
@@ -2721,7 +2744,9 @@ class RoleSessionIsolationTest(OpsCase):
         self.system.finish(worker_unit)
         reviewer_unit, _ = self.start("reviewer")
         self.system.finish(reviewer_unit)
-        with open(os.path.join(paths.newest_session("lib", 5, "reviewer"), "chat.jsonl"), "w") as h:
+        with open(
+            os.path.join(prompts.newest_session("lib", 5, "reviewer"), "chat.jsonl"), "w"
+        ) as h:
             h.write(
                 json.dumps({"message": {"role": "assistant", "content": "review notes"}}) + "\n"
             )
@@ -2765,7 +2790,7 @@ class RoleSessionIsolationTest(OpsCase):
     def test_a_legacy_single_dir_session_resumes_as_the_worker(self):
         worker_unit, _ = self.start("worker")
         self.system.finish(worker_unit)
-        with open(os.path.join(paths.newest_session("lib", 5, "worker"), "chat.jsonl"), "w") as h:
+        with open(os.path.join(prompts.newest_session("lib", 5, "worker"), "chat.jsonl"), "w") as h:
             h.write(json.dumps({"message": {"role": "assistant", "content": "legacy work"}}) + "\n")
         resumed, _ = launch.resume(
             self.target("lib"),
@@ -2845,7 +2870,7 @@ runtime = "muse"
         self.assertEqual((code, err), (0, ""))
         unit = out.split()[1]
         self.assertEqual(self.registered_runtime(unit), "muse")
-        session = paths.newest_session("lib", 5, "worker")
+        session = prompts.newest_session("lib", 5, "worker")
         with open(os.path.join(session, "runtime"), encoding="utf-8") as handle:
             self.assertEqual(handle.read(), "muse\n")
 
@@ -2973,7 +2998,7 @@ runtime = "muse"
             tracker=FakeTracker([]),
         )
         self.assertEqual((code, err), (0, ""))
-        recorded = profiles.recorded_profile(paths.newest_session("lib", 5, "worker"))
+        recorded = profiles.recorded_profile(prompts.newest_session("lib", 5, "worker"))
         self.assertIsNotNone(recorded)
         assert recorded is not None
         self.assertEqual(recorded.name, "fast")
@@ -3006,7 +3031,7 @@ runtime = "muse"
             tracker=FakeTracker([]),
         )
         self.assertEqual((code, err), (0, ""))
-        session = paths.newest_session("lib", 5, "worker")
+        session = prompts.newest_session("lib", 5, "worker")
         with open(os.path.join(session, "muse.json"), encoding="utf-8") as handle:
             self.assertEqual(json.load(handle)["reasoning_effort"], "low")
         argv = self.system.started[-1]
@@ -3029,7 +3054,7 @@ runtime = "muse"
             tracker=FakeTracker([]),
         )
         self.assertEqual((code, err), (0, ""))
-        session = paths.newest_session("lib", 5, "worker")
+        session = prompts.newest_session("lib", 5, "worker")
         with open(os.path.join(session, "options.json"), encoding="utf-8") as handle:
             self.assertEqual(json.load(handle), {"auto_approve": False})
         self.assertNotIn("--auto-approve", self.system.started[-1])
@@ -3059,7 +3084,7 @@ runtime = "muse"
             tracker=FakeTracker([]),
         )
         self.assertEqual((code, err), (0, ""))
-        session = paths.newest_session("lib", 5, "worker")
+        session = prompts.newest_session("lib", 5, "worker")
         with open(os.path.join(session, "muse.json"), encoding="utf-8") as handle:
             config = json.load(handle)
         self.assertEqual(config["reasoning_effort"], "medium")
@@ -3125,7 +3150,7 @@ runtime = "muse"
         code, out, _ = self.verb("launch", "lib", "5", "--role", "worker", "--title", "feat: go")
         self.assertEqual(code, 0)
         self.system.finish(out.split()[1])
-        leaf = paths.newest_session("lib", 5, "worker")
+        leaf = prompts.newest_session("lib", 5, "worker")
         with open(os.path.join(leaf, "chat.jsonl"), "w", encoding="utf-8") as handle:
             handle.write(json.dumps({"message": {"role": "assistant", "content": "work"}}) + "\n")
         with open(os.path.join(leaf, "options.json"), "w", encoding="utf-8") as handle:
@@ -3178,7 +3203,7 @@ runtime = "muse"
             tracker=FakeTracker([]),
         )
         self.assertEqual((code, err), (0, ""))
-        session = paths.newest_session("lib", 5, "worker")
+        session = prompts.newest_session("lib", 5, "worker")
         with open(os.path.join(session, "muse.json"), encoding="utf-8") as handle:
             self.assertEqual(json.load(handle)["reasoning_effort"], "low")
         argv = self.system.started[-1]
@@ -3217,7 +3242,7 @@ runtime = "muse"
             tracker=FakeTracker([]),
         )
         self.assertEqual((code, err), (0, ""))
-        session = paths.newest_session("lib", 5, "worker")
+        session = prompts.newest_session("lib", 5, "worker")
         with open(os.path.join(session, "muse.json"), encoding="utf-8") as handle:
             self.assertNotIn("reasoning_effort", json.load(handle))
         argv = self.system.started[-1]
@@ -3293,7 +3318,7 @@ runtime = "muse"
             tracker=FakeTracker([]),
         )
         self.assertEqual((code, err), (0, ""))
-        session = paths.newest_session("lib", 5, "worker")
+        session = prompts.newest_session("lib", 5, "worker")
         with open(os.path.join(session, "muse.json"), encoding="utf-8") as handle:
             self.assertEqual(json.load(handle)["reasoning_effort"], "medium")
         argv = self.system.started[-1]
@@ -3332,7 +3357,7 @@ runtime = "muse"
             tracker=None,
         )
         self.system.finish(unit)
-        session = paths.newest_session("lib", 5, "worker")
+        session = prompts.newest_session("lib", 5, "worker")
         recorded = profiles.recorded_profile(session)
         self.assertIsNotNone(recorded)
         assert recorded is not None
@@ -3367,7 +3392,7 @@ runtime = "muse"
         code, out, _ = self.verb("launch", "lib", "5", "--role", "worker", "--title", "feat: go")
         self.assertEqual(code, 0)
         self.system.finish(out.split()[1])
-        session = paths.newest_session("lib", 5, "worker")
+        session = prompts.newest_session("lib", 5, "worker")
         with open(os.path.join(session, "chat.jsonl"), "w", encoding="utf-8") as handle:
             handle.write(json.dumps({"message": {"role": "assistant", "content": "work"}}) + "\n")
         with open(os.path.join(session, "muse_session_id"), "w", encoding="utf-8") as handle:
@@ -3383,7 +3408,7 @@ runtime = "muse"
         code, out, _ = self.verb("launch", "lib", "5", "--role", "worker", "--title", "feat: go")
         self.assertEqual(code, 0)
         self.system.finish(out.split()[1])
-        session = paths.newest_session("lib", 5, "worker")
+        session = prompts.newest_session("lib", 5, "worker")
         with open(os.path.join(session, "chat.jsonl"), "w", encoding="utf-8") as handle:
             handle.write(json.dumps({"message": {"role": "assistant", "content": "work"}}) + "\n")
         code, _, err = self.verb(
@@ -3425,7 +3450,7 @@ runtime = "muse"
             tracker=FakeTracker([]),
         )
         self.assertEqual((code, err), (0, ""))
-        recorded = profiles.recorded_profile(paths.newest_session("lib", 5, "worker"))
+        recorded = profiles.recorded_profile(prompts.newest_session("lib", 5, "worker"))
         self.assertIsNotNone(recorded)
         assert recorded is not None
         self.assertEqual(recorded.name, "slow")
@@ -3465,7 +3490,7 @@ runtime = "muse"
         code, out, _ = self.verb("launch", "lib", "5", "--role", "worker", "--title", "feat: go")
         self.assertEqual(code, 0)
         self.system.finish(out.split()[1])
-        with open(os.path.join(paths.newest_session("lib", 5, "worker"), "chat.jsonl"), "w") as h:
+        with open(os.path.join(prompts.newest_session("lib", 5, "worker"), "chat.jsonl"), "w") as h:
             h.write(json.dumps({"message": {"role": "assistant", "content": "work"}}) + "\n")
         code, out, err = self.verb(
             "resume",
@@ -3546,7 +3571,7 @@ runtime = "muse"
         )
         self.assertEqual(code, 0)
         self.system.finish(out.split()[1])
-        session = paths.newest_session("lib", 5, "worker")
+        session = prompts.newest_session("lib", 5, "worker")
         with open(os.path.join(session, "chat.jsonl"), "w", encoding="utf-8") as handle:
             handle.write(json.dumps({"message": {"role": "assistant", "content": "work"}}) + "\n")
 
@@ -3620,7 +3645,7 @@ runtime = "muse"
             tracker=FakeTracker([]),
         )
         self.assertEqual((code, err), (0, ""))
-        session = paths.newest_session("lib", 5, "worker")
+        session = prompts.newest_session("lib", 5, "worker")
         with open(os.path.join(session, "muse.json"), encoding="utf-8") as handle:
             self.assertEqual(json.load(handle)["reasoning_effort"], "medium")
         argv = self.system.started[-1]
