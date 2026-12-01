@@ -98,6 +98,9 @@ shares a base. Overlap is intersecting ranges in
 one path. The reads resolve through the branch refs in the shared
 object store; worktree checkouts are never entered for reads, so the
 radar never disturbs a live agent's tree, not even by reading it.
+Agents commit at each checkpoint, so refs stay fresh; uncommitted
+edits between checkpoints are invisible to the radar, which bounds
+the blind window to one worker round.
 
 Publish in three places. A snapshot row per ticket (beside the drive
 section `snapshot.py` builds): the classification against the default
@@ -223,7 +226,10 @@ proves a clean tree (`git status --porcelain` empty) or stashes, then
 resets, then pops the stash to restore the in-progress edits; if the
 pop conflicts the unwind stops and the conflict is a precise task
 under section 2. No uncommitted work is lost, per the
-proof-before-removal rule.
+proof-before-removal rule. Committed post-stack own work is replayed,
+not dropped: the agent lists its own commits after the stack merge
+and cherry-picks them onto the pre-stack head; a replay conflict is
+a precise task under section 2.
 Reworked (a new head): the later branch
 merges the new head; any new conflict is a precise task under section
 2. Squash merges compose with stacking without history rewriting.
@@ -350,10 +356,10 @@ every ticket below: the radar and the integrator are all local git).
 3. Idle-branch integrator. Merge-up with drivers and rerere, the fast
    check (type check plus affected tests), keep-or-abort with the
    branch byte-identical on abort, and the journal plus snapshot
-   record. Tests in temp repos: clean merge kept, conflicting merge
-   aborted with the record, failing fast check aborts (including a
-   strictly-behind branch where the fast check fails: the head stays
-   unmoved). Cost: one
+   record. Tests in temp repos with a stubbed fast check: clean
+   merge kept, conflicting merge aborted with the record, failing
+   fast check aborts (including a strictly-behind branch where the
+   fast check fails: the head stays unmoved). Cost: one
    local merge per idle branch per default-tip move, zero GitHub
    calls.
 4. Live-agent message. The next-safe-point order through the
@@ -378,7 +384,8 @@ every ticket below: the radar and the integrator are all local git).
    clean-tree proof or stash first and a stash pop after the reset
    (a conflicting pop stops the unwind as a precise task),
    re-merge on rework, squash composition through the default branch.
-   Tests in temp repos for each case. Zero GitHub calls.
+   Tests in temp repos for each case, including unwind with own
+   post-stack commits replayed onto the pre-stack head. Zero GitHub calls.
 7. Ship step and CI auto-update. Merge-before-push ordering, the
    behind-tip derivation from the checks read, automatic merge-up
    plus push plus rerun with no human or agent step. Tests with a
