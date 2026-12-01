@@ -50,17 +50,6 @@ def _counts_text(counts):
     )
 
 
-def _backup_target(store_path, now):
-    """A backup path beside the store that no backup holds yet."""
-    target = reponame.backup_path(store_path, now)
-    stem, suffix = os.path.splitext(target)
-    extra = 1
-    while os.path.exists(target):
-        extra += 1
-        target = f"{stem}-{extra}{suffix}"
-    return target
-
-
 def _remove_fresh_backup(path):
     """Remove the backup this run wrote after a refused move. Best effort.
 
@@ -135,8 +124,8 @@ def rename_root(
     live unit, and ``mapping`` resolves short entry names to tracker
     repos. ``project_shorts`` is ``{project: [shorts]}`` for the owners
     fallback; ``owners`` names the projects owning the renamed repo
-    outright. ``lock`` is the drive-lock seam (``drive.drive_lock``,
-    taking ``lock_path`` from the one resolver ``drive.lock_path``),
+    outright. ``lock`` is the drive-lock seam (``drivestate.drive_lock``,
+    taking ``lock_path`` from the one resolver ``drivestate.lock_path``),
     required: the move holds it for the whole liveness scan, backup and
     key migration, so a concurrent drive pass cannot claim between the
     scan and the move; a held lock refuses with exit 2 naming the
@@ -172,7 +161,7 @@ def rename_root(
     if lock is None:
         _err("cannot migrate without the drive lock: refusing unguarded", err)
         return USAGE
-    from korapy import drive
+    from korapy import drivestate
 
     try:
         with lock(lock_path):
@@ -196,10 +185,10 @@ def rename_root(
                 err=err,
                 plan=plan,
             )
-    except drive.LockHeld as held:
+    except drivestate.LockHeld as held:
         _err(str(held), err)
         return RACE
-    except drive.LockError as problem:
+    except drivestate.LockError as problem:
         _err(str(problem), err)
         return USAGE
 
@@ -263,7 +252,7 @@ def _rename_body(
         for line in blockers:
             _err(f"  {line}", err)
         return RACE
-    backup = _backup_target(store_path, now)
+    backup = reponame.fresh_backup_path(store_path, now)
     if plan:
         out.write(f"would rename {old} -> {new}: {_counts_text(before)}\n")
         out.write(f"would write backup {backup}\n")
@@ -303,7 +292,7 @@ def _rename_body(
 
 
 def cmd_repo(args: argparse.Namespace) -> int:
-    from korapy import drive, projects, registry, settings, units
+    from korapy import drivestate, projects, registry, repomaps, settings, units
 
     if args.repo_verb != "rename":
         print(f"korapy: unknown repo verb {args.repo_verb!r}", file=sys.stderr)
@@ -319,7 +308,7 @@ def cmd_repo(args: argparse.Namespace) -> int:
         return USAGE
     try:
         registered = projects.load_all()
-        mapping = drive.production_repo_maps(registered)
+        mapping = repomaps.production_repo_maps(registered)
         project_shorts = {project.name: settings.repo_names(project.root) for project in registered}
         cfg = registry.config()
     except (settings.SettingsError, projects.ProjectsError, board.StoreError) as problem:
@@ -364,8 +353,8 @@ def cmd_repo(args: argparse.Namespace) -> int:
                 out=sys.stdout,
                 err=sys.stderr,
                 plan=True,
-                lock=drive.drive_lock,
-                lock_path=drive.lock_path(),
+                lock=drivestate.drive_lock,
+                lock_path=drivestate.lock_path(),
             )
     with store:
         return rename_root(
@@ -379,8 +368,8 @@ def cmd_repo(args: argparse.Namespace) -> int:
             out=sys.stdout,
             err=sys.stderr,
             plan=False,
-            lock=drive.drive_lock,
-            lock_path=drive.lock_path(),
+            lock=drivestate.drive_lock,
+            lock_path=drivestate.lock_path(),
             gather=gather,
         )
 

@@ -10,7 +10,7 @@ import unittest
 from contextlib import redirect_stdout
 from unittest import mock
 
-from korapy import admission, cli, launch, projects, registry, settings, units
+from korapy import admission, cli, launch, paths, projects, registry, settings, units
 from tests.test_reviewrecord import git_in
 
 
@@ -740,6 +740,469 @@ class ProjectsVerbTest(HostCase):
         with mock.patch.object(units, "list_units", self.list_fn):
             self.assertEqual(cli.main(["projects"]), 4)
             self.assertEqual(cli.main(["projects", "--json"]), 4)
+
+
+class ShareRowsTest(unittest.TestCase):
+    """Configured and effective fleet shares as percentages (pure).
+
+    Both read from the registration weights; neither touches the disk,
+    the clock or the ledger. The effective share zeroes a project
+    that can start no agent (a ceiling of 0, or a host total of 0),
+    so the share binds the busy host while an idle one shares
+    nothing.
+    """
+
+    def project(self, name, weight=None, ceiling=None):
+        resources = None if weight is None else {"weight": weight}
+        return projects.Project(
+            name=name,
+            unit_prefix=f"{name}-",
+            root=f"/srv/ops/{name}",
+            ceiling=ceiling,
+            resources=resources,
+        )
+
+    def test_equal_defaults_split_evenly(self):
+        rows = projects.share_rows(
+            [self.project("project-a"), self.project("project-b")], total_cap=4
+        )
+        self.assertEqual(
+            rows,
+            [
+                {
+                    "name": "project-a",
+                    "weight": 1,
+                    "configured": 50.0,
+                    "effective": 50.0,
+                    "ceiling": None,
+                },
+                {
+                    "name": "project-b",
+                    "weight": 1,
+                    "configured": 50.0,
+                    "effective": 50.0,
+                    "ceiling": None,
+                },
+            ],
+        )
+
+    def test_weights_read_as_percentages(self):
+        rows = projects.share_rows(
+            [self.project("project-a", weight=80), self.project("project-b", weight=20)],
+            total_cap=4,
+        )
+        self.assertEqual([row["configured"] for row in rows], [80.0, 20.0])
+        self.assertEqual([row["effective"] for row in rows], [80.0, 20.0])
+        self.assertEqual([row["weight"] for row in rows], [80, 20])
+
+    def test_a_ceiling_of_0_keeps_its_configured_share_but_loses_its_effective_one(self):
+        rows = projects.share_rows(
+            [
+                self.project("project-a", weight=80),
+                self.project("project-b", weight=20, ceiling=0),
+            ],
+            total_cap=4,
+        )
+        by_name = {row["name"]: row for row in rows}
+        self.assertEqual(by_name["project-b"]["configured"], 20.0)
+        self.assertEqual(by_name["project-b"]["effective"], 0.0)
+        self.assertEqual(by_name["project-a"]["effective"], 100.0)
+
+    def test_zero_slots_leave_no_effective_share(self):
+        rows = projects.share_rows(
+            [self.project("project-a", weight=80), self.project("project-b", weight=20)],
+            total_cap=0,
+        )
+        self.assertEqual([row["configured"] for row in rows], [80.0, 20.0])
+        self.assertEqual([row["effective"] for row in rows], [None, None])
+
+    def test_all_zero_weights_leave_no_share_at_all(self):
+        rows = projects.share_rows(
+            [self.project("project-a", weight=0), self.project("project-b", weight=0)],
+            total_cap=4,
+        )
+        self.assertEqual([row["configured"] for row in rows], [None, None])
+        self.assertEqual([row["effective"] for row in rows], [None, None])
+
+    def test_rows_carry_the_ceiling_and_sort_by_name(self):
+        rows = projects.share_rows(
+            [self.project("project-b", ceiling=3), self.project("project-a")], total_cap=4
+        )
+        self.assertEqual([row["name"] for row in rows], ["project-a", "project-b"])
+        self.assertEqual([row["ceiling"] for row in rows], [None, 3])
+
+    def test_no_registered_project_is_an_empty_table(self):
+        self.assertEqual(projects.share_rows([], total_cap=4), [])
+
+    def test_fractions_format_to_one_decimal(self):
+        rows = projects.share_rows(
+            [self.project("project-a", weight=1), self.project("project-b", weight=2)],
+            total_cap=4,
+        )
+        self.assertEqual([row["configured"] for row in rows], [1 / 3 * 100, 2 / 3 * 100])
+        self.assertEqual(
+            [projects.format_share(row["configured"]) for row in rows], ["33.3%", "66.7%"]
+        )
+        self.assertEqual(projects.format_share(None), "unknown")
+
+
+class SetWeightsTest(HostCase):
+    def weight_of(self, name):
+        (found,) = [entry for entry in projects.load_all() if entry.name == name]
+        return (found.resources or {}).get("weight", 1)
+
+    def test_percentages_that_sum_to_100_are_kept(self):
+        self.write_project("project-a")
+        self.write_project("project-b")
+        changed = projects.set_weights({"project-a": 80, "project-b": 20})
+        self.assertEqual(self.weight_of("project-a"), 80)
+        self.assertEqual(self.weight_of("project-b"), 20)
+        self.assertEqual(
+            changed,
+            [
+                {"name": "project-a", "old": 50.0, "new": 80.0},
+                {"name": "project-b", "old": 50.0, "new": 20.0},
+            ],
+        )
+
+    def test_positive_numbers_are_normalised_to_100(self):
+        self.write_project("project-a")
+        self.write_project("project-b")
+        projects.set_weights({"project-a": 4, "project-b": 1})
+        self.assertEqual(self.weight_of("project-a"), 80.0)
+        self.assertEqual(self.weight_of("project-b"), 20.0)
+
+    def test_a_partial_set_names_what_is_missing_and_writes_nothing(self):
+        self.write_project("project-a")
+        self.write_project("project-b")
+        with self.assertRaises(projects.ProjectsError) as ctx:
+            projects.set_weights({"project-a": 80})
+        self.assertIn("project-b", str(ctx.exception))
+        self.assertEqual(self.weight_of("project-a"), 1)
+        self.assertEqual(self.weight_of("project-b"), 1)
+
+    def test_floors_ceilings_and_eligibility_survive(self):
+        self.make_root("project-a")
+        self.make_root("project-b")
+        self.write_project(
+            "project-a",
+            raw='name = "project-a"\nunit_prefix = "project-a-agent"\n'
+            'root = "%s"\nfloor = 1\nceiling = 3\neligibility = "blue:eligible"\n'
+            "[resources]\nweight = 1\ncpu_floor_m = 500\nmemory_ceiling_mb = 1024\n"
+            % self.roots["project-a"],
+        )
+        self.write_project("project-b")
+        projects.set_weights({"project-a": 70, "project-b": 30})
+        by_name = {entry.name: entry for entry in projects.load_all()}
+        self.assertEqual((by_name["project-a"].floor, by_name["project-a"].ceiling), (1, 3))
+        self.assertEqual(by_name["project-a"].eligibility, "blue:eligible")
+        self.assertEqual(
+            by_name["project-a"].resources,
+            {
+                "weight": 70,
+                "cpu_floor_m": 500,
+                "memory_floor_mb": 0,
+                "pids_floor": 0,
+                "cpu_ceiling_m": None,
+                "memory_ceiling_mb": 1024,
+                "pids_ceiling": None,
+            },
+        )
+        self.assertEqual(
+            by_name["project-b"].resources,
+            {
+                "weight": 30,
+                "cpu_floor_m": 0,
+                "memory_floor_mb": 0,
+                "pids_floor": 0,
+                "cpu_ceiling_m": None,
+                "memory_ceiling_mb": None,
+                "pids_ceiling": None,
+            },
+        )
+
+    def test_an_unknown_project_names_itself_and_writes_nothing(self):
+        self.write_project("project-a")
+        before = self.weight_of("project-a")
+        with self.assertRaises(projects.ProjectsError) as ctx:
+            projects.set_weights({"project-nope": 80})
+        self.assertIn("project-nope", str(ctx.exception))
+        self.assertEqual(self.weight_of("project-a"), before)
+
+    def test_an_all_zero_set_is_refused(self):
+        self.write_project("project-a")
+        self.write_project("project-b")
+        with self.assertRaises(projects.ProjectsError) as ctx:
+            projects.set_weights({"project-a": 0, "project-b": 0})
+        self.assertIn("zero", str(ctx.exception))
+        self.assertEqual(self.weight_of("project-a"), 1)
+
+    def test_a_single_zero_weight_is_floor_only(self):
+        self.write_project("project-a")
+        self.write_project("project-b")
+        changed = projects.set_weights({"project-a": 0, "project-b": 100})
+        self.assertEqual(self.weight_of("project-a"), 0)
+        self.assertEqual(self.weight_of("project-b"), 100)
+        self.assertEqual(
+            changed,
+            [
+                {"name": "project-a", "old": 50.0, "new": 0.0},
+                {"name": "project-b", "old": 50.0, "new": 100.0},
+            ],
+        )
+
+    def test_bad_numbers_are_refused(self):
+        self.write_project("project-a")
+        for bad in ("80", float("nan"), float("inf"), -1, True):
+            with self.subTest(bad=bad):
+                with self.assertRaises(projects.ProjectsError):
+                    projects.set_weights({"project-a": bad})  # ty: ignore[invalid-argument-type]
+        self.assertEqual(self.weight_of("project-a"), 1)
+
+    def test_an_empty_change_is_refused(self):
+        self.write_project("project-a")
+        with self.assertRaises(projects.ProjectsError):
+            projects.set_weights({})
+
+    def test_a_weight_error_is_a_configuration_error(self):
+        self.write_project("project-a")
+        try:
+            projects.set_weights({"project-nope": 1})
+        except projects.ProjectsError as err:
+            self.assertEqual(err.exit_code, 4)
+        else:  # pragma: no cover - the raise above always fires
+            self.fail("set_weights did not refuse an unknown project")
+
+    def test_an_unwritable_target_writes_nothing(self):
+        self.write_project("project-a")
+        self.write_project("project-b")
+        with mock.patch.object(paths, "atomic_write_text") as writer:
+            with mock.patch.object(os, "access", return_value=False):
+                with self.assertRaises(projects.ProjectsError) as ctx:
+                    projects.set_weights({"project-a": 80, "project-b": 20})
+        self.assertIn("project-a", str(ctx.exception))
+        writer.assert_not_called()
+        self.assertEqual(self.weight_of("project-a"), 1)
+        self.assertEqual(self.weight_of("project-b"), 1)
+
+    def test_a_mid_set_write_failure_names_the_file(self):
+        self.write_project("project-a")
+        self.write_project("project-b")
+        real = paths.atomic_write_text
+        calls = []
+
+        def flaky(path, text):
+            calls.append(path)
+            if len(calls) > 1:
+                raise OSError("disk full")
+            return real(path, text)
+
+        with mock.patch.object(paths, "atomic_write_text", side_effect=flaky):
+            with self.assertRaises(projects.ProjectsError) as ctx:
+                projects.set_weights({"project-a": 80, "project-b": 20})
+        self.assertIn("project-b", str(ctx.exception))
+        # The same set converges once the write works again.
+        changed = projects.set_weights({"project-a": 80, "project-b": 20})
+        self.assertEqual([row["name"] for row in changed], ["project-a", "project-b"])
+        self.assertEqual(self.weight_of("project-a"), 80)
+        self.assertEqual(self.weight_of("project-b"), 20)
+
+
+class ProjectsShareVerbTest(HostCase):
+    def run_projects(self, *argv):
+        out = io.StringIO()
+        err = io.StringIO()
+        with redirect_stdout(out):
+            with mock.patch.object(units, "list_units", self.list_fn):
+                with mock.patch.object(sys, "stderr", err):
+                    code = cli.main(["projects", *argv])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_share_shows_configured_effective_live_and_ceiling(self):
+        self.make_root("project-a")
+        self.make_root("project-b")
+        self.write_project("project-a", ceiling=3)
+        self.write_project("project-b")
+        self.add_units("project-a-agent-", 1)
+        code, out, _ = self.run_projects("share")
+        self.assertEqual(code, 0)
+        self.assertIn("project-a", out)
+        self.assertIn("configured=50%", out)
+        self.assertIn("effective=50%", out)
+        self.assertIn("live=1", out)
+        self.assertIn("ceiling=3", out)
+        self.assertIn("ceiling=none", out)
+
+    def test_share_json_is_a_stable_document(self):
+        self.make_root("project-a")
+        self.write_project("project-a", ceiling=3)
+        self.add_units("project-a-agent-", 1)
+        code, out, _ = self.run_projects("share", "--json")
+        self.assertEqual(code, 0)
+        (row,) = json.loads(out)["shares"]
+        self.assertEqual(
+            row,
+            {
+                "ceiling": 3,
+                "configured": 100.0,
+                "effective": 100.0,
+                "live": 1,
+                "name": "project-a",
+                "weight": 1,
+            },
+        )
+
+    def test_share_json_shows_configured_and_effective(self):
+        self.write_project("project-a")
+        self.write_project("project-b")
+        code, out, _ = self.run_projects("share", "--json")
+        self.assertEqual(code, 0)
+        rows = {row["name"]: row for row in json.loads(out)["shares"]}
+        self.assertEqual(rows["project-a"]["configured"], 50.0)
+        self.assertEqual(rows["project-a"]["effective"], 50.0)
+
+    def test_zero_slots_read_an_unknown_effective_share(self):
+        self.write_host(0)
+        self.write_project("project-a")
+        self.write_project("project-b")
+        code, out, _ = self.run_projects("share", "--json")
+        self.assertEqual(code, 0)
+        rows = {row["name"]: row for row in json.loads(out)["shares"]}
+        self.assertEqual(rows["project-a"]["configured"], 50.0)
+        self.assertIsNone(rows["project-a"]["effective"])
+        code, text, _ = self.run_projects("share")
+        self.assertEqual(code, 0)
+        self.assertIn("configured=50% effective=unknown", text)
+
+    def test_share_sets_weights_and_reports_old_and_new(self):
+        self.write_project("project-a")
+        self.write_project("project-b")
+        code, out, _ = self.run_projects("share", "project-a=80", "project-b=20")
+        self.assertEqual(code, 0)
+        self.assertIn("project-a: 50% -> 80%", out)
+        self.assertIn("project-b: 50% -> 20%", out)
+        code, out, _ = self.run_projects("share")
+        self.assertEqual(code, 0)
+        self.assertIn("configured=80%", out)
+        self.assertIn("configured=20%", out)
+
+    def test_share_set_marks_changed_rows_in_json(self):
+        self.write_project("project-a")
+        self.write_project("project-b")
+        code, out, _ = self.run_projects("share", "--json", "project-a=3", "project-b=1")
+        self.assertEqual(code, 0)
+        doc = json.loads(out)
+        self.assertEqual(
+            doc["changed"],
+            [
+                {"name": "project-a", "new": 75.0, "old": 50.0},
+                {"name": "project-b", "new": 25.0, "old": 50.0},
+            ],
+        )
+        rows = {row["name"]: row for row in doc["shares"]}
+        self.assertEqual(rows["project-a"]["configured"], 75.0)
+
+    def test_share_set_refuses_an_unknown_project(self):
+        self.write_project("project-a")
+        code, _, err = self.run_projects("share", "project-nope=80")
+        self.assertEqual(code, 4)
+        self.assertIn("project-nope", err)
+
+    def test_share_set_refuses_an_all_zero_set(self):
+        self.write_project("project-a")
+        code, _, err = self.run_projects("share", "project-a=0")
+        self.assertEqual(code, 4)
+        self.assertIn("zero", err)
+
+    def test_share_set_refuses_a_partial_set(self):
+        self.write_project("project-a")
+        self.write_project("project-b")
+        code, _, err = self.run_projects("share", "project-a=80")
+        self.assertEqual(code, 4)
+        self.assertIn("project-b", err)
+
+    def test_share_set_refuses_a_repeated_project(self):
+        self.write_project("project-a")
+        self.write_project("project-b")
+        code, _, err = self.run_projects("share", "project-a=80", "project-a=10", "project-b=20")
+        self.assertEqual(code, 4)
+        self.assertIn("project-a", err)
+        weights = {
+            entry.name: (entry.resources or {}).get("weight", 1) for entry in projects.load_all()
+        }
+        self.assertEqual(weights, {"project-a": 1, "project-b": 1})
+
+    def test_share_show_reports_host_unreachable_as_exit_3(self):
+        self.write_project("project-a")
+
+        def _down(prefix):
+            raise units.Unreachable("cannot list units: refused")
+
+        self.list_fn = _down
+        code, _, err = self.run_projects("share")
+        self.assertEqual(code, 3)
+        self.assertIn("refused", err)
+
+    def test_share_set_reports_host_unreachable_as_exit_3(self):
+        self.write_project("project-a")
+        self.write_project("project-b")
+
+        def _down(prefix):
+            raise units.Unreachable("cannot list units: refused")
+
+        self.list_fn = _down
+        code, _, err = self.run_projects("share", "--json", "project-a=80", "project-b=20")
+        self.assertEqual(code, 3)
+        self.assertIn("refused", err)
+
+    def test_share_refuses_words_and_bad_values(self):
+        self.write_project("project-a")
+        for argv in (
+            ("bogus",),
+            ("share", "project-a"),
+            ("share", "project-a="),
+            ("share", "project-a=nope"),
+            ("share", "project-a=-1"),
+        ):
+            with self.subTest(argv=argv):
+                code, _, _ = self.run_projects(*argv)
+                self.assertEqual(code, 4)
+
+    def test_a_plain_listing_is_unchanged(self):
+        self.make_root("project-a")
+        self.write_project("project-a", ceiling=3)
+        self.add_units("project-a-agent-", 1)
+        code, out, _ = self.run_projects()
+        self.assertEqual(code, 0)
+        self.assertIn("floor=0 ceiling=3 live=1", out)
+        self.assertNotIn("configured=", out)
+
+
+class TomlQuotingAgreementTest(unittest.TestCase):
+    """Registration strings quote the way `settings.toml_scalar` writes them.
+
+    The quoting is one shared fact: the registration file renders
+    through the shared scalar writer, so this test pins the file's
+    name line to agreeing with it on every awkward string.
+    """
+
+    def test_string_quoting_agrees_with_the_shared_writer(self):
+        for text in (
+            "",
+            "project-a",
+            "with space",
+            'quote " inside',
+            "back\\slash",
+            "tab\there",
+            "newline\nhere",
+            "uni→code",
+        ):
+            with self.subTest(text=text):
+                project = projects.Project(
+                    name=text, unit_prefix="project-a-agent-", root="/tmp/ops"
+                )
+                line = projects._registration_text(project).splitlines()[0]
+                self.assertEqual(line, f"name = {settings.toml_scalar(text)}")
 
 
 if __name__ == "__main__":

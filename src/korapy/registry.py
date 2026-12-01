@@ -61,7 +61,9 @@ settings.register(
     "registry.count_toward_cap", bool, True, "live registered ticket workers take cap slots"
 )
 
-_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
+#: Plain repository and project names: the shared `paths.REPO_NAME`
+#: grammar, never a second literal.
+_NAME = paths.REPO_NAME
 
 
 class RegistryError(ValueError):
@@ -117,7 +119,7 @@ def _file_for(directory, agent_id):
 
 @contextlib.contextmanager
 def _locked(directory):
-    os.makedirs(directory, exist_ok=True)
+    paths.ensure_dir(directory)
     with open(os.path.join(directory, LOCK_NAME), "a+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
@@ -298,6 +300,9 @@ def register(
     source, so a hook retry never drops an inferred ticket. ``role`` is
     the prompt role the agent was launched with (worker, reviewer,
     triage or research), or None; a re-register without one keeps the previous role.
+    ``model`` is the model the agent runs (the launch's `--model`
+    refinement), or None for the runtime default; a re-register without
+    one keeps the previous model, so a retry never drops it.
     ``profile`` is the agent profile the launch resolved, or None; like
     the role, a re-register without one keeps the previous profile, so
     snapshot shows the recorded profile while the agent runs.
@@ -338,6 +343,8 @@ def register(
             source = EXPLICIT if ticket else None
         if role is None and running:
             role = old.get("role")
+        if model is None and running:
+            model = old.get("model")
         if profile is None and running:
             profile = old.get("profile")
         if max_time_s is None and running:

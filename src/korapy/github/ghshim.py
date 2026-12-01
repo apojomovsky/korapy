@@ -107,14 +107,43 @@ _WRITE_WORDS = frozenset(
         "unlock",
         "unpin",
         "upload",
+        "delete-asset",
         "item-add",
         "item-edit",
         "item-delete",
         "item-archive",
         "ready",
         "update-branch",
+        "archive",
+        "rename",
+        "unarchive",
     }
 )
+
+#: Root flags that take a value and may lead the command (`gh --repo o/r
+#: pr merge ...`). Separate, `=`-attached and short-attached forms are all
+#: stripped before the cost split, so a leading global never hides the
+#: dispatched command from the write check.
+_GLOBAL_VALUE_FLAGS = ("-R", "--repo", "-H", "--hostname")
+
+
+def _strip_leading_globals(words):
+    """`words` without leading root value flags and their values."""
+    out = list(words)
+    while out:
+        head = out[0]
+        if head in _GLOBAL_VALUE_FLAGS:
+            del out[:2]
+            continue
+        if head.startswith("--repo=") or head.startswith("--hostname="):
+            del out[:1]
+            continue
+        if len(head) > 2 and head[:2] in ("-R", "-H") and not head.startswith("--"):
+            del out[:1]
+            continue
+        break
+    return out
+
 
 _MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
@@ -146,7 +175,7 @@ def install_shim(directory=None, state=None):
     """
     target_dir = shim_dir() if directory is None else directory
     state_dir = paths.state_dir() if state is None else state
-    os.makedirs(target_dir, exist_ok=True)
+    paths.ensure_dir(target_dir)
     target = os.path.join(target_dir, SHIM_NAME)
     body = (
         "#!/bin/sh\n"
@@ -156,7 +185,7 @@ def install_shim(directory=None, state=None):
         f'exec {shlex.quote(sys.executable)} -P -m korapy.github.gh_shim "$@"\n'
     )
     paths.atomic_write_text(target, body)
-    os.chmod(target, 0o755)
+    os.chmod(target, paths.SHIM_MODE)
     return target
 
 
@@ -197,7 +226,7 @@ def resource_for(argv):
     headroom. Local-only calls also read as `"core"`; they cost nothing,
     so the resource never reaches the bucket.
     """
-    words = [str(word) for word in (argv or [])]
+    words = _strip_leading_globals([str(word) for word in (argv or [])])
     if _is_graphql(words):
         return "graphql"
     return "core"
@@ -209,8 +238,10 @@ def cost_for(argv):
     Mirrors the `paced_run`/`graphql` split: GraphQL 3 (5 for a mutation),
     REST 1 a read and 5 a mutative call. When the cost cannot be known (a
     GraphQL query read from a file or stdin) the higher cost applies.
+    Leading root globals (`--repo o/r`, `-R o/r`, `--repo=o/r`) are
+    skipped first, so they never hide the dispatched command.
     """
-    words = [str(word) for word in (argv or [])]
+    words = _strip_leading_globals([str(word) for word in (argv or [])])
     if not words:
         return None
     first = words[0]
@@ -453,16 +484,18 @@ def pace_before(cost, resource="graphql"):
     `resource` is the `resource_for` word for the same argv, threaded
     through to `acquire` (and to `charge` on the cap path), so shimmed
     REST traffic spends the core sub-balance, never GraphQL headroom.
-    Waits rather than fails, like `GraphqlPacer.acquire`. When the wait
-    would exceed the pacer's cap the call goes through anyway, `capped` is
-    true, and the cost is still charged (the balance may go negative), so
-    later callers wait for it and the shim never blocks forever. A charge
-    that cannot be written (an unwritable state file) still counts as capped.
+    Agent traffic draws the agent class, so it spends the reserve the
+    loop's own reads stop at. Waits rather than fails, like
+    `GraphqlPacer.acquire`. When the wait would exceed the pacer's cap
+    the call goes through anyway, `capped` is true, and the cost is
+    still charged (the balance may go negative), so later callers wait
+    for it and the shim never blocks forever. A charge that cannot be
+    written (an unwritable state file) still counts as capped.
     """
     pacer = gh._pacer()
     start = time.monotonic()
     try:
-        pacer.acquire(cost=cost, resource=resource)
+        pacer.acquire(cost=cost, resource=resource, priority=gh.AGENT_PRIORITY)
         return time.monotonic() - start, False
     except gh.GhError:
         try:
@@ -541,7 +574,7 @@ def _append_record(path, rec):
     """
     directory = os.path.dirname(path)
     if directory:
-        os.makedirs(directory, exist_ok=True)
+        paths.ensure_dir(directory)
     try:
         if os.path.getsize(path) >= ROTATE_BYTES:
             os.replace(path, path + ".1")
@@ -607,14 +640,17 @@ def summarize(path=None, *, since=None):
     so a half-written tail never breaks the summary. Returns a plain dict
     with `calls`, `throttled`, `since`, `by_minute` [{minute, caller,
     calls}] sorted by minute then caller, `by_caller` {caller: calls},
-    and `by_shape` {shape: calls} over GraphQL records only (pre-token
-    GraphQL lines count as `unknown`).
+    `by_shape` {shape: calls} over records carrying a shape (pre-token
+    GraphQL lines count as `unknown`), and `by_caller_shape`
+    {caller: {shape: calls}} splitting those shapes per caller, so the
+    drive's own calls read separately from agent calls.
     """
     if path is None:
         path = log_path()
     per_minute = {}
     per_caller = {}
     per_shape = {}
+    per_caller_shape = {}
     calls = 0
     throttled = 0
     try:
@@ -643,6 +679,8 @@ def summarize(path=None, *, since=None):
             shape = "unknown" if _is_graphql(words) else None
         if shape is not None:
             per_shape[shape] = per_shape.get(shape, 0) + 1
+            caller_shapes = per_caller_shape.setdefault(caller, {})
+            caller_shapes[shape] = caller_shapes.get(shape, 0) + 1
     rows = [
         {"minute": minute, "caller": caller, "calls": count}
         for (minute, caller), count in sorted(per_minute.items())
@@ -654,6 +692,10 @@ def summarize(path=None, *, since=None):
         "by_minute": rows,
         "by_caller": dict(sorted(per_caller.items())),
         "by_shape": dict(sorted(per_shape.items())),
+        "by_caller_shape": {
+            caller: dict(sorted(shapes.items()))
+            for caller, shapes in sorted(per_caller_shape.items())
+        },
     }
 
 
@@ -667,15 +709,33 @@ def _shape_lines(summary):
     ]
 
 
+def _caller_shape_lines(summary):
+    """`caller <name> shape <token> <count>` lines, callers sorted.
+
+    The per-caller split of the shape counts, so the drive's own calls
+    (caller `drive`) read separately from agent calls. Shapes within a
+    caller order like the global lines: count-descending, then by token.
+    """
+    lines = []
+    for caller in sorted(summary.get("by_caller_shape", {})):
+        shapes = summary["by_caller_shape"][caller]
+        for shape, count in sorted(shapes.items(), key=lambda item: (-item[1], item[0])):
+            lines.append("caller %s shape %s %d" % (caller, shape, count))
+    return lines
+
+
 def render_by_shape(summary):
-    """`gh-calls --by-shape` output: per-shape counts only.
+    """`gh-calls --by-shape` output: per-shape counts, then per-caller shapes.
 
     Same `shape <token> <count>` lines as `render`, without the per-minute
     rows, so a day of calls splits board reads (`user`) from item reads
-    (`node`, `repository+user`) at a glance.
+    (`node`, `repository+user`) at a glance. The trailing
+    `caller <name> shape <token> <count>` lines split the same counts per
+    caller, so the drive's own calls read separately from agent calls.
     """
     lines = ["gh-calls: %d calls, %d throttled" % (summary["calls"], summary["throttled"])]
     lines.extend(_shape_lines(summary))
+    lines.extend(_caller_shape_lines(summary))
     return "\n".join(lines) + "\n"
 
 

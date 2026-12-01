@@ -248,6 +248,16 @@ def _is_not_found(err):
     return _NOT_FOUND_RE.search(str(err)) is not None
 
 
+def is_not_found(err):
+    """Whether a failed forge call answered missing (a 404), else unreachable.
+
+    The `korapy github` verbs map a missing pull request to exit 1 through
+    this, never exit 3: the provider answered, so nothing is unreachable.
+    The 404 shape stays in the adapter; no verb re-derives it.
+    """
+    return _is_not_found(err)
+
+
 def _is_already_exists(err):
     """Whether a failed `gh repo create` lost a race to an existing repo."""
     return "already exists" in str(err).lower()
@@ -385,7 +395,7 @@ class GithubForge:
         try:
             self._run(["api", f"repos/{repo}"])
         except Exception as err:
-            if _is_not_found(err):
+            if is_not_found(err):
                 return False
             raise forge.ForgeError(f"forge unreachable: {err}") from err
         return True
@@ -488,14 +498,14 @@ class GithubForge:
 
         One GraphQL read (resolved state is GraphQL-only), taken only
         when a merge is evaluated. The shared GraphQL bucket meters
-        it; rate-limit text maps like any other read.
+        it; a rate limit waits out the reported reset through the
+        reset-wait retry, like every other GraphQL read.
         """
         if not _REPO.fullmatch(repo or ""):
             raise forge.ForgeError(f"unusable forge repo {repo!r}")
         owner, name = repo.split("/", 1)
-        # Outside the reset-wait retry: this one GraphQL read stays paced only (tracked by #739).
         try:
-            data = gh.graphql(
+            data = gh.graphql_with_reset_wait(
                 _THREADS_QUERY,
                 run=self._graphql_run,
                 pacer=self._pacer,
@@ -653,6 +663,24 @@ class GithubForge:
             if len(payload) < PER_PAGE:
                 return index
             page += 1
+
+    def linked_issues(self, body: str) -> list[int]:
+        """Ticket numbers a PR body links: closes first, then refs. Pure.
+
+        The single reader every gate uses: the close-keyword and
+        `Refs` syntax stays in ``korapy.github.gh``, this method only
+        carries it onto the forge interface.
+        """
+        return gh.body_linked_issue_numbers(body or "")
+
+    def has_review_section(self, body: str) -> bool:
+        """Whether a PR body carries a non-empty review-gate record. Pure.
+
+        The single reader every gate uses: the review-section syntax
+        stays in ``korapy.github.gh``, this method only carries it
+        onto the forge interface.
+        """
+        return gh.has_review_record(body or "")
 
 
 def repo_from_remote_url(url):

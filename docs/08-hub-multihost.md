@@ -1,6 +1,6 @@
 # 08: the hub, multi-host claims and the aggregated dashboard
 
-Status: design, awaiting maintainer approval. No code ships with this doc.
+Status: built (H1-H6 ship as `hub.py` and `drivehub.py`; H7 is the takeoff ritual).
 
 This doc replaces the peer-to-peer plan in `00-design.md`, section 4.
 The maintainer decided in session: a hub, hosted on a host the
@@ -141,8 +141,34 @@ local claim state without touching the hub row, and logs, exactly
 like the reconnect rule in the stale-holder paragraph below. No
 resume, no same-pass re-propose; the next pass may propose only
 tickets the hub shows as unclaimed. Suggested defaults, tunable as
-`hub.lease_ttl_s` and `hub.heartbeat_s`: heartbeat every 30 seconds,
-lease 3 times that.
+`hub.lease_ttl_s` and `hub.heartbeat_s`: heartbeat every 30 seconds
+(one beat per interval), lease about three measured pass lengths
+(1260 seconds against the 368 to 410 s passes of AR-7), so one
+grant outlasts three passes even where no heartbeat runs yet.
+Decided (ticket 865, option 1): the heartbeat runs next to the
+drive timer as its own user timer. `korapy hub install-timer`
+writes the `korapy-hub-heartbeat` units beside the
+`korapy-drive` ones: the service posts `korapy hub heartbeat
+--once`, and the timer refires it every `hub.heartbeat_s` (baked
+at install time, so a changed gap needs a reinstall, exactly like
+`drive.period`). The drive pass never beats outside its reconnect
+reconcile, and no serve path posts beats, so the heartbeat verb
+stays the one renewal path. Until the operator installs that
+timer, the 1260 s lease is the only protection and it lapses
+again after three pass intervals. The reconnect verdict and every
+heartbeat compare `lease_expires` against the hub clock from the
+reply, never the local clock. `GET /v1/claims` and the heartbeat
+reply both carry that clock under `now`.
+
+Daemon loop contract, also decided (ticket 865): refused
+configuration exits 4 at once, before the first beat or instead
+of the next one, never retried and never slept on. A down hub
+instead retries every beat: the daemon prints one line and sleeps
+`hub.heartbeat_s`, so renewals resume on their own when the hub is
+back, inside the lease. Ctrl-C and SIGTERM both stop the daemon
+with exit 0; `--once` maps the same two cases to exit 4 and exit
+3 at once. The long-lived daemon stays for foreground runs only;
+the operated path is the timer.
 UNVERIFIED until run: whether 30 seconds keeps hub write load trivial
 at ten hosts; safe to learn with a loopback hub and scripted
 heartbeats counting transactions per second, no hosts needed.
@@ -514,12 +540,14 @@ itself with no separate process; export format is JSON with epochs
 preserved. Two choices remain genuinely open:
 
 **D1: heartbeat and lease defaults.** Tunable either way; the
-question is only the shipped default.
+question is only the shipped default. Revised by AR-8: a 90 s lease
+lapses between passes (passes run 368 to 410 s), so the lease must
+cover three passes until heartbeats run everywhere.
 
 Options:
-1. 30s heartbeat, lease 3 heartbeats (recommended).
-2. 10s heartbeat, lease 3 heartbeats.
-3. 60s heartbeat, lease 3 heartbeats.
+1. 30s heartbeat, 1260s lease (recommended).
+2. 10s heartbeat, lease 3 heartbeats (original shape, lapses between passes).
+3. 60s heartbeat, lease 3 heartbeats (original shape, lapses between passes).
 
 **D2: hub startup behavior on a non-private bind address.** Warn
 keeps the hub up where the operator knows best; refuse fails

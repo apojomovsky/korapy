@@ -38,7 +38,8 @@ import contextlib
 import json
 import os
 import sqlite3
-from dataclasses import dataclass, field
+import time
+from dataclasses import dataclass, field, replace
 
 from korapy import boardstatus
 
@@ -46,7 +47,7 @@ from korapy import paths
 
 #: Schema version stamped as ``PRAGMA user_version``. A database with a
 #: newer or unknown version fails closed instead of migrating.
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 7
 
 #: The store file inside the state dir.
 DB_NAME = "board.sqlite"
@@ -91,7 +92,16 @@ class RenameRefused(Exception):
 
 
 #: Every table keyed by tracker repo: the rename verb moves all of them.
-RENAME_TABLES = ("items", "claims", "outbox", "cursors", "status_sets", "drift")
+RENAME_TABLES = (
+    "items",
+    "claims",
+    "outbox",
+    "cursors",
+    "status_sets",
+    "drift",
+    "etags",
+    "board_schemas",
+)
 
 
 @dataclass
@@ -165,11 +175,12 @@ def is_ticket(item) -> bool:
 
     GitHub's issues feed returns pull requests too, and the adapters
     tag them with ``kind="pr"``. The store is the one place that
-    decides: ``upsert_item`` drops any other kind (deleting a row a
-    past sync stored), and reads never return one, so every consumer
-    skips pull requests without checking kinds itself. A missing kind
-    reads as an issue, the store's default. Linked pulls are untouched:
-    they arrive through the forge, never as ticket rows.
+    decides: ``upsert_item`` stores every kind (pull-request rows feed
+    only the board poll snapshot), and ticket reads never return one,
+    so every consumer skips pull requests without checking kinds
+    itself. A missing kind reads as an issue, the store's default.
+    Linked pulls are untouched: they arrive through the forge, never
+    as ticket rows.
     """
     return getattr(item, "kind", "issue") == "issue"
 
@@ -212,6 +223,38 @@ _DRIFT_DDL = """
         PRIMARY KEY(repo, number))
 """
 
+#: The GitHub ETags behind the transport's conditional reads: one row
+#: per repository and request path, holding the validator, the exact
+#: request URL the validator was stored from, and the last small body
+#: served with it (None when the body was declined for size). The
+#: exact URL guards the serve path: a 304 only serves the body when
+#: the request repeats the stored URL, so a resync (no `since`) never
+#: serves a feed page stored from a `since`-filtered fetch and marks
+#: nothing absent. Created by a fresh database and by the v5 to v6
+#: migration alike: one definition.
+_ETAGS_DDL = """
+    CREATE TABLE IF NOT EXISTS etags(
+        repo TEXT NOT NULL, path TEXT NOT NULL,
+        url TEXT NOT NULL DEFAULT '',
+        etag TEXT NOT NULL, body TEXT,
+        PRIMARY KEY(repo, path))
+"""
+
+#: The cached board schema per tracker repo: the resolved project id
+#: and field ids as JSON plus the pass time it was fetched. The board
+#: step reuses a fresh entry instead of spending a schema call per
+#: repo per pass, refreshing past ``board.schema_max_age_s``. A cache
+#: only: the sync helper reads a corrupt entry as a miss, so the next
+#: refresh heals it, while the pass itself keeps degrading exactly as
+#: it does today. Created by a fresh database and by the v6 to v7
+#: migration alike: one definition.
+_BOARD_SCHEMAS_DDL = """
+    CREATE TABLE IF NOT EXISTS board_schemas(
+        repo TEXT NOT NULL PRIMARY KEY,
+        fetched_at REAL NOT NULL,
+        payload TEXT NOT NULL)
+"""
+
 
 def _migrate(conn):
     """Create the schema forward from an empty database, in one place."""
@@ -233,6 +276,7 @@ def _migrate(conn):
             confidence TEXT NOT NULL DEFAULT 'confirmed',
             external INTEGER NOT NULL DEFAULT 0,
             extra TEXT NOT NULL DEFAULT '{}',
+            from_fork INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY(repo, number));
         CREATE TABLE IF NOT EXISTS claims(
             repo TEXT NOT NULL, number INTEGER NOT NULL,
@@ -252,6 +296,8 @@ def _migrate(conn):
     conn.execute(_CURSORS_DDL)
     conn.execute(_STATUS_SETS_DDL)
     conn.execute(_DRIFT_DDL)
+    conn.execute(_ETAGS_DDL)
+    conn.execute(_BOARD_SCHEMAS_DDL)
     conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
 
@@ -270,6 +316,29 @@ def _migrate_2_to_3(conn):
 def _migrate_3_to_4(conn):
     """Forward a version-3 database: add the board-drift verdicts table."""
     conn.execute(_DRIFT_DDL)
+    conn.execute("PRAGMA user_version=4")
+
+
+def _migrate_4_to_5(conn):
+    """Forward a version-4 database: persist the pull-request fork flag.
+
+    A fork origin never changes, so the stored flag stays authoritative
+    once written: later passes prime the tracker's fork cache from it
+    instead of spending a ``pulls/{n}`` read per pull request.
+    """
+    conn.execute("ALTER TABLE items ADD COLUMN from_fork INTEGER NOT NULL DEFAULT 0")
+    conn.execute("PRAGMA user_version=5")
+
+
+def _migrate_5_to_6(conn):
+    """Forward a version-5 database: add the GitHub ETags table."""
+    conn.execute(_ETAGS_DDL)
+    conn.execute("PRAGMA user_version=6")
+
+
+def _migrate_6_to_7(conn):
+    """Forward a version-6 database: add the board schema cache table."""
+    conn.execute(_BOARD_SCHEMAS_DDL)
     conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
 
@@ -391,9 +460,47 @@ class Store:
         return self._conn.execute(
             "SELECT repo, number, kind, title, body, state, author, labels,"
             " priority, assignees, url, tracker_updated_at, fetched_at,"
-            " confidence, external, extra FROM items WHERE repo=? AND number=?",
+            " confidence, external, extra, from_fork"
+            " FROM items WHERE repo=? AND number=?",
             (repo, number),
         ).fetchone()
+
+    def _item_from_row(self, row):
+        """One cached item from a raw items row, without coordination state.
+
+        Shared by the ticket readers (which overlay claims and queued
+        writes on top) and the poll snapshot (which needs every kind,
+        including pull requests, exactly as stored).
+        """
+        try:
+            labels = json.loads(row[7])
+            assignees = json.loads(row[9])
+            extra = json.loads(row[15])
+        except ValueError as err:
+            raise StoreError(f"unusable item {row[0]}#{row[1]}: corrupt JSON: {err}")
+        if not isinstance(labels, list) or not isinstance(assignees, list):
+            raise StoreError(f"unusable item {row[0]}#{row[1]}: labels and assignees must be lists")
+        if not isinstance(extra, dict):
+            raise StoreError(f"unusable item {row[0]}#{row[1]}: extra must be an object")
+        return Item(
+            repo=row[0],
+            number=row[1],
+            kind=row[2],
+            title=row[3],
+            body=row[4],
+            state=row[5],
+            author=row[6],
+            labels=labels,
+            priority=row[8],
+            assignees=assignees,
+            url=row[10],
+            tracker_updated_at=row[11],
+            fetched_at=row[12],
+            confidence=row[13],
+            external=bool(row[14]),
+            extra=extra,
+            from_fork=bool(row[16]),
+        )
 
     def _holder(self, repo, number):
         row = self._conn.execute(
@@ -423,8 +530,9 @@ class Store:
     def _get(self, repo, number):
         """The stored item with read-your-writes overlays, or None.
 
-        A row for a pull request reads as missing: past syncs stored
-        them, and every reader skips them until a sync drops the row.
+        A row for a pull request reads as missing: the store keeps
+        them for the board poll snapshot only, and every ticket reader
+        skips them.
         """
         row = self._row(repo, number)
         if row is None or row[2] != "issue":
@@ -432,33 +540,9 @@ class Store:
         holder = self._holder(repo, number)
         queued_agent = self._queued_value(repo, number, "agent")
         queued_status = self._queued_value(repo, number, "status")
-        try:
-            labels = json.loads(row[7])
-            assignees = json.loads(row[9])
-            extra = json.loads(row[15])
-        except ValueError as err:
-            raise StoreError(f"unusable item {repo}#{number}: corrupt JSON: {err}")
-        if not isinstance(labels, list) or not isinstance(assignees, list):
-            raise StoreError(f"unusable item {repo}#{number}: labels and assignees must be lists")
-        if not isinstance(extra, dict):
-            raise StoreError(f"unusable item {repo}#{number}: extra must be an object")
-        return Item(
-            repo=row[0],
-            number=row[1],
-            kind=row[2],
-            title=row[3],
-            body=row[4],
-            state=row[5],
-            author=row[6],
-            labels=labels,
-            priority=row[8],
-            assignees=assignees,
-            url=row[10],
-            tracker_updated_at=row[11],
-            fetched_at=row[12],
-            confidence=row[13],
-            external=bool(row[14]),
-            extra=extra,
+        found = self._item_from_row(row)
+        return replace(
+            found,
             agent=holder.agent if holder else (queued_agent or ""),
             status=queued_status or "",
         )
@@ -509,11 +593,37 @@ class Store:
         Raw repo names only: ``items`` parses every row's JSON, so one
         corrupt row breaks the whole listing, while this query never
         touches row JSON and a corrupt row cannot hide the healthy
-        repos. The only resolver for the repo list the sync step fans
-        out over.
+        repos. Only repos holding issue rows are listed: pull-request
+        rows feed the board poll snapshot, never the feed sync, so a
+        repo with nothing but pull requests is not fanned out. The
+        filter reads the plain ``kind`` column, so the listing still
+        parses no row JSON. The only resolver for the repo list the
+        sync step fans out over.
         """
-        rows = self._conn.execute("SELECT DISTINCT repo FROM items ORDER BY repo").fetchall()
+        rows = self._conn.execute(
+            "SELECT DISTINCT repo FROM items WHERE kind='issue' ORDER BY repo"
+        ).fetchall()
         return [row[0] for row in rows]
+
+    def poll_snapshot(self):
+        """Every cached row as an ``Item``, issues and pull requests alike.
+
+        One bulk read, no per-row follow-ups and no coordination state:
+        the board poll reuses a row's issue facts when they already cover
+        the node's own issue time, so an unchanged card costs no per-item
+        REST call whatever repository it lives in. Ticket readers still
+        hide pull-request rows (see ``item`` and ``items``); only the
+        poll snapshot and the fork seeding read them. A corrupt row
+        raises ``StoreError`` naming the item, so the sync step falls
+        back to live reads exactly as it does for a corrupt ticket row.
+        """
+        rows = self._conn.execute(
+            "SELECT repo, number, kind, title, body, state, author, labels,"
+            " priority, assignees, url, tracker_updated_at, fetched_at,"
+            " confidence, external, extra, from_fork"
+            " FROM items ORDER BY repo ASC, number ASC"
+        ).fetchall()
+        return [self._item_from_row(row) for row in rows]
 
     def claim_of(self, repo, number):
         """The decided claim holding (``repo``, ``number``), or None.
@@ -541,6 +651,71 @@ class Store:
     def clear_cursor(self, repo, name):
         """Drop the stored cursor for ``repo`` and ``name``, if any."""
         self._conn.execute("DELETE FROM cursors WHERE repo=? AND name=?", (repo, name))
+
+    def board_schema_get(self, repo):
+        """The cached board schema payload and its fetch time for ``repo``.
+
+        ``(payload, fetched_at)`` where payload is the stored dict, or
+        None when the repo cached nothing. A corrupt entry raises
+        ``StoreError`` naming the repo, so the sync helper reads it as
+        a miss and the next refresh heals it.
+        """
+        row = self._conn.execute(
+            "SELECT fetched_at, payload FROM board_schemas WHERE repo=?", (repo,)
+        ).fetchone()
+        if row is None:
+            return None
+        try:
+            payload = json.loads(row[1])
+        except ValueError as err:
+            raise StoreError(f"unusable board schema for {repo}: corrupt JSON: {err}")
+        if not isinstance(payload, dict):
+            raise StoreError(f"unusable board schema for {repo}: payload must be an object")
+        return payload, row[0]
+
+    def board_schema_put(self, repo, payload, fetched_at):
+        """Remember the board schema ``payload`` for ``repo`` at ``fetched_at``.
+
+        Overwrites any earlier entry: only the latest fetch proves the
+        next pass fresh. A cache write only, so the board step keeps
+        its own degradation when the store itself is unreachable.
+        """
+        self._conn.execute(
+            "INSERT INTO board_schemas(repo, fetched_at, payload) VALUES(?, ?, ?)"
+            " ON CONFLICT(repo) DO UPDATE SET"
+            " fetched_at=excluded.fetched_at, payload=excluded.payload",
+            (repo, fetched_at, json.dumps(payload, sort_keys=True)),
+        )
+
+    def get_etag(self, repo, path):
+        """``(etag, body, url)`` behind the transport's conditional read.
+
+        ``(None, None, "")`` when unknown. `url` is the exact request
+        URL the validator was stored from: the transport serves the
+        body on a 304 only when the request repeats it.
+        """
+        row = self._conn.execute(
+            "SELECT etag, body, url FROM etags WHERE repo=? AND path=?", (repo, path)
+        ).fetchone()
+        if row is None:
+            return None, None, ""
+        return row[0], row[1], row[2] or ""
+
+    def set_etag(self, repo, path, etag, body, url):
+        """Remember ``(etag, body, url)`` for ``(repo, path)`` (`body` may be None).
+
+        Overwrites any earlier row: only the latest validator proves
+        the next read unchanged. An empty validator is refused: it
+        could never revalidate.
+        """
+        if not isinstance(etag, str) or not etag:
+            raise ValueError(f"refusing to store an empty etag for {repo} {path}")
+        self._conn.execute(
+            "INSERT INTO etags(repo, path, etag, body, url) VALUES(?, ?, ?, ?, ?)"
+            " ON CONFLICT(repo, path) DO UPDATE SET"
+            " etag=excluded.etag, body=excluded.body, url=excluded.url",
+            (repo, path, etag, body, url),
+        )
 
     def status_set_of(self, repo, number):
         """The Status korapy last set on (``repo``, ``number``), or None.
@@ -670,17 +845,14 @@ class Store:
         drops it as overridden, and a reading that says nothing (an empty
         value, e.g. a title-only edit that left no label behind) settles
         nothing. A stale reading settles nothing either and keeps the
-        stored concepts. A reading for a pull request stores nothing: it
-        deletes a row a past sync held instead, so the next sync heals
-        stores that already hold one. The claim and the queued writes go
-        with the row: coordination state is never kept for a pull request,
-        so the mirror pass cannot write to one."""
+        stored concepts. A reading for a pull request is stored like any
+        other: only the board poll snapshot and the fork seeding read it
+        (ticket readers hide it), and its fork flag rides along because
+        a fork origin never changes. The claim and the queued writes are
+        still dropped for a pull request: coordination state is never kept
+        for one, so the mirror pass cannot write to it."""
         with _txn(self._conn):
             if not is_ticket(item):
-                self._conn.execute(
-                    "DELETE FROM items WHERE repo=? AND number=?",
-                    (item.repo, item.number),
-                )
                 self._conn.execute(
                     "DELETE FROM claims WHERE repo=? AND number=?",
                     (item.repo, item.number),
@@ -689,7 +861,6 @@ class Store:
                     "UPDATE outbox SET state=?, reason=? WHERE repo=? AND number=? AND state=?",
                     (DROPPED, "not-a-ticket", item.repo, item.number, QUEUED),
                 )
-                return
             stored = self._row(item.repo, item.number)
             external = bool(
                 (stored and stored[14]) or is_external(item.author, operators, item.from_fork)
@@ -715,8 +886,9 @@ class Store:
                 self._conn.execute(
                     "INSERT INTO items(repo, number, kind, title, body, state,"
                     " author, labels, priority, assignees, url,"
-                    " tracker_updated_at, fetched_at, confidence, external, extra)"
-                    " VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    " tracker_updated_at, fetched_at, confidence, external, extra,"
+                    " from_fork)"
+                    " VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         item.repo,
                         item.number,
@@ -734,6 +906,7 @@ class Store:
                         CONFIRMED,
                         int(external),
                         extra,
+                        int(bool(item.from_fork)),
                     ),
                 )
             else:
@@ -741,7 +914,8 @@ class Store:
                     self._conn.execute(
                         "UPDATE items SET kind=?, title=?, body=?, state=?,"
                         " author=?, labels=?, priority=?, assignees=?, url=?,"
-                        " tracker_updated_at=?, fetched_at=?, external=?, extra=?"
+                        " tracker_updated_at=?, fetched_at=?, external=?, extra=?,"
+                        " from_fork=?"
                         " WHERE repo=? AND number=?",
                         (
                             item.kind,
@@ -757,14 +931,22 @@ class Store:
                             now,
                             int(external),
                             extra,
+                            int(bool(item.from_fork)),
                             item.repo,
                             item.number,
                         ),
                     )
                 else:
                     self._conn.execute(
-                        "UPDATE items SET fetched_at=?, external=? WHERE repo=? AND number=?",
-                        (now, int(external), item.repo, item.number),
+                        "UPDATE items SET fetched_at=?, external=?, from_fork=?"
+                        " WHERE repo=? AND number=?",
+                        (
+                            now,
+                            int(external),
+                            int(bool(item.from_fork)),
+                            item.repo,
+                            item.number,
+                        ),
                     )
             for row in self._queued(item.repo, item.number):
                 _id, _, _, queued_field, queued_value, created_at, _, _, _ = row
@@ -1044,14 +1226,37 @@ class Store:
         The snapshot reads a consistent image even beside a live
         store; the path must not exist yet, so a backup never
         clobbers one. ``VACUUM INTO`` takes no bound filename, so the
-        path rides as a quoted literal. Raises ``StoreError`` when the
-        snapshot cannot be written.
+        path rides as a quoted literal. The backup lands owner-only
+        like the store itself: ``VACUUM INTO`` follows the process
+        umask, so the mode is tightened after the copy, and a copy
+        that cannot be tightened is removed again, so no world-readable
+        residue stays beside the store. A copy the database cannot
+        finish is removed again too, so a partial file never poses as
+        the day's backup, unless the target was already there: a lost
+        backup-name race against a concurrent opener leaves the
+        winner's backup intact, since ``VACUUM INTO`` never overwrites
+        an existing file and only our own partial may go. Raises
+        ``StoreError`` when the snapshot cannot be written or protected.
         """
         literal = "'" + str(path).replace("'", "''") + "'"
+        existed = os.path.exists(path)
         try:
             self._conn.execute(f"VACUUM INTO {literal}")
         except sqlite3.Error as err:
+            if not existed and "already exists" not in str(err).lower():
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
             raise StoreError(f"cannot back up the board store into {path}: {err}") from err
+        try:
+            os.chmod(path, paths.FILE_MODE)
+        except OSError as err:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            raise StoreError(f"cannot protect the board backup at {path}: {err}") from err
         return path
 
     def mark_dirty(self, _id, reason):
@@ -1073,23 +1278,87 @@ class Store:
             )
 
 
+def _backup_before_migrate(store, target):
+    """Snapshot the store beside itself before migrating, and prune old backups.
+
+    Proof before removal: a migration rewrites the database file, so
+    the pre-migration image is kept first and a failed backup fails
+    closed instead of migrating.
+    """
+    from korapy import reponame
+
+    candidate = reponame.fresh_backup_path(target, time.time())
+    store.backup_into(candidate)
+    reponame.prune_backups(os.path.dirname(target) or ".")
+    return candidate
+
+
+def maybe_daily_backup(store, target, now=None):
+    """Write today's routine backup beside ``target`` when none exists.
+
+    At most one routine backup per UTC day: a migration or rename
+    backup from today already covers it. Prunes by retention after
+    writing, so the directory never holds more than the kept
+    backups. Returns the new path, or None when today is already
+    covered. Best effort, unlike the migration backup: a failed
+    routine copy is skipped and the open proceeds, because the store
+    itself is healthy and a concurrent opener may hold the only
+    backup lock. The migration backup stays fail-closed instead,
+    since a migration rewrites the file. The skip is silent by
+    design: no log, counter or doctor row records it, and the failed
+    copy leaves no residue, so the next open simply retries. A gap
+    only matters at restore time, when the open error names the
+    newest backup that did succeed.
+    """
+    from korapy import reponame
+
+    moment = time.time() if now is None else now
+    directory = os.path.dirname(target) or "."
+    if not reponame.daily_backup_due(directory, moment):
+        return None
+    candidate = reponame.fresh_backup_path(target, moment)
+    try:
+        store.backup_into(candidate)
+    except StoreError:
+        return None
+    reponame.prune_backups(directory)
+    return candidate
+
+
+def _recovery_hint(target):
+    """The resync-and-backup line for an unusable store.
+
+    Names the rebuild command and the newest backup beside the store,
+    so an operator who just saw every pass exit 4 knows the way back.
+    """
+    from korapy import reponame
+
+    newest = reponame.newest_backup(os.path.dirname(target) or ".")
+    if newest is None:
+        return "no backup is present: rebuild the store with `korapy sync --resync`"
+    return f"restore the newest backup {newest} or rebuild the store with `korapy sync --resync`"
+
+
 def open_store(path=None):
     """Open the board store, creating it owner-only when missing, and
     tightening a pre-existing file to owner-only on every open. A newer
     or unknown schema version, or a corrupt file, fails closed with
-    ``StoreError`` instead of being recreated."""
+    ``StoreError`` instead of being recreated. Opening an already
+    current store also leaves today's routine backup beside it on a
+    best-effort basis, and every failure names the rebuild command
+    and the newest backup."""
     target = path if path is not None else db_path()
     parent = os.path.dirname(target)
     if parent:
-        os.makedirs(parent, exist_ok=True)
+        paths.ensure_dir(parent)
     if not os.path.exists(target):
-        fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, paths.FILE_MODE)
         os.close(fd)
-    os.chmod(target, 0o600)
+    os.chmod(target, paths.FILE_MODE)
     try:
         conn = sqlite3.connect(target, timeout=_BUSY_TIMEOUT_MS / 1000)
     except sqlite3.Error as err:
-        raise StoreError(f"cannot open board store {target}: {err}")
+        raise StoreError(f"cannot open board store {target}: {err}; {_recovery_hint(target)}")
     conn.isolation_level = None
     store = Store(conn)
     try:
@@ -1097,31 +1366,39 @@ def open_store(path=None):
         try:
             version = conn.execute("PRAGMA user_version").fetchone()[0]
         except sqlite3.Error as err:
-            raise StoreError(f"board store {target} is not a database: {err}")
+            raise StoreError(
+                f"board store {target} is not a database: {err}; {_recovery_hint(target)}"
+            )
         if version == 0:
             with _txn(conn):
                 _migrate(conn)
-        elif version == 1:
+        elif version in (1, 2, 3, 4, 5, 6):
+            _backup_before_migrate(store, target)
             with _txn(conn):
-                _migrate_1_to_2(conn)
-                _migrate_2_to_3(conn)
-                _migrate_3_to_4(conn)
-        elif version == 2:
-            with _txn(conn):
-                _migrate_2_to_3(conn)
-                _migrate_3_to_4(conn)
-        elif version == 3:
-            with _txn(conn):
-                _migrate_3_to_4(conn)
+                if version <= 1:
+                    _migrate_1_to_2(conn)
+                if version <= 2:
+                    _migrate_2_to_3(conn)
+                if version <= 3:
+                    _migrate_3_to_4(conn)
+                if version <= 4:
+                    _migrate_4_to_5(conn)
+                if version <= 5:
+                    _migrate_5_to_6(conn)
+                _migrate_6_to_7(conn)
         elif version != SCHEMA_VERSION:
             raise StoreError(
                 f"board store {target} has schema version {version},"
-                f" supported {SCHEMA_VERSION}: failing closed"
+                f" supported {SCHEMA_VERSION}: failing closed;"
+                f" {_recovery_hint(target)}"
             )
+        else:
+            maybe_daily_backup(store, target)
         mode = conn.execute("PRAGMA journal_mode=WAL").fetchone()
         if not mode or str(mode[0]).lower() != "wal":
             raise StoreError(
-                f"board store {target}: WAL mode is not available here: failing closed"
+                f"board store {target}: WAL mode is not available here: failing closed;"
+                f" {_recovery_hint(target)}"
             )
     except Exception:
         store.close()

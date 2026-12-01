@@ -25,7 +25,8 @@ class TrackerRateLimited(TrackerError):
 
     A subclass of ``TrackerError`` so callers that do not pace still fail
     closed with exit code 3. ``retry_after`` is the seconds the answer
-    asked to wait before the next write.
+    asked to wait before the next write; past the reset-wait give-up it
+    stays the seconds until the reported reset, never the default.
     """
 
     def __init__(self, message: str, retry_after: float):
@@ -58,6 +59,18 @@ PRIORITIES = ("urgent", "high", "normal", "low", "backlog")
 PRIORITY_PREFIX = "priority:"
 
 
+def priority_rank(priority) -> int:
+    """The board priority's rank, higher first. Pure.
+
+    The one rank behind both the dispatch sort and the policy weights:
+    it follows the shared highest-first order above; anything outside
+    it (including no priority) ranks zero and sorts last.
+    """
+    if priority in PRIORITIES:
+        return len(PRIORITIES) - PRIORITIES.index(priority)
+    return 0
+
+
 class BootstrapLabel(NamedTuple):
     """One label `github setup` bootstraps: its name plus its description.
 
@@ -85,6 +98,14 @@ NEEDS_TRIAGE = "needs-triage"
 #: joins no bootstrap set and no adapter write.
 NEEDS_HARDWARE = "needs-hardware"
 
+#: A ticket carrying this label is held for a human: no agent takes
+#: it and no resume revives it. The one fact behind the hold
+#: predicate (`hold`), the setting default (`board.hold_label`) and
+#: the label bootstrap below: every reader goes through this name,
+#: never a second literal. A configured `board.hold_label` names a
+#: different label; the default is this one.
+HOLD_LABEL = "hold"
+
 #: A ticket carrying this label is a research question, not a change:
 #: it starts with the research worker prompt and finishes as a
 #: Findings comment, never a pull request.
@@ -96,8 +117,9 @@ RESEARCH = "research"
 RESEARCHED = "researched"
 
 #: The fixed board label set `github setup` bootstraps: exactly the
-#: labels the rest of korapy reads, no more. `ready` is what
-#: `board.ready` defaults to; `needs-triage` and `needs-decision` are
+#: labels the rest of korapy reads, no more. `ready` is the dispatch
+#: label `korapy init` writes for new projects (`board.ready`);
+#: `needs-triage` and `needs-decision` are
 #: the triage and decision flow; `hold` blocks `resume`;
 #: `research` marks a research question and `researched` marks one
 #: answered; the `priority:*` names follow `PRIORITIES` in rank order.
@@ -105,7 +127,7 @@ BOOTSTRAP_LABELS = (
     BootstrapLabel("ready", "marks an issue an agent may take"),
     BootstrapLabel(NEEDS_TRIAGE, "waiting for triage to a repository"),
     BootstrapLabel(NEEDS_DECISION, "waiting on a human decision"),
-    BootstrapLabel("hold", "held for a human; resume refuses while present"),
+    BootstrapLabel(HOLD_LABEL, "held for a human; resume refuses while present"),
     BootstrapLabel(RESEARCH, "a research question, answered by a Findings comment"),
     BootstrapLabel(RESEARCHED, "a research question with its Findings comment"),
     BootstrapLabel(f"{PRIORITY_PREFIX}urgent", "handled first"),
@@ -114,6 +136,29 @@ BOOTSTRAP_LABELS = (
     BootstrapLabel(f"{PRIORITY_PREFIX}low", "cleanup or docs"),
     BootstrapLabel(f"{PRIORITY_PREFIX}backlog", "someday, when nothing else waits"),
 )
+
+
+def bootstrap_labels(hold_label: str | None = None) -> tuple[BootstrapLabel, ...]:
+    """The effective bootstrap set for a project. Pure.
+
+    The one resolver for which labels setup bootstraps: `hold_label`
+    carries the project's resolved `board.hold_label` and substitutes
+    the hold entry's name, keeping its description, so setup, the gate
+    and the policy agree on one label. None or empty reads as the
+    default, failing closed: the hold never opts out through this
+    parameter. A custom label that names another bootstrap label is a
+    `ValueError`: setup would otherwise create two labels with one
+    name, and the gate could no longer tell them apart.
+    """
+    if not hold_label or hold_label == HOLD_LABEL:
+        return BOOTSTRAP_LABELS
+    others = {label.name for label in BOOTSTRAP_LABELS if label.name != HOLD_LABEL}
+    if hold_label in others:
+        raise ValueError(f"board.hold_label {hold_label!r} collides with a bootstrap label")
+    return tuple(
+        BootstrapLabel(hold_label, label.description) if label.name == HOLD_LABEL else label
+        for label in BOOTSTRAP_LABELS
+    )
 
 
 class LabelReport(NamedTuple):
@@ -285,24 +330,29 @@ class Tracker(Protocol):
         """
         ...
 
-    def ensure_labels(self, repo: str) -> LabelReport:
+    def ensure_labels(self, repo: str, *, hold_label: str | None = None) -> LabelReport:
         """Create the missing bootstrap labels on ``repo``, leave the rest alone.
 
         Idempotent: missing labels are created, existing labels are left
         byte-identical (never overwritten with an edited color or
         description), and labels the account may not create are reported
-        as refused. A failed call raises ``TrackerError``; a rate-limit
-        answer raises ``TrackerRateLimited`` with the seconds to wait.
+        as refused. `hold_label` carries the entry's resolved
+        `board.hold_label` (None reads as the default): the hold entry
+        is created under that name. A failed call raises ``TrackerError``;
+        a rate-limit answer raises ``TrackerRateLimited`` with the
+        seconds to wait.
         """
         ...
 
-    def missing_labels(self, repo: str) -> tuple[str, ...]:
+    def missing_labels(self, repo: str, *, hold_label: str | None = None) -> tuple[str, ...]:
         """Names of the bootstrap labels absent on ``repo``, in bootstrap order.
 
         Read-only: one label listing, never a create, so `doctor` can
-        check the board labels without changing them. A failed call
-        raises ``TrackerError``; a rate-limit answer raises
-        ``TrackerRateLimited`` with the seconds to wait.
+        check the board labels without changing them. `hold_label`
+        carries the entry's resolved `board.hold_label` (None reads as
+        the default). A failed call raises ``TrackerError``; a
+        rate-limit answer raises ``TrackerRateLimited`` with the seconds
+        to wait.
         """
         ...
 

@@ -281,6 +281,96 @@ class DoctorRow(unittest.TestCase):
         self.assertEqual(len(got["doctor_failing"]), 1)
 
 
+def held_view(**overrides):
+    """A collected holds view with the attention inputs, quiet by default."""
+    found = {
+        "freeze_created": None,
+        "pause_since": None,
+        "hold_label": "hold",
+        "hold_max_age_s": 14 * 86400,
+        "rows": [],
+        "repo_maps": {},
+        "project_prefix": {},
+    }
+    found.update(overrides)
+    return found
+
+
+def held_row(repo, number, labels=(), priority="", age_s=0, extra=None):
+    """One collected open board row with the attention inputs."""
+    return {
+        "repo": repo,
+        "number": number,
+        "labels": list(labels),
+        "agent": "",
+        "external": False,
+        "priority": priority,
+        "extra": dict(extra) if isinstance(extra, dict) else {},
+        "tracker_updated_at": T0 - age_s,
+    }
+
+
+class HeldAttention(unittest.TestCase):
+    def test_held_high_priority_and_long_held_rows_list(self):
+        view = held_view(
+            rows=[
+                held_row("app", 7, ["hold", "priority:high"], "high", 100),
+                held_row("app", 8, ["hold"], "low", 21 * 86400),
+            ]
+        )
+        self.assertEqual(
+            dashboard.held_attention(view, now=T0),
+            [
+                {"ref": "app#7", "reason": "priority high"},
+                {"ref": "app#8", "reason": "held 21 days"},
+            ],
+        )
+
+    def test_quiet_store_reads_empty(self):
+        view = held_view(rows=[held_row("app", 7, ["hold"], "low", 100)])
+        self.assertEqual(dashboard.held_attention(view, now=T0), [])
+
+    def test_missing_source_reads_unknown(self):
+        self.assertEqual(dashboard.held_attention(None, now=T0), "unknown")
+        self.assertEqual(dashboard.held_attention(held_view(rows="unknown"), now=T0), "unknown")
+        self.assertEqual(dashboard.held_attention(held_view(hold_label=None), now=T0), "unknown")
+
+    def test_unreadable_clock_reads_unknown(self):
+        view = held_view(rows=[held_row("app", 7, ["hold", "priority:high"], "high", 100)])
+        self.assertEqual(dashboard.held_attention(view, now="soon"), "unknown")
+        self.assertEqual(dashboard.held_attention(view, now=True), "unknown")
+        self.assertEqual(dashboard.held_attention(view, now=None), "unknown")
+
+    def test_unreadable_window_reads_the_default(self):
+        view = held_view(
+            hold_max_age_s="junk",
+            rows=[held_row("app", 8, ["hold"], "low", 21 * 86400)],
+        )
+        self.assertEqual(
+            dashboard.held_attention(view, now=T0),
+            [{"ref": "app#8", "reason": "held 21 days"}],
+        )
+
+    def test_board_rank_only_high_priority_flags(self):
+        view = held_view(rows=[held_row("app", 7, ["hold"], "", 100, {"priority": "high"})])
+        self.assertEqual(
+            dashboard.held_attention(view, now=T0),
+            [{"ref": "app#7", "reason": "priority high"}],
+        )
+
+    def test_attention_carries_the_held_rows(self):
+        rows = [{"ref": "app#7", "reason": "priority high"}]
+        got = dashboard.attention([], None, rows)
+        self.assertEqual(got["state"], "ready")
+        self.assertEqual(got["held_attention"], rows)
+        self.assertEqual(got["items"], [])
+
+    def test_attention_reads_unknown_beside_missing_events(self):
+        got = dashboard.attention(None, None, [])
+        self.assertEqual(got["state"], "unknown")
+        self.assertEqual(got["held_attention"], [])
+
+
 class PlanBand(unittest.TestCase):
     def test_unknown_when_drive_missing(self):
         got = dashboard.plan_projection(None, T0)
@@ -293,6 +383,46 @@ class PlanBand(unittest.TestCase):
         self.assertEqual(got["state"], "ready")
         self.assertTrue(got["next_pass_in_s"] is not None and got["next_pass_in_s"] >= 0)
         self.assertTrue(len(got["next"]) >= 1)
+
+    def test_counts_down_from_the_pass_end_not_the_pass_start(self):
+        drive = {
+            "last_pass_at": T0 - 400,
+            "last_pass_end_at": T0 - 100,
+            "starts_remaining": 2,
+            "skipped_by_reason": {},
+        }
+        got = dashboard.plan_projection(drive, T0)
+        self.assertEqual(got["next_pass_in_s"], dashboard.PLAN_PASS_S - 100)
+
+    def test_a_running_pass_falls_back_to_the_pass_start(self):
+        drive = {
+            "last_pass_at": T0 - 100,
+            "last_pass_end_at": None,
+            "starts_remaining": 2,
+            "skipped_by_reason": {},
+        }
+        got = dashboard.plan_projection(drive, T0)
+        self.assertEqual(got["next_pass_in_s"], dashboard.PLAN_PASS_S - 100)
+
+    def test_a_pass_running_past_the_gap_reads_unknown(self):
+        drive = {
+            "last_pass_at": T0 - 400,
+            "last_pass_end_at": None,
+            "starts_remaining": 2,
+            "skipped_by_reason": {},
+        }
+        got = dashboard.plan_projection(drive, T0)
+        self.assertIsNone(got["next_pass_in_s"])
+
+    def test_a_wrong_typed_pass_end_falls_back_to_the_pass_start(self):
+        drive = {
+            "last_pass_at": T0 - 100,
+            "last_pass_end_at": "soon",
+            "starts_remaining": 2,
+            "skipped_by_reason": {},
+        }
+        got = dashboard.plan_projection(drive, T0)
+        self.assertEqual(got["next_pass_in_s"], dashboard.PLAN_PASS_S - 100)
 
     def test_waits_name_skip_reasons(self):
         drive = {
@@ -504,7 +634,7 @@ class PlanBand(unittest.TestCase):
             self.assertEqual(got["state"], "error", repr(bad))
 
     def test_bool_or_non_int_starts_remaining_reads_error(self):
-        for bad in (True, False, "3", 2.5, None):
+        for bad in (True, False, "3", 2.5):
             drive = {
                 "last_pass_at": T0 - 100,
                 "starts_remaining": bad,
@@ -512,6 +642,26 @@ class PlanBand(unittest.TestCase):
             }
             got = dashboard.plan_projection(drive, T0)
             self.assertEqual(got["state"], "error", repr(bad))
+
+    def test_no_cap_lists_every_wait_with_no_filler(self):
+        drive = {
+            "last_pass_at": T0 - 100,
+            "starts_remaining": None,
+            "skipped_by_reason": {"cap": 1},
+            "waits": [
+                {
+                    "ticket": "app#7",
+                    "code": "cap",
+                    "reason": "app#7: day cap reached (1 of 1 today), not started",
+                },
+            ],
+        }
+        got = dashboard.plan_projection(drive, T0)
+        self.assertEqual(got["state"], "ready")
+        self.assertIsNone(got["starts_remaining"])
+        self.assertEqual(len(got["next"]), 1)
+        self.assertEqual(got["next"][0]["ticket"], "app#7")
+        self.assertFalse(any(row["ticket"] is None for row in got["next"]))
 
     def test_wrong_shaped_counts_read_error_not_empty(self):
         drive = {
@@ -543,16 +693,16 @@ class LocalTime(unittest.TestCase):
 
 
 class CadenceAgreement(unittest.TestCase):
-    """The plan countdown repeats the drive timer's cadence: one fact, one place.
+    """The plan countdown repeats the drive timer's gap: one fact, one place.
 
-    `drive.TIMER_ON_CALENDAR` owns the installed cadence; `PLAN_PASS_S`
+    `drive.TIMER_GAP` owns the installed gap; `PLAN_PASS_S`
     restates it in seconds, so this test pins the copies to agree.
     """
 
     def test_plan_pass_matches_the_drive_timer(self):
         from korapy import drive
 
-        self.assertEqual(drive.TIMER_ON_CALENDAR, "*:0/5")
+        self.assertEqual(drive.TIMER_GAP, "5min")
         self.assertEqual(dashboard.PLAN_PASS_S, 300)
 
 

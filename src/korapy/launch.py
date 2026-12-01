@@ -44,6 +44,12 @@ REGISTERED_NOTE = "(registered agent, counts until its heartbeat goes stale)"
 #: The unit's environment entry that names the agent, read by the agent's hooks.
 AGENT_ID_VAR = "KORAPY_AGENT_ID"
 
+#: The unit's environment entry naming its own session leaf, read by
+#: `korapy review record` as the default `--session`: the gate binds
+#: a record to the session that wrote it, so the reviewer passes its
+#: own leaf without spelling a host path.
+SESSION_VAR = "KORAPY_SESSION"
+
 #: The session file holding the prompt role the launch ran with, so a
 #: resume runs the same reviewer mode. Absent for prompt-file launches
 #: and for sessions launched before roles were recorded.
@@ -206,7 +212,7 @@ def target(root, repo, env=None, flags=None):
 def _leaves(tgt, number):
     """Every leaf session of the ticket, through the one session resolver."""
     try:
-        return paths.ticket_sessions(tgt.repo, number)
+        return prompts.ticket_sessions(tgt.repo, number)
     except paths.PathError as err:
         raise LaunchError(str(err)) from None
 
@@ -214,7 +220,7 @@ def _leaves(tgt, number):
 def _newest(tgt, number, role):
     """The ticket's newest session dir of `role`, or None."""
     try:
-        return paths.newest_session(tgt.repo, number, role)
+        return prompts.newest_session(tgt.repo, number, role)
     except paths.PathError as err:
         raise LaunchError(str(err)) from None
 
@@ -551,9 +557,45 @@ def unproven(tgt, number, *, list_fn):
     return seen
 
 
+def _logged_units(tgt, number):
+    """Every unit the ticket's session logs prove this ticket started.
+
+    The proof-of-ownership set: the holder gate fires only on live
+    holders outside it, so resuming the session a still-running unit
+    of our own runs never trips on itself.
+    """
+    logged = set()
+    for session in _leaves(tgt, number):
+        logged.update(units.started_units(session.path))
+    return logged
+
+
+def _foreign_holder(tgt, number, workdir, *, run):
+    """The live unit holding `workdir` that this ticket did not start, else None.
+
+    The holder comes from the one worktree-ownership resolver
+    (`units.live_holder`), which sees every launcher's units, not
+    only the registry. A holder the ticket's own logs prove ours
+    reads as ours: admission already refuses a live unit of our own,
+    so the gate stays silent for it and the start proceeds.
+    """
+    holder = units.live_holder(os.path.realpath(workdir), run=run)
+    if holder is None or holder in _logged_units(tgt, number):
+        return None
+    return holder
+
+
+def _held_refusal(tgt, number, holder, workdir):
+    """The UnitExists (exit 2) refusal for a worktree a live unit holds."""
+    return units.UnitExists(
+        f"#{number} of {tgt.repo} worktree {workdir} is held by live unit {holder}"
+    )
+
+
 def _env(adapter, session, unit, extra=None):
     env = dict(adapter.env(session))
     env[AGENT_ID_VAR] = unit
+    env[SESSION_VAR] = session
     if extra:
         env.update(extra)
     return env
@@ -998,6 +1040,9 @@ def launch(
             pressure_fn=pressure_fn,
             controllers_read=controllers_read,
         )
+        held_by = _foreign_holder(tgt, number, workdir, run=run)
+        if held_by is not None:
+            raise _held_refusal(tgt, number, held_by, workdir)
         prompt = prompts.with_heartbeat(prompt)
         leaves = _leaves(tgt, number)
         try:
@@ -1074,7 +1119,7 @@ def launch(
             unit,
             number,
             model,
-            role,
+            session_role,
             runtime=session_runtime,
             profile=selection.profile.name,
             limit_s=limit_s,
@@ -1225,7 +1270,7 @@ def _write_session(
     id and the run's id cannot differ.
     """
     try:
-        os.makedirs(session, exist_ok=True)
+        paths.ensure_dir(session)
         paths.atomic_write_text(os.path.join(session, "prompt.md"), prompt)
         runtimes.record(session, runtime)
         if role is not None:
@@ -1389,6 +1434,9 @@ def resume(
             pressure_fn=pressure_fn,
             controllers_read=controllers_read,
         )
+        held_by = _foreign_holder(tgt, number, workdir, run=run)
+        if held_by is not None:
+            raise _held_refusal(tgt, number, held_by, workdir)
         # A concurrent launch of this ticket may have added a newer
         # generation between the pre-lock read and this lock: resolve
         # the newest session again here, so the mode started is the
@@ -1479,12 +1527,14 @@ def resume(
                 controllers_read,
             ),
         )
+        # A resumed agent always records its role: the session's own when
+        # it names one, else the resume's (worker when no role was asked).
         _register_started(
             tgt,
             unit,
             number,
             model,
-            recorded,
+            recorded or role,
             runtime=session_runtime,
             profile=profile_name,
             limit_s=limit_s,

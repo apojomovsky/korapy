@@ -44,8 +44,8 @@ def mirror_root(
     the one factory (labels or board); when omitted the single ``tracker``
     serves every repo, pushing through each repo's own tracker otherwise.
     All seams injected; exit codes follow the module docstring. ``lock``
-    is the drive-lock seam (``drive.drive_lock``, taking ``lock_path``
-    from the one resolver ``drive.lock_path``), required: the whole
+    is the drive-lock seam (``drivestate.drive_lock``, taking ``lock_path``
+    from the one resolver ``drivestate.lock_path``), required: the whole
     pass runs under it, so a mirror cannot push while a rename migrates
     the keys it writes through; a held lock refuses with exit 2 naming
     the holder, and a missing lock fails closed with exit 4 instead of
@@ -54,7 +54,7 @@ def mirror_root(
     if lock is None:
         _err("cannot mirror without the drive lock: refusing unguarded", err)
         return USAGE
-    from korapy import drive
+    from korapy import drivestate
 
     try:
         with lock(lock_path):
@@ -72,10 +72,10 @@ def mirror_root(
                 operators=operators,
                 tracker_factory=tracker_factory,
             )
-    except drive.LockHeld as held:
+    except drivestate.LockHeld as held:
         _err(str(held), err)
         return RACE
-    except drive.LockError as problem:
+    except drivestate.LockError as problem:
         _err(str(problem), err)
         return USAGE
 
@@ -165,7 +165,7 @@ def _mirror_body(
 
 
 def cmd_mirror(args: argparse.Namespace) -> int:
-    from korapy import drive, trackers
+    from korapy import drivestate, trackers
 
     root = settings.find_root(os.getcwd())
     if root is None:
@@ -184,7 +184,9 @@ def cmd_mirror(args: argparse.Namespace) -> int:
     except settings.SettingsError as problem:
         _err(str(problem), sys.stderr)
         return USAGE
-    mapping, problem = trackers.production_trackers(root, args.repo or wanted, git=syncli._git)
+    mapping, problem = trackers.production_trackers(
+        root, args.repo or wanted, git=syncli._git, etags=store
+    )
     if problem is not None:
         _err(problem, sys.stderr)
         return USAGE
@@ -204,8 +206,8 @@ def cmd_mirror(args: argparse.Namespace) -> int:
             out=sys.stdout,
             err=sys.stderr,
             tracker_factory=by_repo.__getitem__,
-            lock=drive.drive_lock,
-            lock_path=drive.lock_path(),
+            lock=drivestate.drive_lock,
+            lock_path=drivestate.lock_path(),
         )
 
 

@@ -32,6 +32,7 @@ from korapy import (
     coordevents,
     hub,
     launch,
+    netbind,
     paths,
     projects,
     serve,
@@ -89,6 +90,7 @@ def healthy_doc():
         usage,
         DRIVE,
         resources_view=resources_view,
+        tickets_view=[],
     )
 
 
@@ -343,10 +345,15 @@ class ServerBinding(ServeCase):
 
 class ServerFamilyDedup(unittest.TestCase):
     def test_serve_and_hub_share_one_family_helper(self):
-        from korapy import netbind
-
         self.assertIs(serve.server_family, netbind.server_family)
         self.assertIs(hub.server_family, netbind.server_family)
+
+    def test_serve_and_hub_share_one_loopback_rule(self):
+        self.assertIs(serve.is_loopback, netbind.is_loopback)
+        self.assertIs(hub.is_loopback, netbind.is_loopback)
+        self.assertIs(serve.is_loopback_host, netbind.is_loopback_host)
+        self.assertIs(hub.is_loopback_host, netbind.is_loopback_host)
+        self.assertEqual(hub.MISDIRECTED, serve.MISDIRECTED)
 
 
 class ServerFamilyBehavior(unittest.TestCase):
@@ -437,12 +444,25 @@ class CollectDivergence(unittest.TestCase):
             mock.patch("korapy.accounts.providers", return_value=["prov-a"]),
             mock.patch("korapy.quota_ledger.load", return_value={"ledger": True}),
             mock.patch("korapy.quotacli.snapshot", return_value=quota),
-            mock.patch("korapy.drive.drive_status", return_value=dict(DRIVE)),
+            mock.patch("korapy.drivestate.drive_status", return_value=dict(DRIVE)),
             mock.patch(
                 "korapy.resources.read_pressure",
                 return_value=(R.Pressure(load_per_cpu=0.25), []),
             ),
             mock.patch("korapy.snapshot.default_measured", return_value=None),
+            mock.patch("korapy.snapshot.default_board_titles", return_value={}),
+            mock.patch("korapy.snapshot.default_repo_maps", return_value={}),
+            mock.patch(
+                "korapy.snapshot.collect_holds_view",
+                return_value={
+                    "freeze_created": None,
+                    "pause_since": None,
+                    "hold_label": "hold",
+                    "rows": [],
+                    "repo_maps": {},
+                    "project_prefix": {},
+                },
+            ),
             mock.patch("shutil.disk_usage", return_value=(1000, 400, 600)),
             mock.patch("time.time", return_value=T0),
             mock.patch("socket.gethostname", return_value=HOST),
@@ -492,7 +512,7 @@ class ApiTokenPathTest(unittest.TestCase):
 
 class LoopbackTest(unittest.TestCase):
     def test_loopback_addresses(self):
-        for bind in ("127.0.0.1", "127.0.0.2", "::1", "localhost"):
+        for bind in ("127.0.0.1", "127.0.0.2", "::1", "localhost", "LOCALHOST"):
             with self.subTest(bind=bind):
                 self.assertTrue(serve.is_loopback(bind))
 
@@ -538,6 +558,40 @@ class BindCheckTest(unittest.TestCase):
         for origins in (["*"], ["https://*.example.com"], [""], [42]):
             with self.subTest(origins=origins):
                 self.assertIsNotNone(serve.check_origins(origins))
+
+
+class LoopbackHostTest(unittest.TestCase):
+    def test_only_the_three_loopback_spellings_pass(self):
+        for host in (
+            "127.0.0.1",
+            "127.0.0.1:8420",
+            "localhost",
+            "localhost:8420",
+            "LOCALHOST:8420",
+            "::1",
+            "[::1]:8420",
+        ):
+            with self.subTest(host=host):
+                self.assertTrue(netbind.is_loopback_host(host), host)
+
+    def test_anything_else_fails_closed(self):
+        for host in (
+            None,
+            "",
+            "evil.com",
+            "evil.com:8420",
+            "attacker.example:8420",
+            "127.0.0.1.evil.com",
+            "evil-127.0.0.1.com",
+            "localhost.evil.com:8420",
+            "127.0.0.2:8420",
+            "127.1.2.3",
+            "[::1",
+            "127.0.0.1:",
+            "127.0.0.1:notaport",
+        ):
+            with self.subTest(host=host):
+                self.assertFalse(netbind.is_loopback_host(host), host)
 
 
 class TokenFileTest(unittest.TestCase):
@@ -629,6 +683,27 @@ class TokenAuthTest(ServeCase):
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(body), healthy_doc())
 
+    def test_token_required_skips_the_host_check(self):
+        server, _ = self.start_server(
+            FakeBuilder(healthy_doc()),
+            token_required=True,
+            token_reader=lambda: "tok-1",
+        )
+        port = server.server_address[1]
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        try:
+            conn.request(
+                "GET",
+                "/v1/snapshot",
+                headers={"Authorization": "Bearer tok-1", "Host": "evil.com:8420"},
+            )
+            resp = conn.getresponse()
+            body = resp.read()
+        finally:
+            conn.close()
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(json.loads(body), healthy_doc())
+
     def test_unreadable_token_denies(self):
         def fail():
             raise OSError("gone")
@@ -647,6 +722,86 @@ class TokenAuthTest(ServeCase):
         )
         status, _ = self.fetch_auth(server, token="t\xe9k-1")
         self.assertEqual(status, 401)
+
+
+class MisdirectedTest(ServeCase):
+    """The loopback Host rule: no token, but a loopback Host or 421.
+
+    A loopback bind takes no token, so the Host header is the only
+    thing standing between a rebinding page and the transcripts: a
+    foreign or missing Host answers 421 before routing or auth, on
+    GET and OPTIONS alike, while each of the three loopback spellings
+    still serves.
+    """
+
+    def fetch_raw(self, server, method, target, host="127.0.0.1", omit_host=False):
+        port = server.server_address[1]
+        sock = socket.create_connection(("127.0.0.1", port), timeout=10)
+        try:
+            lines = [f"{method} {target} HTTP/1.0", "Connection: close"]
+            if not omit_host and host is not None:
+                lines.append(f"Host: {host}")
+            sock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("ascii"))
+            data = b""
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+            head, _, body = data.partition(b"\r\n\r\n")
+            status = int(head.decode("latin-1").split(" ", 2)[1])
+            return status, body
+        finally:
+            sock.close()
+
+    def start_peek_server(self):
+        peek_doc = {"state": "ready", "lines": [], "truncated": False}
+        return self.start_server(
+            FakeBuilder(healthy_doc()),
+            peek_fn=lambda repo, number, last, role=None: peek_doc,
+        )
+
+    def test_foreign_host_is_421_on_get(self):
+        server, _ = self.start_peek_server()
+        for target in ("/v1/peek?repo=demo&number=1", "/v1/snapshot"):
+            with self.subTest(target=target):
+                status, body = self.fetch_raw(server, "GET", target, host="attacker.example:8420")
+                self.assertEqual(status, 421, target)
+                self.assertEqual(json.loads(body), {"error": "misdirected"})
+
+    def test_foreign_host_is_421_on_options(self):
+        server, _ = self.start_peek_server()
+        for target in ("/v1/peek?repo=demo&number=1", "/v1/snapshot"):
+            with self.subTest(target=target):
+                status, body = self.fetch_raw(
+                    server, "OPTIONS", target, host="attacker.example:8420"
+                )
+                self.assertEqual(status, 421, target)
+                self.assertEqual(json.loads(body), {"error": "misdirected"})
+
+    def test_missing_host_is_421_on_get_and_options(self):
+        server, _ = self.start_peek_server()
+        for method in ("GET", "OPTIONS"):
+            for target in ("/v1/peek?repo=demo&number=1", "/v1/snapshot"):
+                with self.subTest(method=method, target=target):
+                    status, body = self.fetch_raw(server, method, target, omit_host=True)
+                    self.assertEqual(status, 421, target)
+                    self.assertEqual(json.loads(body), {"error": "misdirected"})
+
+    def test_foreign_host_is_421_on_the_dashboard_shell(self):
+        server, _ = self.start_server(FakeBuilder(healthy_doc()))
+        status, body = self.fetch_raw(server, "GET", "/", host="attacker.example:8420")
+        self.assertEqual(status, 421)
+        self.assertEqual(json.loads(body), {"error": "misdirected"})
+
+    def test_each_loopback_spelling_still_serves(self):
+        server, _ = self.start_peek_server()
+        port = server.server_address[1]
+        for host in (f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"):
+            for target in ("/v1/peek?repo=demo&number=1", "/v1/snapshot"):
+                with self.subTest(host=host, target=target):
+                    status, _ = self.fetch_raw(server, "GET", target, host=host)
+                    self.assertEqual(status, 200, target)
 
 
 class CorsTest(ServeCase):
@@ -769,6 +924,19 @@ class ServeCommandTest(unittest.TestCase):
     def test_remote_bind_with_flag_but_no_token_refuses(self):
         with mock.patch.object(serve, "make_server", side_effect=AssertionError("must not bind")):
             self.assertEqual(self.run_func(["--bind", "8.8.8.8", "--allow-remote"]), 4)
+
+    def test_loopback_without_token_serves(self):
+        class FakeServer:
+            server_address = ("127.0.0.1", 4321)
+
+            def serve_forever(self):
+                pass
+
+            def server_close(self):
+                pass
+
+        with mock.patch.object(serve, "make_server", return_value=FakeServer()):
+            self.assertEqual(self.run_func([]), 0)
 
     def test_remote_bind_with_flag_and_token_serves(self):
         class FakeServer:
@@ -943,7 +1111,7 @@ class CollectWiring(unittest.TestCase):
             mock.patch("korapy.accounts.providers", return_value=["prov-a"]),
             mock.patch("korapy.quota_ledger.load", return_value={"ledger": True}),
             mock.patch("korapy.quotacli.snapshot", return_value=quota),
-            mock.patch("korapy.drive.drive_status", return_value=dict(DRIVE)),
+            mock.patch("korapy.drivestate.drive_status", return_value=dict(DRIVE)),
             mock.patch(
                 "korapy.resources.read_pressure",
                 return_value=(R.Pressure(load_per_cpu=0.25), []),
@@ -2405,13 +2573,9 @@ class TransitiveSeamClosure(unittest.TestCase):
                         found.add((name, top))
         allowlist = {
             (
-                "korapy.drive",
-                "socket",
-            ): "socket.gethostname names the agent host segment; no packets",
-            (
-                "korapy.drive",
+                "korapy.drivestate",
                 "subprocess",
-            ): "timer helpers other verbs call; no request handler reaches them",
+            ): "the timer-state systemctl seam; reads inject a fake run",
             (
                 "korapy.github.gh",
                 "subprocess",
@@ -2425,10 +2589,6 @@ class TransitiveSeamClosure(unittest.TestCase):
                 "korapy.pushenv",
                 "subprocess",
             ): "the ssh-agent probe other verbs call; reads inject fakes instead",
-            (
-                "korapy.push",
-                "subprocess",
-            ): "the ls-remote tip seam the reprompt path reads; tests inject a fake run",
             ("korapy.registry", "socket"): "socket.gethostname tags live-agent rows; local only",
             ("korapy.serve", "socket"): "MSG_PEEK flag for the client-close probe; opens nothing",
             ("korapy.snapshot", "socket"): "socket.gethostname fills the fleet header; local only",
@@ -2926,6 +3086,13 @@ class ServeStartupTest(ServeCommandTest):
         self.assertEqual(code, 0)
         self.assertEqual(made.call_args.kwargs["port"], serve.SERVE_PORT_DEFAULT)
         self.assertIn("korapy serve: dashboard at http://127.0.0.1:8420/", out)
+
+    def test_loopback_startup_takes_no_token(self):
+        code, out, _, made = self.run_capture([], address=("127.0.0.1", 8420))
+        self.assertEqual(code, 0)
+        self.assertFalse(made.call_args.kwargs["token_required"])
+        self.assertIn("korapy serve: dashboard at http://127.0.0.1:8420/", out)
+        self.assertNotIn("a token is required", out)
 
     def test_flag_beats_config(self):
         code, _, _, made = self.run_capture(["--port", "4322"], config="[serve]\nport = 4321\n")
