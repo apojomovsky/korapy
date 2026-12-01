@@ -1,0 +1,168 @@
+"""Stages 1 and 2 of the drive split: state helpers live in `drivestate`, maps in `repomaps`.
+
+The seven read-path and operator modules take lock, journal, day,
+pause, timer and repo-map helpers from the new modules, never through
+`korapy.drive`; no module reaches a private `drive._` name; and the
+names `drive` keeps are the same objects, so there is still one
+resolver per fact. Reading source text and comparing objects touches
+nothing outside the tree: no subprocess, no network, no state dir.
+"""
+
+import ast
+import unittest
+from pathlib import Path
+
+SRC = Path(__file__).resolve().parent.parent / "src" / "korapy"
+
+#: Modules that must take their helpers from `drivestate`/`repomaps`.
+OFF_DRIVE = (
+    "snapshot",
+    "doctor",
+    "freezecli",
+    "syncli",
+    "boardcli",
+    "repocli",
+    "mirrorcli",
+)
+
+#: Every name stage 1 moved into `drivestate`.
+DRIVESTATE_NAMES = (
+    "LOCK_NAME",
+    "LockHeld",
+    "LockError",
+    "lock_path",
+    "check_lock",
+    "drive_lock",
+    "DRIVE_DIRNAME",
+    "JOURNAL_NAME",
+    "JOURNAL_ARCHIVE_PREFIX",
+    "JOURNAL_MAX",
+    "ARCHIVE_KEEP_DAYS",
+    "PAUSE_NAME",
+    "DAY_NAME",
+    "JournalError",
+    "drive_dir",
+    "journal_path",
+    "pause_path",
+    "day_path",
+    "log_event",
+    "pause_reason",
+    "read_day_count",
+    "write_day_count",
+    "drive_status",
+    "TIMER_NAME",
+    "SERVICE_NAME",
+    "TIMER_TIMEOUT_S",
+    "SERVICE_TIMEOUT_START_SEC",
+    "timer_state",
+)
+
+#: Every per-project map name living in `repomaps`, re-exported by `drive`.
+REPOMAPS_NAMES = (
+    "production_repo_maps",
+    "is_project_maps",
+    "tracker_key",
+    "project_tracker_key",
+    "area_configs_for",
+)
+
+
+def module_imports_drive(name):
+    """Line numbers where module `name` imports `korapy.drive` itself."""
+    tree = ast.parse((SRC / f"{name}.py").read_text(encoding="utf-8"))
+    hits = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            if node.module == "korapy.drive":
+                hits.append(node.lineno)
+            elif node.module == "korapy":
+                hits.extend(node.lineno for alias in node.names if alias.name == "drive")
+        elif isinstance(node, ast.Import):
+            hits.extend(node.lineno for alias in node.names if alias.name == "korapy.drive")
+    return hits
+
+
+def private_drive_uses(name):
+    """Line numbers where module `name` reaches a private `drive._` name."""
+    tree = ast.parse((SRC / f"{name}.py").read_text(encoding="utf-8"))
+    drives = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "korapy":
+            drives.update(
+                alias.asname or alias.name for alias in node.names if alias.name == "drive"
+            )
+        elif isinstance(node, ast.ImportFrom) and node.module == "korapy.drive":
+            drives.add("drive")
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "korapy.drive":
+                    drives.add(alias.asname or "drive")
+    hits = []
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id in drives
+            and node.attr.startswith("_")
+        ):
+            hits.append(node.lineno)
+        elif (
+            isinstance(node, ast.ImportFrom)
+            and node.module == "korapy.drive"
+            and any(alias.name.startswith("_") for alias in node.names)
+        ):
+            hits.append(node.lineno)
+    return hits
+
+
+class DriveSplitTest(unittest.TestCase):
+    def test_read_paths_no_longer_import_drive(self):
+        for name in OFF_DRIVE:
+            with self.subTest(module=name):
+                self.assertEqual(module_imports_drive(name), [])
+
+    def test_no_module_imports_a_private_drive_name(self):
+        for path in sorted(SRC.glob("*.py")):
+            if path.name == "drive.py":
+                continue
+            with self.subTest(module=path.stem):
+                self.assertEqual(private_drive_uses(path.stem), [])
+
+    def test_reponame_uses_the_public_map_names(self):
+        from korapy import repomaps, reponame
+
+        self.assertIs(reponame.is_project_maps, repomaps.is_project_maps)
+        self.assertIs(reponame.project_tracker_key, repomaps.project_tracker_key)
+
+    def test_drive_reexports_the_same_state_objects(self):
+        from korapy import drive, drivestate
+
+        for name in DRIVESTATE_NAMES:
+            with self.subTest(name=name):
+                self.assertIs(getattr(drive, name), getattr(drivestate, name))
+
+    def test_drive_reexports_the_same_map_objects(self):
+        from korapy import drive, repomaps
+
+        for name in REPOMAPS_NAMES:
+            with self.subTest(name=name):
+                self.assertIs(getattr(drive, name), getattr(repomaps, name))
+
+    def test_pass_reads_the_canonical_day_string(self):
+        from korapy import drive, drivestate
+
+        self.assertIs(drive._day_string, drivestate._day_string)
+        self.assertFalse(hasattr(drive, "_flock"))
+        tree = ast.parse((SRC / "drive.py").read_text(encoding="utf-8"))
+        forks = [
+            node.lineno
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Name)
+            and node.id == "_day_string"
+            and isinstance(node.ctx, ast.Load)
+        ]
+        self.assertEqual(forks, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

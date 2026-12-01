@@ -5,7 +5,7 @@ import json
 import unittest
 from typing import Any
 
-from korapy import board, hold, settings, tracker
+from korapy import board, hold, tracker
 from korapy.github import gh as ghmod
 from korapy.github import tracker as ghtracker
 
@@ -322,6 +322,36 @@ class ItemTest(unittest.TestCase):
         pulls = [p for p in self.gh.paths() if p == "repos/acme/app/pulls/9"]
         self.assertEqual(len(pulls), 1)
 
+    def test_seeded_fork_flag_costs_no_pulls_read(self):
+        payload = item_payload(9)
+        payload["pull_request"] = {}
+        self.gh.add("repos/acme/app/issues/9", payload)
+        self.adapter.seed_forks({("acme/app", 9): True})
+        found = self.adapter.item("acme/app", 9)
+        self.assertTrue(found.from_fork)
+        self.assertEqual(self.gh.paths(), ["repos/acme/app/issues/9"])
+
+    def test_seeded_non_fork_flag_costs_no_pulls_read(self):
+        payload = item_payload(9)
+        payload["pull_request"] = {}
+        self.gh.add("repos/acme/app/issues/9", payload)
+        self.adapter.seed_forks({("acme/app", 9): False})
+        found = self.adapter.item("acme/app", 9)
+        self.assertFalse(found.from_fork)
+        self.assertEqual(self.gh.paths(), ["repos/acme/app/issues/9"])
+
+    def test_seed_never_overrides_a_live_read(self):
+        payload = item_payload(9)
+        payload["pull_request"] = {}
+        self.gh.add("repos/acme/app/issues/9", payload)
+        self.gh.add("repos/acme/app/pulls/9", pull_payload(9, fork=True))
+        self.adapter.item("acme/app", 9)
+        self.adapter.seed_forks({("acme/app", 9): False})
+        found = self.adapter.item("acme/app", 9)
+        self.assertTrue(found.from_fork)
+        pulls = [p for p in self.gh.paths() if p == "repos/acme/app/pulls/9"]
+        self.assertEqual(len(pulls), 1)
+
     def test_gh_failure_is_a_tracker_error(self):
         self.gh.fail("repos/acme/app/issues/7")
         with self.assertRaises(tracker.TrackerError) as ctx:
@@ -624,7 +654,6 @@ class BootstrapLabelsTest(unittest.TestCase):
 
     def test_names_agree_with_the_readers(self):
         names = [label.name for label in tracker.BOOTSTRAP_LABELS]
-        self.assertIn(settings.REGISTRY["board.ready"].default, names)
         self.assertIn(hold.HOLD_LABEL, names)
         self.assertIn(tracker.NEEDS_DECISION, names)
         for priority in tracker.PRIORITIES:

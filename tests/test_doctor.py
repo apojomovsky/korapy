@@ -587,6 +587,33 @@ class FailClosed(unittest.TestCase):
         )
 
 
+class MergeAutoRows(unittest.TestCase):
+    def test_no_reading_means_no_merge_auto_rows(self):
+        self.assertNotIn("merge-auto:blue", names(doctor.run_checks(env(merge_auto_sites=None))))
+
+    def test_projects_with_auto_merge_off_report_nothing(self):
+        checks = doctor.run_checks(env(merge_auto_sites=(doctor.MergeAutoSite("blue", False),)))
+        self.assertEqual([check for check in checks if "merge-auto" in check.name], [])
+        self.assertEqual(doctor.exit_code(checks), 0)
+
+    def test_an_opted_in_project_warns_without_failing(self):
+        checks = doctor.run_checks(
+            env(
+                merge_auto_sites=(
+                    doctor.MergeAutoSite("blue", True),
+                    doctor.MergeAutoSite("green", False),
+                )
+            )
+        )
+        found = [check for check in checks if check.name.startswith("merge-auto")]
+        self.assertEqual(
+            [(check.name, check.status) for check in found], [("merge-auto:blue", "warn")]
+        )
+        self.assertIn("merge.auto = true", found[0].detail)
+        self.assertTrue(found[0].fix)
+        self.assertEqual(doctor.exit_code(checks), 0)
+
+
 class DriveRows(unittest.TestCase):
     def test_no_reading_means_no_drive_rows(self):
         self.assertEqual(
@@ -1138,6 +1165,102 @@ class QuotaFreshness(unittest.TestCase):
         self.assertEqual(rows[0].status, "warn")
         self.assertIn("ledger gone", rows[0].detail)
         self.assertEqual(doctor.exit_code(checks), 0)
+
+
+class DrivePassTest(unittest.TestCase):
+    """The `drive-pass` row: quiet unless a pass started with no end past the timeout."""
+
+    T0 = 1_800_000_000.0
+
+    def test_no_reading_carries_no_row(self):
+        checks = doctor.run_checks(env(), now=self.T0)
+        self.assertNotIn("drive-pass", names(checks))
+
+    def test_a_finished_pass_is_quiet(self):
+        checks = doctor.run_checks(env(pass_view={"pending_since": None}), now=self.T0)
+        self.assertNotIn("drive-pass", names(checks))
+
+    def test_a_fresh_unfinished_pass_is_quiet(self):
+        checks = doctor.run_checks(env(pass_view={"pending_since": self.T0 - 60}), now=self.T0)
+        self.assertNotIn("drive-pass", names(checks))
+
+    def test_a_stale_unfinished_pass_warns_naming_the_fix(self):
+        checks = doctor.run_checks(env(pass_view={"pending_since": self.T0 - 3600}), now=self.T0)
+        found = [check for check in checks if check.name == "drive-pass"]
+        self.assertEqual([check.status for check in found], ["warn"])
+        self.assertIn("korapy drive", found[0].fix)
+        self.assertEqual(doctor.exit_code(checks), 0)
+
+
+class LoadPassViewTest(unittest.TestCase):
+    """`load_pass_view` reads the last unfinished pass off the journal."""
+
+    T0 = 1_800_000_000.0
+
+    def view(self, lines=None, missing=False):
+        tmp = tempfile.TemporaryDirectory(prefix="korapy-pass-view-")
+        self.addCleanup(tmp.cleanup)
+        journal = os.path.join(tmp.name, "journal.jsonl")
+        if not missing:
+            with open(journal, "w", encoding="utf-8") as handle:
+                handle.write("".join(line + "\n" for line in (lines or ())))
+        with mock.patch.object(doctor.drivestate, "journal_path", return_value=journal):
+            return doctor.load_pass_view()
+
+    def test_a_missing_journal_is_no_reading(self):
+        self.assertIsNone(self.view(missing=True))
+
+    def test_a_finished_journal_has_no_pending_pass(self):
+        self.assertEqual(
+            self.view(
+                [
+                    json.dumps({"event": "pass_start", "at": self.T0 - 900}),
+                    json.dumps({"event": "pass_end", "at": self.T0 - 500, "exit": 0}),
+                ]
+            ),
+            {"pending_since": None},
+        )
+
+    def test_two_starts_with_no_end_leave_the_latest_pending(self):
+        self.assertEqual(
+            self.view(
+                [
+                    json.dumps({"event": "pass_start", "at": self.T0 - 900}),
+                    "not json",
+                    "",
+                    json.dumps({"event": "pass_start", "at": self.T0 - 100}),
+                ]
+            ),
+            {"pending_since": float(self.T0 - 100)},
+        )
+
+    def test_a_corrupt_pass_end_does_not_clear_the_pending_pass(self):
+        self.assertEqual(
+            self.view(
+                [
+                    json.dumps({"event": "pass_start", "at": self.T0 - 900}),
+                    json.dumps({"event": "pass_end"}),
+                ]
+            ),
+            {"pending_since": float(self.T0 - 900)},
+        )
+
+
+class TransportRow(unittest.TestCase):
+    def test_no_reading_carries_no_row(self):
+        self.assertNotIn("github-transport", names(doctor.run_checks(env())))
+
+    def test_http_names_the_stdlib_transport(self):
+        checks = doctor.run_checks(env(github_transport="http"))
+        rows = {check.name: check for check in checks}
+        self.assertEqual(rows["github-transport"].status, "ok")
+        self.assertIn("stdlib", rows["github-transport"].detail)
+
+    def test_gh_names_the_fallback(self):
+        checks = doctor.run_checks(env(github_transport="gh"))
+        rows = {check.name: check for check in checks}
+        self.assertEqual(rows["github-transport"].status, "ok")
+        self.assertIn("gh subprocess", rows["github-transport"].detail)
 
 
 if __name__ == "__main__":

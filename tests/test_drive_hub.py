@@ -63,6 +63,8 @@ class FakeHub:
         self.peek = lambda repo, number: None
         self.releases = []
         self.release_errors = {}
+        self.hub_now: float | None = NOW
+        self.beat_refusals: set = set()
 
     def _check(self, op, repo, number, agent):
         try:
@@ -99,6 +101,77 @@ class FakeHub:
         if self.unreachable:
             raise hub.HubUnreachable("hub away")
         return [dict(row) for row in self.rows]
+
+    def claims_with_now(self):
+        """The claims table plus the hub clock, like `HubClient.claims_with_now`."""
+        self.calls.append(("claims",))
+        if self.unreachable:
+            raise hub.HubUnreachable("hub away")
+        return [dict(row) for row in self.rows], self.hub_now
+
+    def heartbeat(self, renewals):
+        """One beat: renew every entry, refusing the scripted ones, like the hub.
+
+        Granted entries extend their row's lease from the fake hub
+        clock, so repeated beats prove a lease never lapses while the
+        agent runs. A renewal the server guards refuse answers ``ok``
+        false with the refusing holder: an unknown or cleared row
+        answers an empty holder, a lapsed lease or a wrong agent or
+        epoch answers the row's holder. Scripted ``beat_refusals``
+        answer the foreign shape instead (no holder key), like a row
+        another live host holds.
+        """
+        entries = [(entry["repo"], entry["number"]) for entry in renewals]
+        self.calls.append(("heartbeat", entries))
+        if self.unreachable:
+            raise hub.HubUnreachable("hub away")
+        answers = []
+        base = self.hub_now if self.hub_now is not None else NOW
+        for entry in renewals:
+            if (entry["repo"], entry["number"]) in self.beat_refusals:
+                answers.append({**entry, "ok": False, "status": 409, "error": "taken"})
+                continue
+            row = next(
+                (
+                    found
+                    for found in self.rows
+                    if (found["repo"], found["number"]) == (entry["repo"], entry["number"])
+                ),
+                None,
+            )
+            if row is None or not row["agent"]:
+                answers.append(
+                    {
+                        **entry,
+                        "ok": False,
+                        "status": 409,
+                        "error": "unknown",
+                        "holder": {"agent": "", "host_id": "", "epoch": 0},
+                    }
+                )
+                continue
+            if (
+                row["agent"] != entry["agent"]
+                or row["epoch"] != entry["epoch"]
+                or row["lease_expires"] <= base
+            ):
+                answers.append(
+                    {
+                        **entry,
+                        "ok": False,
+                        "status": 409,
+                        "error": "held",
+                        "holder": {
+                            "agent": row["agent"],
+                            "host_id": row["host_id"],
+                            "epoch": row["epoch"],
+                        },
+                    }
+                )
+                continue
+            row["lease_expires"] = base + LEASE
+            answers.append({**entry, "ok": True})
+        return {"membership_epoch": 0, "now": self.hub_now, "renewals": answers}
 
 
 def hub_pass(
@@ -638,6 +711,315 @@ class HubReconcileTest(unittest.TestCase):
         )
 
 
+class HubSkewedClockTest(unittest.TestCase):
+    """The reconcile verdict follows the hub clock, never the local one.
+
+    A host whose clock runs fast must not re-grant a lease the hub
+    still holds live; a host whose clock runs slow must not renew a
+    lease the hub already lapsed. With no hub clock (an older hub),
+    the verdict falls back to the local clock.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-hub-skew-")
+        self.addCleanup(self.tmp.cleanup)
+        self.db = os.path.join(self.tmp.name, "board.sqlite")
+
+    def reconcile(self, store, fake_hub, **fields):
+        stop = fields.pop("stop", FakeStop())
+        out = fields.pop("out", io.StringIO())
+        hub_now = fields.pop("hub_now", NOW)
+        fake_hub.hub_now = hub_now
+        values = {"stop_unit": stop, "out": out, "err": io.StringIO(), "now": NOW}
+        values.update(fields)
+        mode = drivehub.HubMode(fake_hub, HOST)
+        table = mode.reconcile(store, **values)
+        return table, stop, out.getvalue()
+
+    def test_live_hub_lease_renews_when_the_local_clock_runs_fast(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        made = claimed(store, "app", 7)
+        fake_hub = FakeHub()
+        fake_hub.rows = [hub_row("app", 7, made.agent, epoch=made.epoch)]
+        table, stop, _ = self.reconcile(store, fake_hub, now=NOW + 500.0)
+        self.assertIn(("renew", "app", 7, made.agent), fake_hub.calls)
+        self.assertEqual([call for call in fake_hub.calls if call[0] == "propose"], [])
+        self.assertEqual(stop.calls, [])
+        found = store.claim_of("app", 7)
+        assert found is not None
+        self.assertEqual(found.epoch, made.epoch)
+        self.assertEqual(table[("app", 7)], made.epoch)
+
+    def test_lapsed_hub_lease_regrants_when_the_local_clock_runs_slow(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        made = claimed(store, "app", 7)
+        fake_hub = FakeHub()
+        fake_hub.rows = [hub_row("app", 7, made.agent, epoch=made.epoch, lease=NOW - 1.0)]
+        fake_hub.receipts[("app", 7)] = made.epoch + 1
+        table, stop, logged = self.reconcile(store, fake_hub, now=NOW - 500.0)
+        self.assertIn(("propose", "app", 7, made.agent), fake_hub.calls)
+        self.assertEqual(stop.calls, [])
+        found = store.claim_of("app", 7)
+        assert found is not None
+        self.assertEqual(found.epoch, made.epoch + 1)
+        self.assertIn("re-grant", logged)
+
+    def test_missing_hub_clock_falls_back_to_the_local_clock(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        made = claimed(store, "app", 7)
+        fake_hub = FakeHub()
+        fake_hub.rows = [hub_row("app", 7, made.agent, epoch=made.epoch)]
+        table, stop, _ = self.reconcile(store, fake_hub, hub_now=None)
+        self.assertIn(("renew", "app", 7, made.agent), fake_hub.calls)
+        self.assertEqual(stop.calls, [])
+        self.assertEqual(table[("app", 7)], made.epoch)
+
+
+class HubHeartbeatTest(unittest.TestCase):
+    """One beat renews every locally held managed claim, between passes.
+
+    The heartbeat carries one renewal entry per held claim, so a
+    lease never lapses while its agent runs even when passes run
+    minutes apart. A refusal naming a live other holder stops the
+    units and drops the local claim, exactly like the reconnect
+    fence; a refusal with an empty holder or naming this host is
+    kept for the pass, like the reconnect rule.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-hub-beat-")
+        self.addCleanup(self.tmp.cleanup)
+        self.db = os.path.join(self.tmp.name, "board.sqlite")
+
+    def beat(self, store, fake_hub, **fields):
+        stop = fields.pop("stop", FakeStop())
+        out = fields.pop("out", io.StringIO())
+        values = {"stop_unit": stop, "out": out, "err": io.StringIO(), "now": NOW}
+        values.update(fields)
+        mode = drivehub.HubMode(fake_hub, HOST)
+        hub_now = mode.heartbeat(store, **values)
+        return hub_now, stop, out.getvalue()
+
+    def test_beat_renews_every_held_managed_claim(self):
+        store = stored(self.db, [("app", 7, "open"), ("app", 8, "open")])
+        self.addCleanup(store.close)
+        first = claimed(store, "app", 7)
+        second = claimed(store, "app", 8)
+        fake_hub = FakeHub()
+        fake_hub.rows = [
+            hub_row("app", 7, first.agent, epoch=first.epoch),
+            hub_row("app", 8, second.agent, epoch=second.epoch),
+        ]
+        hub_now, stop, _ = self.beat(store, fake_hub)
+        self.assertEqual(hub_now, NOW)
+        beats = [call for call in fake_hub.calls if call[0] == "heartbeat"]
+        self.assertEqual(len(beats), 1)
+        self.assertEqual(sorted(beats[0][1]), [("app", 7), ("app", 8)])
+        self.assertEqual(stop.calls, [])
+        self.assertIsNotNone(store.claim_of("app", 7))
+        self.assertIsNotNone(store.claim_of("app", 8))
+
+    def test_beat_skips_unclaimed_and_foreign_rows(self):
+        store = stored(self.db, [("app", 7, "open"), ("app", 8, "open")])
+        self.addCleanup(store.close)
+        made = claimed(store, "app", 7)
+        store.claim("app", 8, "someone-else", "elsewhere", now=1000.0)
+        fake_hub = FakeHub()
+        fake_hub.rows = [hub_row("app", 7, made.agent, epoch=made.epoch)]
+        self.beat(store, fake_hub)
+        beats = [call for call in fake_hub.calls if call[0] == "heartbeat"]
+        self.assertEqual(len(beats), 1)
+        self.assertEqual(beats[0][1], [("app", 7)])
+
+    def test_beat_with_no_held_claims_posts_empty_renewals(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        fake_hub = FakeHub()
+        hub_now, stop, _ = self.beat(store, fake_hub)
+        self.assertEqual(hub_now, NOW)
+        beats = [call for call in fake_hub.calls if call[0] == "heartbeat"]
+        self.assertEqual(beats, [("heartbeat", [])])
+        self.assertEqual(stop.calls, [])
+
+    def test_refused_renewal_stops_and_drops_the_local_claim(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        made = claimed(store, "app", 7)
+        fake_hub = FakeHub()
+        fake_hub.rows = [hub_row("app", 7, made.agent, epoch=made.epoch)]
+        fake_hub.beat_refusals = {("app", 7)}
+        _, stop, logged = self.beat(store, fake_hub)
+        self.assertEqual(stop.calls, [("app", 7)])
+        self.assertIsNone(store.claim_of("app", 7))
+        self.assertIn("app#7", logged)
+
+    def test_beat_keeps_a_claim_the_hub_shows_no_row_for(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        made = claimed(store, "app", 7)
+        fake_hub = FakeHub()
+        fake_hub.rows = []
+        _, stop, logged = self.beat(store, fake_hub)
+        self.assertEqual(stop.calls, [])
+        found = store.claim_of("app", 7)
+        assert found is not None
+        self.assertEqual(found.epoch, made.epoch)
+        self.assertIn("no live holder", logged)
+
+    def test_beat_keeps_a_cleared_row_for_the_pass(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        made = claimed(store, "app", 7)
+        fake_hub = FakeHub()
+        row = hub_row("app", 7, made.agent, epoch=made.epoch)
+        row["agent"] = ""
+        row["host_id"] = ""
+        fake_hub.rows = [row]
+        _, stop, logged = self.beat(store, fake_hub)
+        self.assertEqual(stop.calls, [])
+        self.assertIsNotNone(store.claim_of("app", 7))
+        self.assertIn("no live holder", logged)
+
+    def test_beat_keeps_a_self_held_lapsed_lease_for_the_pass(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        made = claimed(store, "app", 7)
+        fake_hub = FakeHub()
+        fake_hub.rows = [hub_row("app", 7, made.agent, epoch=made.epoch, lease=NOW - 1.0)]
+        _, stop, logged = self.beat(store, fake_hub)
+        self.assertEqual(stop.calls, [])
+        found = store.claim_of("app", 7)
+        assert found is not None
+        self.assertEqual(found.epoch, made.epoch)
+        self.assertIn("this host", logged)
+
+    def test_beat_fences_a_claim_another_holder_took(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        claimed(store, "app", 7)
+        fake_hub = FakeHub()
+        fake_hub.rows = [hub_row("app", 7, "someone-else", host_id="host-2")]
+        _, stop, logged = self.beat(store, fake_hub)
+        self.assertEqual(stop.calls, [("app", 7)])
+        self.assertIsNone(store.claim_of("app", 7))
+        self.assertIn("app#7", logged)
+
+    def test_malformed_beat_reply_is_a_config_error(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        made = claimed(store, "app", 7)
+        fake_hub = FakeHub()
+        fake_hub.rows = [hub_row("app", 7, made.agent, epoch=made.epoch)]
+        mode = drivehub.HubMode(fake_hub, HOST)
+        with mock.patch.object(
+            fake_hub,
+            "heartbeat",
+            return_value={"membership_epoch": 0, "now": NOW},
+        ):
+            with self.assertRaises(drive.HubConfigError):
+                mode.heartbeat(
+                    store, stop_unit=FakeStop(), out=io.StringIO(), err=io.StringIO(), now=NOW
+                )
+
+    def test_refusal_after_a_concurrent_regrant_leaves_the_new_epoch_held(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        made = claimed(store, "app", 7)
+        fake_hub = FakeHub()
+        fake_hub.rows = [hub_row("app", 7, made.agent, epoch=made.epoch)]
+
+        def regrant_mid_beat(renewals):
+            store.claim("app", 7, made.agent, HOST, now=NOW, epoch=made.epoch + 1)
+            entry = dict(renewals[0])
+            return {"membership_epoch": 0, "now": NOW, "renewals": [{**entry, "ok": False}]}
+
+        mode = drivehub.HubMode(fake_hub, HOST)
+        stop = FakeStop()
+        with mock.patch.object(fake_hub, "heartbeat", side_effect=regrant_mid_beat):
+            out = io.StringIO()
+            mode.heartbeat(store, stop_unit=stop, out=out, err=io.StringIO(), now=NOW)
+        self.assertEqual(stop.calls, [])
+        self.assertIn("left held", out.getvalue())
+        found = store.claim_of("app", 7)
+        assert found is not None
+        self.assertEqual(found.epoch, made.epoch + 1)
+
+    def test_unanswered_entry_is_left_held(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        made = claimed(store, "app", 7)
+        fake_hub = FakeHub()
+        fake_hub.rows = [hub_row("app", 7, made.agent, epoch=made.epoch)]
+        with mock.patch.object(
+            fake_hub,
+            "heartbeat",
+            return_value={"membership_epoch": 0, "now": NOW, "renewals": []},
+        ):
+            hub_now, stop, logged = self.beat(store, fake_hub)
+        self.assertEqual(hub_now, NOW)
+        self.assertEqual(stop.calls, [])
+        found = store.claim_of("app", 7)
+        assert found is not None
+        self.assertEqual(found.epoch, made.epoch)
+        self.assertIn("left held", logged)
+
+    def test_unreadable_store_skips_the_beat(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        claimed(store, "app", 7)
+        fake_hub = FakeHub()
+        with mock.patch.object(store, "items", side_effect=board.StoreError("database is locked")):
+            hub_now, _, _ = self.beat(store, fake_hub)
+        self.assertIsNone(hub_now)
+        self.assertEqual(fake_hub.calls, [])
+
+    def test_unreachable_hub_marks_the_mode_down(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        claimed(store, "app", 7)
+        fake_hub = FakeHub()
+        fake_hub.unreachable = True
+        mode = drivehub.HubMode(fake_hub, HOST)
+        with self.assertRaises(drive.HubGone):
+            mode.heartbeat(
+                store, stop_unit=FakeStop(), out=io.StringIO(), err=io.StringIO(), now=NOW
+            )
+        self.assertTrue(mode.down)
+        beats = [call for call in fake_hub.calls if call[0] == "heartbeat"]
+        with self.assertRaises(drive.HubGone):
+            mode.heartbeat(
+                store, stop_unit=FakeStop(), out=io.StringIO(), err=io.StringIO(), now=NOW
+            )
+        self.assertEqual([call for call in fake_hub.calls if call[0] == "heartbeat"], beats)
+
+    def test_repeated_beats_keep_the_lease_live_between_passes(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        made = claimed(store, "app", 7)
+        fake_hub = FakeHub()
+        fake_hub.rows = [hub_row("app", 7, made.agent, epoch=made.epoch)]
+        mode = drivehub.HubMode(fake_hub, HOST)
+        stop = FakeStop()
+        for step in range(6):
+            fake_hub.hub_now = NOW + step * 30.0
+            hub_now = mode.heartbeat(
+                store, stop_unit=stop, out=io.StringIO(), err=io.StringIO(), now=NOW
+            )
+            self.assertEqual(hub_now, NOW + step * 30.0)
+        beats = [call for call in fake_hub.calls if call[0] == "heartbeat"]
+        self.assertEqual(len(beats), 6)
+        for beat in beats:
+            self.assertEqual(beat[1], [("app", 7)])
+        self.assertEqual(stop.calls, [])
+        found = store.claim_of("app", 7)
+        assert found is not None
+        self.assertEqual(found.epoch, made.epoch)
+        self.assertGreater(fake_hub.rows[0]["lease_expires"], fake_hub.hub_now)
+
+
 class HubStuckWiringTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="korapy-hub-stuck-")
@@ -1046,6 +1428,53 @@ class CmdDriveHubBuildTest(unittest.TestCase):
             [call for call in fake_tracker.calls if call[0] == "write"],
             [("write", "acme/app", 7, "agent", agent)],
         )
+
+    def test_claiming_pass_shares_one_transport_and_closes_it(self):
+        from korapy.github import transport as ghtransport
+
+        built = []
+        real = ghtransport.HttpTransport
+
+        def spy(*args, **kwargs):
+            inst = real(*args, **kwargs)
+            inst.close = mock.MagicMock(wraps=inst.close)
+            built.append(inst)
+            return inst
+
+        fake_tracker = FakeTracker(
+            [reading(repo="acme/app", number=7, author="operator", updated_at=1900.0)]
+        )
+        launcher = FakeLauncher()
+        entry = trackers.RepoTracker(
+            name="app",
+            tracker_repo="acme/app",
+            operators=["operator"],
+            variant="labels",
+            tracker=fake_tracker,
+        )
+        seen = {}
+
+        def recording_trackers(*args, **kwargs):
+            seen.update(kwargs)
+            return ({"acme/app": entry}, None)
+
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.object(ghtransport, "HttpTransport", side_effect=spy),
+            mock.patch.object(trackers, "production_trackers", side_effect=recording_trackers),
+            mock.patch.object(drive, "production_launcher", return_value=launcher),
+            mock.patch.object(drive, "production_stopper", return_value=FakeStop()),
+            mock.patch.object(drive.sys, "stdout", out),
+            mock.patch.object(drive.sys, "stderr", err),
+        ):
+            code = drivehub.cmd_drive(argparse.Namespace(plan=False, drive_verb=None))
+        self.assertEqual(code, 0)
+        # One transport for the whole pass: the entries and the pass
+        # forge share it, so one token subprocess and one keep-alive
+        # set cover every read, and the pass closes it at the end.
+        self.assertEqual(len(built), 1)
+        self.assertIs(seen.get("carried"), built[0])
+        built[0].close.assert_called_once_with()
 
     def test_non_plan_with_hub_url_but_no_host_id_is_a_usage_error(self):
         with open(os.path.join(self.config, "config.toml"), "w", encoding="utf-8") as handle:

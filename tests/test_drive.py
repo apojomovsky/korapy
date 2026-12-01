@@ -17,7 +17,17 @@ import tempfile
 import unittest
 from unittest import mock
 
-from korapy import admission, board, cli, drive, drivehub, launch, quota_ledger, settings
+from korapy import (
+    admission,
+    board,
+    cli,
+    drive,
+    drivehub,
+    drivestate,
+    launch,
+    quota_ledger,
+    settings,
+)
 from korapy import syncli
 from korapy import tracker
 from korapy import projects as projects_mod
@@ -517,13 +527,22 @@ class PullsLookupPassTest(unittest.TestCase):
         )
         fake = FakeTracker()
         out = io.StringIO()
+        real_load = drive.settings.load
+
+        def bad_host_budget(*args, **kwargs):
+            # Only the host load fails: the project loads succeed, so
+            # the pre-pass selects (no broken-settings skip) and the
+            # pass records the bad pulls budget and caps at the
+            # default. A global failure would skip the pre-pass first
+            # and leave nothing to cap.
+            root = kwargs.get("root", args[0] if args else None)
+            if root is None:
+                raise settings.SettingsError("bad pulls budget")
+            return real_load(*args, **kwargs)
+
         with (
             mock.patch.object(eligibility, "load_policy", return_value=policy),
-            mock.patch.object(
-                drive.settings,
-                "load",
-                side_effect=settings.SettingsError("bad pulls budget"),
-            ),
+            mock.patch.object(drive.settings, "load", side_effect=bad_host_budget),
         ):
             gated, problems, _, pulls_calls, pulls_limited, _, _ = drive._gate_all(
                 items,
@@ -939,16 +958,16 @@ class PlanTest(unittest.TestCase):
     def test_non_contention_flock_error_is_exit_four(self):
         store = stored(self.db, [("app", 7, "open")])
         self.addCleanup(store.close)
-        real = drive._flock
+        real = drivestate._flock
 
         def broken(_fd: int, _op: int) -> None:
             raise OSError(errno.ENOLCK, "No locks available")
 
-        drive._flock = broken
+        drivestate._flock = broken
         try:
             code, _, err = self.run_pass(store, plan=False)
         finally:
-            drive._flock = real
+            drivestate._flock = real
         self.assertEqual(code, 4)
         self.assertIn("korapy drive:", err)
         self.assertNotIn("already running", err)

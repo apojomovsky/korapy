@@ -35,11 +35,12 @@ touched by a read (section 6).
 ## 1. What the API serves, and what it does not
 
 The single source of truth is the `korapy snapshot --json` document
-(schema version 4 today): `schema_version`, `fleet_header` (host, now,
+(schema version 5 today): `schema_version`, `fleet_header` (host, now,
 `tz_offset_s` and `now_iso` carrying the machine's local offset,
 live/stale/finished counts), `agents` rows (id, project, repo, number,
-runtime, role, profile, model, state, the panel facts `derived`,
-`idle_s` and `doing`, started_at, last_seen, note),
+runtime, role, profile, model, title, state, the panel facts `derived`,
+`idle_s` and `doing`, started_at, last_seen, note: `title` is the
+ticket's board title, null when the ticket is unknown),
 `quota` (per
 provider state, windows, read_at, stale, mark, reader, error, plus the
 honest-panel facts `source`, `read_failed` and `error_trimmed`),
@@ -56,7 +57,11 @@ one record reader in `doctorrecord`; `unknown` when no run has been
 recorded, so the poll never runs a check or a GitHub call) and `plan` (the next starts with their named
 waits, identical waits collapsed with a count and the ticket list,
 and the next-pass countdown, `unknown` when the drive journal has no
-reading).
+reading) and `holds` (the paused/frozen loop with its reason and
+start, the open tickets wearing the hold label with null `by`,
+`since` and `reason` the store does not record, and the claim-held
+area locks: open-pull holders need a tracker read, so the pass-time
+lock stays wider than this list).
 `GET /v1/snapshot` returns that
 document unchanged, built by the same `snapshot.build` with the same
 injected views, so the CLI and the API can never disagree.
@@ -210,22 +215,32 @@ the message.
   guard's line (`tests/suiteguard.py` refuses every non-loopback
   address): loopback is the only address the suite can exercise, and
   production should need an explicit decision to go wider.
+- Host rule: on a loopback bind no token is required, so every
+  request, on the dashboard shell as well as the API, must carry a
+  loopback `Host` (`127.0.0.1`, `localhost` or `::1`, with any port);
+  anything else, including a missing or malformed `Host`, answers
+  `421` before routing or auth. A DNS rebinding page reaches the
+  loopback socket with the attacker's `Host`, so the rule stops it
+  before it can read a transcript. A remote bind keeps its token
+  rule below and skips this check; the hub enforces the same rule
+  on its own loopback binds.
 - Token: `<config_dir>/token`, resolved by one helper
   (`paths.api_token_path`, the same "one fact, one place" rule as
   every other path). The file holds one Bearer token. It is read at
   call time, compared in constant time, and never stored or logged;
   like every secret, it is never a setting (`settings.py`:
-  "Secrets are never settings"). On loopback with no token file, the
-  server serves openly: the loopback boundary is the auth, the same
-  posture as the state dir itself. On a non-loopback bind the token is
+  "Secrets are never settings"). On a loopback bind no token file is
+  needed: the Host rule above is the only gate, and it answers before
+  routing or auth. On a non-loopback bind the token is
   required and every request needs `Authorization: Bearer <token>`;
   without it the server answers `401` and logs only the fact of the
   rejection, never the presented value. A token file that exists but
   cannot be read is a configuration error instead (exit 4, section 4),
   on loopback too: failing closed keeps a broken credential from
-  reading as no credential. This matches the milestone 2
-  rule korapy already records: host plus Bearer token, never the
-  network layer, is the authentication.
+  reading as no credential.
+  This matches the milestone 2 rule korapy already records: host
+  plus Bearer token, never the network layer, is the
+  authentication.
 - Token file permissions: created `0600` when `korapy serve
   --new-token` mints one (the only write the verb ever does, to its
   own file); a token file readable beyond its owner warns on stderr
@@ -379,12 +394,17 @@ takes injected views):
   every per-row `item()` call in one listing received the same `now`
   (a fake store or clock records the values); journal pagination returns
   a continuous log across the live file boundary using canned archives.
-- Security: non-loopback bind without `--allow-remote` and a token
-  refuses before listening (exit 4, asserted on the parser/validator,
-  not by binding); with token required, a missing or wrong Bearer is
-  `401` and the presented value never appears in logs (asserted with
-  a capturing log handler); `--allow-origin` echoes only configured
-  origins, never `*`.
+- Security: a non-loopback bind without `--allow-remote` or without
+  a token file refuses before listening (exit 4, asserted on the
+  parser/validator, not by binding); with a token required, a missing
+  or wrong Bearer is `401` and the presented value never appears in
+  logs (asserted with a capturing log handler, and a token-required
+  bind skips the Host check); a foreign, missing or malformed `Host`
+  on a loopback bind is `421` before routing or auth, on the
+  dashboard shell as well as the API (asserted with raw loopback
+  sockets carrying a rebinding `Host`, on GET and OPTIONS, for
+  `/v1/peek` and `/v1/snapshot`); `--allow-origin` echoes only
+  configured origins, never `*`.
 - Stream: an SSE response parses as `text/event-stream`, carries ids,
   and resumes from `Last-Event-ID` with no gaps against a canned
   journal; heartbeats arrive within the idle timeout; past

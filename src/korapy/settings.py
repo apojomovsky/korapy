@@ -87,8 +87,10 @@ PROVIDERS = (
     "korapy.detect",
     "korapy.disk",
     "korapy.drive",
+    "korapy.drivestate",
     "korapy.freeze",
     "korapy.github.retry",
+    "korapy.github.transport",
     "korapy.hold",
     "korapy.hub",
     "korapy.launch",
@@ -114,7 +116,12 @@ def _load_providers():
 register("git.branch", str, "{type}/{issue}-{slug}", "branch name template")
 register("git.worktrees", str, ".worktrees/", "worktree root, relative to the clone")
 register("git.commits.conventional", bool, True, "enforce Conventional Commits")
-register("board.ready", str, "ready", "label that makes an issue eligible")
+register(
+    "board.ready",
+    str,
+    "",
+    "issue label dispatch requires when non-empty (empty means every issue is eligible)",
+)
 register("agents.cap", int, 1, "this project's ceiling of live agents on the host")
 
 

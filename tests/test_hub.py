@@ -235,7 +235,11 @@ class ServerCase(unittest.TestCase):
         self.token_b = hub.add_host(store, "host-2")
         store.close()
         self.clock = [1000.0]
-        self.server = hub.make_server("127.0.0.1", 0, self.db, clock=lambda: self.clock[0])
+        # An explicit lease keeps these route tests on mechanics: the
+        # shipped default is asserted once in `HubSettingsTest`.
+        self.server = hub.make_server(
+            "127.0.0.1", 0, self.db, clock=lambda: self.clock[0], lease_ttl_s=90
+        )
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
         self.addCleanup(self.shutdown)
@@ -283,6 +287,66 @@ class ServerCase(unittest.TestCase):
         except ValueError:
             body = None
         return response.status, body
+
+    def raw_host_call(self, method, target, host="127.0.0.1", omit_host=False):
+        sock = socket.create_connection(("127.0.0.1", self.port), timeout=10)
+        try:
+            lines = [f"{method} {target} HTTP/1.0", "Connection: close"]
+            if not omit_host:
+                lines.append(f"Host: {host}")
+            sock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("ascii"))
+            data = b""
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+            head, _, body = data.partition(b"\r\n\r\n")
+            status = int(head.decode("latin-1").split(" ", 2)[1])
+            try:
+                payload = json.loads(body.decode("utf-8")) if body else None
+            except ValueError:
+                payload = None
+            return status, payload
+        finally:
+            sock.close()
+
+
+class LoopbackHostTest(ServerCase):
+    """The loopback Host rule on the hub: 421 for a foreign or missing Host.
+
+    A loopback hub bind answers 421 before routing or auth to any
+    request whose Host is not `127.0.0.1`, `localhost`, or `::1`,
+    while each of the three loopback spellings still serves.
+    """
+
+    def test_foreign_host_is_421_on_the_open_version(self):
+        status, payload = self.raw_host_call("GET", "/v1/version", host="attacker.example:8000")
+        self.assertEqual(status, 421)
+        self.assertEqual(payload, {"error": "misdirected"})
+
+    def test_foreign_host_is_421_before_auth(self):
+        status, payload = self.raw_host_call("GET", "/v1/hosts", host="attacker.example:8000")
+        self.assertEqual(status, 421)
+        self.assertEqual(payload, {"error": "misdirected"})
+
+    def test_missing_host_is_421(self):
+        for method in ("GET", "POST"):
+            with self.subTest(method=method):
+                status, payload = self.raw_host_call(method, "/v1/version", omit_host=True)
+                self.assertEqual(status, 421)
+                self.assertEqual(payload, {"error": "misdirected"})
+
+    def test_each_loopback_spelling_still_serves(self):
+        for host in (
+            f"127.0.0.1:{self.port}",
+            f"localhost:{self.port}",
+            f"[::1]:{self.port}",
+        ):
+            with self.subTest(host=host):
+                status, payload = self.raw_host_call("GET", "/v1/version", host=host)
+                self.assertEqual(status, 200)
+                self.assertEqual(payload["api"], hub.HUB_API)
 
 
 class ClaimRouteTest(ServerCase):
@@ -502,12 +566,14 @@ class HubPathsTest(unittest.TestCase):
 
 
 class HubSettingsTest(unittest.TestCase):
-    def test_defaults_follow_the_decided_heartbeat_and_lease(self):
+    def test_defaults_cover_three_passes_without_a_heartbeat(self):
+        # Passes run 368 to 410 s wall (AR-7): one grant must outlast
+        # three of them where no heartbeat renews it yet.
         resolved = settings.resolve(project={}, env={})
         self.assertEqual(resolved["hub.url"], "")
         self.assertEqual(resolved["hub.heartbeat_s"], 30)
-        self.assertEqual(resolved["hub.lease_ttl_s"], 90)
-        self.assertEqual(resolved["hub.lease_ttl_s"], 3 * resolved["hub.heartbeat_s"])
+        self.assertEqual(resolved["hub.lease_ttl_s"], hub.DEFAULT_LEASE_TTL_S)
+        self.assertGreaterEqual(resolved["hub.lease_ttl_s"], 3 * 410)
 
     def test_env_overrides_and_provider_is_listed(self):
         resolved = settings.resolve(project={}, env={"KORAPY_HUB_URL": "http://host-1:8080"})
@@ -724,6 +790,213 @@ class ServeCommandTest(unittest.TestCase):
                                     self.assertEqual(args.func(args), 4)
                                 self.assertIn("hub.stale_after_s", err.getvalue())
                 made.assert_not_called()
+
+
+class HeartbeatCommandTest(unittest.TestCase):
+    """`korapy hub heartbeat [--once]`: renew held claims every beat."""
+
+    def parse(self, *argv):
+        from korapy import cli
+
+        return cli.build_parser().parse_args(["hub", "heartbeat", *argv])
+
+    def hub_settings(self, **over):
+        values = {
+            "hub.url": "http://host-1:8000",
+            "hub.host_id": "host-1",
+            "hub.heartbeat_s": 30,
+        }
+        values.update(over)
+        return values
+
+    def run_verb(self, args, fake_hub, store):
+        from unittest import mock
+
+        from korapy import board as board_module
+        from korapy import drive as drive_module
+        from korapy import drivehub as drivehub_module
+        from korapy import projects as projects_module
+        from korapy import settings
+
+        mode = drivehub_module.HubMode(fake_hub, "host-1")
+        stops = []
+
+        def fake_stopper(registered, *, mapping=None):
+            def stop_unit(repo, number):
+                stops.append((repo, number))
+                return [f"stopped-{repo}-{number}"]
+
+            return stop_unit
+
+        with mock.patch.object(settings, "load", return_value=self.hub_settings()):
+            with mock.patch.object(board_module, "open_store", return_value=store):
+                with mock.patch.object(drivehub_module, "hub_mode_for", return_value=mode):
+                    with mock.patch.object(projects_module, "load_all", return_value=[]):
+                        with mock.patch.object(
+                            drive_module, "production_repo_maps", return_value={}
+                        ):
+                            with mock.patch.object(
+                                drive_module,
+                                "production_stopper",
+                                side_effect=fake_stopper,
+                            ):
+                                return args.func(args), stops
+
+    def test_once_beats_held_claims_and_exits_zero(self):
+        import os
+        import tempfile
+
+        from tests.test_drive import stored
+        from tests.test_drive_hub import FakeHub, hub_row
+        from tests.test_drive_stuck import claimed
+
+        with tempfile.TemporaryDirectory(prefix="korapy-hub-beat-") as tmp:
+            store = stored(os.path.join(tmp, "board.sqlite"), [("app", 7, "open")])
+            self.addCleanup(store.close)
+            made = claimed(store, "app", 7)
+            fake_hub = FakeHub()
+            fake_hub.rows = [hub_row("app", 7, made.agent, epoch=made.epoch)]
+            code, stops = self.run_verb(self.parse("--once"), fake_hub, store)
+            self.assertEqual(code, 0)
+            beats = [call for call in fake_hub.calls if call[0] == "heartbeat"]
+            self.assertEqual(beats, [("heartbeat", [("app", 7)])])
+            self.assertEqual(stops, [])
+
+    def test_missing_url_or_host_id_is_a_usage_error(self):
+        from unittest import mock
+
+        from korapy import board as board_module
+        from korapy import settings
+
+        for key in ("hub.url", "hub.host_id"):
+            with self.subTest(key=key):
+                values = self.hub_settings(**{key: ""})
+                with mock.patch.object(settings, "load", return_value=values):
+                    with mock.patch.object(board_module, "open_store") as opened:
+                        args = self.parse("--once")
+                        self.assertEqual(args.func(args), 4)
+                opened.assert_not_called()
+
+    def test_nonpositive_heartbeat_s_is_a_usage_error(self):
+        import io
+        from contextlib import redirect_stderr
+        from unittest import mock
+
+        from korapy import board as board_module
+        from korapy import settings
+
+        for beat_s in (0, -5, True):
+            with self.subTest(beat_s=beat_s):
+                values = self.hub_settings(**{"hub.heartbeat_s": beat_s})
+                with mock.patch.object(settings, "load", return_value=values):
+                    with mock.patch.object(board_module, "open_store") as opened:
+                        args = self.parse("--once")
+                        err = io.StringIO()
+                        with redirect_stderr(err):
+                            self.assertEqual(args.func(args), 4)
+                        self.assertIn("hub.heartbeat_s", err.getvalue())
+                opened.assert_not_called()
+
+    def test_unreachable_hub_exits_three(self):
+        import os
+        import tempfile
+
+        from tests.test_drive import stored
+        from tests.test_drive_hub import FakeHub
+        from tests.test_drive_stuck import claimed
+
+        with tempfile.TemporaryDirectory(prefix="korapy-hub-beat-") as tmp:
+            store = stored(os.path.join(tmp, "board.sqlite"), [("app", 7, "open")])
+            self.addCleanup(store.close)
+            claimed(store, "app", 7)
+            fake_hub = FakeHub()
+            fake_hub.unreachable = True
+            code, _ = self.run_verb(self.parse("--once"), fake_hub, store)
+            self.assertEqual(code, 3)
+
+    def test_malformed_beat_reply_exits_four(self):
+        import os
+        import tempfile
+        from unittest import mock
+
+        from tests.test_drive import stored
+        from tests.test_drive_hub import FakeHub, hub_row
+        from tests.test_drive_stuck import claimed
+
+        with tempfile.TemporaryDirectory(prefix="korapy-hub-beat-") as tmp:
+            store = stored(os.path.join(tmp, "board.sqlite"), [("app", 7, "open")])
+            self.addCleanup(store.close)
+            made = claimed(store, "app", 7)
+            fake_hub = FakeHub()
+            fake_hub.rows = [hub_row("app", 7, made.agent, epoch=made.epoch)]
+            with mock.patch.object(
+                fake_hub,
+                "heartbeat",
+                return_value={"membership_epoch": 0, "now": 2000.0},
+            ):
+                code, _ = self.run_verb(self.parse("--once"), fake_hub, store)
+            self.assertEqual(code, 4)
+
+    def test_loop_stops_at_once_on_a_config_error(self):
+        import os
+        import tempfile
+        from unittest import mock
+
+        from korapy import hubcli
+        from tests.test_drive import stored
+        from tests.test_drive_hub import FakeHub
+
+        with tempfile.TemporaryDirectory(prefix="korapy-hub-beat-") as tmp:
+            store = stored(os.path.join(tmp, "board.sqlite"), [("app", 7, "open")])
+            self.addCleanup(store.close)
+            fake_hub = FakeHub()
+            with mock.patch.object(hubcli, "_beat_once", return_value=4) as beat:
+                with mock.patch.object(hubcli.time, "sleep") as slept:
+                    code, _ = self.run_verb(self.parse(), fake_hub, store)
+            self.assertEqual(code, 4)
+            self.assertEqual(beat.call_count, 1)
+            slept.assert_not_called()
+
+    def test_keyboard_interrupt_during_the_beat_exits_zero(self):
+        import os
+        import tempfile
+        from unittest import mock
+
+        from korapy import hubcli
+        from tests.test_drive import stored
+        from tests.test_drive_hub import FakeHub
+
+        with tempfile.TemporaryDirectory(prefix="korapy-hub-beat-") as tmp:
+            store = stored(os.path.join(tmp, "board.sqlite"), [("app", 7, "open")])
+            self.addCleanup(store.close)
+            fake_hub = FakeHub()
+            with mock.patch.object(hubcli, "_beat_once", side_effect=KeyboardInterrupt):
+                code, _ = self.run_verb(self.parse(), fake_hub, store)
+            self.assertEqual(code, 0)
+
+    def test_loop_sleeps_every_heartbeat_s(self):
+        import os
+        import tempfile
+        from unittest import mock
+
+        from korapy import hubcli
+        from tests.test_drive import stored
+        from tests.test_drive_hub import FakeHub
+
+        with tempfile.TemporaryDirectory(prefix="korapy-hub-beat-") as tmp:
+            store = stored(os.path.join(tmp, "board.sqlite"), [("app", 7, "open")])
+            self.addCleanup(store.close)
+            fake_hub = FakeHub()
+            sleeps = []
+
+            def sleep_once(seconds):
+                sleeps.append(seconds)
+                raise KeyboardInterrupt
+
+            with mock.patch.object(hubcli.time, "sleep", side_effect=sleep_once):
+                code, _ = self.run_verb(self.parse(), fake_hub, store)
+            self.assertEqual(code, 0)
+            self.assertEqual(sleeps, [30])
 
 
 class RenewTest(StoreCase):
@@ -1070,6 +1343,13 @@ class ClaimsRouteTest(ServerCase):
         self.assertEqual(payload["schema_version"], hub.SCHEMA_VERSION)
         self.assertEqual(len(payload["claims"]), 1)
 
+    def test_claims_reply_carries_the_hub_clock(self):
+        self.propose()
+        status, payload = self.call("GET", "/v1/claims", token=self.token_a)
+        self.assertEqual(status, 200)
+        self.assertIsInstance(payload["now"], (int, float))
+        self.assertNotIsInstance(payload["now"], bool)
+
     def test_missing_or_wrong_token_is_401_without_a_leak(self):
         self.propose()
         for bad in ("unset", "", "wrong-token"):
@@ -1141,6 +1421,68 @@ class HubClientTest(ServerCase):
             (rows[0]["repo"], rows[0]["number"], rows[0]["agent"], rows[0]["epoch"]),
             ("app", 7, "drive-aaa", 1),
         )
+
+    def test_claims_with_now_returns_rows_and_the_hub_clock(self):
+        client = self.make_client()
+        client.propose("app", 7, "drive-aaa")
+        rows, hub_now = client.claims_with_now()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["repo"], "app")
+        self.assertIsInstance(hub_now, (int, float))
+        self.assertNotIsInstance(hub_now, bool)
+
+    def test_claims_with_now_without_a_hub_clock_means_an_older_hub(self):
+        from unittest import mock
+
+        client = self.make_client()
+        with mock.patch.object(
+            client,
+            "_request",
+            return_value=(
+                200,
+                json.dumps(
+                    {
+                        "api": hub.HUB_API,
+                        "schema_version": hub.SCHEMA_VERSION,
+                        "claims": [],
+                    }
+                ).encode("utf-8"),
+            ),
+        ):
+            rows, hub_now = client.claims_with_now()
+        self.assertEqual(rows, [])
+        self.assertIsNone(hub_now)
+
+    def test_heartbeat_renews_through_the_client(self):
+        client = self.make_client()
+        receipt = client.propose("app", 7, "drive-aaa")
+        entry = hub.renewal_entry("app", 7, "drive-aaa", receipt.epoch)
+        reply = client.heartbeat([entry])
+        self.assertEqual(reply["renewals"][0]["ok"], True)
+        self.assertIsInstance(reply["now"], (int, float))
+
+    def test_as_hub_now_reads_numbers_and_absent_clocks(self):
+        self.assertEqual(hub.as_hub_now(2000.0), 2000.0)
+        self.assertEqual(hub.as_hub_now(2000), 2000.0)
+        self.assertIsNone(hub.as_hub_now(None))
+        self.assertIsNone(hub.as_hub_now(True))
+        self.assertIsNone(hub.as_hub_now("2000.0"))
+
+    def test_heartbeat_without_a_renewals_list_is_a_hub_error(self):
+        from unittest import mock
+
+        client = self.make_client()
+        body = {
+            "api": hub.HUB_API,
+            "schema_version": hub.SCHEMA_VERSION,
+            "membership_epoch": 0,
+            "now": 2000.0,
+        }
+        with mock.patch.object(
+            client, "_request", return_value=(200, json.dumps(body).encode("utf-8"))
+        ):
+            with self.assertRaises(hub.HubError):
+                client.heartbeat([])
 
     def test_an_unreachable_hub_is_hub_unreachable(self):
         probe = socket.socket()

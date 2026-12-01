@@ -28,7 +28,8 @@ loop deletes (section 7: the loop deletes nothing).
 ## 1. Process model: a timer running a one-shot pass
 
 Decision: no daemon. `korapy drive` runs one pass and exits. A
-`systemd --user` timer wakes it every `drive.period`
+`systemd --user` timer starts it once the `drive.period` gap after the
+previous pass ends
 (default in [`configuration.md`](configuration.md)). The timer unit
 ships with korapy and is enabled by the operator; installing or
 enabling host units needs a maintainer's go-ahead per AGENTS.md, so
@@ -121,7 +122,10 @@ project.
 The function is pure by contract: no tracker, forge, `gh`, network,
 clock or settings access inside. Korapy supplies everything as
 arguments, including `now`. That keeps project policy testable with
-plain rows and keeps every side effect behind korapy's seams.
+plain rows and keeps every side effect behind korapy's seams. A policy
+that declares a `ready` keyword additionally receives the project's
+resolved `board.ready` label; one that does not keeps the
+`(rows, *, now)` contract and never sees it.
 
 Keep requesting the in-flight tickets the project still wants,
 claimed or not. The stuck sweep restarts only tickets some project
@@ -154,7 +158,7 @@ pass exits 4. `korapy doctor` reports the import failures in its
 `drive-projects` row.
 
 Ready-made policy: most projects need no policy code. The
-`korapy.policies` module ships `basic(rows, *, now)`, which a
+`korapy.policies` module ships `basic(rows, *, now, ready="")`, which a
 registration names as `eligibility = "korapy.policies:basic"`. It
 returns one `start` request per ticket that is open, not external,
 unheld (no `hold`, `needs-decision`, `needs-hardware`, or
@@ -165,7 +169,10 @@ start (by merge time, falling back to the last-update time when the
 listing carries no merge time), claimed or not: in-flight rows stay
 requested so the loop never withdraws them by omission, while a
 ticket whose work landed during its claim stays withdrawn so no new
-round starts on landed work. An open linked pull never withdraws a
+round starts on landed work. When `ready` is non-empty (the drive
+passes the project's resolved `board.ready`), only rows carrying that
+label select, so a project that opts into `board.ready` dispatches
+only labelled tickets; an empty `ready` selects as before. An open linked pull never withdraws a
 row here: the gate already refuses the fresh start while the pull is
 open, routes a finished worker's claim to a reviewer takeover, and
 grades an approving record as merge-ready, so selecting keeps the row
@@ -259,7 +266,9 @@ The `drive.pulls_max_calls` setting (default in [`configuration.md`](configurati
 per pass: repositories past the cap leave their tickets unreadable, and
 the gate refuses those starts, failing closed like an unreadable
 listing. `--plan` builds rows with `pulls` empty: it never contacts the
-tracker. Which findings reopen work is the gate's call too: it grades
+tracker, and reads the board's recorded Status verdict instead, so a
+card the sync shows in review at last sync still refuses a fresh start
+with no new GitHub calls. Which findings reopen work is the gate's call too: it grades
 the ticket's latest review record against the fix-round threshold, so a
 policy only decides to ask, never whether the asking succeeds
 (section 5).
@@ -387,8 +396,9 @@ Per-candidate gate order, cheapest first:
    A `fix`, `resume`, or takeover `review` on a claimed row reads the same row pulls:
    unreadable pulls refuse it with the cause named, and a hold label
    on a linked pull hold-skips it. `--plan` builds rows with no pulls
-   and skips this check: it never
-   contacts the tracker. The summary line counts the listing calls
+   and reads the board's recorded Status verdict instead: a card the
+   sync shows in review at last sync still refuses the fresh start,
+   with no new GitHub calls. The summary line counts the listing calls
    (`pulls calls`), so a regression is visible at once.
 4. Area lock: one lane per label path. A project opts in with the
    `drive.area_prefix` setting (default in [`configuration.md`](configuration.md)).
@@ -919,7 +929,7 @@ the modules named.
     through the single settings resolver.
 11. Timer unit, doctor checks and docs. Criteria: user timer installed
     and enabled by an explicit operator step; the installed unit
-    carries the `drive.period` cadence (default in [`configuration.md`](configuration.md))
+    carries the `drive.period` gap (default in [`configuration.md`](configuration.md))
     resolved through the single settings resolver; doctor reports missing
     timer, bad registration entries and unreadable policy modules;
     README commands row added if a verb ships.

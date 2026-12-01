@@ -38,21 +38,27 @@ from dataclasses import dataclass
 from typing import Any
 
 from korapy import paths, settings
-from korapy.netbind import server_family
+from korapy.netbind import is_loopback, is_loopback_host, server_family
 
 #: API major served at `/v1/*`. Hosts compare it on every call; a
 #: breaking change is a new path major with a cutover.
 HUB_API = 1
+#: The generic 421 body for a non-loopback Host header on a loopback
+#: bind. Kept equal to ``serve.MISDIRECTED`` on purpose: both servers
+#: answer a rebinding Host the same way.
+MISDIRECTED = "misdirected"
 #: Schema version stamped as ``PRAGMA user_version``. A database with
 #: a newer or unknown version fails closed instead of migrating.
 #: Version 2 adds the snapshots and projects tables for the merged
 #: dashboard; a version 1 store migrates forward, nothing older exists.
 SCHEMA_VERSION = 2
 
-#: Heartbeat every 30 seconds, lease three heartbeats: the decided D1
-#: defaults from docs/08-hub-multihost.md section 12.
+#: Heartbeat every 30 seconds. The lease defaults to about three
+#: measured pass lengths (passes run 368 to 410 s wall, AR-7), so one
+#: grant outlasts three passes even where no heartbeat runs yet; the
+#: heartbeat renews well before it lapses where one does.
 DEFAULT_HEARTBEAT_S = 30
-DEFAULT_LEASE_TTL_S = 90
+DEFAULT_LEASE_TTL_S = 1260
 #: A host with no contact inside three heartbeats reads stale.
 DEFAULT_STALE_AFTER_S = 3 * DEFAULT_HEARTBEAT_S
 
@@ -1029,6 +1035,20 @@ def read_snapshot(
     return {"project": project, "now": now, "hosts": hosts}
 
 
+def as_hub_now(value: Any) -> float | None:
+    """The hub clock from a reply, or None when the hub sends none.
+
+    One reader for every hub-clock field (`claims` and heartbeat
+    replies both carry it under `now`), so the readers cannot
+    diverge: a boolean or a non-number reads as absent (an older
+    hub), and the caller falls back to the local clock. Anything
+    numeric reads as a float.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
+
+
 def renewal_entry(repo: str, number: int, agent: str, epoch: int) -> dict[str, Any]:
     """One entry of the heartbeat ``renewals`` list.
 
@@ -1098,6 +1118,7 @@ class HubServer(http.server.ThreadingHTTPServer):
         lease_ttl_s: int = DEFAULT_LEASE_TTL_S,
         stale_after_s: int = DEFAULT_STALE_AFTER_S,
     ):
+        self.bind = address[0]
         self.db_path = db_path
         self.clock = clock or time.time
         self.lease_ttl_s = lease_ttl_s
@@ -1191,6 +1212,25 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             return None
         return verify_token(conn, presented[len("Bearer ") :])
 
+    def _denied_host(self) -> bool:
+        """Whether the Host header fails the loopback rule: 421 when it does.
+
+        Runs before routing and auth, but only on a loopback bind: a
+        rebinding page reaches the loopback socket with the attacker's
+        Host, and must never reach a claim or snapshot route. Binds
+        beyond loopback keep their token rule unchanged and skip this
+        check. The presented Host is routing data, never a secret, so
+        it is safe to log; the wire still carries only the fixed body.
+        """
+        if not is_loopback(_server(self).bind):
+            return False
+        presented = self.headers.get("Host")
+        if is_loopback_host(presented):
+            return False
+        log.warning("hub: rejected request for foreign host %r", presented)
+        self._send(421, {"error": MISDIRECTED})
+        return True
+
     def _reject(self, text: str) -> None:
         log.warning("hub: rejected request from %s: %s", self.client_address[0], text)
         self._send(401, {"error": text})
@@ -1211,6 +1251,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 {
                     "api": HUB_API,
                     "schema_version": SCHEMA_VERSION,
+                    "now": server.clock(),
                     "claims": list_claims(conn),
                 },
             )
@@ -1255,6 +1296,8 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             self.close_connection = True
 
     def do_GET(self) -> None:
+        if self._denied_host():
+            return
         if self._refuse_old_major():
             return
         self._close_on_unread_body()
@@ -1573,11 +1616,14 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 "api": HUB_API,
                 "schema_version": SCHEMA_VERSION,
                 "membership_epoch": epoch,
+                "now": server.clock(),
                 "renewals": answers,
             },
         )
 
     def do_POST(self) -> None:
+        if self._denied_host():
+            return
         if self._refuse_old_major():
             return
         path = urllib.parse.urlsplit(self.path).path
@@ -1619,30 +1665,40 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             conn.close()
 
     def do_PUT(self) -> None:
+        if self._denied_host():
+            return
         if self._refuse_old_major():
             return
         self._close_on_unread_body()
         self._send(405, {"error": "hub v1 takes GET and POST only"})
 
     def do_DELETE(self) -> None:
+        if self._denied_host():
+            return
         if self._refuse_old_major():
             return
         self._close_on_unread_body()
         self._send(405, {"error": "hub v1 takes GET and POST only"})
 
     def do_PATCH(self) -> None:
+        if self._denied_host():
+            return
         if self._refuse_old_major():
             return
         self._close_on_unread_body()
         self._send(405, {"error": "hub v1 takes GET and POST only"})
 
     def do_HEAD(self) -> None:
+        if self._denied_host():
+            return
         if self._refuse_old_major():
             return
         self._close_on_unread_body()
         self._send(405, {"error": "hub v1 takes GET and POST only"})
 
     def do_OPTIONS(self) -> None:
+        if self._denied_host():
+            return
         if self._refuse_old_major():
             return
         self._close_on_unread_body()
@@ -1802,8 +1858,15 @@ class HubClient:
             raise HubError(f"hub release for {repo}#{number} kept no epoch")
         return kept
 
-    def claims(self) -> list[dict[str, Any]]:
-        """Every hub claim row, for the reconnect compare. Raises ``HubUnreachable``."""
+    def claims_with_now(self) -> tuple[list[dict[str, Any]], float | None]:
+        """Every hub claim row plus the hub clock, for the reconnect compare.
+
+        The verdict compares ``lease_expires`` (hub clock) against this
+        ``now``, never the local clock, so a skewed local clock changes
+        nothing. An older hub answers no ``now``: that reads as None
+        and the caller falls back to the local clock. Raises
+        ``HubUnreachable`` when the hub is down, like ``claims``.
+        """
         status, payload = self._request("GET", "/v1/claims", None)
         decoded = self._checked("the claims list", "", 0, status, payload)
         rows = decoded.get("claims")
@@ -1825,7 +1888,32 @@ class HubClient:
             ):
                 raise HubError(f"hub at {self.url} answered a malformed claim row")
             found.append(row)
-        return found
+        return found, as_hub_now(decoded.get("now"))
+
+    def claims(self) -> list[dict[str, Any]]:
+        """Every hub claim row, for the reconnect compare. Raises ``HubUnreachable``."""
+        rows, _ = self.claims_with_now()
+        return rows
+
+    def heartbeat(self, renewals: list[dict[str, Any]]) -> dict[str, Any]:
+        """One beat: renew every held claim beside an optional snapshot.
+
+        Posts ``renewals`` (one ``renewal_entry`` per held claim) and
+        returns the decoded hub reply: the membership epoch, the hub
+        clock under ``now``, and one granted-or-refused answer per
+        entry. A refused entry never raises here: the caller fences
+        only a refusal naming a live other holder and keeps the rest
+        for the pass, exactly like the reconnect rule. A 500 or a
+        dropped connection is ``HubUnreachable`` (exit 3, retry
+        later), like every other ``HubClient`` call.
+        """
+        status, payload = self._request(
+            "POST", HEARTBEAT_PATH, {"host_id": self.host_id, "renewals": list(renewals)}
+        )
+        decoded = self._checked("the heartbeat", "", 0, status, payload)
+        if not isinstance(decoded.get("renewals"), list):
+            raise HubError(f"hub at {self.url} answered the heartbeat without renewals")
+        return decoded
 
 
 def make_server(

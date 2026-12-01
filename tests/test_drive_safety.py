@@ -15,7 +15,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from korapy import admission, drive, snapshot
+from korapy import admission, drive, drivestate, snapshot
 from korapy import projects as projects_mod
 from tests.test_drive import policy_source, stored
 from tests.test_drive_claims import FakeLauncher, drive_pass
@@ -134,6 +134,24 @@ class JournalTest(unittest.TestCase):
         self.assertEqual(end["started"], 1)
         self.assertEqual(end["released"], 0)
         self.assertEqual(end["gave_up"], 0)
+
+    def test_pass_end_carries_wall_clock_at_and_duration(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        ticks = [3000.0, 3410.5]
+        clock = lambda: ticks.pop(0) if len(ticks) > 1 else ticks[0]
+        code, _, _ = self.passing(
+            store, found=[("blue", [("app", 7, "start")])], now=NOW, clock=clock
+        )
+        self.assertEqual(code, 0)
+        entries = journal_lines(self.paths["journal_path"])
+        start = entries[0]
+        end = entries[-1]
+        self.assertEqual(start["event"], "pass_start")
+        self.assertEqual(start["at"], NOW)
+        self.assertEqual(end["event"], "pass_end")
+        self.assertEqual(end["at"], 3410.5)
+        self.assertEqual(end["duration_s"], 410.5)
 
     def test_no_launcher_journals_no_start_rows(self):
         store = stored(self.db, [("app", 7, "open")])
@@ -579,7 +597,7 @@ class CheckLockTest(unittest.TestCase):
             raise RuntimeError("flock exploded")
 
         with (
-            mock.patch.object(drive, "_flock", side_effect=broken),
+            mock.patch.object(drivestate, "_flock", side_effect=broken),
             mock.patch("os.close", side_effect=real_close, autospec=True) as closed,
         ):
             with self.assertRaises(RuntimeError):
@@ -593,7 +611,7 @@ class CheckLockTest(unittest.TestCase):
             raise OSError(errno.EINTR, "interrupted")
 
         with (
-            mock.patch.object(drive, "_flock", side_effect=broken),
+            mock.patch.object(drivestate, "_flock", side_effect=broken),
             mock.patch("os.close", side_effect=real_close, autospec=True) as closed,
         ):
             with self.assertRaises(OSError):

@@ -607,14 +607,17 @@ def summarize(path=None, *, since=None):
     so a half-written tail never breaks the summary. Returns a plain dict
     with `calls`, `throttled`, `since`, `by_minute` [{minute, caller,
     calls}] sorted by minute then caller, `by_caller` {caller: calls},
-    and `by_shape` {shape: calls} over GraphQL records only (pre-token
-    GraphQL lines count as `unknown`).
+    `by_shape` {shape: calls} over records carrying a shape (pre-token
+    GraphQL lines count as `unknown`), and `by_caller_shape`
+    {caller: {shape: calls}} splitting those shapes per caller, so the
+    drive's own calls read separately from agent calls.
     """
     if path is None:
         path = log_path()
     per_minute = {}
     per_caller = {}
     per_shape = {}
+    per_caller_shape = {}
     calls = 0
     throttled = 0
     try:
@@ -643,6 +646,8 @@ def summarize(path=None, *, since=None):
             shape = "unknown" if _is_graphql(words) else None
         if shape is not None:
             per_shape[shape] = per_shape.get(shape, 0) + 1
+            caller_shapes = per_caller_shape.setdefault(caller, {})
+            caller_shapes[shape] = caller_shapes.get(shape, 0) + 1
     rows = [
         {"minute": minute, "caller": caller, "calls": count}
         for (minute, caller), count in sorted(per_minute.items())
@@ -654,6 +659,10 @@ def summarize(path=None, *, since=None):
         "by_minute": rows,
         "by_caller": dict(sorted(per_caller.items())),
         "by_shape": dict(sorted(per_shape.items())),
+        "by_caller_shape": {
+            caller: dict(sorted(shapes.items()))
+            for caller, shapes in sorted(per_caller_shape.items())
+        },
     }
 
 
@@ -667,15 +676,33 @@ def _shape_lines(summary):
     ]
 
 
+def _caller_shape_lines(summary):
+    """`caller <name> shape <token> <count>` lines, callers sorted.
+
+    The per-caller split of the shape counts, so the drive's own calls
+    (caller `drive`) read separately from agent calls. Shapes within a
+    caller order like the global lines: count-descending, then by token.
+    """
+    lines = []
+    for caller in sorted(summary.get("by_caller_shape", {})):
+        shapes = summary["by_caller_shape"][caller]
+        for shape, count in sorted(shapes.items(), key=lambda item: (-item[1], item[0])):
+            lines.append("caller %s shape %s %d" % (caller, shape, count))
+    return lines
+
+
 def render_by_shape(summary):
-    """`gh-calls --by-shape` output: per-shape counts only.
+    """`gh-calls --by-shape` output: per-shape counts, then per-caller shapes.
 
     Same `shape <token> <count>` lines as `render`, without the per-minute
     rows, so a day of calls splits board reads (`user`) from item reads
-    (`node`, `repository+user`) at a glance.
+    (`node`, `repository+user`) at a glance. The trailing
+    `caller <name> shape <token> <count>` lines split the same counts per
+    caller, so the drive's own calls read separately from agent calls.
     """
     lines = ["gh-calls: %d calls, %d throttled" % (summary["calls"], summary["throttled"])]
     lines.extend(_shape_lines(summary))
+    lines.extend(_caller_shape_lines(summary))
     return "\n".join(lines) + "\n"
 
 

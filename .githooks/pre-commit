@@ -1,5 +1,13 @@
 #!/usr/bin/env bash
-# pre-commit: run the test suite, fast enough to gate every commit. Install with: make setup-hooks
+# pre-commit: format check plus a staged-line scan. No tests here: the
+# full suite is the CI and takeoff gate, not a per-commit gate, so a
+# commit pays seconds, not minutes. Install with: make setup-hooks
+#
+# Two gates, both on staged content. The format check reads the worktree
+# files of the staged Python names, which is exact whenever the index
+# matches the worktree and approximate when it does not; the scan reads
+# the staged diff itself, so it is always exact. Anything the hook
+# misses, `make check` and CI still catch.
 set -uo pipefail
 
 # Git exports GIT_DIR, GIT_INDEX_FILE and friends for the repo being
@@ -7,7 +15,24 @@ set -uo pipefail
 # instead of its own scratch repo. Drop them first.
 unset "${!GIT_@}" 2>/dev/null || true
 
-uv run --locked --quiet python -m unittest discover -t . -s tests >/dev/null 2>&1 || {
-    echo "pre-commit: test suite failed (make test)" >&2
+mapfile -d '' -t staged_py < <(git diff --cached --name-only --diff-filter=ACMR -z -- '*.py')
+if [ "${#staged_py[@]}" -gt 0 ]; then
+    out=$(uv format --check --preview-features format-command -- "${staged_py[@]}" 2>&1) || {
+        printf '%s\n' "$out" >&2
+        echo "pre-commit: format check failed (run: make format)" >&2
+        exit 1
+    }
+fi
+
+git diff --cached --no-color --no-ext-diff -U0 \
+    | uv run --locked --quiet python -c '
+import sys
+from korapy import staged
+found = staged.scan_diff(sys.stdin.read())
+for line in staged.format_report(found):
+    print(line, file=sys.stderr)
+sys.exit(1 if found else 0)
+' || {
+    echo "pre-commit: staged scan refused the commit (see lines above)" >&2
     exit 1
 }

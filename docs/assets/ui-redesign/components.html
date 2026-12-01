@@ -1,0 +1,286 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Component sheet - korapy</title>
+<link rel="stylesheet" href="tokens.css">
+<link rel="stylesheet" href="components.css">
+<link rel="stylesheet" href="sheet.css">
+<script src="theme.js"></script>
+</head>
+<body>
+<svg hidden aria-hidden="true">
+  <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M4.6 4.6l1.4 1.4M18 18l1.4 1.4M2.5 12h2M19.5 12h2M4.6 19.4L6 18M18 6l1.4-1.4"/></symbol>
+  <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z"/></symbol>
+  <symbol id="i-monitor" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></symbol>
+  <symbol id="i-home" viewBox="0 0 24 24"><path d="M3.5 10.5 12 3.5l8.5 7V20a1 1 0 0 1-1 1H15v-6H9v6H4.5a1 1 0 0 1-1-1z"/></symbol>
+  <symbol id="i-columns" viewBox="0 0 24 24"><rect x="3" y="4" width="5" height="16" rx="1.5"/><rect x="10" y="4" width="5" height="11" rx="1.5"/><rect x="17" y="4" width="4" height="7" rx="1.5"/></symbol>
+  <symbol id="i-gauge" viewBox="0 0 24 24"><path d="M4 18a8 8 0 1 1 16 0M12 14l3.5-3.5"/></symbol>
+  <symbol id="i-list" viewBox="0 0 24 24"><path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.2-4.2"/></symbol>
+  <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></symbol>
+  <symbol id="i-pause" viewBox="0 0 24 24"><path d="M9 5v14M15 5v14"/></symbol>
+  <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 14a4.5 4.5 0 0 0 6.4 0l3-3a4.5 4.5 0 0 0-6.4-6.4l-1 1M14 10a4.5 4.5 0 0 0-6.4 0l-3 3a4.5 4.5 0 0 0 6.4 6.4l1-1"/></symbol>
+  <symbol id="i-external" viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9M19 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5"/></symbol>
+  <symbol id="i-back" viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></symbol>
+  <symbol id="i-help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.6 9.2a2.5 2.5 0 1 1 3.4 2.3c-.6.3-1 .8-1 1.5v.5M12 17h.01"/></symbol>
+</svg>
+<main class="sheet">
+  <div class="sheet__col" data-theme="light">
+      <h1 class="sheet__title">Components: Light (default)</h1>
+      <h2 class="sheet__h">Buttons, toggle, chips, keys</h2>
+      <div class="sheet__row">
+        <button class="btn btn--primary" type="button">Primary</button>
+        <button class="btn" type="button">Secondary<svg class="icon"><use href="#i-arrow"/></svg></button>
+        <button class="btn btn--ghost" type="button"><svg class="icon"><use href="#i-link"/></svg>Ghost</button>
+        <button class="btn btn--sm" type="button">Small<kbd>p</kbd></button>
+        <button class="btn" type="button" disabled>Disabled</button>
+      </div>
+      <div class="sheet__row">
+        <div class="seg theme-toggle" role="group" aria-label="Theme (sample)">
+          <button type="button" aria-pressed="true"><svg class="icon"><use href="#i-sun"/></svg><span class="visually-hidden">Light</span></button>
+          <button type="button" aria-pressed="false"><svg class="icon"><use href="#i-moon"/></svg><span class="visually-hidden">Dark</span></button>
+          <button type="button" aria-pressed="false"><svg class="icon"><use href="#i-monitor"/></svg><span class="visually-hidden">System</span></button>
+        </div>
+        <div class="seg" role="group" aria-label="Project (sample)"><button type="button" aria-pressed="true">All</button><button type="button" aria-pressed="false">proj-a</button><button type="button" aria-pressed="false">proj-b</button></div>
+        <span class="chip">worker</span><span class="chip chip--mono">model-m1</span><span class="chip" data-tone="ok">matches</span><span class="chip" data-tone="warn">differs</span>
+        <span class="count">7</span><span class="count" data-tone="you">3</span>
+        <span class="small t2"><kbd>g</kbd> <kbd>t</kbd> tickets</span>
+        <span class="small t2" data-tip="Board confidence: confirmed 4 min ago" tabindex="0">tooltip</span>
+      </div>
+
+      <h2 class="sheet__h">Status: glyph and word</h2>
+      <div class="sheet__row">
+        <span class="status" data-status="running">running</span>
+        <span class="status" data-status="quiet">quiet 16 min</span>
+        <span class="status" data-status="lost">lost</span>
+        <span class="status" data-status="failed">failed</span>
+        <span class="status" data-status="ended">ended</span>
+      </div>
+      <div class="sheet__row">
+        <span class="status" data-status="held">held</span>
+        <span class="status" data-status="you">needs you</span>
+        <span class="status" data-status="ok">ok</span>
+        <span class="status" data-status="warn">warning</span>
+        <span class="status" data-status="error">error</span>
+      </div>
+      <div class="sheet__row">
+        <span class="pill status" data-status="you">3 need you</span>
+        <span class="pill status" data-status="running">running</span>
+        <span class="pill status" data-status="ok">Limits fine</span>
+        <span class="pill status" data-status="warn">too old</span>
+        <span class="pill status" data-status="lost">lost</span>
+      </div>
+
+      <h2 class="sheet__h">Needs you, and its empty state</h2>
+      <section class="needs" aria-label="Needs you (sample)">
+        <div class="needs__head"><h3 class="card__title">Needs you</h3><span class="count" data-tone="you">1</span></div>
+        <ol class="needs__list">
+          <li class="need">
+            <span class="need__icon" data-tone="err"></span>
+            <p class="need__title"><span class="need__kind">Agent failed</span> <span class="ref">repo-a#44</span> exited with an error</p>
+            <p class="need__why">Exit status 1 after 12 min; the last line names a missing fixture.</p>
+            <p class="need__do">Read the peek, then resume or release.</p>
+            <div class="need__side"><span class="need__age">4 min ago</span><a class="btn" href="#s">Why?<svg class="icon"><use href="#i-arrow"/></svg></a></div>
+          </li>
+        </ol>
+      </section>
+      <p class="all-clear"><span><strong>Nothing needs you.</strong> Last item resolved 2 h ago.</span></p>
+      <p class="notice"><span><strong>Data problem:</strong> the holds section could not be built (no project registered). Run <code>korapy doctor</code>.</span></p>
+      <p class="banner"><span class="status" data-status="error">Cannot reach the server</span><span class="small t2">Showing data from 3 min ago. Retrying every 10 s.</span></p>
+
+      <h2 class="sheet__h">Agent rows, pipeline tiles, limit row</h2>
+      <div class="card">
+        <div class="agents agents--compact" role="listbox" aria-label="Agents (sample)">
+          <a class="agent" href="#s" role="option" aria-selected="true"><span class="agent__status"><span class="status" data-status="running">running</span></span><span class="agent__ticket"><span class="agent__ticket-line"><span class="ref">repo-a#42</span><span class="chip">reviewer</span></span></span><span class="agent__doing">reviewing round 2</span><span class="agent__for">18 min</span></a>
+          <a class="agent" href="#s" role="option" aria-selected="false"><span class="agent__status"><span class="status" data-status="quiet">quiet 16 min</span></span><span class="agent__ticket"><span class="agent__ticket-line"><span class="ref">repo-a#41</span><span class="chip">worker</span></span></span><span class="agent__doing">waiting on CI checks</span><span class="agent__for">50 min</span></a>
+        </div>
+      </div>
+      <div class="sheet__tiles">
+        <a class="tile" href="#s"><span class="tile__n">4</span><span class="tile__note">2 waiting</span></a>
+        <a class="tile" data-tone="you" href="#s"><span class="tile__n">3</span><span class="tile__note">1 lost</span></a>
+        <a class="tile" data-tone="warn" href="#s"><span class="tile__n">1</span><span class="tile__note">9 h</span></a>
+        <a class="tile" data-tone="idle" href="#s"><span class="tile__n">0</span></a>
+        <a class="tile" data-tone="ok" href="#s"><span class="tile__n">3</span><span class="tile__note">1 h ago</span></a>
+      </div>
+      <ul class="card rows">
+        <li class="row"><span class="row__label">Normal</span><svg class="meter" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect class="meter__track" width="100" height="6" rx="3"/><rect class="meter__fill" width="42" height="6" rx="3"/><rect class="meter__tick" x="85" width="1" height="6"/></svg><span class="row__value">42% used</span></li>
+        <li class="row"><span class="row__label">Near</span><svg class="meter" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect class="meter__track" width="100" height="6" rx="3"/><rect class="meter__fill" data-tone="warn" width="81" height="6" rx="3"/><rect class="meter__tick" x="85" width="1" height="6"/></svg><span class="row__value"><span class="status" data-status="warn">81%</span></span></li>
+        <li class="row"><span class="row__label">Over</span><svg class="meter" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect class="meter__track" width="100" height="6" rx="3"/><rect class="meter__fill" data-tone="err" width="97" height="6" rx="3"/><rect class="meter__tick" x="85" width="1" height="6"/></svg><span class="row__value"><span class="status" data-status="error">97%</span></span></li>
+      </ul>
+
+      <h2 class="sheet__h">Log, answer, timeline</h2>
+      <div class="log">
+        <div class="log__bar"><span class="status" data-status="running">Live</span><span>last 50 lines</span><span>every 3 s</span></div>
+        <ol class="log__lines" aria-label="Output (sample)">
+          <li class="log__line" data-tone="run"><time>19:40:11</time><span class="log__text">run: make test</span></li>
+          <li class="log__line" data-tone="ok"><time>19:41:30</time><span class="log__text">tests pass (412)</span></li>
+          <li class="log__line" data-tone="warn"><time>19:42:08</time><span class="log__text">finding: the verdict omits a paused loop</span></li>
+          <li class="log__line" data-tone="err"><time>19:42:30</time><span class="log__text">error: fixture not found</span></li>
+        </ol>
+      </div>
+      <div class="answer"><span class="eyebrow">Why it waits</span><p>The review slot is held by <span class="ref">#9</span>, so no reviewer was started.</p></div>
+      <ol class="timeline">
+        <li class="timeline__item" data-tone="run"><time>10:20</time><span class="timeline__dot"></span><span class="timeline__text">worker started</span></li>
+        <li class="timeline__item" data-tone="ok"><time>10:51</time><span class="timeline__dot"></span><span class="timeline__text">pull request opened</span></li>
+        <li class="timeline__item" data-tone="warn"><time>10:52</time><span class="timeline__dot"></span><span class="timeline__text">waits: review slot held by #9</span></li>
+      </ol>
+
+      <h2 class="sheet__h">Loading, empty, go-to palette</h2>
+      <div class="card skeleton-stack" aria-busy="true" aria-label="Loading (sample)">
+        <span class="skeleton skeleton--title"></span>
+        <span class="skeleton skeleton--line"></span>
+        <span class="skeleton skeleton--short"></span>
+        <span class="skeleton skeleton--block"></span>
+      </div>
+      <div class="card"><div class="empty"><span class="empty__mark"></span><p class="empty__title">Nothing waits on a limit</p><p class="small">Next pass in 3 min.</p></div></div>
+      <div class="scrim scrim--inline">
+        <div class="palette" role="dialog" aria-label="Go to (sample)">
+          <div class="palette__field"><svg class="icon"><use href="#i-search"/></svg><input class="palette__input" value="42" aria-label="Go to"><kbd>Esc</kbd></div>
+          <p class="palette__group eyebrow">Tickets matching 42</p>
+          <ul class="palette__list" role="listbox" aria-label="Matches">
+            <li class="palette__item" role="option" aria-selected="true"><span class="status" data-status="running"><span class="visually-hidden">in review</span></span><span><span class="ref">repo-a#42</span> <span class="t2">Dashboard: one verdict line</span></span><span class="t3">in review</span></li>
+            <li class="palette__item" role="option" aria-selected="false"><span class="status" data-status="ok"><span class="visually-hidden">merged</span></span><span><span class="ref">repo-b#42</span> <span class="t2">Retry header parsing</span></span><span class="t3">merged</span></li>
+          </ul>
+          <div class="palette__foot"><span><kbd>&#8593;</kbd> <kbd>&#8595;</kbd> move</span><span><kbd>Enter</kbd> open</span><span><kbd>Esc</kbd> close</span></div>
+        </div>
+      </div>
+      <dl class="keys card sheet__pad">
+        <dt><kbd>g</kbd><kbd>h</kbd></dt><dd>Home</dd>
+        <dt><kbd>j</kbd><kbd>k</kbd></dt><dd>Move the selection</dd>
+        <dt><kbd>p</kbd></dt><dd>Open or close the peek</dd>
+        <dt><kbd>n</kbd></dt><dd>First Needs you item</dd>
+        <dt><kbd>:</kbd></dt><dd>Go to a ticket, agent or view</dd>
+      </dl>
+  </div>
+  <div class="sheet__col" data-theme="dark">
+      <h1 class="sheet__title">Components: Dark (by the toggle)</h1>
+      <h2 class="sheet__h">Buttons, toggle, chips, keys</h2>
+      <div class="sheet__row">
+        <button class="btn btn--primary" type="button">Primary</button>
+        <button class="btn" type="button">Secondary<svg class="icon"><use href="#i-arrow"/></svg></button>
+        <button class="btn btn--ghost" type="button"><svg class="icon"><use href="#i-link"/></svg>Ghost</button>
+        <button class="btn btn--sm" type="button">Small<kbd>p</kbd></button>
+        <button class="btn" type="button" disabled>Disabled</button>
+      </div>
+      <div class="sheet__row">
+        <div class="seg theme-toggle" role="group" aria-label="Theme (sample)">
+          <button type="button" aria-pressed="true"><svg class="icon"><use href="#i-sun"/></svg><span class="visually-hidden">Light</span></button>
+          <button type="button" aria-pressed="false"><svg class="icon"><use href="#i-moon"/></svg><span class="visually-hidden">Dark</span></button>
+          <button type="button" aria-pressed="false"><svg class="icon"><use href="#i-monitor"/></svg><span class="visually-hidden">System</span></button>
+        </div>
+        <div class="seg" role="group" aria-label="Project (sample)"><button type="button" aria-pressed="true">All</button><button type="button" aria-pressed="false">proj-a</button><button type="button" aria-pressed="false">proj-b</button></div>
+        <span class="chip">worker</span><span class="chip chip--mono">model-m1</span><span class="chip" data-tone="ok">matches</span><span class="chip" data-tone="warn">differs</span>
+        <span class="count">7</span><span class="count" data-tone="you">3</span>
+        <span class="small t2"><kbd>g</kbd> <kbd>t</kbd> tickets</span>
+        <span class="small t2" data-tip="Board confidence: confirmed 4 min ago" tabindex="0">tooltip</span>
+      </div>
+
+      <h2 class="sheet__h">Status: glyph and word</h2>
+      <div class="sheet__row">
+        <span class="status" data-status="running">running</span>
+        <span class="status" data-status="quiet">quiet 16 min</span>
+        <span class="status" data-status="lost">lost</span>
+        <span class="status" data-status="failed">failed</span>
+        <span class="status" data-status="ended">ended</span>
+      </div>
+      <div class="sheet__row">
+        <span class="status" data-status="held">held</span>
+        <span class="status" data-status="you">needs you</span>
+        <span class="status" data-status="ok">ok</span>
+        <span class="status" data-status="warn">warning</span>
+        <span class="status" data-status="error">error</span>
+      </div>
+      <div class="sheet__row">
+        <span class="pill status" data-status="you">3 need you</span>
+        <span class="pill status" data-status="running">running</span>
+        <span class="pill status" data-status="ok">Limits fine</span>
+        <span class="pill status" data-status="warn">too old</span>
+        <span class="pill status" data-status="lost">lost</span>
+      </div>
+
+      <h2 class="sheet__h">Needs you, and its empty state</h2>
+      <section class="needs" aria-label="Needs you (sample)">
+        <div class="needs__head"><h3 class="card__title">Needs you</h3><span class="count" data-tone="you">1</span></div>
+        <ol class="needs__list">
+          <li class="need">
+            <span class="need__icon" data-tone="err"></span>
+            <p class="need__title"><span class="need__kind">Agent failed</span> <span class="ref">repo-a#44</span> exited with an error</p>
+            <p class="need__why">Exit status 1 after 12 min; the last line names a missing fixture.</p>
+            <p class="need__do">Read the peek, then resume or release.</p>
+            <div class="need__side"><span class="need__age">4 min ago</span><a class="btn" href="#s">Why?<svg class="icon"><use href="#i-arrow"/></svg></a></div>
+          </li>
+        </ol>
+      </section>
+      <p class="all-clear"><span><strong>Nothing needs you.</strong> Last item resolved 2 h ago.</span></p>
+      <p class="notice"><span><strong>Data problem:</strong> the holds section could not be built (no project registered). Run <code>korapy doctor</code>.</span></p>
+      <p class="banner"><span class="status" data-status="error">Cannot reach the server</span><span class="small t2">Showing data from 3 min ago. Retrying every 10 s.</span></p>
+
+      <h2 class="sheet__h">Agent rows, pipeline tiles, limit row</h2>
+      <div class="card">
+        <div class="agents agents--compact" role="listbox" aria-label="Agents (sample)">
+          <a class="agent" href="#s" role="option" aria-selected="true"><span class="agent__status"><span class="status" data-status="running">running</span></span><span class="agent__ticket"><span class="agent__ticket-line"><span class="ref">repo-a#42</span><span class="chip">reviewer</span></span></span><span class="agent__doing">reviewing round 2</span><span class="agent__for">18 min</span></a>
+          <a class="agent" href="#s" role="option" aria-selected="false"><span class="agent__status"><span class="status" data-status="quiet">quiet 16 min</span></span><span class="agent__ticket"><span class="agent__ticket-line"><span class="ref">repo-a#41</span><span class="chip">worker</span></span></span><span class="agent__doing">waiting on CI checks</span><span class="agent__for">50 min</span></a>
+        </div>
+      </div>
+      <div class="sheet__tiles">
+        <a class="tile" href="#s"><span class="tile__n">4</span><span class="tile__note">2 waiting</span></a>
+        <a class="tile" data-tone="you" href="#s"><span class="tile__n">3</span><span class="tile__note">1 lost</span></a>
+        <a class="tile" data-tone="warn" href="#s"><span class="tile__n">1</span><span class="tile__note">9 h</span></a>
+        <a class="tile" data-tone="idle" href="#s"><span class="tile__n">0</span></a>
+        <a class="tile" data-tone="ok" href="#s"><span class="tile__n">3</span><span class="tile__note">1 h ago</span></a>
+      </div>
+      <ul class="card rows">
+        <li class="row"><span class="row__label">Normal</span><svg class="meter" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect class="meter__track" width="100" height="6" rx="3"/><rect class="meter__fill" width="42" height="6" rx="3"/><rect class="meter__tick" x="85" width="1" height="6"/></svg><span class="row__value">42% used</span></li>
+        <li class="row"><span class="row__label">Near</span><svg class="meter" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect class="meter__track" width="100" height="6" rx="3"/><rect class="meter__fill" data-tone="warn" width="81" height="6" rx="3"/><rect class="meter__tick" x="85" width="1" height="6"/></svg><span class="row__value"><span class="status" data-status="warn">81%</span></span></li>
+        <li class="row"><span class="row__label">Over</span><svg class="meter" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect class="meter__track" width="100" height="6" rx="3"/><rect class="meter__fill" data-tone="err" width="97" height="6" rx="3"/><rect class="meter__tick" x="85" width="1" height="6"/></svg><span class="row__value"><span class="status" data-status="error">97%</span></span></li>
+      </ul>
+
+      <h2 class="sheet__h">Log, answer, timeline</h2>
+      <div class="log">
+        <div class="log__bar"><span class="status" data-status="running">Live</span><span>last 50 lines</span><span>every 3 s</span></div>
+        <ol class="log__lines" aria-label="Output (sample)">
+          <li class="log__line" data-tone="run"><time>19:40:11</time><span class="log__text">run: make test</span></li>
+          <li class="log__line" data-tone="ok"><time>19:41:30</time><span class="log__text">tests pass (412)</span></li>
+          <li class="log__line" data-tone="warn"><time>19:42:08</time><span class="log__text">finding: the verdict omits a paused loop</span></li>
+          <li class="log__line" data-tone="err"><time>19:42:30</time><span class="log__text">error: fixture not found</span></li>
+        </ol>
+      </div>
+      <div class="answer"><span class="eyebrow">Why it waits</span><p>The review slot is held by <span class="ref">#9</span>, so no reviewer was started.</p></div>
+      <ol class="timeline">
+        <li class="timeline__item" data-tone="run"><time>10:20</time><span class="timeline__dot"></span><span class="timeline__text">worker started</span></li>
+        <li class="timeline__item" data-tone="ok"><time>10:51</time><span class="timeline__dot"></span><span class="timeline__text">pull request opened</span></li>
+        <li class="timeline__item" data-tone="warn"><time>10:52</time><span class="timeline__dot"></span><span class="timeline__text">waits: review slot held by #9</span></li>
+      </ol>
+
+      <h2 class="sheet__h">Loading, empty, go-to palette</h2>
+      <div class="card skeleton-stack" aria-busy="true" aria-label="Loading (sample)">
+        <span class="skeleton skeleton--title"></span>
+        <span class="skeleton skeleton--line"></span>
+        <span class="skeleton skeleton--short"></span>
+        <span class="skeleton skeleton--block"></span>
+      </div>
+      <div class="card"><div class="empty"><span class="empty__mark"></span><p class="empty__title">Nothing waits on a limit</p><p class="small">Next pass in 3 min.</p></div></div>
+      <div class="scrim scrim--inline">
+        <div class="palette" role="dialog" aria-label="Go to (sample)">
+          <div class="palette__field"><svg class="icon"><use href="#i-search"/></svg><input class="palette__input" value="42" aria-label="Go to"><kbd>Esc</kbd></div>
+          <p class="palette__group eyebrow">Tickets matching 42</p>
+          <ul class="palette__list" role="listbox" aria-label="Matches">
+            <li class="palette__item" role="option" aria-selected="true"><span class="status" data-status="running"><span class="visually-hidden">in review</span></span><span><span class="ref">repo-a#42</span> <span class="t2">Dashboard: one verdict line</span></span><span class="t3">in review</span></li>
+            <li class="palette__item" role="option" aria-selected="false"><span class="status" data-status="ok"><span class="visually-hidden">merged</span></span><span><span class="ref">repo-b#42</span> <span class="t2">Retry header parsing</span></span><span class="t3">merged</span></li>
+          </ul>
+          <div class="palette__foot"><span><kbd>&#8593;</kbd> <kbd>&#8595;</kbd> move</span><span><kbd>Enter</kbd> open</span><span><kbd>Esc</kbd> close</span></div>
+        </div>
+      </div>
+      <dl class="keys card sheet__pad">
+        <dt><kbd>g</kbd><kbd>h</kbd></dt><dd>Home</dd>
+        <dt><kbd>j</kbd><kbd>k</kbd></dt><dd>Move the selection</dd>
+        <dt><kbd>p</kbd></dt><dd>Open or close the peek</dd>
+        <dt><kbd>n</kbd></dt><dd>First Needs you item</dd>
+        <dt><kbd>:</kbd></dt><dd>Go to a ticket, agent or view</dd>
+      </dl>
+  </div>
+</main>
+</body>
+</html>

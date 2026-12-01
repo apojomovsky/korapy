@@ -7,12 +7,13 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import tomllib
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from types import SimpleNamespace
 from unittest import mock
 
-from korapy import cli, detect, init, projects, settings
+from korapy import cli, detect, init, projects, settings, tracker
 from korapy.gitenv import clean_env
 
 
@@ -293,7 +294,6 @@ TAIL = """# Defaults: uncomment to override.
 # board.hold_label = "hold"  # label that holds a ticket for a human
 # board.item_max_age_s = 300  # seconds before a freshness-gated read re-reads a board row live
 # board.poll_pages = 5  # board poll page cap per pass (default: small)
-# board.ready = "ready"  # label that makes an issue eligible
 # board.schema_max_age_s = 3600  # seconds before the board step refreshes the cached board schema
 # board.status_per_pass = 20  # board Status writes per repo per pass (default: 20; 0 or less syncs nothing)
 #
@@ -314,7 +314,7 @@ TAIL = """# Defaults: uncomment to override.
 # drive.area_prefix = ""  # label prefix naming ticket areas for the area lock (empty means off; for example "area:")
 # drive.fix_round_threshold = "normal"  # lowest review finding severity that still opens a fix round (high, normal or low): an approving review below it is merge-ready
 # drive.max_starts_per_day = 50  # real starts one dispatch pass may launch per calendar day (plans never count)
-# drive.period = "*:0/5"  # systemd OnCalendar cadence at which the installed timer wakes a pass
+# drive.period = "5min"  # systemd timespan the installed timer waits after one pass ends before it starts the next
 # drive.pulls_max_calls = 20  # max GitHub calls one pass spends listing open pulls plus recently updated closed pulls (tickets past the cap fail closed)
 #
 # [eligibility]
@@ -330,16 +330,17 @@ TAIL = """# Defaults: uncomment to override.
 #
 # [github]
 # github.retry_max_wait_s = 1800  # seconds a GitHub call may wait out a rate limit for its reset before giving up (exit 3)
+# github.transport = "http"  # GitHub API transport for the loop's read paths: stdlib HTTPS or the gh subprocess
 #
 # [hub]
 # hub.heartbeat_s = 30  # seconds between hub heartbeats
 # hub.host_id = ""  # this host's operator-assigned hub id (empty means unregistered, hub mode refused)
-# hub.lease_ttl_s = 90  # seconds a hub claim grant stays valid
+# hub.lease_ttl_s = 1260  # seconds a hub claim grant stays valid
 # hub.stale_after_s = 90  # seconds after the last heartbeat a host reads stale on the merged dashboard
 # hub.url = ""  # address of the hub, for example http://host-1:8000 (empty means single-host)
 #
 # [merge]
-# merge.auto = true  # the drive pass merges a pull request that meets every readiness criterion; false only reports readiness, never merges
+# merge.auto = false  # the drive pass merges a pull request that meets every readiness criterion; false only reports readiness, never merges (opt in per project by setting merge.auto = true)
 # merge.method = "squash"  # how korapy merge lands a PR: a squash, or a merge commit
 #
 # [prompts]
@@ -384,8 +385,8 @@ TAIL = """# Defaults: uncomment to override.
 """
 
 HEAD = """# korapy.toml, written by `korapy init`. Settings that differ
-# from the defaults live in [[repo]]; everything else is
-# commented out below with its default.
+# from the defaults live in [[repo]] (and `[board]`); everything
+# else is commented out below with its default.
 [[repo]]
 name = "%s"
 
@@ -404,6 +405,11 @@ default = "default"
 [profiles.default]
 runtime = "muse"
 
+# No [models.default] chain is declared, so every run uses the
+# runtime's own default model. Declare a chain to pin one:
+# [profiles.default.models.default]
+# chain = ["provider-a/model-x", "provider-b/model-y"]
+
 """
 
 
@@ -411,31 +417,47 @@ def _with_default_profiles(rendered):
     return rendered.replace("[[repo]]\nname =", DEFAULT_PROFILES + "[[repo]]\nname =", 1)
 
 
-GOLDEN_EMPTY = _with_default_profiles(HEAD % ("empty", "make check")) + TAIL
-GOLDEN_PYUV = _with_default_profiles(HEAD % ("pyuv", "uv run python -m unittest")) + TAIL
-GOLDEN_PYPLAIN = _with_default_profiles(HEAD % ("pyplain", "uv run pytest")) + TAIL
-GOLDEN_NODE = _with_default_profiles(HEAD % ("node", "npm test")) + TAIL
-GOLDEN_RUSTY = _with_default_profiles(HEAD % ("rusty", "cargo test")) + TAIL
-GOLDEN_GOPHER = _with_default_profiles(HEAD % ("gopher", "go test ./...")) + TAIL
-GOLDEN_DOCSY = _with_default_profiles(HEAD % ("docsy", "make test")) + TAIL
+def _with_board_ready(rendered, label="ready"):
+    """`rendered` with init's top-level `[board]` opt-in ahead of the entry."""
+    return rendered.replace(
+        "[[repo]]\nname =", '[board]\nready = "%s"\n\n[[repo]]\nname =' % label, 1
+    )
+
+
+GOLDEN_EMPTY = _with_board_ready(_with_default_profiles(HEAD % ("empty", "make check"))) + TAIL
+GOLDEN_PYUV = (
+    _with_board_ready(_with_default_profiles(HEAD % ("pyuv", "uv run python -m unittest"))) + TAIL
+)
+GOLDEN_PYPLAIN = (
+    _with_board_ready(_with_default_profiles(HEAD % ("pyplain", "uv run pytest"))) + TAIL
+)
+GOLDEN_NODE = _with_board_ready(_with_default_profiles(HEAD % ("node", "npm test"))) + TAIL
+GOLDEN_RUSTY = _with_board_ready(_with_default_profiles(HEAD % ("rusty", "cargo test"))) + TAIL
+GOLDEN_GOPHER = _with_board_ready(_with_default_profiles(HEAD % ("gopher", "go test ./..."))) + TAIL
+GOLDEN_DOCSY = _with_board_ready(_with_default_profiles(HEAD % ("docsy", "make test"))) + TAIL
 
 GOLDEN_FLAGS = """# korapy.toml, written by `korapy init`. Settings that differ
-# from the defaults live in [[repo]]; everything else is
-# commented out below with its default.
+# from the defaults live in [[repo]] (and `[board]`); everything
+# else is commented out below with its default.
 [profile]
 default = "default"
 
 [profiles.default]
 runtime = "muse"
 
+# No [models.default] chain is declared, so every run uses the
+# runtime's own default model. Declare a chain to pin one:
+# [profiles.default.models.default]
+# chain = ["provider-a/model-x", "provider-b/model-y"]
+
+[board]
+ready = "triage"
+
 [[repo]]
 name = "empty"
 
 [repo.agents]
 cap = 3
-
-[repo.board]
-ready = "triage"
 
 [repo.checks]
 test = "make check"
@@ -484,7 +506,7 @@ commits.conventional = false
 # drive.area_prefix = ""  # label prefix naming ticket areas for the area lock (empty means off; for example "area:")
 # drive.fix_round_threshold = "normal"  # lowest review finding severity that still opens a fix round (high, normal or low): an approving review below it is merge-ready
 # drive.max_starts_per_day = 50  # real starts one dispatch pass may launch per calendar day (plans never count)
-# drive.period = "*:0/5"  # systemd OnCalendar cadence at which the installed timer wakes a pass
+# drive.period = "5min"  # systemd timespan the installed timer waits after one pass ends before it starts the next
 # drive.pulls_max_calls = 20  # max GitHub calls one pass spends listing open pulls plus recently updated closed pulls (tickets past the cap fail closed)
 #
 # [eligibility]
@@ -499,16 +521,17 @@ commits.conventional = false
 #
 # [github]
 # github.retry_max_wait_s = 1800  # seconds a GitHub call may wait out a rate limit for its reset before giving up (exit 3)
+# github.transport = "http"  # GitHub API transport for the loop's read paths: stdlib HTTPS or the gh subprocess
 #
 # [hub]
 # hub.heartbeat_s = 30  # seconds between hub heartbeats
 # hub.host_id = ""  # this host's operator-assigned hub id (empty means unregistered, hub mode refused)
-# hub.lease_ttl_s = 90  # seconds a hub claim grant stays valid
+# hub.lease_ttl_s = 1260  # seconds a hub claim grant stays valid
 # hub.stale_after_s = 90  # seconds after the last heartbeat a host reads stale on the merged dashboard
 # hub.url = ""  # address of the hub, for example http://host-1:8000 (empty means single-host)
 #
 # [merge]
-# merge.auto = true  # the drive pass merges a pull request that meets every readiness criterion; false only reports readiness, never merges
+# merge.auto = false  # the drive pass merges a pull request that meets every readiness criterion; false only reports readiness, never merges (opt in per project by setting merge.auto = true)
 # merge.method = "squash"  # how korapy merge lands a PR: a squash, or a merge commit
 #
 # [prompts]
@@ -667,6 +690,7 @@ class GoldenCase(Fixture):
         self.assertEqual(resolved["checks.test"], self.want_test())
         self.assertEqual(resolved["clone.path"], ".")
         self.assertEqual(resolved["clone.default_branch"], "main")
+        self.assertEqual(resolved["board.ready"], "ready")
 
     def want_test(self):
         return self.extra[self.extra.index("--test-cmd") + 1]
@@ -812,6 +836,26 @@ class FlagsCase(Fixture):
         self.assertEqual(resolved.profiles["default"]["runtime"], "muse")
         self.assertEqual(resolved.profile_committed["default"], "default")
 
+    def test_an_explicit_empty_ready_writes_no_label(self):
+        # `--set board.ready=` opts back out: no top-level table, and
+        # the commented default still documents the off state.
+        code, _, _ = self.run_cli("--test-cmd", "make check", "--set", "board.ready=", self.root)
+        self.assertEqual(code, 0)
+        with open(self.target(), encoding="utf-8") as handle:
+            text = handle.read()
+        self.assertNotIn("\n[board]\n", text)
+        self.assertNotIn('ready = "ready"', text)
+        self.assertIn('# board.ready = ""', text)
+        env = {"KORAPY_CONFIG": os.path.join(self.root, "none")}
+        resolved = settings.load(root=self.root, repo=self.name, env=env)
+        self.assertEqual(resolved["board.ready"], "")
+
+    def test_init_ready_matches_the_bootstrapped_label(self):
+        # The opt-in names the label `github setup` bootstraps: two
+        # copies of one fact, asserted to agree.
+        names = [label.name for label in tracker.BOOTSTRAP_LABELS]
+        self.assertIn(init.INIT_READY_LABEL, names)
+
     def test_an_explicit_omp_runtime_writes_its_own_default_table(self):
         code, _, _ = self.run_cli("--test-cmd", "make check", "--runtime", "omp", self.root)
         self.assertEqual(code, 0)
@@ -821,6 +865,21 @@ class FlagsCase(Fixture):
         env = {"KORAPY_CONFIG": os.path.join(self.root, "none")}
         resolved = settings.load(root=self.root, repo=self.name, env=env)
         self.assertEqual(resolved.profiles["default"]["runtime"], "omp")
+
+    def test_a_muse_default_table_names_the_missing_chain_setting(self):
+        code, _, _ = self.run_cli("--test-cmd", "make check", self.root)
+        self.assertEqual(code, 0)
+        with open(self.target(), encoding="utf-8") as handle:
+            text = handle.read()
+        self.assertIn("# [profiles.default.models.default]\n", text)
+        self.assertIn('# chain = ["provider-a/model-x", "provider-b/model-y"]\n', text)
+
+    def test_an_omp_default_table_carries_no_chain_placeholder(self):
+        code, _, _ = self.run_cli("--test-cmd", "make check", "--runtime", "omp", self.root)
+        self.assertEqual(code, 0)
+        with open(self.target(), encoding="utf-8") as handle:
+            text = handle.read()
+        self.assertNotIn("[profiles.default.models.default]", text)
 
     def test_yes_is_a_no_op(self):
         code, _, _ = self.run_cli("--yes", "--test-cmd", "make check", self.root)
@@ -836,7 +895,14 @@ class FlagsCase(Fixture):
         for key in settings.REGISTRY:
             prefix, leaf = key.split(".", 1)
             with self.subTest(key=key):
-                if key in active:
+                if key == "board.ready":
+                    # init's opt-in lives in the top-level `[board]`
+                    # table, never in the entry or the commented
+                    # defaults (see `init.render`).
+                    self.assertIn("[board]\n", rendered)
+                    self.assertIn("ready = ", rendered)
+                    self.assertNotIn("[repo.board]\n", rendered)
+                elif key in active:
                     self.assertIn(f"[repo.{prefix}]\n", rendered)
                     self.assertIn(f"{leaf} = ", rendered)
                 else:
@@ -1672,6 +1738,29 @@ class BoardTableConvergence(unittest.TestCase):
             extra=(),
         )
 
+    def other_inputs(self, extra=(("board.ready", "ready"),)):
+        # A second project as `collect` builds it: fresh projects carry
+        # the opt-in unless `--set board.ready=` emptied it (in which
+        # case collect drops it as default-equal and `extra` is empty).
+        return init.PlanInputs(
+            name="other",
+            path=".",
+            default_branch="main",
+            test_command="make test",
+            extra=extra,
+        )
+
+    def demo_ready_inputs(self):
+        # This project as `collect` builds it: the entry converges
+        # against a stored render, and the inputs carry the opt-in.
+        return init.PlanInputs(
+            name="demo",
+            path=".",
+            default_branch="main",
+            test_command="make test",
+            extra=(("board.ready", "ready"),),
+        )
+
     def test_inline_render_plus_mapping_table_converges(self):
         rendered = init.render(self.inputs())
         current = rendered.rstrip("\n") + "\n\n" + MAPPING_TABLE
@@ -1715,6 +1804,101 @@ class BoardTableConvergence(unittest.TestCase):
             )
         with self.assertRaises(init.InitError):
             init._split_toml_change(target, self.inputs())
+
+    def test_split_change_refuses_a_per_entry_ready_with_a_move_hint(self):
+        # A stored per-entry value (hand-added, or `--set` before the
+        # cutover) never converges: dispatch reads the project-wide
+        # value, so the re-run refuses instead of keeping it silently.
+        stored = init.render(self.inputs())
+        target = os.path.join(tempfile.mkdtemp(prefix="korapy-init-"), "korapy.toml")
+        self.addCleanup(shutil.rmtree, os.path.dirname(target), True)
+        with open(target, "w", encoding="utf-8") as handle:
+            handle.write(
+                init._insert_board_table(stored, "demo", '[repo.board]\nready = "triage"\n')
+            )
+        with self.assertRaises(init.InitError) as ctx:
+            init._split_toml_change(target, self.inputs())
+        self.assertIn("top-level [board]", str(ctx.exception))
+
+    def test_split_append_into_file_without_board_writes_the_opt_in(self):
+        # A file from before the opt-in holds project A with no
+        # `[board]` table (a plain render writes none); appending
+        # project B writes B's entry plus the top-level table,
+        # preserving every existing byte, or B would dispatch
+        # everything.
+        stored = init.render(self.inputs())
+        self.assertNotIn("board", tomllib.loads(stored))
+        target = os.path.join(tempfile.mkdtemp(prefix="korapy-init-"), "korapy.toml")
+        self.addCleanup(shutil.rmtree, os.path.dirname(target), True)
+        with open(target, "w", encoding="utf-8") as handle:
+            handle.write(stored)
+        text, noop = init._split_toml_change(target, self.other_inputs())
+        self.assertFalse(noop)
+        self.assertTrue(text.startswith(stored))
+        data = tomllib.loads(text)
+        self.assertEqual(data["board"]["ready"], "ready")
+        self.assertEqual([entry["name"] for entry in data["repo"]], ["demo", "other"])
+
+    def test_split_append_into_file_with_board_but_no_ready_inserts_the_key(self):
+        # A hand-owned `[board]` table without the key keeps its keys
+        # and gains the opt-in after its header.
+        stored = init.render(self.demo_ready_inputs()).replace(
+            '[board]\nready = "ready"\n', '[board]\nhold_label = "quiet"\n', 1
+        )
+        target = os.path.join(tempfile.mkdtemp(prefix="korapy-init-"), "korapy.toml")
+        self.addCleanup(shutil.rmtree, os.path.dirname(target), True)
+        with open(target, "w", encoding="utf-8") as handle:
+            handle.write(stored)
+        text, noop = init._split_toml_change(target, self.other_inputs())
+        self.assertFalse(noop)
+        self.assertTrue(text.startswith(stored.split("[board]\n")[0]))
+        data = tomllib.loads(text)
+        self.assertEqual(data["board"], {"hold_label": "quiet", "ready": "ready"})
+        self.assertEqual([entry["name"] for entry in data["repo"]], ["demo", "other"])
+
+    def test_split_noop_without_board_adds_the_opt_in(self):
+        # Re-running init for the same project converges the entry but
+        # still owes the file the opt-in table (this supersedes the old
+        # bare-noop expectation for the same stored file).
+        stored = init.render(self.inputs())
+        target = os.path.join(tempfile.mkdtemp(prefix="korapy-init-"), "korapy.toml")
+        self.addCleanup(shutil.rmtree, os.path.dirname(target), True)
+        with open(target, "w", encoding="utf-8") as handle:
+            handle.write(stored)
+        text, noop = init._split_toml_change(target, self.demo_ready_inputs())
+        self.assertFalse(noop)
+        self.assertTrue(text.startswith(stored))
+        data = tomllib.loads(text)
+        self.assertEqual(data["board"]["ready"], "ready")
+        self.assertEqual([entry["name"] for entry in data["repo"]], ["demo"])
+
+    def test_split_append_with_explicit_empty_ready_writes_no_table(self):
+        # `--set board.ready=` opts out: the appended entry lands with
+        # no top-level table, as before (collect drops the empty
+        # override as default-equal, so the entry carries no opt-in).
+        stored = init.render(self.inputs())
+        target = os.path.join(tempfile.mkdtemp(prefix="korapy-init-"), "korapy.toml")
+        self.addCleanup(shutil.rmtree, os.path.dirname(target), True)
+        with open(target, "w", encoding="utf-8") as handle:
+            handle.write(stored)
+        text, noop = init._split_toml_change(target, self.other_inputs(extra=()))
+        self.assertFalse(noop)
+        data = tomllib.loads(text)
+        self.assertNotIn("board", data)
+        self.assertEqual([entry["name"] for entry in data["repo"]], ["demo", "other"])
+
+    def test_split_append_with_non_table_board_refuses_with_a_hand_edit_hint(self):
+        # Top-level `board` settings with no `[board]` header cannot
+        # take the opt-in safely, so the append refuses instead of
+        # writing TOML that no longer parses.
+        stored = 'board = "x"\n' + init.render(self.inputs())
+        target = os.path.join(tempfile.mkdtemp(prefix="korapy-init-"), "korapy.toml")
+        self.addCleanup(shutil.rmtree, os.path.dirname(target), True)
+        with open(target, "w", encoding="utf-8") as handle:
+            handle.write(stored)
+        with self.assertRaises(init.InitError) as ctx:
+            init._split_toml_change(target, self.other_inputs())
+        self.assertIn("[board]", str(ctx.exception))
 
 
 if __name__ == "__main__":

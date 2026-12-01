@@ -245,7 +245,9 @@ reconciles downward only. Paced REST calls run through
 `gh api -i`, and the seam parses `x-ratelimit-remaining` and
 `x-ratelimit-reset` out of the headers before splitting the
 body; the retry path's `rate_limit` read carries both
-resources. The pacer (same state file, same lock) folds them in
+resources. The stdlib transport (`github/transport.py`) notes the
+same two headers for its paced answers (success and failure alike),
+so both selections learn the same signal. The pacer (same state file, same lock) folds them in
 with a function shaped like `note_reported(resource, remaining,
 reset_epoch)`: tokens drop to the reported remaining mapped
 onto bucket units when that is lower than the tally, never rise

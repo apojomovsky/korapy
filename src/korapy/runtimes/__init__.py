@@ -30,6 +30,12 @@ NAMES = ("omp", "muse")
 #: a new adapter ticket.
 REMOVED = ("opencode",)
 REMOVED_MESSAGE = "opencode support was removed; re-adding it is a new adapter ticket"
+#: Runtimes that silently run their own default model when the profile
+#: declares no model chain. A missing `[models.default]` chain on one of
+#: these warns in the doctor and earns a placeholder from `init` instead
+#: of failing: every launch and resume would otherwise bill a model
+#: nobody chose. A runtime that refuses a model-less run never joins.
+DEFAULT_MODEL_RUNTIMES = frozenset({"muse"})
 #: The run time limit handed to a runtime that takes one.
 DEFAULT_MAX_TIME = "3h"
 

@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Tickets - korapy</title>
+<link rel="stylesheet" href="tokens.css">
+<link rel="stylesheet" href="components.css">
+<script src="theme.js"></script>
+</head>
+<body>
+<svg hidden aria-hidden="true">
+  <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M4.6 4.6l1.4 1.4M18 18l1.4 1.4M2.5 12h2M19.5 12h2M4.6 19.4L6 18M18 6l1.4-1.4"/></symbol>
+  <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z"/></symbol>
+  <symbol id="i-monitor" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></symbol>
+  <symbol id="i-home" viewBox="0 0 24 24"><path d="M3.5 10.5 12 3.5l8.5 7V20a1 1 0 0 1-1 1H15v-6H9v6H4.5a1 1 0 0 1-1-1z"/></symbol>
+  <symbol id="i-columns" viewBox="0 0 24 24"><rect x="3" y="4" width="5" height="16" rx="1.5"/><rect x="10" y="4" width="5" height="11" rx="1.5"/><rect x="17" y="4" width="4" height="7" rx="1.5"/></symbol>
+  <symbol id="i-gauge" viewBox="0 0 24 24"><path d="M4 18a8 8 0 1 1 16 0M12 14l3.5-3.5"/></symbol>
+  <symbol id="i-list" viewBox="0 0 24 24"><path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.2-4.2"/></symbol>
+  <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></symbol>
+  <symbol id="i-pause" viewBox="0 0 24 24"><path d="M9 5v14M15 5v14"/></symbol>
+  <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 14a4.5 4.5 0 0 0 6.4 0l3-3a4.5 4.5 0 0 0-6.4-6.4l-1 1M14 10a4.5 4.5 0 0 0-6.4 0l-3 3a4.5 4.5 0 0 0 6.4 6.4l1-1"/></symbol>
+  <symbol id="i-external" viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9M19 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5"/></symbol>
+  <symbol id="i-back" viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></symbol>
+  <symbol id="i-help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.6 9.2a2.5 2.5 0 1 1 3.4 2.3c-.6.3-1 .8-1 1.5v.5M12 17h.01"/></symbol>
+</svg>
+
+<header class="topbar">
+  <div class="topbar__inner">
+    <a class="brand" href="home.html">
+      <svg class="brand__mark" viewBox="0 0 24 24" aria-hidden="true"><rect class="mark-bg" width="24" height="24" rx="6"/><circle class="mark-dot" cx="8.5" cy="8.5" r="2.25"/><circle class="mark-dot" cx="15.5" cy="8.5" r="2.25"/><circle class="mark-dot" cx="8.5" cy="15.5" r="2.25"/><circle class="mark-live" cx="15.5" cy="15.5" r="2.25"/></svg>
+      korapy
+    </a>
+    <nav class="nav" aria-label="Views">
+      <a href="home.html">Home</a>
+      <a href="tickets.html" aria-current="page">Tickets</a>
+      <a href="limits.html">Limits</a>
+      <a href="#log">Log</a>
+    </nav>
+    <div class="topbar__end">
+      <span class="freshness" role="status">Data as of <b>19:42:16</b>, 8 s old</span>
+      <button class="btn btn--ghost hide-phone" type="button"><svg class="icon"><use href="#i-search"/></svg>Go to<kbd>:</kbd></button>
+      <button class="btn btn--ghost btn--icon hide-phone" type="button" aria-label="Keyboard shortcuts"><svg class="icon"><use href="#i-help"/></svg></button>
+      <div class="seg theme-toggle" data-theme-toggle role="group" aria-label="Theme">
+        <button type="button" data-theme-set="light" aria-pressed="true"><svg class="icon"><use href="#i-sun"/></svg><span class="visually-hidden">Light</span></button>
+        <button type="button" data-theme-set="dark" aria-pressed="false"><svg class="icon"><use href="#i-moon"/></svg><span class="visually-hidden">Dark</span></button>
+        <button type="button" data-theme-set="system" aria-pressed="false"><svg class="icon"><use href="#i-monitor"/></svg><span class="visually-hidden">System</span></button>
+      </div>
+    </div>
+  </div>
+</header>
+
+<main class="page" id="main">
+  <div class="view-head">
+    <h1 class="view-title">Tickets</h1>
+    <div class="seg" role="group" aria-label="Project">
+      <button type="button" aria-pressed="true">All projects</button>
+      <button type="button" aria-pressed="false">proj-a</button>
+      <button type="button" aria-pressed="false">proj-b</button>
+    </div>
+  </div>
+
+  <section class="card focus-band" aria-labelledby="focus-h">
+    <div class="focus-band__label">
+      <span class="eyebrow">Focus</span>
+      <strong id="focus-h"><span class="ref">repo-a#30</span> Multi-host claims</strong>
+    </div>
+    <ol class="chain" aria-label="Dependency chain, 2 of 5 merged">
+      <li class="chain__step" data-state="done"><span class="chain__node"></span><span class="chain__label mono">#26</span></li>
+      <li class="chain__step" data-state="done"><span class="chain__node"></span><span class="chain__label mono">#27</span></li>
+      <li class="chain__step" data-state="now"><span class="chain__node"></span><span class="chain__label"><span class="mono">#28</span> working</span></li>
+      <li class="chain__step" data-state="next"><span class="chain__node"></span><span class="chain__label"><span class="mono">#29</span> blocked</span></li>
+      <li class="chain__step" data-state="next"><span class="chain__node"></span><span class="chain__label mono">#30</span></li>
+    </ol>
+    <span class="focus-band__progress">2 of 5 merged</span>
+  </section>
+
+  <div class="layout">
+    <div class="stack">
+      <section class="project" aria-labelledby="pa-h">
+        <div class="project__head"><h2 id="pa-h">proj-a</h2><span>issue mode, 11 open, 3 merged today</span></div>
+        <div class="board">
+          <div class="stage"><div class="stage__head"><span class="eyebrow">Queued</span><span class="num">4</span></div>
+            <a class="tcard" href="#t"><span class="tcard__ref">#45</span><span class="tcard__title">Quota card copy</span><span class="tcard__meta">waits for a slot</span></a>
+            <a class="tcard" href="#t"><span class="tcard__ref">#46</span><span class="tcard__title">Disk per project</span><span class="tcard__meta">waits for a slot</span></a>
+            <a class="tcard" href="#t"><span class="tcard__ref">#47</span><span class="tcard__title">Log paging</span><span class="tcard__meta">queued 2 d</span></a>
+            <a class="tcard" href="#t"><span class="tcard__ref">#48</span><span class="tcard__title">Token screen</span><span class="tcard__meta">queued 2 d</span></a>
+          </div>
+          <div class="stage"><div class="stage__head"><span class="eyebrow">Blocked</span><span class="num">2</span></div>
+            <a class="tcard" href="#t"><span class="tcard__ref">#29</span><span class="tcard__title">Hub leases</span><span class="tcard__meta">by #28, working</span></a>
+            <a class="tcard" href="#t"><span class="tcard__ref">#30</span><span class="tcard__title">Multi-host claims</span><span class="tcard__meta">by #29</span></a>
+          </div>
+          <div class="stage"><div class="stage__head"><span class="eyebrow">Working</span><span class="num">3</span></div>
+            <a class="tcard" href="agent.html"><span class="tcard__ref">#28</span><span class="tcard__title">Hub registry</span><span class="tcard__meta"><span class="status" data-status="running">1 h</span></span></a>
+            <a class="tcard" data-tone="warn" href="agent.html"><span class="tcard__ref">#41</span><span class="tcard__title">Disk view</span><span class="tcard__meta"><span class="status" data-status="quiet">quiet 16 min</span></span></a>
+            <a class="tcard" data-tone="you" href="agent.html"><span class="tcard__ref">#44</span><span class="tcard__title">Journal reader</span><span class="tcard__meta"><span class="status" data-status="lost">lost 25 min</span></span></a>
+          </div>
+          <div class="stage"><div class="stage__head"><span class="eyebrow">In review</span><span class="num">1</span></div>
+            <a class="tcard" href="agent.html"><span class="tcard__ref">#42</span><span class="tcard__title">Verdict line</span><span class="tcard__meta"><span class="status" data-status="running">round 2</span></span></a>
+          </div>
+          <div class="stage is-empty"><div class="stage__head"><span class="eyebrow">Fixing</span><span class="num">0</span></div><p class="stage__empty">Nothing here</p></div>
+          <div class="stage"><div class="stage__head"><span class="eyebrow">Shipping</span><span class="num">1</span></div>
+            <a class="tcard" href="#t"><span class="tcard__ref">#40</span><span class="tcard__title">Peek bounds</span><span class="tcard__meta">PR #301, checks</span></a>
+          </div>
+          <div class="stage"><div class="stage__head"><span class="eyebrow">Merged today</span><span class="num">3</span></div>
+            <a class="tcard" data-tone="ok" href="#t"><span class="tcard__ref">#36</span><span class="tcard__title">Board pager</span><span class="tcard__meta"><span class="status" data-status="ok">1 h ago</span></span></a>
+            <a class="tcard" data-tone="ok" href="#t"><span class="tcard__ref">#35</span><span class="tcard__title">Plan card</span><span class="tcard__meta"><span class="status" data-status="ok">5 h ago</span></span></a>
+          </div>
+        </div>
+        <p class="stage__fold">Fixing 0</p>
+      </section>
+
+      <section class="project" aria-labelledby="pb-h">
+        <div class="project__head"><h2 id="pb-h">proj-b</h2><span>board mode, 9 open, 1 merged today</span></div>
+        <div class="board">
+          <div class="stage"><div class="stage__head"><span class="eyebrow">Queued</span><span class="num">6</span></div>
+            <a class="tcard" href="#t"><span class="tcard__ref">#14</span><span class="tcard__title">Retry budget</span><span class="tcard__meta">queued 1 d</span></a>
+            <a class="tcard" href="#t"><span class="tcard__ref">#15</span><span class="tcard__title">Docs pass</span><span class="tcard__meta">+4 more</span></a>
+          </div>
+          <div class="stage is-empty"><div class="stage__head"><span class="eyebrow">Blocked</span><span class="num">0</span></div><p class="stage__empty">Nothing here</p></div>
+          <div class="stage"><div class="stage__head"><span class="eyebrow">Working</span><span class="num">1</span></div>
+            <a class="tcard" href="agent.html"><span class="tcard__ref">#7</span><span class="tcard__title">Board sync retries</span><span class="tcard__meta"><span class="status" data-status="running">41 min</span></span></a>
+          </div>
+          <div class="stage"><div class="stage__head"><span class="eyebrow">In review</span><span class="num">1</span></div>
+            <a class="tcard" data-tone="warn" href="#t" aria-selected="true"><span class="tcard__ref">#12</span><span class="tcard__title">Field mapping</span><span class="tcard__meta"><span class="status" data-status="warn">9 h, no reviewer</span></span></a>
+          </div>
+          <div class="stage"><div class="stage__head"><span class="eyebrow">Fixing</span><span class="num">1</span></div>
+            <a class="tcard" href="#t"><span class="tcard__ref">#9</span><span class="tcard__title">Status writer</span><span class="tcard__meta">round 2 fixes</span></a>
+          </div>
+          <div class="stage is-empty"><div class="stage__head"><span class="eyebrow">Shipping</span><span class="num">0</span></div><p class="stage__empty">Nothing here</p></div>
+          <div class="stage"><div class="stage__head"><span class="eyebrow">Merged today</span><span class="num">1</span></div>
+            <a class="tcard" data-tone="ok" href="#t"><span class="tcard__ref">#5</span><span class="tcard__title">Option ids</span><span class="tcard__meta"><span class="status" data-status="ok">3 h ago</span></span></a>
+          </div>
+        </div>
+        <p class="stage__fold">Blocked 0, shipping 0</p>
+      </section>
+    </div>
+
+    <aside class="card pane" aria-labelledby="why-h">
+      <div class="pane__head">
+        <div class="pane__top">
+          <span class="pane__ref">repo-b#12</span>
+          <span class="pill status" data-status="warn">in review 9 h</span>
+        </div>
+        <h2 class="pane__title" id="why-h">Field mapping</h2>
+        <p class="t3 small">proj-b; usual time in review: under 2 h</p>
+      </div>
+      <div class="answer">
+        <span class="eyebrow">Why it waits</span>
+        <p>The review slot for repo-b is held by <a class="ref" href="#t">#9</a> (round 2 fixes), so no reviewer was started for #12.</p>
+      </div>
+      <dl class="facts">
+        <dt>Pull request</dt><dd><span class="mono">#88</span> <span class="status" data-status="ok">checks green</span></dd>
+        <dt>Rounds</dt><dd>0 reviews so far</dd>
+        <dt>Claim</dt><dd>none <span class="t3">released when the PR opened</span></dd>
+        <dt>Board status</dt><dd>In review <span class="chip" data-tone="ok">matches</span></dd>
+      </dl>
+      <div class="pane__section">
+        <h3 class="eyebrow">Timeline</h3>
+        <ol class="timeline">
+          <li class="timeline__item"><time>09:58</time><span class="timeline__dot"></span><span class="timeline__text">queued, priority high</span></li>
+          <li class="timeline__item" data-tone="run"><time>10:20</time><span class="timeline__dot"></span><span class="timeline__text">worker started on model-m2</span></li>
+          <li class="timeline__item" data-tone="ok"><time>10:51</time><span class="timeline__dot"></span><span class="timeline__text">pull request #88 opened; worker ended cleanly</span></li>
+          <li class="timeline__item" data-tone="warn"><time>10:52</time><span class="timeline__dot"></span><span class="timeline__text">review wanted; waits: review slot held by #9</span></li>
+          <li class="timeline__item" data-tone="warn"><time>19:40</time><span class="timeline__dot"></span><span class="timeline__text">still waiting, same reason, 9 h</span></li>
+        </ol>
+      </div>
+      <div class="btn-row">
+        <a class="btn btn--sm" href="#t"><svg class="icon"><use href="#i-external"/></svg>Open on tracker</a>
+        <button class="btn btn--sm btn--ghost" type="button"><svg class="icon"><use href="#i-link"/></svg>Copy link</button>
+      </div>
+    </aside>
+  </div>
+</main>
+
+
+<nav class="bottom-nav" aria-label="Views">
+  <a href="home.html"><svg class="icon"><use href="#i-home"/></svg>Home</a>
+  <a href="tickets.html" aria-current="page"><svg class="icon"><use href="#i-columns"/></svg>Tickets</a>
+  <a href="limits.html"><svg class="icon"><use href="#i-gauge"/></svg>Limits</a>
+  <a href="#log"><svg class="icon"><use href="#i-list"/></svg>Log</a>
+</nav>
+</body>
+</html>

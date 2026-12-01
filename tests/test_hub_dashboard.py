@@ -189,7 +189,11 @@ class DashboardCase(unittest.TestCase):
         self.token_b = hub.add_host(store, "host-2")
         store.close()
         self.clock = [1000.0]
-        self.server = hub.make_server("127.0.0.1", 0, self.db, clock=lambda: self.clock[0])
+        # An explicit lease keeps these route tests on mechanics: the
+        # shipped default is asserted once in `HubSettingsTest`.
+        self.server = hub.make_server(
+            "127.0.0.1", 0, self.db, clock=lambda: self.clock[0], lease_ttl_s=90
+        )
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
         self.addCleanup(self.shutdown)
@@ -594,6 +598,8 @@ class PushClientTest(DashboardCase):
         reply = hub.push_heartbeat(self.url(), self.token_a, "host-1", renewals=[], snapshot=doc)
         self.assertEqual(reply["membership_epoch"], 0)
         self.assertEqual(reply["renewals"], [])
+        self.assertIsInstance(reply["now"], (int, float))
+        self.assertNotIsInstance(reply["now"], bool)
         status, payload = self.call("GET", "/v1/snapshot", token=self.token_a)
         self.assertEqual(status, 200)
         self.assertEqual(payload["hosts"][0]["snapshot"], doc)

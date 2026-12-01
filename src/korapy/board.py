@@ -38,7 +38,8 @@ import contextlib
 import json
 import os
 import sqlite3
-from dataclasses import dataclass, field
+import time
+from dataclasses import dataclass, field, replace
 
 from korapy import boardstatus
 
@@ -46,7 +47,7 @@ from korapy import paths
 
 #: Schema version stamped as ``PRAGMA user_version``. A database with a
 #: newer or unknown version fails closed instead of migrating.
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 6
 
 #: The store file inside the state dir.
 DB_NAME = "board.sqlite"
@@ -91,7 +92,7 @@ class RenameRefused(Exception):
 
 
 #: Every table keyed by tracker repo: the rename verb moves all of them.
-RENAME_TABLES = ("items", "claims", "outbox", "cursors", "status_sets", "drift")
+RENAME_TABLES = ("items", "claims", "outbox", "cursors", "status_sets", "drift", "etags")
 
 
 @dataclass
@@ -165,11 +166,12 @@ def is_ticket(item) -> bool:
 
     GitHub's issues feed returns pull requests too, and the adapters
     tag them with ``kind="pr"``. The store is the one place that
-    decides: ``upsert_item`` drops any other kind (deleting a row a
-    past sync stored), and reads never return one, so every consumer
-    skips pull requests without checking kinds itself. A missing kind
-    reads as an issue, the store's default. Linked pulls are untouched:
-    they arrive through the forge, never as ticket rows.
+    decides: ``upsert_item`` stores every kind (pull-request rows feed
+    only the board poll snapshot), and ticket reads never return one,
+    so every consumer skips pull requests without checking kinds
+    itself. A missing kind reads as an issue, the store's default.
+    Linked pulls are untouched: they arrive through the forge, never
+    as ticket rows.
     """
     return getattr(item, "kind", "issue") == "issue"
 
@@ -212,6 +214,23 @@ _DRIFT_DDL = """
         PRIMARY KEY(repo, number))
 """
 
+#: The GitHub ETags behind the transport's conditional reads: one row
+#: per repository and request path, holding the validator, the exact
+#: request URL the validator was stored from, and the last small body
+#: served with it (None when the body was declined for size). The
+#: exact URL guards the serve path: a 304 only serves the body when
+#: the request repeats the stored URL, so a resync (no `since`) never
+#: serves a feed page stored from a `since`-filtered fetch and marks
+#: nothing absent. Created by a fresh database and by the v5 to v6
+#: migration alike: one definition.
+_ETAGS_DDL = """
+    CREATE TABLE IF NOT EXISTS etags(
+        repo TEXT NOT NULL, path TEXT NOT NULL,
+        url TEXT NOT NULL DEFAULT '',
+        etag TEXT NOT NULL, body TEXT,
+        PRIMARY KEY(repo, path))
+"""
+
 
 def _migrate(conn):
     """Create the schema forward from an empty database, in one place."""
@@ -233,6 +252,7 @@ def _migrate(conn):
             confidence TEXT NOT NULL DEFAULT 'confirmed',
             external INTEGER NOT NULL DEFAULT 0,
             extra TEXT NOT NULL DEFAULT '{}',
+            from_fork INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY(repo, number));
         CREATE TABLE IF NOT EXISTS claims(
             repo TEXT NOT NULL, number INTEGER NOT NULL,
@@ -252,6 +272,7 @@ def _migrate(conn):
     conn.execute(_CURSORS_DDL)
     conn.execute(_STATUS_SETS_DDL)
     conn.execute(_DRIFT_DDL)
+    conn.execute(_ETAGS_DDL)
     conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
 
@@ -270,6 +291,23 @@ def _migrate_2_to_3(conn):
 def _migrate_3_to_4(conn):
     """Forward a version-3 database: add the board-drift verdicts table."""
     conn.execute(_DRIFT_DDL)
+    conn.execute("PRAGMA user_version=4")
+
+
+def _migrate_4_to_5(conn):
+    """Forward a version-4 database: persist the pull-request fork flag.
+
+    A fork origin never changes, so the stored flag stays authoritative
+    once written: later passes prime the tracker's fork cache from it
+    instead of spending a ``pulls/{n}`` read per pull request.
+    """
+    conn.execute("ALTER TABLE items ADD COLUMN from_fork INTEGER NOT NULL DEFAULT 0")
+    conn.execute("PRAGMA user_version=5")
+
+
+def _migrate_5_to_6(conn):
+    """Forward a version-5 database: add the GitHub ETags table."""
+    conn.execute(_ETAGS_DDL)
     conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
 
@@ -391,9 +429,47 @@ class Store:
         return self._conn.execute(
             "SELECT repo, number, kind, title, body, state, author, labels,"
             " priority, assignees, url, tracker_updated_at, fetched_at,"
-            " confidence, external, extra FROM items WHERE repo=? AND number=?",
+            " confidence, external, extra, from_fork"
+            " FROM items WHERE repo=? AND number=?",
             (repo, number),
         ).fetchone()
+
+    def _item_from_row(self, row):
+        """One cached item from a raw items row, without coordination state.
+
+        Shared by the ticket readers (which overlay claims and queued
+        writes on top) and the poll snapshot (which needs every kind,
+        including pull requests, exactly as stored).
+        """
+        try:
+            labels = json.loads(row[7])
+            assignees = json.loads(row[9])
+            extra = json.loads(row[15])
+        except ValueError as err:
+            raise StoreError(f"unusable item {row[0]}#{row[1]}: corrupt JSON: {err}")
+        if not isinstance(labels, list) or not isinstance(assignees, list):
+            raise StoreError(f"unusable item {row[0]}#{row[1]}: labels and assignees must be lists")
+        if not isinstance(extra, dict):
+            raise StoreError(f"unusable item {row[0]}#{row[1]}: extra must be an object")
+        return Item(
+            repo=row[0],
+            number=row[1],
+            kind=row[2],
+            title=row[3],
+            body=row[4],
+            state=row[5],
+            author=row[6],
+            labels=labels,
+            priority=row[8],
+            assignees=assignees,
+            url=row[10],
+            tracker_updated_at=row[11],
+            fetched_at=row[12],
+            confidence=row[13],
+            external=bool(row[14]),
+            extra=extra,
+            from_fork=bool(row[16]),
+        )
 
     def _holder(self, repo, number):
         row = self._conn.execute(
@@ -423,8 +499,9 @@ class Store:
     def _get(self, repo, number):
         """The stored item with read-your-writes overlays, or None.
 
-        A row for a pull request reads as missing: past syncs stored
-        them, and every reader skips them until a sync drops the row.
+        A row for a pull request reads as missing: the store keeps
+        them for the board poll snapshot only, and every ticket reader
+        skips them.
         """
         row = self._row(repo, number)
         if row is None or row[2] != "issue":
@@ -432,33 +509,9 @@ class Store:
         holder = self._holder(repo, number)
         queued_agent = self._queued_value(repo, number, "agent")
         queued_status = self._queued_value(repo, number, "status")
-        try:
-            labels = json.loads(row[7])
-            assignees = json.loads(row[9])
-            extra = json.loads(row[15])
-        except ValueError as err:
-            raise StoreError(f"unusable item {repo}#{number}: corrupt JSON: {err}")
-        if not isinstance(labels, list) or not isinstance(assignees, list):
-            raise StoreError(f"unusable item {repo}#{number}: labels and assignees must be lists")
-        if not isinstance(extra, dict):
-            raise StoreError(f"unusable item {repo}#{number}: extra must be an object")
-        return Item(
-            repo=row[0],
-            number=row[1],
-            kind=row[2],
-            title=row[3],
-            body=row[4],
-            state=row[5],
-            author=row[6],
-            labels=labels,
-            priority=row[8],
-            assignees=assignees,
-            url=row[10],
-            tracker_updated_at=row[11],
-            fetched_at=row[12],
-            confidence=row[13],
-            external=bool(row[14]),
-            extra=extra,
+        found = self._item_from_row(row)
+        return replace(
+            found,
             agent=holder.agent if holder else (queued_agent or ""),
             status=queued_status or "",
         )
@@ -509,11 +562,37 @@ class Store:
         Raw repo names only: ``items`` parses every row's JSON, so one
         corrupt row breaks the whole listing, while this query never
         touches row JSON and a corrupt row cannot hide the healthy
-        repos. The only resolver for the repo list the sync step fans
-        out over.
+        repos. Only repos holding issue rows are listed: pull-request
+        rows feed the board poll snapshot, never the feed sync, so a
+        repo with nothing but pull requests is not fanned out. The
+        filter reads the plain ``kind`` column, so the listing still
+        parses no row JSON. The only resolver for the repo list the
+        sync step fans out over.
         """
-        rows = self._conn.execute("SELECT DISTINCT repo FROM items ORDER BY repo").fetchall()
+        rows = self._conn.execute(
+            "SELECT DISTINCT repo FROM items WHERE kind='issue' ORDER BY repo"
+        ).fetchall()
         return [row[0] for row in rows]
+
+    def poll_snapshot(self):
+        """Every cached row as an ``Item``, issues and pull requests alike.
+
+        One bulk read, no per-row follow-ups and no coordination state:
+        the board poll reuses a row's issue facts when they already cover
+        the node's own issue time, so an unchanged card costs no per-item
+        REST call whatever repository it lives in. Ticket readers still
+        hide pull-request rows (see ``item`` and ``items``); only the
+        poll snapshot and the fork seeding read them. A corrupt row
+        raises ``StoreError`` naming the item, so the sync step falls
+        back to live reads exactly as it does for a corrupt ticket row.
+        """
+        rows = self._conn.execute(
+            "SELECT repo, number, kind, title, body, state, author, labels,"
+            " priority, assignees, url, tracker_updated_at, fetched_at,"
+            " confidence, external, extra, from_fork"
+            " FROM items ORDER BY repo ASC, number ASC"
+        ).fetchall()
+        return [self._item_from_row(row) for row in rows]
 
     def claim_of(self, repo, number):
         """The decided claim holding (``repo``, ``number``), or None.
@@ -541,6 +620,36 @@ class Store:
     def clear_cursor(self, repo, name):
         """Drop the stored cursor for ``repo`` and ``name``, if any."""
         self._conn.execute("DELETE FROM cursors WHERE repo=? AND name=?", (repo, name))
+
+    def get_etag(self, repo, path):
+        """``(etag, body, url)`` behind the transport's conditional read.
+
+        ``(None, None, "")`` when unknown. `url` is the exact request
+        URL the validator was stored from: the transport serves the
+        body on a 304 only when the request repeats it.
+        """
+        row = self._conn.execute(
+            "SELECT etag, body, url FROM etags WHERE repo=? AND path=?", (repo, path)
+        ).fetchone()
+        if row is None:
+            return None, None, ""
+        return row[0], row[1], row[2] or ""
+
+    def set_etag(self, repo, path, etag, body, url):
+        """Remember ``(etag, body, url)`` for ``(repo, path)`` (`body` may be None).
+
+        Overwrites any earlier row: only the latest validator proves
+        the next read unchanged. An empty validator is refused: it
+        could never revalidate.
+        """
+        if not isinstance(etag, str) or not etag:
+            raise ValueError(f"refusing to store an empty etag for {repo} {path}")
+        self._conn.execute(
+            "INSERT INTO etags(repo, path, etag, body, url) VALUES(?, ?, ?, ?, ?)"
+            " ON CONFLICT(repo, path) DO UPDATE SET"
+            " etag=excluded.etag, body=excluded.body, url=excluded.url",
+            (repo, path, etag, body, url),
+        )
 
     def status_set_of(self, repo, number):
         """The Status korapy last set on (``repo``, ``number``), or None.
@@ -670,17 +779,14 @@ class Store:
         drops it as overridden, and a reading that says nothing (an empty
         value, e.g. a title-only edit that left no label behind) settles
         nothing. A stale reading settles nothing either and keeps the
-        stored concepts. A reading for a pull request stores nothing: it
-        deletes a row a past sync held instead, so the next sync heals
-        stores that already hold one. The claim and the queued writes go
-        with the row: coordination state is never kept for a pull request,
-        so the mirror pass cannot write to one."""
+        stored concepts. A reading for a pull request is stored like any
+        other: only the board poll snapshot and the fork seeding read it
+        (ticket readers hide it), and its fork flag rides along because
+        a fork origin never changes. The claim and the queued writes are
+        still dropped for a pull request: coordination state is never kept
+        for one, so the mirror pass cannot write to it."""
         with _txn(self._conn):
             if not is_ticket(item):
-                self._conn.execute(
-                    "DELETE FROM items WHERE repo=? AND number=?",
-                    (item.repo, item.number),
-                )
                 self._conn.execute(
                     "DELETE FROM claims WHERE repo=? AND number=?",
                     (item.repo, item.number),
@@ -689,7 +795,6 @@ class Store:
                     "UPDATE outbox SET state=?, reason=? WHERE repo=? AND number=? AND state=?",
                     (DROPPED, "not-a-ticket", item.repo, item.number, QUEUED),
                 )
-                return
             stored = self._row(item.repo, item.number)
             external = bool(
                 (stored and stored[14]) or is_external(item.author, operators, item.from_fork)
@@ -715,8 +820,9 @@ class Store:
                 self._conn.execute(
                     "INSERT INTO items(repo, number, kind, title, body, state,"
                     " author, labels, priority, assignees, url,"
-                    " tracker_updated_at, fetched_at, confidence, external, extra)"
-                    " VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    " tracker_updated_at, fetched_at, confidence, external, extra,"
+                    " from_fork)"
+                    " VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         item.repo,
                         item.number,
@@ -734,6 +840,7 @@ class Store:
                         CONFIRMED,
                         int(external),
                         extra,
+                        int(bool(item.from_fork)),
                     ),
                 )
             else:
@@ -741,7 +848,8 @@ class Store:
                     self._conn.execute(
                         "UPDATE items SET kind=?, title=?, body=?, state=?,"
                         " author=?, labels=?, priority=?, assignees=?, url=?,"
-                        " tracker_updated_at=?, fetched_at=?, external=?, extra=?"
+                        " tracker_updated_at=?, fetched_at=?, external=?, extra=?,"
+                        " from_fork=?"
                         " WHERE repo=? AND number=?",
                         (
                             item.kind,
@@ -757,14 +865,22 @@ class Store:
                             now,
                             int(external),
                             extra,
+                            int(bool(item.from_fork)),
                             item.repo,
                             item.number,
                         ),
                     )
                 else:
                     self._conn.execute(
-                        "UPDATE items SET fetched_at=?, external=? WHERE repo=? AND number=?",
-                        (now, int(external), item.repo, item.number),
+                        "UPDATE items SET fetched_at=?, external=?, from_fork=?"
+                        " WHERE repo=? AND number=?",
+                        (
+                            now,
+                            int(external),
+                            int(bool(item.from_fork)),
+                            item.repo,
+                            item.number,
+                        ),
                     )
             for row in self._queued(item.repo, item.number):
                 _id, _, _, queued_field, queued_value, created_at, _, _, _ = row
@@ -1073,6 +1189,29 @@ class Store:
             )
 
 
+def _backup_before_migrate(store, target):
+    """Snapshot the store beside itself before migrating, and prune old backups.
+
+    Proof before removal: a migration rewrites the database file, so
+    the pre-migration image is kept first and a failed backup fails
+    closed instead of migrating. The backup name is the rename verb's
+    backup name (one fact, one place), uniquified when the second does
+    not clash; the import stays local so this module never cycles
+    through the rename verb's own imports at load time.
+    """
+    from korapy import reponame
+
+    candidate = reponame.backup_path(target, time.time())
+    stem, suffix = os.path.splitext(candidate)
+    extra = 1
+    while os.path.exists(candidate):
+        extra += 1
+        candidate = f"{stem}-{extra}{suffix}"
+    store.backup_into(candidate)
+    reponame.prune_backups(os.path.dirname(target) or ".")
+    return candidate
+
+
 def open_store(path=None):
     """Open the board store, creating it owner-only when missing, and
     tightening a pre-existing file to owner-only on every open. A newer
@@ -1101,18 +1240,18 @@ def open_store(path=None):
         if version == 0:
             with _txn(conn):
                 _migrate(conn)
-        elif version == 1:
+        elif version in (1, 2, 3, 4, 5):
+            _backup_before_migrate(store, target)
             with _txn(conn):
-                _migrate_1_to_2(conn)
-                _migrate_2_to_3(conn)
-                _migrate_3_to_4(conn)
-        elif version == 2:
-            with _txn(conn):
-                _migrate_2_to_3(conn)
-                _migrate_3_to_4(conn)
-        elif version == 3:
-            with _txn(conn):
-                _migrate_3_to_4(conn)
+                if version <= 1:
+                    _migrate_1_to_2(conn)
+                if version <= 2:
+                    _migrate_2_to_3(conn)
+                if version <= 3:
+                    _migrate_3_to_4(conn)
+                if version <= 4:
+                    _migrate_4_to_5(conn)
+                _migrate_5_to_6(conn)
         elif version != SCHEMA_VERSION:
             raise StoreError(
                 f"board store {target} has schema version {version},"

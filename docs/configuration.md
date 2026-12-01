@@ -82,6 +82,17 @@ opaque and display names are comments only. Details:
 [`07-board-fields.md`](07-board-fields.md) and
 [`11-board-standard.md`](11-board-standard.md).
 
+`board.ready` is the dispatch label, read project-wide from the
+top-level `[board]` table: when it names a label, the ready-made
+policy selects only tickets carrying that label; when it is empty
+(the default for existing projects) every startable ticket selects as
+before. `korapy init` writes `ready = "ready"` for new projects. A
+custom policy that declares `ready` receives the same value, while one
+that does not keeps selecting as before. Set it at the top level, not
+in a `[[repo]]` entry: a per-entry value does not gate dispatch, and a
+per-entry `[repo.board]` table collides with the mapping table setup
+appends there.
+
 ## Host budget
 
 With no `[resources.host]` table nothing is enforced: launches set no
@@ -131,6 +142,20 @@ sit strictly below their base and never touch protected ground
 (home, clones, worktree roots, state, sessions, cache, ledgers).
 Details: [`15-project-hygiene.md`](15-project-hygiene.md).
 
+## GitHub transport
+
+The loop's GitHub reads run over one keep-alive HTTPS connection per
+host instead of one `gh` subprocess per call, and repeat reads
+revalidate with the stored ETag (`If-None-Match`): a 304 answer serves
+the stored body and spends no REST budget. The token comes from
+`gh auth token` once per pass, held in memory only, never written,
+logged, or placed in an argument list. Validators live in the board
+store's `etags` table, keyed by repository and request path; the
+v5-to-v6 schema migration writes a backup beside the store first.
+`github.transport` falls back to the `gh` subprocess runner, and
+`korapy doctor` names the transport in use in its `github-transport`
+row.
+
 ## Settings
 
 One row per registered setting: the key, its built-in default, and
@@ -150,7 +175,7 @@ what it means. Do not edit this table by hand.
 | `board.hold_label` | `'hold'` | label that holds a ticket for a human |
 | `board.item_max_age_s` | `300` | seconds before a freshness-gated read re-reads a board row live |
 | `board.poll_pages` | `5` | board poll page cap per pass (default: small) |
-| `board.ready` | `'ready'` | label that makes an issue eligible |
+| `board.ready` | `''` | issue label dispatch requires when non-empty (empty means every issue is eligible) |
 | `board.schema_max_age_s` | `3600` | seconds before the board step refreshes the cached board schema |
 | `board.status_per_pass` | `20` | board Status writes per repo per pass (default: 20; 0 or less syncs nothing) |
 | `checks.no_em_dash` | `True` | takeoff refuses added lines and bodies with an em-dash |
@@ -168,7 +193,7 @@ what it means. Do not edit this table by hand.
 | `drive.area_prefix` | `''` | label prefix naming ticket areas for the area lock (empty means off; for example "area:") |
 | `drive.fix_round_threshold` | `'normal'` | lowest review finding severity that still opens a fix round (high, normal or low): an approving review below it is merge-ready |
 | `drive.max_starts_per_day` | `50` | real starts one dispatch pass may launch per calendar day (plans never count) |
-| `drive.period` | `'*:0/5'` | systemd OnCalendar cadence at which the installed timer wakes a pass |
+| `drive.period` | `'5min'` | systemd timespan the installed timer waits after one pass ends before it starts the next |
 | `drive.pulls_max_calls` | `20` | max GitHub calls one pass spends listing open pulls plus recently updated closed pulls (tickets past the cap fail closed) |
 | `eligibility.milestone_first` | `False` | order one project's start requests by milestone first (earliest due date, then version title, unmilestoned and closed-milestone last) instead of by priority alone |
 | `freeze.max_age_s` | `86400` | age in seconds after which a standing freeze warns in doctor instead of silently blocking starts |
@@ -176,12 +201,13 @@ what it means. Do not edit this table by hand.
 | `git.commits.conventional` | `True` | enforce Conventional Commits |
 | `git.worktrees` | `'.worktrees/'` | worktree root, relative to the clone |
 | `github.retry_max_wait_s` | `1800` | seconds a GitHub call may wait out a rate limit for its reset before giving up (exit 3) |
+| `github.transport` | `'http'` | GitHub API transport for the loop's read paths: stdlib HTTPS or the gh subprocess |
 | `hub.heartbeat_s` | `30` | seconds between hub heartbeats |
 | `hub.host_id` | `''` | this host's operator-assigned hub id (empty means unregistered, hub mode refused) |
-| `hub.lease_ttl_s` | `90` | seconds a hub claim grant stays valid |
+| `hub.lease_ttl_s` | `1260` | seconds a hub claim grant stays valid |
 | `hub.stale_after_s` | `90` | seconds after the last heartbeat a host reads stale on the merged dashboard |
 | `hub.url` | `''` | address of the hub, for example http://host-1:8000 (empty means single-host) |
-| `merge.auto` | `True` | the drive pass merges a pull request that meets every readiness criterion; false only reports readiness, never merges |
+| `merge.auto` | `False` | the drive pass merges a pull request that meets every readiness criterion; false only reports readiness, never merges (opt in per project by setting merge.auto = true) |
 | `merge.method` | `'squash'` | how korapy merge lands a PR: a squash, or a merge commit |
 | `prompts.research` | `''` | override file for the research prompt (relative to the ops root) |
 | `prompts.reviewer` | `''` | override file for the reviewer prompt (relative to the ops root) |

@@ -619,6 +619,36 @@ def _note_run_headers(args: list[str], text: str) -> str:
         return body
 
 
+def _note_headers_on(pacer, headers: dict, default_resource: str) -> None:
+    """Fold one answer's header mapping into the bucket, downward only.
+
+    The shared core behind both note paths: `gh api -i` text (split
+    first) and the stdlib transport's response mapping (lower-cased
+    first, since the wire case varies). Only an answer carrying both
+    reported headers moves the pacer, and only through
+    `note_reported` (downward only). A pacer double with no such
+    method (older test fakes) is a no-op. An unknown resource folds
+    into the default instead of breaking a call that already answered.
+    """
+    lowered = {str(key).lower(): value for key, value in dict(headers or {}).items()}
+    try:
+        remaining = float(lowered["x-ratelimit-remaining"])
+        reset = float(lowered["x-ratelimit-reset"])
+    except (KeyError, ValueError, TypeError):
+        return
+    note = getattr(pacer, "note_reported", None)
+    if not callable(note):
+        return
+    resource = lowered.get("x-ratelimit-resource") or default_resource
+    try:
+        note(resource, remaining, reset)
+    except ValueError:
+        # An unknown resource never breaks a call that already
+        # answered: it folds into the default resource instead.
+        if resource != default_resource:
+            note(default_resource, remaining, reset)
+
+
 def _note_rate_limit_headers(pacer, text: str, default_resource: str) -> str:
     """Note one answer's reported rate limit on `pacer`; return its body.
 
@@ -629,22 +659,27 @@ def _note_rate_limit_headers(pacer, text: str, default_resource: str) -> str:
     body, headers = split_rate_limit_headers(text or "")
     if not headers:
         return body
-    try:
-        remaining = float(headers["x-ratelimit-remaining"])
-        reset = float(headers["x-ratelimit-reset"])
-    except (KeyError, ValueError):
-        return body
-    note = getattr(pacer, "note_reported", None)
-    if callable(note):
-        resource = headers.get("x-ratelimit-resource") or default_resource
-        try:
-            note(resource, remaining, reset)
-        except ValueError:
-            # An unknown resource never breaks a call that already
-            # answered: it folds into the default resource instead.
-            if resource != default_resource:
-                note(default_resource, remaining, reset)
+    _note_headers_on(pacer, headers, default_resource)
     return body
+
+
+def note_transport_headers(headers: dict, default_resource: str) -> None:
+    """Fold one transport answer's reported limits into the shared bucket.
+
+    `headers` is the stdlib transport's response header mapping (any
+    case); `default_resource` is "core" for REST and "graphql" for the
+    GraphQL read. Only an answer carrying both reported headers moves
+    the pacer, downward only, the way the subprocess path does through
+    the `-i` text. Best-effort and never raising: a bucket that cannot
+    be written never breaks a call that already answered. The transport
+    calls this for its paced answers (success and failure alike); the
+    subprocess path notes through the `-i` text instead, so both
+    selections learn the same signal (docs/19, section 5).
+    """
+    try:
+        _note_headers_on(_pacer(), headers or {}, default_resource)
+    except Exception:
+        pass
 
 
 def _include_args(args: list[str]) -> list[str]:
@@ -654,24 +689,66 @@ def _include_args(args: list[str]) -> list[str]:
     return list(args)
 
 
-def graphql(query: str, run=None, pacer=None, **variables) -> dict:
+def _log_call(argv, *, caller, shape, exit_code, duration_s, throttled) -> None:
+    """Append one redacted line for an in-process call to the shared log.
+
+    Best-effort: a log that cannot be written never breaks a call that
+    already answered. The log, its redaction and its path live in
+    `korapy.github.ghshim`; the import stays local so the shim's own
+    top-level `gh` import never cycles.
+    """
+    try:
+        from korapy.github import ghshim
+
+        ghshim.append_call(
+            caller=caller,
+            argv=list(argv),
+            exit_code=exit_code,
+            duration_s=duration_s,
+            throttled=throttled,
+            paced=True,
+            shape=shape,
+        )
+    except Exception:
+        pass
+
+
+def _rest_shape(argv) -> str | None:
+    """A redacted shape token for a REST call: the redacted short argv joined.
+
+    The words are already redacted (`short_argv` blanks non-plain words),
+    so endpoint paths and bodies never reach the log. None when even the
+    redacted words are empty.
+    """
+    try:
+        from korapy.github import ghshim
+
+        return " ".join(ghshim.short_argv(argv)) or None
+    except Exception:
+        return None
+
+
+def graphql(query: str, run=None, pacer=None, caller="drive", **variables) -> dict:
     """Run a GraphQL query and return its `data` payload, paced by the
     machine-wide bucket. A mutation costs GRAPHQL_MUTATION_COST, a
     read GRAPHQL_CALL_COST; a rate-limit answer starts a shared cooldown.
 
     `run` and `pacer` are injected for tests and default to the real
     ones: `run(args, paced=True)` runs `gh`, and the pacer meters the
-    shared bucket. Their names are reserved for these seams and are
+    shared bucket. `caller` names the call-log tag (default `"drive"`).
+    Their names are reserved for these seams and are
     never sent as variables: every other keyword becomes a `-f`/`-F`
     variable (lists and dicts expand to bracketed flags, so option
-    lists ride along), and a query needing variables named `run` or
-    `pacer` cannot go through this function as written."""
+    lists ride along), and a query needing variables named `run`,
+    `pacer` or `caller` cannot go through this function as written.
+    Every attempt appends one redacted line to the shared call log."""
     active_pacer = _pacer() if pacer is None else pacer
     # The parameter shadows the module's `run`: fall back to it by name,
     # so tests patching the module attribute still steer the default.
     active_run = globals()["run"] if run is None else run
     args = graphql_args(query, variables)
     cost = GRAPHQL_MUTATION_COST if re.search(r"\bmutation\b", query) else GRAPHQL_CALL_COST
+    start = time.monotonic()
     active_pacer.acquire(cost=cost, resource="graphql")
     try:
         payload = json.loads(
@@ -679,17 +756,37 @@ def graphql(query: str, run=None, pacer=None, **variables) -> dict:
         )
     except GhError as err:
         _note_rate_limit_headers(active_pacer, err.output, "graphql")
-        if is_rate_limited(str(err)):
+        throttled = is_rate_limited(str(err))
+        if throttled:
             active_pacer.cooldown(retry_after_s(str(err)))
-            raise
-        if is_rate_limited(err.output):
+        elif is_rate_limited(err.output):
             # The errors body rides on a failed run: `gh api graphql`
             # exits non-zero on any GraphQL `errors` entry, so the
             # rate-limit answer lives in the output, not the message.
             # Normalize it so the reset-wait retry sees every form.
             text = err.output or ""
             active_pacer.cooldown(retry_after_s(text))
-            raise GhError("unavailable", text, output=text) from err
+            err = GhError("unavailable", text, output=text)
+            throttled = True
+        _log_call(
+            args,
+            caller=caller,
+            shape=None,
+            exit_code=1,
+            duration_s=time.monotonic() - start,
+            throttled=throttled,
+        )
+        raise err
+    except Exception:
+        # A corrupt body still spent the call, so it still logs.
+        _log_call(
+            args,
+            caller=caller,
+            shape=None,
+            exit_code=1,
+            duration_s=time.monotonic() - start,
+            throttled=False,
+        )
         raise
     if payload.get("errors"):
         errors = payload["errors"]
@@ -699,8 +796,32 @@ def graphql(query: str, run=None, pacer=None, **variables) -> dict:
         types = {entry.get("type") for entry in errors if isinstance(entry, dict)}
         if "RATE_LIMITED" in types or is_rate_limited(text):
             active_pacer.cooldown(retry_after_s(text))
+            _log_call(
+                args,
+                caller=caller,
+                shape=None,
+                exit_code=1,
+                duration_s=time.monotonic() - start,
+                throttled=True,
+            )
             raise GhError("unavailable", text)
+        _log_call(
+            args,
+            caller=caller,
+            shape=None,
+            exit_code=1,
+            duration_s=time.monotonic() - start,
+            throttled=False,
+        )
         raise GhError("other", text)
+    _log_call(
+        args,
+        caller=caller,
+        shape=None,
+        exit_code=0,
+        duration_s=time.monotonic() - start,
+        throttled=False,
+    )
     return payload["data"]
 
 
@@ -710,6 +831,7 @@ def paced_run(
     timeout: float | None = GH_TIMEOUT_S,
     run=None,
     pacer=None,
+    caller="drive",
 ) -> str:
     """Run a REST `gh` call through the shared bucket.
 
@@ -719,22 +841,55 @@ def paced_run(
     starts the shared cooldown, like `graphql` does.
 
     `run` and `pacer` are injected for tests and default to the real
-    ones, the same way the REST adapter takes `run`.
+    ones, the same way the REST adapter takes `run`. `caller` names the
+    call-log tag (default `"drive"`). Every attempt appends one redacted
+    line to the shared call log.
     """
     active_pacer = _pacer() if pacer is None else pacer
     # The parameter shadows the module's `run`: fall back to it by name,
     # so tests patching the module attribute still steer the default.
     active_run = globals()["run"] if run is None else run
+    start = time.monotonic()
     active_pacer.acquire(cost=cost, resource="core")
+    shape = _rest_shape(args)
     try:
-        return _note_rate_limit_headers(
+        out = _note_rate_limit_headers(
             active_pacer, active_run(args, timeout=timeout, paced=True), "core"
         )
     except GhError as err:
         _note_rate_limit_headers(active_pacer, err.output, "core")
-        if is_rate_limited(str(err)):
+        throttled = is_rate_limited(str(err))
+        if throttled:
             active_pacer.cooldown(retry_after_s(str(err)))
+        _log_call(
+            args,
+            caller=caller,
+            shape=shape,
+            exit_code=1,
+            duration_s=time.monotonic() - start,
+            throttled=throttled,
+        )
         raise
+    except Exception:
+        # A failing seam still spent the call, so it still logs.
+        _log_call(
+            args,
+            caller=caller,
+            shape=shape,
+            exit_code=1,
+            duration_s=time.monotonic() - start,
+            throttled=False,
+        )
+        raise
+    _log_call(
+        args,
+        caller=caller,
+        shape=shape,
+        exit_code=0,
+        duration_s=time.monotonic() - start,
+        throttled=False,
+    )
+    return out
 
 
 class _ResetWaitPacer:

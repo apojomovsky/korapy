@@ -30,12 +30,14 @@ from korapy import (
     admission,
     boarddoctor,
     deps,
-    drive,
+    drivestate,
     freeze,
     heavy,
     host_ledger,
     hub,
     launch,
+    merge,
+    models,
     paths,
     pressure,
     profiles,
@@ -82,6 +84,17 @@ class AreaSite(NamedTuple):
     prefix: str
     area_column: bool
     unreadable: int
+
+
+class MergeAutoSite(NamedTuple):
+    """One project's auto-merge reading for the doctor rows.
+
+    `auto` is the resolved `merge.auto` for the project: true means
+    the drive pass merges a ready pull request without a human.
+    """
+
+    project: str
+    auto: bool
 
 
 class HubProbe(NamedTuple):
@@ -220,6 +233,10 @@ class Env(NamedTuple):
     #: None means the caller has no reading, and then the report
     #: carries no `area:*` rows.
     area_sites: Sequence[AreaSite] | None = None
+    #: Per-project auto-merge readings, gathered once by production.
+    #: None means the caller has no reading, and then the report
+    #: carries no `merge-auto:*` rows.
+    merge_auto_sites: Sequence[MergeAutoSite] | None = None
     #: The freeze reading: the dict `freeze.freeze_view` returns, the
     #: exception reading it raised, or None. None means the caller has
     #: no reading, and then the report carries no freeze row.
@@ -227,6 +244,16 @@ class Env(NamedTuple):
     #: The `freeze.max_age_s` setting the staleness warning reads
     #: against, resolved once by production.
     freeze_max_age_s: int = freeze.DEFAULT_MAX_AGE_S
+    #: The drive pass reading: the dict `load_pass_view` returns (with
+    #: `pending_since`, the last `pass_start` with no `pass_end` after
+    #: it, or None when every pass finished), or None. None means the
+    #: caller has no reading, and then the report carries no
+    #: `drive-pass` row.
+    pass_view: Mapping[str, object] | None = None
+    #: The selected GitHub transport (`"http"` or `"gh"`), resolved
+    #: once by production. None means the caller has no reading, and
+    #: then the report carries no `github-transport` row.
+    github_transport: str | None = None
 
 
 def _check_deps(results: Sequence[deps.Result], error: str | None = None) -> list[Check]:
@@ -331,7 +358,7 @@ def _check_drive_timer(state: str | None) -> list[Check]:
             Check(
                 "drive-timer",
                 "ok",
-                f"the user timer {drive.TIMER_NAME} is enabled",
+                f"the user timer {drivestate.TIMER_NAME} is enabled",
                 "",
             )
         ]
@@ -340,7 +367,7 @@ def _check_drive_timer(state: str | None) -> list[Check]:
             Check(
                 "drive-timer",
                 "warn",
-                f"the user timer {drive.TIMER_NAME} is installed but not enabled",
+                f"the user timer {drivestate.TIMER_NAME} is installed but not enabled",
                 "run `korapy drive install-timer`",
             )
         ]
@@ -349,8 +376,8 @@ def _check_drive_timer(state: str | None) -> list[Check]:
             Check(
                 "drive-timer",
                 "warn",
-                f"the user timer {drive.TIMER_NAME} is masked and cannot start",
-                f"run `systemctl --user unmask {drive.TIMER_NAME}`, "
+                f"the user timer {drivestate.TIMER_NAME} is masked and cannot start",
+                f"run `systemctl --user unmask {drivestate.TIMER_NAME}`, "
                 "then `korapy drive install-timer`",
             )
         ]
@@ -360,7 +387,7 @@ def _check_drive_timer(state: str | None) -> list[Check]:
         Check(
             "drive-timer",
             "warn",
-            f"the user timer {drive.TIMER_NAME} is not installed ({state})",
+            f"the user timer {drivestate.TIMER_NAME} is not installed ({state})",
             "run `korapy drive install-timer`",
         )
     ]
@@ -443,6 +470,33 @@ def _check_area_sites(sites: Sequence[AreaSite] | None) -> list[Check]:
                     "with (pulls unreadable): the lock is serializing on an outage",
                     "set drive.area_fail_open during a known outage, then run "
                     "`korapy doctor` again",
+                )
+            )
+    return found
+
+
+def _check_merge_auto(sites: Sequence[MergeAutoSite] | None) -> list[Check]:
+    """Auto-merge warnings, one per opted-in project.
+
+    None means the caller has no reading: no rows. A project with
+    `merge.auto` on warns: the drive pass merges a ready pull
+    request there without a human, so the opt-in stays visible
+    after the default flip. A project with it off (the default)
+    reports nothing.
+    """
+    if sites is None:
+        return []
+    found = []
+    for site in sites:
+        if site.auto:
+            found.append(
+                Check(
+                    f"merge-auto:{site.project}",
+                    "warn",
+                    f"project {site.project} sets merge.auto = true: the drive pass "
+                    "merges a ready pull request without a human",
+                    "set merge.auto = false in korapy.toml to report readiness only, "
+                    "then run `korapy doctor` again",
                 )
             )
     return found
@@ -798,6 +852,66 @@ def check_freeze(view: Mapping[str, object] | Exception | None, max_age_s: int) 
     ]
 
 
+def check_drive_pass(
+    view: Mapping[str, object] | None, *, now: float, timeout_s: float
+) -> list[Check]:
+    """The `drive-pass` row: quiet unless a pass started with no end past the timeout.
+
+    No reading, a finished journal (every `pass_start` matched by a
+    later `pass_end`), or a pass still inside its start timeout carries
+    no row. A `pass_start` older than `timeout_s` with no `pass_end`
+    after it warns: the pass may be hung holding the drive lock, and
+    the service timeout is the bound it should already have tripped.
+    """
+    if view is None:
+        return []
+    pending = view.get("pending_since")
+    if not isinstance(pending, (int, float)) or isinstance(pending, bool):
+        return []
+    if now - pending <= timeout_s:
+        return []
+    age = quotacli.format_age(now - pending)
+    return [
+        Check(
+            "drive-pass",
+            "warn",
+            f"a drive pass started {age} ago with no pass end "
+            f"(older than the {int(timeout_s)}s pass start timeout)",
+            "check whether a drive pass is still running, then run `korapy drive` again",
+        )
+    ]
+
+
+def _check_github_transport(value: str | None) -> list[Check]:
+    """The GitHub transport row: which runner the loop's reads use.
+
+    No row without a reading. Any other value reads as the stdlib
+    transport (the setting only allows the two spellings, so an
+    unexpected one is a caller bug, never a second fallback): the row
+    names what the loop runs, the way the profile rows name what the
+    launcher runs.
+    """
+    if value is None:
+        return []
+    if value == "gh":
+        return [
+            Check(
+                "github-transport",
+                "ok",
+                "GitHub reads run through the gh subprocess (github.transport=gh)",
+                "",
+            )
+        ]
+    return [
+        Check(
+            "github-transport",
+            "ok",
+            "GitHub reads run through the stdlib HTTPS transport (keep-alive, conditional)",
+            "",
+        )
+    ]
+
+
 def _check_repos(sites: Sequence[repodoctor.RepoSite]) -> list[Check]:
     """The remote-dependent rows: warn without a remote, strict with one.
 
@@ -1077,15 +1191,46 @@ def _check_profile_default(state: ProfileState) -> list[Check]:
     return [Check("profile-default", "fail", detail, profiles.MISSING_DEFAULT_FIX)]
 
 
+def _check_profile_models(state: ProfileState) -> list[Check]:
+    """The `profile-models` warning: the default profile names no model.
+
+    A default profile on a runtime with its own default model
+    (`models.missing_default_chain`) and no `[models.default]` chain
+    runs every launch and resume on the runtime's default, which may
+    cost more than a chained model. A warning, never a fail: the runs
+    still pass the quota gate. No declared default, a broken
+    declaration, or a declared chain carries no row.
+    """
+    if state.error is not None:
+        return []
+    default = profiles.declared_default(state.parsed)
+    if default is None:
+        return []
+    if not models.missing_default_chain(default.runtime, default.models):
+        return []
+    return [
+        Check(
+            "profile-models",
+            "warn",
+            f"profile {default.name!r} uses runtime {default.runtime!r} with no "
+            "[models.default] chain: every launch and resume runs the "
+            "runtime's own default model",
+            "declare [profiles.default.models.default] with a chain, "
+            'e.g. chain = ["provider-a/model-x"], then run `korapy doctor` again',
+        )
+    ]
+
+
 def check_profiles(state: ProfileState, dep_results) -> list[Check]:
-    """The profile rows: declarations, runtimes, override, default and shadows.
+    """The profile rows: declarations, runtimes, override, default, models, shadows.
 
     Pure over the readings in `state`: declarations validate, every
     selection, pin, override and committed default names a declared
     profile, every referenced runtime resolves, an expired override
     fails until reset, and a missing default over declared profiles (or
     over none at all) fails naming the fix. Unknown runtime, missing
-    binary, expiry and a missing default fail; a shadowed name is a note.
+    binary, expiry and a missing default fail; a shadowed name and a
+    missing default chain on a default-model runtime are notes.
     """
     if state.error is not None:
         return [
@@ -1097,12 +1242,19 @@ def check_profiles(state: ProfileState, dep_results) -> list[Check]:
         *_check_profile_runtimes(state, dep_results),
         *_check_profile_override(state),
         *_check_profile_default(state),
+        *_check_profile_models(state),
         *_check_profile_shadows(state),
     ]
 
 
-def run_checks(env: Env) -> list[Check]:
-    """Every check, in report order. Pure over the seams in `env`."""
+def run_checks(env: Env, *, now: float | None = None) -> list[Check]:
+    """Every check, in report order. Pure over the seams in `env`.
+
+    `now` is the clock the `drive-pass` staleness reads against;
+    None reads the wall clock, so existing callers keep working and
+    tests pin the time.
+    """
+    moment = time.time() if now is None else now
     return [
         *_check_deps(env.dep_results, env.deps_error),
         _check_accounts(env.account_problems),
@@ -1112,7 +1264,13 @@ def run_checks(env: Env) -> list[Check]:
         _check_manager(env.unit_prefix, env.list_fn),
         *_check_drive_timer(env.timer_state),
         *_check_drive_projects(env.project_problems, env.project_policies),
+        *check_drive_pass(
+            env.pass_view,
+            now=moment,
+            timeout_s=drivestate.SERVICE_TIMEOUT_START_SEC,
+        ),
         *_check_area_sites(env.area_sites),
+        *_check_merge_auto(env.merge_auto_sites),
         *check_freeze(env.freeze_view, env.freeze_max_age_s),
         *_check_readers(env.reader_errors),
         *check_quota(env.quota_view),
@@ -1120,6 +1278,7 @@ def run_checks(env: Env) -> list[Check]:
         *check_max_time(env.max_time_s, env.registry_rows, env.reviewer_max_time_s),
         _check_prompts(env.prompts_invalid, env.prompts_stale, env.prompts_error),
         *_check_boards(env),
+        *_check_github_transport(env.github_transport),
         *_check_repos(env.repo_sites),
         *_check_disk(env.disk),
         *_check_resources(env),
@@ -1909,7 +2068,7 @@ def load_area_report() -> list[AreaSite] | None:
     except (projects.ProjectsError, paths.PathError, settings.SettingsError, OSError):
         return None
     try:
-        with open(drive.journal_path(), encoding="utf-8") as handle:
+        with open(drivestate.journal_path(), encoding="utf-8") as handle:
             raw = handle.read().splitlines()
     except OSError:
         raw = []
@@ -1944,6 +2103,71 @@ def load_area_report() -> list[AreaSite] | None:
                 break
         sites.append(AreaSite(project.name, prefix, column, counts.get(project.name, 0)))
     return sites
+
+
+def load_merge_auto_report() -> list[MergeAutoSite] | None:
+    """Per-project auto-merge readings for the live report, or None.
+
+    A project whose resolved `merge.auto` is on reports it, so the
+    opt-in stays visible; the off default reports nothing. Every
+    fallible gathering degrades to report data, never a traceback:
+    an unreadable registry reads as no reading (the projects row
+    already fails), and a project whose config does not resolve is
+    skipped (its settings error already reads through that row).
+    Only the CLI calls this; tests inject MergeAutoSite data
+    instead.
+    """
+    try:
+        registered = projects.load_all()
+    except (projects.ProjectsError, paths.PathError, settings.SettingsError, OSError):
+        return None
+    sites = []
+    for project in registered:
+        try:
+            auto = settings.load(root=project.root)[merge.AUTO_SETTING]
+        except settings.SettingsError:
+            continue
+        sites.append(MergeAutoSite(project.name, bool(auto)))
+    return sites
+
+
+def load_pass_view() -> dict | None:
+    """The drive pass reading for the live report, or None.
+
+    `{"pending_since": at}` names the last `pass_start` with no
+    `pass_end` after it; `{"pending_since": None}` when every pass
+    finished. A missing or unreadable journal is None (no row: with no
+    reading the row cannot judge). Blank and corrupt lines are
+    skipped, the way the area report reads the same journal. Only the
+    live journal is read: a `pass_start` rotated into an archive with
+    no later `pass_end` in range goes quiet, so the row judges the
+    recent window, not the whole history. Only the
+    CLI calls this; tests inject the view directly.
+    """
+    try:
+        with open(drivestate.journal_path(), encoding="utf-8") as handle:
+            raw = handle.read().splitlines()
+    except OSError:
+        return None
+    pending: float | None = None
+    for line in raw:
+        if not line.strip():
+            continue
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(entry, dict):
+            continue
+        event = entry.get("event")
+        at = entry.get("at")
+        if not isinstance(at, (int, float)) or isinstance(at, bool):
+            continue
+        if event == "pass_start":
+            pending = float(at)
+        elif event == "pass_end":
+            pending = None
+    return {"pending_since": pending}
 
 
 def load_project_problems() -> list[str]:
@@ -2034,7 +2258,7 @@ def load_timer_state() -> str:
     timer row reads, or `unreachable: ...` when the manager cannot
     be asked. Only the CLI calls this; tests never call this."""
     try:
-        return drive.timer_state()
+        return drivestate.timer_state()
     except units.Unreachable as err:
         return f"unreachable: {err}"
 
@@ -2271,6 +2495,7 @@ def production_env() -> Env:
     )
     project_problems, project_policies = load_project_report()
     area_sites = load_area_report()
+    merge_auto_sites = load_merge_auto_report()
     timer_state = load_timer_state()
     try:
         freeze_max_age_s = (
@@ -2283,6 +2508,12 @@ def production_env() -> Env:
     hub_auth = load_hub_auth(hub_url)
     hub_probe = load_hub_probe(hub_url, hub_token)
     profile_state = load_profile_state(resolved, settings_error)
+    try:
+        from korapy.github import transport as ghtransport
+
+        github_transport = ghtransport.transport_name(resolved) if resolved is not None else None
+    except (KeyError, settings.SettingsError, ValueError):
+        github_transport = None
     return Env(
         dep_results=dep_results,
         deps_error=deps_error,
@@ -2312,7 +2543,9 @@ def production_env() -> Env:
         project_problems=project_problems,
         project_policies=project_policies,
         area_sites=area_sites,
+        merge_auto_sites=merge_auto_sites,
         timer_state=timer_state,
+        pass_view=load_pass_view(),
         freeze_view=load_freeze_view(resolved),
         freeze_max_age_s=freeze_max_age_s,
         hub_url=hub_url or None,
@@ -2320,6 +2553,7 @@ def production_env() -> Env:
         hub_probe=hub_probe,
         profile_state=profile_state,
         quota_view=load_quota_view(resolved),
+        github_transport=github_transport,
     )
 
 
