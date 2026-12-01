@@ -28,6 +28,7 @@ import json
 import os
 import time
 
+from korapy import paths
 from korapy.coord import LEASE_DIRNAME
 
 
@@ -91,7 +92,7 @@ def events_lock_path(root=None):
 @contextlib.contextmanager
 def _locked(exclusive=True, root=None):
     path = events_lock_path(root)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    paths.ensure_dir(os.path.dirname(path))
     with open(path, "a+") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
         try:
@@ -166,7 +167,7 @@ def _resolved_old(row, now_epoch, keep_s):
 
 def _write_rows(rows, root=None):
     path = events_path(root)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    paths.ensure_dir(os.path.dirname(path))
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as handle:
         for row in rows:

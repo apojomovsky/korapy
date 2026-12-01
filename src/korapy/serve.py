@@ -263,14 +263,16 @@ def mint_token(path: str) -> None:
     file already exists: replacing a live credential must be explicit.
     The token is returned to no one; the caller never prints it.
     """
+    from korapy import paths as paths_mod
+
     parent = os.path.dirname(path)
     if parent:
         try:
-            os.makedirs(parent, exist_ok=True)
+            paths_mod.ensure_dir(parent)
         except OSError as err:
             raise ServeError(f"cannot create token dir {parent}: {err}") from None
     try:
-        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, paths_mod.FILE_MODE)
     except FileExistsError:
         raise ServeError(f"token file {path} already exists") from None
     except OSError as err:
@@ -278,7 +280,7 @@ def mint_token(path: str) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(secrets.token_hex(32) + "\n")
-        os.chmod(path, 0o600)
+        os.chmod(path, paths_mod.FILE_MODE)
     except OSError as err:
         try:
             os.unlink(path)
