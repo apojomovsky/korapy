@@ -156,7 +156,7 @@ def log_event(path, event):
     """Append one JSON object line to the drive journal, rotating as needed."""
     directory = os.path.dirname(path)
     if directory:
-        os.makedirs(directory, exist_ok=True)
+        paths.ensure_dir(directory)
     try:
         with open(path, encoding="utf-8") as handle:
             live = [line for line in handle.read().splitlines() if line.strip()]
@@ -209,7 +209,7 @@ def write_day_count(path, today, count):
     """Record `count` starts launched on `today`, atomically."""
     directory = os.path.dirname(path)
     if directory:
-        os.makedirs(directory, exist_ok=True)
+        paths.ensure_dir(directory)
     payload = json.dumps({"date": today, "starts": count}, sort_keys=True) + "\n"
     paths.atomic_write_text(path, payload)
 
@@ -359,11 +359,11 @@ def drive_lock(path):
     parent = os.path.dirname(path)
     if parent:
         try:
-            os.makedirs(parent, exist_ok=True)
+            paths.ensure_dir(parent)
         except OSError as err:
             raise LockError(f"cannot set up the drive lock: {err}")
     try:
-        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+        fd = os.open(path, os.O_CREAT | os.O_RDWR, paths.FILE_MODE)
     except OSError as err:
         raise LockError(f"cannot open the drive lock {path}: {err}")
     try:

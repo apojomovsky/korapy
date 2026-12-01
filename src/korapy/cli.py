@@ -92,7 +92,7 @@ def cmd_paths(args: argparse.Namespace) -> int:
     if args.mkdir:
         for path in resolved.values():
             try:
-                os.makedirs(path, exist_ok=True)
+                paths.ensure_dir(path)
             except OSError as err:
                 print(f"korapy: cannot create {path}: {err.strerror}", file=sys.stderr)
                 return USAGE
@@ -380,6 +380,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    try:
+        os.umask(0o077)
+    except OSError as err:
+        print(f"korapy: cannot set a private umask: {err}", file=sys.stderr)
+        return USAGE
     parser = build_parser()
     try:
         args = parser.parse_args(argv)
