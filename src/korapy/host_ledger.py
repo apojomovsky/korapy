@@ -293,7 +293,7 @@ def _locked(target: str, timeout: float = LOCK_TIMEOUT_S):
     """
     directory = os.path.dirname(target) or "."
     try:
-        os.makedirs(directory, exist_ok=True)
+        paths.ensure_dir(directory)
     except OSError as err:
         raise LedgerError(f"cannot set up the host ledger lock for {target}: {err}") from None
     try:
@@ -323,7 +323,7 @@ def _locked(target: str, timeout: float = LOCK_TIMEOUT_S):
 
 def _write(target: str, ledger: dict) -> dict:
     checked = _check_ledger(ledger, target)
-    os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
+    paths.ensure_dir(os.path.dirname(target) or ".")
     paths.atomic_write_text(target, json.dumps(checked, sort_keys=True))
     return checked
 
@@ -343,7 +343,7 @@ def _read_marker(target: str) -> str | None:
 
 def _write_marker(target: str, state_dir: str) -> None:
     marker = marker_path(target)
-    os.makedirs(os.path.dirname(marker) or ".", exist_ok=True)
+    paths.ensure_dir(os.path.dirname(marker) or ".")
     paths.atomic_write_text(marker, state_dir)
 
 

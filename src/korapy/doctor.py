@@ -229,6 +229,11 @@ class Env(NamedTuple):
     #: reading, and then the ok row stays generic; a bad entry is
     #: already a failing row through `project_problems`.
     project_policies: Sequence[tuple[str, str, str | None]] | None = None
+    #: Operator disagreements on tracker repos shared across registered
+    #: projects, gathered once by production. None means the caller has
+    #: no reading, and then the report carries no `drive-operators`
+    #: row.
+    operator_problems: Sequence[str] | None = None
     #: Per-project area-lock readings, gathered once by production.
     #: None means the caller has no reading, and then the report
     #: carries no `area:*` rows.
@@ -301,7 +306,12 @@ def _check_settings(error: str | None) -> Check:
 
 def _check_state_dirs(error: str | None) -> Check:
     if error is None:
-        return Check("state-dir", "ok", "the state and config dirs are writable", "")
+        return Check(
+            "state-dir",
+            "ok",
+            "the state and config dirs are writable and owner-only",
+            "",
+        )
     return Check("state-dir", "fail", error, "create the directory or fix its permissions")
 
 
@@ -431,6 +441,35 @@ def _check_drive_projects(
             "drive-projects",
             "ok",
             "every registration loads and every policy entry resolves",
+            "",
+        )
+    ]
+
+
+def _check_drive_operators(problems: Sequence[str] | None) -> list[Check]:
+    """The `drive-operators` row: no row without a reading.
+
+    None means the caller has no reading: no row. A disagreement fails:
+    two projects map one tracker repo with different operator lists, so
+    the pass refuses (exit 4) naming both. No disagreement is ok.
+    """
+    if problems is None:
+        return []
+    if problems:
+        return [
+            Check(
+                "drive-operators",
+                "fail",
+                "; ".join(problems),
+                "make tracker.operators agree on the shared tracker repo,"
+                " then run `korapy doctor` again",
+            )
+        ]
+    return [
+        Check(
+            "drive-operators",
+            "ok",
+            "every tracker repo shared across projects agrees on operators",
             "",
         )
     ]
@@ -1264,6 +1303,7 @@ def run_checks(env: Env, *, now: float | None = None) -> list[Check]:
         _check_manager(env.unit_prefix, env.list_fn),
         *_check_drive_timer(env.timer_state),
         *_check_drive_projects(env.project_problems, env.project_policies),
+        *_check_drive_operators(env.operator_problems),
         *check_drive_pass(
             env.pass_view,
             now=moment,
@@ -1344,19 +1384,27 @@ def render(checks: Sequence[Check], json_mode: bool = False) -> str:
 
 
 def check_state_dirs(env: Mapping[str, str] | None = None) -> str | None:
-    """None when the state and config dirs exist and take a probe write.
+    """None when the state and config dirs exist, take a probe write,
+    and are owner-only.
 
-    The probe goes through the one atomic-write helper and is removed
-    after, so a passing check leaves nothing behind. The probe name carries
-    the pid so two concurrent doctors do not share it.
+    New dirs are created owner-only through `paths.ensure_dir`; an
+    existing group- or world-writable dir fails instead of being
+    tightened, so the operator fixes it by hand. The `gh` shim and
+    every resolving eligibility policy file must be free of group
+    and world write bits too: either runs with the operator's uid on
+    the next pass. The probe goes through the one atomic-write helper
+    and is removed after, so a passing check leaves nothing behind.
+    The probe name carries the pid so two concurrent doctors do not
+    share it.
     """
     try:
-        targets = (paths.state_dir(env), paths.config_dir(env))
+        state_dir = paths.state_dir(env)
+        config_dir = paths.config_dir(env)
     except paths.PathError as err:
         return str(err)
-    for target in targets:
+    for target in (state_dir, config_dir):
         try:
-            os.makedirs(target, exist_ok=True)
+            paths.ensure_dir(target)
             probe = os.path.join(target, f".doctor-probe-{os.getpid()}")
             paths.atomic_write_text(probe, "ok")
             try:
@@ -1365,6 +1413,32 @@ def check_state_dirs(env: Mapping[str, str] | None = None) -> str | None:
                 pass
         except OSError as err:
             return f"{target} is not writable: {err}"
+        if paths.is_group_or_world_writable(target):
+            return (
+                f"{target} is group- or world-writable: "
+                "run `chmod 700` on the state and config dirs"
+            )
+    try:
+        from korapy.github import ghshim
+    except ImportError:
+        ghshim = None  # type: ignore[assignment]
+    if ghshim is not None:
+        shim = os.path.join(ghshim.shim_dir(state_dir), ghshim.SHIM_NAME)
+        if os.path.exists(shim) and paths.is_group_or_world_writable(shim):
+            return (
+                f"{shim} is group- or world-writable: "
+                "reinstall the shim so only the owner can write it"
+            )
+    try:
+        policy_files = [source for _, _, source in projects.policy_sources(config_dir) if source]
+    except Exception as err:  # noqa: BLE001 - the drive-projects row owns the registry detail
+        return f"cannot list eligibility policy files: {err}"
+    for source in policy_files:
+        if os.path.isfile(source) and paths.is_group_or_world_writable(source):
+            return (
+                f"{source} is group- or world-writable: "
+                "only the owner may write an eligibility policy file"
+            )
     return None
 
 
@@ -2190,6 +2264,39 @@ def load_project_policies() -> list[tuple[str, str, str | None]] | None:
     return sources
 
 
+def load_operator_problems(*, git) -> list[str] | None:
+    """Operator disagreements on shared tracker repos, or None without a reading.
+
+    Resolves every registered project's operators through the shared
+    helper and judges the claims through `syncli.operator_disagreement`,
+    the same judge the dispatch pass reads, so the report and the pass
+    never disagree. A registry that does not load, or a project whose
+    repos do not resolve, is None (no row: the projects row or the repo
+    rows already carry the failure), never a guess and never a
+    traceback. `git` is the required origin seam (tests pass a fake);
+    the one runner reaches the helper, not two. Only the CLI calls
+    this; tests inject `operator_problems` directly or call this with
+    a fake git.
+    """
+    try:
+        registered = projects.load_all()
+    except (projects.ProjectsError, paths.PathError, settings.SettingsError, OSError):
+        return None
+    claims = []
+    for project in registered:
+        try:
+            names = settings.repo_names(project.root)
+        except settings.SettingsError:
+            return None
+        entries, problem = syncli.repo_operators(project.root, names, git)
+        if problem is not None or entries is None:
+            return None
+        for _name, (tracker_repo, ops) in entries.items():
+            claims.append((project.name, tracker_repo, ops))
+    problem = syncli.operator_disagreement(claims)
+    return [problem] if problem is not None else []
+
+
 def load_profile_state(resolved, settings_error: str | None) -> ProfileState:
     """The profile readings for the live report, gathered once.
 
@@ -2494,6 +2601,7 @@ def production_env() -> Env:
         push_probe=push_probe,
     )
     project_problems, project_policies = load_project_report()
+    operator_problems = load_operator_problems(git=production_git)
     area_sites = load_area_report()
     merge_auto_sites = load_merge_auto_report()
     timer_state = load_timer_state()
@@ -2542,6 +2650,7 @@ def production_env() -> Env:
         repo_sites=repo_sites,
         project_problems=project_problems,
         project_policies=project_policies,
+        operator_problems=operator_problems,
         area_sites=area_sites,
         merge_auto_sites=merge_auto_sites,
         timer_state=timer_state,

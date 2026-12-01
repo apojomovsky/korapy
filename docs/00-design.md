@@ -1,6 +1,6 @@
 # 00: design
 
-Status: draft. Only the host check exists so far.
+Status: partly built (the milestones below ship as the drive, quota, admission, hygiene and hub verbs; section 5 and the per-slice tickets in each numbered doc remain).
 
 ## 1. The problem
 
@@ -70,21 +70,11 @@ The board and its schema, which ticket is eligible, triage, prompts, the decisio
 
 ### The contract
 
-A project registers with a small file, `~/.config/korapy/projects.d/<name>.toml`: its name, unit prefix, clones, model declaration, cap settings, and an entry module implementing a narrow protocol:
-
-```python
-class Project(Protocol):
-    name: str
-    def keep(self, clone: str, branch: str) -> KeepVerdict: ...   # cleanup keep-check
-    def ticket_of(self, unit: str) -> TicketRef | None: ...       # registry and snapshot
-    def wants(self) -> list[StartRequest]: ...                    # optional: shared start pass
-```
-
-Projects call korapy as a library (`korapy.launch(...)`, `korapy.admit(...)`, `korapy.quota.gate(...)`). korapy calls back into projects only through this protocol.
+A project registers one file, `projects.d/<name>.toml` in the korapy config dir: `name`, `unit_prefix`, `root` (its ops root), `floor` and `ceiling` shares, an optional `eligibility = "module:function"` entry, and an optional `[resources]` share table (`src/korapy/projects.py` reads exactly these keys; anything else is exit 4). The eligibility module lives in the ops root beside the project's `korapy.toml` and answers `eligible(rows, *, now)` over frozen ticket rows; the full hook is section 2 of [`04-dispatch-loop.md`](04-dispatch-loop.md), and `eligibility = "korapy.policies:basic"` covers projects that need no policy code. Projects run korapy through its CLI verbs (`drive`, `launch`, `quota`); korapy calls back into a project only through its eligibility entry. There is no `Project` base class to subclass and no library call surface.
 
 ### Packaging
 
-korapy is a uv project. On a host, `uv tool install` puts the CLI in its own environment, and most projects need nothing more: a `korapy.toml` is the whole contract ([`01-onboarding.md`](01-onboarding.md)). Only a project with code hooks depends on korapy as a library. It pins the source in `[tool.uv.sources]` (a git tag, or an editable path while developing both), so the name never resolves from PyPI by accident. The doctor warns when a project expects a newer API than the one installed.
+korapy is a uv project. On a host, `uv tool install` puts the CLI in its own environment, and most projects need nothing more: a `korapy.toml` is the whole contract ([`01-onboarding.md`](01-onboarding.md)). Only a project with code hooks depends on korapy as a library, pinned through `[tool.uv.sources]` (a git tag, or an editable path while developing both), so the name never resolves from PyPI by accident.
 
 ## 3. Milestone 1: one host
 

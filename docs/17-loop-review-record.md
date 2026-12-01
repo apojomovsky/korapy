@@ -1,8 +1,6 @@
 # 17: reviewers that end with prose and no record
 
-Status: approved (option 1) and implemented: the loop reorders
-the reviewer prompt checklist-first and resumes a recordless
-reviewer once. This doc decides how the loop recovers when a
+Status: built (option 1: the loop reorders the reviewer prompt checklist-first and resumes a recordless reviewer once). This doc decides how the loop recovers when a
 reviewer finishes with a prose verdict and never runs `korapy
 review record`.
 
@@ -156,7 +154,7 @@ parse (the capture drive-id flavor, which `parse_unit`
 refuses) is an explicit no-resume branch with the skip
 standing, so no caller ever defaults to `gen=0` and marks
 the wrong leaf. A file directly under the
-ticket root is refused: `paths._legacy_session` reads any
+ticket root is refused: `prompts._legacy_session` reads any
 direct child file as a legacy generation-0 session, so every
 reprompted ticket would gain a phantom
 `Session(ticket-root, worker-default, 0)` from
@@ -253,8 +251,8 @@ first-wins (`write_record`: a retry with the same reviewer
 and verdict is a no-op, anything else is refused), so the
 gate reads the winner and never a duplicate. Mark placement
 tests use a fake sessions root: with `.reprompted` inside
-the reviewer leaf, `paths._legacy_session` stays false and
-`paths.ticket_sessions` returns the same leaves as without
+the reviewer leaf, the legacy-session check stays false and
+`prompts.ticket_sessions` returns the same leaves as without
 the mark. Runtime side: fake `resume_handle` per
 runtime, reviewer stays read-only after resume (existing
 launch guarantee). No test touches the network, a real
