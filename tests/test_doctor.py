@@ -404,6 +404,59 @@ class StateDirs(unittest.TestCase):
         with mock.patch.object(doctor.os, "unlink", side_effect=FileNotFoundError("gone")):
             self.assertIsNone(doctor.check_state_dirs(env_map))
 
+    def test_new_state_and_config_dirs_are_owner_only(self):
+        import stat
+
+        root = tempfile.mkdtemp(prefix="korapy-doctor-")
+        env_map = {
+            "KORAPY_STATE": os.path.join(root, "state"),
+            "KORAPY_CONFIG": os.path.join(root, "config"),
+        }
+        self.assertIsNone(doctor.check_state_dirs(env_map))
+        for base in (env_map["KORAPY_STATE"], env_map["KORAPY_CONFIG"]):
+            mode = stat.S_IMODE(os.stat(base).st_mode)
+            self.assertEqual(oct(mode), oct(0o700), base)
+
+    def test_a_group_writable_state_dir_fails(self):
+        root = tempfile.mkdtemp(prefix="korapy-doctor-")
+        state = os.path.join(root, "state")
+        config = os.path.join(root, "config")
+        os.makedirs(state)
+        os.makedirs(config)
+        os.chmod(state, 0o775)
+        os.chmod(config, 0o700)
+        error = doctor.check_state_dirs({"KORAPY_STATE": state, "KORAPY_CONFIG": config})
+        self.assertIsNotNone(error)
+        self.assertIn(state, error or "")
+
+    def test_an_owner_only_state_dir_passes(self):
+        root = tempfile.mkdtemp(prefix="korapy-doctor-")
+        state = os.path.join(root, "state")
+        config = os.path.join(root, "config")
+        os.makedirs(state)
+        os.makedirs(config)
+        os.chmod(state, 0o700)
+        os.chmod(config, 0o700)
+        self.assertIsNone(doctor.check_state_dirs({"KORAPY_STATE": state, "KORAPY_CONFIG": config}))
+
+    def test_a_group_writable_shim_fails(self):
+        root = tempfile.mkdtemp(prefix="korapy-doctor-")
+        state = os.path.join(root, "state")
+        config = os.path.join(root, "config")
+        os.makedirs(os.path.join(state, "dispatch"))
+        shim = os.path.join(state, "dispatch", "gh")
+        with open(shim, "w", encoding="utf-8") as handle:
+            handle.write("#!/bin/sh\n")
+        os.chmod(state, 0o700)
+        os.chmod(os.path.join(state, "dispatch"), 0o700)
+        os.chmod(config, 0o700) if os.path.exists(config) else None
+        os.makedirs(config, exist_ok=True)
+        os.chmod(config, 0o700)
+        os.chmod(shim, 0o664)
+        error = doctor.check_state_dirs({"KORAPY_STATE": state, "KORAPY_CONFIG": config})
+        self.assertIsNotNone(error)
+        self.assertIn("gh", error or "")
+
     def test_probe_names_carry_the_pid(self):
         seen = []
         real = doctor.paths.atomic_write_text

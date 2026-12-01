@@ -11,7 +11,24 @@ paths built by joining onto it.
 
 import os
 import re
+import stat
 from typing import NamedTuple
+
+
+#: Owner-only directory mode for state and config dirs. Every
+#: `os.makedirs` that creates a korapy host dir passes this, so a
+#: 002 umask never leaves a group-writable tree behind.
+DIR_MODE = 0o700
+
+#: Owner-only file mode for state, tokens and the board store.
+#: `atomic_write_text` already inherits 0600 from `mkstemp`; every
+#: explicit `os.open` and `os.chmod` for host files names this.
+FILE_MODE = 0o600
+
+#: The `gh` shim stays executable for the owner; group and world may
+#: read and execute but never write. Safe only inside a `DIR_MODE` dir,
+#: which the doctor row verifies.
+SHIM_MODE = 0o755
 
 
 class PathError(ValueError):
@@ -369,6 +386,28 @@ def newest_session(repo, number, role=None, env=None, root=None):
     if _legacy_role(ticket, on_error="strict") != want:
         return None
     return ticket
+
+
+def ensure_dir(path, mode=DIR_MODE):
+    """Create `path` and missing parents with `mode`, like `mkdir -p`.
+
+    The one owner for host directory modes: every state, config,
+    cache and sessions dir is created through here, so a permissive
+    umask never leaves a group-writable tree. An existing directory
+    is left as-is (never tightened here): the doctor row reports an
+    insecure mode instead of silently changing it.
+    """
+    os.makedirs(path, mode=mode, exist_ok=True)
+    return path
+
+
+def is_group_or_world_writable(path):
+    """True when `path` carries a group or world write bit."""
+    try:
+        mode = stat.S_IMODE(os.stat(path).st_mode)
+    except OSError:
+        return False
+    return bool(mode & 0o022)
 
 
 def atomic_write_text(target, text):

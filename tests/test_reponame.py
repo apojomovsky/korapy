@@ -203,6 +203,14 @@ class RenameRepoTest(TempStoreTest):
             self.assertEqual(snap.rename_counts(OLD)["items"], 2)
             self.assertEqual(snap.claim_of(OLD, 1).agent, HOLDER)
 
+    def test_backup_into_is_owner_only(self):
+        import stat
+
+        store = populated(self.open())
+        target = os.path.join(self.tmp.name, "mode.sqlite")
+        store.backup_into(target)
+        self.assertEqual(oct(stat.S_IMODE(os.stat(target).st_mode)), oct(0o600))
+
 
 class ParseNamesTest(unittest.TestCase):
     def test_valid_pair_round_trips(self):

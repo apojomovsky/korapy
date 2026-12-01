@@ -1168,6 +1168,10 @@ class Store:
             self._conn.execute(f"VACUUM INTO {literal}")
         except sqlite3.Error as err:
             raise StoreError(f"cannot back up the board store into {path}: {err}") from err
+        try:
+            os.chmod(path, paths.FILE_MODE)
+        except OSError as err:
+            raise StoreError(f"cannot back up the board store into {path}: {err}") from err
         return path
 
     def mark_dirty(self, _id, reason):
@@ -1220,11 +1224,11 @@ def open_store(path=None):
     target = path if path is not None else db_path()
     parent = os.path.dirname(target)
     if parent:
-        os.makedirs(parent, exist_ok=True)
+        paths.ensure_dir(parent)
     if not os.path.exists(target):
-        fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, paths.FILE_MODE)
         os.close(fd)
-    os.chmod(target, 0o600)
+    os.chmod(target, paths.FILE_MODE)
     try:
         conn = sqlite3.connect(target, timeout=_BUSY_TIMEOUT_MS / 1000)
     except sqlite3.Error as err:

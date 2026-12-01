@@ -326,6 +326,19 @@ class AtomicWrite(unittest.TestCase):
         self.assertEqual(os.listdir(tmp.name), [])
 
 
+class DirModes(unittest.TestCase):
+    def test_ensure_dir_creates_owner_only(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        target = os.path.join(tmp.name, "nested", "state")
+        paths.ensure_dir(target)
+        self.assertEqual(oct(os.stat(target).st_mode & 0o777), oct(paths.DIR_MODE))
+        self.assertEqual(paths.DIR_MODE, 0o700)
+
+    def test_file_mode_is_owner_only(self):
+        self.assertEqual(paths.FILE_MODE, 0o600)
+
+
 class Cli(unittest.TestCase):
     def test_a_bad_override_exits_4(self):
         import io
