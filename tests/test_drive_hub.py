@@ -1370,7 +1370,7 @@ class CmdDriveHubBuildTest(unittest.TestCase):
             budget = seen_trackers.get("rest_budget")
             self.assertIsInstance(budget, trackers.RestBudget)
             assert isinstance(budget, trackers.RestBudget)
-            read_labels = seen_run.get("read_labels")
+            read_labels = seen_run["read_labels"]
             self.assertEqual(budget.spent, 0)
             # A linked-pull read goes through REST and spends the
             # budget, so without the wrap this stays at zero and the
