@@ -630,6 +630,7 @@ class SyncAllTest(StoreCase):
             adopted,
             written,
             audit_errors,
+            failed,
         ) = drive.sync_all(
             self.store,
             self.factory(
@@ -655,8 +656,9 @@ class SyncAllTest(StoreCase):
                 adopted,
                 written,
                 audit_errors,
+                failed,
             ),
-            (2, [], [], [], [], [], (), (), ()),
+            (2, [], [], [], [], [], (), (), (), ()),
         )
         self.assertEqual(self.store.get_cursor(REPO, sync.CURSOR_NAME), tracker.format_cursor(T0))
         self.assertEqual(
@@ -677,6 +679,7 @@ class SyncAllTest(StoreCase):
             adopted,
             written,
             audit_errors,
+            failed,
         ) = drive.sync_all(
             self.store,
             self.factory(
@@ -696,6 +699,7 @@ class SyncAllTest(StoreCase):
         self.assertEqual(errors, [])
         self.assertEqual(refused, [])
         self.assertEqual(adopt_errors, [])
+        self.assertEqual(failed, ())
         self.assertEqual(len(store_errors), 1)
         self.assertIn(f"{REPO}#1", store_errors[0])
         self.assertEqual(
@@ -715,7 +719,9 @@ class SyncAllTest(StoreCase):
             adopted,
             written,
             audit_errors,
+            failed,
         ) = drive.sync_all(self.store, self.factory({}), operators=["alice"], now=T0)
+        self.assertEqual(failed, (REPO,))
         self.assertEqual(seen, 0)
         self.assertEqual(len(errors), 1)
         self.assertIn(REPO, errors[0])
@@ -735,7 +741,9 @@ class SyncAllTest(StoreCase):
             adopted,
             written,
             audit_errors,
+            failed,
         ) = drive.sync_all(self.store, self.factory({}), operators=["alice"], now=T0)
+        self.assertEqual(failed, ())
         # A repo holding only a pull-request row (a board PR card from a
         # repo with no tracked issues) holds no ticket, so the pass
         # neither spends a feed listing on it nor logs a no-tracker
@@ -751,8 +759,9 @@ class SyncAllTest(StoreCase):
                 adopted,
                 written,
                 audit_errors,
+                failed,
             ),
-            (0, [], [], [], [], [], (), (), ()),
+            (0, [], [], [], [], [], (), (), (), ()),
         )
         snapshot = {(row.repo, row.number): row for row in self.store.poll_snapshot()}
         self.assertEqual(snapshot[(self.OTHER, 9)].kind, "pr")
@@ -760,7 +769,7 @@ class SyncAllTest(StoreCase):
     def test_no_factory_syncs_nothing(self):
         self.assertEqual(
             drive.sync_all(self.store, None, operators=["alice"], now=T0),
-            (0, [], [], [], [], [], (), (), ()),
+            (0, [], [], [], [], [], (), (), (), ()),
         )
 
     def test_pass_audits_the_rows_the_feed_skipped(self):
@@ -776,7 +785,7 @@ class SyncAllTest(StoreCase):
                 return [], cursor
 
         fake = SkippingFeedTracker([reading(number=1, state="closed", updated_at=T0)])
-        seen, errors, store_errors, refused, _, _, _, _, audit_errors = drive.sync_all(
+        seen, errors, store_errors, refused, _, _, _, _, audit_errors, _ = drive.sync_all(
             self.store,
             lambda repo: fake,
             operators=["alice"],
@@ -830,7 +839,7 @@ class SyncAllTest(StoreCase):
                 return [], cursor
 
         fake = SkippingFeedTracker([reading(number=1, updated_at=T0)])
-        seen, errors, store_errors, refused, _, _, _, _, audit_errors = drive.sync_all(
+        seen, errors, store_errors, refused, _, _, _, _, audit_errors, _ = drive.sync_all(
             self.store, lambda repo: fake, operators=["alice"], now=T0, audit_per_pass=0
         )
         self.assertEqual((seen, errors, store_errors, refused, audit_errors), (0, [], [], [], ()))
@@ -849,7 +858,7 @@ class SyncAllTest(StoreCase):
             "schema_max_age_limit",
             side_effect=settings.SettingsError("board.schema_max_age_s is broken"),
         ):
-            seen, errors, store_errors, refused, _, _, _, _, audit_errors = drive.sync_all(
+            seen, errors, store_errors, refused, _, _, _, _, audit_errors, _ = drive.sync_all(
                 self.store, lambda repo: fake, operators=["alice"], now=T0
             )
         # The drive pass has no ops root, so the host setting stays
@@ -869,7 +878,7 @@ class SyncAllTest(StoreCase):
         fake = FakeTracker([reading(number=1, updated_at=T0)])
         with mock.patch.dict(os.environ, {"KORAPY_BOARD_SCHEMA_MAX_AGE_S": "many"}):
             result = drive.sync_all(self.store, lambda repo: fake, operators=["alice"], now=T0)
-        seen, errors, store_errors, refused, _, _, _, _, _ = result
+        seen, errors, store_errors, refused, _, _, _, _, _, _ = result
         self.assertEqual((seen, errors, refused), (0, [], []))
         self.assertEqual(len(store_errors), 1)
         self.assertIn("KORAPY_BOARD_SCHEMA_MAX_AGE_S", store_errors[0])
@@ -878,13 +887,46 @@ class SyncAllTest(StoreCase):
         self.stored(1, tracker_updated_at=T0 - 100)
         fake = FakeTracker([reading(number=1, updated_at=T0)])
         fake.changes_error = "connection refused"
-        seen, errors, store_errors, refused, _, _, _, _, audit_errors = drive.sync_all(
+        seen, errors, store_errors, refused, _, _, _, _, audit_errors, failed = drive.sync_all(
             self.store, lambda repo: fake, operators=["alice"], now=T0
         )
         self.assertEqual(seen, 0)
         self.assertEqual(len(errors), 1)
+        self.assertEqual(failed, (REPO,))
         self.assertEqual(audit_errors, ())
         self.assertFalse([call for call in fake.calls if call[0] == "item"])
+
+    def test_failed_repo_is_reported_while_the_other_repo_syncs(self):
+        self.stored(1, tracker_updated_at=T0 - 100)
+        self.stored(2, repo=self.OTHER, tracker_updated_at=T0 - 100)
+        down = FakeTracker([reading(repo=self.OTHER, number=2, updated_at=T0)])
+        down.changes_error = "connection refused"
+        table = {
+            REPO: FakeTracker([reading(number=1, updated_at=T0)]),
+            self.OTHER: down,
+        }
+        seen, errors, _, _, _, _, _, _, _, failed = drive.sync_all(
+            self.store, table.__getitem__, operators=["alice"], now=T0
+        )
+        self.assertEqual(seen, 1)
+        self.assertEqual(len(errors), 1)
+        self.assertIn(self.OTHER, errors[0])
+        self.assertEqual(failed, (self.OTHER,))
+
+    def test_failed_board_poll_marks_the_repo_failed(self):
+        from tests.test_board_wiring import FakeBoardTracker
+
+        self.stored(1, tracker_updated_at=T0 - 100)
+        fake = FakeBoardTracker(
+            [reading(number=1, updated_at=T0)],
+            board_items=[],
+            poll_error=tracker.TrackerError("connection refused"),
+        )
+        seen, errors, _, _, _, _, _, _, _, failed = drive.sync_all(
+            self.store, lambda repo: fake, operators=["alice"], now=T0
+        )
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(failed, (REPO,))
 
     def test_failing_audit_is_reported_without_failing_the_pass(self):
         # The rolling audit is best-effort: a row the tracker no longer
@@ -893,9 +935,10 @@ class SyncAllTest(StoreCase):
         self.stored(1, tracker_updated_at=T0 - 100)
         fake = FakeTracker()
         fake.item_errors[(REPO, 1)] = tracker.TrackerError("tracker unreachable: gone")
-        seen, errors, store_errors, refused, _, _, _, _, audit_errors = drive.sync_all(
+        seen, errors, store_errors, refused, _, _, _, _, audit_errors, failed = drive.sync_all(
             self.store, lambda repo: fake, operators=["alice"], now=T0
         )
+        self.assertEqual(failed, ())
         self.assertEqual(seen, 0)
         self.assertEqual(errors, [])
         self.assertEqual(store_errors, [])
@@ -919,11 +962,13 @@ class SyncAllTest(StoreCase):
             adopted,
             written,
             audit_errors,
+            failed,
         ) = drive.sync_all(self.store, lambda repo: RejectingTracker(), operators=["alice"], now=T0)
         self.assertEqual(seen, 0)
         self.assertEqual(errors, [])
         self.assertEqual(len(refused), 1)
         self.assertIn("tracker rejected", refused[0])
+        self.assertEqual(failed, ())
         self.assertEqual(store_errors, [])
         self.assertEqual(adopt_errors, [])
         self.assertEqual(audit_errors, ())
@@ -944,6 +989,7 @@ class SyncAllTest(StoreCase):
                         [],
                         [],
                         [],
+                        (),
                         (),
                         (),
                         (),
@@ -975,6 +1021,7 @@ class SyncAllTest(StoreCase):
             adopted,
             written,
             audit_errors,
+            failed,
         ) = drive.sync_all(
             self.store,
             lambda repo: RejectingBoardTracker([reading(number=1, updated_at=T0)]),
@@ -987,6 +1034,7 @@ class SyncAllTest(StoreCase):
         self.assertEqual(errors, [])
         self.assertEqual(len(refused), 1)
         self.assertIn("tracker rejected", refused[0])
+        self.assertEqual(failed, ())
         self.assertEqual(store_errors, [])
         self.assertEqual(adopt_errors, [])
         self.assertEqual(audit_errors, ())
@@ -1010,7 +1058,7 @@ class SyncAllTest(StoreCase):
 
         self.assertEqual(
             drive.sync_all(self.store, factory, operators=["alice"], now=T0, rest_budget=budget),
-            (0, [], [], [], [], [], (), (), ()),
+            (0, [], [], [], [], [], (), (), (), ()),
         )
         self.assertEqual(consulted, [])
         self.assertIsNone(self.store.get_cursor(REPO, sync.CURSOR_NAME))

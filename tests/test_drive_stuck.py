@@ -271,6 +271,26 @@ class ReleaseReviewedTest(unittest.TestCase):
         following = store.claim("app", 7, "drive-host-1-20000-acme--app-7", HOST, now=NOW)
         self.assertEqual(following.epoch, made.epoch + 1)
 
+    def test_an_unverified_repo_is_skipped_with_the_claim_kept(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        made = claimed(store, "app", 7)
+        out = io.StringIO()
+        released = drive.release_reviewed(
+            store,
+            claims={("app", 7): AGENT},
+            live_units=frozenset(),
+            now=NOW,
+            out=out,
+            sync_failed_repos=frozenset({"app"}),
+        )
+        self.assertEqual(released, {})
+        self.assertIn("app#7: sync failed, reviewer release skipped, claim kept", out.getvalue())
+        found = store.claim_of("app", 7)
+        self.assertIsNotNone(found)
+        assert found is not None
+        self.assertEqual((found.agent, found.epoch), (made.agent, made.epoch))
+
     def test_a_finished_reviewer_with_a_live_unit_is_kept(self):
         store = stored(self.db, [("app", 7, "open")])
         self.addCleanup(store.close)
@@ -542,6 +562,39 @@ class RestartPassTest(unittest.TestCase):
         self.assertIn("app#7", out.getvalue())
         self.assertIn("restart", out.getvalue())
         self.assertEqual(drive.load_restarts(self.budget), {"app#7": [NOW]})
+
+    def test_a_repo_whose_sync_failed_is_refused_while_the_other_restarts(self):
+        store = stored(self.db, [("app", 7, "open"), ("other", 7, "open")])
+        self.addCleanup(store.close)
+        claimed(store, "app", 7)
+        claimed(store, "other", 7)
+        up = FakeTracker([reading(repo="app", number=7, updated_at=NOW)])
+        down = FakeTracker([reading(repo="other", number=7, updated_at=OLD)])
+        down.changes_error = "connection refused"
+        by_repo = {"app": up, "other": down}
+        stop, launcher = FakeStop(), FakeLauncher()
+        out, err = io.StringIO(), io.StringIO()
+        code = stuck_pass(
+            store,
+            self.lock,
+            out,
+            err,
+            **wants(self.policies, ("app", 7), ("other", 7)),
+            agent_states={},
+            stop_unit=stop,
+            restarter=launcher,
+            restarts_path=self.budget,
+            tracker_factory=lambda repo: by_repo[repo],
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(stop.calls, [("app", 7)])
+        self.assertEqual(len(launcher.calls), 1)
+        self.assertEqual(launcher.calls[0][1:4], ("app", 7, "start"))
+        self.assertIn("other: sync failed, stuck handling refused, claim kept", out.getvalue())
+        held = store.claim_of("other", 7)
+        self.assertIsNotNone(held)
+        assert held is not None
+        self.assertEqual(held.agent, AGENT)
 
     def test_a_stuck_research_worker_restarts_with_the_research_kind(self):
         store = board.open_store(self.db)
@@ -2048,7 +2101,7 @@ class GiveUpOrderTest(unittest.TestCase):
         self.assertEqual(comments[0][3], comments[1][3])
         self.assertIsNone(store.claim_of("app", 7))
 
-    def test_a_repo_the_factory_does_not_know_defers_give_up_and_keeps_the_claim(self):
+    def test_a_repo_the_factory_does_not_know_is_refused_and_keeps_the_claim(self):
         store = stored(self.db, [("app", 7, "open")])
         self.addCleanup(store.close)
         claimed(store, "app", 7)
@@ -2073,8 +2126,8 @@ class GiveUpOrderTest(unittest.TestCase):
         )
         self.assertEqual(code, 3)
         self.assertIn("no tracker for this repo", err.getvalue())
-        self.assertIn("no tracker for this repo", out.getvalue())
-        self.assertIn("claim kept", out.getvalue())
+        self.assertIn("orphan recovery refused app: sync failed, claims kept", out.getvalue())
+        self.assertIn("app: sync failed, stuck handling refused, claim kept", out.getvalue())
         row, _ = store.item("app", 7, now=NOW)
         self.assertEqual(row.agent, AGENT)
 
@@ -3039,6 +3092,22 @@ class RestartEligibilityTest(unittest.TestCase):
         self.assertIn("app#7", text)
         self.assertIn("restarted", text)
         self.assertIn("korapy stop", text)
+
+    def test_an_unverified_repo_is_refused_with_the_claim_kept(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        made = claimed(store, "app", 7)
+        (restarted, _capped), text, _, stop, launcher = self.sweep(
+            store, sync_failed_repos=frozenset({"app"})
+        )
+        self.assertEqual(restarted, 0)
+        self.assertEqual(stop.calls, [])
+        self.assertEqual(launcher.calls, [])
+        self.assertIn("app: sync failed, stuck handling refused, claim kept", text)
+        found = store.claim_of("app", 7)
+        self.assertIsNotNone(found)
+        assert found is not None
+        self.assertEqual((found.agent, found.epoch), (made.agent, made.epoch))
 
     def test_unreadable_labels_keep_the_claim_without_a_restart(self):
         store = stored(self.db, [("app", 7, "open")])

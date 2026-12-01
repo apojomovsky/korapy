@@ -799,7 +799,7 @@ class OutageTest(unittest.TestCase):
         row, _ = store.item("app", 7, now=2000.0)
         self.assertEqual(row.agent, "")
 
-    def test_failed_sync_reads_the_cached_row_for_a_fix_round(self):
+    def test_failed_sync_refuses_a_stale_row_for_a_fix_round(self):
         store = stored(self.db, [("app", 7, "open")])
         self.addCleanup(store.close)
         store.claim("app", 7, "drive-deadbeef-7", "host-1", now=1990.0)
@@ -820,11 +820,10 @@ class OutageTest(unittest.TestCase):
             stale_after=300.0,
         )
         self.assertEqual(code, 3)
-        self.assertEqual(len(launcher.calls), 1)
-        self.assertEqual(launcher.calls[0][3], "fix")
-        self.assertNotIn("row stale, claim refused", out.getvalue())
+        self.assertEqual(launcher.calls, [])
+        self.assertIn("row stale, claim refused", out.getvalue())
 
-    def test_failed_sync_reads_the_cached_row_for_a_reviewer_takeover(self):
+    def test_failed_sync_defers_a_reviewer_takeover_to_a_later_pass(self):
         store = stored(self.db, [("app", 7, "open")])
         self.addCleanup(store.close)
         store.claim("app", 7, "drive-a1b2c3d4-7", "host-1", now=1990.0)
@@ -848,10 +847,9 @@ class OutageTest(unittest.TestCase):
             stale_after=300.0,
         )
         self.assertEqual(code, 3)
-        self.assertEqual(len(launcher.calls), 1)
-        self.assertEqual(launcher.calls[0][3], "review")
-        self.assertEqual(launcher.calls[0][6], "drive-a1b2c3d4-7")
-        self.assertNotIn("row stale, claim refused", out.getvalue())
+        self.assertEqual(launcher.calls, [])
+        self.assertIn("review waits for release", out.getvalue())
+        self.assertIn("finished holder capture refused app: sync failed", err.getvalue())
 
     def test_healthy_sync_keeps_the_freshness_bound_for_a_fix_round(self):
         store = stored(self.db, [("app", 7, "open")])
