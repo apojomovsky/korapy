@@ -1,15 +1,19 @@
 """The layered settings resolver and `korapy config show`."""
 
+import ast
 import io
 import os
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
 from unittest import mock
 
 from korapy import cli, settings
 
 S = settings
+
+SRC_ROOT = Path(__file__).resolve().parent.parent / "src" / "korapy"
 
 
 def resolve(**kw):
@@ -363,6 +367,190 @@ class CoveringRepo(unittest.TestCase):
         )
         os.chdir(self.foreign)
         self.assertEqual(S.covering_repo(self.ops, self.clone), "app")
+
+
+def _register_spans(tree):
+    """Line spans of every `settings.register(...)` call in `tree`.
+
+    One fact, one place: the register call declares a setting; it never
+    counts as reading it, even across the multi-line calls the provider
+    modules use.
+    """
+    spans = []
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "register"
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "settings"
+        ):
+            spans.append((node.lineno, node.end_lineno))
+    return spans
+
+
+def _subscript_templates(tree):
+    """f-string shapes used as subscripts, `{}` per interpolated part.
+
+    A setting read through a dynamic key (`resolved[f"prompts.{role}"]`)
+    leaves no quoted literal behind; the template `prompts.{}` still names
+    the namespace it reads.
+    """
+    templates = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Subscript):
+            continue
+        for sub in ast.walk(node.slice):
+            if isinstance(sub, ast.JoinedStr):
+                parts = []
+                for value in sub.values:
+                    if isinstance(value, ast.Constant) and isinstance(value.value, str):
+                        parts.append(value.value)
+                    else:
+                        parts.append("{}")
+                templates.add("".join(parts))
+    return templates
+
+
+def find_unread_keys(keys, root):
+    """Registered keys with no reader under `root`, as a set.
+
+    A key counts as read when its quoted literal appears in `src/korapy`
+    outside its `settings.register` call (a direct subscript, an alias
+    constant, a default lookup: all name the key), or when a subscript
+    f-string template covers its namespace. Comments and docstrings
+    never match: only string constants and subscript shapes are walked.
+    """
+    wanted = set(keys)
+    read = set()
+    templates = set()
+    for path in sorted(root.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        spans = _register_spans(tree)
+
+        def inside_register(node):
+            return any(start <= node.lineno <= end for start, end in spans)
+
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Constant)
+                and isinstance(node.value, str)
+                and node.value in wanted
+                and not inside_register(node)
+            ):
+                read.add(node.value)
+        templates.update(_subscript_templates(tree))
+    for key in wanted - read:
+        for template in templates:
+            if not template.endswith("{}"):
+                continue
+            prefix = template[:-2]
+            rest = key[len(prefix) :] if key.startswith(prefix) else None
+            if rest is not None and rest and "." not in rest:
+                read.add(key)
+                break
+    return wanted - read
+
+
+class SettingReaders(unittest.TestCase):
+    """Every registered setting has a reader outside its register call.
+
+    The registry owns the names and `docs/configuration.md` documents
+    them, but neither proves anyone reads them: an operator tuning a
+    no-op setting hears nothing. This walks the source instead, and fails
+    naming the unread key.
+    """
+
+    #: Keys with no reader yet. Each entry names the ticket that removes
+    #: it: wiring a reader or removing the setting deletes the entry.
+    #: Entries whose keys gain readers are deleted, not kept: a stale
+    #: entry would silently excuse the key if its reader were ever removed.
+    ALLOWLIST = {
+        # No reader in src/korapy; wire a TTL reader or remove the setting.
+        "board.schema_max_age_s": "#947",
+    }
+
+    def test_every_registered_setting_has_a_reader_or_an_entry(self):
+        settings._load_providers()
+        unread = find_unread_keys(set(settings.REGISTRY), SRC_ROOT)
+        self.assertEqual(unread - set(self.ALLOWLIST), set())
+
+    def test_a_new_unread_key_lands_in_the_failing_set(self):
+        # End to end, against the real registry and tree: registering one
+        # more unread key must surface it in the set the main check fails
+        # on, not just in a fixture walk.
+        settings._load_providers()
+        settings.register("test.unread_probe", str, "", "probe key with no reader")
+        try:
+            unread = find_unread_keys(set(settings.REGISTRY), SRC_ROOT)
+        finally:
+            del settings.REGISTRY["test.unread_probe"]
+        self.assertIn("test.unread_probe", unread - set(self.ALLOWLIST))
+
+    def test_every_allowlist_entry_is_still_registered(self):
+        settings._load_providers()
+        self.assertEqual(set(self.ALLOWLIST) - set(settings.REGISTRY), set())
+
+
+class SettingReaderWalk(unittest.TestCase):
+    """The walk itself, over fixture trees: what counts as a reader."""
+
+    def write_tree(self, tmp, files):
+        root = Path(tmp) / "src"
+        for name, text in files.items():
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+        return root
+
+    def find(self, files, keys):
+        with tempfile.TemporaryDirectory(prefix="korapy-readers-") as tmp:
+            return find_unread_keys(set(keys), self.write_tree(tmp, files))
+
+    def test_a_key_with_no_reader_is_unread(self):
+        files = {"a.py": 'settings.register("a.key", str, "", "help")\n'}
+        self.assertEqual(self.find(files, ["a.key"]), {"a.key"})
+
+    def test_a_direct_subscript_read_counts(self):
+        files = {
+            "a.py": 'settings.register("a.key", str, "", "help")\n',
+            "b.py": 'value = resolved["a.key"]\n',
+        }
+        self.assertEqual(self.find(files, ["a.key"]), set())
+
+    def test_the_register_call_itself_never_counts(self):
+        files = {
+            "a.py": (
+                "settings.register(\n"
+                '    "a.key",\n'
+                "    int,\n"
+                "    3,\n"
+                '    "cap (0 means none; use (1) for one)",\n'
+                ")\n"
+            ),
+        }
+        self.assertEqual(self.find(files, ["a.key"]), {"a.key"})
+
+    def test_an_alias_constant_counts(self):
+        files = {
+            "a.py": 'settings.register("a.key", str, "", "help")\n',
+            "b.py": 'A_KEY = "a.key"\nvalue = resolved[A_KEY]\n',
+        }
+        self.assertEqual(self.find(files, ["a.key"]), set())
+
+    def test_a_dynamic_namespace_read_covers_its_keys(self):
+        files = {
+            "a.py": 'settings.register("a.one", str, "", "help")\n',
+            "b.py": 'value = resolved[f"a.{name}"]\n',
+        }
+        self.assertEqual(self.find(files, ["a.one"]), set())
+
+    def test_a_bare_f_string_template_does_not_count(self):
+        files = {
+            "a.py": 'settings.register("a.key", int, 1, "help")\n',
+            "b.py": 'if f"a.{key}" in REGISTRY:\n    pass\n',
+        }
+        self.assertEqual(self.find(files, ["a.key"]), {"a.key"})
 
 
 if __name__ == "__main__":
