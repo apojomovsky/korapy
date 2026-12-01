@@ -1,0 +1,272 @@
+"""T10: the tickets view with stages and why-stuck detail (host mode).
+
+The Tickets view (`#/tickets`, `?project=` filter) renders one swim
+lane per project with seven stage columns from the snapshot's
+`tickets` section, cards carrying the overlay (agent status, round,
+blocked by, waiting, held, time in stage), and a ticket detail
+(`#/t/<repo>/<n>`, `#/t/<n>`) answering why the ticket waits from the
+row's `wait` and stage, with facts and a journal timeline from
+`/v1/activity`. The focus band stays hidden until a `focus` section
+exists.
+
+Offline: a real HTTP server on a loopback ephemeral port serves the
+committed fixture (`fixture_build` plus `fixture_activity`); source
+reads cover the packaged `korapy/web/next/` files. No `gh`, no
+network beyond loopback, no real state dirs.
+"""
+
+import http.client
+import json
+import threading
+import unittest
+from importlib import resources
+from pathlib import Path
+
+from korapy import serve
+
+ROOT = Path(__file__).resolve().parent.parent
+FIXTURE = ROOT / "docs" / "assets" / "dashboard-fixture.json"
+
+
+def next_text(name):
+    return resources.files("korapy").joinpath(f"web/next/{name}").read_text(encoding="utf-8")
+
+
+def fixture_doc():
+    with open(FIXTURE, encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+class TicketsLoopback(unittest.TestCase):
+    def start_server(self):
+        server = serve.make_server(
+            build=serve.fixture_build(str(FIXTURE)),
+            activity_fixture=serve.fixture_activity(str(FIXTURE)),
+            quiet=True,
+        )
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        thread.daemon = True
+        thread.start()
+        self.addCleanup(self._stop, server, thread)
+        return server
+
+    def _stop(self, server, thread):
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=10)
+
+    def fetch(self, server, target):
+        port = server.server_address[1]
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        try:
+            conn.request("GET", target)
+            resp = conn.getresponse()
+            return resp.status, json.loads(resp.read())
+        finally:
+            conn.close()
+
+
+class TicketsContract(TicketsLoopback):
+    """Every field the tickets view reads, served with its type."""
+
+    def test_snapshot_serves_the_ticket_rows_the_view_reads(self):
+        server = self.start_server()
+        status, doc = self.fetch(server, "/v1/snapshot")
+        self.assertEqual(status, 200)
+        self.assertIsInstance(doc["tickets"], list)
+        self.assertTrue(doc["tickets"])
+        for row in doc["tickets"]:
+            self.assertIsInstance(row["repo"], str)
+            self.assertIsInstance(row["number"], int)
+            self.assertIsInstance(row["title"], str)
+            self.assertTrue(row["project"] is None or isinstance(row["project"], str))
+            self.assertIn(
+                row["stage"],
+                ("queued", "blocked", "working", "in review", "fixing", "shipping", "merged"),
+                row,
+            )
+            self.assertIsInstance(row["round"], int)
+            self.assertTrue(all(isinstance(ref, str) for ref in row["blocked_by"]), row)
+            self.assertTrue(row["pull"] is None or isinstance(row["pull"], int), row)
+            self.assertTrue(row["since"] is None or isinstance(row["since"], (int, float)), row)
+            self.assertTrue(row["wait"] is None or isinstance(row["wait"], str), row)
+            self.assertTrue(
+                row["board_status"] is None or isinstance(row["board_status"], str), row
+            )
+            self.assertIsInstance(row["board_matches"], bool, row)
+
+    def test_agents_carry_the_overlay_fields(self):
+        server = self.start_server()
+        _, doc = self.fetch(server, "/v1/snapshot")
+        self.assertIsInstance(doc["agents"], list)
+        for row in doc["agents"]:
+            for key in ("repo", "number", "role", "state", "idle_s", "doing"):
+                self.assertIn(key, row, row)
+            self.assertTrue(
+                row["started_at"] is None or isinstance(row["started_at"], (int, float))
+            )
+            self.assertTrue(row["last_seen"] is None or isinstance(row["last_seen"], (int, float)))
+
+    def test_holds_carry_the_held_overlay(self):
+        server = self.start_server()
+        _, doc = self.fetch(server, "/v1/snapshot")
+        holds = doc["holds"]
+        self.assertIsInstance(holds["tickets"], list)
+        for held in holds["tickets"]:
+            self.assertIsInstance(held["ref"], str)
+
+    def test_snapshot_now_is_a_number_for_stage_ages(self):
+        server = self.start_server()
+        _, doc = self.fetch(server, "/v1/snapshot")
+        header = doc["fleet_header"]
+        self.assertTrue(
+            isinstance(header.get("now"), (int, float)) or isinstance(header.get("now_iso"), str)
+        )
+
+    def test_activity_serves_the_timeline_entries(self):
+        server = self.start_server()
+        status, doc = self.fetch(server, "/v1/activity?limit=200")
+        self.assertEqual(status, 200)
+        self.assertIsInstance(doc["entries"], list)
+        for entry in doc["entries"]:
+            self.assertIsInstance(entry.get("at"), str, entry)
+            self.assertIsInstance(entry.get("kind"), str, entry)
+            refs = entry.get("refs")
+            if refs is not None:
+                self.assertTrue(all(isinstance(ref, str) for ref in refs), entry)
+            text = entry.get("text", entry.get("evidence", entry.get("ref")))
+            self.assertTrue(text is None or isinstance(text, str), entry)
+
+    def test_fixture_covers_every_answer_case(self):
+        doc = fixture_doc()
+        rows = doc["tickets"]
+        self.assertTrue(any(row["wait"] for row in rows), "a waiting row")
+        self.assertTrue(
+            any(row["stage"] == "blocked" and row["blocked_by"] for row in rows),
+            "a blocked row naming its blocker",
+        )
+        self.assertTrue(any(not row["board_matches"] for row in rows), "a board-drift row")
+        self.assertTrue(any(row["stage"] == "merged" for row in rows), "a merged-today row")
+
+
+class TwoClickTargets(TicketsLoopback):
+    """Click one (home needs-you) lands on click two (the detail answer).
+
+    The needs-you links are server-built, so this pins their targets
+    against the tickets section: every stuck link names a row the
+    detail can open, and every such row names a cause the answer can
+    link (a blocking ticket, a limit wait, an agent on the ticket, or
+    board drift). The detail's own cause links (`#/t/`, `#/limits`,
+    `#/a/`) are pinned by source below; the answer text is drawn from
+    the row, so no second link resolver exists to drift.
+    """
+
+    def test_ticket_links_name_rows_with_a_linkable_cause(self):
+        doc = fixture_doc()
+        rows = {(row["repo"], row["number"]): row for row in doc["tickets"]}
+        agents = {
+            (row.get("repo"), row.get("number")) for row in doc["agents"] if isinstance(row, dict)
+        }
+        ticket_links = [
+            item["link"]
+            for item in doc["needs_you"]["items"]
+            if isinstance(item, dict)
+            and item.get("kind") in ("stuck",)
+            and str(item.get("link", "")).startswith("#/t/")
+        ]
+        self.assertTrue(ticket_links, "the fixture links stuck tickets from needs-you")
+        for link in ticket_links:
+            rest = link[len("#/t/") :]
+            if "/" in rest:
+                repo, raw = rest.split("/", 1)
+            else:
+                matches = [key for key in rows if str(key[1]) == rest]
+                self.assertEqual(len(matches), 1, f"ambiguous bare link {link}")
+                repo, _ = matches[0]
+                raw = rest
+            row = rows.get((repo, int(raw)))
+            self.assertIsNotNone(row, f"needs-you link names no ticket row: {link}")
+            assert row is not None
+            cause = (
+                bool(row["blocked_by"])
+                or row["wait"] is not None
+                or (repo, int(raw)) in agents
+                or not row["board_matches"]
+            )
+            self.assertTrue(cause, f"detail for {link} names no linkable cause")
+
+
+class TicketsWords(unittest.TestCase):
+    """The view's word table agrees with the server's enums."""
+
+    def test_stuck_thresholds_match_the_tickets_builder(self):
+        from korapy import tickets
+
+        text = next_text("words.js")
+        import re
+
+        match = re.search(r"STUCK_AFTER_S\s*=\s*\{(.*?)\};", text, re.S)
+        self.assertIsNotNone(match, "words.js names the stuck thresholds")
+        assert match is not None
+        found = dict(re.findall(r'"([^"]+)"\s*:\s*(\d+)', match.group(1)))
+        want = {stage: seconds for stage, seconds in tickets.STUCK_AFTER_S.items()}
+        self.assertEqual({stage: int(found[stage]) for stage in want}, want)
+
+
+class TicketsSource(unittest.TestCase):
+    """The tickets renderer draws from the snapshot, in text nodes."""
+
+    def test_tickets_view_renders_lanes_stages_cards_and_detail(self):
+        app = next_text("app.js")
+        for name in ("renderTickets", "renderTicketDetail", "ticketCards", "whyAnswer"):
+            self.assertIn(name, app, name)
+        for stage in ("queued", "blocked", "working", "in review", "fixing", "shipping"):
+            self.assertIn('"' + stage + '"', app, stage)
+        self.assertIn("Merged today", app)
+        self.assertIn("STUCK_AFTER_S", app)
+        self.assertIn("createElement", app)
+        self.assertIn("textContent", app)
+
+    def test_no_forbidden_sinks_in_the_tickets_render(self):
+        app = next_text("app.js")
+        for sink in ("innerHTML", "eval(", "document.write", ".style", "style=", "Date.now()"):
+            self.assertNotIn(sink, app, sink)
+        self.assertNotIn("outerHTML", app)
+
+    def test_detail_links_the_cause(self):
+        app = next_text("app.js")
+        self.assertIn('"#/limits"', app)
+        self.assertIn('"#/t/"', app)
+        self.assertIn('"#/a/"', app)
+
+    def test_bare_number_route_lists_candidates_instead_of_guessing(self):
+        app = next_text("app.js")
+        self.assertIn("matches more than one", app)
+        self.assertIn("candidates", app.lower())
+
+    def test_card_highlight_follows_the_resolved_row(self):
+        app = next_text("app.js")
+        self.assertIn("resolveTicket(doc, route).row", app)
+
+    def test_focus_band_stays_hidden_without_a_focus_section(self):
+        app = next_text("app.js")
+        self.assertIn("focus", app)
+        self.assertIn("doc.focus", app)
+
+    def test_statuses_are_glyphs_plus_words(self):
+        app = next_text("app.js")
+        self.assertIn("data-status", app)
+        self.assertIn("AGENT_STATUSES", app)
+        self.assertIn("setAttribute", app)
+
+    def test_views_keep_landmarks_and_headings(self):
+        app = next_text("app.js")
+        self.assertIn("Tickets", app)
+        self.assertIn("aria-label", app)
+        self.assertIn('textEl("h1"', app)
+        self.assertIn("aria-labelledby", app)
+        self.assertIn('"role", "status"', app)
+
+
+if __name__ == "__main__":
+    unittest.main()
