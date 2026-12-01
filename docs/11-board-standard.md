@@ -1,7 +1,6 @@
 # 11: the standard project board, its provisioning and checks
 
-Status: design, awaiting maintainer approval. No code ships with this doc.
-Implementation waits for approval of the open decisions in section 9.
+Status: partly built (the ticket-0 spike, the provisioning verbs and the board-mode doctor rows ship as `githubcli.py` and `boarddoctor.py`; the widening tickets remain). Implementation waits for approval of the open decisions in section 9.
 
 Every project that uses korapy should have a hosted project board, and
 korapy itself should have one too. That is the standard this doc designs:

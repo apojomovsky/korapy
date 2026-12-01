@@ -1,6 +1,6 @@
 # 02: accounts, models and quota
 
-Status: approved 2026-10-28. Milestone 1, step 3.
+Status: built (milestone 1, step 3, approved 2026-10-28; ships as `accounts.py`, `quota.py` and the ledger).
 
 korapy names no provider. A provider's quota format is the one thing every deployment does differently, so it sits behind a reader that the host installs. korapy owns what is the same everywhere: the account pool, the ledger, reactive marks, the gate over a model chain, and the overlay that keeps an exhausted provider out of a launch.
 
