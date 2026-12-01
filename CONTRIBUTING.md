@@ -8,6 +8,17 @@ korapy is opinionated: one fact in one place, pure cores with thin seams, and no
 make bootstrap    # Python, the locked environment, git hooks, then the host check
 ```
 
+`make setup-hooks` (part of the bootstrap) points git at `.githooks`
+and registers the merge setup in the clone's git config: the mergiraf
+driver when the program is on PATH, plus `rerere.enabled`,
+`rerere.autoupdate` and `merge.conflictstyle=zdiff3`, so a conflict
+resolved once is resolved the same way when it recurs. Every worktree
+of the clone shares that config. The `.gitattributes` file routes
+Python, TOML, YAML, JSON, Markdown and shell files to `merge=mergiraf`
+and the append-only index (`docs/README.md`) to `merge=union`; without the driver git
+falls back to its line merge, so nothing breaks for a contributor who
+lacks it. `korapy doctor` reports the setup in its `merge-setup` row.
+
 ## Loop
 
 1. Write the tests first, with fakes at the seams (`unittest`, never `pytest`).

@@ -14,7 +14,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest import mock
 
-from korapy import cli, deps, doctor, registry, units
+from korapy import cli, deps, doctor, mergesetup, registry, units
 
 
 def _quiet_git(*argv, **kwargs):
@@ -1440,7 +1440,36 @@ class TransportRow(unittest.TestCase):
         self.assertIn("gh subprocess", rows["github-transport"].detail)
 
 
-NOW = 1_800_000_000.0
+def merge_setup(**overrides):
+    fields = {
+        "driver_value": mergesetup.DRIVER_COMMAND,
+        "available": True,
+        "rerere_enabled": "true",
+        "rerere_autoupdate": "true",
+        "conflict_style": "zdiff3",
+        "attributes_text": "\n".join(mergesetup.ATTRIBUTE_LINES) + "\n",
+    }
+    fields.update(overrides)
+    return mergesetup.MergeSetup(**fields)
+
+
+class MergeSetupRow(unittest.TestCase):
+    def test_no_reading_carries_no_row(self):
+        self.assertNotIn("merge-setup", names(doctor.run_checks(env())))
+
+    def test_a_complete_setup_reads_ok(self):
+        checks = doctor.run_checks(env(merge_setup=merge_setup()))
+        rows = {check.name: check for check in checks}
+        self.assertEqual(rows["merge-setup"].status, "ok")
+
+    def test_a_missing_driver_warns_without_failing(self):
+        checks = doctor.run_checks(env(merge_setup=merge_setup(driver_value=None)))
+        rows = {check.name: check for check in checks}
+        self.assertEqual(rows["merge-setup"].status, "warn")
+        self.assertIn("make setup-hooks", rows["merge-setup"].fix)
+        self.assertEqual(doctor.exit_code(checks), 0)
+
+
 MAX_AGE_S = 14 * 86400
 
 
