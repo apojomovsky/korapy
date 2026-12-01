@@ -605,6 +605,31 @@ class PullsBudgetValidationTest(unittest.TestCase):
             settings.load(root=root, env={"KORAPY_CONFIG": config})
 
 
+class RestBudgetSettingTest(unittest.TestCase):
+    """`drive.rest_max_calls` is registered, defaulted and validated."""
+
+    def test_default_caps_a_pass_at_the_refill_rate(self):
+        self.assertEqual(drive.DEFAULT_REST_MAX_CALLS, 300)
+        self.assertEqual(settings.REGISTRY["drive.rest_max_calls"].default, 300)
+
+    def test_the_resolver_names_the_key(self):
+        for value in (0, -3, True, "x"):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(settings.SettingsError, "drive.rest_max_calls"):
+                    settings.resolve(project={"drive": {"rest_max_calls": value}})
+
+    def test_a_bad_file_value_names_the_file_and_key(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="korapy-rest-budget-"))
+        config = os.path.join(tmp, "config")
+        os.makedirs(config)
+        root = os.path.join(tmp, "ops")
+        os.makedirs(root)
+        with open(os.path.join(root, "korapy.toml"), "w", encoding="utf-8") as handle:
+            handle.write("[drive]\nrest_max_calls = 0\n")
+        with self.assertRaisesRegex(settings.SettingsError, r"korapy\.toml.*drive\.rest_max_calls"):
+            settings.load(root=root, env={"KORAPY_CONFIG": config})
+
+
 class BrokenPolicyIsolationTest(unittest.TestCase):
     """One broken policy skips only its project; the pass still runs others."""
 
@@ -1524,6 +1549,62 @@ class DriveSyncExitTest(unittest.TestCase):
         self.assertEqual(code, 3)
         self.assertIn("tracker rejected", err.getvalue())
         self.assertIn("connection refused", err.getvalue())
+
+
+class RestBudgetPassTest(unittest.TestCase):
+    """The pass prints its REST spend and stops early past the cap."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-drive-rest-")
+        self.addCleanup(self.tmp.cleanup)
+        self.db = os.path.join(self.tmp.name, "board.sqlite")
+        self.lock = os.path.join(self.tmp.name, "drive.lock")
+
+    def test_pass_prints_its_rest_spend(self):
+        from korapy import trackers
+
+        store = stored(self.db, [("acme/app", 7, "open")])
+        self.addCleanup(store.close)
+        table = {
+            "acme/app": FakeTracker([reading(repo="acme/app", number=7, updated_at=2000.0)]),
+        }
+        out, err = io.StringIO(), io.StringIO()
+        code = hermetic_pass(
+            store,
+            self.lock,
+            out,
+            err,
+            plan=False,
+            tracker_factory=table.__getitem__,
+            now=2000.0,
+            rest_budget=trackers.RestBudget(300),
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("REST spend", err.getvalue())
+
+    def test_spent_budget_stops_sync_but_finishes_the_pass(self):
+        from korapy import trackers
+
+        store = stored(self.db, [("acme/app", 7, "open"), ("acme/api", 2, "open")])
+        self.addCleanup(store.close)
+
+        class SpentTracker(FakeTracker):
+            def changes(self, repo, cursor):
+                raise trackers.RestBudgetSpent("rest budget spent (cap 1)")
+
+        out, err = io.StringIO(), io.StringIO()
+        code = hermetic_pass(
+            store,
+            self.lock,
+            out,
+            err,
+            plan=False,
+            tracker_factory=lambda repo: SpentTracker([]),
+            now=2000.0,
+            rest_budget=trackers.RestBudget(1),
+        )
+        self.assertEqual(code, 3)
+        self.assertIn("rest budget spent", err.getvalue())
 
 
 if __name__ == "__main__":

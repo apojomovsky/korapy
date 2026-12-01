@@ -22,6 +22,7 @@ from korapy import hub as hubmod
 from korapy import merge
 from korapy import paths, projects, quota, settings, syncli, trackers, units
 from korapy.github import forge as ghforge
+from korapy.github import gh
 from korapy.github.gh import paced_run_with_reset_wait
 
 #: The reset-wait bound for the pass's own forge: zero, so a merge
@@ -35,11 +36,20 @@ def in_pass_gh_run(args, *, run=None, pacer=None, now=None, sleep=None, stop=Non
 
     The same `paced_run_with_reset_wait` the other callers use, but
     with `DRIVE_MERGE_BUDGET_S`: a rate-limited merge is left for the
-    next pass. `run`, `pacer`, `now`, `sleep` and `stop` are injected
-    for tests and default to the real ones.
+    next pass. Merges are forge actions, so they draw the agent class,
+    spending the reserve the loop's own reads stop at. `run`, `pacer`,
+    `now`, `sleep` and `stop` are injected for tests and default to
+    the real ones.
     """
     return paced_run_with_reset_wait(
-        args, run=run, pacer=pacer, budget_s=DRIVE_MERGE_BUDGET_S, now=now, sleep=sleep, stop=stop
+        args,
+        run=run,
+        pacer=pacer,
+        budget_s=DRIVE_MERGE_BUDGET_S,
+        now=now,
+        sleep=sleep,
+        stop=stop,
+        priority=gh.AGENT_PRIORITY,
     )
 
 
@@ -563,6 +573,11 @@ def cmd_drive(args: argparse.Namespace) -> int:
             if ghtransport.http_selected(host_settings)
             else None
         )
+        # One REST budget for the whole pass: every entry's runner
+        # spends it, so loop reads stop early once the pass spent
+        # `drive.rest_max_calls` calls. The pass's own forge stays
+        # outside it: merges are forge actions on the reserved share.
+        rest_budget = trackers.RestBudget(host_settings["drive.rest_max_calls"])
         by_repo: dict = {}
         for project in registered:
             root_entries = resolved[project.root]
@@ -573,6 +588,7 @@ def cmd_drive(args: argparse.Namespace) -> int:
                 entries=root_entries,
                 etags=store,
                 carried=pass_transport,
+                rest_budget=rest_budget,
             )
             if problem is not None:
                 print(f"korapy drive: {problem}", file=sys.stderr)
@@ -669,6 +685,7 @@ def cmd_drive(args: argparse.Namespace) -> int:
             ),
             comments_for=drive.research_comments_for(tracker_factory),
             record_event=record_research_event,
+            rest_budget=rest_budget,
         )
         if pass_transport is not None:
             # The pass owned its keep-alive set; drop it now rather
