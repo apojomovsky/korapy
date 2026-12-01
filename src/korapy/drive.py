@@ -157,6 +157,24 @@ settings.register(
     check=_positive_calls,
 )
 
+#: Default cap on the REST calls one pass spends through its trackers:
+#: twelve passes an hour (the 5-minute period) may spend 3600 calls an
+#: hour between them, which is what refills between passes (60
+#: points a minute). A pass past its budget stops its loop reads early
+#: and leaves the rest for the next pass, while agent and forge-action
+#: calls keep spending the bucket's reserved share.
+DEFAULT_REST_MAX_CALLS = 300
+
+settings.register(
+    "drive.rest_max_calls",
+    int,
+    DEFAULT_REST_MAX_CALLS,
+    "max REST calls one pass spends through its trackers (loop reads "
+    "and writes; agent and forge-action calls draw the reserved share "
+    "instead; the rest carries to the next pass)",
+    check=_positive_calls,
+)
+
 settings.register(
     "drive.area_prefix",
     str,
@@ -2993,7 +3011,16 @@ def production_operators(registered, git, *, resolved=None):
     return mapping, None
 
 
-def sync_all(store, tracker_factory, *, operators, now, pulls_max_calls=None, audit_per_pass=None):
+def sync_all(
+    store,
+    tracker_factory,
+    *,
+    operators,
+    now,
+    pulls_max_calls=None,
+    audit_per_pass=None,
+    rest_budget=None,
+):
     """Sync every repo with cached rows, each through its own tracker.
 
     ``tracker_factory`` maps a tracker repo to its tracker (labels or
@@ -3010,7 +3037,10 @@ def sync_all(store, tracker_factory, *, operators, now, pulls_max_calls=None, au
     the gate's linked-pull map spends); ``audit_per_pass`` caps the
     rolling audit's re-reads per repo (None reads the
     ``sync.audit_per_pass`` host setting, 0 or less disables the
-    audit). Returns
+    audit). ``rest_budget`` (None spends uncapped) stops the walk
+    between repos once the pass spent its ``drive.rest_max_calls``
+    budget: skipped repos keep their rows and their cursors, so the
+    rest carries to the next pass. Returns
     (seen, errors, store_errors, refused, adopt_errors, status_errors,
     adopted, written, audit_errors): the rows the feed and board steps
     applied (audit re-reads never count, so an idle pass over a seeded
@@ -3056,6 +3086,8 @@ def sync_all(store, tracker_factory, *, operators, now, pulls_max_calls=None, au
     if audit_per_pass is None:
         audit_per_pass = sync.rolling_audit_limit()
     for repo in sorted(repos):
+        if rest_budget is not None and rest_budget.exhausted:
+            break
         try:
             tracker = tracker_factory(repo)
         except KeyError:
@@ -6136,6 +6168,7 @@ def _launching_pass(
     review_reader=None,
     index_for=None,
     pulls_max_calls=None,
+    rest_budget=None,
     driven,
     quota_refresh_after_s=None,
     quota_load_reader=None,
@@ -6208,6 +6241,7 @@ def _launching_pass(
             review_reader=review_reader,
             index_for=index_for,
             pulls_max_calls=pulls_max_calls,
+            rest_budget=rest_budget,
             driven=driven,
             quota_refresh_after_s=quota_refresh_after_s,
             quota_load_reader=quota_load_reader,
@@ -6290,6 +6324,7 @@ def _launching_pass_body(
     review_reader=None,
     index_for=None,
     pulls_max_calls=None,
+    rest_budget=None,
     driven,
     quota_refresh_after_s=None,
     quota_load_reader=None,
@@ -6371,7 +6406,11 @@ def _launching_pass_body(
     `pulls_max_calls` (None reads the `drive.pulls_max_calls` host
     setting) caps the listing calls. A capped pass prints "pulls
     lookup limited" and refuses the unchecked starts; the summary line
-    counts the listing calls. `merge_run` (None merges nothing) feeds
+    counts the listing calls. `rest_budget` (None spends uncapped and
+    prints nothing) caps the pass's REST calls through its trackers;
+    the pass prints its spend, and a pass past its budget stops its
+    loop reads early while the rest carries to the next pass.
+    `merge_run` (None merges nothing) feeds
     the auto-merge step: after the mirror drain, the pass attempts at
     most one merge for the first candidate the gate's rows already
     name (an open row with exactly one open linked pull and an
@@ -6403,6 +6442,18 @@ def _launching_pass_body(
             journal.append(entry)
 
     def finish(code, started=0, skipped=None):
+        if rest_budget is not None:
+            print(
+                f"korapy drive: REST spend {rest_budget.spent} call(s) "
+                f"(cap {rest_budget.max_calls})",
+                file=err,
+            )
+            if rest_budget.exhausted:
+                print(
+                    "korapy drive: rest budget spent, stopping early; "
+                    "the rest carries to the next pass",
+                    file=err,
+                )
         if journal is not None:
             journal.append(
                 _pass_end_entry(
@@ -6472,7 +6523,12 @@ def _launching_pass_body(
             sync_written,
             sync_audit_errors,
         ) = sync_all(
-            store, tracker_factory, operators=operators, now=now, pulls_max_calls=pulls_max_calls
+            store,
+            tracker_factory,
+            operators=operators,
+            now=now,
+            pulls_max_calls=pulls_max_calls,
+            rest_budget=rest_budget,
         )
     except board.StoreError as problem:
         print(f"korapy drive: {problem}", file=err)
@@ -6981,6 +7037,7 @@ def run_pass(
     review_reader=None,
     index_for=None,
     pulls_max_calls=None,
+    rest_budget=None,
     driven,
     quota_refresh_after_s=None,
     quota_load_reader=None,
@@ -7061,7 +7118,11 @@ def run_pass(
     so a dry run contacts no tracker. `pulls_max_calls` caps the
     listing calls (None reads the `drive.pulls_max_calls` host
     setting); a capped pass prints "pulls lookup limited" and refuses
-    the unchecked starts. `comments_for` reads one finished research
+    the unchecked starts. `rest_budget` (None spends uncapped and
+    prints nothing) caps the pass's REST calls through its trackers;
+    the pass prints its spend, and a pass past its budget stops its
+    loop reads early while the rest carries to the next pass.
+    `comments_for` reads one finished research
     ticket's comment bodies for the research finish (None settles no
     research row); `record_event` reports each answered finding as
     `(project, repo, number, findings)` for the dashboard attention.
@@ -7181,6 +7242,7 @@ def run_pass(
                 review_reader=review_reader,
                 index_for=index_for,
                 pulls_max_calls=pulls_max_calls,
+                rest_budget=rest_budget,
                 driven=driven,
                 quota_refresh_after_s=quota_refresh_after_s,
                 quota_load_reader=quota_load_reader,
