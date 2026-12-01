@@ -123,7 +123,8 @@ for the remote-tip fact (`drive.py` read no remote tip
 before this change). `takeoff._check_review` still resolves
 the local HEAD through its own `takeoff._git`
 (`takeoff.py`), not `mergeup.resolve_commit`: pre-existing,
-out of scope here (see #997). When the tip
+out of scope here (filed separately as a follow-up cleanup
+issue). When the tip
 cannot be read, or the tip moved between the pin and the
 pre-resume revalidation, no resume is spent, the skip
 stands, and the ticket waits for a fresh review of the new
@@ -278,7 +279,7 @@ One to implement this design (prompt reorder, mark,
 `ruff` spawn failure seen in the same run, against the
 runtime, not the loop; one to route the takeoff review HEAD
 check through `mergeup.resolve_commit` or record why not
-(#997).
+(filed separately as a follow-up cleanup issue).
 
 ## 8. Provenance: only a drive-started reviewer session counts
 
