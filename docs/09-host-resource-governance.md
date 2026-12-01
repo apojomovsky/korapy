@@ -303,7 +303,9 @@ There is no `[resources.instance]` table and no instance weight: with one
 korapy per machine the host budget divides directly between projects.
 
 Defaults: no host budget configured means no enforcement. The budget gate
-passes everything and the doctor warns that host limits are unset. This is
+passes everything and the doctor warns that host limits are unset while
+more than one project is registered (a single project with no contention
+stays ok). This is
 the one place the design does not fail closed, deliberately: every existing
 single-instance host runs today with no budget configured, and inventing a
 cap from machine totals would either throttle working hosts or pretend to
