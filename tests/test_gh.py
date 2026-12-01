@@ -1065,6 +1065,26 @@ class DriveCallLogTest(unittest.TestCase):
         self.assertTrue(rec["throttled"])
         self.assertNotEqual(rec["exit"], 0)
 
+    def test_two_callers_share_one_log(self):
+        from korapy import drivehub, trackers
+
+        before = self._record_count()
+        pacer = HeaderCaptureTest.RecordingPacer()
+        out = drivehub.in_pass_gh_run(
+            ["api", "repos/acme/app/merges"],
+            run=lambda args, **kwargs: "{}",
+            pacer=pacer,
+        )
+        self.assertEqual(out, "{}")
+        labels = trackers._paced_over(lambda args, **kwargs: "{}")
+        with mock.patch.object(gh, "_pacer", return_value=HeaderCaptureTest.RecordingPacer()):
+            with mock.patch.object(gh, "_default_budget_s", return_value=1800):
+                self.assertEqual(labels(["api", "repos/acme/app"]), "{}")
+        first, second = self._new_records(before)
+        self.assertEqual(first["caller"], "drive-merge")
+        self.assertEqual(second["caller"], "drive")
+        self.assertEqual((first["exit"], second["exit"]), (0, 0))
+
 
 class PacerPriorityTest(unittest.TestCase):
     """Two classes in the bucket: the loop stops at the reserve, agents spend it.

@@ -13,6 +13,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from types import SimpleNamespace
+from unittest import mock
 
 from korapy import accounts, board, profiles, settings
 from korapy import tracker as iface
@@ -436,6 +437,30 @@ def seams(tmp, **over):
     }
     fields.update(over)
     return profilecli.Seams(**fields)
+
+
+class ProductionTrackerCallerTagTest(unittest.TestCase):
+    """The `show --ticket` re-read tags its calls `profile`.
+
+    The ticket re-read past the freshness bound rides the production
+    tracker with the profile caller tag instead of the drive default,
+    the way the launch re-read logs `launch`, so `gh-calls`
+    attributes it apart from loop reads.
+    """
+
+    def test_production_tracker_threads_the_profile_caller(self):
+        from korapy import profilecli, trackers
+
+        seen = {}
+        sentinel = object()
+
+        def fake_trackers(root, names, **kwargs):
+            seen.update(kwargs)
+            return ({names[0]: SimpleNamespace(tracker=sentinel)}, None)
+
+        with mock.patch.object(trackers, "production_trackers", side_effect=fake_trackers):
+            self.assertIs(profilecli._production_tracker("ops-root", "repo"), sentinel)
+        self.assertEqual(seen.get("caller"), "profile")
 
 
 class RunVerb(unittest.TestCase):

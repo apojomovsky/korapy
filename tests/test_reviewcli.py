@@ -225,5 +225,28 @@ class ShowTest(unittest.TestCase):
         self.assertEqual(run.calls, [["api", f"repos/{FORGE_REPO}/pulls/{PR}"]])
 
 
+class ProductionForgeCallerTest(unittest.TestCase):
+    """The review forge tags its calls `review`.
+
+    The `korapy review` verbs' traffic must read apart from the drive
+    loop's own reads in `gh-calls`, so the production runner threads
+    the review caller tag through the reset-wait retry.
+    """
+
+    def test_production_forge_tags_review(self):
+        from korapy.github import gh
+
+        seen = {}
+
+        def recording(args, **kwargs):
+            seen.update(kwargs)
+            return "{}"
+
+        with mock.patch.object(gh, "paced_run_with_reset_wait", side_effect=recording):
+            with mock.patch.object(gh, "_default_budget_s", return_value=0):
+                self.assertTrue(reviewcli._production_forge().repo_exists("acme/app"))
+        self.assertEqual(seen.get("caller"), "review")
+
+
 if __name__ == "__main__":
     unittest.main()
