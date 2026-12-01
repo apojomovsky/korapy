@@ -65,8 +65,10 @@ Flags never hide the dispatched command: the allow list matches the
 command words (`gh pr --repo o/r merge` reads as `pr merge`, refused;
 `gh pr --repo o/r view` reads as `pr view`, allowed), skipping
 `--flag value`, `--flag=value` and short flags the way `gh` itself
-skips them when it finds the subcommand. Anything `gh` would reject as
-an unknown flag stays refused here and fails closed inside `gh` too.
+skips them when it finds the subcommand. A flag `gh` would reject as
+unknown is skipped here as well, so the shape reads as its bare group
+and passes the shim, then fails closed inside the real `gh`, which
+rejects the flag.
 Help for a refused verb is refused too and points at the korapy verb;
 help for anything allowed still prints.
 
