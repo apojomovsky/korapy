@@ -1,5 +1,5 @@
 {
- "schema_version": 7,
+ "schema_version": 8,
  "fleet_header": {
   "host": "host-1",
   "now": 1794091336.6496754,
@@ -549,6 +549,35 @@
     "holder": "repo-b#7"
    }
   ]
+ },
+ "limits": {
+  "verdict": [
+   {
+    "tone": "warn",
+    "text": "2 tickets wait on a limit"
+   },
+   {
+    "tone": "warn",
+    "text": "1 reading too old to trust"
+   },
+   {
+    "tone": "held",
+    "text": "1 ticket held"
+   }
+  ],
+  "provider": {
+   "so_what": "New starts use provider-a. The tick marks the 90% line where a provider reads low.",
+   "low_pct": 90
+  },
+  "github": {
+   "so_what": "Pacing is normal."
+  },
+  "slots": {
+   "so_what": "Room for 4 more agents. The tick is the share the loop reserved for its agents."
+  },
+  "disk": {
+   "so_what": "The /state disk is 45% full."
+  }
  },
  "activity": {
   "entries": [
