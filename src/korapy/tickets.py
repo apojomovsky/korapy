@@ -23,6 +23,20 @@ from korapy import reviewrecord
 #: across projects.
 STAGES = ("queued", "blocked", "working", "in review", "fixing", "shipping", "merged")
 
+#: Seconds in stage before a ticket reads as stuck, per stage. The one
+#: owner of the stuck thresholds; the needs-you section reads through
+#: this, and the UI shows the threshold as "usual under ...". Merged
+#: rows never stick, so no entry here: a merged ticket left the
+#: pipeline for the log.
+STUCK_AFTER_S = {
+    "queued": 24 * 3600,
+    "blocked": 48 * 3600,
+    "working": 8 * 3600,
+    "in review": 2 * 3600,
+    "fixing": 8 * 3600,
+    "shipping": 4 * 3600,
+}
+
 
 def _finite_number(value):
     """`value` when it is a real number, else None.

@@ -1,0 +1,978 @@
+"""Ticket 845: the needs-you list and the verdict across projects.
+
+Pure-builder tests for `needsyou.build_section` (one per kind, each
+asserting the exact `why` and `do` sentences), the section wiring in
+`snapshot.build`, the gather across every registered project with no
+project set, and the contract over
+`docs/assets/dashboard-fixture.json`. Offline: every source is canned,
+the contract serves the fixture on loopback. No `gh`, no live host.
+"""
+
+import copy
+import json
+import unittest
+from pathlib import Path
+
+from korapy import needsyou, snapshot
+from korapy import dashboard as dashboard_mod
+from tests.test_serve import DRIVE, ServeCase, healthy_doc
+from tests.test_snapshot import T0, config, doc_limits, doc_pressure, entry, quota_view, usage, view
+
+HOST = "host-1"
+DAY = 86_400.0
+
+
+def agent_row(
+    agent_id="a1",
+    repo="repo-a",
+    number=1,
+    state="live",
+    derived="working",
+    role="worker",
+    project="proj-a",
+    title="Do the thing",
+    note="doing it",
+    started_at=T0 - 100,
+    last_seen=T0 - 10,
+):
+    """One snapshot agent row as `snapshot._agent_row` builds it."""
+    return {
+        "id": agent_id,
+        "project": project,
+        "repo": repo,
+        "number": number,
+        "runtime": "omp",
+        "role": role,
+        "profile": "default",
+        "model": "m1",
+        "title": title,
+        "state": state,
+        "derived": derived,
+        "idle_s": 10,
+        "doing": note,
+        "started_at": started_at,
+        "last_seen": last_seen,
+        "note": note,
+    }
+
+
+def ticket_row(
+    repo="repo-a",
+    number=1,
+    title="Do the thing",
+    project="proj-a",
+    stage="queued",
+    since=None,
+    pull=None,
+    wait=None,
+):
+    """One tickets section row as `tickets.decide` builds it."""
+    return {
+        "repo": repo,
+        "number": number,
+        "title": title,
+        "project": project,
+        "stage": stage,
+        "round": 1,
+        "blocked_by": [],
+        "pull": pull,
+        "since": since,
+        "wait": wait,
+        "board_status": None,
+        "board_matches": True,
+    }
+
+
+def decision(
+    repo="repo-a",
+    number=1,
+    title="Do the thing",
+    project="proj-a",
+    source="label",
+    options=0,
+    recommended=False,
+):
+    """One gathered decision as `needsyou.gather` returns it."""
+    return {
+        "repo": repo,
+        "number": number,
+        "title": title,
+        "project": project,
+        "source": source,
+        "options": options,
+        "recommended": recommended,
+    }
+
+
+def base_inputs(**overrides):
+    """Empty builder inputs: no evidence, so no items and a zero verdict."""
+    params = {
+        "now": T0,
+        "agents": [],
+        "tickets": [],
+        "drive_view": dict(DRIVE),
+        "doctor_view": None,
+        "holds": {
+            "loop": {"paused": False, "frozen": False, "reason": None, "since": None},
+            "tickets": [],
+            "area_locks": [],
+        },
+        "collected": {"decisions": [], "claims": set(), "failed_checks": {}},
+    }
+    params.update(overrides)
+    return params
+
+
+def build(**overrides):
+    """The section for `base_inputs` with overrides."""
+    return needsyou.build_section(**base_inputs(**overrides))
+
+
+def item_of(section, kind):
+    """The single item of `kind` in the section, asserting exactly one."""
+    found = [item for item in section["items"] if item["kind"] == kind]
+    assert len(found) == 1, section["items"]
+    return found[0]
+
+
+class OptionsBlock(unittest.TestCase):
+    def test_counts_numbered_options(self):
+        body = "Pick one.\n\nOptions:\n1. cache on disk\n2. cache in memory\n3. no cache\n"
+        self.assertEqual(needsyou.options_block(body), (3, False))
+
+    def test_flags_a_recommended_option(self):
+        body = "Options:\n1. cache on disk (recommended)\n2. no cache\n"
+        self.assertEqual(needsyou.options_block(body), (2, True))
+
+    def test_no_block_reads_none(self):
+        self.assertIsNone(needsyou.options_block("Just do it."))
+        self.assertIsNone(needsyou.options_block(""))
+        self.assertIsNone(needsyou.options_block(None))
+
+    def test_a_header_with_no_options_reads_none(self):
+        self.assertIsNone(needsyou.options_block("Options:\n"))
+        self.assertIsNone(needsyou.options_block("Options:\nnotes, not options\n"))
+
+    def test_stops_at_the_first_blank_line(self):
+        body = "Options:\n1. first\n2. second\n\n1. not an option, a later list\n"
+        self.assertEqual(needsyou.options_block(body), (2, False))
+
+
+class LimitCodes(unittest.TestCase):
+    def test_limit_codes_name_caps_quotas_and_admission(self):
+        from korapy import admission
+
+        self.assertEqual(
+            needsyou.LIMIT_CODES,
+            {"cap", "quota", admission.PROJECT_CEILING, admission.REPO_CAP, admission.TOTAL_FULL},
+        )
+
+    def test_every_limit_code_names_its_limit(self):
+        for code in needsyou.LIMIT_CODES:
+            self.assertIsInstance(needsyou.LIMIT_WORDS[code], str)
+            self.assertTrue(needsyou.LIMIT_WORDS[code])
+
+
+class DecisionItems(unittest.TestCase):
+    def test_label_decision_names_the_label(self):
+        section = build(collected={"decisions": [decision()], "claims": set(), "failed_checks": {}})
+        got = item_of(section, "decision")
+        self.assertEqual(
+            got,
+            {
+                "kind": "decision",
+                "project": "proj-a",
+                "ref": "repo-a#1",
+                "title": "Do the thing",
+                "why": "The needs-decision label asks for a decision; the loop will not start it.",
+                "do": "Answer on the ticket.",
+                "since": None,
+                "link": "#/t/repo-a/1",
+            },
+        )
+
+    def test_options_decision_counts_options(self):
+        section = build(
+            collected={
+                "decisions": [decision(source="options", options=3, recommended=True)],
+                "claims": set(),
+                "failed_checks": {},
+            }
+        )
+        got = item_of(section, "decision")
+        self.assertEqual(
+            got["why"], "An Options block asks for a decision: 3 options, one recommended."
+        )
+        self.assertEqual(got["do"], "Answer on the ticket.")
+
+    def test_options_decision_without_a_recommendation(self):
+        section = build(
+            collected={
+                "decisions": [decision(source="options", options=2, recommended=False)],
+                "claims": set(),
+                "failed_checks": {},
+            }
+        )
+        self.assertEqual(
+            item_of(section, "decision")["why"],
+            "An Options block asks for a decision: 2 options.",
+        )
+
+    def test_unknown_sources_stay_unlisted(self):
+        section = build(
+            collected={
+                "decisions": [decision(source="rumor")],
+                "claims": set(),
+                "failed_checks": {},
+            }
+        )
+        self.assertEqual(section["items"], [])
+
+
+class AgentLostItems(unittest.TestCase):
+    def test_stale_agent_is_lost(self):
+        section = build(agents=[agent_row(state="stale", derived="stalled")])
+        got = item_of(section, "agent-lost")
+        self.assertEqual(
+            got,
+            {
+                "kind": "agent-lost",
+                "project": "proj-a",
+                "ref": "repo-a#1",
+                "title": "Do the thing",
+                "why": "The process is gone and no exit was recorded.",
+                "do": "Resume it, or release the claim.",
+                "since": T0 - 10,
+                "link": "#/a/a1",
+            },
+        )
+
+    def test_a_claimed_ticket_says_so(self):
+        section = build(
+            agents=[agent_row(state="stale", derived="stalled")],
+            collected={"decisions": [], "claims": {("repo-a", 1)}, "failed_checks": {}},
+        )
+        self.assertEqual(
+            item_of(section, "agent-lost")["why"],
+            "The process is gone and no exit was recorded."
+            " The ticket is still claimed, so nothing else will pick it up.",
+        )
+
+    def test_live_and_finished_agents_are_not_lost(self):
+        section = build(
+            agents=[
+                agent_row(agent_id="l1", state="live"),
+                agent_row(agent_id="f1", state="finished", derived="finished"),
+            ]
+        )
+        self.assertEqual(section["items"], [])
+
+
+class AgentFailedItems(unittest.TestCase):
+    def test_a_failed_exit_names_the_error(self):
+        section = build(agents=[agent_row(state="finished", derived="failed")])
+        got = item_of(section, "agent-failed")
+        self.assertEqual(got["why"], "The worker exited with an error.")
+        self.assertEqual(got["do"], "Fix the cause and resume, or release the claim.")
+        self.assertEqual(got["link"], "#/a/a1")
+
+    def test_a_timeout_names_the_timeout(self):
+        section = build(agents=[agent_row(state="finished", derived="timed-out")])
+        self.assertEqual(
+            item_of(section, "agent-failed")["why"], "The worker ran past its timeout."
+        )
+
+    def test_a_clean_exit_is_not_failed(self):
+        section = build(agents=[agent_row(state="finished", derived="finished")])
+        self.assertEqual(section["items"], [])
+
+
+class StuckItems(unittest.TestCase):
+    def test_in_review_past_two_hours_is_stuck(self):
+        section = build(
+            tickets=[ticket_row(stage="in review", since=T0 - 9 * 3600)],
+        )
+        got = item_of(section, "stuck")
+        self.assertEqual(
+            got,
+            {
+                "kind": "stuck",
+                "project": "proj-a",
+                "ref": "repo-a#1",
+                "title": "Do the thing",
+                "why": "In 'in review' for 9 h; tickets usually leave 'in review' in under 2 h.",
+                "do": "Open the ticket's timeline for the cause.",
+                "since": T0 - 9 * 3600,
+                "link": "#/t/repo-a/1",
+            },
+        )
+
+    def test_below_the_threshold_is_not_stuck(self):
+        section = build(tickets=[ticket_row(stage="in review", since=T0 - 3600)])
+        self.assertEqual(section["items"], [])
+
+    def test_merged_rows_never_stick(self):
+        section = build(tickets=[ticket_row(stage="merged", since=T0 - 30 * DAY)])
+        self.assertEqual(section["items"], [])
+
+    def test_a_missing_since_never_sticks(self):
+        section = build(tickets=[ticket_row(stage="in review", since=None)])
+        self.assertEqual(section["items"], [])
+
+    def test_a_future_since_never_sticks(self):
+        section = build(tickets=[ticket_row(stage="in review", since=T0 + 3600)])
+        self.assertEqual(section["items"], [])
+
+
+class CiFailedItems(unittest.TestCase):
+    def test_shipping_without_an_agent_is_ci_failed(self):
+        section = build(
+            tickets=[ticket_row(stage="shipping", pull=9, since=T0 - 60)],
+            collected={"decisions": [], "claims": set(), "failed_checks": {("repo-a", 1): None}},
+        )
+        got = item_of(section, "ci-failed")
+        self.assertEqual(
+            got,
+            {
+                "kind": "ci-failed",
+                "project": "proj-a",
+                "ref": "repo-a#1",
+                "title": "Do the thing",
+                "why": "Its checks failed and no agent is on the ticket.",
+                "do": "Fix the failing checks, then merge the pull request.",
+                "since": T0 - 60,
+                "link": "#/t/repo-a/1",
+            },
+        )
+
+    def test_an_agent_on_the_ticket_clears_it(self):
+        section = build(
+            tickets=[ticket_row(stage="shipping", pull=9, since=T0 - 60)],
+            agents=[agent_row(state="live")],
+            collected={"decisions": [], "claims": set(), "failed_checks": {("repo-a", 1): None}},
+        )
+        self.assertEqual(section["items"], [])
+
+    def test_a_non_shipping_ticket_is_not_ci_failed(self):
+        section = build(
+            tickets=[ticket_row(stage="in review", pull=9, since=T0 - 60)],
+            collected={"decisions": [], "claims": set(), "failed_checks": {("repo-a", 1): None}},
+        )
+        self.assertEqual(section["items"], [])
+
+
+class LimitBlockedItems(unittest.TestCase):
+    def test_a_day_cap_wait_is_limit_blocked(self):
+        section = build(
+            tickets=[ticket_row()],
+            drive_view=dict(
+                DRIVE,
+                waits=[
+                    {
+                        "ticket": "repo-a#1",
+                        "code": "cap",
+                        "reason": "repo-a#1: day cap reached (4 of 50 today), not started",
+                    }
+                ],
+            ),
+        )
+        got = item_of(section, "limit-blocked")
+        self.assertEqual(
+            got,
+            {
+                "kind": "limit-blocked",
+                "project": "proj-a",
+                "ref": "repo-a#1",
+                "title": "Do the thing",
+                "why": "A limit said no: day cap reached (4 of 50 today), not started"
+                " (the daily start cap).",
+                "do": "Free the limit or wait for the reset.",
+                "since": None,
+                "link": "#/limits",
+            },
+        )
+
+    def test_quota_and_slot_codes_count_as_limits(self):
+        from korapy import admission
+
+        for code in ("quota", admission.TOTAL_FULL, admission.REPO_CAP, admission.PROJECT_CEILING):
+            section = build(
+                tickets=[ticket_row()],
+                drive_view=dict(
+                    DRIVE,
+                    waits=[{"ticket": "repo-a#1", "code": code, "reason": "repo-a#1: refused"}],
+                ),
+            )
+            self.assertEqual(item_of(section, "limit-blocked")["ref"], "repo-a#1", code)
+
+    def test_row_and_hold_codes_are_not_limits(self):
+        for code in ("row", "hold", "blocked", "area", "claim", "skip"):
+            section = build(
+                tickets=[ticket_row()],
+                drive_view=dict(
+                    DRIVE,
+                    waits=[{"ticket": "repo-a#1", "code": code, "reason": "repo-a#1: refused"}],
+                ),
+            )
+            self.assertEqual(section["items"], [], code)
+
+    def test_a_wait_for_an_unknown_ticket_stays_unlisted(self):
+        section = build(
+            tickets=[],
+            drive_view=dict(
+                DRIVE, waits=[{"ticket": "repo-a#9", "code": "cap", "reason": "repo-a#9: refused"}]
+            ),
+        )
+        self.assertEqual(section["items"], [])
+
+
+class DoctorItems(unittest.TestCase):
+    def test_a_failing_row_is_a_doctor_item(self):
+        section = build(
+            doctor_view=[
+                {"name": "deps:example", "status": "fail", "detail": "gone", "fix": "install it"}
+            ]
+        )
+        got = item_of(section, "doctor")
+        self.assertEqual(
+            got,
+            {
+                "kind": "doctor",
+                "project": None,
+                "ref": "deps:example",
+                "title": "deps:example",
+                "why": "gone",
+                "do": "install it",
+                "since": None,
+                "link": "#/limits",
+            },
+        )
+
+    def test_warn_and_ok_rows_are_not_doctor_items(self):
+        section = build(
+            doctor_view=[
+                {"name": "a", "status": "warn", "detail": "d", "fix": "f"},
+                {"name": "b", "status": "ok", "detail": "d", "fix": "f"},
+            ]
+        )
+        self.assertEqual(section["items"], [])
+
+    def test_a_broken_doctor_reading_is_not_an_item(self):
+        for view in (None, ValueError("unreadable")):
+            self.assertEqual(build(doctor_view=view)["items"], [])
+
+
+class EmptyList(unittest.TestCase):
+    def test_no_evidence_reads_an_empty_list_and_a_clear_verdict(self):
+        section = build()
+        self.assertEqual(section["items"], [])
+        self.assertEqual(
+            section["verdict"],
+            {
+                "needs_you": 0,
+                "running": 0,
+                "waiting": 0,
+                "held": 0,
+                "sentence": "Nothing needs you (0 running, 0 waiting, 0 held).",
+            },
+        )
+
+
+class VerdictCounts(unittest.TestCase):
+    def test_the_sentence_counts_every_kind(self):
+        section = build(
+            agents=[agent_row(state="live"), agent_row(agent_id="s1", state="stale")],
+            tickets=[ticket_row()],
+            drive_view=dict(
+                DRIVE,
+                waits=[{"ticket": "repo-a#1", "code": "cap", "reason": "repo-a#1: refused"}],
+            ),
+            holds={
+                "loop": {"paused": True, "frozen": False, "reason": "r", "since": T0 - 1},
+                "tickets": [
+                    {
+                        "ref": "repo-a#2",
+                        "project": "proj-a",
+                        "by": None,
+                        "since": None,
+                        "reason": None,
+                    }
+                ],
+                "area_locks": [],
+            },
+        )
+        self.assertEqual(section["verdict"]["needs_you"], 2)
+        self.assertEqual(section["verdict"]["running"], 1)
+        self.assertEqual(section["verdict"]["waiting"], 1)
+        self.assertEqual(section["verdict"]["held"], 2)
+        self.assertEqual(
+            section["verdict"]["sentence"], "2 things need you (1 running, 1 waiting, 2 held)."
+        )
+
+    def test_one_item_reads_singular(self):
+        section = build(agents=[agent_row(state="stale", derived="stalled")])
+        self.assertEqual(
+            section["verdict"]["sentence"], "1 thing needs you (0 running, 0 waiting, 0 held)."
+        )
+
+    def test_an_unknown_loop_counts_no_hold(self):
+        section = build(
+            holds={
+                "loop": dict(dashboard_mod.UNKNOWN_LOOP),
+                "tickets": "unknown",
+                "area_locks": "unknown",
+            }
+        )
+        self.assertEqual(section["verdict"]["held"], 0)
+
+
+class SectionErrors(unittest.TestCase):
+    def test_broken_sections_skip_their_kinds_but_keep_the_rest(self):
+        section = build(
+            agents={"error": "registry unreadable"},
+            tickets={"error": "store unreadable"},
+            drive_view={"error": "journal unreadable"},
+            doctor_view=ValueError("record unreadable"),
+        )
+        self.assertEqual(section["items"], [])
+        self.assertEqual(section["verdict"]["needs_you"], 0)
+
+    def test_a_broken_collection_errors_the_section(self):
+        section = build(collected=ValueError("store unreadable"))
+        self.assertEqual(section, {"error": "needs-you inputs unreadable: store unreadable"})
+
+    def test_a_garbage_section_reads_an_error_body(self):
+        section = build(tickets="tickets")
+        self.assertEqual(set(section), {"error"})
+
+
+class GatherWiring(unittest.TestCase):
+    """`gather` reads every registered project with no project set.
+
+    The live path `collect_kwargs` runs: board rows across two
+    projects, the needs-decision label and the Options block behind
+    decisions, open rows only, and no `KORAPY_PROJECT` anywhere.
+    """
+
+    def setUp(self):
+        import os
+        import tempfile
+        from unittest import mock
+
+        self.tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="korapy-needsyou-"))
+        env = {key: value for key, value in os.environ.items() if not key.startswith("KORAPY_")}
+        env.update(
+            KORAPY_STATE=os.path.join(self.tmp, "state"),
+            KORAPY_SESSIONS=os.path.join(self.tmp, "sessions"),
+            KORAPY_CONFIG=os.path.join(self.tmp, "config"),
+            KORAPY_CACHE=os.path.join(self.tmp, "cache"),
+        )
+        self.enterContext(mock.patch.dict(os.environ, env, clear=True))
+
+    def write_host(self):
+        import os
+
+        from korapy import settings
+
+        config = os.path.join(os.environ["KORAPY_CONFIG"], settings.HOST_CONFIG_NAME)
+        os.makedirs(os.path.dirname(config), exist_ok=True)
+        with open(config, "w", encoding="utf-8") as handle:
+            handle.write("[admission]\ntotal_cap = 4\n")
+
+    def write_project(self, name, short, tracker):
+        import os
+
+        from korapy import projects, settings
+
+        root = os.path.join(self.tmp, "roots", name)
+        os.makedirs(root, exist_ok=True)
+        with open(os.path.join(root, settings.PROJECT_FILE), "w", encoding="utf-8") as handle:
+            handle.write(
+                f'[[repo]]\nname = "{short}"\ntracker.repo = "{tracker}"\n'
+                'tracker.operators = ["op"]\n'
+            )
+        directory = projects.projects_dir()
+        os.makedirs(directory, exist_ok=True)
+        with open(os.path.join(directory, f"{name}.toml"), "w", encoding="utf-8") as handle:
+            handle.write(f'name = "{name}"\nunit_prefix = "{name}-"\nroot = "{root}"\nfloor = 0\n')
+
+    def seed_store(self):
+        from korapy import board
+
+        with board.open_store() as store:
+            store.upsert_item(
+                board.Item(
+                    repo="owner/repo-a",
+                    number=1,
+                    kind="issue",
+                    title="Pick a cache",
+                    body="Options:\n1. disk\n2. memory\n",
+                    state="open",
+                    author="op",
+                    labels=[],
+                    priority="",
+                    assignees=[],
+                    url="",
+                    tracker_updated_at=T0,
+                    fetched_at=T0,
+                    confidence=board.CONFIRMED,
+                    external=False,
+                    extra={},
+                    agent="",
+                    status="",
+                    from_fork=False,
+                ),
+                operators=["op"],
+                now=T0,
+            )
+            store.upsert_item(
+                board.Item(
+                    repo="owner/repo-b",
+                    number=7,
+                    kind="issue",
+                    title="Choose the queue",
+                    body="",
+                    state="open",
+                    author="op",
+                    labels=["needs-decision"],
+                    priority="",
+                    assignees=[],
+                    url="",
+                    tracker_updated_at=T0,
+                    fetched_at=T0,
+                    confidence=board.CONFIRMED,
+                    external=False,
+                    extra={},
+                    agent="",
+                    status="",
+                    from_fork=False,
+                ),
+                operators=["op"],
+                now=T0,
+            )
+            store.upsert_item(
+                board.Item(
+                    repo="owner/repo-a",
+                    number=2,
+                    kind="issue",
+                    title="Closed choice",
+                    body="",
+                    state="closed",
+                    author="op",
+                    labels=["needs-decision"],
+                    priority="",
+                    assignees=[],
+                    url="",
+                    tracker_updated_at=T0,
+                    fetched_at=T0,
+                    confidence=board.CONFIRMED,
+                    external=False,
+                    extra={},
+                    agent="",
+                    status="",
+                    from_fork=False,
+                ),
+                operators=["op"],
+                now=T0,
+            )
+
+    def test_gather_reads_both_projects_with_no_project_set(self):
+        import os
+
+        from korapy import needsyou
+
+        self.assertNotIn("KORAPY_PROJECT", os.environ)
+        self.write_host()
+        self.write_project("proj-a", "repo-a", "owner/repo-a")
+        self.write_project("proj-b", "repo-b", "owner/repo-b")
+        self.seed_store()
+        found = needsyou.gather()
+        self.assertEqual(
+            {(row["project"], row["ref"]) for row in found["decisions"]},
+            {("proj-a", "owner/repo-a#1"), ("proj-b", "owner/repo-b#7")},
+        )
+        self.assertEqual(found["failed_checks"], {})
+
+    def test_gather_without_a_store_reads_no_decisions(self):
+        from korapy import needsyou
+
+        self.write_host()
+        found = needsyou.gather()
+        self.assertEqual(found["decisions"], [])
+
+    def test_a_claim_error_fails_the_collection(self):
+        from korapy import board, needsyou
+
+        class BreakingStore:
+            def items(self, state=None):
+                return [
+                    board.Item(
+                        repo="owner/repo-a",
+                        number=1,
+                        kind="issue",
+                        title="Pick a cache",
+                        body="",
+                        state="open",
+                        author="op",
+                        labels=["needs-decision"],
+                        priority="",
+                        assignees=[],
+                        url="",
+                        tracker_updated_at=T0,
+                        fetched_at=T0,
+                        confidence=board.CONFIRMED,
+                        external=False,
+                        extra={},
+                        agent="",
+                        status="",
+                        from_fork=False,
+                    )
+                ]
+
+            def claim_of(self, repo, number):
+                raise board.StoreError("claims unreadable")
+
+        with self.assertRaises(board.StoreError):
+            needsyou.gather(store=BreakingStore())
+
+
+class NeedsYouBuild(unittest.TestCase):
+    def test_build_carries_a_ready_section(self):
+        rows = view((entry("a1"), "live"))
+        resources = snapshot.resources_section(
+            rows,
+            HOST,
+            doc_limits(),
+            doc_pressure(),
+            [],
+            lambda *args: None,
+            live_by_owner={"proj-a": ["a1"]},
+            project_names={"proj-a"},
+        )
+        doc = snapshot.build(
+            T0,
+            HOST,
+            rows,
+            quota_view(),
+            config(),
+            usage,
+            copy.deepcopy(DRIVE),
+            resources_view=resources,
+            tickets_view=[],
+            needsyou_view={"decisions": [], "claims": set(), "failed_checks": {}},
+        )
+        self.assertEqual(doc["schema_version"], snapshot.SCHEMA_VERSION)
+        self.assertEqual(doc["needs_you"]["items"], [])
+        self.assertEqual(
+            doc["needs_you"]["verdict"],
+            {
+                "needs_you": 0,
+                "running": 1,
+                "waiting": 0,
+                "held": 0,
+                "sentence": "Nothing needs you (1 running, 0 waiting, 0 held).",
+            },
+        )
+
+    def test_build_without_a_collection_reads_no_decisions(self):
+        rows = view((entry("a1"), "live"))
+        resources = snapshot.resources_section(
+            rows,
+            HOST,
+            doc_limits(),
+            doc_pressure(),
+            [],
+            lambda *args: None,
+            live_by_owner={"proj-a": ["a1"]},
+            project_names={"proj-a"},
+        )
+        doc = snapshot.build(
+            T0,
+            HOST,
+            rows,
+            quota_view(),
+            config(),
+            usage,
+            copy.deepcopy(DRIVE),
+            resources_view=resources,
+            tickets_view=[],
+        )
+        self.assertEqual(doc["needs_you"]["items"], [])
+
+    def test_a_failed_quota_build_is_never_a_needs_you_item(self):
+        doc = snapshot.build(
+            T0,
+            HOST,
+            view((entry("a1"), "live")),
+            ValueError("quota unreadable"),
+            config(),
+            usage,
+            copy.deepcopy(DRIVE),
+            resources_view=ValueError("limits unreadable"),
+            tickets_view=[],
+            needsyou_view={"decisions": [], "claims": set(), "failed_checks": {}},
+        )
+        self.assertEqual(doc["needs_you"]["items"], [])
+        self.assertNotIn("quota", json.dumps(doc["needs_you"]))
+
+
+class FixtureContract(ServeCase):
+    """The committed fixture carries a needs-you section the API serves."""
+
+    @staticmethod
+    def fixture():
+        root = Path(__file__).resolve().parent.parent
+        with open(root / "docs" / "assets" / "dashboard-fixture.json", encoding="utf-8") as handle:
+            return json.load(handle)
+
+    def served(self, doc):
+        from korapy import serve
+
+        server, _ = self.start_server(serve.fixture_build(self.write_fixture(doc)))
+        status, _, body = self.fetch(server, "GET", "/v1/snapshot")
+        self.assertEqual(status, 200)
+        return json.loads(body)
+
+    @staticmethod
+    def write_fixture(doc):
+        import tempfile
+
+        tmp = tempfile.NamedTemporaryFile(
+            prefix="korapy-needsyou-fixture-", suffix=".json", delete=False, mode="w"
+        )
+        json.dump(doc, tmp)
+        tmp.close()
+        return tmp.name
+
+    def test_fixture_schema_matches_the_snapshot_module(self):
+        self.assertEqual(self.fixture()["schema_version"], snapshot.SCHEMA_VERSION)
+
+    def test_fixture_needs_you_covers_every_kind(self):
+        doc = self.fixture()
+        kinds = {item["kind"] for item in doc["needs_you"]["items"]}
+        self.assertEqual(kinds, set(needsyou.KINDS))
+
+    def test_fixture_rows_keep_the_documented_types(self):
+        items = self.fixture()["needs_you"]["items"]
+        self.assertTrue(items)
+        for item in items:
+            self.assertEqual(
+                set(item),
+                {"kind", "project", "ref", "title", "why", "do", "since", "link"},
+                item.get("ref"),
+            )
+            self.assertIn(item["kind"], needsyou.KINDS)
+            self.assertTrue(item["project"] is None or isinstance(item["project"], str))
+            self.assertIsInstance(item["ref"], str)
+            self.assertTrue(item["ref"])
+            if item["kind"] == "doctor":
+                self.assertIsNone(item["project"])
+            else:
+                self.assertIn("#", item["ref"])
+            self.assertIsInstance(item["title"], str)
+            self.assertTrue(item["title"])
+            self.assertIsInstance(item["why"], str)
+            self.assertTrue(item["why"])
+            self.assertIsInstance(item["do"], str)
+            self.assertTrue(item["do"])
+            self.assertTrue(item["since"] is None or isinstance(item["since"], (int, float)))
+            self.assertNotIsInstance(item["since"], bool)
+            self.assertIsInstance(item["link"], str)
+            self.assertTrue(item["link"].startswith("#/"))
+        verdict = self.fixture()["needs_you"]["verdict"]
+        self.assertEqual(set(verdict), {"needs_you", "running", "waiting", "held", "sentence"})
+        for key in ("needs_you", "running", "waiting", "held"):
+            self.assertIsInstance(verdict[key], int)
+        self.assertIsInstance(verdict["sentence"], str)
+        self.assertTrue(verdict["sentence"])
+        self.assertEqual(verdict["needs_you"], len(items))
+
+    def test_served_snapshot_carries_the_fixture_needs_you(self):
+        self.assertEqual(self.served(self.fixture())["needs_you"], self.fixture()["needs_you"])
+
+    def test_healthy_doc_contract(self):
+        needs_you = self.served(healthy_doc())["needs_you"]
+        self.assertEqual(set(needs_you), {"items", "verdict"})
+
+
+class FullServerWithoutAProject(ServeCase):
+    """The real server builds needs-you with no project set, over two projects."""
+
+    def test_collect_builds_needs_you_across_projects(self):
+        import os
+        import tempfile
+        from unittest import mock
+
+        from korapy import board, projects, settings, snapshot as snapshot_mod, units
+
+        tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="korapy-needsyou-live-"))
+        env = {key: value for key, value in os.environ.items() if not key.startswith("KORAPY_")}
+        env.update(
+            KORAPY_STATE=os.path.join(tmp, "state"),
+            KORAPY_SESSIONS=os.path.join(tmp, "sessions"),
+            KORAPY_CONFIG=os.path.join(tmp, "config"),
+            KORAPY_CACHE=os.path.join(tmp, "cache"),
+        )
+        with (
+            mock.patch.dict(os.environ, env, clear=True),
+            mock.patch.object(units, "list_units", return_value=[]),
+        ):
+            self.assertNotIn("KORAPY_PROJECT", os.environ)
+            config_path = os.path.join(env["KORAPY_CONFIG"], settings.HOST_CONFIG_NAME)
+            os.makedirs(os.path.dirname(config_path), exist_ok=True)
+            with open(config_path, "w", encoding="utf-8") as handle:
+                handle.write("[admission]\ntotal_cap = 4\n")
+            for name, short, tracker in (
+                ("proj-a", "repo-a", "owner/repo-a"),
+                ("proj-b", "repo-b", "owner/repo-b"),
+            ):
+                root = os.path.join(tmp, "roots", name)
+                os.makedirs(root, exist_ok=True)
+                with open(
+                    os.path.join(root, settings.PROJECT_FILE), "w", encoding="utf-8"
+                ) as handle:
+                    handle.write(
+                        f'[[repo]]\nname = "{short}"\ntracker.repo = "{tracker}"\n'
+                        'tracker.operators = ["op"]\n'
+                    )
+                directory = projects.projects_dir()
+                os.makedirs(directory, exist_ok=True)
+                with open(os.path.join(directory, f"{name}.toml"), "w", encoding="utf-8") as handle:
+                    handle.write(
+                        f'name = "{name}"\nunit_prefix = "{name}-"\nroot = "{root}"\nfloor = 0\n'
+                    )
+            with board.open_store() as store:
+                store.upsert_item(
+                    board.Item(
+                        repo="owner/repo-a",
+                        number=1,
+                        kind="issue",
+                        title="Pick a cache",
+                        body="",
+                        state="open",
+                        author="op",
+                        labels=["needs-decision"],
+                        priority="",
+                        assignees=[],
+                        url="",
+                        tracker_updated_at=T0,
+                        fetched_at=T0,
+                        confidence=board.CONFIRMED,
+                        external=False,
+                        extra={},
+                        agent="",
+                        status="",
+                        from_fork=False,
+                    ),
+                    operators=["op"],
+                    now=T0,
+                )
+            kwargs = snapshot_mod.collect_kwargs()
+            doc = snapshot_mod.build(**kwargs)
+        self.assertNotIn("error", doc["needs_you"])
+        refs = {(item["project"], item["ref"]) for item in doc["needs_you"]["items"]}
+        self.assertIn(("proj-a", "owner/repo-a#1"), refs)
+
+
+if __name__ == "__main__":
+    unittest.main()
