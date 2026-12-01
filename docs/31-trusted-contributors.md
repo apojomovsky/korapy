@@ -88,6 +88,10 @@ skip.
   head branch, and only when the pull request allows maintainer
   edits: the loop posts the conflict comment first (section 6), then
   pushes a merge of the default branch with nothing else changed.
+  Before pushing, the loop verifies the merge commit's diff against
+  the head contains only default-branch content; when it does not
+  (conflict resolution added other content), the loop stops and
+  posts the sent-back note (section 6) instead of pushing.
   This is the one deliberate exception to the no-push rule: the push
   is mechanical, announced first, and carries no other content.
   Second, agents may fix small review findings: the fixes land on a
@@ -166,8 +170,9 @@ allowlist, no notifier allowlist.
 Three places refuse external items today, and all three must agree
 on trust or the feature silently half-works: the claim path, where
 `claim`, `refresh_claim` and the agent/status `enqueue` raise
-`ExternalItem`, while `release` clears the held claim and drains
-silently on an external item, never raising, and `adopt_claim`
+`ExternalItem`, while `release` of a correctly-held claim (matching
+holder and epoch; a mismatch still raises `Claimed`) clears the
+claim and drains silently on an external item, and `adopt_claim`
 returns False; the mirror pass, which marks queued writes dropped
 with reason `external`; and the ready-made policy, whose
 `_selectable` returns False for `row.external`. PROPOSED: one pure
@@ -218,8 +223,9 @@ held workflow, and on the host as the reviewer's checkout and test
 runs. The rule per level:
 
 - `known` and `trusted`: local test runs happen only after a
-  maintainer has seen the current head diff (recorded as a
-  maintainer comment on that head sha), or inside the sandbox below.
+  maintainer has seen the current head diff (recorded as a comment
+  from an operator login, reusing the operators comparison, on that
+  exact head sha), or inside the sandbox below.
   Nothing runs in the agent's normal worktree with its token, ever.
 - `flow`: test runs happen only inside the sandbox, even when a
   maintainer saw the diff. Volume is higher and approval is
@@ -230,6 +236,9 @@ runs. The rule per level:
 
 PROPOSED sandbox: a throwaway clone in a temp dir inside a declared
 root (resolved through `paths`, beside the existing cache roots);
+the clone is disposable (the remote is the source of truth, results
+return as plain data, so removal loses nothing) and only that
+declared root is ever removed;
 the environment is scrubbed of tokens and credential files; the run
 has no read access to the user's home, the state dir, or any token
 file, and no host network beyond loopback. Dependencies come only
@@ -238,7 +247,10 @@ command runs there and returns plain results. Tests use a fake
 sandbox: no network, no real clone of another project.
 
 PROPOSED path filter, checked on the head diff before any run or
-approval at every level: workflow files (`.github/**`), hooks
+approval at every level, pinned to the reviewed head sha and
+re-verified after checkout (a force-push between the check and the
+checkout invalidates the pass; the new head is re-checked before
+anything runs): workflow files (`.github/**`), hooks
 (`.githooks/**`), the `Makefile`, dependency and lock files
 (`uv.lock`, `pyproject.toml`, `system_deps.toml`), and `scripts/**`.
 A hit stops automation for that item: the loop posts the terse
@@ -397,7 +409,9 @@ clone of another project):
    paths that write on trusted items, with a test proving no
    template carries findings prose or secrets.
 5. The revocation and abuse paths: `trust-revoked` drops, the
-   no-new-work rule, the freeze-and-stop rule for compromise,
+   no-new-work rule, the freeze-and-stop rule for compromise (tests
+   inject the fake freeze and stop seams, which take their
+   implementation as a required argument and fail closed),
    force-push invalidation, conflicting pairs, and the
    unlisted-ignored rule.
 6. Docs freshness in the last implementing PR: `configuration.md`
