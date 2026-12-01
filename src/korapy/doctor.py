@@ -314,7 +314,12 @@ def _check_settings(error: str | None) -> Check:
 
 def _check_state_dirs(error: str | None) -> Check:
     if error is None:
-        return Check("state-dir", "ok", "the state and config dirs are writable", "")
+        return Check(
+            "state-dir",
+            "ok",
+            "the state and config dirs are writable and owner-only",
+            "",
+        )
     return Check("state-dir", "fail", error, "create the directory or fix its permissions")
 
 
@@ -1449,19 +1454,27 @@ def render(checks: Sequence[Check], json_mode: bool = False) -> str:
 
 
 def check_state_dirs(env: Mapping[str, str] | None = None) -> str | None:
-    """None when the state and config dirs exist and take a probe write.
+    """None when the state and config dirs exist, take a probe write,
+    and are owner-only.
 
-    The probe goes through the one atomic-write helper and is removed
-    after, so a passing check leaves nothing behind. The probe name carries
-    the pid so two concurrent doctors do not share it.
+    New dirs are created owner-only through `paths.ensure_dir`; an
+    existing group- or world-writable dir fails instead of being
+    tightened, so the operator fixes it by hand. The `gh` shim and
+    every resolving eligibility policy file must be free of group
+    and world write bits too: either runs with the operator's uid on
+    the next pass. The probe goes through the one atomic-write helper
+    and is removed after, so a passing check leaves nothing behind.
+    The probe name carries the pid so two concurrent doctors do not
+    share it.
     """
     try:
-        targets = (paths.state_dir(env), paths.config_dir(env))
+        state_dir = paths.state_dir(env)
+        config_dir = paths.config_dir(env)
     except paths.PathError as err:
         return str(err)
-    for target in targets:
+    for target in (state_dir, config_dir):
         try:
-            os.makedirs(target, exist_ok=True)
+            paths.ensure_dir(target)
             probe = os.path.join(target, f".doctor-probe-{os.getpid()}")
             paths.atomic_write_text(probe, "ok")
             try:
@@ -1470,6 +1483,32 @@ def check_state_dirs(env: Mapping[str, str] | None = None) -> str | None:
                 pass
         except OSError as err:
             return f"{target} is not writable: {err}"
+        if paths.is_group_or_world_writable(target):
+            return (
+                f"{target} is group- or world-writable: "
+                "run `chmod 700` on the state and config dirs"
+            )
+    try:
+        from korapy.github import ghshim
+    except ImportError:
+        ghshim = None  # type: ignore[assignment]
+    if ghshim is not None:
+        shim = os.path.join(ghshim.shim_dir(state_dir), ghshim.SHIM_NAME)
+        if os.path.exists(shim) and paths.is_group_or_world_writable(shim):
+            return (
+                f"{shim} is group- or world-writable: "
+                "reinstall the shim so only the owner can write it"
+            )
+    try:
+        policy_files = [source for _, _, source in projects.policy_sources(config_dir) if source]
+    except Exception as err:  # noqa: BLE001 - the drive-projects row owns the registry detail
+        return f"cannot list eligibility policy files: {err}"
+    for source in policy_files:
+        if os.path.isfile(source) and paths.is_group_or_world_writable(source):
+            return (
+                f"{source} is group- or world-writable: "
+                "only the owner may write an eligibility policy file"
+            )
     return None
 
 
