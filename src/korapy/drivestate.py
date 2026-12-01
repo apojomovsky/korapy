@@ -292,6 +292,21 @@ def check_lock(path):
     return False
 
 
+def orphan_release_count(events) -> int:
+    """The orphan releases in these drive journal events. Pure.
+
+    The snapshot `released` count, matching the pass's own `released`
+    counter (the claiming pass counts orphan recovery only): release
+    events carry their cause (`orphan`, `reviewed`, `takeover`,
+    `stuck`, `research`), and only `orphan` counts. Anything else (a
+    start, skip, restart, give-up, or a release of another cause, or an
+    untagged release of unknown kind) counts nothing.
+    """
+    return sum(
+        1 for item in events if item.get("event") == "release" and item.get("cause") == "orphan"
+    )
+
+
 def drive_status(
     *, now, max_starts, journal_path, pause_path, freeze_path=None, day_path, lock_path
 ):
@@ -398,7 +413,7 @@ def drive_status(
         "started": sum(1 for item in tail if item["event"] == "start"),
         "skipped_by_reason": skipped,
         "waits": waits,
-        "released": sum(1 for item in tail if item["event"] == "release"),
+        "released": orphan_release_count(tail),
         "gave_up": sum(1 for item in tail if item["event"] == "give_up"),
     }
 

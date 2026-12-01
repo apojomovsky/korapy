@@ -271,6 +271,34 @@ class ReleaseReviewedTest(unittest.TestCase):
         following = store.claim("app", 7, "drive-host-1-20000-acme--app-7", HOST, now=NOW)
         self.assertEqual(following.epoch, made.epoch + 1)
 
+    def test_the_release_event_carries_the_reviewed_cause(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        made = claimed(store, "app", 7)
+        events: list = []
+        out = io.StringIO()
+        released = drive.release_reviewed(
+            store,
+            claims={("app", 7): AGENT},
+            live_units=frozenset(),
+            now=NOW,
+            out=out,
+            events=events,
+        )
+        self.assertEqual(released, {("app", 7): AGENT})
+        self.assertEqual(
+            events,
+            [
+                {
+                    "event": "release",
+                    "at": NOW,
+                    "ticket": "app#7",
+                    "agent": made.agent,
+                    "cause": "reviewed",
+                }
+            ],
+        )
+
     def test_a_finished_reviewer_with_a_live_unit_is_kept(self):
         store = stored(self.db, [("app", 7, "open")])
         self.addCleanup(store.close)
@@ -2832,6 +2860,32 @@ class RestartEligibilityTest(unittest.TestCase):
         self.assertIn("claim released", text)
         self.assertIsNone(store.claim_of("app", 7))
         self.assertEqual(drive.load_restarts(self.budget), {})
+
+    def test_the_stuck_eligibility_release_carries_the_stuck_cause(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        made = claimed(store, "app", 7)
+        events: list = []
+        (restarted, capped), text, _, stop, launcher = self.sweep(
+            store,
+            read_labels=lambda kind, repo, number: ["hold"],
+            events=events,
+        )
+        self.assertEqual((restarted, capped), (0, False))
+        self.assertIn("claim released", text)
+        self.assertIsNone(store.claim_of("app", 7))
+        self.assertEqual(
+            events,
+            [
+                {
+                    "event": "release",
+                    "at": NOW,
+                    "ticket": "app#7",
+                    "agent": made.agent,
+                    "cause": "stuck",
+                }
+            ],
+        )
 
     def test_a_project_hold_label_is_released_never_restarted(self):
         store = stored(self.db, [("app", 7, "open")])
