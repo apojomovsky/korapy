@@ -1526,6 +1526,24 @@ class DriveSyncExitTest(unittest.TestCase):
         self.assertEqual(code, 4)
         self.assertIn("acme/app#7", err.getvalue())
 
+    def test_broken_schema_age_setting_exits_4(self):
+        store = stored(self.db, [("acme/app", 7, "open")])
+        self.addCleanup(store.close)
+        table = {"acme/app": AdoptingBoardTracker([])}
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, {"KORAPY_BOARD_SCHEMA_MAX_AGE_S": "many"}):
+            code = hermetic_pass(
+                store,
+                self.lock,
+                out,
+                err,
+                plan=False,
+                tracker_factory=table.__getitem__,
+                now=2000.0,
+            )
+        self.assertEqual(code, 4)
+        self.assertIn("KORAPY_BOARD_SCHEMA_MAX_AGE_S", err.getvalue())
+
     def test_refused_only_sync_exits_1(self):
         store = stored(self.db, [("acme/app", 7, "open")])
         self.addCleanup(store.close)

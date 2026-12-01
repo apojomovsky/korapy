@@ -277,7 +277,7 @@ def _has_board_reader(tracker) -> bool:
     return trackers.is_board_tracker(tracker)
 
 
-def _board_step(store, tracker, tracker_repo, *, operators, now):
+def _board_step(store, tracker, tracker_repo, *, operators, now, root=None):
     """The board poll for one board repo, merged into the pass report.
 
     Only the board's own failures are caught here (a live check the
@@ -288,15 +288,20 @@ def _board_step(store, tracker, tracker_repo, *, operators, now):
     through the same reader; failed adds ride along as adopt lines
     without failing the sync. The same step also syncs the Status
     column every pass, at most `board.status_per_pass` writes per repo.
-    Anything else (a programming error, any other store failure)
-    propagates.
+    `root` adds the ops root's project file to the schema-age setting,
+    so a project-file override is honored on the sync path. A broken
+    schema-age setting propagates as `settings.SettingsError`, and the
+    caller fails the pass as a configuration error. Anything else (a
+    programming error, any other store failure) propagates.
     """
     try:
-        schema = tracker.board_schema()
+        schema = sync.cached_board_schema(store, tracker, tracker_repo, now=now, root=root)
     except iface.TrackerRejected as err:
         old = store.get_cursor(tracker_repo, sync.BOARD_CURSOR_NAME)
         return sync.SyncResult(0, old, (), refused=(f"{tracker_repo}: {err}",))
-    except (iface.TrackerError, settings.SettingsError) as err:
+    except settings.SettingsError:
+        raise
+    except iface.TrackerError as err:
         old = store.get_cursor(tracker_repo, sync.BOARD_CURSOR_NAME)
         return sync.SyncResult(0, old, (f"{tracker_repo}: {err}",))
     return sync.sync_board_repo(
@@ -480,9 +485,17 @@ def _sync_body(
             board_result = None
             if variants[name] == "board":
                 board_result = _board_step(
-                    store, repo_tracker, tracker_repo, operators=operators, now=now
+                    store,
+                    repo_tracker,
+                    tracker_repo,
+                    operators=operators,
+                    now=now,
+                    root=root,
                 )
         except board.StoreError as problem:
+            _err(str(problem), err)
+            return USAGE
+        except settings.SettingsError as problem:
             _err(str(problem), err)
             return USAGE
         board_seen = board_result.items_seen if board_result is not None else 0
