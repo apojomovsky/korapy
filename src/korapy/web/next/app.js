@@ -8,6 +8,8 @@
 // of passing for current.
 
 import { STAGES } from "./words.js";
+import { renderHome } from "./home.js";
+import { canonicalJson, stripVolatile } from "../fmt.js";
 import { POLL_MS, TOKEN_KEY } from "../api.js";
 
 const TICK_MS = 1000;
@@ -34,6 +36,7 @@ const state = {
   ageS: 0,
   offline: false,
   needsToken: false,
+  homePrint: null,
 };
 
 function textEl(tag, text) {
@@ -45,6 +48,9 @@ function textEl(tag, text) {
 function parseRoute(raw) {
   const hash = (raw || "").split("?")[0];
   if (hash === "" || hash === "#" || hash === "#/") {
+    return { view: "home" };
+  }
+  if (hash === "#needs" || hash === "#running" || hash === "#ended") {
     return { view: "home" };
   }
   if (hash === "#/tickets") {
@@ -176,6 +182,41 @@ function ticketRef(route) {
   return route.repo === null ? "#" + route.number : route.repo + "#" + route.number;
 }
 
+function fingerprint(doc) {
+  try {
+    return canonicalJson(stripVolatile(doc));
+  } catch {
+    return null;
+  }
+}
+
+function renderHomeView() {
+  const holder = document.getElementById("view");
+  renderHome(holder, state.doc, state.snapshotNowS);
+  state.homePrint = fingerprint(state.doc);
+}
+
+function refreshHomeView() {
+  const holder = document.getElementById("view");
+  const print = fingerprint(state.doc);
+  if (print !== null && print === state.homePrint) {
+    return;
+  }
+  const active = document.activeElement;
+  const key =
+    active && holder.contains(active) && active.getAttribute
+      ? active.getAttribute("href")
+      : null;
+  renderHome(holder, state.doc, state.snapshotNowS);
+  state.homePrint = print;
+  if (key) {
+    const next = holder.querySelector('[href="' + CSS.escape(key) + '"]');
+    if (next) {
+      next.focus({ preventScroll: true });
+    }
+  }
+}
+
 function renderView(route) {
   const titles = {
     home: "Home",
@@ -187,6 +228,10 @@ function renderView(route) {
   };
   const title = titles[route.view] || "Home";
   document.title = title + " - korapy";
+  if (route.view === "home") {
+    renderHomeView();
+    return;
+  }
   const holder = document.getElementById("view");
   holder.replaceChildren();
   const section = document.createElement("section");
@@ -263,6 +308,9 @@ async function poll() {
   state.needsToken = false;
   renderFreshness();
   renderOffline();
+  if (parseRoute(window.location.hash).view === "home") {
+    refreshHomeView();
+  }
 }
 
 function tick() {

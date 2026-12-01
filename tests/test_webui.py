@@ -27,7 +27,15 @@ CSP = (
 
 WEB_FILES = ("index.html", "app.css", "app.js", "api.js", "fmt.js", "views.js")
 
-NEXT_FILES = ("index.html", "app.js", "words.js", "tokens.css", "components.css", "theme.js")
+NEXT_FILES = (
+    "index.html",
+    "app.js",
+    "home.js",
+    "words.js",
+    "tokens.css",
+    "components.css",
+    "theme.js",
+)
 
 CONTENT_TYPES = {
     "index.html": "text/html; charset=utf-8",
