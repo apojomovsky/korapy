@@ -505,6 +505,12 @@ either way.
   because it reports across sections and the store is only one of
   them; the loop cannot decide anything without the store, so it
   fails closed with 4. Tracker-unreachable paths keep 3.)
+- GitHub budget: the shared bucket keeps a reserve for agent and
+  forge-action calls (PR create, merge, comment), and the
+  `drive.rest_max_calls` setting (default in [`configuration.md`](configuration.md))
+  caps the pass's own REST spend. A pass past either stops its loop
+  reads early like any other tracker outage above, and the pass
+  prints its spend; the rest carries to the next pass.
 - Stale rows: paths that decide (claim, merge preconditions) re-read
   live past the staleness bound, per the board design. The loop never
   claims from a row older than the bound without a live check, and a

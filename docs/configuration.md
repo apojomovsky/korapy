@@ -195,6 +195,7 @@ what it means. Do not edit this table by hand.
 | `drive.max_starts_per_day` | `50` | real starts one dispatch pass may launch per calendar day (plans never count) |
 | `drive.period` | `'5min'` | systemd timespan the installed timer waits after one pass ends before it starts the next |
 | `drive.pulls_max_calls` | `20` | max GitHub calls one pass spends listing open pulls plus recently updated closed pulls (tickets past the cap fail closed) |
+| `drive.rest_max_calls` | `300` | max REST calls one pass spends through its trackers (loop reads and writes; agent and forge-action calls draw the reserved share instead; the rest carries to the next pass) |
 | `eligibility.milestone_first` | `False` | order one project's start requests by milestone first (earliest due date, then version title, unmilestoned and closed-milestone last) instead of by priority alone |
 | `freeze.max_age_s` | `86400` | age in seconds after which a standing freeze warns in doctor instead of silently blocking starts |
 | `git.branch` | `'{type}/{issue}-{slug}'` | branch name template |

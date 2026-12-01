@@ -321,5 +321,65 @@ class BackedEnsureTest(unittest.TestCase):
         )
 
 
+class RestBudgetTest(unittest.TestCase):
+    """The pass's own REST spend: counted, capped, carried to the next pass.
+
+    The budget wraps one pass's tracker runners. Each REST call counts
+    one; GraphQL never counts (the pressure is REST). Past the cap the
+    wrapper raises ``RestBudgetSpent`` (a ``TrackerError``, so every
+    existing per-call handler stops its step and carries the rest to
+    the next pass) instead of spending.
+    """
+
+    def test_rest_calls_count_one_each(self):
+        budget = trackers.RestBudget(3)
+        calls = []
+
+        def run(args):
+            calls.append(list(args))
+            return "{}"
+
+        wrapped = budget.wrap(run)
+        wrapped(["api", "repos/acme/app"])
+        wrapped(["api", "repos/acme/app/issues/1"])
+        self.assertEqual(budget.spent, 2)
+        self.assertFalse(budget.exhausted)
+        self.assertEqual(len(calls), 2)
+
+    def test_graphql_calls_never_count(self):
+        budget = trackers.RestBudget(1)
+        wrapped = budget.wrap(lambda args: "{}")
+        wrapped(["api", "graphql", "-f", "query={ viewer { login } }"])
+        self.assertEqual(budget.spent, 0)
+        self.assertFalse(budget.exhausted)
+
+    def test_past_the_cap_the_wrapper_raises_instead_of_spending(self):
+        budget = trackers.RestBudget(1)
+        calls = []
+
+        def run(args):
+            calls.append(list(args))
+            return "{}"
+
+        wrapped = budget.wrap(run)
+        wrapped(["api", "repos/acme/app"])
+        self.assertTrue(budget.exhausted)
+        with self.assertRaises(trackers.RestBudgetSpent) as caught:
+            wrapped(["api", "repos/acme/app"])
+        self.assertIn("cap 1", str(caught.exception))
+        self.assertEqual(budget.spent, 1)
+        self.assertEqual(len(calls), 1)
+
+    def test_the_stop_signal_carries_through_existing_handlers(self):
+        self.assertTrue(issubclass(trackers.RestBudgetSpent, iface.TrackerError))
+        self.assertFalse(issubclass(trackers.RestBudgetSpent, iface.TrackerRateLimited))
+
+    def test_a_non_positive_cap_is_a_configuration_error(self):
+        for bad in (0, -3, True, "10"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    trackers.RestBudget(bad)  # ty: ignore[invalid-argument-type]
+
+
 if __name__ == "__main__":
     unittest.main()

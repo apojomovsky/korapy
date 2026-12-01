@@ -1403,7 +1403,7 @@ class CmdDriveHubBuildTest(unittest.TestCase):
         ):
             code = drivehub.cmd_drive(argparse.Namespace(plan=False, drive_verb=None))
         self.assertEqual(code, 0)
-        self.assertEqual(err.getvalue(), "")
+        self.assertEqual(err.getvalue(), "korapy drive: REST spend 0 call(s) (cap 300)\n")
         self.assertEqual(
             RecordingHub.built, [(url, host_id, os.path.join(self.config, "hub-token"))]
         )
