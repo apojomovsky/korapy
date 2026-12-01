@@ -533,7 +533,13 @@ class SettleResearchTest(unittest.TestCase):
         self.assertIn("finding event refused", err.getvalue())
         self.assertIn("release stands", err.getvalue())
         self.assertIn(
-            {"event": "release", "at": 2000.0, "ticket": "app#7", "agent": "drive-host-1-x"},
+            {
+                "event": "release",
+                "at": 2000.0,
+                "ticket": "app#7",
+                "agent": "drive-host-1-x",
+                "cause": "research",
+            },
             self.events,
         )
 
