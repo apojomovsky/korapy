@@ -290,7 +290,9 @@ class ReadCache:
         Login-free on purpose: invalidation costs no call (section 6),
         and deleting another tenant's entry for the same key only
         forces a fresh live read there, never a stale one. A delete
-        that finds no file succeeds. Never raises.
+        that finds no file succeeds. A symlinked login, owner, or repo
+        directory is never descended into, so deletion stays inside
+        the declared root. Never raises.
         """
         parts = repo.split("/") if isinstance(repo, str) else []
         if len(parts) != 2 or not all(parts):
@@ -305,6 +307,10 @@ class ReadCache:
                 continue
             target = os.path.normpath(os.path.join(self.root, login, wanted))
             if target != os.path.join(self.root, login, wanted):
+                continue
+            login_dir = os.path.join(self.root, login)
+            owner_dir = os.path.join(login_dir, _safe(parts[0]))
+            if os.path.islink(login_dir) or os.path.islink(owner_dir) or os.path.islink(target):
                 continue
             try:
                 names = os.listdir(target)

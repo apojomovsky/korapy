@@ -472,12 +472,18 @@ def _pr_from_payload(repo, number, payload):
     """
     if not isinstance(payload, dict):
         return None
+    if not set(_PR_FIELDS) <= set(payload):
+        return None
     try:
         labels = payload["labels"]
         merge_sha = payload["merge_sha"]
-        checks_pending = payload.get("checks_pending", 0)
-        body = payload.get("body", "")
-        if payload["number"] != number or payload["repo"] != repo:
+        checks_pending = payload["checks_pending"]
+        body = payload["body"]
+        if (
+            isinstance(payload["number"], bool)
+            or payload["number"] != number
+            or payload["repo"] != repo
+        ):
             return None
         if not isinstance(labels, list) or any(not isinstance(name, str) for name in labels):
             return None
@@ -486,6 +492,10 @@ def _pr_from_payload(repo, number, payload):
         if isinstance(checks_pending, bool) or not isinstance(checks_pending, int):
             return None
         if not isinstance(body, str):
+            return None
+        if not all(
+            isinstance(payload[name], str) for name in ("base_sha", "head_sha", "checks_state")
+        ):
             return None
         pr = forge_iface.PullRequest(
             repo=payload["repo"],
@@ -571,7 +581,7 @@ def pr_state(repo, number, *, forge, out, err, json_mode=False, cache=None) -> i
     if cache is not None:
         try:
             login = cache.cached_login(forge.current_user)
-        except forge_iface.ForgeError as exc:
+        except (forge_iface.ForgeError, ValueError) as exc:
             _err(f"pr-state: forge unreachable: {exc}", err)
             return UNREACHABLE
         pr = _pr_from_payload(repo, number, cache.get_pr(login, repo, number))
@@ -719,7 +729,7 @@ def _issue_labels_cached(repo, number, *, tracker, cache, current_user, out, err
     """
     try:
         login = cache.cached_login(current_user)
-    except forge_iface.ForgeError as exc:
+    except (forge_iface.ForgeError, ValueError) as exc:
         _err(f"issue-labels: forge unreachable: {exc}", err)
         return UNREACHABLE
     names = cache.get_labels(login, repo, number)
@@ -808,9 +818,12 @@ def rate_limit(*, reader, out, err, json_mode=False, cache=None, current_user=No
     if cache is not None and current_user is not None:
         try:
             login = cache.cached_login(current_user)
-        except Exception as exc:
+        except forge_iface.ForgeError as exc:
             _err(f"rate-limit: forge unreachable: {exc}", err)
             return UNREACHABLE
+        except ValueError as exc:
+            _err(f"rate-limit: unusable login: {exc}", err)
+            return USAGE
         limits = cache.get_rate_limit(login)
     if limits is None:
         try:

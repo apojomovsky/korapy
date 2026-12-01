@@ -478,6 +478,38 @@ class PrStateCache(CacheBase):
         self.assertEqual((code, out), (0, "open\n"))
         self.assertIn(("pull_request", REPO, NUMBER), forge.calls)
 
+    def test_an_unusable_login_is_exit_3(self):
+        for bad in ("", None):
+            with self.subTest(login=bad):
+                forge = FakeForge(make_pr(), login=bad)
+                code, _, err = run_pr_state(REPO, NUMBER, forge=forge, cache=self.fresh_cache())
+                self.assertEqual(code, 3)
+                self.assertIn("forge unreachable", err)
+                self.assertNotIn(("pull_request", REPO, NUMBER), forge.calls)
+
+    def test_a_partially_shaped_entry_reads_as_a_miss(self):
+        mutations = {
+            "non-string base_sha": {"base_sha": 123},
+            "non-string head_sha": {"head_sha": 123},
+            "non-string checks_state": {"checks_state": 123},
+            "missing checks_pending": {"checks_pending": None},
+            "missing body": {"body": None},
+        }
+        for name, mutation in mutations.items():
+            with self.subTest(entry=name):
+                payload = githubcli._pr_to_payload(make_pr())
+                for key, value in mutation.items():
+                    if value is None:
+                        del payload[key]
+                    else:
+                        payload[key] = value
+                cache = self.fresh_cache()
+                cache.put_pr(LOGIN, REPO, NUMBER, payload)
+                forge = FakeForge(make_pr())
+                code, out, _ = run_pr_state(REPO, NUMBER, forge=forge, cache=cache)
+                self.assertEqual((code, out), (0, "open\n"))
+                self.assertIn(("pull_request", REPO, NUMBER), forge.calls)
+
 
 class LabelsCache(CacheBase):
     def read(self, forge_tracker, cache):
@@ -602,6 +634,15 @@ class LabelsCache(CacheBase):
         self.assertEqual(code, 0)
         self.assertIsNotNone(self.cache.get_labels(LOGIN, REPO, NUMBER))
 
+    def test_an_unusable_login_is_exit_3(self):
+        for bad in ("", None):
+            with self.subTest(login=bad):
+                tracker = FakeTracker(login=bad)
+                code, _, err = self.read(tracker, self.fresh_cache())
+                self.assertEqual(code, 3)
+                self.assertIn("forge unreachable", err)
+                self.assertNotIn(("item", REPO, NUMBER), tracker.calls)
+
 
 class PrMergeInvalidation(CacheBase):
     def test_a_merge_drops_exactly_its_pr_key(self):
@@ -657,6 +698,35 @@ class PrMergeInvalidation(CacheBase):
         )
         self.assertEqual(code, 1)
         self.assertIsNotNone(self.cache.get_pr(LOGIN, REPO, NUMBER))
+
+
+class SymlinkContainment(CacheBase):
+    """Invalidation never deletes through a symlinked directory."""
+
+    def plant_outside(self, *names):
+        """A live directory holding same-named files outside the cache root."""
+        outside = self.enterContext(tempfile.TemporaryDirectory(prefix="korapy-outside-"))
+        for name in names:
+            path = os.path.join(outside, "acme", "app", name)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("{}")
+        return outside
+
+    def test_invalidation_never_follows_a_symlinked_owner_dir(self):
+        outside = self.plant_outside("pr-7.json")
+        link = os.path.join(self.tmp, LOGIN, "acme")
+        os.makedirs(os.path.dirname(link), exist_ok=True)
+        os.symlink(os.path.join(outside), link)
+        self.cache.invalidate_pr(REPO, NUMBER)
+        self.assertTrue(os.path.exists(os.path.join(outside, "acme", "app", "pr-7.json")))
+
+    def test_invalidation_never_follows_a_symlinked_login_dir(self):
+        outside = self.plant_outside("labels-7.json")
+        link = os.path.join(self.tmp, LOGIN)
+        os.symlink(os.path.join(outside), link)
+        self.cache.invalidate_labels(REPO, NUMBER)
+        self.assertTrue(os.path.exists(os.path.join(outside, "acme", "app", "labels-7.json")))
 
 
 class RateLimitCache(CacheBase):
@@ -730,6 +800,20 @@ class RateLimitCache(CacheBase):
         code, _, err = self.read(reader, self.cache, current_user)
         self.assertEqual(code, 3)
         self.assertIn("forge unreachable", err)
+
+    def test_an_unusable_login_is_exit_4(self):
+        calls = []
+
+        def reader():
+            calls.append(1)
+            return self.payload()
+
+        for bad in ("", None):
+            with self.subTest(login=bad):
+                code, _, err = self.read(reader, self.fresh_cache(), lambda: bad)
+                self.assertEqual(code, 4)
+                self.assertIn("unusable login", err)
+        self.assertEqual(calls, [])
 
 
 class SetupInvalidation(CacheBase):
