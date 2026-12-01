@@ -151,25 +151,17 @@ id in it, or a parsed id that still names the finished
 reviewer itself would record a self-review, which
 `write_record` refuses.
 
-Mark: PROPOSED one empty marker file per reprompted reviewer
-session inside that session's own leaf,
-`os.path.join(paths.role_session_dir(repo, number,
-"reviewer", gen), ".reprompted")` with `gen` from
-`units.parse_unit(projects.unit_prefix(root, resolved),
-<finished unit name>)`, the one resolver for the unit-name
-fact (`units._gen_of` is prefix-free and would parse another
-fleet's unit, so it is not used). A unit name that does not
-parse (the capture drive-id flavor, which `parse_unit`
-refuses) is an explicit no-resume branch with the skip
-standing, so no caller ever defaults to `gen=0` and marks
-the wrong leaf. A file directly under the
-ticket root is refused: `prompts._legacy_session` reads any
-direct child file as a legacy generation-0 session, so every
-reprompted ticket would gain a phantom
-`Session(ticket-root, worker-default, 0)` from
-`ticket_sessions`, and `launch._leaves` would union that
-phantom worker leaf into stop and close-previous. Inside the
-leaf the mark changes neither half of `ticket_sessions`:
+Mark: one empty `.reprompted` file in the newest reviewer
+session leaf resolved by `prompts.newest_session`. The pass
+uses the finished reviewer unit from the registry, including
+when it released a drive claim in the same pass. It verifies
+that `units.log` in the leaf recorded that unit. If the leaf
+is absent or does not match, the skip stands. A bare ticket
+root never receives a marker, since a direct child file could
+create a phantom legacy worker session. A recognized legacy
+reviewer session may use the ticket root as its leaf when it
+records the finished unit. Inside a role leaf the mark changes
+neither half of `ticket_sessions`:
 `_legacy_session` lists only the ticket root's direct
 children, and `_role_leaves` still sees the same
 `<role>-<gen>` dir with its prompt; `latest_record` scans
@@ -264,7 +256,7 @@ first-wins (`write_record`: a retry with the same reviewer
 and verdict is a no-op, anything else is refused), so the
 gate reads the winner and never a duplicate. Mark placement
 tests use a fake sessions root: with `.reprompted` inside
-the reviewer leaf, the legacy-session check stays false and
+the reviewer leaf, `prompts._legacy_session` stays false and
 `prompts.ticket_sessions` returns the same leaves as without
 the mark. Runtime side: fake `resume_handle` per
 runtime, reviewer stays read-only after resume (existing
