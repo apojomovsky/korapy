@@ -72,6 +72,44 @@ def _operators(configured, tracker_repo):
     return kept or [tracker_repo.split("/")[0]]
 
 
+def _operators_key(ops) -> tuple:
+    """The agreement key for one operator list. Pure.
+
+    Membership is what the sync and mirror steps decide on
+    (case-insensitive), so order, case and repeats never count as a
+    disagreement: only a different member set does.
+    """
+    return tuple(
+        sorted({name.lower() for name in ops or () if isinstance(name, str) and name.strip()})
+    )
+
+
+def operator_disagreement(claims) -> str | None:
+    """The first operator disagreement across projects, or None. Pure.
+
+    `claims` is `[(project name, tracker repo, operators)]` in load
+    order: two entries naming one tracker repo with different operator
+    sets disagree, and the problem names both projects and the repo, so
+    the second registration never silently loses. Order, case and
+    repeats never count (see `_operators_key`). None when every shared
+    repo agrees. The one judge for shared-tracker operators: the
+    dispatch pass and the doctor report both read through here.
+    """
+    seen: dict = {}
+    for project_name, tracker_repo, ops in claims:
+        if tracker_repo in seen:
+            first_name, first_ops = seen[tracker_repo]
+            if _operators_key(first_ops) != _operators_key(ops):
+                return (
+                    f"tracker repo {tracker_repo!r} lists different operators "
+                    f"in projects {first_name!r} and {project_name!r}: "
+                    "make tracker.operators agree"
+                )
+        else:
+            seen[tracker_repo] = (project_name, ops)
+    return None
+
+
 #: Sentinel for `tracker_repo`'s `origin`: absent means the helper
 #: runs `get-url` itself; a present value (even an empty one) is the
 #: caller's already-read origin, parsed without a second spawn.

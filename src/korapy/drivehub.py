@@ -482,6 +482,10 @@ def cmd_drive(args: argparse.Namespace) -> int:
                     print(f"korapy drive: {problem}", file=sys.stderr)
                     return drive.USAGE
                 resolved[project.root] = entries
+            _, problem = drive.production_operators(registered, syncli._git, resolved=resolved)
+            if problem is not None:
+                print(f"korapy drive: {problem}", file=sys.stderr)
+                return drive.USAGE
             moment = time.time()
             try:
                 repo_map = drive.production_repo_maps(registered, resolved=resolved)
