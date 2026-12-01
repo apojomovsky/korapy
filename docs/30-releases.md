@@ -1,5 +1,7 @@
 # Releases: milestones, versioning and release policy
 
+Status: design: the release policy and milestone map; no product code ships with this doc.
+
 How the project versions its releases, what each milestone means, what
 must hold before a release is cut, and how the dispatch loop and the
 priority labels steer work toward the next release.
