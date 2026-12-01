@@ -1,18 +1,21 @@
 """Doctor `resources*` rows: the host budget against the live host.
 
 One read-only check per aspect of section 6 of
-docs/09-host-resource-governance.md plus the slice-drift row: delegation
-and the budget tables (`resources`), ledger health (`resources-ledger`),
-the single-instance guard marker (`resources-marker`), pressure sensors
-(`resources-pressure`), foreign claims (`resources-foreign`), and the
-kernel limits of existing slices (`resources-slices`).
+docs/09-host-resource-governance.md plus the slice-drift and measured
+usage rows: delegation and the budget tables (`resources`), ledger
+health (`resources-ledger`), the single-instance guard marker
+(`resources-marker`), pressure sensors (`resources-pressure`), foreign
+claims (`resources-foreign`), the kernel limits of existing slices
+(`resources-slices`), and configured prices against measured per-unit
+use (`resources-usage`).
 
-Pure core plus three injected seams: ``load_live_roles`` lists units
+Pure core plus four injected seams: ``load_live_roles`` lists units
 through ``list_fn`` and resolves roles from registry entries,
-``load_slice_actual`` reads one slice dump per slice through ``run``, and
-``load_sensor_errors`` reads the pressure files through ``read``. Tests
-inject fakes at all three; production wires the real seams in
-``doctor.load_resource_readings``.
+``load_slice_actual`` reads one slice dump per slice through ``run``,
+``load_sensor_errors`` reads the pressure files through ``read``, and
+``load_unit_samples`` reads one accounting dump per live unit through
+``run``. Tests inject fakes at all four; production wires the real
+seams in ``doctor.load_resource_readings``.
 """
 
 import math
@@ -97,6 +100,19 @@ class ResourceReadings(NamedTuple):
     heavy_now: float = 0.0
     heavy_estimates: Mapping[str, object] | None = None
     heavy_wait_factor: float = heavy.DEFAULT_WAIT_FACTOR
+    #: The configured per-role charges for the measured usage report:
+    #: only roles with a `[resources.role.<name>]` table appear, and
+    #: the report prices every other launchable role at its built-in
+    #: default, marked. Read from the same tables as `priced_roles`.
+    role_charges: Mapping[str, object] = {}
+    #: The measured per-unit samples for the usage report, None when
+    #: the accounting itself was unreadable. Empty when no live unit
+    #: sampled: nothing to compare. Tests build this directly; only
+    #: production reads the manager.
+    unit_samples: tuple | None = ()
+    #: Listed live units with no usable sample (never registered,
+    #: started outside the window, or unreadable counters).
+    units_excluded: int = 0
 
 
 class ResourceRow(NamedTuple):
@@ -131,11 +147,12 @@ def check(state: ResourceReadings | None) -> list[ResourceRow]:
     slices = _check_slices(state)
     if slices is not None:
         rows.append(slices)
+    rows.append(_check_usage(state))
     return rows
 
 
 def _check_config(state: ResourceReadings) -> ResourceRow:
-    """Delegation, table validity, the unset budget and unpriced live roles."""
+    """Delegation, table validity, the unset budget and unpriced launchable roles."""
     if state.limits_error is not None:
         if "foreign claim" in state.limits_error:
             fix = f"fix the foreign claims in {state.ledger_path}, then run `korapy doctor` again"
@@ -197,19 +214,37 @@ def _check_config(state: ResourceReadings) -> ResourceRow:
             ok_detail = f"delegation ok ({', '.join(sorted(available))})"
             if missing_optional:
                 ok_detail += f"; unavailable: {', '.join(missing_optional)}"
-    unpriced = sorted(
-        role
-        for role in set(state.live_roles)
-        if isinstance(role, str) and role and role not in state.priced_roles
-    )
+    live = set(state.live_roles)
+    unpriced = [role for role in prompts.ROLES if role not in state.priced_roles]
     for role in unpriced:
+        default = resources.DEFAULT_ROLE_CHARGES[role]
+        detail = (
+            f"role {role!r} has no [resources.role.{role}] price"
+            f" in {state.config_path}: launches run at the built-in default"
+            f" ({default.cpu_m} cpu_m, {default.memory_mb} memory_mb,"
+            f" {default.pids} pids) while the host budget is set"
+        )
+        if role in live:
+            detail += " (live now)"
         warns.append(
             (
-                f"role {role!r} is live with no [resources.role.{role}] price"
-                f" in {state.config_path}: it runs with no charge"
-                " while the host budget is set",
+                detail,
                 f"add the missing [resources.role.{role}] table"
                 f" to {state.config_path}, then run `korapy doctor` again",
+            )
+        )
+    for role in sorted(
+        name for name in live if isinstance(name, str) and name and name not in state.priced_roles
+    ):
+        if role in prompts.ROLES:
+            continue
+        warns.append(
+            (
+                f"role {role!r} is live but no role the loop can launch matches it:"
+                " it runs with no charge while the host budget is set",
+                "relaunch the agent with a launchable role"
+                " (--role worker, reviewer, research or triage),"
+                " then run `korapy doctor` again",
             )
         )
     if fails:
@@ -625,6 +660,47 @@ def slice_drift(expected: resources.Usage, props: Mapping[str, str]) -> list[str
     return drifts
 
 
+def _borrowed_cap(limits: resources.Limits, project: str, state: ResourceReadings):
+    """The most `project`'s slice may hold through idle-share borrowing.
+
+    Every other registered project lending its full unused share on
+    top of the fair share, the project's own ceiling capping the sum:
+    the same formula a launch writes into the slice, with nothing
+    charged, so any slice a launch could have written reads within it.
+    """
+    others = [name for name in state.shares if name != project]
+    return resources.share_cap(limits, project, state.now, idle=others)
+
+
+def _within_borrowed(base: resources.Usage, top, props: Mapping[str, str]) -> bool:
+    """Whether kernel limits sit between the fair share and the borrowed cap.
+
+    A launch writes the borrowed cap while a lender stays idle, so a
+    slice above its fair share is no drift while idle lending could
+    grant it. Below the fair share, or above what lending grants,
+    still drifts: the next launch of that project reconciles it. A
+    zero share borrows nothing (its ceiling caps the sum at zero), so
+    any limit set there still drifts.
+    """
+    for dim, prop, divisor, _word in _READERS:
+        have = _actual_number(props.get(prop), divisor)
+        low = _want(getattr(base, dim, None))
+        high = _want(getattr(top, dim, None))
+        if have is None:
+            if low is not None:
+                return False
+            continue
+        if low is None:
+            if high is None or round(have) > round(high):
+                return False
+            continue
+        if round(have) < round(low):
+            return False
+        if high is None or round(have) > round(high):
+            return False
+    return True
+
+
 def _check_slices(state: ResourceReadings) -> ResourceRow | None:
     """Existing slices against their budgets; no row without a budget to compare.
 
@@ -636,6 +712,9 @@ def _check_slices(state: ResourceReadings) -> ResourceRow | None:
     A cleared budget applies nothing: stale limits stay until the operator
     stops the slice by hand. A zero share applies nothing either, and no
     launch ever reconciles it, so its fix names only the hand stop.
+    A slice within its borrowed cap is no drift either: while a lender
+    stays idle every launch re-borrows, so the row would warn forever;
+    the ok detail annotates how many slices include borrowed share.
     Mixed drift names the project a launch still reconciles and sends
     the zero-share slice to a hand stop. When no drifted slice names
     a project a launch reconciles, the fix keeps the generic launch
@@ -682,6 +761,7 @@ def _check_slices(state: ResourceReadings) -> ResourceRow | None:
     drifts: list[str] = []
     drifted: list[str] = []
     matched = 0
+    borrowed = 0
     missing = 0
     for name in sorted(expected):
         props = state.slices.get(name)
@@ -690,6 +770,11 @@ def _check_slices(state: ResourceReadings) -> ResourceRow | None:
             continue
         matched += 1
         found = slice_drift(expected[name], props)
+        if found and name in owners:
+            top = _borrowed_cap(limits, owners[name], state)
+            if _within_borrowed(expected[name], top, props):
+                borrowed += 1
+                continue
         if found:
             drifted.append(name)
         drifts.extend(f"slice {name}: {drift}" for drift in found)
@@ -733,6 +818,10 @@ def _check_slices(state: ResourceReadings) -> ResourceRow | None:
         detail = "1 resource slice matches its budget"
     else:
         detail = f"{matched} resource slices match their budget"
+    if borrowed == 1:
+        detail += "; 1 includes borrowed idle share"
+    elif borrowed:
+        detail += f"; {borrowed} include borrowed idle share"
     if missing:
         detail += f"; {missing} missing (created on next launch)"
     return ResourceRow("resources-slices", "ok", detail, "")
@@ -828,3 +917,271 @@ def load_sensor_errors(*, read: Callable[[str], str] | None = None) -> tuple:
         except OSError as err:
             errors.append(f"{path}: {err}")
     return tuple(errors)
+
+
+#: The window the measured usage report covers: per-unit averages read
+#: as the rate since the unit started, so only units started within the
+#: last day count as "over the last day". Older units are excluded,
+#: never clamped: a lifetime average is not a daily one.
+USAGE_WINDOW_S = 86400
+
+#: The 64-bit sentinel the manager prints for an unset accounting
+#: counter: unknown, never zero.
+_UNSET_U64 = (1 << 64) - 1
+
+
+class UnitSample(NamedTuple):
+    """One live unit's measured use: the average CPU rate since it started.
+
+    ``cpu_m`` is the average millicores over ``age_s`` (the cumulative
+    ``CPUUsageNSec`` counter divided by the age); ``memory_mb`` the
+    current megabytes and ``memory_peak_mb`` the peak, each None when
+    the manager left them unset. Only units started within
+    ``USAGE_WINDOW_S`` become samples.
+    """
+
+    unit: str
+    role: str
+    age_s: float
+    cpu_m: float
+    memory_mb: float | None
+    memory_peak_mb: float | None
+
+
+class RoleUsage(NamedTuple):
+    """One role's configured price against its measured units.
+
+    ``price`` is the configured charge, or the built-in default with
+    ``defaulted`` set. ``units`` counts the sampled units;
+    ``avg_cpu_m`` and ``peak_cpu_m`` average and max the per-unit
+    rates; ``avg_memory_mb`` and ``peak_memory_mb`` average the current
+    readings and max the peaks, None when the manager left them unset.
+    """
+
+    role: str
+    price: resources.Usage
+    defaulted: bool
+    units: int
+    avg_cpu_m: float
+    peak_cpu_m: float
+    avg_memory_mb: float | None
+    peak_memory_mb: float | None
+
+
+class UnitSamples(NamedTuple):
+    """The measured samples and the listed-but-unusable count."""
+
+    samples: tuple
+    excluded: int
+
+
+def load_unit_accounting(
+    names: Sequence[str], *, run: Callable[[Sequence[str]], object]
+) -> dict | None:
+    """Manager-reported accounting per unit; None when unreadable.
+
+    One `systemctl --user show` dump per unit through the injected
+    `run` seam, mirroring `load_slice_actual`: a failed dump skips
+    that unit, a never-created one is absent, and None means no dump
+    succeeded at all. Pure over `run`.
+    """
+    actual = {}
+    listed = False
+    for name in names:
+        try:
+            proc = run(["systemctl", "--user", "show", name])
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if getattr(proc, "returncode", 1) != 0:
+            continue
+        listed = True
+        props = parse_show(getattr(proc, "stdout", "") or "")
+        if _never_created(props):
+            continue
+        actual[name] = props
+    if not listed:
+        return None
+    return actual
+
+
+def _accounting_int(value) -> int | None:
+    """A manager counter as an int, None when missing, bad or unset."""
+    try:
+        number = int(str(value).strip())
+    except (ValueError, TypeError, AttributeError):
+        return None
+    if number < 0 or number >= _UNSET_U64:
+        return None
+    return number
+
+
+def _accounting_mb(value) -> float | None:
+    """A manager byte counter as megabytes, None when missing or unset."""
+    number = _accounting_int(value)
+    if number is None:
+        return None
+    return round(number / (1024 * 1024), 1)
+
+
+def unit_sample(name, props, *, role, started_at, now, window_s=USAGE_WINDOW_S):
+    """`name`'s measured sample, or None when it cannot price a rate.
+
+    Needs the cumulative CPU counter, a known start inside the window
+    and a launchable role: anything else is excluded, never zero, so
+    the report never mistakes unknown use for idle use. Memory readings
+    stay optional: a unit without them still prices its CPU rate. Pure.
+    """
+    if role not in prompts.ROLES:
+        return None
+    if (
+        isinstance(started_at, bool)
+        or not isinstance(started_at, (int, float))
+        or not math.isfinite(started_at)
+    ):
+        return None
+    age_s = now - started_at
+    if not math.isfinite(age_s) or age_s <= 0 or age_s > window_s:
+        return None
+    cpu_nsec = _accounting_int((props or {}).get("CPUUsageNSec"))
+    if cpu_nsec is None:
+        return None
+    return UnitSample(
+        unit=name,
+        role=role,
+        age_s=age_s,
+        cpu_m=round(cpu_nsec / 1e6 / age_s, 1),
+        memory_mb=_accounting_mb((props or {}).get("MemoryCurrent")),
+        memory_peak_mb=_accounting_mb((props or {}).get("MemoryPeak")),
+    )
+
+
+def load_unit_samples(prefixes, entries, *, list_fn, run, now):
+    """`(samples, excluded)` for the live registered units, None when unreadable.
+
+    Lists the live units like `load_live_roles`, resolves each one's
+    role and start from the registry entries, dumps its accounting
+    through `run` and samples what prices a rate. `excluded` counts the
+    listed units with no usable sample (never registered, started
+    outside the window, or unreadable counters). None means no dump
+    succeeded: unknown, never zero. Pure over `list_fn` and `run`.
+    """
+    wanted = {}
+    for prefix in prefixes:
+        try:
+            found = list_fn(prefix)
+        except (units.Unreachable, units.UnitsError):
+            continue
+        for name, active, _sub in found:
+            try:
+                parsed = units.parse_unit(prefix, name)
+            except units.UnitsError:
+                continue
+            if parsed is None or active not in units.LIVE_STATES:
+                continue
+            entry = entries.get(name) or {}
+            role = entry.get("role") or prompts.DEFAULT_ROLE
+            if name not in wanted:
+                wanted[name] = (role, entry.get("started_at"))
+    if not wanted:
+        return UnitSamples(samples=(), excluded=0)
+    props = load_unit_accounting(tuple(sorted(wanted)), run=run)
+    if props is None:
+        return None
+    samples = []
+    excluded = 0
+    for name in sorted(wanted):
+        role, started_at = wanted[name]
+        sample = unit_sample(name, props.get(name), role=role, started_at=started_at, now=now)
+        if sample is None:
+            excluded += 1
+        else:
+            samples.append(sample)
+    return UnitSamples(samples=tuple(samples), excluded=excluded)
+
+
+def summarize_usage(samples, prices):
+    """Per-role measured use against the configured price, in role order.
+
+    `samples` are `UnitSample` rows; `prices` maps role names to
+    charges (plain mappings read too). A role with no samples has
+    nothing to compare and stays out; a role with no price compares
+    against its built-in default, marked. Pure.
+    """
+    by_role: dict[str, list] = {}
+    for sample in samples or ():
+        if sample.role in prompts.ROLES:
+            by_role.setdefault(sample.role, []).append(sample)
+    rows = []
+    for role in prompts.ROLES:
+        group = by_role.get(role)
+        if not group:
+            continue
+        price, defaulted = resources.role_charge(prices, role)
+        cpus = [sample.cpu_m for sample in group]
+        currents = [sample.memory_mb for sample in group if sample.memory_mb is not None]
+        peaks = [sample.memory_peak_mb for sample in group if sample.memory_peak_mb is not None]
+        rows.append(
+            RoleUsage(
+                role=role,
+                price=price,
+                defaulted=defaulted,
+                units=len(group),
+                avg_cpu_m=round(sum(cpus) / len(cpus), 1),
+                peak_cpu_m=max(cpus),
+                avg_memory_mb=round(sum(currents) / len(currents), 1) if currents else None,
+                peak_memory_mb=max(peaks) if peaks else None,
+            )
+        )
+    return tuple(rows)
+
+
+def _usage_number(value) -> str:
+    """A report number without a trailing `.0`."""
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value)
+
+
+def format_role_usage(row: RoleUsage) -> str:
+    """One role's price against its measured units, for the doctor row."""
+    price = f"{_usage_number(row.price.cpu_m)} cpu_m/{_usage_number(row.price.memory_mb)} MB"
+    if row.defaulted:
+        price += " (default)"
+    memory = "memory unknown"
+    if row.avg_memory_mb is not None or row.peak_memory_mb is not None:
+        average = f"{row.avg_memory_mb:.1f}" if row.avg_memory_mb is not None else "?"
+        peak = f"{row.peak_memory_mb:.1f}" if row.peak_memory_mb is not None else "?"
+        memory = f"avg {average}/peak {peak} MB"
+    return (
+        f"{row.role}: price {price} vs {_plural(row.units, 'unit')}:"
+        f" avg {row.avg_cpu_m:.1f}/peak {row.peak_cpu_m:.1f} cpu_m, {memory}"
+    )
+
+
+def _check_usage(state: ResourceReadings) -> ResourceRow:
+    """Configured prices against measured per-unit use over the last day.
+
+    Read-only: the samples come from the units' accounting through the
+    injected seams, and no daemon writes anything. Ok with the per-role
+    lines, ok when no unit sampled, warn when the accounting itself was
+    unreadable: unknown use is reported, never zeroed.
+    """
+    samples = state.unit_samples
+    if samples is None:
+        return ResourceRow(
+            "resources-usage",
+            "warn",
+            "unit accounting unreadable: no per-unit use could be read,"
+            " so prices cannot be compared against measured use",
+            "check the user manager is reachable, then run `korapy doctor` again",
+        )
+    rows = summarize_usage(samples, state.role_charges)
+    if not rows:
+        detail = "no agent units with usable accounting started in the last day"
+        if state.units_excluded:
+            detail += f"; {_plural(state.units_excluded, 'unit')} listed without any"
+        return ResourceRow("resources-usage", "ok", detail, "")
+    detail = "; ".join(format_role_usage(row) for row in rows)
+    if state.units_excluded:
+        detail += f"; {_plural(state.units_excluded, 'unit')} listed without usable accounting"
+    return ResourceRow("resources-usage", "ok", detail, "")

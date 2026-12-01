@@ -46,7 +46,6 @@ from collections.abc import Callable
 from typing import NamedTuple
 
 from korapy import forge as iface, mergeup, paths, prose, reviewrecord, settings
-from korapy.github import gh
 
 #: The version stamped on every `--json` document.
 SCHEMA_VERSION = 1
@@ -234,11 +233,11 @@ def _open_lock(path: str) -> int:
     parent = os.path.dirname(path)
     if parent:
         try:
-            os.makedirs(parent, exist_ok=True)
+            paths.ensure_dir(parent)
         except OSError as err:
             raise MergeError(f"cannot set up the merge lock: {err}") from None
     try:
-        return os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+        return os.open(path, os.O_CREAT | os.O_RDWR, paths.FILE_MODE)
     except OSError as err:
         raise MergeError(f"cannot open the merge lock {path}: {err}") from None
 
@@ -436,7 +435,7 @@ def _check_comments(threads, error: str) -> Check:
     return Check("comments", OK_S, "no unresolved threads and no unanswered change request")
 
 
-def _check_objectives(body, ticket_number: int, record, ticket_repo: str) -> Check:
+def _check_objectives(forge, body, ticket_number: int, record, ticket_repo: str) -> Check:
     """The body links the ticket and the record's findings are settled.
 
     Pure over the PR body and the approving review record, plus the
@@ -483,7 +482,7 @@ def _check_objectives(body, ticket_number: int, record, ticket_repo: str) -> Che
             f"the {record.get('verdict')} record still wants a fix round: "
             "answer its findings with a new commit and a fresh review",
         )
-    if ticket_number not in gh.body_linked_issue_numbers(body or ""):
+    if ticket_number not in forge.linked_issues(body or ""):
         return Check(
             "objectives",
             FAIL,
@@ -533,6 +532,7 @@ def _check_tests(files, error: str, labels) -> Check:
 
 
 def _evaluate(
+    forge,
     ticket_repo: str,
     ticket_number: int,
     pr: iface.PullRequest,
@@ -580,7 +580,7 @@ def _evaluate(
     checks.append(_check_review(ticket_repo, ticket_number, record, found, head))
     if full:
         checks.append(_check_comments(threads, threads_error))
-        checks.append(_check_objectives(pr.body, ticket_number, record, ticket_repo))
+        checks.append(_check_objectives(forge, pr.body, ticket_number, record, ticket_repo))
         checks.append(_check_tests(files, files_error, pr.labels))
     if "checks" in skip_set:
         checks.append(Check("checks", SKIPPED, "skipped by --skip checks"))
@@ -661,10 +661,15 @@ def _pending_count(forge, repo: str, sha: str) -> int | None:
     The separate `pending_checks` read only decorates the pending row:
     a failed or unusable count degrades to the count-less pending
     message instead of an error, so a slow second read can never flip
-    the verdict or fail the verb.
+    the verdict or fail the verb. A forge without the read predates
+    the protocol change and reads as unknown, the same as a failed
+    count read.
     """
+    read = getattr(forge, "pending_checks", None)
+    if not callable(read):
+        return None
     try:
-        count = forge.pending_checks(repo, sha)
+        count = read(repo, sha)
     except iface.ForgeError:
         return None
     if isinstance(count, bool) or not isinstance(count, int) or count < 0:
@@ -714,6 +719,7 @@ def _read_and_evaluate(
         except iface.ForgeError as err:
             files_error = str(err)
     return _evaluate(
+        forge,
         ticket_repo,
         ticket_number,
         pr,

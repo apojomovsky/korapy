@@ -274,7 +274,7 @@ class ProvingLeafTest(unittest.TestCase):
     def test_reviewer_role_agrees_with_the_prompt_and_session_spellings(self):
         self.assertIn(reviewrecord.REVIEWER_ROLE, prompts.ROLES)
         prove_reviewer(REPO, 1, "reviewer-1", self.root)
-        roles = {leaf.role for leaf in paths.ticket_sessions(REPO, 1, root=self.root)}
+        roles = {leaf.role for leaf in prompts.ticket_sessions(REPO, 1, root=self.root)}
         self.assertIn(reviewrecord.REVIEWER_ROLE, roles)
 
     def test_a_record_without_a_session_is_unproven(self):

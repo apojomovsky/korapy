@@ -53,6 +53,7 @@ class RenameCountsTest(TempStoreTest):
                 "status_sets": 0,
                 "drift": 0,
                 "etags": 0,
+                "board_schemas": 0,
             },
         )
 
@@ -69,6 +70,7 @@ class RenameCountsTest(TempStoreTest):
                 "status_sets": 1,
                 "drift": 1,
                 "etags": 1,
+                "board_schemas": 0,
             },
         )
 
@@ -84,6 +86,7 @@ class RenameCountsTest(TempStoreTest):
                 "status_sets": 0,
                 "drift": 0,
                 "etags": 0,
+                "board_schemas": 0,
             },
         )
 
@@ -103,6 +106,7 @@ class RenameRepoTest(TempStoreTest):
                 "status_sets": 1,
                 "drift": 1,
                 "etags": 1,
+                "board_schemas": 0,
             },
         )
         self.assertEqual(
@@ -115,6 +119,7 @@ class RenameRepoTest(TempStoreTest):
                 "status_sets": 0,
                 "drift": 0,
                 "etags": 0,
+                "board_schemas": 0,
             },
         )
         self.assertEqual(store.rename_counts(NEW), counts)
@@ -169,6 +174,7 @@ class RenameRepoTest(TempStoreTest):
                 "status_sets": 0,
                 "drift": 0,
                 "etags": 0,
+                "board_schemas": 0,
             },
         )
         self.assertEqual(
@@ -181,6 +187,7 @@ class RenameRepoTest(TempStoreTest):
                 "status_sets": 1,
                 "drift": 1,
                 "etags": 0,
+                "board_schemas": 0,
             },
         )
 
@@ -202,6 +209,24 @@ class RenameRepoTest(TempStoreTest):
         with board.open_store(target) as snap:
             self.assertEqual(snap.rename_counts(OLD)["items"], 2)
             self.assertEqual(snap.claim_of(OLD, 1).agent, HOLDER)
+
+    def test_backup_into_is_owner_only(self):
+        import stat
+
+        store = populated(self.open())
+        target = os.path.join(self.tmp.name, "mode.sqlite")
+        store.backup_into(target)
+        self.assertEqual(oct(stat.S_IMODE(os.stat(target).st_mode)), oct(0o600))
+
+    def test_a_failed_backup_chmod_leaves_nothing_behind(self):
+        from unittest import mock
+
+        store = populated(self.open())
+        target = os.path.join(self.tmp.name, "insecure.sqlite")
+        with mock.patch.object(board.os, "chmod", side_effect=OSError("denied")):
+            with self.assertRaises(board.StoreError):
+                store.backup_into(target)
+        self.assertFalse(os.path.exists(target))
 
 
 class ParseNamesTest(unittest.TestCase):

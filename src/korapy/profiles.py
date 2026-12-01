@@ -519,42 +519,29 @@ def _toml_key(key: str) -> str:
     """`key` as a TOML table key: bare when plain, quoted otherwise."""
     if re.fullmatch(r"[A-Za-z0-9_-]+", key):
         return key
-    return _toml_str(key)
-
-
-def _toml_str(value: str) -> str:
-    """`value` as a TOML basic string, with its escapes rendered."""
-    return (
-        '"'
-        + value.replace("\\", "\\\\")
-        .replace('"', '\\"')
-        .replace("\n", "\\n")
-        .replace("\t", "\\t")
-        .replace("\r", "\\r")
-        + '"'
-    )
+    return settings.toml_scalar(key)
 
 
 def _render(selections: Selections) -> str:
     """`selections` as TOML text: one section per stored value, sorted."""
     lines = []
     if selections.default is not None:
-        lines += ["[default]", f"profile = {_toml_str(selections.default)}", ""]
+        lines += ["[default]", f"profile = {settings.toml_scalar(selections.default)}", ""]
     override = selections.override
     if override is not None:
         lines += [
             "[override]",
-            f"scope = {_toml_str(override.scope)}",
-            f"profile = {_toml_str(override.profile)}",
+            f"scope = {settings.toml_scalar(override.scope)}",
+            f"profile = {settings.toml_scalar(override.profile)}",
             f"until = {override.until!r}",
-            f"reason = {_toml_str(override.reason)}",
+            f"reason = {settings.toml_scalar(override.reason)}",
             "",
         ]
     for section in ("pins", "projects", "roles"):
         for key in sorted(getattr(selections, section)):
             lines += [
                 f"[{section}.{_toml_key(key)}]",
-                f"profile = {_toml_str(getattr(selections, section)[key])}",
+                f"profile = {settings.toml_scalar(getattr(selections, section)[key])}",
                 "",
             ]
     return "\n".join(lines)
@@ -567,7 +554,7 @@ def save_selections(selections: Selections, path: str | None = None) -> str:
     Returns the path written.
     """
     target = path or selections_path()
-    os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
+    paths.ensure_dir(os.path.dirname(target) or ".")
     paths.atomic_write_text(target, _render(selections))
     return target
 
@@ -1037,7 +1024,7 @@ def record_profile(
         },
         target,
     )
-    os.makedirs(session_dir, exist_ok=True)
+    paths.ensure_dir(session_dir)
     paths.atomic_write_text(
         target,
         json.dumps(

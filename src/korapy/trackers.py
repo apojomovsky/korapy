@@ -5,7 +5,8 @@ trackers through this module, so no other module decides the variant.
 The factory reads the validated ``[repo.board]`` data off the resolved
 settings and never re-reads the file. Production runs are wired here
 too: paced REST for label mode, the raw ``gh`` runner for board mode
-(the board reader paces its own GraphQL through the shared bucket).
+(the board reader paces its own GraphQL and per-item REST through the
+shared bucket).
 """
 
 from typing import NamedTuple
@@ -204,17 +205,18 @@ class BoardBackedTracker(BoardTracker):
         """
         self._issues.remove_label(repo, number, label)
 
-    def ensure_labels(self, repo: str) -> iface.LabelReport:
+    def ensure_labels(self, repo: str, *, hold_label: str | None = None) -> iface.LabelReport:
         """The bootstrap labels, through the REST adapter.
 
         Labels live on the repository whatever the tracker variant, so
-        a board repo bootstraps through the same adapter call.
+        a board repo bootstraps through the same adapter call. The
+        resolved `board.hold_label` rides along to the adapter.
         """
-        return self._issues.ensure_labels(repo)
+        return self._issues.ensure_labels(repo, hold_label=hold_label)
 
-    def missing_labels(self, repo: str) -> tuple[str, ...]:
+    def missing_labels(self, repo: str, *, hold_label: str | None = None) -> tuple[str, ...]:
         """Names of the bootstrap labels absent on ``repo``, through the adapter."""
-        return self._issues.missing_labels(repo)
+        return self._issues.missing_labels(repo, hold_label=hold_label)
 
     def canonical_repo(self, repo: str) -> str:
         """The tracker's canonical name, through the REST adapter.
@@ -413,6 +415,7 @@ class SetupEntry(NamedTuple):
     board: object  # the resolved board table, or None
     max_pages: int  # the resolved board poll cap
     adopt_limit: int  # the resolved per-repo-per-pass adopt cap
+    hold_label: str = iface.HOLD_LABEL  # the resolved board.hold_label
 
 
 def setup_entry(root, name, *, git) -> SetupEntry:
@@ -442,6 +445,7 @@ def setup_entry(root, name, *, git) -> SetupEntry:
         board=resolved.board,
         max_pages=resolved["board.poll_pages"],
         adopt_limit=resolved["board.add_per_pass"],
+        hold_label=resolved["board.hold_label"],
     )
 
 
@@ -485,8 +489,9 @@ def build_tracker(
     and ``status_limit`` the resolved ``board.status_per_pass`` (None
     leaves the board step's Status sync off). A missing ``run`` wires
     the production runners (paced REST for label mode, the raw runner
-    for board mode); tests pass a fake. Unknown variants and board mode
-    without a board table are refused, never run as label mode.
+    for board mode, whose reader paces its own per-item REST); tests
+    pass a fake. Unknown variants and board mode without a board table
+    are refused, never run as label mode.
     """
     if variant == "labels":
         return GithubTracker(paced_run_with_reset_wait if run is None else run)
@@ -562,18 +567,26 @@ def _selected_run(variant, resolved, *, etags=None, carried=None, rest_budget=No
     costs one token subprocess and one keep-alive set. Without one this
     builds one transport, shared when the caller threads it through
     every entry. Labels mode wraps the transport in the paced runner;
-    board mode passes it raw, the way the raw `gh` runner is passed
-    today (the board reader paces each call at its own site). `etags`
-    is ignored when `carried` is given. `rest_budget` (None counts
-    nothing) wraps the entry's runner, so the pass's REST spend lands
-    on one budget no matter the mode. The import stays local: this
+    board mode passes it raw (the board reader paces its own GraphQL
+    and per-item REST at its own site). `etags` is ignored when
+    `carried` is given. `rest_budget` (None counts nothing) wraps the
+    entry's runner, so the pass's REST spend lands on one budget no
+    matter the mode or transport. The import stays local: this
     module loads under `settings`, so a top-level transport import
     would cycle.
     """
     from korapy.github import transport as ghtransport
 
     if not ghtransport.http_selected(resolved):
-        return None
+        if rest_budget is None or variant != "board":
+            return None
+        # The raw `gh` runner counts nothing, so the pass budget would
+        # never spend: count the board reader's REST (its per-item reads
+        # included) against it, the way the transport path counts every
+        # call through the wrapped runner. GraphQL stays uncounted, the
+        # way the wrapper skips it. Label mode keeps its own paced
+        # runner, unchanged.
+        return rest_budget.wrap(gh.run)
     if carried is None:
         carried = ghtransport.HttpTransport(etags=etags)
     if rest_budget is not None:
@@ -630,12 +643,13 @@ def production_tracker(*, run=None) -> iface.Tracker:
 def production_rate_limit(*, run=None) -> dict:
     """The live `rate_limit` reading as plain data, for the `rate-limit` verb.
 
-    One REST read through the shared paced runner. Tests pass a fake
-    reader to the verb instead.
+    One REST read on the agent class through the shared paced runner,
+    spending the reserve like the other `korapy github` verbs. Tests
+    pass a fake reader to the verb instead.
     """
     from korapy.github.retry import read_rate_limit
 
-    return read_rate_limit(paced_run_with_reset_wait if run is None else run)
+    return read_rate_limit(_agent_run if run is None else run)
 
 
 def production_trackers(

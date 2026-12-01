@@ -40,12 +40,14 @@ settings.register(
     "agents.unit_prefix", str, "korapy-agent-", "prefix of transient agent unit names"
 )
 
-_PREFIX = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
+#: The unit prefix and project grammar: the shared `paths.REPO_NAME`
+#: pattern, never a second literal.
+_PREFIX = paths.REPO_NAME
 _TAIL = re.compile(
     rf"(?P<repo>{paths.REPO_NAME.pattern})-(?P<number>[1-9][0-9]*)"
     r"(?:-r(?P<gen>[1-9][0-9]*))?"
 )
-_WELL_FORMED = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*-[1-9][0-9]*(?:-r[1-9][0-9]*)?")
+_WELL_FORMED = re.compile(rf"{paths.REPO_NAME.pattern}-[1-9][0-9]*(?:-r[1-9][0-9]*)?")
 _GEN = re.compile(r"-r([1-9][0-9]*)$")
 
 
@@ -134,6 +136,25 @@ def _gen_of(unit):
 # ---------------------------------------------------------- listing
 
 
+def _parse_listed(stdout):
+    """[(unit, active state, sub state)] for every unit line, any name.
+
+    The one reader for `list-units --plain` output: `list_units` and
+    `list_all` filter it differently, so a format change reads the
+    same way in both. A line in an unknown shape is Unreachable,
+    never "no units".
+    """
+    out = []
+    for line in (stdout or "").splitlines():
+        if not line.strip():
+            continue
+        fields = line.split()
+        if len(fields) < 4:
+            raise Unreachable(f"cannot read the unit list, unexpected line: {line!r}")
+        out.append((fields[0].removesuffix(".service"), fields[2], fields[3]))
+    return out
+
+
 def list_units(prefix, run=default_run):
     """[(unit, active state, sub state)] for this prefix's units, from the service manager.
 
@@ -157,17 +178,125 @@ def list_units(prefix, run=default_run):
         raise Unreachable(f"cannot list units: {err}") from err
     if proc.returncode != 0:
         raise Unreachable(f"cannot list units: {(proc.stderr or '').strip()}")
-    out = []
-    for line in (proc.stdout or "").splitlines():
-        if not line.strip():
+    return [row for row in _parse_listed(proc.stdout) if parse_unit(prefix, row[0])]
+
+
+def list_all(run=default_run):
+    """[(unit, active state, sub state)] for every user service unit, any launcher.
+
+    The listing behind the worktree-holder check: another launcher's
+    services never parse under our prefix, so the filtered `list_units`
+    cannot see them. Only services are listed and kept: a mount like
+    the root `-.mount` can never reach the batched `show`, where its
+    leading dash would read as an option. Same failure shape:
+    Unreachable when the query cannot run, fails, or prints an unknown
+    line.
+    """
+    argv = [
+        "systemctl",
+        "--user",
+        "list-units",
+        "--type=service",
+        "--all",
+        "--no-legend",
+        "--no-pager",
+        "--plain",
+    ]
+    try:
+        proc = run(argv, timeout=LIST_TIMEOUT_S)
+    except OSError as err:
+        raise Unreachable(f"cannot list units: {err}") from err
+    if proc.returncode != 0:
+        raise Unreachable(f"cannot list units: {(proc.stderr or '').strip()}")
+    rows = _parse_listed(proc.stdout)
+    # The raw unit token per parsed row, in order: every non-blank
+    # line yields exactly one of each, so the two line up and any
+    # other type drops out even when the server ignores the filter.
+    tokens = [line.split()[0] for line in (proc.stdout or "").splitlines() if line.strip()]
+    return [row for row, token in zip(rows, tokens) if token.endswith(".service")]
+
+
+def unit_workdirs(names, run=default_run):
+    """{unit: working directory} for the named units, in one batched read.
+
+    Units with no working directory are absent. The names ride after
+    `--`, so a name starting with a dash (like the root `-.mount`)
+    can never read as an option. Raises Unreachable when the query
+    cannot run or fails; a missing property reads as absent, never as
+    an error.
+    """
+    names = list(names)
+    if not names:
+        return {}
+    argv = [
+        "systemctl",
+        "--user",
+        "show",
+        "--property=Id,ActiveState,WorkingDirectory",
+        "--",
+        *names,
+    ]
+    try:
+        proc = run(argv, timeout=LIST_TIMEOUT_S)
+    except OSError as err:
+        raise Unreachable(f"cannot read unit directories: {err}") from err
+    if proc.returncode != 0:
+        raise Unreachable(f"cannot read unit directories: {(proc.stderr or '').strip()}")
+    found = {}
+    for block in (proc.stdout or "").split("\n\n"):
+        entry = {}
+        for line in block.splitlines():
+            key, sep, value = line.partition("=")
+            if sep:
+                entry[key.strip()] = value.strip()
+        name = entry.get("Id", "").removesuffix(".service")
+        if name and entry.get("WorkingDirectory"):
+            found[name] = entry["WorkingDirectory"]
+    return found
+
+
+def holder_of(workdir, rows):
+    """The first live unit (in row order) whose working directory is `workdir`, else None.
+
+    Pure: `rows` are `(unit, active state, working directory or None)`
+    triples, and only `LIVE_STATES` count. Paths compare normalized,
+    so a trailing slash never hides a holder.
+    """
+    want = os.path.normpath(workdir)
+    for unit, active, directory in rows:
+        if active not in LIVE_STATES:
             continue
-        fields = line.split()
-        if len(fields) < 4:
-            raise Unreachable(f"cannot read the unit list, unexpected line: {line!r}")
-        unit = fields[0].removesuffix(".service")
-        if parse_unit(prefix, unit):
-            out.append((unit, fields[2], fields[3]))
-    return out
+        if not directory:
+            continue
+        if os.path.normpath(directory) == want:
+            return unit
+    return None
+
+
+def live_holder(workdir, *, run=default_run):
+    """The live unit holding `workdir` as its working directory, else None.
+
+    The one resolver for worktree ownership: it lists every user
+    service unit (any launcher, registered or not) and reads each
+    live one's working directory, so a unit no registry knows still
+    blocks a conflicting start. Both sides resolve symlinks before comparing,
+    so a symlinked project dir never hides a holder. Raises
+    Unreachable when systemd cannot be asked or answers in an unknown
+    shape: a start that cannot prove the worktree free fails closed.
+    A unit that dies between the listing and the read can refuse one
+    start; the next attempt proceeds.
+    """
+    listed = list_all(run=run)
+    states = {name: active for name, active, _sub in listed}
+    live = [name for name, active in states.items() if active in LIVE_STATES]
+    if not live:
+        return None
+    dirs = unit_workdirs(live, run=run)
+    rows = [
+        (name, states[name], os.path.realpath(directory) if directory else directory)
+        for name, directory in ((name, dirs.get(name)) for name in live)
+    ]
+    return holder_of(os.path.realpath(workdir), rows)
 
 
 def live_tickets(prefix, units):
@@ -195,7 +324,7 @@ def spawn_lock():
     Not reentrant: nesting it in the same process deadlocks.
     """
     state = paths.state_dir()
-    os.makedirs(state, exist_ok=True)
+    paths.ensure_dir(state)
     with open(os.path.join(state, SPAWN_LOCK), "a", encoding="utf-8") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX)
         try:
@@ -222,8 +351,8 @@ OPTIONAL_CONTROLLERS = ("cpuset", "io")
 def _limit(value, name):
     """The numeric limit, or None when unset; a bad limit is a usage error.
 
-    None and zero read as unset: an unpriced role costs nothing and sets
-    no property. Anything else must be a positive number.
+    None and zero read as unset: no property is set. Anything else
+    must be a positive number.
     """
     if value is None:
         return None

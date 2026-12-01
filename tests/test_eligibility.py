@@ -587,6 +587,82 @@ class ReadyForwardingTest(unittest.TestCase):
         )
 
 
+class HoldForwardingTest(unittest.TestCase):
+    """`eligible` passes the resolved hold label to policies that declare it.
+
+    The contract stays `(rows, *, now)`: a policy that does not declare
+    `hold_label` keeps working and never sees the value, while a policy
+    declaring it (like `korapy.policies:basic`) receives the resolved
+    `board.hold_label`. `None` (the caller resolved nothing) reads as
+    the policy default, so an unconfigured caller never forwards a
+    guess.
+    """
+
+    def test_a_policy_declaring_hold_label_receives_it(self):
+        seen = {}
+
+        def func(rows, *, now, hold_label):
+            seen["hold_label"] = hold_label
+            return []
+
+        policy = eligibility.LoadedPolicy(project="blue", entry="stub:eligible", func=func)
+        self.assertEqual(policy.eligible([], now=2000.0, hold_label="paused"), [])
+        self.assertEqual(seen["hold_label"], "paused")
+
+    def test_hold_label_defaults_to_none_meaning_unresolved(self):
+        seen = {}
+
+        def func(rows, *, now, **kwargs):
+            seen["kwargs"] = kwargs
+            return []
+
+        policy = eligibility.LoadedPolicy(project="blue", entry="stub:eligible", func=func)
+        self.assertEqual(policy.eligible([], now=2000.0), [])
+        self.assertNotIn("hold_label", seen["kwargs"])
+
+    def test_a_policy_without_hold_label_is_called_without_it(self):
+        seen = {}
+
+        def func(rows, *, now):
+            seen["called"] = True
+            return []
+
+        policy = eligibility.LoadedPolicy(project="blue", entry="stub:eligible", func=func)
+        self.assertEqual(policy.eligible([], now=2000.0, hold_label="paused"), [])
+        self.assertTrue(seen["called"])
+
+    def test_a_kwargs_policy_receives_hold_label(self):
+        seen = {}
+
+        def func(rows, *, now, **kwargs):
+            seen["kwargs"] = kwargs
+            return []
+
+        policy = eligibility.LoadedPolicy(project="blue", entry="stub:eligible", func=func)
+        self.assertEqual(policy.eligible([], now=2000.0, hold_label="paused"), [])
+        self.assertEqual(seen["kwargs"], {"ready": "", "hold_label": "paused"})
+
+    def test_basic_filters_through_the_loaded_policy(self):
+        from korapy import policies
+
+        policy = eligibility.load_policy("korapy.policies:basic", project="blue")
+        rows = [
+            policies_row(7, labels=("hold",)),
+            policies_row(9, labels=("paused",)),
+        ]
+        self.assertEqual(
+            [(request.repo, request.number) for request in policy.eligible(rows, now=1.0)],
+            [("app", 9)],
+        )
+        self.assertEqual(
+            [
+                (request.repo, request.number)
+                for request in policy.eligible(rows, now=1.0, hold_label="paused")
+            ],
+            [("app", 7)],
+        )
+
+
 def policies_row(number, repo="app", **fields):
     """A plain policy row with boring defaults, overridden per test."""
     values: dict[str, Any] = {
@@ -693,6 +769,27 @@ class ForProjectTest(unittest.TestCase):
         self.assertEqual(
             [(request.repo, request.number) for request in outcome.requests],
             [("app", 7), ("app", 9)],
+        )
+
+    def test_hold_label_passes_through_to_basic(self):
+        project = projects.Project(
+            name="blue",
+            unit_prefix="blue-agent",
+            root="/srv/ops/blue",
+            eligibility="korapy.policies:basic",
+        )
+        rows = [item(number=7, labels=["hold"]), item(number=9, labels=["paused"])]
+        outcome = eligibility.for_project(project, rows, now=2000.0, hold_label="paused")
+        self.assertIsNone(outcome.skipped)
+        self.assertEqual(
+            [(request.repo, request.number) for request in outcome.requests],
+            [("app", 7)],
+        )
+        outcome = eligibility.for_project(project, rows, now=2000.0)
+        self.assertIsNone(outcome.skipped)
+        self.assertEqual(
+            [(request.repo, request.number) for request in outcome.requests],
+            [("app", 9)],
         )
 
     def test_a_bad_entry_is_exit_four_naming_project_and_entry(self):

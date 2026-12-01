@@ -27,6 +27,17 @@ CSP = (
 
 WEB_FILES = ("index.html", "app.css", "app.js", "api.js", "fmt.js", "views.js")
 
+NEXT_FILES = (
+    "index.html",
+    "agent.js",
+    "app.js",
+    "home.js",
+    "words.js",
+    "tokens.css",
+    "components.css",
+    "theme.js",
+)
+
 CONTENT_TYPES = {
     "index.html": "text/html; charset=utf-8",
     "app.css": "text/css; charset=utf-8",
@@ -78,7 +89,13 @@ class AssetTable(unittest.TestCase):
         from korapy import webui
 
         assets = webui.load_assets()
-        want = ["/"] + [f"/ui/{name}" for name in WEB_FILES if name != "index.html"]
+        # T1 serves the redesign shell from the same table: `/next`
+        # plus its assets, alongside the old UI which keeps `/`.
+        want = (
+            ["/", "/next"]
+            + [f"/ui/{name}" for name in WEB_FILES if name != "index.html"]
+            + [f"/ui/next/{name}" for name in NEXT_FILES if name != "index.html"]
+        )
         self.assertEqual(sorted(assets), sorted(want))
         for path, asset in assets.items():
             self.assertTrue(asset.data, path)

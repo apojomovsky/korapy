@@ -526,6 +526,10 @@ class SchemaFetchTest(unittest.TestCase):
         # instead of stopping on the guessed text.
         self.assertIn("rate limited until", str(caught.exception))
         self.assertIn("giving up after", str(caught.exception))
+        # The reported reset survives the give-up as the retry wait,
+        # instead of falling back to the default cooldown.
+        self.assertIn("retry after", str(caught.exception))
+        self.assertGreater(caught.exception.retry_after, 1_000_000_000.0)
         self.assertEqual(pacer.cooldowns, [])
 
     def test_run_failure_is_a_tracker_error(self):

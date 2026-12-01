@@ -295,6 +295,48 @@ class ActivityRoute(ServeCase):
         self.assertEqual(rows[0]["title"], "nine")
 
 
+class CountReviewRounds(unittest.TestCase):
+    def test_reads_through_public_all_records(self):
+        from unittest import mock
+
+        from korapy import reviewrecord
+
+        with mock.patch.object(
+            reviewrecord, "all_records", return_value=[{"a": 1}, {"b": 2}, {"c": 3}]
+        ) as found:
+            self.assertEqual(serve.count_review_rounds("app", 7), 3)
+        found.assert_called_once_with("app", 7, None)
+
+    def test_invalid_ticket_reads_zero(self):
+        self.assertEqual(serve.count_review_rounds("not a repo!", 7), 0)
+        self.assertEqual(serve.count_review_rounds("app", 0), 0)
+
+    def test_rounds_count_valid_records_whatever_the_verdict(self):
+        import os
+
+        from korapy import reviewrecord
+
+        with tempfile.TemporaryDirectory(prefix="korapy-activity-rounds-") as tmp:
+            reviews = reviewrecord.reviews_dir("app", 9, sessions_root=tmp)
+            os.makedirs(reviews, exist_ok=True)
+            valid = [
+                ("review-aaa.json", {"verdict": "approve", "reviewer": "r", "at": 1.0}),
+                ("review-bbb.json", {"verdict": "block", "reviewer": "r", "at": 2.0}),
+            ]
+            for name, payload in valid:
+                with open(os.path.join(reviews, name), "w", encoding="utf-8") as handle:
+                    json.dump(payload, handle)
+            with open(os.path.join(reviews, "review-bad.json"), "w", encoding="utf-8") as handle:
+                handle.write("not json")
+            with open(os.path.join(reviews, "notes.txt"), "w", encoding="utf-8") as handle:
+                handle.write("ignore me")
+            self.assertEqual(
+                serve.count_review_rounds("app", 9, sessions_root=tmp),
+                len(reviewrecord.all_records("app", 9, sessions_root=tmp)),
+            )
+            self.assertEqual(serve.count_review_rounds("app", 9, sessions_root=tmp), 2)
+
+
 class ActivityFixtureContract(ServeCase):
     def test_fixture_mode_serves_the_fixture_activity_entry(self):
         doc = healthy_doc()

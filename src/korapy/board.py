@@ -47,7 +47,7 @@ from korapy import paths
 
 #: Schema version stamped as ``PRAGMA user_version``. A database with a
 #: newer or unknown version fails closed instead of migrating.
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 #: The store file inside the state dir.
 DB_NAME = "board.sqlite"
@@ -92,7 +92,16 @@ class RenameRefused(Exception):
 
 
 #: Every table keyed by tracker repo: the rename verb moves all of them.
-RENAME_TABLES = ("items", "claims", "outbox", "cursors", "status_sets", "drift", "etags")
+RENAME_TABLES = (
+    "items",
+    "claims",
+    "outbox",
+    "cursors",
+    "status_sets",
+    "drift",
+    "etags",
+    "board_schemas",
+)
 
 
 @dataclass
@@ -231,6 +240,21 @@ _ETAGS_DDL = """
         PRIMARY KEY(repo, path))
 """
 
+#: The cached board schema per tracker repo: the resolved project id
+#: and field ids as JSON plus the pass time it was fetched. The board
+#: step reuses a fresh entry instead of spending a schema call per
+#: repo per pass, refreshing past ``board.schema_max_age_s``. A cache
+#: only: the sync helper reads a corrupt entry as a miss, so the next
+#: refresh heals it, while the pass itself keeps degrading exactly as
+#: it does today. Created by a fresh database and by the v6 to v7
+#: migration alike: one definition.
+_BOARD_SCHEMAS_DDL = """
+    CREATE TABLE IF NOT EXISTS board_schemas(
+        repo TEXT NOT NULL PRIMARY KEY,
+        fetched_at REAL NOT NULL,
+        payload TEXT NOT NULL)
+"""
+
 
 def _migrate(conn):
     """Create the schema forward from an empty database, in one place."""
@@ -273,6 +297,7 @@ def _migrate(conn):
     conn.execute(_STATUS_SETS_DDL)
     conn.execute(_DRIFT_DDL)
     conn.execute(_ETAGS_DDL)
+    conn.execute(_BOARD_SCHEMAS_DDL)
     conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
 
@@ -308,6 +333,12 @@ def _migrate_4_to_5(conn):
 def _migrate_5_to_6(conn):
     """Forward a version-5 database: add the GitHub ETags table."""
     conn.execute(_ETAGS_DDL)
+    conn.execute("PRAGMA user_version=6")
+
+
+def _migrate_6_to_7(conn):
+    """Forward a version-6 database: add the board schema cache table."""
+    conn.execute(_BOARD_SCHEMAS_DDL)
     conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
 
@@ -620,6 +651,41 @@ class Store:
     def clear_cursor(self, repo, name):
         """Drop the stored cursor for ``repo`` and ``name``, if any."""
         self._conn.execute("DELETE FROM cursors WHERE repo=? AND name=?", (repo, name))
+
+    def board_schema_get(self, repo):
+        """The cached board schema payload and its fetch time for ``repo``.
+
+        ``(payload, fetched_at)`` where payload is the stored dict, or
+        None when the repo cached nothing. A corrupt entry raises
+        ``StoreError`` naming the repo, so the sync helper reads it as
+        a miss and the next refresh heals it.
+        """
+        row = self._conn.execute(
+            "SELECT fetched_at, payload FROM board_schemas WHERE repo=?", (repo,)
+        ).fetchone()
+        if row is None:
+            return None
+        try:
+            payload = json.loads(row[1])
+        except ValueError as err:
+            raise StoreError(f"unusable board schema for {repo}: corrupt JSON: {err}")
+        if not isinstance(payload, dict):
+            raise StoreError(f"unusable board schema for {repo}: payload must be an object")
+        return payload, row[0]
+
+    def board_schema_put(self, repo, payload, fetched_at):
+        """Remember the board schema ``payload`` for ``repo`` at ``fetched_at``.
+
+        Overwrites any earlier entry: only the latest fetch proves the
+        next pass fresh. A cache write only, so the board step keeps
+        its own degradation when the store itself is unreachable.
+        """
+        self._conn.execute(
+            "INSERT INTO board_schemas(repo, fetched_at, payload) VALUES(?, ?, ?)"
+            " ON CONFLICT(repo) DO UPDATE SET"
+            " fetched_at=excluded.fetched_at, payload=excluded.payload",
+            (repo, fetched_at, json.dumps(payload, sort_keys=True)),
+        )
 
     def get_etag(self, repo, path):
         """``(etag, body, url)`` behind the transport's conditional read.
@@ -1184,7 +1250,7 @@ class Store:
                     pass
             raise StoreError(f"cannot back up the board store into {path}: {err}") from err
         try:
-            os.chmod(path, 0o600)
+            os.chmod(path, paths.FILE_MODE)
         except OSError as err:
             try:
                 os.remove(path)
@@ -1284,11 +1350,11 @@ def open_store(path=None):
     target = path if path is not None else db_path()
     parent = os.path.dirname(target)
     if parent:
-        os.makedirs(parent, exist_ok=True)
+        paths.ensure_dir(parent)
     if not os.path.exists(target):
-        fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, paths.FILE_MODE)
         os.close(fd)
-    os.chmod(target, 0o600)
+    os.chmod(target, paths.FILE_MODE)
     try:
         conn = sqlite3.connect(target, timeout=_BUSY_TIMEOUT_MS / 1000)
     except sqlite3.Error as err:
@@ -1306,7 +1372,7 @@ def open_store(path=None):
         if version == 0:
             with _txn(conn):
                 _migrate(conn)
-        elif version in (1, 2, 3, 4, 5):
+        elif version in (1, 2, 3, 4, 5, 6):
             _backup_before_migrate(store, target)
             with _txn(conn):
                 if version <= 1:
@@ -1317,7 +1383,9 @@ def open_store(path=None):
                     _migrate_3_to_4(conn)
                 if version <= 4:
                     _migrate_4_to_5(conn)
-                _migrate_5_to_6(conn)
+                if version <= 5:
+                    _migrate_5_to_6(conn)
+                _migrate_6_to_7(conn)
         elif version != SCHEMA_VERSION:
             raise StoreError(
                 f"board store {target} has schema version {version},"

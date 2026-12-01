@@ -264,7 +264,7 @@ class LaunchModels(OpsCase):
             handle.write(TOML + '[profiles.default.models.default]\nchain = ["a/x", "b/y"]\n')
 
     def start(self, seen, number=5, pool_names=("a", "b"), runtime="omp"):
-        return launch.launch(
+        unit, workdir, _ = launch.launch(
             self.target("lib"),
             number,
             "do the thing",
@@ -278,6 +278,7 @@ class LaunchModels(OpsCase):
             ledger_fn=lambda: seen,
             now_fn=lambda: T0,
         )
+        return unit, workdir
 
     def overlay(self, repo="lib", number=5):
         with open(os.path.join(self.leaf(repo, number), "overlay.yml"), encoding="utf-8") as handle:

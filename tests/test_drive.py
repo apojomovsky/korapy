@@ -1362,6 +1362,7 @@ class HoldLabelWiringTest(unittest.TestCase):
         self.assertEqual(seen.get("hold_label"), "paused")
         self.assertEqual(seen.get("agent_tickets"), {})
         self.assertEqual(launcher_seen.get("hold_label"), "paused")
+        self.assertEqual(launcher_seen.get("hold_labels"), {})
         self.assertEqual(loaded.call_count, 1)
 
     def test_a_claiming_pass_reads_max_starts_from_the_resolved_settings(self):
@@ -1394,6 +1395,26 @@ class HoldLabelWiringTest(unittest.TestCase):
         code, seen, _, _, _, _ = self.passing_cmd(plan=False)
         self.assertEqual(code, 0)
         self.assertEqual(seen["projects_fn"](), [])
+
+    def test_a_plan_refuses_a_shared_hold_label_disagreement(self):
+        problem = (
+            'tracker repo "acme/app" uses different board.hold_label values '
+            'in projects "blue" ("paused") and "green" ("hold"): '
+            "make board.hold_label agree"
+        )
+        with mock.patch.object(drive, "shared_hold_label_problem", return_value=problem):
+            code, _, _, _, _, _ = self.passing_cmd(plan=True)
+        self.assertEqual(code, drive.USAGE)
+
+    def test_a_claiming_pass_refuses_a_shared_hold_label_disagreement(self):
+        problem = (
+            'tracker repo "acme/app" uses different board.hold_label values '
+            'in projects "blue" ("paused") and "green" ("hold"): '
+            "make board.hold_label agree"
+        )
+        with mock.patch.object(drive, "shared_hold_label_problem", return_value=problem):
+            code, _, _, _, _, _ = self.passing_cmd(plan=False)
+        self.assertEqual(code, drive.USAGE)
 
 
 class ClaimingPassResolvesOnceTest(unittest.TestCase):
@@ -1504,6 +1525,24 @@ class DriveSyncExitTest(unittest.TestCase):
         )
         self.assertEqual(code, 4)
         self.assertIn("acme/app#7", err.getvalue())
+
+    def test_broken_schema_age_setting_exits_4(self):
+        store = stored(self.db, [("acme/app", 7, "open")])
+        self.addCleanup(store.close)
+        table = {"acme/app": AdoptingBoardTracker([])}
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, {"KORAPY_BOARD_SCHEMA_MAX_AGE_S": "many"}):
+            code = hermetic_pass(
+                store,
+                self.lock,
+                out,
+                err,
+                plan=False,
+                tracker_factory=table.__getitem__,
+                now=2000.0,
+            )
+        self.assertEqual(code, 4)
+        self.assertIn("KORAPY_BOARD_SCHEMA_MAX_AGE_S", err.getvalue())
 
     def test_refused_only_sync_exits_1(self):
         store = stored(self.db, [("acme/app", 7, "open")])

@@ -61,10 +61,13 @@ class SnapshotSchemaUnchanged(ServeCase):
                 "disk",
                 "drive",
                 "tickets",
+                "projects",
+                "needs_you",
                 "attention",
                 "plan",
                 "github",
                 "holds",
+                "limits",
             },
         )
 

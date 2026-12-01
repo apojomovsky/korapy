@@ -310,7 +310,7 @@ in sections 2 and 3 changed except the presentation.
 
 The system ships as three production files under
 `docs/assets/ui-redesign/`, which ticket T1 copies into
-`src/korapy/web/` unchanged:
+`src/korapy/web/next/` unchanged:
 
 | File | What it holds |
 | --- | --- |
@@ -352,7 +352,7 @@ uses tabular figures so columns line up.
 - **System** follows `prefers-color-scheme` live, and only when
   chosen.
 - **No flash.** `theme.js` is a classic blocking script in `<head>`
-  after the stylesheets (`<script src="theme.js"></script>`, allowed
+  after the stylesheets (`<script src="/ui/next/theme.js"></script>`, allowed
   by `script-src 'self'`); it sets `data-theme` and
   `data-theme-pref` on `<html>` before the body paints.
 - **Preview parameter.** `?theme=light|dark|system` applies a theme

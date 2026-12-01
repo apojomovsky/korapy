@@ -202,46 +202,66 @@ def with_honest_quota(quota_view):
     return out
 
 
-def _doctor_field(row, name):
-    """One doctor check field from a dict row or a `Check` object (pure)."""
-    if isinstance(row, dict):
-        return row.get(name)
-    return getattr(row, name, None)
-
-
 def _doctor_failing(doctor_view):
     """The failing doctor rows for the attention band (pure).
 
-    `doctor_view` is the last recorded doctor result: a list of check
-    rows (dicts or `doctor.Check` values), None when no run has been
-    recorded, or the exception reading the record raised. Only `fail`
-    rows count; each carries its name, detail and fix text, with a
-    missing part reading `unknown`. No reading, a broken reading or a
-    wrong-shaped one reads `"unknown"`, never a reassuring empty list
-    and never an error that would mask the event rows beside it.
+    Reads through `needsyou.doctor_failing`, the one owner of that
+    extraction, so the band and the needs-you list never disagree: a
+    failed doctor read is skipped in both, never an item.
     """
-    if doctor_view is None or isinstance(doctor_view, Exception):
-        return "unknown"
-    if not isinstance(doctor_view, (list, tuple)):
-        return "unknown"
+    from korapy import needsyou
 
-    def _text(row, name):
-        value = _doctor_field(row, name)
-        return value if isinstance(value, str) and value else "unknown"
+    return needsyou.doctor_failing(doctor_view)
 
-    failing = []
-    for row in doctor_view:
-        if not isinstance(row, dict) and not hasattr(row, "status"):
-            continue
-        if _doctor_field(row, "status") != "fail":
-            continue
-        failing.append(
-            {"name": _text(row, "name"), "detail": _text(row, "detail"), "fix": _text(row, "fix")}
+
+def held_attention(holds_view, *, now):
+    """The held-ticket attention rows from the collected holds inputs (pure).
+
+    One `{"ref", "reason"}` row per open held ticket carrying
+    priority `"high"` or above, or idle past the view's
+    `hold_max_age_s`, through the one derivation in `hold` (idle
+    `tracker_updated_at` stands in for held time: the store records
+    no hold start, so the caller keeps the board rank, the priority
+    and the timestamp beside the rows the holds section already
+    collects). Anything missing or wrong-shaped (no view, no rows, no
+    label, no clock) reads `"unknown"`, never a reassuring empty
+    list; an unreadable window reads as the default through the one
+    normalization in `hold`.
+    """
+    from korapy import hold
+
+    rows = _holds_rows(holds_view)
+    if rows == "unknown" or not isinstance(holds_view, dict):
+        return "unknown"
+    label = holds_view.get("hold_label")
+    if not isinstance(label, str) or isinstance(now, bool) or not isinstance(now, (int, float)):
+        return "unknown"
+    window = hold.window_or_default(holds_view.get("hold_max_age_s"))
+    raw = holds_view.get("rows")
+    sources = {}
+    if isinstance(raw, (list, tuple)):
+        for item in raw:
+            if isinstance(item, dict):
+                sources.setdefault((item.get("repo"), item.get("number")), item)
+    enriched = []
+    for row in rows:
+        source = sources.get((row["repo"], row["number"]))
+        if not isinstance(source, dict):
+            source = {}
+        priority = source.get("priority")
+        extra = source.get("extra")
+        enriched.append(
+            {
+                **row,
+                "priority": priority if isinstance(priority, str) else "",
+                "extra": dict(extra) if isinstance(extra, dict) else {},
+                "tracker_updated_at": source.get("tracker_updated_at"),
+            }
         )
-    return failing
+    return hold.attention(enriched, hold_label=label, max_age_s=window, now=now)
 
 
-def attention(events, doctor_view=None):
+def attention(events, doctor_view=None, held="unknown"):
     """The attention band from unresolved event rows (pure).
 
     `events` is `coordevents.unresolved` rows, None when uncollected,
@@ -256,6 +276,9 @@ def attention(events, doctor_view=None):
     with its fix text, through the one reader `_doctor_failing`; the
     two sources fail independently, so a missing doctor record reads
     `unknown` beside healthy event rows and the reverse.
+    `held_attention` carries the held high-priority and long-held rows
+    from the store's labels, derived by `held_attention` from the
+    collected holds inputs; `unknown` without a holds reading.
     """
     failing = _doctor_failing(doctor_view)
     if events is None:
@@ -266,6 +289,7 @@ def attention(events, doctor_view=None):
             "research": "unknown",
             "coordinator_handled": "unknown",
             "doctor_failing": failing,
+            "held_attention": held,
             "items": "unknown",
         }
     if isinstance(events, Exception):
@@ -276,6 +300,7 @@ def attention(events, doctor_view=None):
             "research": [],
             "coordinator_handled": 0,
             "doctor_failing": failing,
+            "held_attention": held,
             "items": [],
             "error": str(events) or repr(events),
         }
@@ -287,6 +312,7 @@ def attention(events, doctor_view=None):
             "research": [],
             "coordinator_handled": 0,
             "doctor_failing": failing,
+            "held_attention": held,
             "items": [],
             "error": f"attention events is {type(events).__name__}, want a list of rows",
         }
@@ -318,6 +344,7 @@ def attention(events, doctor_view=None):
         "research": findings,
         "coordinator_handled": handled,
         "doctor_failing": failing,
+        "held_attention": held,
         "items": list(needs) + list(merges) + list(findings),
     }
 
@@ -325,18 +352,12 @@ def attention(events, doctor_view=None):
 def _wait_words(ticket, reason):
     """The journal reason without its `ticket: ` prefix (pure).
 
-    The pass journals reasons as full sentences (`repo#41: day cap
-    reached ...`); the band names the ticket separately, so the row
-    carries only the words after the prefix. A missing or empty
-    reason reads `unknown reason`, never a blank.
+    Reads through `needsyou.wait_words`, the one owner of that
+    stripping, so the band and the needs-you list never disagree.
     """
-    if not isinstance(reason, str) or not reason:
-        return "unknown reason"
-    prefix = f"{ticket}: "
-    if reason.startswith(prefix):
-        stripped = reason[len(prefix) :]
-        return stripped if stripped else "unknown reason"
-    return reason
+    from korapy import needsyou
+
+    return needsyou.wait_words(ticket, reason)
 
 
 def plan_projection(drive_view, now):
@@ -348,8 +369,10 @@ def plan_projection(drive_view, now):
     pass, else the skip codes, else `slot free`). Identical waits
     collapse into one row with a count and the ticket list (every
     waited ticket, in journal order); free slots collapse into one
-    `slot free` row with a count. The remaining count is an int;
-    anything else reads `error`, never a coerced ready list. With no starts left the list is
+    `slot free` row with a count. The remaining count is an int, or
+    None when the daily cap is off (then every waited ticket lists,
+    with no `slot free` filler); anything else reads `error`, never
+    a coerced ready list. With no starts left the list is
     empty, so the panel reads the empty state instead of naming starts
     that can never start. `next_pass_in_s` counts down from the last
     pass end on the timer gap, falling back to the last pass start
@@ -394,9 +417,14 @@ def plan_projection(drive_view, now):
     if not isinstance(drive_view, dict):
         return _shape_error(f"is {type(drive_view).__name__}")
     raw_remaining = drive_view.get("starts_remaining", 0)
-    if isinstance(raw_remaining, bool) or not isinstance(raw_remaining, int):
-        return _shape_error(f"starts_remaining is {type(raw_remaining).__name__}")
-    remaining = max(0, raw_remaining)
+    if raw_remaining is None:
+        # No daily cap: every waited ticket may start, with no free-slot
+        # filler (free slots are unbounded, so the row would mislead).
+        remaining: int | None = None
+    else:
+        if isinstance(raw_remaining, bool) or not isinstance(raw_remaining, int):
+            return _shape_error(f"starts_remaining is {type(raw_remaining).__name__}")
+        remaining = max(0, raw_remaining)
     skipped = drive_view.get("skipped_by_reason")
     if skipped is None:
         skipped = {}
@@ -438,7 +466,11 @@ def plan_projection(drive_view, now):
                 groups.append(row)
     waits = sorted({str(row["waits"]) for row in groups})
     groups = groups[:3]
-    if not remaining:
+    if remaining is None:
+        # No daily cap: every waited ticket may start, with no free-slot
+        # filler (free slots are unbounded, so the row would mislead).
+        nxt = [dict({"what": "start"}, **row) for row in groups]
+    elif not remaining:
         nxt = []
     else:
         nxt = [dict({"what": "start"}, **row) for row in groups]
@@ -458,16 +490,16 @@ def plan_projection(drive_view, now):
         countdown = None
     else:
         try:
-            remaining = base + PLAN_PASS_S - float(now)
+            gap_left = base + PLAN_PASS_S - float(now)
         except (TypeError, ValueError, OverflowError):
             countdown = None
         else:
             # A pass still running past the gap has no knowable next
             # start: the timer waits for this run to end first.
-            if ended is None and remaining < 0:
+            if ended is None and gap_left < 0:
                 countdown = None
             else:
-                countdown = max(0, int(remaining))
+                countdown = max(0, int(gap_left))
     return {
         "state": "ready",
         "next": nxt,
