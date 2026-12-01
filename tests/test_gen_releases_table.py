@@ -6,8 +6,10 @@ untested and the doc stays offline.
 """
 
 import importlib.util
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 
 def load_script():
@@ -24,9 +26,12 @@ _script = load_script()
 DATE_LINE = _script.DATE_LINE
 TABLE_END = _script.TABLE_END
 TABLE_START = _script.TABLE_START
+main = _script.main
 render = _script.render
+run = _script.run
 scope_of = _script.scope_of
 table_in = _script.table_in
+without_date = _script.without_date
 
 
 def entry(title, due=None, opened=0, closed=0):
@@ -74,6 +79,67 @@ class Render(unittest.TestCase):
         body = render([entry("Housekeeping")])
         text = f"before\n{TABLE_START}\n{body}{TABLE_END}\nafter\n"
         self.assertEqual(table_in(text), body)
+
+
+class DateLine(unittest.TestCase):
+    def test_same_rows_rendered_on_different_days_differ_only_by_date(self):
+        rows = [entry("v0.2.0 Safe and cheap", "2026-12-07T00:00:00Z", opened=29)]
+        old = render(rows, as_of="2026-01-02")
+        new = render(rows, as_of="2026-12-01")
+        self.assertNotEqual(old, new)
+        self.assertEqual(without_date(old), without_date(new))
+
+    def test_changed_rows_still_count_as_drift_without_the_date(self):
+        old = render([entry("Housekeeping", opened=1)], as_of="2026-01-02")
+        new = render([entry("Housekeeping", opened=2)], as_of="2026-01-02")
+        self.assertNotEqual(without_date(old), without_date(new))
+
+
+class CheckMode(unittest.TestCase):
+    def _doc_with(self, body):
+        tmp = tempfile.NamedTemporaryFile(mode="w", suffix=".md", delete=False, encoding="utf-8")
+        tmp.write(f"before\n{TABLE_START}\n{body}{TABLE_END}\nafter\n")
+        tmp.close()
+        return tmp.name
+
+    def test_check_passes_when_only_the_date_line_differs(self):
+        rows = [entry("Housekeeping", opened=3)]
+        stored = render(rows, as_of="2026-01-02")
+        path = self._doc_with(stored)
+        try:
+            with mock.patch.object(_script, "DOC", Path(path)):
+                with mock.patch.object(_script, "fetch_milestones", return_value=rows):
+                    with mock.patch.object(_script, "render", wraps=render) as wrapped:
+                        wrapped.side_effect = lambda milestones, as_of=None: render(
+                            milestones, as_of="2026-12-01"
+                        )
+                        self.assertEqual(main(["--check"]), 0)
+        finally:
+            Path(path).unlink()
+
+    def test_check_fails_when_a_row_drifts(self):
+        stored = render([entry("Housekeeping", opened=3)], as_of="2026-01-02")
+        path = self._doc_with(stored)
+        try:
+            with mock.patch.object(_script, "DOC", Path(path)):
+                with mock.patch.object(
+                    _script,
+                    "fetch_milestones",
+                    return_value=[entry("Housekeeping", opened=4)],
+                ):
+                    with self.assertRaises(SystemExit):
+                        main(["--check"])
+        finally:
+            Path(path).unlink()
+
+
+class RunExitCode(unittest.TestCase):
+    def test_gh_failure_exits_3_for_an_unreachable_tracker(self):
+        proc = mock.Mock(returncode=1, stdout="", stderr="rate limited")
+        with mock.patch.object(_script.subprocess, "run", return_value=proc):
+            with self.assertRaises(SystemExit) as caught:
+                run(["gh", "nope"])
+        self.assertEqual(caught.exception.code, 3)
 
 
 if __name__ == "__main__":

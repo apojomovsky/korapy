@@ -29,10 +29,11 @@ DATE_LINE = "Counts as of"
 
 
 def run(args):
-    """One `gh` call; a failure reads as no milestones, never half a table."""
+    """One `gh` call; a failure exits 3, never half a table."""
     proc = subprocess.run(args, capture_output=True, text=True, cwd=ROOT)
     if proc.returncode != 0:
-        raise SystemExit(f"gh failed: {proc.stderr.strip()}")
+        print(f"gh failed: {proc.stderr.strip()}", file=sys.stderr)
+        raise SystemExit(3)
     return proc.stdout
 
 
@@ -82,6 +83,17 @@ def table_in(text):
     return text[start:end].strip("\n") + "\n"
 
 
+def without_date(table):
+    """The table without its snapshot date line, for drift comparison.
+
+    The `Counts as of` line moves every calendar day with no tracker
+    change, so `--check` compares without it and never cries drift
+    overnight.
+    """
+    kept = [line for line in table.splitlines() if not line.startswith(DATE_LINE)]
+    return "\n".join(kept) + "\n"
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Regenerate the milestone table in docs/30-releases.md."
@@ -93,7 +105,7 @@ def main(argv=None):
     text = DOC.read_text(encoding="utf-8")
     rendered = render(fetch_milestones())
     if args.check:
-        if table_in(text) != rendered:
+        if without_date(table_in(text)) != without_date(rendered):
             raise SystemExit(
                 "docs/30-releases.md milestone table drifted; run scripts/gen_releases_table.py"
             )

@@ -98,8 +98,11 @@ in the tracker defines their meanings:
 - `priority:normal`: a feature.
 - `priority:low`: cleanup or docs.
 - `priority:backlog`: someday, when nothing else waits.
-- A bare `low` label predates the `priority:` prefix and means the same
-  as `priority:low`. New tickets always use the prefixed form.
+- A bare `low` label predates the `priority:` prefix and is ignored
+  by the loop: `priority_of` in `src/korapy/github/tracker.py` only
+  reads `priority:` labels, so a ticket carrying only bare `low`
+  parses as unprioritized. Retriage such tickets to `priority:low`;
+  new tickets always use the prefixed form.
 - `priority:urgent` is the maintainers' alone: handled first, set only
   by a maintainer.
 
