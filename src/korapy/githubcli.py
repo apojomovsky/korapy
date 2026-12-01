@@ -212,6 +212,9 @@ def _setup_labels(resolved, repo_tracker, out, err, *, plan, cache=None):
                 out.write(f"would create label {name} on {repo}\n")
             return (len(missing), 0, 0, 0)
         report = repo_tracker.ensure_labels(repo, hold_label=hold_label)
+    except ValueError as problem:
+        _err(f"[[repo]] {resolved.name}: {problem}", err)
+        return (0, 0, 0, 1)
     except iface.TrackerRejected as problem:
         _err(f"{repo}: {problem}", err)
         return (0, 0, 1, 0)

@@ -523,6 +523,8 @@ def _bootstrap_labels(repo, tracker, *, hold_label=None):
     """
     try:
         report = tracker.ensure_labels(repo, hold_label=hold_label)
+    except ValueError as err:
+        raise NewError(f"korapy: {err}") from None
     except tracker_iface.TrackerRejected as err:
         sys.stdout.write(f"labels on {repo} not bootstrapped: {err}\n")
         return False, True

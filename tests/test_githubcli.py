@@ -301,6 +301,28 @@ class ExitCodeTest(SetupRootCase):
         self.assertIn("would create label paused on acme/app", self.out.getvalue())
         self.assertIn(("missing_labels", "acme/app", "paused"), fake.calls)
 
+    def test_a_colliding_hold_label_is_exit_4_with_the_entry_name(self):
+        fake = FakeTracker()
+        code = self.run_setup(
+            {"app": entry(hold_label="ready")}, {"app": fake}, refuse_provisioner()
+        )
+        self.assertEqual(code, 4)
+        self.assertIn("[[repo]] app", self.err.getvalue())
+        self.assertIn("collides", self.err.getvalue())
+        self.assertEqual(self.out.getvalue(), "")
+
+    def test_a_colliding_hold_label_plan_is_exit_4(self):
+        fake = FakeTracker()
+        code = self.run_setup(
+            {"app": entry(hold_label="ready")},
+            {"app": fake},
+            refuse_provisioner(),
+            plan=True,
+        )
+        self.assertEqual(code, 4)
+        self.assertIn("[[repo]] app", self.err.getvalue())
+        self.assertIn("collides", self.err.getvalue())
+
     def test_created_plus_refused_is_still_1(self):
         fake = FakeTracker(refused={"hold"})
         code = self.run_setup({"app": entry()}, {"app": fake}, refuse_provisioner())

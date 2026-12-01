@@ -1232,6 +1232,24 @@ class LabelBootstrap(unittest.TestCase):
             new._bootstrap_labels("acme/demo", tracker, hold_label=None)
         self.assertIn(("ensure_labels", "acme/demo", None), tracker.calls)
 
+    def test_a_colliding_hold_label_is_a_usage_error(self):
+        tracker = FakeTracker()
+        with redirect_stdout(io.StringIO()):
+            with self.assertRaises(new.NewError) as ctx:
+                new._bootstrap_labels("acme/demo", tracker, hold_label="ready")
+        self.assertIn("collides", str(ctx.exception))
+
+    def test_a_colliding_hold_label_exits_4(self):
+        git = FakeGit(root=self.parent, status="?? README.md\n")
+        forge = FakeForge(user="operator")
+        tracker = FakeTracker(ensure_error=ValueError("board.hold_label collides"))
+        code, out, err = run_new(
+            path=self.parent, git=git, forge=forge, tracker=tracker, create_remote=True
+        )
+        self.assertEqual(code, 4)
+        self.assertIn("collides", err)
+        self.assertEqual(len(forge.created), 1)
+
     def test_refused_labels_are_exit_1_with_fix_lines(self):
         git = FakeGit(root=self.parent, status="?? README.md\n")
         forge = FakeForge(user="operator")
