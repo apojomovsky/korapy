@@ -146,7 +146,10 @@ class Forge(Protocol):
         """How many checks on ``sha`` are still running. Raises
         ``ForgeError`` when the forge is unreachable or answers
         something unusable. A separate, optional read: it only
-        decorates a pending checks row and never changes the verdict."""
+        decorates a pending checks row and never changes the verdict.
+        Implementations written before this read joined the protocol
+        may omit it; the merge verb degrades to the count-less pending
+        message, the same as a failed count read."""
         ...
 
     def review_threads(self, repo: str, number: int) -> ReviewThreads:
@@ -181,13 +184,14 @@ class Forge(Protocol):
         something unusable."""
         ...
 
-    def default_branch_green(self, repo: str) -> bool:
+    def default_branch_green(self, repo: str) -> bool | None:
         """Whether ``repo``'s default branch is green. Raises ``ForgeError``
         when the forge is unreachable or answers something unusable.
 
         True reads as passing checks on the default branch head; False
-        reads as failing or still running, so callers fail closed on
-        anything but green. Only the adapters know provider shapes."""
+        reads as failing or still running. None reads as no signal at
+        all (neither a status nor a check run on the head), which is
+        neither green nor red. Only the adapters know provider shapes."""
         ...
 
     def merge(self, repo: str, number: int, *, head_sha: str, method: str) -> str:
@@ -207,5 +211,25 @@ class Forge(Protocol):
         merge commit the adapter verifies the merge commit's parents
         include ``head_sha``; anything else is unverified
         (``ForgeError``), never returned.
+        """
+        ...
+
+    def linked_issues(self, body: str) -> list[int]:
+        """Ticket numbers a PR body links: closes first, then refs. Pure.
+
+        The forge's reading of korapy's PR-body convention: close
+        keywords (`Closes #N`) name the acceptance ticket, `Refs #N`
+        lines a partial win; both count as links. Merge and takeoff
+        read the link through here, never through a provider helper,
+        so only the adapters know the reference syntax.
+        """
+        ...
+
+    def has_review_section(self, body: str) -> bool:
+        """Whether a PR body carries a non-empty review-gate record. Pure.
+
+        The forge's reading of korapy's `## Review` convention: a
+        review heading with non-blank text after it. Merge and takeoff
+        read the record through here, never through a provider helper.
         """
         ...

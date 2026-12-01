@@ -13,7 +13,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
-from korapy import cli, registry, resources as R, settings, snapshot
+from korapy import cli, projects, registry, resources as R, settings, snapshot
 
 T0 = 1_800_000_000.0
 HOST = "host-1"
@@ -205,7 +205,7 @@ class FullDocument(unittest.TestCase):
         self.assertEqual(
             doc,
             {
-                "schema_version": 7,
+                "schema_version": 9,
                 "fleet_header": {
                     "host": HOST,
                     "now": T0,
@@ -307,6 +307,7 @@ class FullDocument(unittest.TestCase):
                 },
                 "drive": {"error": "drive section not collected"},
                 "tickets": [],
+                "projects": {"error": "projects section not collected"},
                 "needs_you": {
                     "items": [
                         {
@@ -335,6 +336,7 @@ class FullDocument(unittest.TestCase):
                     "research": "unknown",
                     "coordinator_handled": "unknown",
                     "doctor_failing": "unknown",
+                    "held_attention": "unknown",
                     "items": "unknown",
                 },
                 "plan": {
@@ -358,6 +360,18 @@ class FullDocument(unittest.TestCase):
                     },
                     "tickets": "unknown",
                     "area_locks": "unknown",
+                },
+                "limits": {
+                    "verdict": [],
+                    "provider": {
+                        "so_what": "New starts use provider-a. The tick marks the 90% line where a provider reads low.",
+                        "low_pct": 90,
+                    },
+                    "github": {
+                        "so_what": "No reading yet; the first GitHub call records the budget."
+                    },
+                    "slots": {"so_what": None},
+                    "disk": {"so_what": "The " + state + " disk is 40% full."},
                 },
                 "resources": {
                     "schema_version": 1,
@@ -420,11 +434,13 @@ class FullDocument(unittest.TestCase):
                 "disk",
                 "drive",
                 "tickets",
+                "projects",
                 "needs_you",
                 "attention",
                 "plan",
                 "github",
                 "holds",
+                "limits",
             ],
         )
 
@@ -480,7 +496,7 @@ class FullDocument(unittest.TestCase):
             resources_view=made,
             drive_view={"last_exit": 0},
         )
-        self.assertEqual(doc["schema_version"], 7)
+        self.assertEqual(doc["schema_version"], 9)
         self.assertEqual(
             doc["resources"]["pressure"],
             {
@@ -609,6 +625,29 @@ class SectionErrors(unittest.TestCase):
         self.assertEqual(doc["capacity"]["live"], 0)
         self.assertEqual(doc["capacity"]["by_project"], {})
 
+    def test_quiet_bound_rides_the_header_when_given(self):
+        doc = doc_of(stale_s=900)
+        self.assertEqual(doc["fleet_header"]["stale_s"], 900)
+
+    def test_quiet_bound_key_is_absent_by_default(self):
+        doc = doc_of()
+        self.assertNotIn("stale_s", doc["fleet_header"])
+
+
+class ProjectsSection(unittest.TestCase):
+    def test_projects_section_lists_modes(self):
+        rows = [
+            {"name": "proj-a", "mode": "labels"},
+            {"name": "proj-b", "mode": "board"},
+            {"name": "proj-c", "mode": None},
+        ]
+        self.assertEqual(doc_of(projects_view=rows)["projects"], rows)
+
+    def test_projects_section_error_body_on_failure(self):
+        doc = doc_of(projects_view=ValueError("registry gone"))
+        self.assertEqual(doc["projects"], {"error": "registry gone"})
+        self.assertIsInstance(doc["agents"], list)
+
 
 class CapacityShares(unittest.TestCase):
     """Ticket 793: the capacity section carries the fleet shares.
@@ -652,7 +691,7 @@ class CapacityShares(unittest.TestCase):
             mock.patch("korapy.settings.load", return_value=resolved_settings()),
             mock.patch("korapy.projects.load_all", return_value=[]),
             mock.patch("korapy.units.list_units", return_value=[]),
-            mock.patch("korapy.registry.config", return_value={"count_toward_cap": True}),
+            mock.patch("korapy.registry.config", return_value=registry.default_config()),
             mock.patch("korapy.registry.visible", return_value=default_rows()),
             mock.patch("korapy.accounts.providers", return_value=[]),
             mock.patch("korapy.quota_ledger.load", return_value={}),
@@ -1246,7 +1285,7 @@ class MappingLimitsBranch(unittest.TestCase):
                     )
         self.assertEqual(R.LimitsError.exit_code, 4)
 
-    def test_missing_or_null_roles_charge_zero(self):
+    def test_missing_or_null_roles_charge_the_default(self):
         rows = view((entry("a1", role="worker"), "live"))
         host = {"cpu_m": 8000, "memory_mb": 16000, "pids": 4096}
         for limits in ({"host": dict(host)}, {"host": dict(host), "roles": None}):
@@ -1261,7 +1300,9 @@ class MappingLimitsBranch(unittest.TestCase):
                     live_by_owner={"proj-a": ["a1"]},
                     project_names={"proj-a"},
                 )
-                self.assertEqual(section["charged"], {"cpu_m": 0, "memory_mb": 0, "pids": 0})
+                self.assertEqual(
+                    section["charged"], {"cpu_m": 1000, "memory_mb": 2048, "pids": 100}
+                )
 
     def test_non_limits_and_a_non_mapping_listing_raise(self):
         rows = view((entry("a1", role="worker"), "live"))
@@ -1429,14 +1470,16 @@ class CliExits(unittest.TestCase):
                 "disk",
                 "drive",
                 "tickets",
+                "projects",
                 "needs_you",
                 "attention",
                 "plan",
                 "github",
                 "holds",
+                "limits",
             ],
         )
-        self.assertEqual(doc["schema_version"], 7)
+        self.assertEqual(doc["schema_version"], 9)
         self.assertEqual(len(doc["agents"]), 1)
         self.assertEqual(doc["drive"], {"last_exit": 0})
         self.assertEqual(doc["resources"]["schema_version"], 1)
@@ -1483,7 +1526,10 @@ class CliExits(unittest.TestCase):
             mock.patch("korapy.registry.visible", side_effect=OSError("gone")),
             mock.patch("korapy.accounts.providers", side_effect=OSError("gone")),
             mock.patch("korapy.settings.load", return_value=resolved_settings()),
-            mock.patch("korapy.projects.load_all", return_value=[]),
+            mock.patch(
+                "korapy.projects.load_all",
+                side_effect=projects.ProjectsError("gone"),
+            ),
             mock.patch("korapy.units.list_units", return_value=[]),
             mock.patch("korapy.paths.state_dir", side_effect=OSError("gone")),
             mock.patch(

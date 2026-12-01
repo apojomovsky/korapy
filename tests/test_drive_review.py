@@ -69,6 +69,18 @@ class FinishedHoldersTest(unittest.TestCase):
         holders = drive.finished_holders(store, agent_states={WORKER: (FINISHED, NOW)})
         self.assertEqual(holders, {("app", 7): WORKER})
 
+    def test_an_unverified_repo_is_refused_from_the_capture(self):
+        store = stored(self.db, [("app", 7, "open"), ("other", 9, "open")])
+        self.addCleanup(store.close)
+        claimed(store, "app", 7)
+        claimed(store, "other", 9)
+        holders = drive.finished_holders(
+            store,
+            agent_states={WORKER: (FINISHED, NOW)},
+            sync_failed_repos=frozenset({"other"}),
+        )
+        self.assertEqual(holders, {("app", 7): WORKER})
+
     def test_live_stale_gone_foreign_and_unknown_holders_are_ignored(self):
         store = stored(self.db, [("app", 7, "open"), ("app", 8, "open"), ("app", 9, "open")])
         self.addCleanup(store.close)
@@ -468,6 +480,40 @@ class ReviewPassTest(unittest.TestCase):
         assert found is not None
         self.assertEqual(found.agent, agent)
         self.assertEqual(found.epoch, made.epoch + 1)
+
+    def test_the_takeover_release_event_carries_the_takeover_cause(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        made = claimed(store, "app", 7)
+        fake = FakeTracker([reading(repo="app", number=7, updated_at=1900.0)])
+        launcher = FakeLauncher()
+        journal_path = os.path.join(self.tmp.name, "journal.jsonl")
+        code, _, _ = self.run_review(
+            store,
+            [("blue", [("app", 7, "review")])],
+            fake,
+            launcher,
+            agent_states={WORKER: (FINISHED, NOW - 10.0)},
+            journal_path=journal_path,
+            now=NOW,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(len(launcher.calls), 1)
+        with open(journal_path, encoding="utf-8") as handle:
+            entries = [json.loads(line) for line in handle.read().splitlines() if line.strip()]
+        releases = [entry for entry in entries if entry.get("event") == "release"]
+        self.assertEqual(
+            releases,
+            [
+                {
+                    "event": "release",
+                    "at": NOW,
+                    "ticket": "app#7",
+                    "agent": made.agent,
+                    "cause": "takeover",
+                }
+            ],
+        )
 
     def test_a_reviewer_takes_over_a_finished_drive_id_claim(self):
         store = stored(self.db, [("app", 7, "open")])
@@ -1259,7 +1305,7 @@ class ReviewFixDayCapTest(unittest.TestCase):
         with open(self.day, encoding="utf-8") as handle:
             return json.load(handle)["starts"]
 
-    def test_a_reviewer_is_skipped_at_the_cap(self):
+    def test_a_reviewer_is_exempt_at_the_cap(self):
         store = stored(self.db, [("app", 7, "open")])
         self.addCleanup(store.close)
         claimed(store, "app", 7)
@@ -1274,12 +1320,13 @@ class ReviewFixDayCapTest(unittest.TestCase):
             max_starts=1,
             agent_states={WORKER: (FINISHED, NOW - 10.0)},
         )
-        self.assertEqual(code, 1)
-        self.assertEqual(launcher.calls, [])
-        self.assertIn("day cap", out)
+        self.assertEqual(code, 0)
+        self.assertEqual(len(launcher.calls), 1)
+        self.assertEqual(launcher.calls[0][3], "review")
+        self.assertNotIn("day cap", out)
         self.assertEqual(self.day_starts(), 1)
 
-    def test_a_reviewer_launch_spends_one_from_the_cap(self):
+    def test_a_reviewer_launch_spends_nothing_from_the_cap(self):
         store = stored(self.db, [("app", 7, "open")])
         self.addCleanup(store.close)
         claimed(store, "app", 7)
@@ -1297,12 +1344,12 @@ class ReviewFixDayCapTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(len(launcher.calls), 1)
         self.assertEqual(launcher.calls[0][3], "review")
-        self.assertEqual(self.day_starts(), 1)
+        self.assertEqual(self.day_starts(), 0)
 
-    def test_a_fresh_fix_is_skipped_at_the_cap_and_keeps_the_claim(self):
+    def test_a_fresh_fix_is_exempt_at_the_cap(self):
         store = stored(self.db, [("app", 7, "open")])
         self.addCleanup(store.close)
-        before = claimed(store, "app", 7)
+        claimed(store, "app", 7)
         fake = FakeTracker([reading(repo="app", number=7, updated_at=1900.0)])
         launcher = FakeLauncher()
         code, out, _ = self.run_capped(
@@ -1314,15 +1361,13 @@ class ReviewFixDayCapTest(unittest.TestCase):
             max_starts=1,
             agent_states={},
         )
-        self.assertEqual(code, 1)
-        self.assertEqual(launcher.calls, [])
-        self.assertIn("day cap", out)
-        after = store.claim_of("app", 7)
-        assert after is not None
-        self.assertEqual((after.agent, after.epoch), (before.agent, before.epoch))
+        self.assertEqual(code, 0)
+        self.assertEqual(len(launcher.calls), 1)
+        self.assertEqual(launcher.calls[0][3], "fix")
+        self.assertNotIn("day cap", out)
         self.assertEqual(self.day_starts(), 1)
 
-    def test_a_fresh_fix_launch_spends_one_from_the_cap(self):
+    def test_a_fresh_fix_launch_spends_nothing_from_the_cap(self):
         store = stored(self.db, [("app", 7, "open")])
         self.addCleanup(store.close)
         claimed(store, "app", 7)
@@ -1340,7 +1385,7 @@ class ReviewFixDayCapTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(len(launcher.calls), 1)
         self.assertEqual(launcher.calls[0][3], "fix")
-        self.assertEqual(self.day_starts(), 1)
+        self.assertEqual(self.day_starts(), 0)
 
     def test_a_resume_reusing_the_live_unit_stays_exempt_at_the_cap(self):
         store = stored(self.db, [("app", 7, "open")])

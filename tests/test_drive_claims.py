@@ -9,6 +9,7 @@ launch path. No `gh`, no systemd, no network, no real state dir.
 
 import hashlib
 import io
+import json
 import os
 import sqlite3
 import subprocess
@@ -32,13 +33,16 @@ class FakeLauncher:
 
     def __init__(self):
         self.calls = []
+        self.idle_sets = []
         self.errors = {}
+        self.notes = {}
 
-    def __call__(self, project, repo, number, kind, agent, title, *, now, author=None):
+    def __call__(self, project, repo, number, kind, agent, title, *, now, author=None, idle=()):
         self.calls.append((project, repo, number, kind, agent, title, author))
+        self.idle_sets.append(frozenset(idle))
         if (repo, number) in self.errors:
             raise self.errors[(repo, number)]
-        return f"{agent}-unit"
+        return (f"{agent}-unit", self.notes.get((repo, number), ""))
 
 
 def drive_pass(
@@ -104,6 +108,41 @@ def drive_pass(
     values.update(fields)
     values.setdefault("driven", fallback_driven)
     return drive.run_pass(**values)
+
+
+class IdleProjectsTest(unittest.TestCase):
+    """The pass's idle set: projects with no startable candidate.
+
+    The budget gate lends an idle project's unused share, so the pass
+    computes this after gating and hands it to every launch.
+    """
+
+    def gated(self, project, verdict="start", number=7):
+        return drive.Gated(
+            project=project,
+            repo="app",
+            number=number,
+            kind="start",
+            verdict=verdict,
+            reason=f"app#{number} test row",
+            code="",
+        )
+
+    def test_a_project_with_no_proceeding_row_is_idle(self):
+        rows = [self.gated("blue"), self.gated("green", verdict="skip")]
+        self.assertEqual(drive.idle_projects(rows, ["blue", "green"]), frozenset({"green"}))
+
+    def test_a_project_with_no_row_at_all_is_idle(self):
+        rows = [self.gated("blue")]
+        self.assertEqual(drive.idle_projects(rows, ["blue", "green"]), frozenset({"green"}))
+
+    def test_two_busy_projects_leave_nothing_idle(self):
+        rows = [self.gated("blue"), self.gated("green", number=8)]
+        self.assertEqual(drive.idle_projects(rows, ["blue", "green"]), frozenset())
+
+    def test_no_rows_and_no_projects_is_empty(self):
+        self.assertEqual(drive.idle_projects([], []), frozenset())
+        self.assertEqual(drive.idle_projects(None, None), frozenset())
 
 
 class MintTest(unittest.TestCase):
@@ -183,6 +222,74 @@ class ClaimLaunchTest(unittest.TestCase):
         self.assertIn("started", out)
         self.assertTrue(out.splitlines()[-1].startswith("pass:"))
         self.assertIn("started 1", out.splitlines()[-1])
+
+    def test_a_started_row_names_the_default_price_from_the_launcher_note(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        fake = FakeTracker([reading(repo="app", number=7, title="Title 7", updated_at=1900.0)])
+        launcher = FakeLauncher()
+        launcher.notes[("app", 7)] = (
+            "; role 'triage' has no price: default (500 cpu_m, 1024 MB, 50 pids) applied"
+        )
+        journal = os.path.join(self.tmp.name, "journal.jsonl")
+        code, out, err = self.run_claims(
+            store, [("blue", [("app", 7, "start")])], fake, launcher, journal_path=journal
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        self.assertIn("started", out)
+        self.assertIn("default (500 cpu_m, 1024 MB, 50 pids) applied", out)
+        with open(journal, encoding="utf-8") as handle:
+            entries = [json.loads(line) for line in handle if line.strip()]
+        starts = [entry for entry in entries if entry.get("event") == "start"]
+        self.assertEqual(len(starts), 1)
+        self.assertIn("default", starts[0].get("reason", ""))
+
+    def test_a_started_row_without_a_default_price_carries_no_note(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        fake = FakeTracker([reading(repo="app", number=7, title="Title 7", updated_at=1900.0)])
+        launcher = FakeLauncher()
+        code, out, err = self.run_claims(store, [("blue", [("app", 7, "start")])], fake, launcher)
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        self.assertIn("started", out)
+        self.assertNotIn("default", out)
+
+    def test_the_pass_hands_idle_projects_to_every_launch(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        fake = FakeTracker([reading(repo="app", number=7, title="Title 7", updated_at=1900.0)])
+        launcher = FakeLauncher()
+        code, out, err = self.run_claims(
+            store, [("blue", [("app", 7, "start")]), ("green", [])], fake, launcher
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        self.assertEqual(len(launcher.calls), 1)
+        # Green has no startable candidate, so the pass lends its share.
+        self.assertEqual(launcher.idle_sets, [frozenset({"green"})])
+
+    def test_two_busy_projects_hand_an_empty_idle_set(self):
+        store = stored(self.db, [("app", 7, "open"), ("app", 8, "open")])
+        self.addCleanup(store.close)
+        fake = FakeTracker(
+            [
+                reading(repo="app", number=7, title="Title 7", updated_at=1900.0),
+                reading(repo="app", number=8, title="Title 8", updated_at=1900.0),
+            ]
+        )
+        launcher = FakeLauncher()
+        code, out, err = self.run_claims(
+            store,
+            [("blue", [("app", 7, "start")]), ("green", [("app", 8, "start")])],
+            fake,
+            launcher,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        self.assertEqual(len(launcher.calls), 2)
+        self.assertEqual(launcher.idle_sets, [frozenset(), frozenset()])
 
     def test_a_fresh_research_row_launches_with_the_research_kind(self):
         store = stored(self.db, [("app", 7, "open")])
@@ -567,6 +674,19 @@ class ProductionLauncherTest(unittest.TestCase):
             launcher("blue", "app", 7, "resume", "drive-x", "Title", now=2000.0)
         self.assertIn("hold check", str(ctx.exception))
 
+    def test_a_resume_for_a_disagreeing_project_is_refused(self):
+        from korapy import launch
+
+        launcher = drive.production_launcher(
+            [],
+            store=object(),
+            hold_label="hold",
+            hold_disagreements={"blue": ["paused", "stopped"]},
+        )
+        with self.assertRaises(launch.LaunchError) as ctx:
+            launcher("blue", "app", 7, "resume", "drive-x", "Title", now=2000.0)
+        self.assertIn("conflicting", str(ctx.exception))
+
     def test_unknown_project_is_a_launch_error(self):
         from korapy import launch
 
@@ -669,10 +789,12 @@ class ProductionLauncherStartTest(unittest.TestCase):
         project = projects_mod.Project(name="blue", unit_prefix="blue-agent-", root=self.root)
         launcher = drive.production_launcher([project])
         agent = drive.mint_agent("acme/app", 7, host="host-1", now=2000.0)
-        unit = launcher("blue", "acme/app", 7, "start", agent, "Title 7", now=2000.0)
+        unit, note = launcher("blue", "acme/app", 7, "start", agent, "Title 7", now=2000.0)
         self.assertEqual(unit, "blue-agent-app-7")
-        self.assertEqual(len(self.started), 1)
-        self.assertIn(f"--unit={unit}", self.started[0])
+        self.assertEqual(note, "")
+        starts = [argv for argv in self.started if argv[:1] == ["systemd-run"]]
+        self.assertEqual(len(starts), 1)
+        self.assertIn(f"--unit={unit}", starts[0])
         entries = registry.load_all()
         self.assertEqual([entry["id"] for entry in entries], [unit])
         ticket = entries[0]["ticket"]
@@ -682,10 +804,12 @@ class ProductionLauncherStartTest(unittest.TestCase):
         project = projects_mod.Project(name="blue", unit_prefix="blue-agent-", root=self.root)
         launcher = drive.production_launcher([project])
         agent = drive.mint_agent("acme/app", 7, host="host-1", now=2000.0)
-        unit = launcher("blue", "acme/app", 7, "research", agent, "Title 7", now=2000.0)
+        unit, note = launcher("blue", "acme/app", 7, "research", agent, "Title 7", now=2000.0)
         self.assertEqual(unit, "blue-agent-app-7")
-        self.assertEqual(len(self.started), 1)
-        self.assertIn(f"--unit={unit}", self.started[0])
+        self.assertEqual(note, "")
+        starts = [argv for argv in self.started if argv[:1] == ["systemd-run"]]
+        self.assertEqual(len(starts), 1)
+        self.assertIn(f"--unit={unit}", starts[0])
         entries = registry.load_all()
         self.assertEqual([entry["id"] for entry in entries], [unit])
         self.assertEqual(entries[0]["role"], "research")
@@ -783,6 +907,83 @@ class OutageTest(unittest.TestCase):
         self.assertIn("stale", out.getvalue())
         row, _ = store.item("app", 7, now=2000.0)
         self.assertEqual(row.agent, "")
+
+    def test_failed_sync_refuses_a_stale_row_for_a_fix_round(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        store.claim("app", 7, "drive-deadbeef-7", "host-1", now=1990.0)
+        fake = FakeTracker([reading(repo="app", number=7, updated_at=1900.0)])
+        fake.changes_error = "connection refused"
+        fake.item_errors[("app", 7)] = "gone from the tracker"
+        launcher = FakeLauncher()
+        out, err = io.StringIO(), io.StringIO()
+        code = drive_pass(
+            store,
+            self.lock,
+            out,
+            err,
+            found=[("blue", [("app", 7, "fix")])],
+            policy_dir=self.policies,
+            fake_tracker=fake,
+            launcher=launcher,
+            stale_after=300.0,
+        )
+        self.assertEqual(code, 3)
+        self.assertEqual(launcher.calls, [])
+        self.assertIn("row stale, claim refused", out.getvalue())
+
+    def test_failed_sync_defers_a_reviewer_takeover_to_a_later_pass(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        store.claim("app", 7, "drive-a1b2c3d4-7", "host-1", now=1990.0)
+        fake = FakeTracker([reading(repo="app", number=7, updated_at=1900.0)])
+        fake.changes_error = "connection refused"
+        fake.item_errors[("app", 7)] = "gone from the tracker"
+        launcher = FakeLauncher()
+        out, err = io.StringIO(), io.StringIO()
+        code = drive_pass(
+            store,
+            self.lock,
+            out,
+            err,
+            found=[("blue", [("app", 7, "review")])],
+            policy_dir=self.policies,
+            fake_tracker=fake,
+            launcher=launcher,
+            agent_states={"blue-agent-app-7": (registry.FINISHED, 1995.0)},
+            agent_tickets={"blue-agent-app-7": ("app", 7)},
+            finished_for={("app", 7): ("blue-agent-app-7", "worker", "ok")},
+            stale_after=300.0,
+        )
+        self.assertEqual(code, 3)
+        self.assertEqual(launcher.calls, [])
+        self.assertIn("review waits for release", out.getvalue())
+        self.assertIn("finished holder capture refused app: sync failed", err.getvalue())
+
+    def test_healthy_sync_keeps_the_freshness_bound_for_a_fix_round(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        store.claim("app", 7, "drive-deadbeef-7", "host-1", now=1990.0)
+        store.set_cursor("app", sync.CURSOR_NAME, tracker.format_cursor(1950.0))
+        fake = FakeTracker([reading(repo="app", number=7, updated_at=1900.0)])
+        fake.item_errors[("app", 7)] = "gone from the tracker"
+        launcher = FakeLauncher()
+        out, err = io.StringIO(), io.StringIO()
+        code = drive_pass(
+            store,
+            self.lock,
+            out,
+            err,
+            found=[("blue", [("app", 7, "fix")])],
+            policy_dir=self.policies,
+            fake_tracker=fake,
+            launcher=launcher,
+            stale_after=300.0,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(launcher.calls, [])
+        self.assertIn("tracker unreachable", out.getvalue())
+        self.assertIn("stale", out.getvalue())
 
     def test_rejected_freshness_reread_says_rejected_not_unreachable(self):
         store = stored(self.db, [("app", 7, "open")])

@@ -53,7 +53,7 @@ def in_pass_gh_run(args, *, run=None, pacer=None, now=None, sleep=None, stop=Non
     )
 
 
-def in_pass_forge(resolved=None, carried=None):
+def in_pass_forge(resolved=None, carried=None, branch_cache=None):
     """The pass's own forge: merges through `in_pass_gh_run`.
 
     The one forge the dispatch pass merges with, so a rate-limited
@@ -63,6 +63,9 @@ def in_pass_forge(resolved=None, carried=None):
     never costs the pass a second settings load. `carried` is the
     pass's shared transport; with one, the forge shares the entries'
     token subprocess and keep-alive set instead of building its own.
+    `branch_cache` is the pass's within-pass default-branch-name
+    cache: the pass builds one dict and hands it over, so repeated
+    gate reads for one repository cost one repo-object call.
     """
     from korapy.github import transport as ghtransport
 
@@ -72,8 +75,9 @@ def in_pass_forge(resolved=None, carried=None):
         return ghforge.GithubForge(
             lambda args: in_pass_gh_run(args, run=carried),
             graphql_run=carried,
+            branch_cache=branch_cache,
         )
-    return ghforge.GithubForge(in_pass_gh_run)
+    return ghforge.GithubForge(in_pass_gh_run, branch_cache=branch_cache)
 
 
 class HubMode:
@@ -495,7 +499,8 @@ def cmd_drive(args: argparse.Namespace) -> int:
                 review_reader=inputs["review_reader"],
                 driven=inputs["driven"],
                 as_json=getattr(args, "json", False),
-                forge=in_pass_forge(resolved=host_settings),
+                forge=in_pass_forge(resolved=host_settings, branch_cache={}),
+                held_worktrees=inputs["held_worktrees"],
             )
         try:
             registered = projects.load_all()
@@ -515,6 +520,10 @@ def cmd_drive(args: argparse.Namespace) -> int:
                 return drive.USAGE
             resolved[project.root] = entries
         operators, problem = drive.production_operators(registered, syncli._git, resolved=resolved)
+        if problem is not None:
+            print(f"korapy drive: {problem}", file=sys.stderr)
+            return drive.USAGE
+        problem = drive.shared_hold_label_problem(registered, syncli._git, resolved=resolved)
         if problem is not None:
             print(f"korapy drive: {problem}", file=sys.stderr)
             return drive.USAGE
@@ -584,7 +593,18 @@ def cmd_drive(args: argparse.Namespace) -> int:
             quota_pool,
             override=quota_refresh_override,
         )
-        forge = in_pass_forge(resolved=host_settings, carried=pass_transport)
+        forge = in_pass_forge(resolved=host_settings, carried=pass_transport, branch_cache={})
+        hold_labels, hold_disagreements = drive.hold_labels_for(registered)
+        # Board-backed item reads target issues. PR labels always live on the repository.
+        # The pull runner spends the pass's REST budget like every
+        # entry runner, so linked-pull reads count toward
+        # `drive.rest_max_calls` and stop early once it is spent.
+        pull_tracker = trackers.production_tracker(
+            run=rest_budget.wrap(lambda args: in_pass_gh_run(args, run=pass_transport))
+        )
+
+        def pull_labels(repo, number):
+            return list(pull_tracker.item(repo, number).labels)
 
         def record_research_event(project, repo, number, findings_body):
             from korapy import coordevents
@@ -611,10 +631,17 @@ def cmd_drive(args: argparse.Namespace) -> int:
             out=sys.stdout,
             err=sys.stderr,
             hold_label=hold_label,
+            read_labels=drive.store_labels(store, moment, pull_labels=pull_labels),
             projects_fn=lambda: registered,
             tracker_factory=tracker_factory,
             operators=operators,
-            launcher=drive.production_launcher(registered, store=store, hold_label=hold_label),
+            launcher=drive.production_launcher(
+                registered,
+                store=store,
+                hold_label=hold_label,
+                hold_labels=hold_labels,
+                hold_disagreements=hold_disagreements,
+            ),
             agent_states=stuck_states,
             stale_s=stuck_stale,
             stop_unit=drive.production_stopper(registered, mapping=repo_map),
@@ -640,7 +667,12 @@ def cmd_drive(args: argparse.Namespace) -> int:
             merge_run=lambda candidate: merge_candidate_run(candidate, forge),
             forge=forge,
             reprompt_resume=drive.production_reprompt_resume(
-                registered, store=store, hold_label=hold_label, now=moment
+                registered,
+                store=store,
+                hold_label=hold_label,
+                now=moment,
+                hold_labels=hold_labels,
+                hold_disagreements=hold_disagreements,
             ),
             comments_for=drive.research_comments_for(tracker_factory),
             record_event=record_research_event,

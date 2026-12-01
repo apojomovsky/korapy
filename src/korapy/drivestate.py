@@ -23,7 +23,10 @@ settings.register(
     "drive.max_starts_per_day",
     int,
     50,
-    "real starts one dispatch pass may launch per calendar day (plans never count)",
+    "fresh starts one dispatch pass may launch per calendar day "
+    "(0 means no cap; only start and research launches count, never a "
+    "resume, fix, review or restart; plans never count; the quota gate "
+    "and the host budget are the real brakes)",
 )
 
 #: The lock file inside the state dir.
@@ -188,6 +191,59 @@ def pause_reason(path, freeze_path=None):
     return None
 
 
+def resolve_max_starts(raw):
+    """The effective daily start cap: an int, or None when disabled. Pure.
+
+    The one resolver for every reader (the dispatch pass, the drive
+    status, the doctor): 0 disables the cap, a positive integer caps
+    fresh starts per UTC calendar day, and anything else (including a
+    negative value) raises ValueError, which the pass reports as a
+    usage error (exit 4).
+    """
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise ValueError(f"drive.max_starts_per_day must be an integer, not {raw!r}")
+    if raw < 0:
+        raise ValueError("drive.max_starts_per_day must not be negative")
+    return None if raw == 0 else raw
+
+
+def day_cap_attention(*, used, cap, held=0):
+    """The shared cap-blocked wording for the pass and the doctor. Pure.
+
+    None while the cap is off (`cap` None), while starts remain, or
+    while the cap holds nothing (`held` 0): the row names a block only
+    while it holds otherwise-startable candidates, so reaching the cap
+    exactly at pass end with only exempt kinds left reads as at-cap,
+    never blocking. Otherwise a `{"detail", "fix"}` pair naming the
+    setting, the count and the UTC-midnight reset, so the pass summary
+    line and the doctor `drive-cap` row never disagree. `held` is how
+    many otherwise-startable candidates the cap held (0 when read
+    between passes). Anything wrong-typed reads as not blocking, never
+    a row.
+    """
+    if cap is None:
+        return None
+    if isinstance(cap, bool) or not isinstance(cap, int) or cap <= 0:
+        return None
+    if isinstance(used, bool) or not isinstance(used, int) or used < 0:
+        return None
+    if isinstance(held, bool) or not isinstance(held, int) or held < 0:
+        return None
+    if used < cap:
+        return None
+    if held == 0:
+        return None
+    noun = "candidate" if held == 1 else "candidates"
+    return {
+        "detail": (
+            f"daily start cap reached ({used}/{cap} starts today, "
+            f"drive.max_starts_per_day={cap}): {held} {noun} held, "
+            "resets at UTC midnight"
+        ),
+        "fix": ("wait for the UTC-day rollover, or set drive.max_starts_per_day = 0 for no cap"),
+    }
+
+
 def read_day_count(path, today):
     """Starts already launched on `today`: 0 when absent or a prior date."""
     try:
@@ -236,6 +292,21 @@ def check_lock(path):
     return False
 
 
+def orphan_release_count(events) -> int:
+    """The orphan releases in these drive journal events. Pure.
+
+    The snapshot `released` count, matching the pass's own `released`
+    counter (the claiming pass counts orphan recovery only): release
+    events carry their cause (`orphan`, `reviewed`, `takeover`,
+    `stuck`, `research`), and only `orphan` counts. Anything else (a
+    start, skip, restart, give-up, or a release of another cause, or an
+    untagged release of unknown kind) counts nothing.
+    """
+    return sum(
+        1 for item in events if item.get("event") == "release" and item.get("cause") == "orphan"
+    )
+
+
 def drive_status(
     *, now, max_starts, journal_path, pause_path, freeze_path=None, day_path, lock_path
 ):
@@ -246,6 +317,9 @@ def drive_status(
     counter reads as zero starts; a corrupt one raises too. A corrupt
     freeze file never raises here: the section reports it as an
     unreadable freeze holding the pause, so the dashboard names it.
+    `max_starts` is the raw setting, resolved through
+    `resolve_max_starts`: 0 reports no cap (`max_starts_per_day` and
+    `starts_remaining` None), a negative one raises ValueError.
     """
     try:
         with open(journal_path, encoding="utf-8") as handle:
@@ -301,6 +375,7 @@ def drive_status(
             )
     today = _day_string(now)
     used = read_day_count(day_path, today)
+    effective = resolve_max_starts(max_starts)
     frozen = False
     freeze_until: list = []
     freeze_error = None
@@ -333,12 +408,12 @@ def drive_status(
         "freeze_file": freeze.FREEZE_NAME,
         "freeze_error": freeze_error,
         "starts_today": used,
-        "starts_remaining": max(0, max_starts - used),
-        "max_starts_per_day": max_starts,
+        "starts_remaining": None if effective is None else max(0, effective - used),
+        "max_starts_per_day": effective,
         "started": sum(1 for item in tail if item["event"] == "start"),
         "skipped_by_reason": skipped,
         "waits": waits,
-        "released": sum(1 for item in tail if item["event"] == "release"),
+        "released": orphan_release_count(tail),
         "gave_up": sum(1 for item in tail if item["event"] == "give_up"),
     }
 

@@ -105,12 +105,29 @@ with no contention stays ok). Once the table is set, every launch is charged by 
 the kernel enforces the limits through nested slices (`korapy.slice`,
 then `korapy-<project>.slice`) with the agent unit under them. The
 host table needs all three dimensions; a missing dimension in a role
-table reads as zero, and a role with no charge table is refused at
-launch. A weight of zero keeps only the floors; floors summing above
+table reads as zero. A role with no charge table runs at a built-in
+default (worker 1000 cpu_m, 2048 MB, 100 pids; reviewer, research and
+triage 500 cpu_m, 1024 MB, 50 pids) so the launch still starts, and
+the verdict reason and `korapy doctor` both name the default: price
+the role for real from the measured usage below. A weight of zero
+keeps only the floors; floors summing above
 the host budget, a missing required cgroup controller, and a corrupt
 host ledger are all configuration errors. Changed limits reconcile on
 the next launch of that project. Clearing the budget applies nothing:
 stale limits stay until the operator stops the slice by hand.
+
+A project's share is a guarantee, not a ceiling. When the other
+registered projects have no startable candidate in the pass, the
+project may use their unused share, up to its own ceiling and the
+host budget; the floors stay protected because a borrowed slot is
+never taken from a project with a startable candidate. No hand tuning
+is needed to fill the fleet: the pass lends idle share on its own
+while each project's weight still splits the remainder the same way.
+
+`korapy doctor` carries a `resources-usage` row showing each role's
+configured price against the observed average and peak per agent unit
+over the last day, read from the units' accounting with no new
+daemon, so prices are set from data.
 `[resources.pressure]` sets the saturation line for load korapy does
 not control: past it, new launches refuse with exit 75 even with
 shares free, while running agents are never paused or killed. An
@@ -160,6 +177,21 @@ v5-to-v6 schema migration writes a backup beside the store first.
 `korapy doctor` names the transport in use in its `github-transport`
 row.
 
+## Default-branch gate
+
+Each dispatch pass reads every driven repository's default-branch
+status once (the branch name, the combined commit status and the
+check runs, cached within the pass) and pauses fresh starts and
+auto-merge for a repository while its default branch is red. An
+unreadable status fails closed for fresh starts and merges and open
+for resumes. A repository with no signal at all (no posted statuses
+and no check runs on the head) reads as unknown: unknown never
+pauses, so a repository without CI never freezes the fleet, and the
+pass reports it as `no signal on the default branch` in `drive
+--plan` while `korapy doctor` carries it in its `drive-branches` row
+until CI posts a signal. There is no setting for this gate: red
+always pauses, unknown never does.
+
 ## Settings
 
 One row per registered setting: the key, its built-in default, and
@@ -177,6 +209,7 @@ what it means. Do not edit this table by hand.
 | `board.add_per_pass` | `20` | missing board issues added per repo per pass (default: 20; 0 or less adopts nothing) |
 | `board.drift_max_age_s` | `600` | seconds a card may stay out of step with its issue before the doctor fails the repo |
 | `board.hold_label` | `'hold'` | label that holds a ticket for a human |
+| `board.hold_max_age_s` | `1209600` | seconds a held ticket may sit unchanged before the attention rows name it |
 | `board.item_max_age_s` | `300` | seconds before a freshness-gated read re-reads a board row live |
 | `board.poll_pages` | `5` | board poll page cap per pass (default: small) |
 | `board.ready` | `''` | issue label dispatch requires when non-empty (empty means every issue is eligible) |
@@ -196,7 +229,7 @@ what it means. Do not edit this table by hand.
 | `drive.area_hold_until_merged` | `True` | area lock holds through the merge window: an open linked pull on another ticket keeps overlapping areas locked |
 | `drive.area_prefix` | `''` | label prefix naming ticket areas for the area lock (empty means off; for example "area:") |
 | `drive.fix_round_threshold` | `'normal'` | lowest review finding severity that still opens a fix round (high, normal or low): an approving review below it is merge-ready |
-| `drive.max_starts_per_day` | `50` | real starts one dispatch pass may launch per calendar day (plans never count) |
+| `drive.max_starts_per_day` | `50` | fresh starts one dispatch pass may launch per calendar day (0 means no cap; only start and research launches count, never a resume, fix, review or restart; plans never count; the quota gate and the host budget are the real brakes) |
 | `drive.period` | `'5min'` | systemd timespan the installed timer waits after one pass ends before it starts the next |
 | `drive.pulls_max_calls` | `20` | max GitHub calls one pass spends listing open pulls plus recently updated closed pulls (tickets past the cap fail closed) |
 | `drive.rest_max_calls` | `300` | max REST calls one pass spends through its trackers (loop reads and writes; agent and forge-action calls draw the reserved share instead; the rest carries to the next pass) |

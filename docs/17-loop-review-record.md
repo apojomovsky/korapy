@@ -84,20 +84,24 @@ Prompt (`prompts.py`, `prompts/reviewer.md`): the record
 command becomes checklist item one, with the same exact
 command template, before the findings and summary steps. One
 template, one place: the resume message in `drive.py` reuses
-the PROPOSED new `prompts.review_record_command` builder's
-string, never a second copy (`prompts.py` today exposes only
-`render()`, so the builder is new code under the PROPOSED
-convention; AGENTS.md "One fact, one place", and a test pins
-the two identical). The same builder also serves the fix hint in
-`takeoff.py` `_check_review`, whose hand-written
-`--verdict <approve|block>` has drifted from `VERDICTS`
-(`reviewrecord.py`) and `prompts/reviewer.md`; the agreement
-test pins all three spellings, so the hint cannot drift
-again.
+`prompts.review_record_command(repo, number, commit, author)`'s
+string, never a second copy (AGENTS.md "One fact, one place",
+and a test pins the two identical). The builder renders the
+verdict alternation from `reviewrecord.VERDICTS`, so the
+spelling cannot drift again, and it takes no reviewer id: no
+caller knows one at render time. The prompt template carries
+the builder's output with placeholders, the resume message
+carries it with pinned values, and the fix hint in
+`takeoff.py` `_check_review` carries it with
+` --reviewer <reviewer-id>` appended for the coordinator
+shell. Three separate pins keep them honest: template
+against the builder, message against the builder, and hint
+against the builder plus the suffix.
 
-Loop (`drive.py`): PROPOSED pure helper
-`needs_reprompt(finished, reviews, reprompted)` beside
-`_review_missing`, sharing its inputs plus the reprompt mark;
+Loop (`drive.py`): pure helper
+`needs_reprompt(holder, newest, reviews, key, reprompted)`
+beside `_review_missing`, sharing its per-ticket inputs plus
+the reprompt mark set;
 PROPOSED planning step that turns a `review-missing` skip
 with no mark into one resume request carrying the exact
 command (commit pinned to the ticket branch tip read fresh
@@ -114,8 +118,13 @@ the loop launches from), and passes it as a full SHA so
 `reviewcli._commit` takes it verbatim. All three tip reads,
 the plan-time pin, the pre-resume revalidation and the
 post-resume revalidation, go through that same helper;
-`drive.py` reads no remote tip today, so the resume path
-adds no second resolver for the tip fact. When the tip
+within `drive.py` the resume path adds no second resolver
+for the remote-tip fact (`drive.py` read no remote tip
+before this change). `takeoff._check_review` still resolves
+the local HEAD through its own `takeoff._git`
+(`takeoff.py`), not `mergeup.resolve_commit`: pre-existing,
+out of scope here (filed separately as a follow-up cleanup
+issue). When the tip
 cannot be read, or the tip moved between the pin and the
 pre-resume revalidation, no resume is spent, the skip
 stands, and the ticket waits for a fresh review of the new
@@ -142,33 +151,26 @@ id in it, or a parsed id that still names the finished
 reviewer itself would record a self-review, which
 `write_record` refuses.
 
-Mark: PROPOSED one empty marker file per reprompted reviewer
-session inside that session's own leaf,
-`os.path.join(paths.role_session_dir(repo, number,
-"reviewer", gen), ".reprompted")` with `gen` from
-`units.parse_unit(projects.unit_prefix(root, resolved),
-<finished unit name>)`, the one resolver for the unit-name
-fact (`units._gen_of` is prefix-free and would parse another
-fleet's unit, so it is not used). A unit name that does not
-parse (the capture drive-id flavor, which `parse_unit`
-refuses) is an explicit no-resume branch with the skip
-standing, so no caller ever defaults to `gen=0` and marks
-the wrong leaf. A file directly under the
-ticket root is refused: `prompts._legacy_session` reads any
-direct child file as a legacy generation-0 session, so every
-reprompted ticket would gain a phantom
-`Session(ticket-root, worker-default, 0)` from
-`ticket_sessions`, and `launch._leaves` would union that
-phantom worker leaf into stop and close-previous. Inside the
-leaf the mark changes neither half of `ticket_sessions`:
+Mark: one empty `.reprompted` file in the newest reviewer
+session leaf resolved by `prompts.newest_session`. The pass
+uses the finished reviewer unit from the registry, including
+when it released a drive claim in the same pass. It verifies
+that `units.log` in the leaf recorded that unit. If the leaf
+is absent or does not match, the skip stands. A bare ticket
+root never receives a marker, since a direct child file could
+create a phantom legacy worker session. A recognized legacy
+reviewer session may use the ticket root as its leaf when it
+records the finished unit. Inside a role leaf the mark changes
+neither half of `ticket_sessions`:
 `_legacy_session` lists only the ticket root's direct
 children, and `_role_leaves` still sees the same
 `<role>-<gen>` dir with its prompt; `latest_record` scans
 only `reviews/`, so it never sees the mark. The mark leaves
 with the leaf under the existing session gc proofs, and a
-resume preserves it (nothing on the resume path deletes the
-leaf; config is rewritten only on a flagged resume, and the
-mark file itself is never touched), so the post-resume pass
+resume preserves it (a flagless resume only adds the
+message file, so the mark survives; config is rewritten only
+on a flagged resume, and the mark file itself is never
+touched), so the post-resume pass
 still reads "already reprompted" and never spends a second
 resume. The mark is
 written before the resume is requested; a crash between mark
@@ -215,14 +217,17 @@ resume all stay behind the current seams.
 
 ## 6. Test plan (fakes at the existing seams)
 
-Pure core first: `needs_reprompt` over plain data (finished
-entry, review map, mark set) covering reviewer-ok with no
-record and no mark (true), mark present (false), non-`ok`
+Pure core first: `needs_reprompt(holder, newest, reviews,
+key, reprompted)` over plain data covering reviewer-ok with
+no record and no mark (true), mark present (false), non-`ok`
 outcome (false, never a protocol failure), record present
-(false), worker role (false). Agreement test: the resume
-message's command string, the prompt template's, and the
-`_check_review` fix hint all equal the one builder's output
-for `VERDICTS`, so the three cannot drift.
+(false), worker role (false). Agreement tests: the prompt
+template carries the builder's output rendered with
+placeholders, the resume message carries it rendered with
+pinned values, and the `_check_review` fix hint carries it
+with ` --reviewer <reviewer-id>` appended; the builder's
+verdict alternation follows `reviewrecord.VERDICTS`, so no
+spelling can drift.
 
 Drive plan tests with a fake `launch.resume` at the existing
 seam: missing-record pass requests exactly one resume with
@@ -233,8 +238,10 @@ resume success plus a record written by the fake reviewer
 clears the skip; resume refusal keeps the skip and the log
 line; an unwritable mark keeps the skip with no resume and
 no failed pass; a tip that moves after the resume just
-proceeds with the mark spent and a fresh-review line. A
-fake `run` behind `push.remote_head`
+proceeds with the mark spent and a fresh-review line, under
+a fake `run` behind `push.remote_head` that answers the
+pinned tip (A) through the resume and a new tip (B) after
+it. A fake `run` behind `push.remote_head`
 where the remote tip (B) differs from the plan-time pin (A),
 or cannot be read at all, requests no resume and keeps the
 skip. A production-shaped case proves the resume fires: the
@@ -251,7 +258,7 @@ first-wins (`write_record`: a retry with the same reviewer
 and verdict is a no-op, anything else is refused), so the
 gate reads the winner and never a duplicate. Mark placement
 tests use a fake sessions root: with `.reprompted` inside
-the reviewer leaf, the legacy-session check stays false and
+the reviewer leaf, `prompts._legacy_session` stays false and
 `prompts.ticket_sessions` returns the same leaves as without
 the mark. Runtime side: fake `resume_handle` per
 runtime, reviewer stays read-only after resume (existing
@@ -264,7 +271,9 @@ honest.
 One to implement this design (prompt reorder, mark,
 `needs_reprompt`, plan wiring, tests); one for the sandbox
 `ruff` spawn failure seen in the same run, against the
-runtime, not the loop.
+runtime, not the loop; one to route the takeoff review HEAD
+check through `mergeup.resolve_commit` or record why not
+(filed separately as a follow-up cleanup issue).
 
 ## 8. Provenance: only a drive-started reviewer session counts
 

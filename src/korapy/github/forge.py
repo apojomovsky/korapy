@@ -748,8 +748,8 @@ class GithubForge:
                 return index
             page += 1
 
-    def default_branch_green(self, repo: str) -> bool:
-        """Whether ``repo``'s default branch head is green.
+    def default_branch_green(self, repo: str) -> bool | None:
+        """Whether ``repo``'s default branch head is green, else unknown.
 
         Resolves the default branch through the repo object (a name
         this forge already resolved costs no second read), then reads
@@ -759,12 +759,13 @@ class GithubForge:
         ``pending`` or ``expected`` answer with no posted statuses
         carries no status signal (the status endpoint never reflects
         check runs), so the check runs decide instead. ``success``
-        needs green check runs too: both signals must agree the head
-        is green, so either one failing closed keeps the gate shut. A
-        branch with no checks at all reads as green (nothing is
-        failing it). The check-runs listing pages to a short page, so
-        a head with more runs than one page holds never reads green
-        off a truncated prefix. A missing branch, an empty answer, an
+        needs green check runs too: either signal failing closed keeps
+        the gate shut. A head with no signal at all (a status with no
+        posted statuses, and no check runs) reads as unknown (None):
+        neither green nor red, so the gate stays open while reporting
+        it. The check-runs listing pages to a short page, so a head
+        with more runs than one page holds never reads green off a
+        truncated prefix. A missing branch, an empty answer, an
         unknown state or an unusable page is ``ForgeError``, never a
         guess.
         """
@@ -788,18 +789,24 @@ class GithubForge:
             raise _shape(f"branch status for {repo} is not an object")
         if _status_red(payload, repo):
             return False
-        return self._branch_runs_green(repo, ref)
+        runs_green = self._branch_runs_green(repo, ref)
+        if runs_green is not None:
+            return runs_green
+        if payload.get("state") == "success":
+            return True
+        return None
 
     def _branch_runs_green(self, repo, ref):
         """Whether every check run on the default-branch head reads green.
 
         Pages the check-runs listing to a short page and refuses on
         the first page that is not all green, so a truncated listing
-        never passes. An empty listing reads as green, like
-        ``_check_runs_green``. A malformed page is ``ForgeError``,
-        never a guess.
+        never passes. No runs at all reads as unknown (None), which
+        only the status verdict can still turn green; a malformed
+        page is ``ForgeError``, never a guess.
         """
         page = 1
+        seen = 0
         while True:
             try:
                 payload = json.loads(
@@ -813,9 +820,28 @@ class GithubForge:
                 raise forge.ForgeError(f"unusable branch check runs for {repo}: {err}") from err
             if not _check_runs_green(payload, repo):
                 return False
+            seen += len(payload["check_runs"])
             if len(payload["check_runs"]) < PER_PAGE:
-                return True
+                return True if seen else None
             page += 1
+
+    def linked_issues(self, body: str) -> list[int]:
+        """Ticket numbers a PR body links: closes first, then refs. Pure.
+
+        The single reader every gate uses: the close-keyword and
+        `Refs` syntax stays in ``korapy.github.gh``, this method only
+        carries it onto the forge interface.
+        """
+        return gh.body_linked_issue_numbers(body or "")
+
+    def has_review_section(self, body: str) -> bool:
+        """Whether a PR body carries a non-empty review-gate record. Pure.
+
+        The single reader every gate uses: the review-section syntax
+        stays in ``korapy.github.gh``, this method only carries it
+        onto the forge interface.
+        """
+        return gh.has_review_record(body or "")
 
 
 def repo_from_remote_url(url):

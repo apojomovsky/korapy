@@ -1814,12 +1814,28 @@ a.tcard:hover { border-color: var(--border-strong); color: var(--text); text-dec
 
   .verdict__sentence { font-size: var(--fs-lg); line-height: var(--lh-lg); }
 
+  /* Verdict pills and card actions are bare links: give them the
+     full tap height on phones, with centered content. */
+  .verdict__chips a {
+    display: inline-flex;
+    align-items: center;
+    min-height: var(--tap);
+  }
+
   .card__head { padding: var(--sp-4) var(--sp-4) 0; }
+  .card__action {
+    display: inline-flex;
+    align-items: center;
+    min-height: var(--tap);
+  }
   .card__sub { padding: var(--sp-1) var(--sp-4) 0; }
   .card__foot { padding: var(--sp-3) var(--sp-4); }
 
   .btn { height: var(--tap); padding: 0 var(--sp-4); font-size: var(--fs-md); }
   .btn--sm { height: 2.25rem; }
+
+  /* The theme toggle stays in the top bar on phones: full tap targets. */
+  .seg button { min-width: var(--tap); height: var(--tap); }
 
   .needs { padding: var(--sp-3); }
   .need {

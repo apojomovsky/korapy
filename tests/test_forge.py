@@ -12,6 +12,7 @@ from unittest import mock
 
 from korapy import forge, paths
 from korapy.github import forge as ghforge
+from korapy.github import gh
 
 BASE_SHA = "a" * 40
 HEAD_SHA = "b" * 40
@@ -138,6 +139,18 @@ class FakeForge:
             raise forge.ForgeError(f"no such PR: {repo}#{number}")
         return self.files.get((repo, number), ())
 
+    def linked_issues(self, body):
+        """Ticket numbers a body links, through the shared syntax.
+
+        The fake reads the same ``gh`` helpers as the adapter, so
+        gate tests prove the gates, never a second parsing.
+        """
+        return gh.body_linked_issue_numbers(body or "")
+
+    def has_review_section(self, body):
+        """Whether a body carries a review record, through the shared syntax."""
+        return gh.has_review_record(body or "")
+
     def merge(self, repo, number, *, head_sha, method):
         """Merge a canned PR, refusing like the adapter does.
 
@@ -179,18 +192,24 @@ class FakeForge:
     def default_branch_green(self, repo):
         """The canned default-branch state, counting every read.
 
-        Staged through ``branch_green={repo: bool}``; a missing repo
-        or ``fail={"default_branch_green"}`` raises ``ForgeError`` so
-        callers fail closed, like the adapter on an unreadable read.
+        Staged through ``branch_green={repo: bool | None}``; None
+        stages no signal at all (unknown, like the adapter when the
+        status carries nothing and no check runs exist). A missing
+        repo or ``fail={"default_branch_green"}`` raises
+        ``ForgeError`` so callers fail closed, like the adapter on an
+        unreadable read.
         """
         self.branch_requested.append(repo)
         self._fail("default_branch_green")
         if not ghforge.is_repo_name(repo):
             raise forge.ForgeError(f"unusable forge repo {repo!r}")
         try:
-            return bool(self.branch_green[repo])
+            staged = self.branch_green[repo]
         except KeyError:
             raise forge.ForgeError(f"no branch status for {repo}") from None
+        if staged is None:
+            return None
+        return bool(staged)
 
     def _fail(self, name):
         if name in self.fail:

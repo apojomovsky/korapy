@@ -35,8 +35,9 @@ touched by a read (section 6).
 ## 1. What the API serves, and what it does not
 
 The single source of truth is the `korapy snapshot --json` document
-(schema version 7 today): `schema_version`, `fleet_header` (host, now,
-`tz_offset_s` and `now_iso` carrying the machine's local offset,
+(schema version 9 today): `schema_version`, `fleet_header` (host, now,
+`tz_offset_s` and `now_iso` carrying the machine's local offset, `stale_s`
+carrying the registry's quiet bound in seconds,
 live/stale/finished counts), `agents` rows (id, project, repo, number,
 runtime, role, profile, model, title, state, the panel facts `derived`,
 `idle_s` and `doing`, started_at, last_seen, note: `title` is the
@@ -57,7 +58,12 @@ coordinator-handled count from the event queue, `unknown` when the
 queue has no reading, plus `doctor_failing`: the failing rows of the
 last recorded `korapy doctor` run with their fix text, through the
 one record reader in `doctorrecord`; `unknown` when no run has been
-recorded, so the poll never runs a check or a GitHub call) and `plan` (the next starts with their named
+recorded, so the poll never runs a check or a GitHub call, plus
+`held_attention`: one row per open held ticket carrying priority
+`high` or above (the board rank wins over the label when set) and per
+held ticket idle past `board.hold_max_age_s`, from the store's labels
+with no GitHub calls (`unknown` when the holds inputs
+have no reading, empty when nothing qualifies)) and `plan` (the next starts with their named
 waits, identical waits collapsed with a count and the ticket list,
 and the next-pass countdown, `unknown` when the drive journal has no
 reading), `github` (the GitHub request budget: `buckets` with one
@@ -74,7 +80,14 @@ record, and the claim-held area locks: open-pull holders need a tracker
 read, so the pass-time lock stays wider than this list), and
 `needs_you` (one item per thing only the human can resolve, across
 every registered project, plus the `verdict` with the counts and the
-one plain sentence: see below).
+one plain sentence: see below), `projects` (per-project tracker
+`mode` for the Tickets swim lanes), and `limits` (the Limits view's
+`verdict` chips plus one `so_what` sentence per metered card:
+provider allowance, GitHub budget, slots and host, disk; derived from
+the snapshot's own sections by `korapy.limits`, with the effective
+`quota.low_pct` carried as the allowance tick. An unreadable source
+reads as no sentence and no chip, never an error, while each card
+renders its own data-problem note).
 `GET /v1/snapshot` returns that
 document unchanged, built by the same `snapshot.build` with the same
 injected views, so the CLI and the API can never disagree.
