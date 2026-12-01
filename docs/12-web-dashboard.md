@@ -1,7 +1,6 @@
 # 12: the web dashboard (browser UI over `korapy serve` and the hub)
 
-Status: design, awaiting maintainer approval. No code ships with this
-doc. It designs a read-only browser UI served by the two processes
+Status: partly built (host-mode views ship as `webui.py` and `web/`; the rollout tickets in section 10 track the rest). It designs a read-only browser UI served by the two processes
 that already serve JSON: `korapy serve` for one host
 (`05-dashboard-api.md`, built as `src/korapy/serve.py`) and
 `korapy hub serve` for the merged multi-host view

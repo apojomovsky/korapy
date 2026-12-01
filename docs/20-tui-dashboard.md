@@ -1,7 +1,6 @@
 # 20: a ratatui TUI dashboard as a sub-project
 
-Status: design, awaiting maintainer approval. No code ships with
-this doc. It designs a Rust ratatui terminal dashboard that lives
+Status: design, awaiting maintainer approval (no product code ships with this doc). It designs a Rust ratatui terminal dashboard that lives
 in this repository as a sub-project (`tui/`, its own `Cargo.toml`)
 and runs alongside the web dashboard (`12-web-dashboard.md`) as
 another read-only client of the dashboard API

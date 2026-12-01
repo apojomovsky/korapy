@@ -17,9 +17,14 @@ import os
 
 
 def clean_env(env=None):
-    """A copy of `env` (default: os.environ) without GIT_* entries."""
+    """A copy of `env` (default: os.environ) without repo GIT_* entries.
+
+    `GIT_CONFIG_NOSYSTEM` survives: it selects which config files git
+    reads, not which repo git resolves against, so dropping it would
+    silently re-enable the system config the caller chose to ignore.
+    """
     src = os.environ if env is None else env
-    return {k: v for k, v in src.items() if not k.startswith("GIT_")}
+    return {k: v for k, v in src.items() if not k.startswith("GIT_") or k == "GIT_CONFIG_NOSYSTEM"}
 
 
 def worktree_main_checkout(here):

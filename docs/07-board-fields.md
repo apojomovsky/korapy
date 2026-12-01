@@ -1,6 +1,6 @@
 # 07: the board-field tracker variant
 
-Status: approved 2026-10-30. Implemented by the tickets in section 8.
+Status: partly built (board-mode doctor rows ship as `boarddoctor.py`; the tracker-variant tickets in section 8 remain).
 
 Some projects coordinate through hosted project board fields (a Projects v2
 single-select, number and text fields, and item relationships such as

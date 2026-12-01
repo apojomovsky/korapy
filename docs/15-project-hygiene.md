@@ -1,8 +1,6 @@
 # 15: project-declared hygiene rules for gc and disk
 
-Status: approved option 1 (`[hygiene.<name>]` tables). Ticket 1
-(config and validation: `hygiene.rules` plus the resolver guard)
-has merged. This doc decides how a project declares its own host
+Status: partly built (approved option 1: ticket 1, config and validation, ships; the remaining work follows the tickets in section 9). This doc decides how a project declares its own host
 hygiene rules for things korapy does not know about, so `korapy
 gc` and `korapy disk` can clean them safely. The remaining work
 follows the tickets in section 9.

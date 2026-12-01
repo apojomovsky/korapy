@@ -1,7 +1,6 @@
 # 27: the web UI redesign (research, vocabulary, mockups, tickets)
 
-Status: design, awaiting maintainer approval. No product code ships
-with this doc. It replaces the screen design of `12-web-dashboard.md`
+Status: design, awaiting maintainer approval (no product code ships with this doc). It replaces the screen design of `12-web-dashboard.md`
 (sections 2 and 9) and keeps everything else that doc decided: the
 stack (plain HTML, CSS and ES modules, no build), serving, the token
 rules, the content-security-policy, text nodes only, read-only.
