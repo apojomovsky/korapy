@@ -1,6 +1,6 @@
 # 25: getting started from nothing to a working korapy
 
-Status: design, awaiting maintainer approval. No code ships with this doc.
+Status: design, awaiting maintainer approval (no product code ships with this doc).
 
 Today the path from an empty host to a first working agent exists, but
 it is scattered: `korapy deps`, `make install`, `korapy init` (or

@@ -1,6 +1,6 @@
 # 05: the dashboard API (`korapy serve`)
 
-Status: design, not built. This doc fixes a read-only HTTP API over the
+Status: built (S1-S5 ship as `serve.py`; S6 is the takeoff ritual). This doc fixes a read-only HTTP API over the
 fleet state korapy already keeps, served by a new `korapy serve` verb
 from the standard library only. Nothing here changes the snapshot
 schema, the registry, the board store, the coordinator files, quota,
