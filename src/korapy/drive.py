@@ -2963,9 +2963,15 @@ def production_operators(registered, git, *, resolved=None):
     instead of resolving again (every root in `registered` must have
     an entry); with none, the builder resolves its own. Returns
     (mapping, None), or (None, problem) on the first configuration
-    error.
+    error: a root that does not resolve, or two projects mapping one
+    tracker repo with different operator lists (judged through the
+    shared `syncli.operator_disagreement`, the same judge the doctor
+    report reads). A shared tracker repo with the same operators
+    everywhere keeps the first list; a disagreement names both projects
+    and the repo, so the second registration never silently loses.
     """
     mapping = {}
+    claims = []
     for project in registered:
         if resolved is None:
             try:
@@ -2978,7 +2984,12 @@ def production_operators(registered, git, *, resolved=None):
         else:
             entries = resolved[project.root]
         for _name, (tracker_repo, ops) in entries.items():
-            mapping.setdefault(tracker_repo, ops)
+            claims.append((project.name, tracker_repo, ops))
+            if tracker_repo not in mapping:
+                mapping[tracker_repo] = ops
+    problem = syncli.operator_disagreement(claims)
+    if problem is not None:
+        return None, problem
     return mapping, None
 
 
