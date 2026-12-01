@@ -131,6 +131,24 @@ class SequenceForge(FakeForge):
         return MERGE_SHA
 
 
+class NoPendingChecksForge:
+    """A forge without the optional `pending_checks` read.
+
+    Wraps another forge and hides `pending_checks`, the way a forge
+    written before the count read joined the protocol looks to the
+    merge verb. Attribute access delegates to the wrapped forge;
+    only `pending_checks` raises `AttributeError`.
+    """
+
+    def __init__(self, inner):
+        self._inner = inner
+
+    def __getattr__(self, name):
+        if name == "pending_checks":
+            raise AttributeError(f"{type(self).__name__} has no pending_checks")
+        return getattr(self._inner, name)
+
+
 class MergeCase(unittest.TestCase):
     def setUp(self):
         env = mock.patch.dict(os.environ)
@@ -847,6 +865,18 @@ class PendingWaitTest(MergeCase):
         self.assertIn("waiting for the forge to report check results", row.detail)
         self.assertNotIn("fix the branch", row.detail)
         self.assertFalse(result.merged)
+
+    def test_forge_without_pending_checks_degrades_to_a_count_less_pending(self):
+        inner = self.fake(checks_state="pending", checks_pending=2)
+        result = self.do_merge(NoPendingChecksForge(inner), plan=True)
+        self.assertEqual(result.exit_code, 1)
+        row = self.row(result, "checks")
+        self.assertEqual(row.status, "pending")
+        self.assertNotIn("still running", row.detail)
+        self.assertIn("waiting for the forge to report check results", row.detail)
+        self.assertNotIn("fix the branch", row.detail)
+        self.assertFalse(result.merged)
+        self.assertEqual(inner.pending_requested, [])
 
     def test_plan_with_wait_settles_without_merging_or_locking(self):
         fake = SequenceForge([self.pr("pending", 2), self.pr("passing")])

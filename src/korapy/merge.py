@@ -615,10 +615,15 @@ def _pending_count(forge, repo: str, sha: str) -> int | None:
     The separate `pending_checks` read only decorates the pending row:
     a failed or unusable count degrades to the count-less pending
     message instead of an error, so a slow second read can never flip
-    the verdict or fail the verb.
+    the verdict or fail the verb. A forge without the read predates
+    the protocol change and reads as unknown, the same as a failed
+    count read.
     """
+    read = getattr(forge, "pending_checks", None)
+    if not callable(read):
+        return None
     try:
-        count = forge.pending_checks(repo, sha)
+        count = read(repo, sha)
     except iface.ForgeError:
         return None
     if isinstance(count, bool) or not isinstance(count, int) or count < 0:

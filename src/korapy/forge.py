@@ -146,7 +146,10 @@ class Forge(Protocol):
         """How many checks on ``sha`` are still running. Raises
         ``ForgeError`` when the forge is unreachable or answers
         something unusable. A separate, optional read: it only
-        decorates a pending checks row and never changes the verdict."""
+        decorates a pending checks row and never changes the verdict.
+        Implementations written before this read joined the protocol
+        may omit it; the merge verb degrades to the count-less pending
+        message, the same as a failed count read."""
         ...
 
     def review_threads(self, repo: str, number: int) -> ReviewThreads:
