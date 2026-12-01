@@ -297,6 +297,79 @@ class HoldsBuild(unittest.TestCase):
         )
 
 
+class HeldAttentionBuild(unittest.TestCase):
+    def test_build_lists_held_high_priority_and_long_held_tickets(self):
+        rows = view((entry("a1"), "live"))
+        doc = snapshot.build(
+            T0,
+            "host-1",
+            rows,
+            quota_view(),
+            config(),
+            usage,
+            drive_view(),
+            resources_view=ValueError("limits unreadable"),
+            holds_view=holds_view(
+                hold_max_age_s=14 * 86400,
+                rows=[
+                    {
+                        **row("repo-a", 43, labels=["hold", "priority:high"]),
+                        "priority": "high",
+                        "tracker_updated_at": T0 - 100,
+                    },
+                    {
+                        **row("repo-a", 44, labels=["hold"]),
+                        "priority": "low",
+                        "tracker_updated_at": T0 - 21 * 86400,
+                    },
+                    {
+                        **row("repo-a", 45, labels=["hold"]),
+                        "priority": "low",
+                        "tracker_updated_at": T0 - 100,
+                    },
+                ],
+            ),
+        )
+        self.assertEqual(
+            doc["attention"]["held_attention"],
+            [
+                {"ref": "repo-a#43", "reason": "priority high"},
+                {"ref": "repo-a#44", "reason": "held 21 days"},
+            ],
+        )
+
+    def test_build_reads_unknown_without_a_holds_reading(self):
+        doc = snapshot.build(
+            T0,
+            "host-1",
+            view((entry("a1"), "live")),
+            quota_view(),
+            config(),
+            usage,
+            copy.deepcopy(DRIVE),
+            resources_view=ValueError("limits unreadable"),
+        )
+        self.assertEqual(doc["attention"]["held_attention"], "unknown")
+
+    def test_build_reads_unknown_when_the_holds_reading_breaks(self):
+        class BrokenView(dict):
+            def get(self, key, default=None):
+                raise RuntimeError("broken holds")
+
+        doc = snapshot.build(
+            T0,
+            "host-1",
+            view((entry("a1"), "live")),
+            quota_view(),
+            config(),
+            usage,
+            drive_view(),
+            resources_view=ValueError("limits unreadable"),
+            holds_view=BrokenView(holds_view()),
+        )
+        self.assertEqual(doc["attention"]["held_attention"], "unknown")
+
+
 class HoldsFixtureContract(ServeCase):
     """The committed fixture carries a holds section the API serves unchanged."""
 

@@ -647,6 +647,48 @@ function capacityCard(capacity) {
       ),
     );
   }
+  const listed = Array.isArray(info.shares) ? info.shares : null;
+  if (listed !== null && listed.length > 0) {
+    const shareWord = (value) =>
+      typeof value === "number" && Number.isFinite(value)
+        ? String(Math.round(value * 10) / 10) + "%"
+        : "not reported";
+    const shareLine = (row) => {
+      const item = row && typeof row === "object" ? row : {};
+      const label = typeof item.name === "string" && item.name ? item.name : "-";
+      // `by_project` only holds projects with a counted ticket: a missing
+      // key means the project is idle at zero, like the CLI's live count.
+      const live = Object.prototype.hasOwnProperty.call(shares, item.name)
+        ? shares[item.name]
+        : 0;
+      const liveWord =
+        typeof live === "number" && Number.isFinite(live) ? String(live) : "not reported";
+      const ceiling =
+        item.ceiling === null || item.ceiling === undefined
+          ? "none"
+          : typeof item.ceiling === "number" && Number.isFinite(item.ceiling)
+            ? String(item.ceiling)
+            : "not reported";
+      return (
+        label +
+        ": configured " +
+        shareWord(item.configured) +
+        ", effective " +
+        shareWord(item.effective) +
+        ", live " +
+        liveWord +
+        ", ceiling " +
+        ceiling
+      );
+    };
+    section.appendChild(
+      field(
+        "Project shares",
+        listed.map(shareLine).join("  "),
+        "Configured and effective fleet share per project: the weight fraction, and the fraction it contends for now.",
+      ),
+    );
+  }
   return section;
 }
 

@@ -1,4 +1,4 @@
-"""The pure core behind `korapy repo rename`: names, backups, blockers.
+"""The pure core behind store backups and `korapy repo rename`: names, backups, blockers.
 
 A renamed tracker repository keeps its issues, so the store's
 `owner/repo` keys must move with it: items, claims, the outbox and the
@@ -52,6 +52,23 @@ def backup_path(store_path, now):
     return os.path.join(os.path.dirname(store_path), backup_name(now))
 
 
+def fresh_backup_path(store_path, now):
+    """A backup path beside ``store_path`` that no backup holds yet.
+
+    The only resolver for the uniquified backup name: the rename verb,
+    the migration backup and the daily backup all go through here, so
+    the ``-N`` counter scheme and the stamp parser in ``_backup_stamp``
+    cannot drift apart.
+    """
+    candidate = backup_path(store_path, now)
+    stem, suffix = os.path.splitext(candidate)
+    extra = 1
+    while os.path.exists(candidate):
+        extra += 1
+        candidate = f"{stem}-{extra}{suffix}"
+    return candidate
+
+
 def _backup_stamp(name):
     """The datetime behind a backup name, or None for a foreign file.
 
@@ -68,6 +85,43 @@ def _backup_stamp(name):
         return datetime.datetime.strptime(base, "%Y%m%dT%H%M%SZ")
     except ValueError:
         return None
+
+
+def newest_backup(directory):
+    """The newest backup path in ``directory``, or None when absent.
+
+    Only backup-shaped names count, so a foreign file is never
+    returned; an unreadable directory holds no backup. The newest is
+    the greatest stamp (a same-stamp ``-N`` counter breaks the tie by
+    name), mirroring ``prune_backups``.
+    """
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return None
+    dated = sorted((stamp, name) for name in names if (stamp := _backup_stamp(name)) is not None)
+    if not dated:
+        return None
+    return os.path.join(directory, dated[-1][1])
+
+
+def daily_backup_due(directory, now):
+    """Whether no backup in ``directory`` carries today's UTC date.
+
+    A same-stamp ``-N`` counter carries no age, so a suffixed backup
+    covers its stamp's day like the unsuffixed one. An unreadable
+    directory reads as due; the backup attempt then reports the error.
+    """
+    today = datetime.datetime.fromtimestamp(now, datetime.timezone.utc).date()
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return True
+    for name in names:
+        stamp = _backup_stamp(name)
+        if stamp is not None and stamp.date() == today:
+            return False
+    return True
 
 
 def prune_backups(directory, keep=BACKUP_KEEP):

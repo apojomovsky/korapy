@@ -21,6 +21,7 @@ import unittest
 from korapy import tracker as iface
 from korapy.github import board as boardreader
 from korapy.github import gh
+from korapy.github import ghshim
 from tests.test_board_doctor import titles_payload
 from tests.test_board_fields import FakePacer
 from tests.test_board_provision import (
@@ -135,7 +136,7 @@ class TwoAliasFailureTest(unittest.TestCase):
         with self.assertRaisesRegex(iface.TrackerError, "board unreachable"):
             reader_for(run).schema()
 
-    def test_rate_limit_entry_maps_and_starts_the_cooldown(self):
+    def test_rate_limit_entry_maps_without_a_guessed_cooldown(self):
         pacer = FakePacer()
         body = {
             "data": schema_payload(*full_schema_fields()),
@@ -149,7 +150,69 @@ class TwoAliasFailureTest(unittest.TestCase):
         run = BoardFakeRun().script("BoardSchemaByNumber", [body])
         with self.assertRaises(iface.TrackerRateLimited):
             reader_for(run, pacer=pacer).schema()
-        self.assertTrue(pacer.cooldowns)
+        # No rate_limit route on the fake: the reset cannot be read, so the
+        # read gives up instead of cooling the bucket down on a guess.
+        self.assertEqual(pacer.cooldowns, [])
+
+    def test_rate_limited_owner_query_retries_after_the_reset(self):
+        pacer = FakePacer()
+        run = BoardFakeRun().script(
+            "BoardSchemaByNumber",
+            [
+                gh.GhError("unavailable", "GraphQL: API rate limit exceeded"),
+                noisy_schema_body(),
+            ],
+        )
+        run.add_rest(
+            "rate_limit",
+            {"resources": {"core": {"reset": 0}, "graphql": {"reset": 1000}}},
+        )
+        found = reader_for(run, pacer=pacer).schema()
+        # The reset already passed, so the retry ran at once and resolved.
+        self.assertEqual(found.project_id, "PVT_1")
+        self.assertEqual(pacer.cooldowns, [])
+
+    def test_two_alias_read_waits_out_a_future_reset(self):
+        class Clock:
+            def __init__(self):
+                self.t = 1000.0
+                self.sleeps = []
+
+            def now(self):
+                return self.t
+
+            def sleep(self, seconds):
+                self.sleeps.append(seconds)
+                self.t += seconds
+
+        clock = Clock()
+        run = BoardFakeRun().script(
+            "BoardSchemaByNumber",
+            [
+                gh.GhError("unavailable", "GraphQL: API rate limit exceeded"),
+                noisy_schema_body(),
+            ],
+        )
+        run.add_rest(
+            "rate_limit",
+            {"resources": {"core": {"reset": 0}, "graphql": {"reset": 1300}}},
+        )
+        pacer = FakePacer()
+        data = boardreader._two_alias_data(
+            "query BoardSchemaByNumber($owner: String!) { user { id } }",
+            {"owner": "example"},
+            run,
+            pacer,
+            budget_s=1800.0,
+            now=clock.now,
+            sleep=clock.sleep,
+        )
+        # The GraphQL reset is 300s out, so the read waits it out in naps
+        # and resolves on the retry, with no guessed cooldown.
+        self.assertEqual(data["user"]["projectV2"]["id"], "PVT_1")
+        self.assertEqual(sum(clock.sleeps), 305.0)
+        self.assertTrue(all(0.0 < nap <= gh._PACING_NAP_S for nap in clock.sleeps))
+        self.assertEqual(pacer.cooldowns, [])
 
 
 class ProvisionOwnerLookupTest(unittest.TestCase):
@@ -180,6 +243,70 @@ class ProvisionOwnerLookupTest(unittest.TestCase):
         report = provisioner.ensure_board(spec)
         self.assertEqual(report.created, ())
         self.assertEqual(report.refused, ())
+
+
+class TwoAliasCallLogTest(unittest.TestCase):
+    """Owner-resolution reads land in the shared call log: one redacted line.
+
+    The two-alias reads go through the raw ``run`` seam (``gh.graphql``
+    refuses a body carrying ``errors`` beside partial ``data``), so the
+    helper logs each attempt itself: one line carrying the drive caller
+    tag and the query shape, never query text or variables.
+    """
+
+    def _new_records(self, before):
+        with open(ghshim.log_path(), encoding="utf-8") as handle:
+            lines = [line for line in handle.read().splitlines() if line.strip()]
+        return [json.loads(line) for line in lines[before:]]
+
+    def _record_count(self):
+        try:
+            with open(ghshim.log_path(), encoding="utf-8") as handle:
+                return sum(1 for line in handle.read().splitlines() if line.strip())
+        except FileNotFoundError:
+            return 0
+
+    def test_schema_read_logs_one_redacted_line(self):
+        before = self._record_count()
+        run = BoardFakeRun().script("BoardSchemaByNumber", [noisy_schema_body()])
+        found = reader_for(run).schema()
+        self.assertEqual(found.project_id, "PVT_1")
+        (rec,) = self._new_records(before)
+        self.assertEqual(rec["caller"], "drive")
+        self.assertEqual(rec["shape"], "organization+user")
+        self.assertEqual(rec["exit"], 0)
+        self.assertFalse(rec["throttled"])
+        line = json.dumps(rec)
+        self.assertNotIn(LOGIN, line)
+        self.assertNotIn("projectV2", line)
+
+    def test_owner_resolve_logs_one_redacted_line(self):
+        before = self._record_count()
+        run = ProvisionFakeRun().script("OwnerResolve", [owner_body("user")])
+        provisioner, _spec = provisioner_for(run)
+        self.assertEqual(provisioner._resolve_owner(LOGIN), ("user", "U_1"))
+        (rec,) = self._new_records(before)
+        self.assertEqual(rec["caller"], "drive")
+        self.assertEqual(rec["shape"], "organization+user")
+        self.assertEqual(rec["exit"], 0)
+        self.assertFalse(rec["throttled"])
+        line = json.dumps(rec)
+        self.assertNotIn(LOGIN, line)
+        self.assertNotIn("ProvisionOwnerResolve", line)
+
+    def test_failed_read_logs_one_failing_line(self):
+        before = self._record_count()
+        run = BoardFakeRun().script(
+            "BoardSchemaByNumber",
+            [gh.GhError("other", "boom")],
+        )
+        with self.assertRaisesRegex(iface.TrackerError, "board unreachable"):
+            reader_for(run).schema()
+        (rec,) = self._new_records(before)
+        self.assertEqual(rec["caller"], "drive")
+        self.assertEqual(rec["shape"], "organization+user")
+        self.assertNotEqual(rec["exit"], 0)
+        self.assertFalse(rec["throttled"])
 
 
 class DoctorResolvesUserOwnedBoardTest(unittest.TestCase):

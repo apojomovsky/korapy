@@ -1,6 +1,6 @@
 # 06: `korapy new`, for a project that does not exist yet
 
-Status: design. Refines [`01-onboarding.md`](01-onboarding.md), section 5, which
+Status: built (tickets 1 to 5 in section 8 ship as `new.py`). Refines [`01-onboarding.md`](01-onboarding.md), section 5, which
 sketches `new` in six lines. This doc decides the contract: what `new` creates,
 how templates work, how the remote side stays safe, how labels are bootstrapped,
 how re-runs converge, how `new` interacts with `init`, `uninit`, `takeoff` and

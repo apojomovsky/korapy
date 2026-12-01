@@ -491,6 +491,47 @@ class SchemaFetchTest(unittest.TestCase):
         with self.assertRaises(iface.TrackerRateLimited):
             schema_for(run)
 
+    def test_rate_limit_retries_the_schema_after_the_reset(self):
+        run = BoardFakeRun().script(
+            "BoardSchemaByNumber",
+            [
+                gh.GhError("unavailable", "GraphQL: API rate limit exceeded"),
+                schema_payload(*full_schema_fields()),
+            ],
+        )
+        run.add_rest(
+            "rate_limit",
+            {"resources": {"core": {"reset": 4_000_000_000}, "graphql": {"reset": 1000}}},
+        )
+        pacer = FakePacer()
+        found = boardreader.BoardReader(config(), run, pacer=pacer).schema()
+        # The GraphQL reset already passed, so the retry ran at once and
+        # resolved, even though the core reset is still in the future.
+        self.assertEqual(found.project_id, "PVT_1")
+        self.assertEqual(len([args for args, _ in run.calls if args[1] == "graphql"]), 2)
+        self.assertIn(["api", "rate_limit"], [args for args, _ in run.calls])
+        self.assertEqual(pacer.cooldowns, [])
+
+    def test_give_up_names_the_reset_and_sets_no_cooldown(self):
+        reset = {"resources": {"core": {"reset": 0}, "graphql": {"reset": 4_000_000_000}}}
+        run = BoardFakeRun().script(
+            "BoardSchemaByNumber",
+            [gh.GhError("unavailable", "GraphQL: API rate limit exceeded")],
+        )
+        run.add_rest("rate_limit", reset)
+        pacer = FakePacer()
+        with self.assertRaises(iface.TrackerRateLimited) as caught:
+            boardreader.BoardReader(config(), run, pacer=pacer).schema()
+        # The reset is past the bound, so the read gives up naming it
+        # instead of stopping on the guessed text.
+        self.assertIn("rate limited until", str(caught.exception))
+        self.assertIn("giving up after", str(caught.exception))
+        # The reported reset survives the give-up as the retry wait,
+        # instead of falling back to the default cooldown.
+        self.assertIn("retry after", str(caught.exception))
+        self.assertGreater(caught.exception.retry_after, 1_000_000_000.0)
+        self.assertEqual(pacer.cooldowns, [])
+
     def test_run_failure_is_a_tracker_error(self):
         run = BoardFakeRun().script("BoardSchemaByNumber", [gh.GhError("other", "nope")])
         with self.assertRaises(iface.TrackerError):

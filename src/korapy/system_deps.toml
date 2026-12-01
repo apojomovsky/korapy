@@ -87,6 +87,14 @@ paths = ["~/.local/bin/muse"]
 install = "see the Muse Code installation instructions"
 
 [[dep]]
+name = "mergiraf"
+why = "syntax-aware merges through the merge=mergiraf routing (optional: git falls back to its line merge without it)"
+probe = ["mergiraf", "--version"]
+paths = ["~/.local/bin/mergiraf", "~/.cargo/bin/mergiraf"]
+install = "cargo install mergiraf --version 0.20.0"
+optional = true
+
+[[dep]]
 name = "tailscale"
 why = "multi-host only: any network that gives each host an address works"
 probe = ["tailscale", "version"]
