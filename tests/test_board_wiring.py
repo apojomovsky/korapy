@@ -170,7 +170,7 @@ class SyncFanOutTest(WiringCase):
         )
         self.assertEqual(demo.board_calls[0], "schema")
         self.assertEqual(demo.board_calls[1], ("poll", None, 5))
-        self.assertEqual(app.calls, [("changes", APP, None)])
+        self.assertEqual(app.calls, [("changes", APP, None), ("item", APP, 1)])
 
     def test_board_detail_lands_in_json_but_label_repos_do_not_carry_it(self):
         app = FakeTracker([reading(repo=APP, number=1, updated_at=T0)])
