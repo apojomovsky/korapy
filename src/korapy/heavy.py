@@ -694,7 +694,7 @@ def host_label(state_dir=None):
         raise HeavyError(f"cannot read the host label at {path}: {err}") from None
     label = uuid.uuid4().hex
     try:
-        os.makedirs(root, exist_ok=True)
+        paths.ensure_dir(root)
         with open(path, "x", encoding="utf-8") as handle:
             handle.write(label)
     except FileExistsError:
@@ -737,7 +737,7 @@ def append_ledger_row(path, row):
     """Append one ledger row as a JSON line, creating the runs dir."""
     directory = os.path.dirname(path)
     try:
-        os.makedirs(directory, exist_ok=True)
+        paths.ensure_dir(directory)
         with open(path, "a", encoding="utf-8") as handle:
             handle.write(json.dumps(row, sort_keys=True) + "\n")
     except OSError as err:
@@ -1083,7 +1083,7 @@ def _locked_sidecar(lock, shared, timeout):
     """
     directory = os.path.dirname(lock) or "."
     try:
-        os.makedirs(directory, exist_ok=True)
+        paths.ensure_dir(directory)
     except OSError as err:
         raise HeavyError(f"cannot set up the lane lock at {lock}: {err}") from None
     try:
@@ -1290,7 +1290,7 @@ def read_lane(state_dir=None, *, lock_timeout=HEAVY_LOCK_TIMEOUT_S):
 def _store_locked(path, lane):
     """The checked lane written atomically; the caller holds the lock."""
     try:
-        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        paths.ensure_dir(os.path.dirname(path) or ".")
         paths.atomic_write_text(path, json.dumps(_check_lane(lane, path), sort_keys=True))
     except OSError as err:
         raise HeavyError(f"cannot write the lane file at {path}: {err}") from None
