@@ -1,5 +1,5 @@
 {
- "schema_version": 8,
+ "schema_version": 9,
  "fleet_header": {
   "host": "host-1",
   "now": 1794091336.6496754,
@@ -371,6 +371,16 @@
    "wait": null,
    "board_status": null,
    "board_matches": true
+  }
+ ],
+ "projects": [
+  {
+   "name": "proj-a",
+   "mode": "labels"
+  },
+  {
+   "name": "proj-b",
+   "mode": "board"
   }
  ],
  "needs_you": {
