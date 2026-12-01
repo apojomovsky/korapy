@@ -222,7 +222,7 @@ def _decision_items(decisions):
     return items
 
 
-def _agent_items(agents, claims):
+def _agent_items(agents, claims, repo_maps=None):
     """The agent-lost and agent-failed items from the agent rows. Pure."""
     items = []
     if not isinstance(agents, (list, tuple)):
@@ -253,7 +253,9 @@ def _agent_items(agents, claims):
         link = f"#/a/{row.get('id')}" if isinstance(row.get("id"), str) else "#/"
         if state == "stale":
             why = "The process is gone and no exit was recorded."
-            if (repo, number) in claims:
+            from korapy import repomaps
+
+            if repomaps.project_tracker_key(project, (repo, number), repo_maps) in claims:
                 why += " The ticket is still claimed, so nothing else will pick it up."
             items.append(
                 {
@@ -345,12 +347,14 @@ def _stuck_items(ticket_rows, now):
     return items
 
 
-def _ci_failed_items(ticket_rows, failed_checks, live_tickets):
+def _ci_failed_items(ticket_rows, failed_checks, live_tickets, repo_maps=None):
     """The ci-failed items: shipping, failed checks, no agent. Pure.
 
-    `failed_checks` maps `(repo, number)` to the check failure time
-    (or None when the time was not recorded). A shipping ticket with a
-    live agent on it is the loop's to watch, never the human's.
+    `failed_checks` maps `(tracker repo, number)` to the check failure
+    time (or None when the time was not recorded). A shipping ticket
+    with a live agent on it is the loop's to watch, never the human's.
+    Ticket and agent spellings join through `repomaps.project_tracker_key`,
+    so a short registry repo matches its tracker-spelled store row.
     """
     items = []
     if not isinstance(ticket_rows, (list, tuple)):
@@ -368,14 +372,17 @@ def _ci_failed_items(ticket_rows, failed_checks, live_tickets):
         number = row.get("number")
         if not _ticket_key(repo, number):
             continue
-        if (repo, number) not in failed_checks:
-            continue
-        if (repo, number) in live_tickets:
-            continue
         title = row.get("title")
         title = title if isinstance(title, str) and title else "unknown"
         project = row.get("project")
         project = project if isinstance(project, str) else None
+        from korapy import repomaps
+
+        key = repomaps.project_tracker_key(project, (repo, number), repo_maps)
+        if key not in failed_checks:
+            continue
+        if key in live_tickets:
+            continue
         since = row.get("since")
         since = since if _is_number(since) else None
         items.append(
@@ -516,7 +523,9 @@ def _verdict(items, running, waiting, held):
     }
 
 
-def build_section(*, now, agents, tickets, drive_view, doctor_view, holds, collected):
+def build_section(
+    *, now, agents, tickets, drive_view, doctor_view, holds, collected, repo_maps=None
+):
     """The `needs_you` section from the snapshot's own rows. Pure.
 
     `agents` and `tickets` are the built snapshot rows (or their
@@ -525,10 +534,14 @@ def build_section(*, now, agents, tickets, drive_view, doctor_view, holds, colle
     exception reading them raised); `holds` the built holds section;
     `collected` the `gather` result (None reads no decisions; the
     exception collecting it raised errors the section, like the
-    tickets section when the same store is unreadable). A broken
-    section input skips its kinds, never the section: only a
-    wrong-typed input reads the `{"error"}` body. Items sort by kind
-    order, then project and ref, so the list is stable across passes.
+    tickets section when the same store is unreadable). `repo_maps` is
+    the per-project short-to-tracker maps: agent and ticket spellings
+    join through `repomaps.project_tracker_key`, so a short registry
+    repo matches its tracker-spelled store row; None joins on the
+    ticket spelling as-is. A broken section input skips its kinds,
+    never the section: only a wrong-typed input reads the `{"error"}`
+    body. Items sort by kind order, then project and ref, so the list
+    is stable across passes.
     """
     if not isinstance(now, (int, float)) or isinstance(now, bool):
         return {"error": f"now is {type(now).__name__}, want epoch seconds"}
@@ -558,17 +571,25 @@ def build_section(*, now, agents, tickets, drive_view, doctor_view, holds, colle
     items = []
     items.extend(_decision_items(decisions))
     if not (isinstance(agents, dict) and set(agents) == {"error"}):
-        items.extend(_agent_items(agents, claims))
+        items.extend(_agent_items(agents, claims, repo_maps))
     live_tickets = set()
     if not (isinstance(agents, dict) and set(agents) == {"error"}):
+        from korapy import repomaps as _repomaps
+
         for row in agents if isinstance(agents, (list, tuple)) else ():
             if not isinstance(row, dict) or row.get("state") != "live":
                 continue
             if _ticket_key(row.get("repo"), row.get("number")):
-                live_tickets.add((row.get("repo"), row.get("number")))
+                project = row.get("project")
+                project = project if isinstance(project, str) else None
+                live_tickets.add(
+                    _repomaps.project_tracker_key(
+                        project, (row.get("repo"), row.get("number")), repo_maps
+                    )
+                )
     if not (isinstance(tickets, dict) and set(tickets) == {"error"}):
         items.extend(_stuck_items(tickets, now))
-        items.extend(_ci_failed_items(tickets, failed_checks, live_tickets))
+        items.extend(_ci_failed_items(tickets, failed_checks, live_tickets, repo_maps))
         items.extend(_limit_blocked_items(tickets, drive_view))
     items.extend(_doctor_items(doctor_failing(doctor_view)))
     rank = {kind: order for order, kind in enumerate(KINDS)}
