@@ -40,7 +40,7 @@ def record(bucket, remaining, limit, reset, now=None, path=None):
     moment = time.time() if now is None else now
     target = path if path is not None else paths.github_budget_path()
     try:
-        os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
+        paths.ensure_dir(os.path.dirname(target) or ".")
         with open(target + ".lock", "a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             try:
