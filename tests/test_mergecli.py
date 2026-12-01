@@ -43,5 +43,34 @@ class ProductionForgePriorityTest(unittest.TestCase):
         self.assertEqual(self.drive(mergecli._production_forge(0)), [gh.AGENT_PRIORITY])
 
 
+class ProductionForgeCallerTest(unittest.TestCase):
+    """Both merge forge shapes tag their calls `merge`.
+
+    The `korapy merge` verb's traffic must read apart from the drive
+    loop's own reads in `gh-calls`, so the production runner threads
+    the merge caller tag through the reset-wait retry.
+    """
+
+    def drive_caller(self, forge):
+        seen = {}
+
+        def recording(args, **kwargs):
+            seen.update(kwargs)
+            return "{}"
+
+        pacer = RecordingPacer()
+        with mock.patch.object(gh, "_pacer", return_value=pacer):
+            with mock.patch.object(gh, "paced_run_with_reset_wait", side_effect=recording):
+                with mock.patch.object(gh, "_default_budget_s", return_value=0):
+                    self.assertTrue(forge.repo_exists("acme/app"))
+        return seen.get("caller")
+
+    def test_default_forge_tags_merge(self):
+        self.assertEqual(self.drive_caller(mergecli._production_forge()), "merge")
+
+    def test_bounded_forge_tags_merge(self):
+        self.assertEqual(self.drive_caller(mergecli._production_forge(0)), "merge")
+
+
 if __name__ == "__main__":
     unittest.main()

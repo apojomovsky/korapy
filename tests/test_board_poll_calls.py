@@ -718,7 +718,7 @@ class PerItemPacingTest(unittest.TestCase):
         matches = [
             rec
             for rec in records
-            if rec.get("shape") == "api <arg>" and rec.get("caller") == "drive"
+            if rec.get("shape") == "api <arg>" and rec.get("caller") == "board"
         ]
         self.assertEqual(len(matches), 1)
         self.assertEqual(matches[0]["exit"], 0)

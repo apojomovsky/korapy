@@ -448,7 +448,7 @@ def cmd_sweep(args: argparse.Namespace) -> int:
         root,
         args.repo,
         entry_factory=functools.partial(trackers.setup_entry, root, git=syncli._git),
-        tracker_factory=trackers.setup_tracker,
+        tracker_factory=functools.partial(trackers.setup_tracker, caller="board"),
         open_store=board.open_store,
         out=sys.stdout,
         err=sys.stderr,

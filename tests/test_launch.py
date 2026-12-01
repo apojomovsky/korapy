@@ -2670,6 +2670,26 @@ class WorktreeHolderTest(OpsCase):
         self.assertEqual(code, 2)
         self.assertIn("other-launcher-lib-5", err.getvalue())
 
+    def test_launch_refuses_when_the_holder_show_read_fails(self):
+        self.system.units["other-launcher-lib-5"] = "active"
+        real_run = self.system.run
+
+        def run(argv, timeout=None):
+            if argv[2] == "show":
+                return subprocess.CompletedProcess(argv, 1, "", "systemctl: invalid option")
+            return real_run(argv, timeout=timeout)
+
+        self.system.run = run
+        try:
+            with self.assertRaises(units.Unreachable) as caught:
+                self.start()
+        finally:
+            self.system.run = real_run
+        self.assertEqual(caught.exception.exit_code, 3)
+        self.assertIn("cannot read unit directories", str(caught.exception))
+        self.assertIn("invalid option", str(caught.exception))
+        self.assertEqual(self.system.started, [])
+
     def test_resume_refused_when_a_foreign_live_unit_holds_the_worktree(self):
         unit, _ = self.start()
         self.system.finish(unit)
@@ -4066,6 +4086,63 @@ class NoSliceStopgap(unittest.TestCase):
                 option for action in subs.choices[verb]._actions for option in action.option_strings
             }
             self.assertNotIn("--slice", options, verb)
+
+
+class ProductionTrackerCallerTest(unittest.TestCase):
+    """The launch tracker tags its calls `launch`.
+
+    The ticket re-reads that resolve a profile read labels through the
+    production tracker, so it threads the launch caller tag through the
+    reset-wait retry; `gh-calls` then reads launch traffic apart from
+    the drive loop's own reads.
+    """
+
+    def test_production_tracker_tags_launch(self):
+        from korapy.github import gh
+        from tests.test_tracker import item_payload
+
+        seen = {}
+
+        def recording(args, **kwargs):
+            seen.update(kwargs)
+            return json.dumps(item_payload(7))
+
+        with mock.patch.object(gh, "paced_run_with_reset_wait", side_effect=recording):
+            with mock.patch.object(gh, "_default_budget_s", return_value=0):
+                item = launchcli._production_tracker().item("acme/app", 7)
+        self.assertEqual(sorted(item.labels), ["priority:high", "ready"])
+        self.assertEqual(seen.get("caller"), "launch")
+
+
+class ProfileTrackerCallerTagTest(unittest.TestCase):
+    """The launch profile re-read tags its calls `launch`.
+
+    The profile assignment re-read past the freshness bound rides the
+    shared tracker factory, so it threads the launch caller tag the
+    same way the launch tracker does; `gh-calls` then reads launch
+    traffic apart from the drive loop's own reads.
+    """
+
+    def test_profile_tracker_threads_the_launch_caller(self):
+        from korapy import trackers
+
+        seen = {}
+        sentinel = object()
+
+        def fake_trackers(root, names, **kwargs):
+            seen.update(kwargs)
+            return ({names[0]: SimpleNamespace(tracker=sentinel)}, None)
+
+        seams = SimpleNamespace(tracker=None)
+        args = SimpleNamespace(profile=None)
+        tgt = SimpleNamespace(
+            resolved=SimpleNamespace(profiles={"default": {}}),
+            root="ops-root",
+            repo="repo",
+        )
+        with mock.patch.object(trackers, "production_trackers", side_effect=fake_trackers):
+            self.assertIs(launchcli._profile_tracker(seams, args, tgt), sentinel)
+        self.assertEqual(seen.get("caller"), "launch")
 
 
 if __name__ == "__main__":

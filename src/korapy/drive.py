@@ -5990,8 +5990,8 @@ def foreign_worktree_holders(registered, driven, live_units, *, run=None, git=No
     launcher's live unit holds shows as foreign-held instead of a
     fresh start. Holder reads go through the same units helpers the
     one worktree-ownership resolver (`units.live_holder`) is built
-    from, in bulk: every launcher's units, registered or not, never
-    the registry alone. Only worktrees
+    from, in bulk: every launcher's service units, registered or not,
+    never the registry alone. Only worktrees
     registered in the repo's own clone count, so two projects
     sharing a ticket number in different repos never confuse each
     other. A ticket live under a registered prefix (`live_units`)

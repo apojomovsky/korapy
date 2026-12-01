@@ -529,6 +529,71 @@ class RaceTest(unittest.TestCase):
         self.assertEqual(started, {("app", 9)})
 
 
+class StartUnitRefusalTest(unittest.TestCase):
+    """`_start_unit` maps launcher failures to refusals: cause named, once per row."""
+
+    def start(self, error=None):
+        def launcher(project, repo, number, kind, agent, title, *, now, author=None, idle=()):
+            if error is not None:
+                raise error
+            return (f"{agent}-unit", "")
+
+        return drive._start_unit(
+            launcher,
+            project="blue",
+            repo="app",
+            number=7,
+            kind="start",
+            agent="drive-a1",
+            title="Title 7",
+            now=2000.0,
+        )
+
+    def test_an_unreachable_holder_read_names_the_cause_and_blocks(self):
+        from korapy import units
+
+        unit, note, code, blocked, race = self.start(
+            units.Unreachable("cannot read unit directories: D-Bus boom")
+        )
+        self.assertIsNone(unit)
+        self.assertEqual(code, "launch")
+        self.assertTrue(blocked)
+        self.assertFalse(race)
+        self.assertIn("not started", note)
+        self.assertIn("cannot read unit directories", note)
+        self.assertIn("boom", note)
+
+    def test_a_held_worktree_race_keeps_its_holder_and_race(self):
+        from korapy import units
+
+        unit, note, code, blocked, race = self.start(
+            units.UnitExists("worktree held by live unit foreign-u")
+        )
+        self.assertIsNone(unit)
+        self.assertFalse(blocked)
+        self.assertTrue(race)
+        self.assertIn("foreign-u", note)
+
+    def test_a_launch_error_is_a_plain_refusal(self):
+        from korapy import launch
+
+        unit, note, code, blocked, race = self.start(launch.LaunchError("boom"))
+        self.assertIsNone(unit)
+        self.assertEqual(code, "launch")
+        self.assertFalse(blocked)
+        self.assertFalse(race)
+        self.assertIn("not started", note)
+        self.assertIn("boom", note)
+
+    def test_a_success_names_the_unit(self):
+        unit, note, code, blocked, race = self.start()
+        self.assertEqual(unit, "drive-a1-unit")
+        self.assertIn("started", note)
+        self.assertEqual(code, "")
+        self.assertFalse(blocked)
+        self.assertFalse(race)
+
+
 class LaunchFailureTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="korapy-launchfail-")
