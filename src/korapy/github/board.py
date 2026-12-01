@@ -14,6 +14,7 @@ are never matched.
 
 import json
 import re
+import time
 from typing import NamedTuple
 
 from korapy import tracker as iface
@@ -1499,32 +1500,63 @@ def _two_alias_data(query, variables, run, pacer):
     ``TrackerRateLimited``; any other entry raises ``TrackerError``. A body
     whose data resolves nothing is returned as-is: the caller decides a
     missing board from the data, with its own message.
+
+    Every attempt appends one redacted line to the shared call log, the
+    way ``gh.graphql`` does: the caller tag and the query shape ride
+    along, never query text or variables.
     """
     active = pacer if pacer is not None else gh._pacer()
+    args = gh.graphql_args(query, variables)
+    start = time.monotonic()
+
+    def _note(exit_code, throttled) -> None:
+        gh._log_call(
+            args,
+            caller="drive",
+            shape=None,
+            exit_code=exit_code,
+            duration_s=time.monotonic() - start,
+            throttled=throttled,
+        )
+
     try:
         active.acquire(cost=gh.GRAPHQL_CALL_COST)
-        out = run(gh.graphql_args(query, variables), paced=True)
+        out = run(args, paced=True)
     except gh.GhError as err:
         text = str(err) or repr(err)
         if err.kind == "unavailable" or gh.is_rate_limited(text):
             active.cooldown(gh.retry_after_s(text))
+            _note(1, gh.is_rate_limited(text))
             raise iface.TrackerRateLimited(text, gh.retry_after_s(text)) from err
         body = _response_body(err)
         if body is None:
+            _note(1, False)
             raise iface.TrackerError(f"board unreachable: {text}") from err
     except Exception as err:
+        _note(1, False)
         raise iface.TrackerError(f"board unreachable: {err}") from err
     else:
         try:
             body = json.loads(out)
         except ValueError:
+            _note(1, False)
             raise iface.TrackerError(f"unusable board answer: {out[:80]!r}") from None
     if not isinstance(body, dict):
+        _note(1, False)
         raise iface.TrackerError(f"unusable board answer: {body!r}")
-    _check_two_alias_errors(body.get("errors"), body.get("data"), active)
+    try:
+        _check_two_alias_errors(body.get("errors"), body.get("data"), active)
+    except iface.TrackerRateLimited:
+        _note(1, True)
+        raise
+    except iface.TrackerError:
+        _note(1, False)
+        raise
     data = body.get("data")
     if data is None or isinstance(data, dict):
+        _note(0, False)
         return data
+    _note(1, False)
     raise iface.TrackerError(f"unusable board answer: {body!r}")
 
 
