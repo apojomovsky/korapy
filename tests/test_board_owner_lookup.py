@@ -17,6 +17,7 @@ the default pacer file or a real subprocess.
 
 import json
 import unittest
+from unittest import mock
 
 from korapy import tracker as iface
 from korapy.github import board as boardreader
@@ -316,3 +317,92 @@ class DoctorResolvesUserOwnedBoardTest(unittest.TestCase):
         snap = reader_for(run).snapshot()
         self.assertEqual(snap.title, "Board")
         self.assertEqual(snap.owner_boards, (iface.OwnerBoard(number=3, title="Board"),))
+
+
+class TwoAliasCallerTagTest(unittest.TestCase):
+    """The threaded caller tag reaches every two-alias read line.
+
+    ``_two_alias_data`` takes the same ``caller`` tag
+    ``graphql_with_reset_wait`` does (default ``"drive"``): the logged
+    line and the reset read share it, so per-caller attribution stays
+    whole on the schema, title and provision two-alias reads.
+    """
+
+    def _record_count(self):
+        try:
+            with open(ghshim.log_path(), encoding="utf-8") as handle:
+                return sum(1 for line in handle.read().splitlines() if line.strip())
+        except FileNotFoundError:
+            return 0
+
+    def _new_records(self, before):
+        with open(ghshim.log_path(), encoding="utf-8") as handle:
+            lines = [line for line in handle.read().splitlines() if line.strip()]
+        return [json.loads(line) for line in lines[before:]]
+
+    def test_two_alias_data_logs_the_threaded_caller(self):
+        before = self._record_count()
+        run = BoardFakeRun().script("BoardSchemaByNumber", [noisy_schema_body()])
+        data = boardreader._two_alias_data(
+            "query BoardSchemaByNumber($owner: String!) { user { id } }",
+            {"owner": LOGIN},
+            run,
+            FakePacer(),
+            caller="merge",
+        )
+        self.assertEqual(data["user"]["projectV2"]["id"], "PVT_1")
+        (rec,) = self._new_records(before)
+        self.assertEqual(rec["caller"], "merge")
+
+    def test_two_alias_reset_read_shares_the_caller_tag(self):
+        paced_seen = {}
+
+        def fake_paced(args, **kwargs):
+            paced_seen.update(kwargs)
+            return json.dumps({"resources": {"core": {"reset": 0}, "graphql": {"reset": 1}}})
+
+        run = BoardFakeRun().script(
+            "BoardSchemaByNumber",
+            [
+                gh.GhError("unavailable", "GraphQL: API rate limit exceeded"),
+                noisy_schema_body(),
+            ],
+        )
+        with mock.patch.object(gh, "paced_run", side_effect=fake_paced):
+            data = boardreader._two_alias_data(
+                "query BoardSchemaByNumber($owner: String!) { user { id } }",
+                {"owner": LOGIN},
+                run,
+                FakePacer(),
+                budget_s=1800.0,
+                caller="merge",
+            )
+        self.assertEqual(data["user"]["projectV2"]["id"], "PVT_1")
+        self.assertEqual(paced_seen.get("caller"), "merge")
+
+    def test_graphql_body_threads_the_caller_tag(self):
+        before = self._record_count()
+        run = BoardFakeRun().script("BoardSchemaByNumber", [noisy_schema_body()])
+        reader_for(run)._graphql_body(
+            "query BoardSchemaByNumber($owner: String!) { user { id } }",
+            caller="merge",
+            owner=LOGIN,
+        )
+        (rec,) = self._new_records(before)
+        self.assertEqual(rec["caller"], "merge")
+        variables = run.graphql_variables("BoardSchemaByNumber")
+        self.assertTrue(variables)
+        self.assertTrue(all("caller" not in entry for entry in variables))
+
+    def test_provision_read_owner_threads_the_caller_tag(self):
+        before = self._record_count()
+        run = ProvisionFakeRun().script("OwnerResolve", [owner_body("user")])
+        provisioner, _spec = provisioner_for(run)
+        data = provisioner._read_owner(
+            "query ProvisionOwnerResolve($login: String!) { user { id } }",
+            caller="merge",
+            login=LOGIN,
+        )
+        self.assertEqual(data["user"]["id"], "U_1")
+        (rec,) = self._new_records(before)
+        self.assertEqual(rec["caller"], "merge")
