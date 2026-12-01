@@ -105,12 +105,29 @@ with no contention stays ok). Once the table is set, every launch is charged by 
 the kernel enforces the limits through nested slices (`korapy.slice`,
 then `korapy-<project>.slice`) with the agent unit under them. The
 host table needs all three dimensions; a missing dimension in a role
-table reads as zero, and a role with no charge table is refused at
-launch. A weight of zero keeps only the floors; floors summing above
+table reads as zero. A role with no charge table runs at a built-in
+default (worker 1000 cpu_m, 2048 MB, 100 pids; reviewer, research and
+triage 500 cpu_m, 1024 MB, 50 pids) so the launch still starts, and
+the verdict reason and `korapy doctor` both name the default: price
+the role for real from the measured usage below. A weight of zero
+keeps only the floors; floors summing above
 the host budget, a missing required cgroup controller, and a corrupt
 host ledger are all configuration errors. Changed limits reconcile on
 the next launch of that project. Clearing the budget applies nothing:
 stale limits stay until the operator stops the slice by hand.
+
+A project's share is a guarantee, not a ceiling. When the other
+registered projects have no startable candidate in the pass, the
+project may use their unused share, up to its own ceiling and the
+host budget; the floors stay protected because a borrowed slot is
+never taken from a project with a startable candidate. No hand tuning
+is needed to fill the fleet: the pass lends idle share on its own
+while each project's weight still splits the remainder the same way.
+
+`korapy doctor` carries a `resources-usage` row showing each role's
+configured price against the observed average and peak per agent unit
+over the last day, read from the units' accounting with no new
+daemon, so prices are set from data.
 `[resources.pressure]` sets the saturation line for load korapy does
 not control: past it, new launches refuse with exit 75 even with
 shares free, while running agents are never paused or killed. An

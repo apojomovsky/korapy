@@ -472,7 +472,7 @@ class FakeLauncher:
     def __init__(self):
         self.calls = []
 
-    def __call__(self, project, repo, number, kind, agent, title, *, now, author=None):
+    def __call__(self, project, repo, number, kind, agent, title, *, now, author=None, idle=()):
         self.calls.append((project, repo, number, kind, agent, title, author))
         return f"{agent}-unit"
 
@@ -638,7 +638,9 @@ class InPassAreaTest(unittest.TestCase):
         }
 
         class FlakyLauncher(FakeLauncher):
-            def __call__(self, project, repo, number, kind, agent, title, *, now, author=None):
+            def __call__(
+                self, project, repo, number, kind, agent, title, *, now, author=None, idle=()
+            ):
                 self.calls.append((project, repo, number, kind, agent, title, author))
                 if number == 12:
                     raise RuntimeError("launch refused")
@@ -670,7 +672,9 @@ class InPassAreaTest(unittest.TestCase):
         }
 
         class RacingLauncher(FakeLauncher):
-            def __call__(self, project, repo, number, kind, agent, title, *, now, author=None):
+            def __call__(
+                self, project, repo, number, kind, agent, title, *, now, author=None, idle=()
+            ):
                 self.calls.append((project, repo, number, kind, agent, title, author))
                 if number == 12:
                     raise units.UnitExists("app-12 already live")
@@ -700,7 +704,9 @@ class InPassAreaTest(unittest.TestCase):
         }
 
         class ReclaimingLauncher(FakeLauncher):
-            def __call__(self, project, repo, number, kind, agent, title, *, now, author=None):
+            def __call__(
+                self, project, repo, number, kind, agent, title, *, now, author=None, idle=()
+            ):
                 self.calls.append((project, repo, number, kind, agent, title, author))
                 if number == 12:
                     current = store.claim_of(repo, number)
@@ -739,7 +745,9 @@ class InPassAreaTest(unittest.TestCase):
         store.release = failing_release
 
         class FlakyLauncher(FakeLauncher):
-            def __call__(self, project, repo, number, kind, agent, title, *, now, author=None):
+            def __call__(
+                self, project, repo, number, kind, agent, title, *, now, author=None, idle=()
+            ):
                 self.calls.append((project, repo, number, kind, agent, title, author))
                 if number == 12:
                     raise RuntimeError("launch refused")
@@ -767,7 +775,9 @@ class InPassAreaTest(unittest.TestCase):
         }
 
         class FlakyLauncher(FakeLauncher):
-            def __call__(self, project, repo, number, kind, agent, title, *, now, author=None):
+            def __call__(
+                self, project, repo, number, kind, agent, title, *, now, author=None, idle=()
+            ):
                 self.calls.append((project, repo, number, kind, agent, title, author))
                 if number == 12:
                     raise RuntimeError("launch refused")

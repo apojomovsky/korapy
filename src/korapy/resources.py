@@ -6,11 +6,19 @@ in, a verdict with a reason string out, shaped like ``admission.admit``.
 No subprocess, no clock reads, no state dir; tests pass every number in.
 
 Each project is guaranteed its floor; the remainder of the host budget
-splits by weight; a ceiling caps even an idle neighbor. Each launch is
-charged by role, and foreign claims subtract from the pool exactly like a
-project share until they expire under ``gone_s``. A project below its
-floor starts past a full pool, the same rule as the count floor in
-``admission.admit``: the floor is a guarantee, not a reservation.
+splits by weight; a ceiling caps even an idle neighbor. A share is a
+guarantee, not a ceiling: projects with no startable candidate in the
+pass (the ``idle`` set) lend their unused share to a project that has
+one, up to the borrower's own ceiling and the host budget. A borrowed
+slot is never taken from a project with a startable candidate, so idle
+lending cannot break a floor. Each launch is charged by role, and
+foreign claims subtract from the pool exactly like a project share
+until they expire under ``gone_s``. A role with no price runs at its
+built-in default (``DEFAULT_ROLE_CHARGES``), named in the verdict, so
+the operator prices it from the measured report instead of from a
+refusal. A project below its floor starts past a full pool, the same
+rule as the count floor in ``admission.admit``: the floor is a
+guarantee, not a reservation.
 
 Every refusal names its level (host, project or role cost) with the
 numbers, and maps to exit 75 at the launch seam (no free slot, try later).
@@ -84,6 +92,39 @@ class Share:
     cpu_ceiling_m: int | None = None
     memory_ceiling_mb: int | None = None
     pids_ceiling: int | None = None
+
+
+#: The built-in price for a role with no ``[resources.role.<name>]``
+#: table: the charge the gate prices it at, named in the verdict. The
+#: operator prices the role for real from the measured report; these
+#: defaults only keep an unpriced role startable until then. One key
+#: per role the loop can launch: the gate, the slices and the charged
+#: sum all read this one table through ``role_charge``.
+DEFAULT_ROLE_CHARGES = {
+    "worker": Usage(cpu_m=1000, memory_mb=2048, pids=100),
+    "reviewer": Usage(cpu_m=500, memory_mb=1024, pids=50),
+    "research": Usage(cpu_m=500, memory_mb=1024, pids=50),
+    "triage": Usage(cpu_m=500, memory_mb=1024, pids=50),
+}
+
+
+def role_charge(roles, role):
+    """``(charge, defaulted)`` for ``role``: the configured price or the default.
+
+    The one resolver for what a launch costs: the gate, the slice
+    limits and the charged sum all price through here, so a default
+    can never run free in one place and charged in another. A role
+    the loop can launch with no configured price runs at its built-in
+    default (``defaulted`` True). Anything else is a LimitsError (exit
+    4): a non-mapping table, or a role the loop cannot launch.
+    """
+    if not isinstance(roles, Mapping):
+        raise LimitsError(f"roles must be a mapping of role names to charges, not {roles!r}")
+    if isinstance(role, str) and role in roles:
+        return _usage(roles[role], f"role {role}"), False
+    if role in prompts.ROLES:
+        return DEFAULT_ROLE_CHARGES[role], True
+    raise LimitsError(f"unknown role {role!r}: no charge is configured for it")
 
 
 #: A foreign claim without a `claimed_at` reads as epoch zero: older
@@ -500,6 +541,61 @@ def _caps(table, host, foreign_used, project):
     return caps, weights
 
 
+def _idle_set(idle):
+    """The idle project names as a set, else a LimitsError naming the shape."""
+    if idle is None:
+        return set()
+    if isinstance(idle, str):
+        raise LimitsError(f"idle projects must be a collection of names, not {idle!r}")
+    try:
+        names = set(idle)
+    except TypeError:
+        raise LimitsError(f"idle projects must be a collection of names, not {idle!r}") from None
+    for name in names:
+        if not isinstance(name, str):
+            raise LimitsError(f"idle projects must be a collection of names, not {idle!r}")
+    return names
+
+
+def _effective_caps(table, host, foreign_used, used_by, project, idle):
+    """``(caps, lenders, borrowed)``: the requester's cap with idle lending.
+
+    ``used_by`` maps project names to charged usage; ``idle`` names the
+    projects with no startable candidate in the pass. Each idle project
+    that is registered (in ``table``) and is not the requester lends its
+    unused share, per dimension: its cap minus its charged use, floored
+    at zero. Only unused share ever moves, so a lender keeps everything
+    it runs on, and a project with a startable candidate is never a
+    lender, so borrowing cannot take a slot its owner is about to fill.
+    The borrower's own ceiling caps the sum, like ``_caps``. Returns
+    ``(effective, base, weights, lenders, borrowed)``: the cap with
+    lending, the cap without it, the total weight, the contributing
+    lenders, and the lent amounts. ``admit`` and ``share_cap`` both
+    decide from here, so the slice limits a launch sets match the
+    numbers the verdict was decided from.
+    """
+    lenders = sorted(name for name in _idle_set(idle) if name in table and name != project)
+    caps, weights = _caps(table, host, foreign_used, project)
+    borrowed = {dim: 0 for dim in DIMS}
+    helping = set()
+    for name in lenders:
+        lender_caps, _weights = _caps(table, host, foreign_used, name)
+        charged = used_by.get(name) if isinstance(used_by, Mapping) else None
+        spent = _usage(charged, f"charged project {name}")
+        for dim in DIMS:
+            spare = lender_caps[dim] - _at(spent, dim)
+            if spare > 0:
+                borrowed[dim] += spare
+                helping.add(name)
+    share = table.get(project, Share())
+    effective = {}
+    for dim in DIMS:
+        ceiling = _ceiling_of(share, dim)
+        lent = caps[dim] + borrowed[dim]
+        effective[dim] = min(lent, ceiling) if ceiling is not None else lent
+    return effective, caps, weights, sorted(helping), borrowed
+
+
 def join(base, shares, foreign=(), *, where):
     """The limits with project shares and foreign claims filled in, validated.
 
@@ -544,13 +640,16 @@ def join(base, shares, foreign=(), *, where):
     return joined
 
 
-def share_cap(limits, project, now):
+def share_cap(limits, project, now, used=None, *, idle=None):
     """`project`'s fair share now: its floor plus its weight of the remainder.
 
-    Ceilings cap it and live foreign claims shrink it, the same formula
-    ``admit`` enforces, so the project-slice limits a launch sets match
-    the numbers the verdict was decided from. None when no host budget
-    is configured, where the gate passes everything.
+    Ceilings cap it and live foreign claims shrink it, and ``idle``
+    projects with no startable candidate lend their unused share on
+    top, the same formula ``admit`` enforces, so the project-slice
+    limits a launch sets match the numbers the verdict was decided
+    from. ``used`` maps project names to charged usage for the lending
+    sum, None reading as nothing charged. None when no host budget is
+    configured, where the gate passes everything.
     """
     if not isinstance(limits, Limits):
         if isinstance(limits, Mapping):
@@ -571,6 +670,10 @@ def share_cap(limits, project, now):
     _pressure_caps(limits.pressure)
     if limits.host is None:
         return None
+    if used is None:
+        used = {}
+    if not isinstance(used, Mapping):
+        raise LimitsError(f"charged usage must be a mapping of project names, not {used!r}")
     host = _usage(limits.host, "host budget")
     table = {name: _share(entry, f"project {name}") for name, entry in limits.projects.items()}
     foreign = [
@@ -582,7 +685,9 @@ def share_cap(limits, project, now):
         memory_mb=sum(entry.memory_mb for entry in live),
         pids=sum(entry.pids for entry in live),
     )
-    caps, _weights = _caps(table, host, foreign_used, project)
+    caps, _base, _weights, _lenders, _borrowed = _effective_caps(
+        table, host, foreign_used, used, project, idle
+    )
     return Usage(**caps)
 
 
@@ -591,16 +696,35 @@ def _live_foreign(foreign, now, gone_s):
     return [entry for entry in foreign if now - entry.claimed_at <= gone_s]
 
 
-def admit(request, charged, limits, now, pressure=None):
+def _default_note(role, cost):
+    """The verdict tail naming the built-in price an unpriced role ran at."""
+    return (
+        f"; role {role!r} has no price: default "
+        f"({_n(cost.cpu_m)} cpu_m, {_n(cost.memory_mb)} memory_mb, "
+        f"{_n(cost.pids)} pids) applied"
+    )
+
+
+def _borrow_note(borrowed, lenders):
+    """The verdict tail naming the lent share a verdict was decided from."""
+    lent = ", ".join(f"{_n(borrowed[dim])} {dim}" for dim in DIMS if borrowed[dim] > 0)
+    return f"; borrowed {lent} from idle {', '.join(lenders)}"
+
+
+def admit(request, charged, limits, now, pressure=None, *, idle=None):
     """Whether ``request`` may start now against ``charged`` under ``limits``.
 
     Pure: the caller passes the charged usage, the clock reading and the
-    pressure reading in, so no sum here can go stale. A missing host
+    pressure reading in, so no sum here can go stale. ``idle`` names the
+    other projects with no startable candidate in the pass: their unused
+    share joins the requester's cap, up to its ceiling and the host
+    budget, and the verdict names the lent amounts. A missing host
     budget passes everything. A saturated pressure reading refuses even
     when shares are free; an unknown reading (None, the default) never
     blocks. Ceilings hold always; a project below its floor in every full
     dimension starts past a full pool; a charge bigger than the pool is a
-    role-cost refusal even on an empty host.
+    role-cost refusal even on an empty host. A role with no price runs
+    at its built-in default, named in the reason.
     """
     request = _request(request)
     if not isinstance(charged, Charged):
@@ -635,9 +759,8 @@ def admit(request, charged, limits, now, pressure=None):
         for name in charged.by_project
     }
     described = f"launch {request.project}/{request.role}"
-    if request.role not in limits.roles:
-        raise LimitsError(f"unknown role {request.role!r}: no charge is configured for it")
-    cost = _usage(limits.roles[request.role], f"role {request.role}")
+    cost, defaulted = role_charge(limits.roles, request.role)
+    extra = _default_note(request.role, cost) if defaulted else ""
     foreign = [
         _claim(entry, f"foreign claim {index}") for index, entry in enumerate(limits.foreign)
     ]
@@ -684,14 +807,16 @@ def admit(request, charged, limits, now, pressure=None):
                 ROLE_COST,
                 f"{described} refused: {request.role} costs {_n(_at(cost, dim))} {dim}, "
                 f"above {_n(_at(avail, dim))} available "
-                f"({_n(_at(host, dim))} host less {_n(_at(foreign_used, dim))} foreign)",
+                f"({_n(_at(host, dim))} host less {_n(_at(foreign_used, dim))} foreign)" + extra,
                 total,
                 used,
                 cost,
             )
     table = {name: _share(entry, f"project {name}") for name, entry in limits.projects.items()}
     share = table.get(request.project, Share())
-    caps, weights = _caps(table, host, foreign_used, request.project)
+    caps, base, weights, lenders, borrowed = _effective_caps(
+        table, host, foreign_used, by_project, request.project, idle
+    )
     ceiling_hit = next(
         (
             dim
@@ -707,19 +832,24 @@ def admit(request, charged, limits, now, pressure=None):
             False,
             PROJECT_CEILING,
             f"{described} refused: {request.project} at {_n(_at(used, ceiling_hit))} "
-            f"of {_n(ceiling)} {ceiling_hit} ceiling",
+            f"of {_n(ceiling)} {ceiling_hit} ceiling" + extra,
             total,
             used,
             cost,
         )
     over_share = next((dim for dim in DIMS if _at(used, dim) + _at(cost, dim) > caps[dim]), None)
     if over_share is not None:
+        lent = ""
+        if lenders and borrowed[over_share] > 0:
+            lent = (
+                f"; borrowed {_n(borrowed[over_share])} {over_share} from idle {', '.join(lenders)}"
+            )
         return Verdict(
             False,
             PROJECT_SHARE,
             f"{described} refused: {request.project} over its {_n(caps[over_share])} "
             f"{over_share} share (floor {_n(_floor(share, over_share))}, "
-            f"weight {_n(share.weight)} of {_n(weights)})",
+            f"weight {_n(share.weight)} of {_n(weights)})" + lent + extra,
             total,
             used,
             cost,
@@ -736,7 +866,7 @@ def admit(request, charged, limits, now, pressure=None):
             HOST_FULL,
             f"{described} refused: host full for {names}; "
             f"{request.project} at {_n(_at(used, full[0]))} "
-            f"{full[0]}, floor {_n(_floor(share, full[0]))}",
+            f"{full[0]}, floor {_n(_floor(share, full[0]))}" + extra,
             total,
             used,
             cost,
@@ -749,6 +879,8 @@ def admit(request, charged, limits, now, pressure=None):
             + " below its floor in "
             + ", ".join(f"{dim} ({_n(_at(used, dim))} of {_n(_floor(share, dim))})" for dim in full)
         )
+    short = any(_at(used, dim) + _at(cost, dim) > base[dim] for dim in DIMS)
+    lent = _borrow_note(borrowed, lenders) if short and lenders else ""
     return Verdict(
         True,
         OK,
@@ -757,7 +889,9 @@ def admit(request, charged, limits, now, pressure=None):
             f"{dim} {_n(_at(used, dim) + _at(cost, dim))} of {_n(_at(avail, dim))}" for dim in DIMS
         )
         + " within host, share and ceiling"
-        + detail,
+        + detail
+        + lent
+        + extra,
         total,
         used,
         cost,
@@ -771,12 +905,13 @@ class Tables:
     ``host`` is the ``[resources.host]`` machine total, None when the
     file sets no budget: no enforcement, the gate passes everything.
     ``roles`` holds only the roles with a ``[resources.role.<name>]``
-    table; ``config`` prices every other known role at zero, and the
-    launch refuses an unpriced role while a host budget is set. ``pressure``
-    is the ``[resources.pressure]`` saturation line, None when the file
-    sets none: the conservative built-ins decide. Tables never come
-    from the project file or a repo entry: the host budget is one machine
-    fact, and those layers read as unknown settings instead.
+    table; ``role_charge`` prices every other launchable role at its
+    built-in default, and the doctor warns on each one missing.
+    ``pressure`` is the ``[resources.pressure]`` saturation line, None
+    when the file sets none: the conservative built-ins decide. Tables
+    never come from the project file or a repo entry: the host budget
+    is one machine fact, and those layers read as unknown settings
+    instead.
     """
 
     host: Usage | None
@@ -851,8 +986,8 @@ def check_tables(raw, where):
     Strict on the ``[private]`` precedent: unknown tables (there is no
     project or instance layer at host level), unknown keys, unknown role
     names, and partial host triples are SettingsError naming the file
-    and the key. A missing role table prices that role at zero later,
-    and the launch refuses that role while a host budget is set.
+    and the key. A missing role table runs that role at its built-in
+    default, named in the verdict and warned in the doctor rows.
     """
     if raw is None:
         return None
@@ -886,12 +1021,14 @@ def check_tables(raw, where):
 
 
 def config(resolved=None):
-    """The effective host-level budget as Limits: the budget or None, every role's charge.
+    """The effective host-level budget as Limits: the budget plus configured prices.
 
-    Unpriced roles cost nothing here; the launch refuses them while a
-    host budget is set, so a zero charge never runs free. Project shares
-    come from the project registry and foreign claims from the ledger
-    ticket; this is the host part only. Raises SettingsError when
+    ``roles`` holds only the roles with a ``[resources.role.<name>]``
+    table; ``role_charge`` prices every other launchable role at its
+    built-in default, so an unpriced role never runs free and callers
+    must never read a zero here as a price. Project shares come from
+    the project registry and foreign claims from the ledger ticket;
+    this is the host part only. Raises SettingsError when
     ``resources.gone_s`` is out of range.
     """
     resolved = resolved if resolved is not None else settings.load()
@@ -899,12 +1036,9 @@ def config(resolved=None):
     gone_s = resolved["resources.gone_s"]
     if isinstance(gone_s, bool) or not isinstance(gone_s, int) or gone_s < 0:
         raise settings.SettingsError(f"resources.gone_s {gone_s!r} must be zero or more")
-    roles = {name: Usage() for name in prompts.ROLES}
-    if tables is not None:
-        roles.update(tables.roles)
     return Limits(
         host=tables.host if tables is not None else None,
-        roles=dict(roles),
+        roles=dict(tables.roles) if tables is not None else {},
         gone_s=gone_s,
         pressure=(tables.pressure if tables is not None else None),
     )
@@ -1324,9 +1458,11 @@ def charge_live_units(view, live_by_owner, names, roles):
     agent with no ticket project pays its prefix owner, never an empty
     name. A listed unit with no registry entry reads as the default
     role with no ticket, so it still charges its owner. A missing role
-    reads as the default role, and an unpriced role charges zero (the
-    launch refuses those instead, so zero never runs free). A crashed
-    agent, registry live but unit gone, holds no share.
+    reads as the default role, and a launchable role with no price
+    charges its built-in default through ``role_charge``, so the sum
+    matches what the gate priced. A role the loop cannot launch charges
+    zero, never raising inside the accounting. A crashed agent,
+    registry live but unit gone, holds no share.
     """
     entries = {}
     for entry, _state in view:
@@ -1353,8 +1489,10 @@ def charge_live_units(view, live_by_owner, names, roles):
             ticket = entry.get("ticket") or {}
             named = ticket.get("project") if isinstance(ticket, dict) else None
             charged_for = named if isinstance(named, str) and named in names else owner
-            found = roles.get(role)
-            cost = _usage(found if found is not None else Usage(), f"role {role}")
+            try:
+                cost, _defaulted = role_charge(roles, role)
+            except LimitsError:
+                cost = Usage()
             total = Usage(
                 cpu_m=total.cpu_m + cost.cpu_m,
                 memory_mb=total.memory_mb + cost.memory_mb,

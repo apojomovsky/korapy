@@ -1247,7 +1247,7 @@ class MappingLimitsBranch(unittest.TestCase):
                     )
         self.assertEqual(R.LimitsError.exit_code, 4)
 
-    def test_missing_or_null_roles_charge_zero(self):
+    def test_missing_or_null_roles_charge_the_default(self):
         rows = view((entry("a1", role="worker"), "live"))
         host = {"cpu_m": 8000, "memory_mb": 16000, "pids": 4096}
         for limits in ({"host": dict(host)}, {"host": dict(host), "roles": None}):
@@ -1262,7 +1262,9 @@ class MappingLimitsBranch(unittest.TestCase):
                     live_by_owner={"proj-a": ["a1"]},
                     project_names={"proj-a"},
                 )
-                self.assertEqual(section["charged"], {"cpu_m": 0, "memory_mb": 0, "pids": 0})
+                self.assertEqual(
+                    section["charged"], {"cpu_m": 1000, "memory_mb": 2048, "pids": 100}
+                )
 
     def test_non_limits_and_a_non_mapping_listing_raise(self):
         rows = view((entry("a1", role="worker"), "live"))

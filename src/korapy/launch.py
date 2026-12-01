@@ -352,7 +352,8 @@ def _slice_props(decided, roles, role, controllers_read):
     if decided.host is None:
         return {}
     available = units.delegated_controllers(read=controllers_read)
-    charge = roles.get(prompts.DEFAULT_ROLE if role is None else role) or resources.Usage()
+    name = prompts.DEFAULT_ROLE if role is None else role
+    charge, _defaulted = resources.role_charge(roles, name)
     return {
         "slice": units.project_slice(decided.project),
         "memory_max": charge.memory_mb,
@@ -387,29 +388,6 @@ def _ensure_slices(decided, run):
     )
 
 
-def _require_role_price(tgt, role, where):
-    """Refuse an unpriced role while a host budget is set (exit 4).
-
-    With a host budget every launch is charged by role: a role with no
-    ``[resources.role.<name>]`` table would run free and set no per-agent
-    limits, so the launch refuses instead, naming the role, the missing
-    table and the host config file. With no host budget the gate passes
-    everything and unpriced roles launch untouched. Unknown roles are
-    not priced either, but they stay a ``LimitsError`` from the budget
-    gate: no table could exist for them.
-    """
-    name = prompts.DEFAULT_ROLE if role is None else role
-    if name not in prompts.ROLES:
-        return
-    tables = tgt.resolved.resources
-    if tables is None or name not in tables.roles:
-        raise LaunchError(
-            f"role {name!r} has no [resources.role.{name}] price in {where}: "
-            "the host budget is set, so every launch is charged; "
-            "add the table to price this role"
-        )
-
-
 def admit(
     tgt,
     number,
@@ -421,6 +399,7 @@ def admit(
     now_fn=None,
     pressure_fn=None,
     controllers_read=None,
+    idle=None,
 ):
     """Refuse a ticket that is already live, a pressured host, or a host with no free slot.
 
@@ -441,7 +420,10 @@ def admit(
     the CLI passes the production reader. With no host budget the gate
     passes everything and the pressure seam is never called. `role` is
     the prompt role being launched, None reading as worker: the budget
-    prices its charge. `controllers_read(path)` reads the delegated
+    prices its charge, an unpriced role at its built-in default (named
+    in the refusal reason). `idle` names the other projects with no
+    startable candidate in the pass: their unused share joins this
+    launch's cap. `controllers_read(path)` reads the delegated
     controllers, None reading the real file: with a host budget a
     missing required controller refuses here (exit 4), before the
     launch makes any worktree or session. With no host budget the
@@ -469,7 +451,6 @@ def admit(
         shares = projects.budget_shares(registered, total_cap=tgt.resolved["admission.total_cap"])
         limits = resources.join(base, shares, ledger.get("foreign", []), where=where)
         now = (now_fn or time.time)()
-        _require_role_price(tgt, role, where)
         units.delegated_controllers(read=controllers_read)
     refusal = disk.refusal_text(tgt.resolved, usage=usage)
     if refusal is not None:
@@ -510,10 +491,15 @@ def admit(
         limits,
         now,
         pressure=(pressure_fn() if pressure_fn is not None else None),
+        idle=idle,
     )
     if not budget.allowed:
         raise CapFull(budget.reason)
-    return Budget(host=limits.host, share=resources.share_cap(limits, key, now), project=key)
+    return Budget(
+        host=limits.host,
+        share=resources.share_cap(limits, key, now, used=charged.by_project, idle=idle),
+        project=key,
+    )
 
 
 def _ticket_root(tgt, number):
@@ -874,6 +860,7 @@ def launch(
     pressure_fn=None,
     ssh_probe=None,
     gh_login=None,
+    idle=None,
 ):
     """Start a new agent for ticket `number`. Returns `(unit, workdir)`.
 
@@ -957,6 +944,7 @@ def launch(
                 now_fn=now_fn,
                 pressure_fn=pressure_fn,
                 controllers_read=controllers_read,
+                idle=idle,
             )
         raise
     adapter = _adapter(selection.runtime)
@@ -978,6 +966,7 @@ def launch(
             now_fn=now_fn,
             pressure_fn=pressure_fn,
             controllers_read=controllers_read,
+            idle=idle,
         )
         chains = selection.chains
         workdir, branch = worktrees.ensure_worktree(
@@ -1004,6 +993,7 @@ def launch(
             now_fn=now_fn,
             pressure_fn=pressure_fn,
             controllers_read=controllers_read,
+            idle=idle,
         )
         prompt = prompts.with_heartbeat(prompt)
         leaves = _leaves(tgt, number)
@@ -1253,6 +1243,7 @@ def resume(
     controllers_read=None,
     ssh_probe=None,
     gh_login=None,
+    idle=None,
 ):
     """Resume ticket `number`'s newest session of `role` in a new unit.
 
@@ -1344,6 +1335,7 @@ def resume(
             now_fn=now_fn,
             pressure_fn=pressure_fn,
             controllers_read=controllers_read,
+            idle=idle,
         )
         workdir, _branch = worktrees.ensure_worktree(
             tgt.clone,
@@ -1365,6 +1357,7 @@ def resume(
             now_fn=now_fn,
             pressure_fn=pressure_fn,
             controllers_read=controllers_read,
+            idle=idle,
         )
         # A concurrent launch of this ticket may have added a newer
         # generation between the pre-lock read and this lock: resolve

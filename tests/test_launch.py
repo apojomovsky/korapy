@@ -746,33 +746,72 @@ class BudgetWiringTest(OpsCase):
         self.assertIn("unknown role ''", str(caught.exception))
         self.assertEqual(caught.exception.exit_code, 4)
 
-    def test_an_unpriced_role_under_a_host_budget_is_refused_with_4(self):
+    def test_an_unpriced_role_under_a_host_budget_runs_at_its_default(self):
         self.host_config(HOST_BUDGET + WORKER_PRICE)
-        with self.assertRaisesRegex(launch.LaunchError, "reviewer") as caught:
-            self.admit(role="reviewer")
-        self.assertEqual(caught.exception.exit_code, 4)
-        self.assertIn("[resources.role.reviewer]", str(caught.exception))
-        self.assertIn("config.toml", str(caught.exception))
-        self.assertEqual(launchcli._exit_code(caught.exception), 4)
+        self.register_web()
+        decided = self.admit(role="reviewer")
+        self.assertEqual(decided.project, "web")
+        self.assertIsNotNone(decided.share)
+        self.assertEqual(decided.share.cpu_m, 8000)
 
-    def test_an_unpriced_launch_starts_nothing(self):
+    def test_a_default_share_refusal_names_the_default_price(self):
+        self.host_config(
+            "[resources.host]\ncpu_m = 2000\nmemory_mb = 16000\npids = 4096\n" + WORKER_PRICE
+        )
+        self.register_web()
+        self.system.units["korapy-agent-lib-6"] = "active"
+        self.system.units["korapy-agent-lib-7"] = "active"
+        with self.assertRaises(launch.CapFull) as caught:
+            self.admit(role="triage")
+        self.assertEqual(caught.exception.exit_code, 75)
+        self.assertIn("default", str(caught.exception))
+        self.assertIn("triage", str(caught.exception))
+
+    def test_an_unpriced_role_launches_with_its_default_charge(self):
         self.host_config(HOST_BUDGET + WORKER_PRICE)
-        with self.assertRaises(launch.LaunchError):
-            launch.launch(
-                self.target("lib"),
-                5,
-                "do the thing",
-                title="feat: add the thing",
-                role="reviewer",
-                list_fn=self.system.list_fn,
-                run=self.system.run,
-                usage=roomy,
-                host_ledger_fn=self.system.host_ledger_fn,
-                controllers_read=lambda path: "cpu memory pids",
-            )
-        self.assertEqual(self.system.started, [])
-        self.assertFalse(os.path.exists(self.session("lib", 5)))
-        self.assertEqual(self.worktrees_of("lib"), [])
+        self.register_web()
+        unit, _ = launch.launch(
+            self.target("lib"),
+            5,
+            "do the thing",
+            title="feat: add the thing",
+            role="reviewer",
+            list_fn=self.system.list_fn,
+            run=self.system.run,
+            usage=roomy,
+            host_ledger_fn=self.system.host_ledger_fn,
+            controllers_read=lambda path: "cpu memory pids",
+        )
+        self.assertEqual(unit, "korapy-agent-lib-5")
+        agent = self.system.started[-1]
+        self.assertIn("--property=MemoryMax=1024M", agent)
+        self.assertIn("--property=Slice=korapy-web.slice", agent)
+
+    def test_borrowing_from_an_idle_project_admits_past_the_share(self):
+        self.host_config(
+            "[resources.host]\ncpu_m = 2000\nmemory_mb = 16000\npids = 4096\n"
+            + WORKER_PRICE
+            + REVIEWER_PRICE
+        )
+        self.register_web()
+        other_root = os.path.join(self.tmp, "other-ops")
+        os.makedirs(other_root)
+        self.register_project("other", "other-agent-", other_root)
+        self.system.units["korapy-agent-lib-6"] = "active"
+
+        def by_prefix(prefix):
+            return [
+                (name, state, "running")
+                for name, state in self.system.units.items()
+                if name.startswith(prefix)
+            ]
+
+        with self.assertRaises(launch.CapFull) as caught:
+            self.admit(list_fn=by_prefix)
+        self.assertIn("share", str(caught.exception))
+        decided = self.admit(list_fn=by_prefix, idle={"other"})
+        self.assertEqual(decided.project, "web")
+        self.assertEqual(decided.share.cpu_m, 2000)
 
     def test_a_priced_reviewer_launches_with_its_own_charge(self):
         self.host_config(HOST_BUDGET + WORKER_PRICE + REVIEWER_PRICE)

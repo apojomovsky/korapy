@@ -224,8 +224,8 @@ OPTIONAL_CONTROLLERS = ("cpuset", "io")
 def _limit(value, name):
     """The numeric limit, or None when unset; a bad limit is a usage error.
 
-    None and zero read as unset: an unpriced role costs nothing and sets
-    no property. Anything else must be a positive number.
+    None and zero read as unset: no property is set. Anything else
+    must be a positive number.
     """
     if value is None:
         return None

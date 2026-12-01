@@ -1311,5 +1311,167 @@ class CapacityReportShape(unittest.TestCase):
         self.assertIs(report["pressure"]["saturated"], False)
 
 
+class BorrowIdleShare(unittest.TestCase):
+    """A project's share is a guarantee, not a ceiling.
+
+    Projects with no startable candidate in the pass lend their unused
+    share to a project that has one, up to the borrower's ceiling and
+    the host budget. A project with a startable candidate never lends,
+    so floors stay protected. The idle set is plain data in, like
+    every other admit input.
+    """
+
+    def two_projects(self, **over):
+        projects = {"web": {"weight": 1}, "other": {"weight": 1}}
+        projects.update(over)
+        return limits(host=(8000, 16000, 4096), projects=projects)
+
+    def test_an_idle_neighbors_unused_share_is_borrowable(self):
+        host = self.two_projects()
+        load = charged(total=(4000, 0, 0), by_project={"web": (4000, 0, 0)})
+        refused = R.admit(req("web", "worker"), load, host, NOW)
+        self.assertEqual((refused.allowed, refused.code), (False, "project-share"))
+        verdict = R.admit(req("web", "worker"), load, host, NOW, idle={"other"})
+        self.assertEqual((verdict.allowed, verdict.code), (True, "ok"))
+        self.assertIn("borrowed", verdict.reason)
+
+    def test_two_busy_projects_hold_their_shares(self):
+        host = self.two_projects()
+        load = charged(total=(6000, 0, 0), by_project={"web": (4000, 0, 0), "other": (2000, 0, 0)})
+        verdict = R.admit(req("web", "worker"), load, host, NOW, idle=set())
+        self.assertEqual((verdict.allowed, verdict.code), (False, "project-share"))
+        self.assertIn("4000", verdict.reason)
+        self.assertNotIn("borrowed", verdict.reason)
+
+    def test_a_floor_under_pressure_is_never_borrowed_from(self):
+        host = limits(
+            host=(8000, 16000, 4096),
+            projects={
+                "web": {"weight": 1, "cpu_floor_m": 1000},
+                "other": {"weight": 1, "cpu_floor_m": 3000},
+            },
+        )
+        # Shares split the remainder after the floors: web 3000, other 5000.
+        load = charged(total=(5000, 0, 0), by_project={"web": (3000, 0, 0), "other": (2000, 0, 0)})
+        # Other sits below its floor with a startable candidate, so it is
+        # not idle: web stays refused even though the host has room.
+        verdict = R.admit(req("web", "worker"), load, host, NOW)
+        self.assertEqual((verdict.allowed, verdict.code), (False, "project-share"))
+        self.assertIn("3000", verdict.reason)
+
+    def test_borrowing_stops_at_the_borrowers_ceiling(self):
+        host = self.two_projects(web={"weight": 1, "cpu_ceiling_m": 3500})
+        load = charged(total=(3000, 0, 0), by_project={"web": (3000, 0, 0)})
+        verdict = R.admit(req("web", "worker"), load, host, NOW, idle={"other"})
+        self.assertEqual((verdict.allowed, verdict.code), (False, "project-ceiling"))
+
+    def test_borrowing_stops_at_the_host_budget(self):
+        host = self.two_projects()
+        live = claim("desktop", cpu_m=7500, memory_mb=0, pids=0, at=NOW)
+        host = R.Limits(
+            host=host.host,
+            projects=dict(host.projects),
+            roles=dict(host.roles),
+            foreign=[live],
+            gone_s=host.gone_s,
+        )
+        load = charged(total=(0, 0, 0))
+        verdict = R.admit(req("web", "worker"), load, host, NOW, idle={"other"})
+        self.assertEqual((verdict.allowed, verdict.code), (False, "role-cost"))
+
+    def test_a_refusal_names_only_the_refusing_dimensions_lending(self):
+        host = self.two_projects()
+        load = charged(total=(3000, 15000, 0), by_project={"web": (3000, 15000, 0)})
+        verdict = R.admit(req("web", "worker"), load, host, NOW, idle={"other"})
+        self.assertEqual((verdict.allowed, verdict.code), (False, "project-share"))
+        self.assertIn("borrowed 8000 memory_mb from idle other", verdict.reason)
+        self.assertNotIn("cpu_m", verdict.reason.split("borrowed", 1)[1])
+
+    def test_an_unknown_idle_name_lends_nothing(self):
+        host = self.two_projects()
+        load = charged(total=(4000, 0, 0), by_project={"web": (4000, 0, 0)})
+        verdict = R.admit(req("web", "worker"), load, host, NOW, idle={"ghost"})
+        self.assertEqual((verdict.allowed, verdict.code), (False, "project-share"))
+        self.assertNotIn("borrowed", verdict.reason)
+
+    def test_borrowing_only_counts_when_the_share_alone_falls_short(self):
+        host = self.two_projects()
+        verdict = R.admit(req("web", "worker"), charged(), host, NOW, idle={"other"})
+        self.assertEqual((verdict.allowed, verdict.code), (True, "ok"))
+        self.assertNotIn("borrowed", verdict.reason)
+
+    def test_share_cap_grows_with_idle_borrowing(self):
+        host = self.two_projects()
+        plain = R.share_cap(host, "web", NOW)
+        self.assertEqual(plain.cpu_m, 4000)
+        # share_cap prices the same formula admit enforces: the idle
+        # neighbor's unused share joins the cap, so the slice limits a
+        # launch sets match the numbers the verdict was decided from.
+        borrowed = R.share_cap(host, "web", NOW, idle={"other"})
+        self.assertEqual(borrowed.cpu_m, 8000)
+        spent = R.share_cap(host, "web", NOW, used={"other": triple(4000, 0, 0)}, idle={"other"})
+        self.assertEqual(spent.cpu_m, 4000)
+
+    def test_share_cap_borrowing_stops_at_the_ceiling(self):
+        host = self.two_projects(web={"weight": 1, "cpu_ceiling_m": 3500})
+        borrowed = R.share_cap(host, "web", NOW, idle={"other"})
+        self.assertEqual(borrowed.cpu_m, 3500)
+
+
+class DefaultRolePrices(unittest.TestCase):
+    """Every role the loop can launch has a built-in default price.
+
+    A role with no `[resources.role.<name>]` table runs at its default
+    instead of refusing, and the verdict says which default applied, so
+    the operator prices the role from the measured report instead of
+    from a refusal. Truly unknown roles stay a configuration error.
+    """
+
+    def worker_only(self, host=(8000, 16000, 4096)):
+        return limits(host=host, roles={"worker": dict(WORKER)})
+
+    def test_an_unpriced_launchable_role_runs_at_its_default(self):
+        verdict = R.admit(req("web", "triage"), charged(), self.worker_only(), NOW)
+        self.assertEqual((verdict.allowed, verdict.code), (True, "ok"))
+        self.assertIn("triage", verdict.reason)
+        self.assertIn("default", verdict.reason)
+
+    def test_a_default_charge_counts_against_the_share(self):
+        host = self.worker_only(host=(2000, 16000, 4096))
+        load = charged(total=(1800, 0, 0), by_project={"web": (1800, 0, 0)})
+        verdict = R.admit(req("web", "triage"), load, host, NOW)
+        self.assertEqual((verdict.allowed, verdict.code), (False, "project-share"))
+        self.assertIn("default", verdict.reason)
+
+    def test_a_truly_unknown_role_stays_a_configuration_error(self):
+        with self.assertRaises(R.LimitsError) as caught:
+            R.admit(req("web", "auditor"), charged(), self.worker_only(), NOW)
+        self.assertIn("auditor", str(caught.exception))
+        self.assertEqual(R.LimitsError.exit_code, 4)
+
+    def test_role_charge_names_the_default(self):
+        cost, defaulted = R.role_charge({"worker": dict(WORKER)}, "triage")
+        self.assertTrue(defaulted)
+        self.assertEqual(cost, R.DEFAULT_ROLE_CHARGES["triage"])
+        cost, defaulted = R.role_charge({"worker": dict(WORKER)}, "worker")
+        self.assertFalse(defaulted)
+        self.assertEqual(cost, R.Usage(1000, 2048, 100))
+
+    def test_role_charge_refuses_an_unknown_role(self):
+        with self.assertRaises(R.LimitsError):
+            R.role_charge({"worker": dict(WORKER)}, "auditor")
+
+    def test_every_launchable_role_has_a_default_price(self):
+        """The default table and the loop's roles are one fact."""
+        self.assertEqual(set(R.DEFAULT_ROLE_CHARGES), set(prompts.ROLES))
+
+    def test_an_unpriced_launchable_role_charges_its_default(self):
+        rows = [({"id": "pa-lib-5", "role": "triage", "ticket": None}, "live")]
+        charged_units, _per_unit = R.charge_live_units(
+            rows, {"proj-a": ["pa-lib-5"]}, {"proj-a"}, {"worker": dict(WORKER)}
+        )
+        self.assertEqual(charged_units.total, R.DEFAULT_ROLE_CHARGES["triage"])
+
+
 if __name__ == "__main__":
     unittest.main()

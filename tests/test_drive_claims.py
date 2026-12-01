@@ -32,10 +32,12 @@ class FakeLauncher:
 
     def __init__(self):
         self.calls = []
+        self.idle_sets = []
         self.errors = {}
 
-    def __call__(self, project, repo, number, kind, agent, title, *, now, author=None):
+    def __call__(self, project, repo, number, kind, agent, title, *, now, author=None, idle=()):
         self.calls.append((project, repo, number, kind, agent, title, author))
+        self.idle_sets.append(frozenset(idle))
         if (repo, number) in self.errors:
             raise self.errors[(repo, number)]
         return f"{agent}-unit"
@@ -104,6 +106,41 @@ def drive_pass(
     values.update(fields)
     values.setdefault("driven", fallback_driven)
     return drive.run_pass(**values)
+
+
+class IdleProjectsTest(unittest.TestCase):
+    """The pass's idle set: projects with no startable candidate.
+
+    The budget gate lends an idle project's unused share, so the pass
+    computes this after gating and hands it to every launch.
+    """
+
+    def gated(self, project, verdict="start", number=7):
+        return drive.Gated(
+            project=project,
+            repo="app",
+            number=number,
+            kind="start",
+            verdict=verdict,
+            reason=f"app#{number} test row",
+            code="",
+        )
+
+    def test_a_project_with_no_proceeding_row_is_idle(self):
+        rows = [self.gated("blue"), self.gated("green", verdict="skip")]
+        self.assertEqual(drive.idle_projects(rows, ["blue", "green"]), frozenset({"green"}))
+
+    def test_a_project_with_no_row_at_all_is_idle(self):
+        rows = [self.gated("blue")]
+        self.assertEqual(drive.idle_projects(rows, ["blue", "green"]), frozenset({"green"}))
+
+    def test_two_busy_projects_leave_nothing_idle(self):
+        rows = [self.gated("blue"), self.gated("green", number=8)]
+        self.assertEqual(drive.idle_projects(rows, ["blue", "green"]), frozenset())
+
+    def test_no_rows_and_no_projects_is_empty(self):
+        self.assertEqual(drive.idle_projects([], []), frozenset())
+        self.assertEqual(drive.idle_projects(None, None), frozenset())
 
 
 class MintTest(unittest.TestCase):
@@ -183,6 +220,41 @@ class ClaimLaunchTest(unittest.TestCase):
         self.assertIn("started", out)
         self.assertTrue(out.splitlines()[-1].startswith("pass:"))
         self.assertIn("started 1", out.splitlines()[-1])
+
+    def test_the_pass_hands_idle_projects_to_every_launch(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        fake = FakeTracker([reading(repo="app", number=7, title="Title 7", updated_at=1900.0)])
+        launcher = FakeLauncher()
+        code, out, err = self.run_claims(
+            store, [("blue", [("app", 7, "start")]), ("green", [])], fake, launcher
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        self.assertEqual(len(launcher.calls), 1)
+        # Green has no startable candidate, so the pass lends its share.
+        self.assertEqual(launcher.idle_sets, [frozenset({"green"})])
+
+    def test_two_busy_projects_hand_an_empty_idle_set(self):
+        store = stored(self.db, [("app", 7, "open"), ("app", 8, "open")])
+        self.addCleanup(store.close)
+        fake = FakeTracker(
+            [
+                reading(repo="app", number=7, title="Title 7", updated_at=1900.0),
+                reading(repo="app", number=8, title="Title 8", updated_at=1900.0),
+            ]
+        )
+        launcher = FakeLauncher()
+        code, out, err = self.run_claims(
+            store,
+            [("blue", [("app", 7, "start")]), ("green", [("app", 8, "start")])],
+            fake,
+            launcher,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        self.assertEqual(len(launcher.calls), 2)
+        self.assertEqual(launcher.idle_sets, [frozenset(), frozenset()])
 
     def test_a_fresh_research_row_launches_with_the_research_kind(self):
         store = stored(self.db, [("app", 7, "open")])

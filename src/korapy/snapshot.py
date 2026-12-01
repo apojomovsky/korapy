@@ -334,8 +334,10 @@ def resources_section(
     project whose listing owns it, never an empty name. A registry
     entry whose unit is gone holds no share and reads zero, as does
     every entry of another state; only listed units charge. A missing
-    role reads as the default role, and an unpriced role reads as
-    zero. `live_by_owner` maps an owning project to its live unit
+    role reads as the default role, and a launchable role with no price
+    charges its built-in default through `resources.role_charge`, so
+    the snapshot matches what the gate priced. `live_by_owner` maps an
+    owning project to its live unit
     names as `resources.live_units_by_owner` builds it; `project_names`
     holds the registered project names, passed explicitly rather than
     derived from the listing keys. `host` scopes nothing in the sum,

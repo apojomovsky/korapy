@@ -910,6 +910,7 @@ class SealTest(unittest.TestCase):
                 ("doctor.py", "systemctl", "_check_drive_timer"),
                 ("resourcedoctor.py", "systemctl", "load_slice_actual"),
                 ("resourcedoctor.py", "systemctl", "_check_slices"),
+                ("resourcedoctor.py", "systemctl", "load_unit_accounting"),
             },
         )
 

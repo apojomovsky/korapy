@@ -207,7 +207,8 @@ class SnapshotCapTest(PrefixOps):
         self.assertEqual(doc["capacity"]["by_project"], {"ops": 1})
         self.assertIn(unit, [row["id"] for row in doc["agents"]])
         self.assertEqual(
-            doc["resources"]["by_project"], {"ops": {"cpu_m": 0, "memory_mb": 0, "pids": 0}}
+            doc["resources"]["by_project"],
+            {"ops": {"cpu_m": 1000, "memory_mb": 2048, "pids": 100}},
         )
 
 
