@@ -821,6 +821,23 @@ class ProductionRepromptWiringTest(unittest.TestCase):
             with self.assertRaises(launch.LaunchError):
                 resume_one(REPO, NUMBER, self.tgt, "record this")
 
+    def test_a_disagreeing_project_raises_without_a_resumed_unit(self):
+        from korapy import launch
+
+        fake = FakeLaunchResume()
+        resume_one = drive.production_reprompt_resume(
+            self.registered,
+            store=FakeStore([]),
+            hold_label="paused",
+            now=1234.0,
+            hold_disagreements={"blue": ["paused", "stopped"]},
+        )
+        with mock.patch.object(drive.launch, "resume", fake):
+            with self.assertRaises(launch.LaunchError) as ctx:
+                resume_one(REPO, NUMBER, self.tgt, "record this")
+        self.assertIn("conflicting", str(ctx.exception))
+        self.assertEqual(fake.calls, [])
+
     def test_an_unknown_project_raises_without_calling_resume(self):
         from korapy import launch
 

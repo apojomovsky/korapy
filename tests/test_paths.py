@@ -10,6 +10,7 @@ from korapy import paths
 from korapy import projects
 from korapy import registry
 from korapy import units
+from korapy.github import readcache
 
 HOME = os.path.expanduser("~")
 
@@ -18,13 +19,16 @@ class NameGrammar(unittest.TestCase):
     """The name grammar lives in one place: `paths.REPO_NAME`.
 
     Unit prefixes, well-formed unit names, ticket dirs, role
-    session dirs, project names and registry names all build from
-    it, so one edit changes every reader and no second literal can
-    drift.
+    session dirs, project names, registry names and cache-key parts
+    all build from it, so one edit changes every reader and no
+    second literal can drift.
     """
 
     def test_prefix_is_the_shared_pattern(self):
         self.assertIs(units._PREFIX, paths.REPO_NAME)
+
+    def test_cache_key_parts_share_the_grammar(self):
+        self.assertIs(readcache._SAFE_PART, paths.REPO_NAME)
 
     def test_plain_names_are_the_shared_pattern(self):
         self.assertIs(projects._NAME, paths.REPO_NAME)
@@ -43,7 +47,7 @@ class NameGrammar(unittest.TestCase):
     def test_the_grammar_literal_appears_only_once(self):
         literal = r"[A-Za-z0-9_][A-Za-z0-9_.-]*"
         sources = "".join(
-            inspect.getsource(module) for module in (paths, units, projects, registry)
+            inspect.getsource(module) for module in (paths, units, projects, registry, readcache)
         )
         self.assertEqual(sources.count(literal), 1)
 

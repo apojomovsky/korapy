@@ -2454,19 +2454,25 @@ def ready_labels_for(registered):
 
 
 def hold_labels_for(registered):
-    """Per-project `board.hold_label`: `{name: label}`. Pure lookup.
+    """Per-project `board.hold_label`: `({name: label}, {name: [labels]})`. Pure lookup.
 
-    The one resolver for a pass: `_pass` and the claiming pass resolve
+    The one resolver for a pass: the plan and claiming passes resolve
     once and pass each project's value to its policy and gate, so the
     setting never resolves twice two ways in one pass. Each entry
     resolves through the REPO layer (the same layer setup, `new` and
     `doctor` read), so an entry's `[repo.board] hold_label` reaches the
     policy and the gate; a project with no entries reads the top-level
-    value. A project whose settings fail to load, or whose entries
-    disagree, is left out of the map like the area configs: the caller
-    falls back to the shared hold label for it.
+    value. A project whose settings fail to load is left out of both
+    maps like the area configs: the caller falls back to the shared
+    hold label for it, and the quota read the main loop already does
+    reports the same file, so this reader adds no second problem for
+    it. A project whose entries disagree has no single label: it stays
+    out of the labels map and is named in the disagreements map (`{name:
+    sorted labels}`), so the pass skips its rows with one loud problem
+    instead of driving them under the wrong label.
     """
     labels = {}
+    disagreed = {}
     for project in registered:
         try:
             names = settings.repo_names(project.root)
@@ -2479,13 +2485,14 @@ def hold_labels_for(registered):
                     for name in names
                 }
                 if len(found) != 1:
+                    disagreed[project.name] = sorted(found)
                     continue
                 labels[project.name] = found.pop()
             else:
                 labels[project.name] = settings.load(root=project.root)["board.hold_label"]
         except settings.SettingsError:
             continue
-    return labels
+    return labels, disagreed
 
 
 def _gate_all(
@@ -2516,6 +2523,7 @@ def _gate_all(
     area_configs=None,
     ready_labels=None,
     hold_labels=None,
+    hold_disagreements=None,
 ):
     """Eligibility plus the section 3 gate order over every candidate.
 
@@ -2593,6 +2601,12 @@ def _gate_all(
     for the opted-in project names its milestone in the reason
     (`milestone none` for unmilestoned rows, and a bad-due note when
     the stored due date is outside ISO shape), so `--plan` shows it.
+    `hold_disagreements` ({project name: its conflicting
+    `board.hold_label` values}, resolved once per pass beside the
+    labels) fails a project closed: the pre-pass spends no pulls
+    lookups on its rows, and the main loop reports the conflict and
+    skips the project, so no row is selected or gated under the
+    shared fallback label. None reads as no disputes.
     Nothing is written.
     """
     if driven is None:
@@ -2628,7 +2642,11 @@ def _gate_all(
     if ready_labels is None:
         ready_labels = ready_labels_for(registered)
     if hold_labels is None:
-        hold_labels = {}
+        hold_labels, resolved = hold_labels_for(registered)
+        if hold_disagreements is None:
+            hold_disagreements = resolved
+    if hold_disagreements is None:
+        hold_disagreements = {}
     hold_for = hold_labels.get
     milestone_projects = {name for name, on in milestone_first_for(registered).items() if on}
     if index_for is not None:
@@ -2642,6 +2660,12 @@ def _gate_all(
                 # quota problem and skips the project, so the pre-pass
                 # skips it too instead of reading it as opted out and
                 # spending pulls lookups its rows never use.
+                continue
+            if project.name in hold_disagreements:
+                # Entries disagree on the hold label: the main loop
+                # reports the conflict and skips the project, so the
+                # pre-pass spends no pulls lookups on rows the pass
+                # never uses.
                 continue
             label = hold_for(project.name, hold_label)
             try:
@@ -2726,6 +2750,13 @@ def _gate_all(
         shown = [item for item in items if item.repo in allowed]
         if project.name in policy_errors:
             problems.append(f"korapy drive: {policy_errors[project.name]}")
+            continue
+        if project.name in hold_disagreements:
+            values = ", ".join(repr(value) for value in hold_disagreements[project.name])
+            problems.append(
+                f"korapy drive: project {project.name}: conflicting board.hold_label "
+                f"entries ({values}), skipping its rows until they agree"
+            )
             continue
         policy = policies.get(project.name)
         if policy is None:
@@ -2963,6 +2994,7 @@ def _pass(
     except (board.StoreError, sqlite3.Error) as problem:
         print(f"korapy drive: cannot read Status records: {problem}", file=err)
         return USAGE
+    hold_labels, hold_disagreements = hold_labels_for(registered)
     gated_rows, problems, _, pulls_calls, pulls_limited, _, _ = _gate_all(
         items,
         registered,
@@ -2975,7 +3007,8 @@ def _pass(
         ledger_data=ledger_data,
         read_labels=read_labels,
         hold_label=hold_label,
-        hold_labels=hold_labels_for(registered),
+        hold_labels=hold_labels,
+        hold_disagreements=hold_disagreements,
         released=released,
         finished=finished,
         agent_roles=agent_roles,
@@ -4099,6 +4132,7 @@ def handle_stuck(
     read_labels=None,
     hold_label=hold.HOLD_LABEL,
     hold_labels=None,
+    hold_disagreements=None,
     requested=None,
     agent_tickets=None,
     driven,
@@ -4123,6 +4157,11 @@ def handle_stuck(
     claim fences correctly), except unreadable labels, which fail
     closed with the claim kept, and except rows with a live unit, which
     keep their claim with a logbook line whatever the eligibility says.
+    A claim whose owning project's entries disagree on `board.hold_label`
+    (`hold_disagreements`, resolved once per pass beside the labels)
+    keeps its claim with a logbook line: the re-check cannot name the
+    owning entry's label, so it refuses to judge instead of restarting
+    under the wrong one.
     A ticket with a finished registry entry (from `entry_for_claim`,
     by ticket with `agent_tickets`, never by holder id) is never
     restarted: the claim is kept for the reviewer takeover. Finished
@@ -4228,6 +4267,12 @@ def handle_stuck(
             continue
         if verdict == "watch":
             print(f"{ref}: {observed}, watching once more", file=out)
+            continue
+        if owner is not None and owner in (hold_disagreements or {}):
+            print(
+                f"{ref}: project {owner!r} has conflicting board.hold_label entries, left held",
+                file=out,
+            )
             continue
         refusal = restart_refusal(
             item,
@@ -5832,7 +5877,9 @@ def _reprompt_target(registered, driven, stuck_project):
     return resolve
 
 
-def production_reprompt_resume(registered, *, store, hold_label, now, hold_labels=None):
+def production_reprompt_resume(
+    registered, *, store, hold_label, now, hold_labels=None, hold_disagreements=None
+):
     """A `reprompt_missing_reviews` resume over the existing launch path.
 
     Returns `resume_one(repo, number, tgt, message)`: the unit name of
@@ -5844,13 +5891,21 @@ def production_reprompt_resume(registered, *, store, hold_label, now, hold_label
     launch target, so this never resolves settings twice. `hold_labels`
     maps a project name to its resolved `board.hold_label` (the claiming
     pass resolves it once); the check uses the owning project's label,
-    falling back to `hold_label`.
+    falling back to `hold_label`. A project in `hold_disagreements`
+    (its entries disagree, resolved once per pass beside the labels)
+    raises instead of resuming: the check cannot name the owning
+    entry's label.
     """
 
     def resume_one(repo, number, tgt, message):
         project = projects.for_root(tgt.root, registered)
         if project is None:
             raise launch.LaunchError(f"{repo}#{number}: unknown project for ops root {tgt.root!r}")
+        if project.name in (hold_disagreements or {}):
+            raise launch.LaunchError(
+                f"{repo}#{number}: project {project.name!r} has conflicting "
+                "board.hold_label entries, no resume"
+            )
         project_label = (hold_labels or {}).get(project.name, hold_label)
 
         def hold_reason_fn(resume_tgt, resume_number):
@@ -5879,7 +5934,9 @@ def production_reprompt_resume(registered, *, store, hold_label, now, hold_label
     return resume_one
 
 
-def production_launcher(registered, *, store=None, hold_label=None, hold_labels=None):
+def production_launcher(
+    registered, *, store=None, hold_label=None, hold_labels=None, hold_disagreements=None
+):
     """The launch handoff over the existing launch path.
 
     Returns `launch_one(project, repo, number, kind, agent, title, *,
@@ -5897,6 +5954,9 @@ def production_launcher(registered, *, store=None, hold_label=None, hold_labels=
     anything is made. `hold_labels` maps a project name to its resolved
     `board.hold_label` (the claiming pass resolves it once); a resume
     checks the launching project's label, falling back to `hold_label`.
+    A resume for a project in `hold_disagreements` (its entries
+    disagree, resolved once per pass beside the labels) raises instead
+    of resuming: the check cannot name the owning entry's label.
     Failures raise with the public exit code.
     """
 
@@ -5910,6 +5970,11 @@ def production_launcher(registered, *, store=None, hold_label=None, hold_labels=
             )
         if kind == "resume" and (store is None or hold_label is None):
             raise launch.LaunchError(f"{repo}#{number}: a resume needs the store hold check")
+        if kind == "resume" and project in (hold_disagreements or {}):
+            raise launch.LaunchError(
+                f"{repo}#{number}: project {project!r} has conflicting "
+                "board.hold_label entries, no resume"
+            )
         entry = next((item for item in registered if item.name == project), None)
         if entry is None:
             raise launch.LaunchError(f"unknown project {project!r} for {repo}#{number}")
@@ -6804,7 +6869,7 @@ def _launching_pass_body(
         print(f"korapy drive: cannot read Status records: {problem}", file=err)
         return finish(USAGE)
     area_configs = area_configs_for(registered)
-    hold_labels = hold_labels_for(registered)
+    hold_labels, hold_disagreements = hold_labels_for(registered)
     gated_rows, problems, eligible_keys, pulls_calls, pulls_limited, pulls_by_key, pull_errors = (
         _gate_all(
             _items,
@@ -6819,6 +6884,7 @@ def _launching_pass_body(
             read_labels=read_labels,
             hold_label=hold_label,
             hold_labels=hold_labels,
+            hold_disagreements=hold_disagreements,
             released=freed,
             finished=finished,
             agent_roles=agent_roles,
@@ -6944,6 +7010,7 @@ def _launching_pass_body(
                 read_labels=read_labels,
                 hold_label=hold_label,
                 hold_labels=hold_labels,
+                hold_disagreements=hold_disagreements,
                 requested=eligible_keys,
                 agent_tickets=agent_tickets,
                 driven=driven,

@@ -567,6 +567,19 @@ class ProductionLauncherTest(unittest.TestCase):
             launcher("blue", "app", 7, "resume", "drive-x", "Title", now=2000.0)
         self.assertIn("hold check", str(ctx.exception))
 
+    def test_a_resume_for_a_disagreeing_project_is_refused(self):
+        from korapy import launch
+
+        launcher = drive.production_launcher(
+            [],
+            store=object(),
+            hold_label="hold",
+            hold_disagreements={"blue": ["paused", "stopped"]},
+        )
+        with self.assertRaises(launch.LaunchError) as ctx:
+            launcher("blue", "app", 7, "resume", "drive-x", "Title", now=2000.0)
+        self.assertIn("conflicting", str(ctx.exception))
+
     def test_unknown_project_is_a_launch_error(self):
         from korapy import launch
 

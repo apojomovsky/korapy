@@ -627,7 +627,7 @@ def cmd_drive(args: argparse.Namespace) -> int:
             override=quota_refresh_override,
         )
         forge = in_pass_forge(resolved=host_settings, carried=pass_transport)
-        hold_labels = drive.hold_labels_for(registered)
+        hold_labels, hold_disagreements = drive.hold_labels_for(registered)
 
         def record_research_event(project, repo, number, findings_body):
             from korapy import coordevents
@@ -658,7 +658,11 @@ def cmd_drive(args: argparse.Namespace) -> int:
             tracker_factory=tracker_factory,
             operators=operators,
             launcher=drive.production_launcher(
-                registered, store=store, hold_label=hold_label, hold_labels=hold_labels
+                registered,
+                store=store,
+                hold_label=hold_label,
+                hold_labels=hold_labels,
+                hold_disagreements=hold_disagreements,
             ),
             agent_states=stuck_states,
             stale_s=stuck_stale,
@@ -689,6 +693,7 @@ def cmd_drive(args: argparse.Namespace) -> int:
                 hold_label=hold_label,
                 now=moment,
                 hold_labels=hold_labels,
+                hold_disagreements=hold_disagreements,
             ),
             comments_for=drive.research_comments_for(tracker_factory),
             record_event=record_research_event,
