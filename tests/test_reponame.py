@@ -53,6 +53,7 @@ class RenameCountsTest(TempStoreTest):
                 "status_sets": 0,
                 "drift": 0,
                 "etags": 0,
+                "board_schemas": 0,
             },
         )
 
@@ -69,6 +70,7 @@ class RenameCountsTest(TempStoreTest):
                 "status_sets": 1,
                 "drift": 1,
                 "etags": 1,
+                "board_schemas": 0,
             },
         )
 
@@ -84,6 +86,7 @@ class RenameCountsTest(TempStoreTest):
                 "status_sets": 0,
                 "drift": 0,
                 "etags": 0,
+                "board_schemas": 0,
             },
         )
 
@@ -103,6 +106,7 @@ class RenameRepoTest(TempStoreTest):
                 "status_sets": 1,
                 "drift": 1,
                 "etags": 1,
+                "board_schemas": 0,
             },
         )
         self.assertEqual(
@@ -115,6 +119,7 @@ class RenameRepoTest(TempStoreTest):
                 "status_sets": 0,
                 "drift": 0,
                 "etags": 0,
+                "board_schemas": 0,
             },
         )
         self.assertEqual(store.rename_counts(NEW), counts)
@@ -169,6 +174,7 @@ class RenameRepoTest(TempStoreTest):
                 "status_sets": 0,
                 "drift": 0,
                 "etags": 0,
+                "board_schemas": 0,
             },
         )
         self.assertEqual(
@@ -181,6 +187,7 @@ class RenameRepoTest(TempStoreTest):
                 "status_sets": 1,
                 "drift": 1,
                 "etags": 0,
+                "board_schemas": 0,
             },
         )
 

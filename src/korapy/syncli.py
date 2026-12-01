@@ -292,7 +292,7 @@ def _board_step(store, tracker, tracker_repo, *, operators, now):
     propagates.
     """
     try:
-        schema = tracker.board_schema()
+        schema = sync.cached_board_schema(store, tracker, tracker_repo, now=now)
     except iface.TrackerRejected as err:
         old = store.get_cursor(tracker_repo, sync.BOARD_CURSOR_NAME)
         return sync.SyncResult(0, old, (), refused=(f"{tracker_repo}: {err}",))

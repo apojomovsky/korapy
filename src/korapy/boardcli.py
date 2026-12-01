@@ -96,7 +96,7 @@ def _plan_repo(entry, entry_tracker, *, store, now, pulls_max_calls):
     """
     repo = entry.tracker_repo
     try:
-        schema = entry_tracker.board_schema()
+        schema = sync.cached_board_schema(store, entry_tracker, repo, now=now)
     except iface.TrackerRejected as err:
         return (), (), f"{repo}: {err}", "refused"
     except (iface.TrackerError, ValueError) as err:
@@ -173,7 +173,7 @@ def _apply_repo(
     """
     repo = entry.tracker_repo
     try:
-        schema = entry_tracker.board_schema()
+        schema = sync.cached_board_schema(store, entry_tracker, repo, now=now)
     except iface.TrackerRejected as problem:
         _err(f"{repo}: {problem}", err)
         return 0, "refused"

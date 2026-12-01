@@ -3186,7 +3186,7 @@ def sync_all(
         if not trackers.is_board_tracker(tracker):
             continue
         try:
-            schema = tracker.board_schema()
+            schema = sync.cached_board_schema(store, tracker, repo, now=now)
         except iface.TrackerRejected as err:
             refused.append(f"{repo}: {err}")
             continue
