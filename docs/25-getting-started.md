@@ -146,13 +146,16 @@ printing until the operator runs it.
 
 Exit codes follow the fixed set: 0 when the run advanced something
 or confirmed readiness, 1 when every stage was already done (nothing
-to do), 2 when a concurrent run holds a delegated writer (race lost;
-re-run resumes), 4 on a usage or configuration error, 3 when a check
+to do), 4 on a usage or configuration error, 3 when a check
 the guide reads (the tracker visibility read, the `gh` login read)
-cannot be reached. Exit 75 never comes from `onboard` itself: it
-spends no quota and starts no agent, so admission has nothing to
-refuse; 75 surfaces only from the printed launch line the operator
-runs next.
+cannot be reached. There is deliberately no exit 2: neither
+delegated writer serializes local contention (`init` defines no race
+path; `new` returns its race code only for the remote-create race),
+so two concurrent runs converge by re-checking predicates
+(section 4) instead of electing a loser. Exit 75 never comes from
+`onboard` itself: it spends no quota and starts no agent, so
+admission has nothing to refuse; 75 surfaces only from the printed
+launch line the operator runs next.
 
 ## 3. One shape for a person and an agent
 
@@ -175,6 +178,8 @@ row (`stage`, `state`, `detail`, and the command to run when the
 stage is the operator's). No prose parsing: `done`,
 `pending-operator` (printed command, waiting on the operator)
 and `failed` (with the fix, as `doctor` rows do) are the only states.
+Section 5 names the key that closes each branch headless; the model
+pin is the one branch with no closed key yet (asked until ticket 3).
 `init` already takes `--yes` and `--set` for headless runs, and
 `new` takes `--set` with the same meaning; `onboard` passes its own
 answers through those flags, so the writers see one input shape
@@ -225,12 +230,15 @@ This is the deliberate exception to "no new state file": resume
 across sessions needs one place, and the predicate rule keeps it from
 drifting.
 
-Concurrency follows the writers. `onboard` takes no lock of its own:
-two runs re-check the same predicates, and the delegated writer
-serializes them; the loser surfaces the writer's exit 2. Progress
-writes are atomic (temporary file plus rename), so an interleaved
-write cannot corrupt the file, and a stale `done` is repaired by the
-predicate rule above.
+Concurrency follows the writers. `onboard` takes no lock of its own
+and defines no exit 2: two runs re-check the same predicates, and
+the idempotent writers converge them. Two runs with the same answers
+write the same bytes; two runs with different answers meet the
+writers' own refusals (a conflicting `[[repo]]` entry is exit 4),
+and a mixed tree is repaired by re-running with one answer set,
+since every predicate is rechecked. Progress writes are atomic
+(temporary file plus rename), so an interleaved write cannot corrupt
+the file, and a stale `done` is repaired by the predicate rule above.
 
 Private terms (doc 01, layouts) are collected in the project stage
 for the split layout, alongside the visibility question, and written
@@ -240,27 +248,33 @@ session: `--json` rows name stages and commands, never values.
 
 ## 5. Branches, not noise
 
-Each choice below is one question with a recommended default and the
-place that states the consequence. Unused branches never appear: a
-`--plan` or `--json` run names only the branch taken, and headless
-runs close every branch with `--set` keys, so no prompt fires when
-everything is supplied.
+Each choice below is one question with a recommended default, the
+place that states the consequence, and the key that closes it
+headless. Unused branches never appear: a `--plan` or `--json` run
+names only the branch taken, and headless runs close every decided
+branch with `--set` keys, so no prompt fires when everything is
+supplied, except the model pin (Q3), which stays asked until
+ticket 3 settles its key.
 
 - Q1. Tracker: issues-only (default) or a project board? Issues-only
   needs no scope beyond reading issues; board mode needs the project
   scope and a owner who can create fields (consequence: section 2
   `tracker` row; fields: doc 11). Closed by `--set
-  tracker.variant=issues|board`.
+  tracker.variant=issues|board` (answers-file key `tracker`).
 - Q2. Projects: one (default) or several? One run onboards one
   project; a second project repeats the project stage against the
   same ops root as `[[repo]]` entries (consequence: doc 01 R7 and
-  `tracker.repo` per entry). Bulk onboarding in one run is a
-  non-goal (section 0).
+  `tracker.repo` per entry). There is no multi-project key: the
+  branch is closed by invocation scope (one run, one project). Bulk
+  onboarding in one run is a non-goal (section 0).
 - Q3. Runtime: muse (default) or omp? The default follows the
   project's profile; with no profile yet it is muse (consequence:
-  doc 03 for the adapter, doc 02 for the quota reader). Closed by
-  the profile selection the `runtime` stage settles, not by a second
-  key.
+  doc 03 for the adapter, doc 02 for the quota reader). The runtime
+  choice is closed by `--runtime muse|omp` (the existing `init`
+  flag; answers-file key `runtime`). The model pin has no closed key
+  yet: until ticket 3 settles whether it travels through existing
+  `--set` keys or needs a small `init` extension (section 4), it is
+  exempt from the no-prompt claim and stays an asked question.
 - Q4. Policy template: minimal (default) or a language template?
   The default writes the smallest policy that passes `doctor`; a
   named template scaffolds more (consequence: doc 06 template
@@ -282,7 +296,8 @@ with one addition for the guide shape:
   same tree as the answered run. Interactive runs drive a piped stdin
   against the same question set; the recorded answers must render
   the same `--plan` diff. `--answers FILE` runs assert the same tree
-  again with no prompt fired.
+  again with no prompt fired, except the model pin (section 5, Q3),
+  which stays asked until ticket 3 closes its key.
 - resume: stop after each stage (through `--from`) and re-run from
   the top; done stages report done and ask nothing. A full second
   run is exit 1 (nothing to do). Deleting the progress file forces
@@ -329,9 +344,9 @@ Each pitfall from real onboardings is a named test case, not prose:
 1. The stage model and `--plan`: one pure transition over the ten
    stages with done predicates read from the existing checks,
    `--plan` rendering, the progress file, and the exit-code contract
-   (0/1/2/3/4; never 75). Tests: golden `--plan` on each fixture,
-   re-run idempotence, exit 1 when done, exit 2 on a raced writer via
-   a fake lock holder. GitHub calls: none.
+   (0/1/3/4; never 2 or 75). Tests: golden `--plan` on each fixture,
+   re-run idempotence, exit 1 when done, concurrent same-answer runs
+   converging with no loser. GitHub calls: none.
 2. The `host`, `install` and `github` stages: read-only probes
    (`deps` rows, `PATH` check, `gh auth status` plus the scope and
    visibility reads). Tests: fixtures with missing programs, a fake
@@ -353,7 +368,9 @@ Each pitfall from real onboardings is a named test case, not prose:
    passthrough to the `init` and `new` flags, settling whether `new`
    needs its own `--yes` or keeps relying on `init`'s. Tests:
    headless, `--answers FILE` and piped-stdin runs render the same
-   diff on every fixture and layout. GitHub calls: none by the
+   diff on every fixture and layout; the no-prompt assertion covers
+   every branch with a closed key (section 5), with the model pin
+   exempt until ticket 3. GitHub calls: none by the
    guide; the printed `gh repo create` line owns the remote create.
 6. The `sizing`, `daemon` and `dryrun` stages: `agents.cap` against
    the host budget, `install-timer` behind explicit approval,
