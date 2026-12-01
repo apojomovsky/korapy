@@ -354,6 +354,22 @@ class RepromptStepTest(unittest.TestCase):
         self.assertEqual(resume.calls, [])
         self.assertEqual(outcomes, {(REPO, NUMBER): "refused: the author is the reviewer itself"})
 
+    def test_a_padded_reviewer_id_still_refuses_a_self_review(self):
+        leaf = make_leaf(self.root, prompt=reviewer_prompt(worker=REVIEWER))
+        planned = drive._reprompt_one(
+            REPO,
+            NUMBER,
+            "  " + REVIEWER + " ",
+            title="fix: thing",
+            tgt=make_tgt(self.root),
+            mark=os.path.join(leaf, drive.REPROMPT_MARK),
+            run=FakeRemote([SHA_A]),
+        )
+        self.assertEqual(
+            planned,
+            ("refused: the author is the reviewer itself", "the author is the reviewer itself"),
+        )
+
     def test_an_unparseable_generation_requests_no_resume(self):
         make_leaf(self.root, prompt=reviewer_prompt())
         resume = FakeResume()
