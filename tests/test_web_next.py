@@ -29,10 +29,19 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 DESIGN = ROOT / "docs" / "assets" / "ui-redesign"
 FIXTURE = ROOT / "docs" / "assets" / "dashboard-fixture.json"
 
-NEXT_FILES = ("index.html", "app.js", "words.js", "tokens.css", "components.css", "theme.js")
+NEXT_FILES = (
+    "index.html",
+    "agent.js",
+    "app.js",
+    "words.js",
+    "tokens.css",
+    "components.css",
+    "theme.js",
+)
 
 NEXT_CONTENT_TYPES = {
     "index.html": "text/html; charset=utf-8",
+    "agent.js": "text/javascript; charset=utf-8",
     "app.js": "text/javascript; charset=utf-8",
     "words.js": "text/javascript; charset=utf-8",
     "tokens.css": "text/css; charset=utf-8",
@@ -232,6 +241,9 @@ class NextSourceDiscipline(unittest.TestCase):
             self.assertNotIn("innerHTML", text, name)
             self.assertNotIn("eval(", text, name)
             self.assertNotIn("document.write", text, name)
+            # The SVG namespace names the XML dialect for element
+            # creation only; no request ever uses it.
+            text = text.replace("http://www.w3.org/2000/svg", "")
             self.assertNotIn("http://", text, name)
             self.assertNotIn("https://", text, name)
 

@@ -469,6 +469,42 @@ class ClaimRoutingTest(unittest.TestCase):
         self.assertNotIn("takes over", gated.reason)
 
 
+class HeldWorktreeGateTest(unittest.TestCase):
+    def test_an_unclaimed_start_on_a_held_worktree_skips_as_foreign_held(self):
+        gated = gate(entry(), held_worktrees={("app", 7): "other-launcher-app-7"})
+        self.assertEqual((gated.verdict, gated.code), ("skip", "claim"))
+        self.assertIn("other-launcher-app-7", gated.reason)
+        self.assertIn("foreign", gated.reason)
+
+    def test_a_held_worktree_skips_for_every_unclaimed_kind(self):
+        for kind in ("start", "research", "resume", "fix", "review"):
+            with self.subTest(kind=kind):
+                gated = gate(entry(kind=kind), held_worktrees={("app", 7): "other-launcher-app-7"})
+                self.assertEqual((gated.verdict, gated.code), ("skip", "claim"))
+                self.assertIn("other-launcher-app-7", gated.reason)
+
+    def test_a_foreign_claim_still_wins_over_the_held_worktree(self):
+        gated = gate(
+            entry(kind="fix", row_=row(agent="operator-hand")),
+            held_worktrees={("app", 7): "other-launcher-app-7"},
+        )
+        self.assertEqual((gated.verdict, gated.code), ("skip", "claim"))
+        self.assertIn("foreign claim", gated.reason)
+
+    def test_a_different_repo_or_number_is_not_held(self):
+        maps = ({("app", 8): "other-launcher-app-8"}, {("lib", 7): "other-launcher-lib-7"})
+        for held in maps:
+            with self.subTest(held=held):
+                gated = gate(entry(), held_worktrees=held)
+                self.assertEqual((gated.verdict, gated.kind), ("start", "start"))
+                self.assertIn("fresh start", gated.reason)
+
+    def test_no_held_map_starts_as_before(self):
+        gated = gate(entry())
+        self.assertEqual((gated.verdict, gated.kind), ("start", "start"))
+        self.assertIn("fresh start", gated.reason)
+
+
 class HoldGateTest(unittest.TestCase):
     def test_a_hold_label_on_the_ticket_skips(self):
         gated = gate(

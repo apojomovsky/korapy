@@ -351,6 +351,7 @@ def _production_plan_row(setup, trackers, number):
         repo_map=inputs["repo_map"],
         review_reader=inputs["review_reader"],
         driven=inputs["driven"],
+        held_worktrees=inputs["held_worktrees"],
     )
     if fatal is not None or table is None:
         detail = err.getvalue().strip() or out.getvalue().strip()
