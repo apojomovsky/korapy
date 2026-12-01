@@ -20,8 +20,9 @@ deps: ## Check the host programs in system-deps.toml; print how to install what 
 sync: ## Install the locked environment into .venv
 	uv sync --locked
 
-setup-hooks: ## Point git at .githooks (commit-msg, pre-commit, pre-push)
+setup-hooks: ## Point git at .githooks, register the mergiraf driver, rerere and zdiff3
 	git config core.hooksPath .githooks
+	uv run --locked python -m korapy.mergesetup
 	@echo "git hooks installed (commit-msg, pre-commit, pre-push)"
 
 test: ## Run the unittest suite on the pinned Python

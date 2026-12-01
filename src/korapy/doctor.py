@@ -38,6 +38,7 @@ from korapy import (
     hub,
     launch,
     merge,
+    mergesetup,
     models,
     paths,
     pressure,
@@ -260,6 +261,10 @@ class Env(NamedTuple):
     #: once by production. None means the caller has no reading, and
     #: then the report carries no `github-transport` row.
     github_transport: str | None = None
+    #: The clone's merge readings, gathered once by production. None
+    #: means the caller has no reading, and then the report carries
+    #: no `merge-setup` row.
+    merge_setup: mergesetup.MergeSetup | None = None
     #: The hold label the `held-tickets` row reads through the board
     #: store seam. None means the caller has no reading, and then the
     #: report carries no `held-tickets` row.
@@ -1015,6 +1020,35 @@ def _check_github_transport(value: str | None) -> list[Check]:
     ]
 
 
+def _check_merge_setup(setup: mergesetup.MergeSetup | None) -> list[Check]:
+    """The `merge-setup` row: no row without a reading, else the module's row.
+
+    The module owns the verdict (ok only when the driver, the
+    routing, rerere and zdiff3 are all active); this only renders. A
+    missing driver warns rather than failing: git falls back to its
+    line merge, so nothing breaks for a contributor without it.
+    """
+    if setup is None:
+        return []
+    row = mergesetup.check_row(setup)
+    return [Check(row.name, row.status, row.detail, row.fix)]
+
+
+def load_merge_setup() -> mergesetup.MergeSetup | None:
+    """The clone's merge readings for the report, or None outside a clone.
+
+    Only production builds it; tests inject the readings into `Env`
+    directly. A directory that is not a git clone carries no row;
+    every gather failure inside a clone reads as data, never a
+    traceback.
+    """
+    try:
+        cwd = os.getcwd()
+    except OSError:
+        return None
+    return mergesetup.load(production_git, cwd, mergesetup.driver_available)
+
+
 def _check_repos(sites: Sequence[repodoctor.RepoSite]) -> list[Check]:
     """The remote-dependent rows: warn without a remote, strict with one.
 
@@ -1390,6 +1424,7 @@ def run_checks(env: Env, *, now: float | None = None) -> list[Check]:
         *_check_boards(env),
         *_check_github_transport(env.github_transport),
         *_check_repos(env.repo_sites),
+        *_check_merge_setup(env.merge_setup),
         *_check_disk(env.disk),
         *_check_resources(env),
         *_check_hub_auth(env.hub_url, env.hub_auth),
@@ -2749,6 +2784,7 @@ def production_env() -> Env:
         profile_state=profile_state,
         quota_view=load_quota_view(resolved),
         github_transport=github_transport,
+        merge_setup=load_merge_setup(),
     )
 
 

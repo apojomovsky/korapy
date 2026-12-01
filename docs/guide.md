@@ -43,10 +43,13 @@ ok  omp        18.14.0  agent runtime (major 18 until the cutover to 19)
 ok  muse       1.4.14   agent runtime (major 1 until the cutover to 2)
 ```
 
-Ten programs are required. An eleventh, `tailscale`, matters only for
-multi-host setups: any network that gives each host an address works.
-`make bootstrap` (needs only `uv`) installs the Python, the locked
-environment and the git hooks, then runs this check. It never uses
+Ten programs are required. Two more are optional: `tailscale` matters
+only for multi-host setups (any network that gives each host an address
+works), and `mergiraf` gives syntax-aware merges through the
+`merge=mergiraf` routing in `.gitattributes` (without it git falls back
+to its line merge). `make bootstrap` (needs only `uv`) installs the
+Python, the locked environment, the git hooks and the merge setup, then
+runs this check. It never uses
 sudo: for anything missing it prints the commands to run yourself and
 exits 1.
 
