@@ -107,14 +107,43 @@ _WRITE_WORDS = frozenset(
         "unlock",
         "unpin",
         "upload",
+        "delete-asset",
         "item-add",
         "item-edit",
         "item-delete",
         "item-archive",
         "ready",
         "update-branch",
+        "archive",
+        "rename",
+        "unarchive",
     }
 )
+
+#: Root flags that take a value and may lead the command (`gh --repo o/r
+#: pr merge ...`). Separate, `=`-attached and short-attached forms are all
+#: stripped before the cost split, so a leading global never hides the
+#: dispatched command from the write check.
+_GLOBAL_VALUE_FLAGS = ("-R", "--repo", "-H", "--hostname")
+
+
+def _strip_leading_globals(words):
+    """`words` without leading root value flags and their values."""
+    out = list(words)
+    while out:
+        head = out[0]
+        if head in _GLOBAL_VALUE_FLAGS:
+            del out[:2]
+            continue
+        if head.startswith("--repo=") or head.startswith("--hostname="):
+            del out[:1]
+            continue
+        if len(head) > 2 and head[:2] in ("-R", "-H") and not head.startswith("--"):
+            del out[:1]
+            continue
+        break
+    return out
+
 
 _MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
@@ -197,7 +226,7 @@ def resource_for(argv):
     headroom. Local-only calls also read as `"core"`; they cost nothing,
     so the resource never reaches the bucket.
     """
-    words = [str(word) for word in (argv or [])]
+    words = _strip_leading_globals([str(word) for word in (argv or [])])
     if _is_graphql(words):
         return "graphql"
     return "core"
@@ -209,8 +238,10 @@ def cost_for(argv):
     Mirrors the `paced_run`/`graphql` split: GraphQL 3 (5 for a mutation),
     REST 1 a read and 5 a mutative call. When the cost cannot be known (a
     GraphQL query read from a file or stdin) the higher cost applies.
+    Leading root globals (`--repo o/r`, `-R o/r`, `--repo=o/r`) are
+    skipped first, so they never hide the dispatched command.
     """
-    words = [str(word) for word in (argv or [])]
+    words = _strip_leading_globals([str(word) for word in (argv or [])])
     if not words:
         return None
     first = words[0]
