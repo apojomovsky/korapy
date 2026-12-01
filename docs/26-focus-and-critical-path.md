@@ -105,10 +105,11 @@ Definitions, in dependency order:
   `needs-decision` label), and it has no open linked pull (read from the row
   pulls, or from the recorded Status verdict under `--plan`, exactly as
   the gate does in doc 04 section 3).
-- The chain length of a ticket is the longest remaining blocker chain
-  from it to the target. The reported length of the whole focus is the
-  longest such chain: how many tickets, in series, still stand between
-  the fleet and the goal.
+- The chain length of a ticket is the longest remaining dependent
+  chain from it up to the target (following dependents, not blockers:
+  in T<-A<-{B,C}<-D, B's length runs B->A->T). The reported length of
+  the whole focus is the longest such chain: how many tickets, in
+  series, still stand between the fleet and the goal.
 
 Edges that cross repositories and projects resolve through the same
 `repomaps` resolvers the drive already reads: a ticket in one project
@@ -125,7 +126,12 @@ that resolves to no row, or to a row the store has not synced, is
 treated as still blocking and named (`focus-unknown`): the ticket keeps
 its normal order and `drive --plan` says why. An unknown edge never
 promotes a ticket, for the same reason an unreadable listing never
-starts one (doc 04 section 3).
+starts one (doc 04 section 3). The same holds for a ticket whose own
+edge set is unknown: a stored row with no positively synced edge set
+(the pass never recorded that ticket's blockers, so falsy `blocked_by`
+cannot prove it has none) is named `focus-unknown`, kept at normal
+order, and never counted startable or promoted. Only a positively
+synced empty edge set counts as unblocked.
 
 ## 3. What the scheduler does with it
 
@@ -173,9 +179,10 @@ the maintainer's coordinator from doc 29) asks once, briefly, whether
 the new priority changes a milestone's scope or is a detour, and
 proposes the milestone edits it would make as a short diff for approval:
 tickets moved or added, a retitle, a due-date change. On yes it applies
-the edits through the tracker interface (branches, milestones and
-tickets go through the tracker; only its adapters call `gh`, per
-AGENTS.md), on no it records the detour. A `detour` carries an expiry;
+the edits through the tracker interface (milestones and tickets go
+through the tracker; branches, PRs and merges go through the forge;
+only their adapters call `gh`, per AGENTS.md), on no it records the
+detour. A `detour` carries an expiry;
 when it lapses the previous milestone order resumes without further
 action and the logbook says so. Nothing here invents a second decision
 path: every question and answer is recorded with `korapy decision
@@ -194,7 +201,9 @@ PROPOSED, all read-only and all in the same words:
   ticket's stage, how many slots the focus holds, and what would
   unblock the next ticket (the first blocked edge, or the first
   `focus-unknown` ref). The dashboard home screen shows the same
-  strings, so the `serve` API and the status verb never disagree.
+  strings, so the `serve` API and `snapshot` never disagree. No new
+  status verb is added: `snapshot` plus `focus show` is the read-only
+  surface the ticket's "`korapy status`" visibility means.
 - The notifier (reserved number 24, planned) is the single outbound
   channel: it reports a focus that cannot advance (the path is blocked
   on a human decision or on quota), once per blocked set, silent until
@@ -245,8 +254,9 @@ any new GitHub call fails its test.
   resolvers, cycles reported as `focus-cycle` with no promotion, unknown
   refs kept at normal order as `focus-unknown`. Tests: canned rows for
   each shape (linear chain, diamond, cross-repo edge, cycle, unknown
-  ref, milestone member with no edges). GitHub calls: none, pinned by
-  refusing tracker fakes.
+  ref, ticket with an unknown edge set such as an unsynced row, never
+  startable, milestone member with no edges). GitHub calls: none,
+  pinned by refusing tracker fakes.
 - T3: the scheduler. The focus-first post-sort inside `drive.order`
   (required kinds, then startable path tickets longest-chain first,
   then today's order), the `drive --plan` reasons (`focus`,
