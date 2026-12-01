@@ -145,10 +145,15 @@ def bootstrap_labels(hold_label: str | None = None) -> tuple[BootstrapLabel, ...
     the hold entry's name, keeping its description, so setup, the gate
     and the policy agree on one label. None or empty reads as the
     default, failing closed: the hold never opts out through this
-    parameter.
+    parameter. A custom label that names another bootstrap label is a
+    `ValueError`: setup would otherwise create two labels with one
+    name, and the gate could no longer tell them apart.
     """
-    if not hold_label:
+    if not hold_label or hold_label == HOLD_LABEL:
         return BOOTSTRAP_LABELS
+    others = {label.name for label in BOOTSTRAP_LABELS if label.name != HOLD_LABEL}
+    if hold_label in others:
+        raise ValueError(f"board.hold_label {hold_label!r} collides with a bootstrap label")
     return tuple(
         BootstrapLabel(hold_label, label.description) if label.name == HOLD_LABEL else label
         for label in BOOTSTRAP_LABELS

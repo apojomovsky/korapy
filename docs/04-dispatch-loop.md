@@ -126,7 +126,7 @@ plain rows and keeps every side effect behind korapy's seams. A policy
 that declares a `ready` keyword additionally receives the project's
 resolved `board.ready` label; one that does not keeps the
 `(rows, *, now)` contract and never sees it. A policy that declares a
-`hold_label` keyword additionally receives the resolved
+`hold_label` keyword additionally receives the project's resolved
 `board.hold_label`, so the policy holds the same label the gate
 refuses; one that does not keeps selecting on the default hold label
 and never sees the setting.
@@ -178,9 +178,10 @@ round starts on landed work. When `ready` is non-empty (the drive
 passes the project's resolved `board.ready`), only rows carrying that
 label select, so a project that opts into `board.ready` dispatches
 only labelled tickets; an empty `ready` selects as before. The drive
-passes the resolved `board.hold_label` as `hold_label`, so the policy
-holds the same label the gate refuses; the default is the shared hold
-label fact. An open linked pull never withdraws a
+passes each project's resolved `board.hold_label` as `hold_label`, so
+the policy holds the same label the gate refuses for that project; a
+project without its own label reads the shared hold label fact. An
+open linked pull never withdraws a
 row here: the gate already refuses the fresh start while the pull is
 open, routes a finished worker's claim to a reviewer takeover, and
 grades an approving record as merge-ready, so selecting keeps the row

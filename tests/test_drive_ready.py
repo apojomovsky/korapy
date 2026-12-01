@@ -47,6 +47,21 @@ def plain_project(tmp, name="blue"):
     )
 
 
+def hold_project(tmp, name="blue", hold_label="paused"):
+    """A basic-policy project whose entry sets `[repo.board] hold_label`."""
+    root = os.path.join(tmp, "ops", name)
+    os.makedirs(root, exist_ok=True)
+    with open(os.path.join(root, "korapy.toml"), "w", encoding="utf-8") as handle:
+        handle.write('[[repo]]\nname = "demo"\n\n[repo.board]\n')
+        handle.write(f'hold_label = "{hold_label}"\n')
+    return projects_mod.Project(
+        name=name,
+        unit_prefix=name + "-agent-",
+        root=root,
+        eligibility="korapy.policies:basic",
+    )
+
+
 def gate(items, project):
     out = io.StringIO()
     gated, problems, requested, _, _, _, _ = drive._gate_all(
@@ -246,6 +261,127 @@ class HoldGateTest(unittest.TestCase):
         self.assertEqual([call for call in fake.calls if call[0] == "pulls_index"], [])
         self.assertEqual(len(problems), 1)
         self.assertIn("korapy.toml", problems[0])
+
+
+class HoldLabelsForTest(unittest.TestCase):
+    """`hold_labels_for` resolves each project's entry label.
+
+    The production resolver the passes thread into the policy and the
+    gate: a per-entry `[repo.board] hold_label` wins, a project with no
+    entries reads the top-level value, and an unreadable project stays
+    out of the map like the ready labels.
+    """
+
+    def test_per_entry_labels_resolve_per_project(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="korapy-hold-labels-"))
+        blue = hold_project(tmp, "blue", "paused")
+        green = plain_project(tmp, "green")
+        self.assertEqual(drive.hold_labels_for([blue, green]), {"blue": "paused", "green": "hold"})
+
+    def test_top_level_hold_label_covers_an_entryless_project(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="korapy-hold-labels-"))
+        root = os.path.join(tmp, "ops", "blue")
+        os.makedirs(root)
+        with open(os.path.join(root, "korapy.toml"), "w", encoding="utf-8") as handle:
+            handle.write('[board]\nhold_label = "stopped"\n')
+        project = projects_mod.Project(
+            name="blue",
+            unit_prefix="blue-agent-",
+            root=root,
+            eligibility="korapy.policies:basic",
+        )
+        self.assertEqual(drive.hold_labels_for([project]), {"blue": "stopped"})
+
+    def test_disagreeing_entries_leave_the_project_out(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="korapy-hold-labels-"))
+        root = os.path.join(tmp, "ops", "blue")
+        os.makedirs(root)
+        with open(os.path.join(root, "korapy.toml"), "w", encoding="utf-8") as handle:
+            handle.write(
+                '[[repo]]\nname = "a"\n\n[repo.board]\nhold_label = "paused"\n\n'
+                '[[repo]]\nname = "b"\n\n[repo.board]\nhold_label = "stopped"\n'
+            )
+        project = projects_mod.Project(
+            name="blue",
+            unit_prefix="blue-agent-",
+            root=root,
+            eligibility="korapy.policies:basic",
+        )
+        self.assertEqual(drive.hold_labels_for([project]), {})
+
+    def test_broken_settings_stays_out_of_the_map(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="korapy-hold-labels-"))
+        root = os.path.join(tmp, "ops", "blue")
+        os.makedirs(root)
+        with open(os.path.join(root, "korapy.toml"), "w", encoding="utf-8") as handle:
+            handle.write("not = [valid toml\n")
+        project = projects_mod.Project(
+            name="blue",
+            unit_prefix="blue-agent-",
+            root=root,
+            eligibility="korapy.policies:basic",
+        )
+        self.assertEqual(drive.hold_labels_for([project]), {})
+
+
+class PerProjectHoldGateTest(unittest.TestCase):
+    """Policy and gate hold each project's own label in one pass.
+
+    Goes through production resolution: the labels come from
+    `hold_labels_for` over real project files, never an injected value.
+    `blue` holds `paused` while `green` holds the default `hold`.
+    """
+
+    def test_each_project_holds_its_own_label(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="korapy-hold-gate-"))
+        blue = hold_project(tmp, "blue", "paused")
+        green = plain_project(tmp, "green")
+        labels = drive.hold_labels_for([blue, green])
+        self.assertEqual(labels, {"blue": "paused", "green": "hold"})
+        live = {
+            ("app", 7): ["hold"],
+            ("app", 9): ["paused"],
+            ("app", 11): ["paused"],
+            ("app", 12): ["hold"],
+        }
+        items = [
+            board_item("app", 7, labels=["hold"]),
+            board_item("app", 9, labels=["paused"]),
+            board_item("app", 11, labels=[]),
+            board_item("app", 12, labels=[]),
+        ]
+        out = io.StringIO()
+        gated, problems, requested, _, _, _, _ = drive._gate_all(
+            items,
+            [blue, green],
+            out,
+            now=2000.0,
+            live_set=frozenset(),
+            limits=admission.Limits(total=100),
+            quota_for={
+                "blue": drive.QuotaSource(chains={}, stale_after=10**12),
+                "green": drive.QuotaSource(chains={}, stale_after=10**12),
+            },
+            pool=None,
+            ledger_data={},
+            read_labels=lambda kind, repo, number: live.get((repo, number), []),
+            hold_label="hold",
+            hold_labels=labels,
+            driven={"blue": frozenset({"app"}), "green": frozenset({"app"})},
+        )
+        self.assertEqual(problems, [])
+        self.assertEqual(requested, {("app", 7), ("app", 9), ("app", 11), ("app", 12)})
+        by_project = {(row.project, row.repo, row.number): row for row in gated}
+        self.assertNotIn(("blue", "app", 9), by_project)
+        self.assertNotIn(("green", "app", 7), by_project)
+        self.assertEqual(by_project[("blue", "app", 11)].code, "hold")
+        self.assertIn("paused", by_project[("blue", "app", 11)].reason)
+        self.assertEqual(by_project[("green", "app", 12)].code, "hold")
+        self.assertIn("hold", by_project[("green", "app", 12)].reason)
+        self.assertEqual(by_project[("blue", "app", 7)].verdict, "start")
+        self.assertEqual(by_project[("green", "app", 9)].verdict, "start")
+        self.assertEqual(by_project[("green", "app", 11)].verdict, "start")
+        self.assertEqual(by_project[("blue", "app", 12)].verdict, "start")
 
 
 if __name__ == "__main__":

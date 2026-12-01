@@ -685,6 +685,12 @@ class BootstrapLabelsTest(unittest.TestCase):
         self.assertIs(tracker.bootstrap_labels(), tracker.BOOTSTRAP_LABELS)
         self.assertIs(tracker.bootstrap_labels(None), tracker.BOOTSTRAP_LABELS)
         self.assertIs(tracker.bootstrap_labels(""), tracker.BOOTSTRAP_LABELS)
+        self.assertIs(tracker.bootstrap_labels(tracker.HOLD_LABEL), tracker.BOOTSTRAP_LABELS)
+
+    def test_a_hold_label_colliding_with_a_bootstrap_label_is_an_error(self):
+        for name in ("ready", "needs-triage", "research", "priority:high"):
+            with self.assertRaises(ValueError, msg=name):
+                tracker.bootstrap_labels(name)
 
     def test_a_custom_hold_label_substitutes_only_the_hold_entry(self):
         labels = tracker.bootstrap_labels("paused")

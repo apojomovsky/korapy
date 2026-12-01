@@ -1362,6 +1362,7 @@ class HoldLabelWiringTest(unittest.TestCase):
         self.assertEqual(seen.get("hold_label"), "paused")
         self.assertEqual(seen.get("agent_tickets"), {})
         self.assertEqual(launcher_seen.get("hold_label"), "paused")
+        self.assertEqual(launcher_seen.get("hold_labels"), {})
         self.assertEqual(loaded.call_count, 1)
 
     def test_a_claiming_pass_reads_max_starts_from_the_resolved_settings(self):
