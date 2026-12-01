@@ -11,7 +11,24 @@ paths built by joining onto it.
 
 import os
 import re
+import stat
 from typing import NamedTuple
+
+
+#: Owner-only directory mode for state and config dirs. Host
+#: writers converted to `ensure_dir` pass this, so a permissive
+#: umask never leaves those trees group-writable behind them.
+DIR_MODE = 0o700
+
+#: Owner-only file mode for state, tokens and the board store.
+#: `atomic_write_text` already inherits 0600 from `mkstemp`; every
+#: explicit `os.open` and `os.chmod` for host files names this.
+FILE_MODE = 0o600
+
+#: The `gh` shim stays executable for the owner; group and world may
+#: read and execute but never write. Safe only inside a `DIR_MODE` dir,
+#: which the doctor row verifies.
+SHIM_MODE = 0o755
 
 
 class PathError(ValueError):
@@ -379,6 +396,49 @@ def newest_session(repo, number, role=None, env=None, root=None):
     if _legacy_role(ticket, on_error="strict") != want:
         return None
     return ticket
+
+
+def ensure_dir(path, mode=DIR_MODE):
+    """Create `path` and missing parents with `mode`, like `mkdir -p`.
+
+    The one owner for host writers' directory modes (state and config
+    dirs, the board and hub stores, locks, tokens, the `gh` shim dir):
+    a permissive umask never leaves those trees group-writable, even
+    when the caller names a nested dir and the top-level state dir does
+    not exist yet. Every level created here carries `mode`; an existing
+    directory is left as-is (never tightened here): the doctor row
+    reports an insecure mode instead of silently changing it.
+    """
+    target = os.path.normpath(path)
+    missing = []
+    cursor = target
+    while cursor and not os.path.isdir(cursor):
+        missing.append(cursor)
+        parent = os.path.dirname(cursor)
+        if parent == cursor:
+            break
+        cursor = parent
+    for directory in reversed(missing):
+        try:
+            os.mkdir(directory, mode)
+        except FileExistsError:
+            pass
+    if not os.path.isdir(target):
+        raise FileExistsError(f"{target} exists and is not a directory")
+    return path
+
+
+def is_group_or_world_writable(path):
+    """True when `path` carries a group or world write bit.
+
+    Fail closed: a stat failure (a race, a vanished file) reads as
+    writable, so the doctor row fails instead of passing blind.
+    """
+    try:
+        mode = stat.S_IMODE(os.stat(path).st_mode)
+    except OSError:
+        return True
+    return bool(mode & 0o022)
 
 
 def atomic_write_text(target, text):
