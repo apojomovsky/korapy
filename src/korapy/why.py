@@ -13,7 +13,6 @@ well-formed but no reader knows it, 4 usage (a bad repo or number,
 or unreadable local state).
 """
 
-import argparse
 import io
 import json
 import os
@@ -290,7 +289,12 @@ def _production_setup():
     moment = time.time()
     try:
         inputs, note, problem = drive.production_plan_inputs(now=moment)
-    except (board.StoreError, sqlite3.Error, settings.SettingsError) as problem:
+    except (
+        board.StoreError,
+        sqlite3.Error,
+        settings.SettingsError,
+        registry.RegistryError,
+    ) as problem:
         store.close()
         raise SetupError(str(problem)) from None
     if problem is not None:
@@ -304,8 +308,9 @@ def _production_setup():
     ]
     try:
         paused = drive.pause_reason(drive.pause_path(), freeze.freeze_path())
-    except (OSError, freeze.FreezeError):
-        paused = None
+    except (OSError, freeze.FreezeError) as problem:
+        store.close()
+        raise SetupError(f"cannot read the pause file: {problem}") from None
     return Setup(
         store=store,
         registered=registered,

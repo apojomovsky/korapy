@@ -182,11 +182,13 @@ class RenderJsonTest(unittest.TestCase):
         self.assertFalse(json.loads(why.render_json(unknown_doc()))["known"])
 
 
-def fake_seams(doc, *, pairs=PAIRS, paused=None):
+def fake_seams(doc, *, pairs=PAIRS, paused=None, note=None):
     """Seams faking every reader behind one canned document."""
     store = object()
     registered = [project_named("proj-a")]
-    setup = why.Setup(store=store, registered=registered, pairs=list(pairs), paused=paused)
+    setup = why.Setup(
+        store=store, registered=registered, pairs=list(pairs), paused=paused, note=note
+    )
 
     def setup_fn():
         return setup
@@ -208,10 +210,10 @@ def fake_seams(doc, *, pairs=PAIRS, paused=None):
     )
 
 
-def run_why(doc, *argv, pairs=PAIRS, paused=None):
+def run_why(doc, *argv, pairs=PAIRS, paused=None, note=None):
     parser = argparse.ArgumentParser(prog="korapy")
     sub = parser.add_subparsers(dest="command", required=True)
-    why.add_parser(sub, fake_seams(doc, pairs=pairs, paused=paused))
+    why.add_parser(sub, fake_seams(doc, pairs=pairs, paused=paused, note=note))
     args = parser.parse_args(list(argv))
     out, err = io.StringIO(), io.StringIO()
     import contextlib
@@ -255,6 +257,27 @@ class CmdWhyTest(unittest.TestCase):
     def test_unknown_repo_is_usage(self):
         code, _, _ = run_why(claimed_doc(), "why", "owner/none", "12", pairs=[])
         self.assertEqual(code, 4)
+
+    def test_bad_last_is_usage(self):
+        code, _, err = run_why(claimed_doc(), "why", "app", "12", "--last", "0")
+        self.assertEqual(code, 4)
+        self.assertIn("--last", err)
+
+    def test_unknown_plain_repo_name_is_not_known(self):
+        code, out, _ = run_why(unknown_doc(), "why", "other", "99", pairs=[])
+        self.assertEqual(code, 1)
+        self.assertIn("unknown ticket", out)
+
+    def test_degraded_note_reaches_stderr(self):
+        code, _, err = run_why(
+            held_doc(), "why", "app", "13", note="cannot read live units, treating as released"
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("cannot read live units", err)
+
+    def test_unavailable_merge_line_names_no_forge_read(self):
+        self.assertIn("merge: unavailable", why.render_text(held_doc()))
+        self.assertIn("merge: unavailable", why.render_text(unknown_doc()))
 
 
 class DrivePlanJsonTest(unittest.TestCase):
