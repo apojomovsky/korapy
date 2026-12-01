@@ -87,8 +87,10 @@ class OpenDbTest(StoreCase):
     def test_unwritable_state_parent_is_hub_error(self):
         from unittest import mock
 
+        from korapy import paths
+
         self.store.close()
-        with mock.patch.object(os, "makedirs", side_effect=OSError("denied")):
+        with mock.patch.object(paths, "ensure_dir", side_effect=OSError("denied")):
             with self.assertRaises(hub.HubError):
                 hub.open_db(os.path.join(self.tmp.name, "nested", "hub.sqlite"))
 

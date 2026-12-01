@@ -880,6 +880,57 @@ class PaginationTest(unittest.TestCase):
         )
         self.assertEqual([item.number for item in self.adapter.items("acme/app")], [1, 2, 3])
 
+    def test_items_single_page_costs_no_second_walk(self):
+        self.pages("acme/app", [item_payload(1)])
+        self.assertEqual([item.number for item in self.adapter.items("acme/app")], [1])
+        self.assertEqual(
+            self.gh.paths(),
+            ["repos/acme/app/issues?state=all&sort=updated&direction=asc&per_page=2"],
+        )
+
+    def test_items_multipage_walk_unions_a_second_walk(self):
+        self.pages(
+            "acme/app",
+            [item_payload(1), item_payload(2)],
+            [item_payload(3, updated_at=ISO1)],
+        )
+        self.assertEqual([item.number for item in self.adapter.items("acme/app")], [1, 2, 3])
+        base = "repos/acme/app/issues?state=all&sort=updated&direction=asc&per_page=2"
+        self.assertEqual(self.gh.paths(), [base, f"{base}&page=2", base, f"{base}&page=2"])
+
+    def test_items_multipage_walk_heals_an_item_skipped_by_a_mid_walk_shift(self):
+        # Like the feed: an item updated mid-listing jumps to the tail
+        # and shifts the later offsets by one, so the first walk misses
+        # one item the resync would then wrongly mark absent. The
+        # re-walk runs on the settled order and delivers it.
+        t_new = "2026-10-28T14:00:00Z"
+        first = [
+            [item_payload(1), item_payload(2)],
+            [item_payload(4, updated_at=ISO1), item_payload(1, updated_at=t_new)],
+            [],
+        ]
+        second = [
+            [item_payload(2), item_payload(3)],
+            [item_payload(4, updated_at=ISO1), item_payload(1, updated_at=t_new)],
+            [],
+        ]
+        script = first + second
+        calls = []
+
+        def run(args):
+            calls.append(list(args))
+            return json.dumps(script.pop(0))
+
+        self.assertEqual(
+            [item.number for item in ghtracker.GithubTracker(run).items("acme/app")],
+            [2, 3, 4, 1],
+        )
+        base = "repos/acme/app/issues?state=all&sort=updated&direction=asc&per_page=2"
+        self.assertEqual(
+            [call[1] for call in calls],
+            [base, f"{base}&page=2", f"{base}&page=3"] * 2,
+        )
+
     def test_feed_marks_pull_request_entries_as_pr(self):
         pr = item_payload(9)
         pr["pull_request"] = {"url": "https://example.com/pulls/9"}
@@ -887,6 +938,76 @@ class PaginationTest(unittest.TestCase):
         self.gh.add("repos/acme/app/pulls/9", pull_payload(9, fork=False))
         found, _ = self.adapter.changes("acme/app", None)
         self.assertEqual([(item.number, item.kind) for item in found], [(1, "issue"), (9, "pr")])
+
+    def test_single_page_walk_costs_no_second_walk(self):
+        self.pages("acme/app", [item_payload(1)])
+        found, cursor = self.adapter.changes("acme/app", None)
+        self.assertEqual([item.number for item in found], [1])
+        self.assertEqual(cursor, ISO0)
+        self.assertEqual(
+            self.gh.paths(),
+            ["repos/acme/app/issues?state=all&sort=updated&direction=asc&per_page=2"],
+        )
+
+    def test_multipage_walk_without_shift_unions_and_keeps_newest_cursor(self):
+        self.pages(
+            "acme/app",
+            [item_payload(1), item_payload(2)],
+            [item_payload(3, updated_at=ISO1)],
+        )
+        found, cursor = self.adapter.changes("acme/app", None)
+        self.assertEqual([item.number for item in found], [1, 2, 3])
+        self.assertEqual(cursor, ISO1)
+        base = "repos/acme/app/issues?state=all&sort=updated&direction=asc&per_page=2"
+        self.assertEqual(self.gh.paths(), [base, f"{base}&page=2", base, f"{base}&page=2"])
+
+    def test_multipage_walk_heals_an_item_skipped_by_a_mid_walk_shift(self):
+        # Offset paging shifts under a concurrent update: item 1 jumps
+        # to the tail mid-walk, so the first walk's page 2 misses item 3
+        # and the cursor would advance past it for good. The re-walk
+        # runs on the settled order and delivers it.
+        t_new = "2026-10-28T14:00:00Z"
+        first = [
+            [item_payload(1), item_payload(2)],
+            [item_payload(4, updated_at=ISO1), item_payload(1, updated_at=t_new)],
+            [],
+        ]
+        second = [
+            [item_payload(2), item_payload(3)],
+            [item_payload(4, updated_at=ISO1), item_payload(1, updated_at=t_new)],
+            [],
+        ]
+        script = first + second
+        calls = []
+
+        def run(args):
+            calls.append(list(args))
+            return json.dumps(script.pop(0))
+
+        found, cursor = ghtracker.GithubTracker(run).changes("acme/app", None)
+        self.assertEqual([item.number for item in found], [2, 3, 4, 1])
+        self.assertEqual(cursor, t_new)
+        base = "repos/acme/app/issues?state=all&sort=updated&direction=asc&per_page=2"
+        self.assertEqual(
+            [call[1] for call in calls],
+            [base, f"{base}&page=2", f"{base}&page=3"] * 2,
+        )
+
+    def test_rewalk_failure_fails_closed_not_partial(self):
+        script = [
+            [item_payload(1), item_payload(2)],
+            [item_payload(3, updated_at=ISO1)],
+            RuntimeError("gh failed"),
+        ]
+
+        def run(args):
+            answer = script.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return json.dumps(answer)
+
+        with self.assertRaises(tracker.TrackerError):
+            ghtracker.GithubTracker(run).changes("acme/app", None)
 
 
 class DecisionRecordTest(unittest.TestCase):

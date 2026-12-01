@@ -1206,7 +1206,7 @@ def _write_session(
     id and the run's id cannot differ.
     """
     try:
-        os.makedirs(session, exist_ok=True)
+        paths.ensure_dir(session)
         paths.atomic_write_text(os.path.join(session, "prompt.md"), prompt)
         runtimes.record(session, runtime)
         if role is not None:

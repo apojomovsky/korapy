@@ -222,6 +222,58 @@ class AtomicWrite(unittest.TestCase):
         self.assertEqual(os.listdir(tmp.name), [])
 
 
+class DirModes(unittest.TestCase):
+    def test_ensure_dir_creates_owner_only(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        target = os.path.join(tmp.name, "nested", "state")
+        paths.ensure_dir(target)
+        self.assertEqual(oct(os.stat(target).st_mode & 0o777), oct(paths.DIR_MODE))
+        self.assertEqual(paths.DIR_MODE, 0o700)
+
+    def test_ensure_dir_secures_new_parents_under_a_permissive_umask(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        target = os.path.join(tmp.name, "state", "projects", "blue", "coord")
+        old = os.umask(0o022)
+        try:
+            paths.ensure_dir(target)
+        finally:
+            os.umask(old)
+        for part in ("state", os.path.join("state", "projects")):
+            mode = os.stat(os.path.join(tmp.name, part)).st_mode & 0o777
+            self.assertEqual(oct(mode), oct(0o700), part)
+        self.assertEqual(os.stat(target).st_mode & 0o777, 0o700)
+
+    def test_ensure_dir_leaves_an_existing_parent_alone(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        parent = os.path.join(tmp.name, "state")
+        os.mkdir(parent, 0o755)
+        os.chmod(parent, 0o755)
+        paths.ensure_dir(os.path.join(parent, "projects", "blue"))
+        self.assertEqual(os.stat(parent).st_mode & 0o777, 0o755)
+
+    def test_file_mode_is_owner_only(self):
+        self.assertEqual(paths.FILE_MODE, 0o600)
+
+    def test_writability_check_reads_group_and_world_bits(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        owned = os.path.join(tmp.name, "owned")
+        shared = os.path.join(tmp.name, "shared")
+        os.mkdir(owned, 0o700)
+        os.mkdir(shared, 0o700)
+        os.chmod(shared, 0o775)
+        self.assertFalse(paths.is_group_or_world_writable(owned))
+        self.assertTrue(paths.is_group_or_world_writable(shared))
+
+    def test_writability_check_fails_closed_on_stat_error(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.assertTrue(paths.is_group_or_world_writable(os.path.join(tmp.name, "gone")))
+
+
 class Cli(unittest.TestCase):
     def test_a_bad_override_exits_4(self):
         import io
