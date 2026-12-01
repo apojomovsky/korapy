@@ -38,7 +38,7 @@ def record_last_result(checks, at=None):
     target = last_result_path()
     directory = os.path.dirname(target)
     if directory:
-        os.makedirs(directory, exist_ok=True)
+        paths.ensure_dir(directory)
     moment = time.time() if at is None else float(at)
     document = {
         "schema_version": SCHEMA_VERSION,

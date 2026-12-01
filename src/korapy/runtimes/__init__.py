@@ -116,7 +116,7 @@ def get(name: str) -> Runtime:
 def record(session_dir: str, name: str) -> None:
     """Write `name` as the runtime of the session in `session_dir`."""
     get(name)
-    os.makedirs(session_dir, exist_ok=True)
+    paths.ensure_dir(session_dir)
     paths.atomic_write_text(os.path.join(session_dir, RUNTIME_FILE), name + "\n")
 
 

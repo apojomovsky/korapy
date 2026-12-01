@@ -117,7 +117,7 @@ def _file_for(directory, agent_id):
 
 @contextlib.contextmanager
 def _locked(directory):
-    os.makedirs(directory, exist_ok=True)
+    paths.ensure_dir(directory)
     with open(os.path.join(directory, LOCK_NAME), "a+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:

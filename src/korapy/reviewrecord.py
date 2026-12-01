@@ -28,7 +28,7 @@ import os
 import tempfile
 import time
 
-from korapy import paths, units
+from korapy import paths, prompts, units
 
 #: Where review records live under a ticket's session dir.
 REVIEWS_DIRNAME = "reviews"
@@ -197,7 +197,7 @@ def write_record(
         "session": str(session or ""),
         "at": float(now if now is not None else time.time()),
     }
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    paths.ensure_dir(os.path.dirname(path))
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".review.", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -309,7 +309,7 @@ def proving_leaf(record, repo, number, sessions_root=None):
     if not reviewer or not session:
         return None
     try:
-        leaves = paths.ticket_sessions(repo, number, root=sessions_root)
+        leaves = prompts.ticket_sessions(repo, number, root=sessions_root)
     except (paths.PathError, OSError, ValueError):
         return None
     for leaf in leaves:
