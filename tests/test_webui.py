@@ -31,6 +31,7 @@ NEXT_FILES = (
     "index.html",
     "agent.js",
     "app.js",
+    "home.js",
     "words.js",
     "tokens.css",
     "components.css",

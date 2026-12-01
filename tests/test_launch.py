@@ -278,7 +278,7 @@ class MaxTimeTest(OpsCase):
     """Ticket 682: `agents.max_time` and `agents.reviewer_max_time`."""
 
     def start(self, number=5, role=None, **kwargs):
-        return launch.launch(
+        unit, workdir, _ = launch.launch(
             self.target("lib"),
             number,
             "do the thing",
@@ -290,6 +290,7 @@ class MaxTimeTest(OpsCase):
             host_ledger_fn=self.system.host_ledger_fn,
             **kwargs,
         )
+        return unit, workdir
 
     def set_max_time(self, text):
         path = os.path.join(self.root, settings.PROJECT_FILE)
@@ -417,7 +418,7 @@ class ModelAndRoleTest(OpsCase):
 
     def start(self, number=5, **kwargs):
         kwargs.setdefault("title", "feat: add the thing")
-        return launch.launch(
+        unit, workdir, _ = launch.launch(
             self.target("lib"),
             number,
             "do the thing",
@@ -427,6 +428,7 @@ class ModelAndRoleTest(OpsCase):
             host_ledger_fn=self.system.host_ledger_fn,
             **kwargs,
         )
+        return unit, workdir
 
     def entry(self, unit):
         (found,) = [item for item in registry.load_all() if item["id"] == unit]
@@ -471,7 +473,7 @@ class ModelAndRoleTest(OpsCase):
                 + "\n"
             )
         self.system.finish(unit)
-        resumed, _ = launch.resume(
+        resumed, _, _ = launch.resume(
             self.target("lib"),
             8,
             "keep going",
@@ -597,7 +599,7 @@ class BudgetWiringTest(OpsCase):
 
     def test_no_host_budget_passes_and_creates_no_slices(self):
         self.admit()
-        unit, _ = launch.launch(
+        unit, _, _ = launch.launch(
             self.target("lib"),
             5,
             "do the thing",
@@ -768,38 +770,133 @@ class BudgetWiringTest(OpsCase):
         self.assertIn("unknown role ''", str(caught.exception))
         self.assertEqual(caught.exception.exit_code, 4)
 
-    def test_an_unpriced_role_under_a_host_budget_is_refused_with_4(self):
+    def test_an_unpriced_role_under_a_host_budget_runs_at_its_default(self):
         self.host_config(HOST_BUDGET + WORKER_PRICE)
-        with self.assertRaisesRegex(launch.LaunchError, "reviewer") as caught:
-            self.admit(role="reviewer")
-        self.assertEqual(caught.exception.exit_code, 4)
-        self.assertIn("[resources.role.reviewer]", str(caught.exception))
-        self.assertIn("config.toml", str(caught.exception))
-        self.assertEqual(launchcli._exit_code(caught.exception), 4)
+        self.register_web()
+        decided = self.admit(role="reviewer")
+        self.assertEqual(decided.project, "web")
+        self.assertIsNotNone(decided.share)
+        self.assertEqual(decided.share.cpu_m, 8000)
 
-    def test_an_unpriced_launch_starts_nothing(self):
+    def test_an_unpriced_role_admit_note_names_its_default(self):
         self.host_config(HOST_BUDGET + WORKER_PRICE)
-        with self.assertRaises(launch.LaunchError):
-            launch.launch(
-                self.target("lib"),
-                5,
-                "do the thing",
-                title="feat: add the thing",
-                role="reviewer",
-                list_fn=self.system.list_fn,
-                run=self.system.run,
-                usage=roomy,
-                host_ledger_fn=self.system.host_ledger_fn,
-                controllers_read=lambda path: "cpu memory pids",
-            )
-        self.assertEqual(self.system.started, [])
-        self.assertFalse(os.path.exists(self.session("lib", 5)))
-        self.assertEqual(self.worktrees_of("lib"), [])
+        self.register_web()
+        decided = self.admit(role="reviewer")
+        self.assertIn("default", decided.note)
+        self.assertIn("reviewer", decided.note)
+        self.assertIn("1024", decided.note)
+
+    def test_a_priced_role_admit_note_is_empty(self):
+        self.host_config(HOST_BUDGET + WORKER_PRICE + REVIEWER_PRICE)
+        self.register_web()
+        decided = self.admit(role="reviewer")
+        self.assertEqual(decided.note, "")
+
+    def test_no_host_budget_admit_note_is_empty(self):
+        decided = self.admit(role="reviewer")
+        self.assertEqual(decided.note, "")
+
+    def test_an_unpriced_triage_launch_returns_its_default_note(self):
+        self.host_config(HOST_BUDGET + WORKER_PRICE)
+        self.register_web()
+        unit, _, note = launch.launch(
+            self.target("lib"),
+            5,
+            "do the thing",
+            title="feat: add the thing",
+            role="triage",
+            list_fn=self.system.list_fn,
+            run=self.system.run,
+            usage=roomy,
+            host_ledger_fn=self.system.host_ledger_fn,
+            controllers_read=lambda path: "cpu memory pids",
+        )
+        self.assertEqual(unit, "korapy-agent-lib-5")
+        self.assertIn("default", note)
+        self.assertIn("triage", note)
+        self.assertIn("500 cpu_m", note)
+
+    def test_a_priced_reviewer_launch_returns_no_note(self):
+        self.host_config(HOST_BUDGET + WORKER_PRICE + REVIEWER_PRICE)
+        self.register_web()
+        unit, _, note = launch.launch(
+            self.target("lib"),
+            5,
+            "do the thing",
+            title="feat: add the thing",
+            role="reviewer",
+            list_fn=self.system.list_fn,
+            run=self.system.run,
+            usage=roomy,
+            host_ledger_fn=self.system.host_ledger_fn,
+            controllers_read=lambda path: "cpu memory pids",
+        )
+        self.assertEqual(unit, "korapy-agent-lib-5")
+        self.assertEqual(note, "")
+
+    def test_a_default_share_refusal_names_the_default_price(self):
+        self.host_config(
+            "[resources.host]\ncpu_m = 2000\nmemory_mb = 16000\npids = 4096\n" + WORKER_PRICE
+        )
+        self.register_web()
+        self.system.units["korapy-agent-lib-6"] = "active"
+        self.system.units["korapy-agent-lib-7"] = "active"
+        with self.assertRaises(launch.CapFull) as caught:
+            self.admit(role="triage")
+        self.assertEqual(caught.exception.exit_code, 75)
+        self.assertIn("default", str(caught.exception))
+        self.assertIn("triage", str(caught.exception))
+
+    def test_an_unpriced_role_launches_with_its_default_charge(self):
+        self.host_config(HOST_BUDGET + WORKER_PRICE)
+        self.register_web()
+        unit, _, _ = launch.launch(
+            self.target("lib"),
+            5,
+            "do the thing",
+            title="feat: add the thing",
+            role="reviewer",
+            list_fn=self.system.list_fn,
+            run=self.system.run,
+            usage=roomy,
+            host_ledger_fn=self.system.host_ledger_fn,
+            controllers_read=lambda path: "cpu memory pids",
+        )
+        self.assertEqual(unit, "korapy-agent-lib-5")
+        agent = self.system.started[-1]
+        self.assertIn("--property=MemoryMax=1024M", agent)
+        self.assertIn("--property=Slice=korapy-web.slice", agent)
+
+    def test_borrowing_from_an_idle_project_admits_past_the_share(self):
+        self.host_config(
+            "[resources.host]\ncpu_m = 2000\nmemory_mb = 16000\npids = 4096\n"
+            + WORKER_PRICE
+            + REVIEWER_PRICE
+        )
+        self.register_web()
+        other_root = os.path.join(self.tmp, "other-ops")
+        os.makedirs(other_root)
+        self.register_project("other", "other-agent-", other_root)
+        self.system.units["korapy-agent-lib-6"] = "active"
+
+        def by_prefix(prefix):
+            return [
+                (name, state, "running")
+                for name, state in self.system.units.items()
+                if name.startswith(prefix)
+            ]
+
+        with self.assertRaises(launch.CapFull) as caught:
+            self.admit(list_fn=by_prefix)
+        self.assertIn("share", str(caught.exception))
+        decided = self.admit(list_fn=by_prefix, idle={"other"})
+        self.assertEqual(decided.project, "web")
+        self.assertEqual(decided.share.cpu_m, 2000)
 
     def test_a_priced_reviewer_launches_with_its_own_charge(self):
         self.host_config(HOST_BUDGET + WORKER_PRICE + REVIEWER_PRICE)
         self.register_web()
-        unit, _ = launch.launch(
+        unit, _, _ = launch.launch(
             self.target("lib"),
             5,
             "do the thing",
@@ -817,7 +914,7 @@ class BudgetWiringTest(OpsCase):
         self.assertIn("--property=MemoryMax=1024M", agent)
 
     def test_no_host_budget_leaves_an_unpriced_role_untouched(self):
-        unit, _ = launch.launch(
+        unit, _, _ = launch.launch(
             self.target("lib"),
             5,
             "do the thing",
@@ -891,7 +988,7 @@ class BudgetWiringTest(OpsCase):
     def test_slices_are_created_parents_first_with_their_limits(self):
         self.host_config(HOST_BUDGET + WORKER_PRICE)
         self.register_web()
-        unit, _ = launch.launch(
+        unit, _, _ = launch.launch(
             self.target("lib"),
             5,
             "do the thing",
@@ -967,7 +1064,7 @@ class BudgetWiringTest(OpsCase):
             "[resources.host]\ncpu_m = 8000\nmemory_mb = 16000\npids = 4096\n"
             "[resources.role.worker]\ncpu_m = 1000\nmemory_mb = 2048\n"
         )
-        unit, _ = launch.launch(
+        unit, _, _ = launch.launch(
             self.target("lib"),
             5,
             "do the thing",
@@ -1105,7 +1202,7 @@ class PressureWiringTest(OpsCase):
 
 class LaunchTest(OpsCase):
     def start(self, runtime, number=5, title="feat: add the thing", **kwargs):
-        return launch.launch(
+        unit, workdir, _ = launch.launch(
             self.target("lib"),
             number,
             kwargs.pop("prompt", "do the thing"),
@@ -1117,6 +1214,7 @@ class LaunchTest(OpsCase):
             host_ledger_fn=self.system.host_ledger_fn,
             **kwargs,
         )
+        return unit, workdir
 
     def check_full_path(self, runtime):
         unit, workdir = self.start(runtime, model="provider-a/model-1")
@@ -1185,7 +1283,7 @@ class LaunchTest(OpsCase):
             )
         self.system.finish("korapy-agent-lib-5")
 
-        unit, _ = launch.resume(
+        unit, _, _ = launch.resume(
             self.target("lib"),
             5,
             "keep going",
@@ -1243,7 +1341,7 @@ class LaunchTest(OpsCase):
                 + "\n"
             )
 
-        resumed, _ = launch.resume(
+        resumed, _, _ = launch.resume(
             self.target("lib"),
             5,
             "keep going",
@@ -1445,7 +1543,7 @@ class PushEnvTest(OpsCase):
     def start(self, number=5, role=None, **kwargs):
         kwargs.setdefault("ssh_probe", lambda: False)
         kwargs.setdefault("gh_login", lambda: True)
-        return launch.launch(
+        unit, workdir, _ = launch.launch(
             self.target("lib"),
             number,
             "do the thing",
@@ -1458,6 +1556,7 @@ class PushEnvTest(OpsCase):
             git=self.ssh_git(),
             **kwargs,
         )
+        return unit, workdir
 
     def setenv(self, argv):
         found = {}
@@ -1512,7 +1611,7 @@ class MuseSessionTest(OpsCase):
         self.enterContext(mock.patch.object(muse, "binary", return_value="/fake/muse"))
 
     def test_launch_then_resume_uses_one_uuid(self):
-        unit, _ = launch.launch(
+        unit, _, _ = launch.launch(
             self.target("lib"),
             5,
             "do the thing",
@@ -1534,7 +1633,7 @@ class MuseSessionTest(OpsCase):
         self.system.finish(unit)
         with open(os.path.join(session, "out.log"), "w", encoding="utf-8") as h:
             h.write("{}\n")
-        resumed, _ = launch.resume(
+        resumed, _, _ = launch.resume(
             self.target("lib"),
             5,
             "keep going",
@@ -1552,7 +1651,7 @@ class MuseSessionTest(OpsCase):
             self.assertEqual(h.read(), "keep going")
 
     def test_resume_without_a_recorded_id_is_refused(self):
-        unit, _ = launch.launch(
+        unit, _, _ = launch.launch(
             self.target("lib"),
             5,
             "do the thing",
@@ -1721,7 +1820,7 @@ class ReviewerWiringTest(OpsCase):
     def start(self, role, number=5, prompt="do the thing"):
         fake = FakeAdapter()
         with mock.patch.object(runtimes, "get", return_value=fake):
-            unit, _ = launch.launch(
+            unit, _, _ = launch.launch(
                 self.target("lib"),
                 number,
                 prompt,
@@ -1853,7 +1952,7 @@ class ReviewerWiringTest(OpsCase):
             return role
 
         with mock.patch.object(runtimes, "get", return_value=fake):
-            unit, _ = launch.launch(
+            unit, _, _ = launch.launch(
                 self.target("lib"),
                 5,
                 "do the thing",
@@ -1866,7 +1965,7 @@ class ReviewerWiringTest(OpsCase):
             )
             self.system.finish(unit)
             with mock.patch.object(launch, "_recorded_role", side_effect=flipping):
-                resumed, _ = launch.resume(
+                resumed, _, _ = launch.resume(
                     self.target("lib"),
                     5,
                     "keep going",
@@ -1910,7 +2009,7 @@ class ReviewerWiringTest(OpsCase):
             )
 
         with mock.patch.object(runtimes, "get", return_value=fake):
-            unit, _ = launch.launch(
+            unit, _, _ = launch.launch(
                 self.target("lib"),
                 5,
                 "do the thing",
@@ -1923,7 +2022,7 @@ class ReviewerWiringTest(OpsCase):
             )
             self.system.finish(unit)
             with mock.patch.object(profiles, "recorded_profile", side_effect=flipping):
-                resumed, _ = launch.resume(
+                resumed, _, _ = launch.resume(
                     self.target("lib"),
                     5,
                     "keep going",
@@ -1972,7 +2071,7 @@ class MuseReviewerLaunchTest(OpsCase):
         self.enterContext(mock.patch.object(muse, "binary", return_value="/fake/muse"))
 
     def start(self, role, number=5):
-        return launch.launch(
+        unit, workdir, _ = launch.launch(
             self.target("lib"),
             number,
             "do the thing",
@@ -1984,6 +2083,7 @@ class MuseReviewerLaunchTest(OpsCase):
             usage=roomy,
             host_ledger_fn=self.system.host_ledger_fn,
         )
+        return unit, workdir
 
     def test_reviewer_gets_disable_write_and_worker_does_not(self):
         self.start("reviewer")
@@ -1998,7 +2098,7 @@ class MuseReviewerLaunchTest(OpsCase):
             os.path.join(self.leaf("lib", 5, "reviewer"), "out.log"), "w", encoding="utf-8"
         ) as h:
             h.write("{}\n")
-        resumed, _ = launch.resume(
+        resumed, _, _ = launch.resume(
             self.target("lib"),
             5,
             "keep going",
@@ -2228,7 +2328,7 @@ class CliTest(OpsCase):
         )
         with open(toml_path, "w", encoding="utf-8") as handle:
             handle.write(text)
-        worker, _ = launch.launch(
+        worker, _, _ = launch.launch(
             self.target("lib"),
             5,
             "do the thing",
@@ -2240,7 +2340,7 @@ class CliTest(OpsCase):
             host_ledger_fn=self.system.host_ledger_fn,
         )
         self.system.finish(worker)
-        reviewer, _ = launch.launch(
+        reviewer, _, _ = launch.launch(
             self.target("lib"),
             5,
             "review it",
@@ -2453,7 +2553,7 @@ class RaceTest(OpsCase):
         with open(os.path.join(session, "chat.jsonl"), "w", encoding="utf-8") as handle:
             handle.write("{}\n")
 
-        first, _ = launch.resume(
+        first, _, _ = launch.resume(
             self.target("lib"),
             5,
             "again",
@@ -2464,7 +2564,7 @@ class RaceTest(OpsCase):
             run=self.system.run,
         )
         self.system.finish(first)
-        second, _ = launch.resume(
+        second, _, _ = launch.resume(
             self.target("lib"),
             5,
             "again",
@@ -2491,7 +2591,7 @@ class WorktreeHolderTest(OpsCase):
         )
 
     def start(self, number=5):
-        unit, workdir = launch.launch(
+        unit, workdir, _ = launch.launch(
             self.target("lib"),
             number,
             "do the thing",
@@ -2513,7 +2613,8 @@ class WorktreeHolderTest(OpsCase):
         kwargs.setdefault("run", self.system.run)
         kwargs.setdefault("usage", roomy)
         kwargs.setdefault("host_ledger_fn", self.system.host_ledger_fn)
-        return launch.resume(self.target("lib"), number, "keep going", **kwargs)
+        unit, workdir, _ = launch.resume(self.target("lib"), number, "keep going", **kwargs)
+        return unit, workdir
 
     def test_launch_refused_when_a_foreign_live_unit_holds_the_worktree(self):
         self.system.units["other-launcher-lib-5"] = "active"
@@ -2568,6 +2669,26 @@ class WorktreeHolderTest(OpsCase):
             )
         self.assertEqual(code, 2)
         self.assertIn("other-launcher-lib-5", err.getvalue())
+
+    def test_launch_refuses_when_the_holder_show_read_fails(self):
+        self.system.units["other-launcher-lib-5"] = "active"
+        real_run = self.system.run
+
+        def run(argv, timeout=None):
+            if argv[2] == "show":
+                return subprocess.CompletedProcess(argv, 1, "", "systemctl: invalid option")
+            return real_run(argv, timeout=timeout)
+
+        self.system.run = run
+        try:
+            with self.assertRaises(units.Unreachable) as caught:
+                self.start()
+        finally:
+            self.system.run = real_run
+        self.assertEqual(caught.exception.exit_code, 3)
+        self.assertIn("cannot read unit directories", str(caught.exception))
+        self.assertIn("invalid option", str(caught.exception))
+        self.assertEqual(self.system.started, [])
 
     def test_resume_refused_when_a_foreign_live_unit_holds_the_worktree(self):
         unit, _ = self.start()
@@ -2728,7 +2849,7 @@ class StopUnprovenTest(OpsCase):
         self.assertIn("korapy-agent-lib-5-r7", err.getvalue())
 
     def start_two_roles(self):
-        worker_unit, _ = launch.launch(
+        worker_unit, _, _ = launch.launch(
             self.target("lib"),
             5,
             "worker prompt",
@@ -2740,7 +2861,7 @@ class StopUnprovenTest(OpsCase):
             host_ledger_fn=self.system.host_ledger_fn,
         )
         self.system.finish(worker_unit)
-        reviewer_unit, _ = launch.launch(
+        reviewer_unit, _, _ = launch.launch(
             self.target("lib"),
             5,
             "reviewer prompt",
@@ -2829,7 +2950,7 @@ class RoleSessionIsolationTest(OpsCase):
     """A reviewer launch must not overwrite the worker's session. Fakes only."""
 
     def start(self, role, number=5, prompt="do the thing"):
-        return launch.launch(
+        unit, workdir, _ = launch.launch(
             self.target("lib"),
             number,
             prompt,
@@ -2840,6 +2961,7 @@ class RoleSessionIsolationTest(OpsCase):
             usage=roomy,
             host_ledger_fn=self.system.host_ledger_fn,
         )
+        return unit, workdir
 
     def read(self, session, name):
         with open(os.path.join(session, name), encoding="utf-8") as handle:
@@ -2865,7 +2987,7 @@ class RoleSessionIsolationTest(OpsCase):
         self.system.finish(reviewer_unit)
         with open(os.path.join(prompts.newest_session("lib", 5, "worker"), "chat.jsonl"), "w") as h:
             h.write(json.dumps({"message": {"role": "assistant", "content": "worker work"}}) + "\n")
-        resumed, _ = launch.resume(
+        resumed, _, _ = launch.resume(
             self.target("lib"),
             5,
             "keep going",
@@ -2889,7 +3011,7 @@ class RoleSessionIsolationTest(OpsCase):
             h.write(
                 json.dumps({"message": {"role": "assistant", "content": "review notes"}}) + "\n"
             )
-        resumed, _ = launch.resume(
+        resumed, _, _ = launch.resume(
             self.target("lib"),
             5,
             "keep going",
@@ -2931,7 +3053,7 @@ class RoleSessionIsolationTest(OpsCase):
         self.system.finish(worker_unit)
         with open(os.path.join(prompts.newest_session("lib", 5, "worker"), "chat.jsonl"), "w") as h:
             h.write(json.dumps({"message": {"role": "assistant", "content": "legacy work"}}) + "\n")
-        resumed, _ = launch.resume(
+        resumed, _, _ = launch.resume(
             self.target("lib"),
             5,
             "keep going",
@@ -3477,7 +3599,7 @@ runtime = "muse"
             default="slow",
             override=profiles.Override(scope="global", profile="fast", until=now + 3600),
         )
-        unit, _ = launch.launch(
+        unit, _, _ = launch.launch(
             tgt,
             5,
             "do the thing",
@@ -3505,7 +3627,7 @@ runtime = "muse"
             default="slow",
             override=profiles.Override(scope="global", profile="fast", until=now - 10),
         )
-        resumed, _ = launch.resume(
+        resumed, _, _ = launch.resume(
             tgt,
             5,
             "keep going",
@@ -3964,6 +4086,63 @@ class NoSliceStopgap(unittest.TestCase):
                 option for action in subs.choices[verb]._actions for option in action.option_strings
             }
             self.assertNotIn("--slice", options, verb)
+
+
+class ProductionTrackerCallerTest(unittest.TestCase):
+    """The launch tracker tags its calls `launch`.
+
+    The ticket re-reads that resolve a profile read labels through the
+    production tracker, so it threads the launch caller tag through the
+    reset-wait retry; `gh-calls` then reads launch traffic apart from
+    the drive loop's own reads.
+    """
+
+    def test_production_tracker_tags_launch(self):
+        from korapy.github import gh
+        from tests.test_tracker import item_payload
+
+        seen = {}
+
+        def recording(args, **kwargs):
+            seen.update(kwargs)
+            return json.dumps(item_payload(7))
+
+        with mock.patch.object(gh, "paced_run_with_reset_wait", side_effect=recording):
+            with mock.patch.object(gh, "_default_budget_s", return_value=0):
+                item = launchcli._production_tracker().item("acme/app", 7)
+        self.assertEqual(sorted(item.labels), ["priority:high", "ready"])
+        self.assertEqual(seen.get("caller"), "launch")
+
+
+class ProfileTrackerCallerTagTest(unittest.TestCase):
+    """The launch profile re-read tags its calls `launch`.
+
+    The profile assignment re-read past the freshness bound rides the
+    shared tracker factory, so it threads the launch caller tag the
+    same way the launch tracker does; `gh-calls` then reads launch
+    traffic apart from the drive loop's own reads.
+    """
+
+    def test_profile_tracker_threads_the_launch_caller(self):
+        from korapy import trackers
+
+        seen = {}
+        sentinel = object()
+
+        def fake_trackers(root, names, **kwargs):
+            seen.update(kwargs)
+            return ({names[0]: SimpleNamespace(tracker=sentinel)}, None)
+
+        seams = SimpleNamespace(tracker=None)
+        args = SimpleNamespace(profile=None)
+        tgt = SimpleNamespace(
+            resolved=SimpleNamespace(profiles={"default": {}}),
+            root="ops-root",
+            repo="repo",
+        )
+        with mock.patch.object(trackers, "production_trackers", side_effect=fake_trackers):
+            self.assertIs(launchcli._profile_tracker(seams, args, tgt), sentinel)
+        self.assertEqual(seen.get("caller"), "launch")
 
 
 if __name__ == "__main__":

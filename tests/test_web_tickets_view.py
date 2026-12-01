@@ -408,8 +408,13 @@ class TicketsSource(unittest.TestCase):
     def test_statuses_are_glyphs_plus_words(self):
         app = next_text("app.js")
         self.assertIn("data-status", app)
-        self.assertIn("AGENT_STATUSES", app)
         self.assertIn("setAttribute", app)
+        # Status words reach cards through the shared classifier in the
+        # agent pane module, which itself reads the AGENT_STATUSES
+        # table: one owner, no per-view copies.
+        self.assertIn("agentStatus", app)
+        self.assertNotIn("function agentStatus(", app)
+        self.assertIn("AGENT_STATUSES", next_text("agent.js"))
 
     def test_views_keep_landmarks_and_headings(self):
         app = next_text("app.js")

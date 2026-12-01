@@ -165,6 +165,19 @@ class NextAgentSourceDiscipline(unittest.TestCase):
         self.assertTrue(imports, "agent.js imports from ./words.js")
         self.assertIn("AGENT_STATUSES", " ".join(imports))
 
+    def test_pane_status_reads_the_shared_quiet_bound(self):
+        agent = next_text("agent.js")
+        # The classifier and the bound live once, in this module; the
+        # pane renders both the shell and the Home views agree on.
+        self.assertIn("export function quietBound(", agent)
+        self.assertIn("export function agentStatus(", agent)
+        for signature in (
+            "export function buildAgentPane(",
+            "export function updateAgentPane(",
+        ):
+            body = js_body(agent, signature)
+            self.assertIn("quietBound(ctx.doc)", body, signature)
+
     def test_peek_text_lands_as_text_nodes_only(self):
         body = js_body(next_text("agent.js"), "export function renderPeekLines(")
         self.assertIn("textContent", body)

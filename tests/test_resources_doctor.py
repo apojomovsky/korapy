@@ -24,7 +24,7 @@ def readings(**overrides):
         "gone_s": 600.0,
         "now": 1_000_000.0,
         "limits_error": None,
-        "priced_roles": frozenset({"worker"}),
+        "priced_roles": frozenset({"worker", "reviewer", "research", "triage"}),
         "live_roles": (),
         "controllers": frozenset({"cpu", "memory", "pids"}),
         "controllers_error": None,
@@ -95,6 +95,7 @@ class NoReadings(unittest.TestCase):
                 "heavy",
                 "heavy-stuck",
                 "resources-slices",
+                "resources-usage",
             ],
         )
 
@@ -188,7 +189,13 @@ class Delegation(unittest.TestCase):
 
     def test_a_controllers_failure_keeps_the_unpriced_role_warnings(self):
         rows = by_name(
-            resourcedoctor.check(readings(controllers=frozenset({"cpu"}), live_roles=("triage",)))
+            resourcedoctor.check(
+                readings(
+                    controllers=frozenset({"cpu"}),
+                    live_roles=("triage",),
+                    priced_roles=frozenset({"worker"}),
+                )
+            )
         )
         row = rows["resources"]
         self.assertEqual(row.status, "fail")
@@ -228,18 +235,39 @@ class InvalidTables(unittest.TestCase):
 
 class UnpricedRoles(unittest.TestCase):
     def test_live_unpriced_role_warns(self):
-        rows = by_name(resourcedoctor.check(readings(live_roles=("worker", "triage"))))
+        rows = by_name(
+            resourcedoctor.check(
+                readings(
+                    live_roles=("worker", "triage"),
+                    priced_roles=frozenset({"worker"}),
+                )
+            )
+        )
         self.assertEqual(rows["resources"].status, "warn")
         self.assertIn("triage", rows["resources"].detail)
         self.assertIn("[resources.role.triage]", rows["resources"].detail)
         self.assertIn("/config/config.toml", rows["resources"].fix)
+        self.assertIn("(live now)", rows["resources"].detail)
+
+    def test_every_launchable_role_without_a_price_warns(self):
+        rows = by_name(resourcedoctor.check(readings(priced_roles=frozenset())))
+        self.assertEqual(rows["resources"].status, "warn")
+        for role in ("worker", "reviewer", "research", "triage"):
+            self.assertIn(f"[resources.role.{role}]", rows["resources"].detail)
+        self.assertIn(
+            "add the missing [resources.role.worker] table"
+            " to /config/config.toml, then run `korapy doctor` again",
+            rows["resources"].fix,
+        )
+
+    def test_the_warning_names_the_default_price(self):
+        rows = by_name(resourcedoctor.check(readings(priced_roles=frozenset({"worker"}))))
+        self.assertEqual(rows["resources"].status, "warn")
+        self.assertIn("built-in default", rows["resources"].detail)
+        self.assertIn("(500 cpu_m, 1024 memory_mb, 50 pids)", rows["resources"].detail)
 
     def test_priced_live_roles_stay_ok(self):
-        rows = by_name(
-            resourcedoctor.check(
-                readings(live_roles=("worker",), priced_roles=frozenset({"worker"}))
-            )
-        )
+        rows = by_name(resourcedoctor.check(readings(live_roles=("worker",))))
         self.assertEqual(rows["resources"].status, "ok")
 
     def test_no_live_roles_stays_ok(self):
@@ -249,6 +277,13 @@ class UnpricedRoles(unittest.TestCase):
     def test_non_string_roles_are_ignored(self):
         rows = by_name(resourcedoctor.check(readings(live_roles=(123,))))
         self.assertEqual(rows["resources"].status, "ok")
+
+    def test_a_live_role_the_loop_cannot_launch_warns_without_a_charge(self):
+        rows = by_name(resourcedoctor.check(readings(live_roles=("bogus",))))
+        self.assertEqual(rows["resources"].status, "warn")
+        self.assertIn("'bogus'", rows["resources"].detail)
+        self.assertIn("no charge", rows["resources"].detail)
+        self.assertIn("--role", rows["resources"].fix)
 
 
 class LedgerHealth(unittest.TestCase):
@@ -643,7 +678,10 @@ class SliceDrift(unittest.TestCase):
 
     def test_mixed_drift_names_the_reconcilable_project(self):
         state = readings(
-            shares={"web": R.Share(weight=1.0), "shadow": R.Share(weight=0)},
+            shares={
+                "web": R.Share(weight=1.0),
+                "shadow": R.Share(weight=0, cpu_ceiling_m=0, memory_ceiling_mb=0),
+            },
             slices={
                 "korapy.slice": props("16777216000", "8000000"),
                 "korapy-web.slice": props("8589934592", "8000000"),
@@ -687,6 +725,94 @@ class SliceDrift(unittest.TestCase):
         self.assertIn("korapy-api.slice", row.detail)
         self.assertIn("launch an agent", row.fix)
         self.assertIn("hand stop", row.fix)
+
+    def two_halves(self):
+        return {"a": R.Share(weight=1.0), "b": R.Share(weight=1.0)}
+
+    def test_a_slice_holding_borrowed_idle_share_is_ok(self):
+        """A borrower keeps the lender's whole share while it stays idle."""
+        state = readings(
+            shares=self.two_halves(),
+            slices={
+                "korapy.slice": props("16777216000", "8000000"),
+                "korapy-a.slice": props("8388608000", "4000000"),
+                "korapy-b.slice": props("16777216000", "8000000"),
+            },
+        )
+        row = by_name(resourcedoctor.check(state))["resources-slices"]
+        self.assertEqual(row.status, "ok")
+        self.assertIn("borrowed idle share", row.detail)
+        self.assertNotIn("korapy-b.slice", row.detail)
+
+    def test_a_weightless_share_without_a_ceiling_borrows(self):
+        """Weight zero keeps only the floor, but no ceiling caps borrowing."""
+        state = readings(
+            shares={"web": R.Share(weight=1.0), "shadow": R.Share(weight=0)},
+            slices={
+                "korapy.slice": props("16777216000", "8000000"),
+                "korapy-web.slice": props("16777216000", "8000000"),
+                "korapy-shadow.slice": props("16777216000", "8000000"),
+            },
+        )
+        row = by_name(resourcedoctor.check(state))["resources-slices"]
+        self.assertEqual(row.status, "ok")
+        self.assertIn("borrowed idle share", row.detail)
+
+    def test_a_slice_partially_into_borrowed_share_is_ok(self):
+        state = readings(
+            shares=self.two_halves(),
+            slices={
+                "korapy.slice": props("16777216000", "8000000"),
+                "korapy-a.slice": props("8388608000", "4000000"),
+                "korapy-b.slice": props("12582912000", "6000000"),
+            },
+        )
+        row = by_name(resourcedoctor.check(state))["resources-slices"]
+        self.assertEqual(row.status, "ok")
+        self.assertIn("borrowed idle share", row.detail)
+
+    def test_a_slice_below_its_fair_share_still_warns(self):
+        state = readings(
+            shares=self.two_halves(),
+            slices={
+                "korapy.slice": props("16777216000", "8000000"),
+                "korapy-a.slice": props("8388608000", "4000000"),
+                "korapy-b.slice": props("8388608000", "2000000"),
+            },
+        )
+        row = by_name(resourcedoctor.check(state))["resources-slices"]
+        self.assertEqual(row.status, "warn")
+        self.assertIn("korapy-b.slice", row.detail)
+        self.assertIn("reconcile on the next launch", row.detail)
+
+    def test_a_slice_above_what_lending_grants_still_warns(self):
+        state = readings(
+            shares=self.two_halves(),
+            slices={
+                "korapy.slice": props("16777216000", "8000000"),
+                "korapy-a.slice": props("8388608000", "4000000"),
+                "korapy-b.slice": props("16777216000", "9000000"),
+            },
+        )
+        row = by_name(resourcedoctor.check(state))["resources-slices"]
+        self.assertEqual(row.status, "warn")
+        self.assertIn("korapy-b.slice", row.detail)
+        self.assertIn("reconcile on the next launch", row.detail)
+
+    def test_the_host_slice_never_borrows(self):
+        """Only project slices lend: a shrunk host slice still warns."""
+        state = readings(
+            shares=self.two_halves(),
+            slices={
+                "korapy.slice": props("8388608000", "4000000"),
+                "korapy-a.slice": props("8388608000", "4000000"),
+                "korapy-b.slice": props("8388608000", "4000000"),
+            },
+        )
+        row = by_name(resourcedoctor.check(state))["resources-slices"]
+        self.assertEqual(row.status, "warn")
+        self.assertIn("korapy.slice", row.detail)
+        self.assertNotIn("borrowed", row.detail)
 
 
 class ParseShow(unittest.TestCase):
@@ -952,6 +1078,9 @@ class ProductionAssembly(unittest.TestCase):
                 handle.write(
                     "[resources.host]\ncpu_m = 8000\nmemory_mb = 16000\npids = 4096\n"
                     "[resources.role.worker]\ncpu_m = 1000\nmemory_mb = 2048\n"
+                    "[resources.role.reviewer]\ncpu_m = 500\nmemory_mb = 1024\n"
+                    "[resources.role.research]\ncpu_m = 500\nmemory_mb = 1024\n"
+                    "[resources.role.triage]\ncpu_m = 500\nmemory_mb = 1024\n"
                 )
             ledger_path = os.path.join(state, "korapy", "host-resources.json")
             with open(ledger_path, "w", encoding="utf-8") as handle:
@@ -1005,7 +1134,10 @@ class ProductionAssembly(unittest.TestCase):
         self.assertIsNotNone(state_readings)
         assert state_readings is not None
         self.assertEqual(state_readings.host, R.Usage(cpu_m=8000, memory_mb=16000, pids=4096))
-        self.assertEqual(state_readings.priced_roles, frozenset({"worker"}))
+        self.assertEqual(
+            state_readings.priced_roles,
+            frozenset({"worker", "reviewer", "research", "triage"}),
+        )
         self.assertEqual(state_readings.live_roles, ())
         self.assertIsNone(state_readings.limits_error)
         rows = by_name(resourcedoctor.check(state_readings))

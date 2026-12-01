@@ -236,6 +236,7 @@ class SyncResult(NamedTuple):
     refused: tuple[
         str, ...
     ] = ()  # validation-rejection lines: the tracker answered (exit 1, not 3)
+    read_refused: bool = False  # the feed/board read itself was refused: no row verified
     adopt_errors: tuple[
         str, ...
     ] = ()  # failed board adds, retried next pass, never counted toward an exit
@@ -302,13 +303,14 @@ def sync_repo(
     row, an unusable reading) is reported as one store error line
     naming the item and the pass moves on to the next item; the cursor
     still advances past the consumed feed, and only applied items count
-    as seen.
+    as seen. A refused read verifies nothing: the result carries
+    ``read_refused`` so the caller treats the kept rows as unverified.
     """
     _seed_forks(store, tracker, repo)
     try:
         found, nxt = tracker.changes(repo, cursor)
     except iface.TrackerRejected as err:
-        return SyncResult(0, cursor, (), refused=(f"{repo}: {err}",))
+        return SyncResult(0, cursor, (), refused=(f"{repo}: {err}",), read_refused=True)
     except iface.TrackerError as err:
         return SyncResult(0, cursor, (f"{repo}: {err}",))
     seen = 0
@@ -728,7 +730,9 @@ def sync_board_repo(
     token under ``BOARD_PAGE_NAME`` and the next pass resumes from it; a
     poll that completes clears the token. A failed poll keeps the old
     cursor and the old token and reports the error; an empty poll changes
-    nothing. An item whose upsert fails (a corrupt stored row, an
+    nothing. A refused poll verifies nothing: the result carries
+    ``read_refused`` so the caller treats the kept rows as unverified.
+    An item whose upsert fails (a corrupt stored row, an
     unusable reading) is reported as one store error line naming the
     item and the pass moves on; the page token and cursor still advance
     past the consumed poll, and only applied items count as seen.
@@ -773,7 +777,7 @@ def sync_board_repo(
             schema, after=page_after, max_pages=max_pages, stored=_stored_rows(store)
         )
     except iface.TrackerRejected as err:
-        return SyncResult(0, old, (), refused=(f"{repo}: {err}",))
+        return SyncResult(0, old, (), refused=(f"{repo}: {err}",), read_refused=True)
     except iface.TrackerError as err:
         return SyncResult(0, old, (f"{repo}: {err}",))
     seen = 0

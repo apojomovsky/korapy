@@ -69,6 +69,18 @@ class FinishedHoldersTest(unittest.TestCase):
         holders = drive.finished_holders(store, agent_states={WORKER: (FINISHED, NOW)})
         self.assertEqual(holders, {("app", 7): WORKER})
 
+    def test_an_unverified_repo_is_refused_from_the_capture(self):
+        store = stored(self.db, [("app", 7, "open"), ("other", 9, "open")])
+        self.addCleanup(store.close)
+        claimed(store, "app", 7)
+        claimed(store, "other", 9)
+        holders = drive.finished_holders(
+            store,
+            agent_states={WORKER: (FINISHED, NOW)},
+            sync_failed_repos=frozenset({"other"}),
+        )
+        self.assertEqual(holders, {("app", 7): WORKER})
+
     def test_live_stale_gone_foreign_and_unknown_holders_are_ignored(self):
         store = stored(self.db, [("app", 7, "open"), ("app", 8, "open"), ("app", 9, "open")])
         self.addCleanup(store.close)

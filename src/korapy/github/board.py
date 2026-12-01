@@ -215,7 +215,7 @@ def parse_blocked_by(text):
     return refs
 
 
-def _paced_rest(run, pacer):
+def _paced_rest(run, pacer, caller="board"):
     """One REST runner over the raw seam: paced, logged, retried.
 
     The board reader's per-item issue reads pace through the shared
@@ -223,10 +223,12 @@ def _paced_rest(run, pacer):
     exactly like label mode's tracker wiring (which calls the same
     ``paced_run_with_reset_wait``). ``pacer`` is this reader's bucket;
     None reads the shared one, the way the GraphQL path already does.
+    ``caller`` names the call-log tag, shared by every retried line
+    including the reset read.
     """
 
-    def rest(args, **kwargs):
-        return gh.paced_run_with_reset_wait(args, run=run, pacer=pacer, **kwargs)
+    def rest(args, caller=caller, **kwargs):
+        return gh.paced_run_with_reset_wait(args, run=run, pacer=pacer, caller=caller, **kwargs)
 
     return rest
 
@@ -256,7 +258,7 @@ class BoardReader:
         """
         self._issues.seed_forks(known)
 
-    def _graphql_body(self, query, caller="drive", **variables):
+    def _graphql_body(self, query, caller="board", **variables):
         """One paced two-alias read as its tolerant ``data`` payload.
 
         The owner queries ask one login as both halves; the losing half's
@@ -270,16 +272,20 @@ class BoardReader:
         """
         return _two_alias_data(query, variables, self._run, self._pacer, caller=caller)
 
-    def _graphql(self, query, **variables):
+    def _graphql(self, query, caller="board", **variables):
         """One paced GraphQL call as its ``data`` payload, else ``TrackerError``.
 
         A rate limit waits out the reported reset through the
         reset-wait retry; anything past the bound maps to
         ``TrackerRateLimited`` naming the reset, and anything else
-        fails closed.
+        fails closed. ``caller`` names the call-log tag, shared by
+        every retried line including the reset read, and is never
+        sent as a variable.
         """
         try:
-            return gh.graphql_with_reset_wait(query, run=self._run, pacer=self._pacer, **variables)
+            return gh.graphql_with_reset_wait(
+                query, run=self._run, pacer=self._pacer, caller=caller, **variables
+            )
         except gh.GhError as err:
             text = str(err) or repr(err)
             if gh.is_rate_limited(text):
@@ -347,9 +353,9 @@ class BoardReader:
         after = None
         while True:
             if after is None:
-                payload = self._graphql_body(_TITLES, login=login)
+                payload = self._graphql_body(_TITLES, login=login, caller="board")
             else:
-                payload = self._graphql_body(_TITLES, login=login, after=after)
+                payload = self._graphql_body(_TITLES, login=login, after=after, caller="board")
             entries, info = _titles_entries(payload)
             boards.extend(
                 iface.OwnerBoard(number=number, title=title) for _, number, title in entries
@@ -361,7 +367,7 @@ class BoardReader:
     def _fetch_project(self):
         """The live board project object, else ``TrackerError``."""
         if self._board.project_id is not None:
-            payload = self._graphql(_SCHEMA_BY_ID, id=self._board.project_id)
+            payload = self._graphql(_SCHEMA_BY_ID, id=self._board.project_id, caller="board")
             if not isinstance(payload, dict):
                 raise _fail("schema is not an object")
             return payload.get("node")
@@ -369,6 +375,7 @@ class BoardReader:
             _SCHEMA_BY_NUMBER,
             owner=self._board.project_owner,
             number=self._board.project_number,
+            caller="board",
         )
         if not isinstance(payload, dict):
             raise _fail("schema is not an object")
@@ -478,9 +485,9 @@ class BoardReader:
     def _page(self, project_id, after):
         """One items page as ``(nodes, pageInfo)``, else ``TrackerError``."""
         if after is None:
-            payload = self._graphql(_ITEMS, project=project_id)
+            payload = self._graphql(_ITEMS, project=project_id, caller="board")
         else:
-            payload = self._graphql(_ITEMS, project=project_id, after=after)
+            payload = self._graphql(_ITEMS, project=project_id, after=after, caller="board")
         if not isinstance(payload, dict):
             raise _fail("board items are not an object")
         node = payload.get("node")
@@ -846,9 +853,22 @@ class BoardTracker(BoardReader):
         if texts.get(field_id, "") == value:
             return
         if value:
-            self._graphql(_WRITE_TEXT, project=project_id, item=item_id, field=field_id, text=value)
+            self._graphql(
+                _WRITE_TEXT,
+                project=project_id,
+                item=item_id,
+                field=field_id,
+                text=value,
+                caller="board",
+            )
         else:
-            self._graphql(_CLEAR_TEXT, project=project_id, item=item_id, field=field_id)
+            self._graphql(
+                _CLEAR_TEXT,
+                project=project_id,
+                item=item_id,
+                field=field_id,
+                caller="board",
+            )
         texts[field_id] = value
 
     def write_option(self, repo: str, number: int, option_id: str) -> None:
@@ -880,7 +900,12 @@ class BoardTracker(BoardReader):
         if selects.get(field.id) == option_id:
             return
         self._graphql(
-            _WRITE_SELECT, project=project_id, item=item_id, field=field.id, option=option_id
+            _WRITE_SELECT,
+            project=project_id,
+            item=item_id,
+            field=field.id,
+            option=option_id,
+            caller="board",
         )
         selects[field.id] = option_id
 
@@ -1032,6 +1057,7 @@ class BoardTracker(BoardReader):
             present=set(present),
             candidates=candidates,
             limit=limit,
+            caller="board",
         )
 
     def _adoptable_issue_refs(self, repo, now):
@@ -1089,7 +1115,9 @@ def _list_issue_entries(run, pacer, repo, state, *, since=None):
     while True:
         path = base if page == 1 else f"{base}&page={page}"
         try:
-            payload = json.loads(gh.paced_run_with_reset_wait(["api", path], run=run, pacer=pacer))
+            payload = json.loads(
+                gh.paced_run_with_reset_wait(["api", path], run=run, pacer=pacer, caller="board")
+            )
         except gh.GhError as err:
             text = str(err) or repr(err)
             if gh.is_rate_limited(text):
@@ -1513,7 +1541,7 @@ class _BoardForbidden(iface.TrackerError):
 
 
 def _two_alias_data(
-    query, variables, run, pacer, budget_s=None, now=None, sleep=None, stop=None, caller="drive"
+    query, variables, run, pacer, budget_s=None, now=None, sleep=None, stop=None, caller="board"
 ):
     """The ``data`` of a two-alias owner query, tolerating the losing half.
 
@@ -1690,7 +1718,7 @@ def _check_body_errors(body, pacer) -> None:
     raise iface.TrackerError(f"board unreachable: {json.dumps(errors)}")
 
 
-def _mutate(run, pacer, query, **variables):
+def _mutate(run, pacer, query, caller="board", **variables):
     """One paced GraphQL mutation as its ``data`` payload.
 
     The one mutation path every board write goes through, so setup and
@@ -1698,11 +1726,13 @@ def _mutate(run, pacer, query, **variables):
     out the reported reset through the reset-wait retry, a response
     body surviving on the error is decided by the one body
     classifier, and anything else fails closed, like the board reads
-    and writes.
+    and writes. ``caller`` names the call-log tag, shared by every
+    retried line including the reset read, and is never sent as a
+    variable.
     """
     active = pacer if pacer is not None else gh._pacer()
     try:
-        return gh.graphql_with_reset_wait(query, run=run, pacer=pacer, **variables)
+        return gh.graphql_with_reset_wait(query, run=run, pacer=pacer, caller=caller, **variables)
     except gh.GhError as err:
         text = str(err) or repr(err)
         if err.kind == "unavailable" or gh.is_rate_limited(text):
@@ -1715,18 +1745,21 @@ def _mutate(run, pacer, query, **variables):
         raise iface.TrackerError(f"board unreachable: {err}") from err
 
 
-def _add_item(run, pacer, project_id, content_id):
+def _add_item(run, pacer, project_id, content_id, caller="board"):
     """One issue added to the board: its item id, or ``_ItemRefused``.
 
     The one issue add every adopter shares: a temporary move conflict
     (the first adds after a link or create) retries bounded and never
     refuses a transient; a permission answer and an exhausted conflict
-    refuse with a fix line instead.
+    refuse with a fix line instead. ``caller`` names the call-log tag,
+    shared by every retried line including the reset read.
     """
     attempts = 0
     while True:
         try:
-            payload = _mutate(run, pacer, _ADD_ITEM, project=project_id, content=content_id)
+            payload = _mutate(
+                run, pacer, _ADD_ITEM, project=project_id, content=content_id, caller=caller
+            )
         except iface.TrackerRateLimited:
             raise
         except _BoardForbidden as err:
@@ -1751,7 +1784,7 @@ def _add_item(run, pacer, project_id, content_id):
         return item_id
 
 
-def add_missing_issues(run, pacer, *, project_id, present, candidates, limit=None):
+def add_missing_issues(run, pacer, *, project_id, present, candidates, limit=None, caller="board"):
     """Add each missing candidate to the board: the one shared adder.
 
     ``present`` holds the keys already on the board (opaque to this
@@ -1765,7 +1798,9 @@ def add_missing_issues(run, pacer, *, project_id, present, candidates, limit=Non
     the one issue-add path above, paced through the shared bucket; a
     rate limit halts the run with ``stopped`` set, and a failed add is
     one ``refused`` line naming the issue, retried on the next pass.
-    A malformed add answer fails closed.
+    A malformed add answer fails closed. ``caller`` names the
+    call-log tag, shared by every retried line including the reset
+    read.
     """
     added: list = []
     kept: list = []
@@ -1782,7 +1817,7 @@ def add_missing_issues(run, pacer, *, project_id, present, candidates, limit=Non
         if remaining is not None and remaining <= 0:
             break
         try:
-            _add_item(run, pacer, project_id, content_id)
+            _add_item(run, pacer, project_id, content_id, caller=caller)
         except iface.TrackerRateLimited as err:
             return iface.BoardAdopt(
                 tuple(added), tuple(kept), tuple(refused), (str(err), err.retry_after)
@@ -1817,23 +1852,29 @@ class GithubBoardProvisioner:
         """The injected pacer, else the machine-wide shared bucket."""
         return self._pacer if self._pacer is not None else gh._pacer()
 
-    def _mutate(self, query, **variables):
+    def _mutate(self, query, caller="board", **variables):
         """One paced GraphQL mutation as its ``data`` payload.
 
         The shared module path above, bound to this provisioner's seam.
+        ``caller`` names the call-log tag, shared by every retried
+        line including the reset read, and is never sent as a variable.
         """
-        return _mutate(self._run, self._pacer, query, **variables)
+        return _mutate(self._run, self._pacer, query, caller=caller, **variables)
 
-    def _read(self, query, make_missing, **variables):
+    def _read(self, query, make_missing, caller="board", **variables):
         """One paced GraphQL read as its ``data`` payload, tolerating bodies.
 
         A body that carries GraphQL ``errors`` beside partial ``data``
         still decides: ``make_missing`` builds the ``ValueError`` for
         data that resolves nothing (``None`` when the caller has no such
         case, and then an unresolvable read fails closed instead).
+        ``caller`` names the call-log tag, shared by every retried
+        line including the reset read, and is never sent as a variable.
         """
         try:
-            return gh.graphql_with_reset_wait(query, run=self._run, pacer=self._pacer, **variables)
+            return gh.graphql_with_reset_wait(
+                query, run=self._run, pacer=self._pacer, caller=caller, **variables
+            )
         except gh.GhError as err:
             text = str(err) or repr(err)
             if err.kind == "unavailable" or gh.is_rate_limited(text):
@@ -1850,7 +1891,7 @@ class GithubBoardProvisioner:
         except Exception as err:
             raise iface.TrackerError(f"board unreachable: {err}") from err
 
-    def _read_owner(self, query, caller="drive", **variables):
+    def _read_owner(self, query, caller="board", **variables):
         """One paced two-alias read as its tolerant ``data`` payload.
 
         The provision lookup asks one login as both halves, the way the
@@ -1877,7 +1918,7 @@ class GithubBoardProvisioner:
                 f"board owner {login!r} resolves to neither a user nor an organization"
             )
 
-        data = self._read_owner(_OWNER_QUERY, login=login)
+        data = self._read_owner(_OWNER_QUERY, login=login, caller="board")
         if not isinstance(data, dict):
             raise missing()
         user = data.get("user")
@@ -2006,7 +2047,7 @@ class GithubBoardProvisioner:
         def missing():
             return ValueError(_REMOVE_TABLE_LINE)
 
-        data = self._read(_BY_ID, missing, id=project_id)
+        data = self._read(_BY_ID, missing, id=project_id, caller="board")
         if not isinstance(data, dict):
             raise missing()
         node = data.get("node")
@@ -2028,7 +2069,7 @@ class GithubBoardProvisioner:
 
         if spec.project_id is not None:
             return self._read_project_by_id(spec.project_id)
-        data = self._read_owner(_BY_NUMBER, owner=spec.owner, number=spec.number)
+        data = self._read_owner(_BY_NUMBER, owner=spec.owner, number=spec.number, caller="board")
         if not isinstance(data, dict):
             raise missing()
         user = data.get("user")
@@ -2059,9 +2100,9 @@ class GithubBoardProvisioner:
         after = None
         while True:
             if after is None:
-                data = self._read_owner(_TITLES, login=spec.owner)
+                data = self._read_owner(_TITLES, login=spec.owner, caller="board")
             else:
-                data = self._read_owner(_TITLES, login=spec.owner, after=after)
+                data = self._read_owner(_TITLES, login=spec.owner, after=after, caller="board")
             entries, info = _titles_entries(data)
             for eid, number, title in entries:
                 if title == spec.title:
@@ -2086,7 +2127,7 @@ class GithubBoardProvisioner:
         variables = {"owner": owner_id, "title": spec.title}
         if repo_id is not None:
             variables["repo"] = repo_id
-        payload = self._mutate(_CREATE, **variables)
+        payload = self._mutate(_CREATE, caller="board", **variables)
         node = payload.get("createProjectV2") if isinstance(payload, dict) else None
         project = node.get("projectV2") if isinstance(node, dict) else None
         if not isinstance(project, dict):
@@ -2103,7 +2144,7 @@ class GithubBoardProvisioner:
         gates everything after it: when the update errors the error
         propagates and nothing else runs.
         """
-        payload = self._mutate(_MAKE_PRIVATE, project=project_id)
+        payload = self._mutate(_MAKE_PRIVATE, project=project_id, caller="board")
         node = payload.get("updateProjectV2") if isinstance(payload, dict) else None
         if not isinstance(node, dict) or not isinstance(node.get("projectV2"), dict):
             raise _fail(f"unusable board update answer: {payload!r}")
@@ -2118,7 +2159,7 @@ class GithubBoardProvisioner:
         try:
             payload = json.loads(
                 gh.paced_run_with_reset_wait(
-                    ["api", f"repos/{repo}"], run=self._run, pacer=self._pacer
+                    ["api", f"repos/{repo}"], run=self._run, pacer=self._pacer, caller="board"
                 )
             )
         except gh.GhError as err:
@@ -2153,7 +2194,7 @@ class GithubBoardProvisioner:
             refused.append(_link_fix(spec.repo))
             return
         try:
-            payload = self._mutate(_LINK, project=project_id, repo=repo_id)
+            payload = self._mutate(_LINK, project=project_id, repo=repo_id, caller="board")
         except iface.TrackerRateLimited:
             raise
         except _BoardForbidden:
@@ -2172,7 +2213,9 @@ class GithubBoardProvisioner:
     def _create_field(self, project_id, field):
         """One spec field created, with its standard options when single-select."""
         if field.kind == "text":
-            payload = self._mutate(_TEXT_FIELD_CREATE, project=project_id, name=field.name)
+            payload = self._mutate(
+                _TEXT_FIELD_CREATE, project=project_id, name=field.name, caller="board"
+            )
         else:
             options = [
                 {"name": name, "color": _NEW_OPTION_COLOR, "description": ""}
@@ -2183,6 +2226,7 @@ class GithubBoardProvisioner:
                 project=project_id,
                 name=field.name,
                 options=options,
+                caller="board",
             )
         node = payload.get("createProjectV2Field") if isinstance(payload, dict) else None
         created = node.get("projectV2Field") if isinstance(node, dict) else None
@@ -2223,7 +2267,9 @@ class GithubBoardProvisioner:
         options += [
             {"name": name, "color": _NEW_OPTION_COLOR, "description": ""} for name in missing
         ]
-        payload = self._mutate(_OPTIONS_APPEND, field=field_ids[plan.name], options=options)
+        payload = self._mutate(
+            _OPTIONS_APPEND, field=field_ids[plan.name], options=options, caller="board"
+        )
         node = payload.get("updateProjectV2Field") if isinstance(payload, dict) else None
         if not isinstance(node, dict) or not isinstance(node.get("projectV2Field"), dict):
             raise _fail(f"unusable board options answer: {payload!r}")
@@ -2439,9 +2485,11 @@ class GithubBoardProvisioner:
         after = None
         while True:
             if after is None:
-                payload = self._read(_PROVISION_ITEMS, None, project=project_id)
+                payload = self._read(_PROVISION_ITEMS, None, project=project_id, caller="board")
             else:
-                payload = self._read(_PROVISION_ITEMS, None, project=project_id, after=after)
+                payload = self._read(
+                    _PROVISION_ITEMS, None, project=project_id, after=after, caller="board"
+                )
             node = payload.get("node") if isinstance(payload, dict) else None
             items = node.get("items") if isinstance(node, dict) else None
             if not isinstance(items, dict):
@@ -2496,7 +2544,7 @@ class GithubBoardProvisioner:
 
         The shared module add above, bound to this provisioner's seam.
         """
-        return _add_item(self._run, self._pacer, project_id, content_id)
+        return _add_item(self._run, self._pacer, project_id, content_id, caller="board")
 
     def populate(self, project_id, repo):
         """Add the tracker repo's open issues missing from the board.
@@ -2523,6 +2571,7 @@ class GithubBoardProvisioner:
             project_id=project_id,
             present=present,
             candidates=candidates,
+            caller="board",
         )
         if adopted.stopped is not None:
             raise iface.TrackerRateLimited(*adopted.stopped)

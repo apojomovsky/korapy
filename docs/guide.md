@@ -219,7 +219,8 @@ min_mem_available_pct = 10.0
 ```
 
 The host table needs all three dimensions. A role with no charge table
-is refused at launch with exit 4. An exhausted budget or share refuses
+runs at a built-in default, named in the verdict and warned in
+`korapy doctor`. An exhausted budget or share refuses
 the launch with exit 75 and the numbers that refused it. Past the
 `[resources.pressure]` saturation line, new launches refuse with exit
 75 even with shares free; running agents are never paused or killed by

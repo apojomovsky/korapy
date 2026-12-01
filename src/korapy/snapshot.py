@@ -342,8 +342,10 @@ def resources_section(
     project whose listing owns it, never an empty name. A registry
     entry whose unit is gone holds no share and reads zero, as does
     every entry of another state; only listed units charge. A missing
-    role reads as the default role, and an unpriced role reads as
-    zero. `live_by_owner` maps an owning project to its live unit
+    role reads as the default role, and a launchable role with no price
+    charges its built-in default through `resources.role_charge`, so
+    the snapshot matches what the gate priced. `live_by_owner` maps an
+    owning project to its live unit
     names as `resources.live_units_by_owner` builds it; `project_names`
     holds the registered project names, passed explicitly rather than
     derived from the listing keys. `host` scopes nothing in the sum,
@@ -464,6 +466,7 @@ def build(
     github_pacing=0.0,
     holds_view=None,
     needsyou_view=None,
+    stale_s=None,
     projects_view=None,
     quota_low_pct=None,
 ):
@@ -508,6 +511,9 @@ def build(
     is the collected needs-you inputs (`needsyou.gather`), or the
     exception collecting them raised; None reads no decisions, never
     an error, since decisions only exist after a sync writes them.
+    `stale_s` is the registry's quiet bound in seconds, stamped on the
+    fleet header for clients that derive quiet agents; None leaves the
+    key absent, like `project_shares`.
     `projects_view` is the list `collect_kwargs` builds from
     `projects.project_modes`, or the exception collecting it raised;
     None reads the section as not collected. `quota_low_pct` is the
@@ -541,6 +547,8 @@ def build(
                 header["now_iso"] = dashboard.now_iso(now)
             except Exception:  # noqa: BLE001 - a broken clock never breaks the header
                 header["now_iso"] = "unknown"
+            if stale_s is not None:
+                header["stale_s"] = stale_s
     if isinstance(quota_view, Exception):
         quota = _section_error(quota_view)
     else:
@@ -1198,6 +1206,7 @@ def collect_kwargs() -> dict:
         "github_pacing": github_pacing,
         "holds_view": holds_view,
         "needsyou_view": needsyou_view,
+        "stale_s": cfg["stale_s"],
         "quota_low_pct": low_pct,
     }
 

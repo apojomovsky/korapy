@@ -387,7 +387,12 @@ def production_seams() -> Seams:
 
 
 def _production_tracker(root, repo):
-    """The live tracker for one repo. Only the CLI builds it; tests pass fakes."""
+    """The live tracker for one repo. Only the CLI builds it; tests pass fakes.
+
+    The call log tag is `profile`, apart from the drive loop's own
+    `drive`, so `gh-calls` attributes the `show --ticket` re-read on
+    its own, the way the launch re-read logs `launch`.
+    """
     if root is None:
         raise profiles.ProfileError(
             f"show: --ticket needs an ops root holding [[repo]] {repo!r}: "
@@ -395,7 +400,9 @@ def _production_tracker(root, repo):
         )
     from korapy import trackers, worktrees
 
-    mapping, problem = trackers.production_trackers(root, [repo], git=worktrees.git)
+    mapping, problem = trackers.production_trackers(
+        root, [repo], git=worktrees.git, caller="profile"
+    )
     if problem is not None:
         raise profiles.ProfileError(f"show: {problem}")
     return mapping[repo].tracker

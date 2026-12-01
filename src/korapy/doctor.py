@@ -2333,6 +2333,13 @@ def load_resource_readings(
             pressure.DEFAULT_MIN_MEM_AVAILABLE_PCT,
         )
     heavy_lane, heavy_error, heavy_path, heavy_bytes, heavy_mtime = _load_heavy_lane()
+    loaded = resourcedoctor.load_unit_samples(
+        prefixes, entries, list_fn=list_fn, run=run, now=moment
+    )
+    if loaded is None:
+        unit_samples, units_excluded = None, 0
+    else:
+        unit_samples, units_excluded = loaded.samples, loaded.excluded
     return resourcedoctor.ResourceReadings(
         host=limits.host if limits is not None else None,
         shares=dict(limits.projects) if limits is not None else {},
@@ -2365,6 +2372,9 @@ def load_resource_readings(
         heavy_now=moment,
         heavy_estimates=_load_heavy_estimates(),
         heavy_wait_factor=_load_heavy_wait_factor(resolved),
+        role_charges=dict(tables.roles) if tables is not None else {},
+        unit_samples=unit_samples,
+        units_excluded=units_excluded,
     )
 
 

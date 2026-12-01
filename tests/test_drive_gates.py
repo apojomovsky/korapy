@@ -725,15 +725,39 @@ class StoreLabelsTest(unittest.TestCase):
         store = stored(self.db, [("app", 7, "open")])
         self.addCleanup(store.close)
         with self.assertRaises(board.StoreError):
-            drive._store_labels(store, 2000.0)("pr", "app", 12)
+            drive.store_labels(store, 2000.0)("pr", "app", 12)
 
     def test_a_row_with_a_linked_pull_skips_as_unreadable(self):
         store = stored(self.db, [("app", 7, "open")])
         self.addCleanup(store.close)
         candidate = entry(row_=drive_row_with_pulls(row(), (("app", 12),)))
-        gated = gate(candidate, read_labels=drive._store_labels(store, 2000.0))
+        gated = gate(candidate, read_labels=drive.store_labels(store, 2000.0))
         self.assertEqual((gated.verdict, gated.code), ("skip", "hold"))
         self.assertIn("unreadable", gated.reason)
+
+    def test_the_live_reader_checks_pull_holds_and_leaves_issue_reads_cached(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        live = mock.Mock()
+        read = drive.store_labels(store, 2000.0, pull_labels=live)
+        self.assertEqual(read("issue", "app", 7), [])
+        live.assert_not_called()
+        candidate = entry(row_=drive_row_with_pulls(row(), (("app", 12), ("app", 13))))
+        for second, reason in (
+            ([], None),
+            (["hold"], "carries hold on app#13"),
+            (ValueError("unavailable"), "unreadable"),
+        ):
+            with self.subTest(second=second):
+                live.reset_mock()
+                live.side_effect = [[], second]
+                gated = gate(candidate, read_labels=read)
+                self.assertEqual(live.call_args_list, [mock.call("app", 12), mock.call("app", 13)])
+                if reason is None:
+                    self.assertNotEqual(gated.code, "hold")
+                else:
+                    self.assertEqual((gated.verdict, gated.code), ("skip", "hold"))
+                    self.assertIn(reason, gated.reason)
 
 
 class PassWiringTest(unittest.TestCase):

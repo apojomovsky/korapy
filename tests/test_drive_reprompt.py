@@ -101,7 +101,7 @@ class FakeLaunchResume:
         reason = hold_reason_fn(tgt, number) if hold_reason_fn is not None else None
         if reason is not None:
             raise launch.LaunchError(reason)
-        return (f"resumed-{number}", None)
+        return (f"resumed-{number}", None, "")
 
 
 class FakeStore:
