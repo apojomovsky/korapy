@@ -58,6 +58,18 @@ PRIORITIES = ("urgent", "high", "normal", "low", "backlog")
 PRIORITY_PREFIX = "priority:"
 
 
+def priority_rank(priority) -> int:
+    """The board priority's rank, higher first. Pure.
+
+    The one rank behind both the dispatch sort and the policy weights:
+    it follows the shared highest-first order above; anything outside
+    it (including no priority) ranks zero and sorts last.
+    """
+    if priority in PRIORITIES:
+        return len(PRIORITIES) - PRIORITIES.index(priority)
+    return 0
+
+
 class BootstrapLabel(NamedTuple):
     """One label `github setup` bootstraps: its name plus its description.
 
@@ -85,6 +97,14 @@ NEEDS_TRIAGE = "needs-triage"
 #: joins no bootstrap set and no adapter write.
 NEEDS_HARDWARE = "needs-hardware"
 
+#: A ticket carrying this label is held for a human: no agent takes
+#: it and no resume revives it. The one fact behind the hold
+#: predicate (`hold`), the setting default (`board.hold_label`) and
+#: the label bootstrap below: every reader goes through this name,
+#: never a second literal. A configured `board.hold_label` names a
+#: different label; the default is this one.
+HOLD_LABEL = "hold"
+
 #: A ticket carrying this label is a research question, not a change:
 #: it starts with the research worker prompt and finishes as a
 #: Findings comment, never a pull request.
@@ -106,7 +126,7 @@ BOOTSTRAP_LABELS = (
     BootstrapLabel("ready", "marks an issue an agent may take"),
     BootstrapLabel(NEEDS_TRIAGE, "waiting for triage to a repository"),
     BootstrapLabel(NEEDS_DECISION, "waiting on a human decision"),
-    BootstrapLabel("hold", "held for a human; resume refuses while present"),
+    BootstrapLabel(HOLD_LABEL, "held for a human; resume refuses while present"),
     BootstrapLabel(RESEARCH, "a research question, answered by a Findings comment"),
     BootstrapLabel(RESEARCHED, "a research question with its Findings comment"),
     BootstrapLabel(f"{PRIORITY_PREFIX}urgent", "handled first"),

@@ -16,6 +16,7 @@ import unittest
 from unittest import mock
 
 from korapy import accounts, admission, board, drive, eligibility, policies, projects, registry
+from korapy import tracker as iface
 from korapy.eligibility import LinkedPull, StartRequest, TicketRow
 from korapy.github import tracker as ghtracker
 from tests.test_drive import driven_for, policy_source, stored
@@ -94,15 +95,25 @@ class ManagedAgentTest(unittest.TestCase):
 
 
 class PriorityRankTest(unittest.TestCase):
+    """The priority rank lives in one place: `tracker.priority_rank`.
+
+    The dispatch sort and the policy weights both read it, so the two
+    can never disagree; `drive` keeps no second formula.
+    """
+
     def test_higher_first_following_the_tracker_order(self):
-        ranks = [drive.priority_rank(name) for name in ("urgent", "high", "normal", "low")]
+        ranks = [iface.priority_rank(name) for name in ("urgent", "high", "normal", "low")]
         self.assertEqual(ranks, sorted(ranks, reverse=True))
         self.assertEqual(len(set(ranks)), 4)
 
     def test_unknown_priorities_sort_last(self):
-        self.assertEqual(drive.priority_rank(""), 0)
-        self.assertEqual(drive.priority_rank("someday"), 0)
-        self.assertGreater(drive.priority_rank("low"), 0)
+        self.assertEqual(iface.priority_rank(""), 0)
+        self.assertEqual(iface.priority_rank("someday"), 0)
+        self.assertGreater(iface.priority_rank("low"), 0)
+
+    def test_drive_keeps_no_second_formula(self):
+        self.assertFalse(hasattr(drive, "priority_rank"))
+        self.assertIn("iface.priority_rank", inspect.getsource(drive._section3_key))
 
 
 class RouteKindTest(unittest.TestCase):

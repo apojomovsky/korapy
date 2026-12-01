@@ -660,6 +660,12 @@ class BootstrapLabelsTest(unittest.TestCase):
             self.assertIn(f"{tracker.PRIORITY_PREFIX}{priority}", names)
         self.assertEqual(len(names), len(set(names)))
 
+    def test_hold_label_is_the_single_shared_fact(self):
+        self.assertEqual(tracker.HOLD_LABEL, "hold")
+        self.assertIs(hold.HOLD_LABEL, tracker.HOLD_LABEL)
+        held = [label for label in tracker.BOOTSTRAP_LABELS if label.name == tracker.HOLD_LABEL]
+        self.assertEqual(len(held), 1)
+
     def test_the_adapter_colors_cover_the_set(self):
         self.assertEqual(
             set(ghtracker._BOOTSTRAP_COLORS), {label.name for label in tracker.BOOTSTRAP_LABELS}

@@ -21,9 +21,14 @@ seam, so this module never calls out to a tracker or forge itself.
 """
 
 from korapy import settings
+from korapy import tracker
 
-#: Label that marks a ticket as held for a human.
-HOLD_LABEL = "hold"
+#: Label that marks a ticket as held for a human: the shared
+#: `tracker.HOLD_LABEL` fact, never a second literal. It is also the
+#: `board.hold_label` default registered below; readers of the
+#: configured value resolve the setting, readers of the default read
+#: this name.
+HOLD_LABEL = tracker.HOLD_LABEL
 
 settings.register("board.hold_label", str, HOLD_LABEL, "label that holds a ticket for a human")
 

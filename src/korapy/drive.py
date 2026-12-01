@@ -242,17 +242,6 @@ def mint_agent(repo, number, *, host, now) -> str:
     return f"{MANAGED_PREFIX}{digest}-{int(number)}"
 
 
-def priority_rank(priority) -> int:
-    """The board priority's rank, higher first. Pure.
-
-    Follows the tracker's highest-first priority order; anything outside
-    it (including no priority) ranks zero and sorts last.
-    """
-    if priority in iface.PRIORITIES:
-        return len(iface.PRIORITIES) - iface.PRIORITIES.index(priority)
-    return 0
-
-
 def route_kind(kind, holder) -> str:
     """The effective kind for `kind` against the row's holder. Pure.
 
@@ -399,7 +388,7 @@ def _section3_key(item, before=(), after=()) -> tuple:
     return (
         KIND_GROUP.get(item.request.kind, 2) if item.request is not None else 2,
         *before,
-        -priority_rank(item.row.priority if item.row is not None else ""),
+        -iface.priority_rank(item.row.priority if item.row is not None else ""),
         item.wait,
         *after,
         item.request.repo
@@ -2602,6 +2591,7 @@ def _gate_all(
                     eligibility.rows_from_items(items, review_by_key=review_by_key),
                     now=now,
                     ready=ready_labels[project.name],
+                    hold_label=hold_label,
                 )
             except eligibility.EligibilityError:
                 continue
@@ -2697,6 +2687,7 @@ def _gate_all(
                 project_rows,
                 now=now,
                 ready=ready_labels.get(project.name, ""),
+                hold_label=hold_label,
             )
         except eligibility.EligibilityError as problem:
             problems.append(f"korapy drive: {problem}")

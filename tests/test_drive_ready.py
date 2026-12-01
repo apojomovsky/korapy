@@ -152,6 +152,59 @@ class ReadyGateTest(unittest.TestCase):
         self.assertIn(("green", "app", 9), by_project)
         self.assertEqual(requested, {("app", 7), ("app", 9)})
 
+
+class HoldGateTest(unittest.TestCase):
+    """`_gate_all` threads the resolved hold label into the policy.
+
+    The AR-26(b) scenario: with the hold label resolved to `paused`,
+    the policy withdraws `paused` rows itself (else it requests rows
+    the gate then refuses every pass), while `hold` rows select again.
+    `requested` names the policy output, so a withdrawal here proves
+    the policy saw the label, not just the gate.
+    """
+
+    def gate_with_hold(self, items, project, hold_label):
+        out = io.StringIO()
+        gated, problems, requested, _, _, _, _ = drive._gate_all(
+            items,
+            [project],
+            out,
+            now=2000.0,
+            live_set=frozenset(),
+            limits=admission.Limits(total=4),
+            quota_for={"blue": drive.QuotaSource(chains={}, stale_after=10**12)},
+            pool=None,
+            ledger_data={},
+            read_labels=lambda kind, repo, number: [],
+            hold_label=hold_label,
+            driven={"blue": frozenset({"app"})},
+        )
+        return gated, problems, requested
+
+    def test_resolved_hold_label_reaches_the_policy(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="korapy-hold-gate-"))
+        project = plain_project(tmp)
+        items = [
+            board_item("app", 7, labels=["hold"]),
+            board_item("app", 9, labels=["paused"]),
+        ]
+        gated, problems, requested = self.gate_with_hold(items, project, "paused")
+        self.assertEqual(problems, [])
+        self.assertEqual(requested, {("app", 7)})
+        self.assertEqual([(row.repo, row.number) for row in gated], [("app", 7)])
+
+    def test_default_hold_label_holds_as_before(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="korapy-hold-gate-"))
+        project = plain_project(tmp)
+        items = [
+            board_item("app", 7, labels=["hold"]),
+            board_item("app", 9, labels=["paused"]),
+        ]
+        gated, problems, requested = self.gate_with_hold(items, project, "hold")
+        self.assertEqual(problems, [])
+        self.assertEqual(requested, {("app", 9)})
+        self.assertEqual([(row.repo, row.number) for row in gated], [("app", 9)])
+
     def test_broken_settings_project_spends_no_pulls_lookups(self):
         # The pre-pass skips a project absent from the ready map instead
         # of reading it as opted out: its unlabelled tickets join no
