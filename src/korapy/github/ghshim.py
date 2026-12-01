@@ -484,16 +484,18 @@ def pace_before(cost, resource="graphql"):
     `resource` is the `resource_for` word for the same argv, threaded
     through to `acquire` (and to `charge` on the cap path), so shimmed
     REST traffic spends the core sub-balance, never GraphQL headroom.
-    Waits rather than fails, like `GraphqlPacer.acquire`. When the wait
-    would exceed the pacer's cap the call goes through anyway, `capped` is
-    true, and the cost is still charged (the balance may go negative), so
-    later callers wait for it and the shim never blocks forever. A charge
-    that cannot be written (an unwritable state file) still counts as capped.
+    Agent traffic draws the agent class, so it spends the reserve the
+    loop's own reads stop at. Waits rather than fails, like
+    `GraphqlPacer.acquire`. When the wait would exceed the pacer's cap
+    the call goes through anyway, `capped` is true, and the cost is
+    still charged (the balance may go negative), so later callers wait
+    for it and the shim never blocks forever. A charge that cannot be
+    written (an unwritable state file) still counts as capped.
     """
     pacer = gh._pacer()
     start = time.monotonic()
     try:
-        pacer.acquire(cost=cost, resource=resource)
+        pacer.acquire(cost=cost, resource=resource, priority=gh.AGENT_PRIORITY)
         return time.monotonic() - start, False
     except gh.GhError:
         try:

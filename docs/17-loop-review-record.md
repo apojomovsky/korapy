@@ -1,8 +1,6 @@
 # 17: reviewers that end with prose and no record
 
-Status: approved (option 1) and implemented: the loop reorders
-the reviewer prompt checklist-first and resumes a recordless
-reviewer once. This doc decides how the loop recovers when a
+Status: built (option 1: the loop reorders the reviewer prompt checklist-first and resumes a recordless reviewer once). This doc decides how the loop recovers when a
 reviewer finishes with a prose verdict and never runs `korapy
 review record`.
 

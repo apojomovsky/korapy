@@ -33,6 +33,10 @@ class CleanEnvTest(unittest.TestCase):
     def test_empty_mapping_stays_empty(self):
         self.assertEqual(clean_env({}), {})
 
+    def test_preserves_the_nosystem_config_flag(self):
+        env = {"GIT_DIR": "/x", "GIT_CONFIG_NOSYSTEM": "1", "PATH": "/bin"}
+        self.assertEqual(clean_env(env), {"GIT_CONFIG_NOSYSTEM": "1", "PATH": "/bin"})
+
     def test_defaults_to_the_process_environment(self):
         with mock.patch.dict(os.environ, {"GIT_DIR": "/x", "KEPT": "1"}):
             got = clean_env()
