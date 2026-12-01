@@ -40,7 +40,10 @@ registers with one file per host in
 `~/.config/korapy/projects.d/<name>.toml`, naming its `unit_prefix`,
 its ops `root`, its guaranteed `floor` of slots and its `ceiling` of
 slots; the `[resources]` share beside them is described under Host
-budget below. The full onboarding flow is in [`guide.md`](guide.md)
+budget below. Change the shares with `korapy projects share` rather
+than editing weights by hand: the set rewrites each named registration
+file, keeping every setting but dropping hand-written comments. The full
+onboarding flow is in [`guide.md`](guide.md)
 and [`01-onboarding.md`](01-onboarding.md).
 
 ## The accounts file
@@ -97,7 +100,8 @@ appends there.
 
 With no `[resources.host]` table nothing is enforced: launches set no
 slice or limit properties, and `doctor` warns that host limits are
-unset. Once the table is set, every launch is charged by its role and
+unset while more than one project is registered (a single project
+with no contention stays ok). Once the table is set, every launch is charged by its role and
 the kernel enforces the limits through nested slices (`korapy.slice`,
 then `korapy-<project>.slice`) with the agent unit under them. The
 host table needs all three dimensions; a missing dimension in a role
