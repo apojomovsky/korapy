@@ -251,7 +251,7 @@ class TwoAliasCallLogTest(unittest.TestCase):
 
     The two-alias reads go through the raw ``run`` seam (``gh.graphql``
     refuses a body carrying ``errors`` beside partial ``data``), so the
-    helper logs each attempt itself: one line carrying the drive caller
+    helper logs each attempt itself: one line carrying the board caller
     tag and the query shape, never query text or variables.
     """
 
@@ -273,7 +273,7 @@ class TwoAliasCallLogTest(unittest.TestCase):
         found = reader_for(run).schema()
         self.assertEqual(found.project_id, "PVT_1")
         (rec,) = self._new_records(before)
-        self.assertEqual(rec["caller"], "drive")
+        self.assertEqual(rec["caller"], "board")
         self.assertEqual(rec["shape"], "organization+user")
         self.assertEqual(rec["exit"], 0)
         self.assertFalse(rec["throttled"])
@@ -287,7 +287,7 @@ class TwoAliasCallLogTest(unittest.TestCase):
         provisioner, _spec = provisioner_for(run)
         self.assertEqual(provisioner._resolve_owner(LOGIN), ("user", "U_1"))
         (rec,) = self._new_records(before)
-        self.assertEqual(rec["caller"], "drive")
+        self.assertEqual(rec["caller"], "board")
         self.assertEqual(rec["shape"], "organization+user")
         self.assertEqual(rec["exit"], 0)
         self.assertFalse(rec["throttled"])
@@ -304,7 +304,7 @@ class TwoAliasCallLogTest(unittest.TestCase):
         with self.assertRaisesRegex(iface.TrackerError, "board unreachable"):
             reader_for(run).schema()
         (rec,) = self._new_records(before)
-        self.assertEqual(rec["caller"], "drive")
+        self.assertEqual(rec["caller"], "board")
         self.assertEqual(rec["shape"], "organization+user")
         self.assertNotEqual(rec["exit"], 0)
         self.assertFalse(rec["throttled"])
