@@ -56,6 +56,19 @@ class LoadUnitAccounting(unittest.TestCase):
         assert actual is not None
         self.assertEqual(list(actual), ["korapy-agent-web-3"])
 
+    def test_a_raising_unit_skips_while_others_parse(self):
+        def run(argv):
+            if argv[-1] == "burst":
+                raise OSError("bus hiccup")
+            return dump(show())
+
+        actual = resourcedoctor.load_unit_accounting(
+            ["korapy-agent-web-3", "burst", "korapy-agent-web-4"], run=run
+        )
+        self.assertIsNotNone(actual)
+        assert actual is not None
+        self.assertEqual(sorted(actual), ["korapy-agent-web-3", "korapy-agent-web-4"])
+
     def test_no_successful_dump_reads_as_unreadable(self):
         def run(argv):
             raise OSError("no bus")
@@ -216,6 +229,37 @@ class LoadUnitSamples(unittest.TestCase):
         # the window, web-5 is not live: no samples, two excluded.
         self.assertEqual(loaded.samples, ())
         self.assertEqual(loaded.excluded, 2)
+
+    def test_a_raising_dump_still_samples_the_other_units(self):
+        entries = {
+            "korapy-agent-web-3": {
+                "id": "korapy-agent-web-3",
+                "role": "worker",
+                "started_at": NOW - 3600.0,
+            },
+            "korapy-agent-web-4": {
+                "id": "korapy-agent-web-4",
+                "role": "worker",
+                "started_at": NOW - 3600.0,
+            },
+        }
+
+        def list_fn(prefix):
+            return [("korapy-agent-web-3", "active", ""), ("korapy-agent-web-4", "active", "")]
+
+        def run(argv):
+            if argv[-1] == "korapy-agent-web-4":
+                raise OSError("bus hiccup")
+            return dump(show())
+
+        loaded = resourcedoctor.load_unit_samples(
+            ("korapy-agent-",), entries, list_fn=list_fn, run=run, now=NOW
+        )
+        self.assertIsNotNone(loaded)
+        assert loaded is not None
+        self.assertEqual(len(loaded.samples), 1)
+        self.assertEqual(loaded.samples[0].unit, "korapy-agent-web-3")
+        self.assertEqual(loaded.excluded, 1)
 
     def test_an_unreachable_manager_reads_as_no_units(self):
         def list_fn(prefix):

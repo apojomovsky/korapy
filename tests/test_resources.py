@@ -8,6 +8,7 @@ raise ``LimitsError`` (exit 4).
 """
 
 import unittest
+from pathlib import Path
 from typing import Any
 from unittest import mock
 
@@ -1471,6 +1472,38 @@ class DefaultRolePrices(unittest.TestCase):
             rows, {"proj-a": ["pa-lib-5"]}, {"proj-a"}, {"worker": dict(WORKER)}
         )
         self.assertEqual(charged_units.total, R.DEFAULT_ROLE_CHARGES["triage"])
+
+
+class DefaultPriceDocs(unittest.TestCase):
+    """The prose default prices match `DEFAULT_ROLE_CHARGES`.
+
+    The doctor warning renders from the table, but the two reference
+    docs hand-copy the numbers: a retune must update the prose too,
+    and this fails naming the stale file and role.
+    """
+
+    DOCS = ("docs/configuration.md", "docs/09-host-resource-governance.md")
+
+    def test_docs_name_each_roles_default_price(self):
+        root = Path(__file__).resolve().parent.parent
+        for doc in self.DOCS:
+            text = (root / doc).read_text(encoding="utf-8")
+            segments = [part for chunk in text.split(".") for part in chunk.split(";")]
+            for role in sorted(R.DEFAULT_ROLE_CHARGES):
+                charge = R.DEFAULT_ROLE_CHARGES[role]
+                numbers = (
+                    f"{charge.cpu_m} cpu_m",
+                    f"{charge.memory_mb} MB",
+                    f"{charge.pids} pids",
+                )
+                hits = [
+                    part
+                    for part in segments
+                    if role in part and all(number in part for number in numbers)
+                ]
+                self.assertTrue(
+                    hits, f"{doc} names no default price for role {role!r}: {numbers!r}"
+                )
 
 
 if __name__ == "__main__":

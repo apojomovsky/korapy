@@ -937,7 +937,7 @@ def load_unit_accounting(
         try:
             proc = run(["systemctl", "--user", "show", name])
         except (OSError, subprocess.SubprocessError):
-            return None
+            continue
         if getattr(proc, "returncode", 1) != 0:
             continue
         listed = True

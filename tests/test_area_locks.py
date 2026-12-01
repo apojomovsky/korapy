@@ -474,7 +474,7 @@ class FakeLauncher:
 
     def __call__(self, project, repo, number, kind, agent, title, *, now, author=None, idle=()):
         self.calls.append((project, repo, number, kind, agent, title, author))
-        return f"{agent}-unit"
+        return (f"{agent}-unit", "")
 
 
 def gated_start(project="blue", repo="app", number=12):
@@ -644,7 +644,7 @@ class InPassAreaTest(unittest.TestCase):
                 self.calls.append((project, repo, number, kind, agent, title, author))
                 if number == 12:
                     raise RuntimeError("launch refused")
-                return f"{agent}-unit"
+                return (f"{agent}-unit", "")
 
         launcher = FlakyLauncher()
         rows, started, _ = claim_loop(
@@ -678,7 +678,7 @@ class InPassAreaTest(unittest.TestCase):
                 self.calls.append((project, repo, number, kind, agent, title, author))
                 if number == 12:
                     raise units.UnitExists("app-12 already live")
-                return f"{agent}-unit"
+                return (f"{agent}-unit", "")
 
         launcher = RacingLauncher()
         rows, started, _ = claim_loop(
@@ -713,7 +713,7 @@ class InPassAreaTest(unittest.TestCase):
                     store.release(repo, number, agent, current.epoch, now=now)
                     store.claim(repo, number, "drive-other-12", "host-1", now=now)
                     raise RuntimeError("launch refused")
-                return f"{agent}-unit"
+                return (f"{agent}-unit", "")
 
         launcher = ReclaimingLauncher()
         rows, started, _ = claim_loop(
@@ -751,7 +751,7 @@ class InPassAreaTest(unittest.TestCase):
                 self.calls.append((project, repo, number, kind, agent, title, author))
                 if number == 12:
                     raise RuntimeError("launch refused")
-                return f"{agent}-unit"
+                return (f"{agent}-unit", "")
 
         launcher = FlakyLauncher()
         rows, started, _ = claim_loop(
@@ -781,7 +781,7 @@ class InPassAreaTest(unittest.TestCase):
                 self.calls.append((project, repo, number, kind, agent, title, author))
                 if number == 12:
                     raise RuntimeError("launch refused")
-                return f"{agent}-unit"
+                return (f"{agent}-unit", "")
 
         launcher = FlakyLauncher()
         rows, started, _ = claim_loop(

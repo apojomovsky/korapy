@@ -152,11 +152,15 @@ class Budget:
     recomputes them. When no host budget is configured `host` and
     `share` are None while `project` still names the key: the gate
     passes everything and the launch sets no slice or limit properties.
+    `note` names the built-in default price when the launched role has
+    no configured charge, else empty: the pass appends it to the start
+    row so an allowed launch names its default like a refusal does.
     """
 
     host: resources.Usage | None
     share: resources.Usage | None
     project: str
+    note: str = ""
 
 
 @dataclass(frozen=True)
@@ -421,13 +425,16 @@ def admit(
     passes everything and the pressure seam is never called. `role` is
     the prompt role being launched, None reading as worker: the budget
     prices its charge, an unpriced role at its built-in default (named
-    in the refusal reason). `idle` names the other projects with no
+    in the refusal reason and in the returned note). `idle` names the
+    other projects with no
     startable candidate in the pass: their unused share joins this
     launch's cap. `controllers_read(path)` reads the delegated
     controllers, None reading the real file: with a host budget a
     missing required controller refuses here (exit 4), before the
     launch makes any worktree or session. With no host budget the
-    delegation is never read. Returns the decided `Budget`.
+    delegation is never read. Returns the decided `Budget`, its `note`
+    naming the built-in default price when the launched role has no
+    configured charge.
     """
     registered = projects.load_all()
     cfg = registry.config(tgt.resolved)
@@ -485,8 +492,9 @@ def admit(
     if limits is None or now is None:
         return Budget(host=None, share=None, project=key)
     charged = _charged_usage(key, own_prefix, registered, list_fn, limits.roles, cfg, now)
+    role_name = prompts.DEFAULT_ROLE if role is None else role
     budget = resources.admit(
-        resources.Request(project=key, role=prompts.DEFAULT_ROLE if role is None else role),
+        resources.Request(project=key, role=role_name),
         charged,
         limits,
         now,
@@ -495,10 +503,13 @@ def admit(
     )
     if not budget.allowed:
         raise CapFull(budget.reason)
+    _, defaulted = resources.role_charge(limits.roles, role_name)
+    note = resources.default_note(role_name, budget.cost) if defaulted else ""
     return Budget(
         host=limits.host,
         share=resources.share_cap(limits, key, now, used=charged.by_project, idle=idle),
         project=key,
+        note=note,
     )
 
 
@@ -897,7 +908,7 @@ def launch(
     gh_login=None,
     idle=None,
 ):
-    """Start a new agent for ticket `number`. Returns `(unit, workdir)`.
+    """Start a new agent for ticket `number`. Returns `(unit, workdir, note)`.
 
     Admission runs under the spawn lock, once before the worktree is made
     and once right before the unit starts, so two launches never race on
@@ -929,7 +940,9 @@ def launch(
     worktree, no unit on a bad profile); with no `[profiles.*]`
     declaration and no flag, the missing default fails fast (exit 4)
     naming the fix. Every launch records the resolved profile next to
-    the runtime record, so a resume without flags reruns it.
+    the runtime record, so a resume without flags reruns it. `note`
+    names the built-in default price when the launched role has no
+    configured charge, else empty.
     """
     factory = prompt if callable(prompt) else None
     if factory is None:
@@ -1122,7 +1135,7 @@ def launch(
                 _drop_session_id(session)
             _close_never_started(unit)
             raise
-    return unit, workdir
+    return unit, workdir, decided.note
 
 
 def _drop_session_id(session):
@@ -1285,7 +1298,9 @@ def resume(
 ):
     """Resume ticket `number`'s newest session of `role` in a new unit.
 
-    Returns `(unit, workdir)`. `role` None resumes the worker session.
+    Returns `(unit, workdir, note)`. `role` None resumes the worker
+    session. `note` names the built-in default price when the resumed
+    role has no configured charge, else empty.
     Without flags the run reuses the profile the session recorded at
     launch (runtime and model head), so a session started under an
     override keeps its setup after the override expires; a session from
@@ -1507,7 +1522,7 @@ def resume(
         except Exception:
             _close_never_started(unit)
             raise
-    return unit, workdir
+    return unit, workdir, decided.note
 
 
 def stop(tgt, number, *, list_fn, stop_fn):

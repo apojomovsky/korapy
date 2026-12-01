@@ -696,8 +696,13 @@ def _live_foreign(foreign, now, gone_s):
     return [entry for entry in foreign if now - entry.claimed_at <= gone_s]
 
 
-def _default_note(role, cost):
-    """The verdict tail naming the built-in price an unpriced role ran at."""
+def default_note(role, cost):
+    """The tail naming the built-in price an unpriced role ran at.
+
+    The gate appends it to the verdict reason, and the launch seam
+    carries it on the decided budget, so the pass output names the
+    default on an allowed launch the same way a refusal does.
+    """
     return (
         f"; role {role!r} has no price: default "
         f"({_n(cost.cpu_m)} cpu_m, {_n(cost.memory_mb)} memory_mb, "
@@ -760,7 +765,7 @@ def admit(request, charged, limits, now, pressure=None, *, idle=None):
     }
     described = f"launch {request.project}/{request.role}"
     cost, defaulted = role_charge(limits.roles, request.role)
-    extra = _default_note(request.role, cost) if defaulted else ""
+    extra = default_note(request.role, cost) if defaulted else ""
     foreign = [
         _claim(entry, f"foreign claim {index}") for index, entry in enumerate(limits.foreign)
     ]

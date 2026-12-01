@@ -9,6 +9,7 @@ launch path. No `gh`, no systemd, no network, no real state dir.
 
 import hashlib
 import io
+import json
 import os
 import sqlite3
 import subprocess
@@ -34,13 +35,14 @@ class FakeLauncher:
         self.calls = []
         self.idle_sets = []
         self.errors = {}
+        self.notes = {}
 
     def __call__(self, project, repo, number, kind, agent, title, *, now, author=None, idle=()):
         self.calls.append((project, repo, number, kind, agent, title, author))
         self.idle_sets.append(frozenset(idle))
         if (repo, number) in self.errors:
             raise self.errors[(repo, number)]
-        return f"{agent}-unit"
+        return (f"{agent}-unit", self.notes.get((repo, number), ""))
 
 
 def drive_pass(
@@ -220,6 +222,39 @@ class ClaimLaunchTest(unittest.TestCase):
         self.assertIn("started", out)
         self.assertTrue(out.splitlines()[-1].startswith("pass:"))
         self.assertIn("started 1", out.splitlines()[-1])
+
+    def test_a_started_row_names_the_default_price_from_the_launcher_note(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        fake = FakeTracker([reading(repo="app", number=7, title="Title 7", updated_at=1900.0)])
+        launcher = FakeLauncher()
+        launcher.notes[("app", 7)] = (
+            "; role 'triage' has no price: default (500 cpu_m, 1024 MB, 50 pids) applied"
+        )
+        journal = os.path.join(self.tmp.name, "journal.jsonl")
+        code, out, err = self.run_claims(
+            store, [("blue", [("app", 7, "start")])], fake, launcher, journal_path=journal
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        self.assertIn("started", out)
+        self.assertIn("default (500 cpu_m, 1024 MB, 50 pids) applied", out)
+        with open(journal, encoding="utf-8") as handle:
+            entries = [json.loads(line) for line in handle if line.strip()]
+        starts = [entry for entry in entries if entry.get("event") == "start"]
+        self.assertEqual(len(starts), 1)
+        self.assertIn("default", starts[0].get("reason", ""))
+
+    def test_a_started_row_without_a_default_price_carries_no_note(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        fake = FakeTracker([reading(repo="app", number=7, title="Title 7", updated_at=1900.0)])
+        launcher = FakeLauncher()
+        code, out, err = self.run_claims(store, [("blue", [("app", 7, "start")])], fake, launcher)
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        self.assertIn("started", out)
+        self.assertNotIn("default", out)
 
     def test_the_pass_hands_idle_projects_to_every_launch(self):
         store = stored(self.db, [("app", 7, "open")])
@@ -754,8 +789,9 @@ class ProductionLauncherStartTest(unittest.TestCase):
         project = projects_mod.Project(name="blue", unit_prefix="blue-agent-", root=self.root)
         launcher = drive.production_launcher([project])
         agent = drive.mint_agent("acme/app", 7, host="host-1", now=2000.0)
-        unit = launcher("blue", "acme/app", 7, "start", agent, "Title 7", now=2000.0)
+        unit, note = launcher("blue", "acme/app", 7, "start", agent, "Title 7", now=2000.0)
         self.assertEqual(unit, "blue-agent-app-7")
+        self.assertEqual(note, "")
         starts = [argv for argv in self.started if argv[:1] == ["systemd-run"]]
         self.assertEqual(len(starts), 1)
         self.assertIn(f"--unit={unit}", starts[0])
@@ -768,8 +804,9 @@ class ProductionLauncherStartTest(unittest.TestCase):
         project = projects_mod.Project(name="blue", unit_prefix="blue-agent-", root=self.root)
         launcher = drive.production_launcher([project])
         agent = drive.mint_agent("acme/app", 7, host="host-1", now=2000.0)
-        unit = launcher("blue", "acme/app", 7, "research", agent, "Title 7", now=2000.0)
+        unit, note = launcher("blue", "acme/app", 7, "research", agent, "Title 7", now=2000.0)
         self.assertEqual(unit, "blue-agent-app-7")
+        self.assertEqual(note, "")
         starts = [argv for argv in self.started if argv[:1] == ["systemd-run"]]
         self.assertEqual(len(starts), 1)
         self.assertIn(f"--unit={unit}", starts[0])

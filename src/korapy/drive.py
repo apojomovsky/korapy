@@ -4417,7 +4417,7 @@ def handle_stuck(
         title = item.title if item.title else ref
         restart_kind = "research" if iface.RESEARCH in (item.labels or ()) else "start"
         try:
-            unit = launch(
+            unit, note = launch(
                 project, claim.repo, claim.number, restart_kind, claim.agent, title, now=now
             )
         except Exception as problem:
@@ -4425,7 +4425,7 @@ def handle_stuck(
             print(f"{ref}: restart launch failed ({problem}), claim kept", file=out)
             continue
         print(
-            f"{ref}: restarted {unit} with the same agent id"
+            f"{ref}: restarted {unit}{note} with the same agent id"
             f" (restart {len(budgets[key])} of {RESTART_BUDGET} in 24h);"
             " to keep it stopped, use `korapy stop`, never stop the unit directly",
             file=out,
@@ -4859,12 +4859,14 @@ def _start_unit(launcher, *, project, repo, number, kind, agent, title, now, aut
     True only when the service manager was unreachable, and `race` is
     True only when a live unit already holds the ticket (a lost race,
     not a refusal: another party may own the ticket, so the caller
-    keeps the claim). Every launcher call carries the author (None
-    except for reviewers) and the pass's idle set, so the seam stays
-    one shape for every kind.
+    keeps the claim). The launcher returns the unit name with the
+    budget note (empty unless the launch ran at a built-in default
+    price), so a started row names its default like a refusal does.
+    Every launcher call carries the author (None except for reviewers)
+    and the pass's idle set, so the seam stays one shape for every kind.
     """
     try:
-        unit = launcher(
+        unit, budget_note = launcher(
             project, repo, number, kind, agent, title, now=now, author=author, idle=idle
         )
     except units.UnitExists as err:
@@ -4873,7 +4875,7 @@ def _start_unit(launcher, *, project, repo, number, kind, agent, title, now, aut
         return None, f"not started: {err}", "launch", True, False
     except Exception as err:
         return None, f"not started: {err}", "launch", False, False
-    return unit, f"started {unit}", "", False, False
+    return unit, f"started {unit}{budget_note}", "", False, False
 
 
 def _claim_and_launch(
@@ -5020,6 +5022,7 @@ def _claim_and_launch(
                         "project": row.project,
                         "ticket": ref,
                         "kind": row.kind,
+                        "reason": row.reason,
                     }
                 )
             else:
@@ -5940,7 +5943,8 @@ def production_reprompt_resume(
     """A `reprompt_missing_reviews` resume over the existing launch path.
 
     Returns `resume_one(repo, number, tgt, message)`: the unit name of
-    the resumed reviewer. The resume goes through `launch.resume`
+    the resumed reviewer with the budget note. The resume goes through
+    `launch.resume`
     with role reviewer (read-only preserved, like every reviewer
     resume), the store-backed hold check, and the production seams;
     a held ticket or a missing session raises before anything is
@@ -5974,7 +5978,7 @@ def production_reprompt_resume(
         def list_fn(prefix):
             return units.list_units(prefix, run=units.default_run)
 
-        unit, _ = launch.resume(
+        unit, _, _ = launch.resume(
             tgt,
             number,
             message,
@@ -5997,8 +6001,10 @@ def production_launcher(
     """The launch handoff over the existing launch path.
 
     Returns `launch_one(project, repo, number, kind, agent, title, *,
-    now, author=None, idle=())`: the unit name of the started agent.
-    `idle` carries the pass's idle set into every launch. `start` and
+    now, author=None, idle=())`: the unit name of the started agent
+    with the budget note (empty unless the launch ran at a built-in
+    default price). `idle` carries the pass's idle set into every
+    launch. `start` and
     `fix` launch a worker (a fix reuses the ticket's branch through the
     launch path); `research` launches with the research prompt, which
     answers with one Findings comment instead of a change; `review`
@@ -6044,7 +6050,7 @@ def production_launcher(
 
         if kind == "review":
             factory = _reviewer_prompt(entry.root, tgt, number, title, author)
-            unit, _ = launch.launch(
+            unit, _, note = launch.launch(
                 tgt,
                 number,
                 factory,
@@ -6056,7 +6062,7 @@ def production_launcher(
                 host_ledger_fn=host_ledger.ensure,
                 idle=idle,
             )
-            return unit
+            return unit, note
         if kind == "resume":
             # Validated above: a resume always has the store hold check.
             project_label = (hold_labels or {}).get(project, hold_label)
@@ -6067,7 +6073,7 @@ def production_launcher(
                     _store_labels(store, now), (repo, number), (), hold_label=project_label
                 )
 
-            unit, _ = launch.resume(
+            unit, _, note = launch.resume(
                 tgt,
                 number,
                 fix_message(repo, number),
@@ -6079,10 +6085,10 @@ def production_launcher(
                 git=worktrees.git,
                 idle=idle,
             )
-            return unit
+            return unit, note
         worker_role = "research" if kind == "research" else "worker"
         factory = _worker_prompt(entry.root, tgt, number, title, role=worker_role)
-        unit, _ = launch.launch(
+        unit, _, note = launch.launch(
             tgt,
             number,
             factory,
@@ -6094,7 +6100,7 @@ def production_launcher(
             host_ledger_fn=host_ledger.ensure,
             idle=idle,
         )
-        return unit
+        return unit, note
 
     return launch_one
 
