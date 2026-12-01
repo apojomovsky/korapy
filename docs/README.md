@@ -29,6 +29,7 @@
 | [`25-getting-started.md`](25-getting-started.md) | getting started from nothing to a working korapy: one guided verb, the same shape for a person and an agent, and the tickets to build it |
 | [`27-web-ui-redesign.md`](27-web-ui-redesign.md) | the web UI redesign: twelve confusions found, one vocabulary, four views with wireframes, a visual system, static mockups, data gaps, migration and the tickets to build it |
 | [`28-conflict-free-flow.md`](28-conflict-free-flow.md) | never blocked by a merge conflict: a conflict radar, a proactive integrator and file-aware scheduling |
+| [`29-coordinator-wake.md`](29-coordinator-wake.md) | korapy waking its own coordinator: the cheap periodic check, the judgment-tier triggers, the budget guards, the coordinator run, park states, the decide-alone list, the upgrade verb, status and failure modes |
 | [`architecture-review.md`](architecture-review.md) | the architecture review: 39 ranked findings across reliability, performance, security, operability, maintainability, tests and product, what must not change, a roadmap in waves, and the decisions it needs |
 | [`guide.md`](guide.md) | the operator's guide: running korapy on one host and driving a fleet with it |
 | [`adr/`](adr/) | decision records |

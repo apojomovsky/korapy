@@ -135,7 +135,7 @@ class TwoAliasFailureTest(unittest.TestCase):
         with self.assertRaisesRegex(iface.TrackerError, "board unreachable"):
             reader_for(run).schema()
 
-    def test_rate_limit_entry_maps_and_starts_the_cooldown(self):
+    def test_rate_limit_entry_maps_without_a_guessed_cooldown(self):
         pacer = FakePacer()
         body = {
             "data": schema_payload(*full_schema_fields()),
@@ -149,7 +149,69 @@ class TwoAliasFailureTest(unittest.TestCase):
         run = BoardFakeRun().script("BoardSchemaByNumber", [body])
         with self.assertRaises(iface.TrackerRateLimited):
             reader_for(run, pacer=pacer).schema()
-        self.assertTrue(pacer.cooldowns)
+        # No rate_limit route on the fake: the reset cannot be read, so the
+        # read gives up instead of cooling the bucket down on a guess.
+        self.assertEqual(pacer.cooldowns, [])
+
+    def test_rate_limited_owner_query_retries_after_the_reset(self):
+        pacer = FakePacer()
+        run = BoardFakeRun().script(
+            "BoardSchemaByNumber",
+            [
+                gh.GhError("unavailable", "GraphQL: API rate limit exceeded"),
+                noisy_schema_body(),
+            ],
+        )
+        run.add_rest(
+            "rate_limit",
+            {"resources": {"core": {"reset": 0}, "graphql": {"reset": 1000}}},
+        )
+        found = reader_for(run, pacer=pacer).schema()
+        # The reset already passed, so the retry ran at once and resolved.
+        self.assertEqual(found.project_id, "PVT_1")
+        self.assertEqual(pacer.cooldowns, [])
+
+    def test_two_alias_read_waits_out_a_future_reset(self):
+        class Clock:
+            def __init__(self):
+                self.t = 1000.0
+                self.sleeps = []
+
+            def now(self):
+                return self.t
+
+            def sleep(self, seconds):
+                self.sleeps.append(seconds)
+                self.t += seconds
+
+        clock = Clock()
+        run = BoardFakeRun().script(
+            "BoardSchemaByNumber",
+            [
+                gh.GhError("unavailable", "GraphQL: API rate limit exceeded"),
+                noisy_schema_body(),
+            ],
+        )
+        run.add_rest(
+            "rate_limit",
+            {"resources": {"core": {"reset": 0}, "graphql": {"reset": 1300}}},
+        )
+        pacer = FakePacer()
+        data = boardreader._two_alias_data(
+            "query BoardSchemaByNumber($owner: String!) { user { id } }",
+            {"owner": "example"},
+            run,
+            pacer,
+            budget_s=1800.0,
+            now=clock.now,
+            sleep=clock.sleep,
+        )
+        # The GraphQL reset is 300s out, so the read waits it out in naps
+        # and resolves on the retry, with no guessed cooldown.
+        self.assertEqual(data["user"]["projectV2"]["id"], "PVT_1")
+        self.assertEqual(sum(clock.sleeps), 305.0)
+        self.assertTrue(all(0.0 < nap <= gh._PACING_NAP_S for nap in clock.sleeps))
+        self.assertEqual(pacer.cooldowns, [])
 
 
 class ProvisionOwnerLookupTest(unittest.TestCase):
