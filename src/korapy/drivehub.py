@@ -37,7 +37,9 @@ def in_pass_gh_run(args, *, run=None, pacer=None, now=None, sleep=None, stop=Non
     The same `paced_run_with_reset_wait` the other callers use, but
     with `DRIVE_MERGE_BUDGET_S`: a rate-limited merge is left for the
     next pass. Merges are forge actions, so they draw the agent class,
-    spending the reserve the loop's own reads stop at. `run`, `pacer`,
+    spending the reserve the loop's own reads stop at. The call log
+    tag is `drive-merge`, apart from the loop reads' `drive`, so
+    `gh-calls` attributes pass merges on their own. `run`, `pacer`,
     `now`, `sleep` and `stop` are injected for tests and default to
     the real ones.
     """
@@ -49,6 +51,7 @@ def in_pass_gh_run(args, *, run=None, pacer=None, now=None, sleep=None, stop=Non
         now=now,
         sleep=sleep,
         stop=stop,
+        caller="drive-merge",
         priority=gh.AGENT_PRIORITY,
     )
 

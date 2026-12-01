@@ -542,15 +542,17 @@ def production_board_provisioner(*, run=None, pacer=None) -> GithubBoardProvisio
     return GithubBoardProvisioner(gh.run if run is None else run, pacer=pacer)
 
 
-def _paced_over(transport, priority=gh.LOOP_PRIORITY):
+def _paced_over(transport, priority=gh.LOOP_PRIORITY, caller="drive"):
     """The labels-mode paced runner over one transport (one pass's sharing).
 
     ``priority`` is the bucket class the runner draws: the pass's own
-    trackers read as loop, the forge-action verbs as agent.
+    trackers read as loop, the forge-action verbs as agent. ``caller``
+    is the call-log tag the runner logs: the pass's own trackers read
+    as ``drive``, the ``korapy github`` verbs as ``github``.
     """
 
     def run(args):
-        return paced_run_with_reset_wait(args, run=transport, priority=priority)
+        return paced_run_with_reset_wait(args, run=transport, priority=priority, caller=caller)
 
     return run
 
@@ -589,11 +591,11 @@ def _selected_run(variant, resolved, *, etags=None, carried=None, rest_budget=No
 def _agent_run(args, **kwargs):
     """One forge-action call over the production runner, on the agent class.
 
-    The `korapy github` verbs and `korapy merge` spend the reserve the
-    loop's own reads stop at, so a productive call never loses to
-    bookkeeping reads.
+    The `korapy github` verbs spend the reserve the loop's own reads
+    stop at, so a productive call never loses to bookkeeping reads.
+    The call log tag is `github`, apart from the loop reads' `drive`.
     """
-    return paced_run_with_reset_wait(args, priority=gh.AGENT_PRIORITY, **kwargs)
+    return paced_run_with_reset_wait(args, priority=gh.AGENT_PRIORITY, caller="github", **kwargs)
 
 
 def production_forge(*, run=None):
@@ -610,7 +612,7 @@ def production_forge(*, run=None):
     if run is None and ghtransport.http_selected():
         carried = ghtransport.HttpTransport()
         return github_forge.GithubForge(
-            _paced_over(carried, gh.AGENT_PRIORITY), graphql_run=carried
+            _paced_over(carried, gh.AGENT_PRIORITY, caller="github"), graphql_run=carried
         )
     return github_forge.GithubForge(_agent_run if run is None else run)
 
@@ -626,8 +628,20 @@ def production_tracker(*, run=None) -> iface.Tracker:
     from korapy.github import transport as ghtransport
 
     if run is None and ghtransport.http_selected():
-        return GithubTracker(_paced_over(ghtransport.HttpTransport(), gh.AGENT_PRIORITY))
+        return GithubTracker(
+            _paced_over(ghtransport.HttpTransport(), gh.AGENT_PRIORITY, caller="github")
+        )
     return GithubTracker(_agent_run if run is None else run)
+
+
+def _github_rate_limit_run(args, **kwargs):
+    """The `rate-limit` verb read over the production runner, on the loop class.
+
+    The call log tag is `github`, apart from the loop reads' `drive`,
+    so `gh-calls` attributes the verb's read on its own. The bucket
+    class stays loop: a bare reading never spends the reserve.
+    """
+    return paced_run_with_reset_wait(args, caller="github", **kwargs)
 
 
 def production_rate_limit(*, run=None) -> dict:
@@ -638,7 +652,7 @@ def production_rate_limit(*, run=None) -> dict:
     """
     from korapy.github.retry import read_rate_limit
 
-    return read_rate_limit(paced_run_with_reset_wait if run is None else run)
+    return read_rate_limit(_github_rate_limit_run if run is None else run)
 
 
 def production_trackers(

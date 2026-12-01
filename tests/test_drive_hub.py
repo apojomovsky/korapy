@@ -1581,6 +1581,27 @@ class InPassForgePriorityTest(unittest.TestCase):
         self.assertEqual(out, "{}")
         self.assertEqual(priorities, [gh.AGENT_PRIORITY])
 
+    def test_in_pass_run_tags_drive_merge(self):
+        from unittest import mock
+
+        from korapy.github import gh
+
+        seen = {}
+        with mock.patch.object(
+            drivehub,
+            "paced_run_with_reset_wait",
+            side_effect=lambda args, **kwargs: seen.update(kwargs) or "{}",
+        ):
+            out = drivehub.in_pass_gh_run(
+                ["api", "repos/acme/app/merges"],
+                run=lambda args, **kwargs: "{}",
+                pacer=mock.Mock(),
+            )
+        self.assertEqual(out, "{}")
+        self.assertEqual(seen.get("caller"), "drive-merge")
+        self.assertEqual(seen.get("priority"), gh.AGENT_PRIORITY)
+        self.assertEqual(seen.get("budget_s"), drivehub.DRIVE_MERGE_BUDGET_S)
+
 
 if __name__ == "__main__":
     unittest.main()

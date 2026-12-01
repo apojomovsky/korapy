@@ -30,11 +30,17 @@ def empty_pr_index():
 
 
 def _production_forge():
-    """The live forge over the production `gh` runner."""
-    from korapy.github import forge as ghforge
-    from korapy.github.gh import paced_run_with_reset_wait
+    """The live forge over the production `gh` runner.
 
-    return ghforge.GithubForge(paced_run_with_reset_wait)
+    The call log tag is `gc`, apart from the drive loop's own
+    `drive`, so `gh-calls` attributes the verb's reads on their own.
+    """
+    from korapy.github import forge as ghforge
+    from korapy.github import gh
+
+    return ghforge.GithubForge(
+        lambda args, **kwargs: gh.paced_run_with_reset_wait(args, caller="gc", **kwargs)
+    )
 
 
 def live_pr_index(repo, _forge=None):

@@ -626,3 +626,52 @@ class RealTrackerEndToEndTest(WiringCase):
         self.assertEqual(len(writes), 1)
         self.assertEqual(writes[0]["text"], "agent-9")
         self.assertEqual(len(run.graphql_variables("BoardSchemaByNumber")), 1)
+
+
+class RestCallerTagTest(unittest.TestCase):
+    """Board-mode REST reads tag `board`.
+
+    The paged issue listing and the repo-id read pace through
+    `paced_run_with_reset_wait` at their own sites, so they thread
+    the board caller tag instead of the drive default; `gh-calls`
+    then attributes board traffic apart from loop reads.
+    """
+
+    def test_issue_listing_tags_board(self):
+        from korapy.github import board as boardmod
+        from korapy.github import gh
+
+        seen = {}
+
+        def paced(args, **kwargs):
+            seen.update(kwargs)
+            return "[]"
+
+        with mock.patch.object(gh, "paced_run_with_reset_wait", side_effect=paced):
+            entries = list(
+                boardmod._list_issue_entries(
+                    lambda args, **kwargs: self.fail("the paced runner owns the call"),
+                    FakePacer(),
+                    "acme/app",
+                    "open",
+                )
+            )
+        self.assertEqual(entries, [])
+        self.assertEqual(seen.get("caller"), "board")
+
+    def test_repo_id_read_tags_board(self):
+        from korapy.github import gh
+        from tests.test_board_provision import provisioner_for
+
+        seen = {}
+
+        def paced(args, **kwargs):
+            seen.update(kwargs)
+            return json.dumps({"node_id": "R_1"})
+
+        provisioner, _spec = provisioner_for(
+            lambda args, **kwargs: self.fail("the paced runner owns the call")
+        )
+        with mock.patch.object(gh, "paced_run_with_reset_wait", side_effect=paced):
+            self.assertEqual(provisioner._fetch_repo_id("acme/app"), "R_1")
+        self.assertEqual(seen.get("caller"), "board")

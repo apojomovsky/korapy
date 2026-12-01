@@ -1068,7 +1068,9 @@ def _list_issue_entries(run, pacer, repo, state, *, since=None):
     while True:
         path = base if page == 1 else f"{base}&page={page}"
         try:
-            payload = json.loads(gh.paced_run_with_reset_wait(["api", path], run=run, pacer=pacer))
+            payload = json.loads(
+                gh.paced_run_with_reset_wait(["api", path], run=run, pacer=pacer, caller="board")
+            )
         except gh.GhError as err:
             text = str(err) or repr(err)
             if gh.is_rate_limited(text):
@@ -2091,7 +2093,7 @@ class GithubBoardProvisioner:
         try:
             payload = json.loads(
                 gh.paced_run_with_reset_wait(
-                    ["api", f"repos/{repo}"], run=self._run, pacer=self._pacer
+                    ["api", f"repos/{repo}"], run=self._run, pacer=self._pacer, caller="board"
                 )
             )
         except gh.GhError as err:
