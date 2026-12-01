@@ -228,23 +228,33 @@ def _is_tracker_repo_const(node):
     return isinstance(node, ast.Constant) and node.value == "tracker.repo"
 
 
-def _is_tracker_repo_read(value):
-    """Whether an `or` value re-reads `tracker.repo` outside the helper.
+def _node_reads_tracker_repo(node):
+    """Whether one node itself reads `tracker.repo` outside the helper.
 
     Subscripts (`resolved["tracker.repo"]`) and calls carrying the key
-    (`resolved.get("tracker.repo")`, a `Call` rendering as
-    `('tracker.repo')` rather than `["tracker.repo"]`) alike: either
-    spelling in an `or` fallback re-introduces a second resolver.
+    (positionally as in `resolved.get("tracker.repo")`, or as a keyword
+    value as in `resolved.get(key="tracker.repo")`) alike: either
+    spelling re-introduces a second resolver. The comparison is on the
+    parsed constant, so single- and double-quoted spellings agree.
     """
-    if isinstance(value, ast.Subscript):
-        return ast.unparse(value.slice).strip("\"'") == "tracker.repo" or (
-            "tracker.repo" in ast.unparse(value)
-        )
-    if isinstance(value, ast.Call):
-        return any(_is_tracker_repo_const(arg) for arg in value.args) or any(
-            _is_tracker_repo_const(keyword.value) for keyword in value.keywords
+    if isinstance(node, ast.Subscript):
+        return any(_is_tracker_repo_const(part) for part in ast.walk(node.slice))
+    if isinstance(node, ast.Call):
+        return any(_is_tracker_repo_const(arg) for arg in node.args) or any(
+            _is_tracker_repo_const(keyword.value) for keyword in node.keywords
         )
     return False
+
+
+def _operand_reads_tracker_repo(value):
+    """Whether an `or` operand reads `tracker.repo`, however nested.
+
+    The read may hide inside a call argument, a binary operation, or
+    any other wrapping expression (`label(resolved["tracker.repo"])`,
+    `resolved.get(key="tracker.repo")` passed through a helper), so the
+    whole operand subtree is searched instead of only its top node.
+    """
+    return any(_node_reads_tracker_repo(child) for child in ast.walk(value))
 
 
 def _is_tracker_repo_get_with_default(node):
@@ -253,7 +263,7 @@ def _is_tracker_repo_get_with_default(node):
     The default-argument fallback needs no `or`: the fallback default
     already re-introduces a second resolver, so it is flagged wherever
     it appears. The key may arrive positionally or as a keyword (the
-    way `_is_tracker_repo_read` already treats `or` values): only a
+    way `_operand_reads_tracker_repo` already treats `or` values): only a
     call carrying the key beside a fallback counts, so a bare keyword
     read with no default still passes.
     """
@@ -276,11 +286,7 @@ def _or_offenders(tree, name):
     for node in ast.walk(tree):
         if not isinstance(node, ast.BoolOp) or not isinstance(node.op, ast.Or):
             continue
-        if any(_is_tracker_repo_read(value) for value in node.values):
-            offenders.append(f"{name}:{node.lineno}")
-            continue
-        whole = ast.unparse(node)
-        if '["tracker.repo"]' in whole.replace(" ", ""):
+        if any(_operand_reads_tracker_repo(value) for value in node.values):
             offenders.append(f"{name}:{node.lineno}")
     return offenders
 
@@ -332,6 +338,26 @@ class ResolverGuard(unittest.TestCase):
 
     def test_or_with_get_call_fallback_is_flagged(self):
         tree = ast.parse('repo = resolved.get("tracker.repo") or name\n')
+        self.assertEqual(_or_offenders(tree, "snippet"), ["snippet:1"])
+
+    def test_or_with_nested_subscript_fallback_is_flagged(self):
+        tree = ast.parse('repo = label(resolved["tracker.repo"]) or name\n')
+        self.assertEqual(_or_offenders(tree, "snippet"), ["snippet:1"])
+
+    def test_or_with_nested_get_call_fallback_is_flagged(self):
+        tree = ast.parse('repo = label(resolved.get("tracker.repo")) or name\n')
+        self.assertEqual(_or_offenders(tree, "snippet"), ["snippet:1"])
+
+    def test_or_with_nested_keyword_get_fallback_is_flagged(self):
+        tree = ast.parse('repo = label(resolved.get(key="tracker.repo")) or name\n')
+        self.assertEqual(_or_offenders(tree, "snippet"), ["snippet:1"])
+
+    def test_or_with_binop_nested_fallback_is_flagged(self):
+        tree = ast.parse('repo = (resolved["tracker.repo"] + "!") or name\n')
+        self.assertEqual(_or_offenders(tree, "snippet"), ["snippet:1"])
+
+    def test_or_with_single_quoted_nested_subscript_is_flagged(self):
+        tree = ast.parse("repo = label(resolved['tracker.repo']) or name\n")
         self.assertEqual(_or_offenders(tree, "snippet"), ["snippet:1"])
 
     def test_get_with_default_argument_is_flagged(self):
