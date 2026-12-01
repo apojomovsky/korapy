@@ -531,7 +531,16 @@ def _check_review(required, repo, number, toplevel, base):
             "cannot parse the ticket number from the branch: no record to look up",
             "check out the ticket branch for this ticket",
         )
-    head = _git(["rev-parse", "HEAD"], toplevel).stdout.strip()
+    # HEAD through the one commit resolver, like `review show`: a raw
+    # rev-parse here would be a second resolver for the same fact.
+    head = mergeup.resolve_commit("HEAD", toplevel)
+    if head is None:
+        return Check(
+            "review",
+            FAIL,
+            "cannot resolve HEAD to one commit in this worktree",
+            "run `git rev-parse HEAD` in the worktree and repair the checkout",
+        )
     record, found = mergeup.find_record(
         lambda commit: reviewrecord.read_record(repo, number, commit), head, base, toplevel
     )
