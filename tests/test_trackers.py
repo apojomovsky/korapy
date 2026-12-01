@@ -466,6 +466,20 @@ class AgentPriorityWiringTest(unittest.TestCase):
                     trackers.production_tracker().item("acme/app", 7)
         self.assertEqual(pacer.priorities, [gh.AGENT_PRIORITY])
 
+    def test_verb_rate_limit_draws_the_agent_share(self):
+        self.assertEqual(
+            self.drive(
+                trackers.production_rate_limit,
+                payload={
+                    "resources": {
+                        "core": {"limit": 5000, "remaining": 4999, "reset": 1700000600},
+                        "graphql": {"limit": 5000, "remaining": 99, "reset": 1700000900},
+                    }
+                },
+            ),
+            [gh.AGENT_PRIORITY],
+        )
+
     def test_paced_runner_defaults_to_the_loop_class(self):
         seen = []
 

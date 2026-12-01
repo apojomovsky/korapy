@@ -158,9 +158,10 @@ settings.register(
 )
 
 #: Default cap on the REST calls one pass spends through its trackers:
-#: twelve passes an hour (the 5-minute period) may spend 3600 calls an
-#: hour between them, which is what refills between passes (60
-#: points a minute). A pass past its budget stops its loop reads early
+#: about six passes an hour (the 5-minute gap waits after each
+#: ~6-7 minute pass) may spend some 1800 calls an hour between them,
+#: about half of what refills between passes (60 points a minute, or
+#: 3600 an hour). A pass past its budget stops its loop reads early
 #: and leaves the rest for the next pass, while agent and forge-action
 #: calls keep spending the bucket's reserved share.
 DEFAULT_REST_MAX_CALLS = 300

@@ -643,12 +643,13 @@ def production_tracker(*, run=None) -> iface.Tracker:
 def production_rate_limit(*, run=None) -> dict:
     """The live `rate_limit` reading as plain data, for the `rate-limit` verb.
 
-    One REST read through the shared paced runner. Tests pass a fake
-    reader to the verb instead.
+    One REST read on the agent class through the shared paced runner,
+    spending the reserve like the other `korapy github` verbs. Tests
+    pass a fake reader to the verb instead.
     """
     from korapy.github.retry import read_rate_limit
 
-    return read_rate_limit(paced_run_with_reset_wait if run is None else run)
+    return read_rate_limit(_agent_run if run is None else run)
 
 
 def production_trackers(
