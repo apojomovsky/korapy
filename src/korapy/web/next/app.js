@@ -63,11 +63,17 @@ const state = {
   needsToken: false,
 };
 
-// The open agent pane: the live refs the polls write into, the id
-// they belong to, and the row link that opened it for focus return.
+// The open agent pane: the live refs the polls write into and the id
+// they belong to. Escape returns focus by id, never by node: the old
+// view is destroyed on navigation, so a stored node is always detached.
+// The id is re-queried as a row link carrying data-agent-id in the
+// fresh view (a no-op until the home and tickets views list rows).
 let paneRefs = null;
 let paneAgentId = null;
-let agentOpener = null;
+let agentOpenerId = null;
+// The Escape handoff: the key press stores the pane's id here and
+// navigates home; the home render below hands focus to the row link.
+let pendingAgentFocus = null;
 // The log view over the merged activity feed: newest first, every
 // entry tagged with its project. The project filter defaults to all
 // (a merged feed, never the old per-project picker); "load older"
@@ -249,6 +255,7 @@ function renderAgentRoute(route) {
     stopPeek();
     paneRefs = null;
     paneAgentId = null;
+    agentOpenerId = null;
     holder.replaceChildren();
     const section = document.createElement("section");
     section.className = "card";
@@ -265,15 +272,14 @@ function renderAgentRoute(route) {
     stopPeek();
     paneRefs = null;
     paneAgentId = null;
+    agentOpenerId = null;
     renderUnknownPane(holder, route.id);
     return;
   }
   if (paneAgentId !== route.id || paneRefs === null) {
-    const opener = document.activeElement;
     stopPeek();
     holder.replaceChildren();
-    agentOpener =
-      opener instanceof HTMLElement && opener.tagName === "A" ? opener : null;
+    agentOpenerId = route.id;
     paneRefs = buildAgentPane(holder, {
       agent,
       doc: state.doc,
@@ -292,6 +298,7 @@ function leaveAgentPane() {
     paneRefs = null;
     paneAgentId = null;
   }
+  agentOpenerId = null;
 }
 
 function renderView(route) {
@@ -541,6 +548,11 @@ function providerResetNote(window, nowMs) {
   return "Resets " + formatClock(resetsAt) + " local, " + line + ".";
 }
 
+// Two duration wordings coexist by decision. Pane durations (running
+// for, last output age) and the shell freshness line use the shared
+// agent.js formatSpan in seconds words; stamped readings here (quota
+// reads, pass times, ticket ages) use fmt.js formatAge. Each side is
+// pinned by its own tests; unifying them would rewrite limits copy.
 function providerReadNote(info, tightest, nowMs) {
   if (info.stale) {
     if (info.stale_reason === "reader failed") {
@@ -1544,6 +1556,21 @@ function tick() {
   }
 }
 
+// The focus handoff: after Escape navigates home, the fresh view
+// hands focus to the row link carrying the pane's agent id. A view
+// with no such row (today: every view) is a silent no-op.
+function focusAgentRow() {
+  if (pendingAgentFocus === null) {
+    return;
+  }
+  const id = pendingAgentFocus;
+  pendingAgentFocus = null;
+  const row = document.querySelector('[data-agent-id="' + id + '"]');
+  if (row instanceof HTMLElement) {
+    row.focus();
+  }
+}
+
 function render() {
   const route = parseRoute(window.location.hash);
   renderNav(route);
@@ -1553,14 +1580,16 @@ function render() {
   } else {
     leaveAgentPane();
     renderView(route);
+    focusAgentRow();
   }
   renderFreshness();
   renderOffline();
 }
 
-// Escape closes the agent pane and returns focus to the row link
-// that opened it. Polling never moves focus; only this hand press
-// does, back to where the hand was.
+// Escape closes the agent pane and returns focus to the row that
+// opened it. The press only records the pane's id and navigates
+// home; the home render moves focus, after the fresh view exists.
+// Polling never moves focus; only this hand press does.
 window.addEventListener("keydown", (event) => {
   if (event.key !== "Escape") {
     return;
@@ -1572,12 +1601,9 @@ window.addEventListener("keydown", (event) => {
     return;
   }
   event.preventDefault();
-  const opener = agentOpener;
-  agentOpener = null;
+  pendingAgentFocus = agentOpenerId;
+  agentOpenerId = null;
   window.location.hash = "#/";
-  if (opener !== null && opener.isConnected) {
-    opener.focus();
-  }
 });
 
 window.addEventListener("hashchange", render);

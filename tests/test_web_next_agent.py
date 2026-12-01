@@ -236,12 +236,35 @@ class NextAgentSourceDiscipline(unittest.TestCase):
         body = js_body(next_text("agent.js"), "export function buildAgentPane(")
         self.assertIn('"card pane pane--sheet pane--wide"', body)
 
-    def test_opener_is_captured_before_the_old_view_goes(self):
-        body = js_body(next_text("app.js"), "function renderAgentRoute(route)")
-        start = body.find("const opener = document.activeElement")
-        self.assertGreater(start, -1)
-        window = body[start : start + 400]
-        self.assertLess(window.find("holder.replaceChildren()"), window.find("buildAgentPane("))
+    def test_escape_returns_focus_to_the_row_by_id(self):
+        app = next_text("app.js")
+        route = js_body(app, "function renderAgentRoute(route)")
+        self.assertIn("agentOpenerId = route.id", route)
+        self.assertNotIn("activeElement", route)
+        self.assertNotIn("isConnected", app)
+        self.assertIn("pendingAgentFocus = agentOpenerId", app)
+        focus = js_body(app, "function focusAgentRow()")
+        self.assertIn("data-agent-id", focus)
+        self.assertIn(".focus()", focus)
+
+    def test_opener_id_clears_on_miss_and_leave(self):
+        app = next_text("app.js")
+        route = js_body(app, "function renderAgentRoute(route)")
+        self.assertEqual(route.count("agentOpenerId = null"), 2)
+        leave = js_body(app, "function leaveAgentPane()")
+        self.assertIn("agentOpenerId = null", leave)
+
+    def test_pane_buttons_keep_phone_tap_height(self):
+        body = js_body(next_text("agent.js"), "export function buildAgentPane(")
+        self.assertIn('"btn"', body)
+        self.assertNotIn('"btn btn--sm"', body)
+        self.assertNotIn("btn--sm btn--ghost", body)
+
+    def test_duration_wordings_coexist_by_decision(self):
+        app = next_text("app.js")
+        self.assertIn("formatSpan(state.ageS)", app)
+        self.assertIn("formatAge as formatStampAge", app)
+        self.assertIn("coexist by decision", app)
 
     def test_refs_carry_no_dead_ticketed_field(self):
         self.assertNotIn("ticketed:", next_text("agent.js"))

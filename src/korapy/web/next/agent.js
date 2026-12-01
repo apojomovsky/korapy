@@ -321,19 +321,21 @@ export function buildAgentPane(holder, ctx) {
 
   const buttons = document.createElement("div");
   buttons.className = "btn-row";
+  // Full-size buttons: the phone sheet keeps the tap-height .btn,
+  // never the short .btn--sm, so every pane target meets 44 px.
   const pauseButton = textEl("button", "Pause peek");
-  pauseButton.className = "btn btn--sm";
+  pauseButton.className = "btn";
   pauseButton.setAttribute("type", "button");
   buttons.appendChild(pauseButton);
   let ticketLink = null;
   if (ref !== null) {
     ticketLink = textEl("a", "Open ticket");
-    ticketLink.className = "btn btn--sm";
+    ticketLink.className = "btn";
     ticketLink.setAttribute("href", openTicketHash(agent));
     buttons.appendChild(ticketLink);
   }
   const copyButton = textEl("button", "Copy link");
-  copyButton.className = "btn btn--sm btn--ghost";
+  copyButton.className = "btn btn--ghost";
   copyButton.setAttribute("type", "button");
   buttons.appendChild(copyButton);
 
