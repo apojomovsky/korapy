@@ -41,7 +41,9 @@ a second external flag or a second operators resolver (one fact,
 one place); inbound replies from outsiders (the loop posts outward
 only); changing who merges (a maintainer merges; the loop's merge
 step keeps its own switch); fork-branch safety beyond the existing
-rule (the loop never pushes to a fork, trusted author or not).
+rules (the loop never pushes a branch itself, doc 22, and the merge
+step refuses fork pull requests, the `fork` check in `merge.py`: a
+maintainer merges those by hand; trusted author or not, both stand).
 
 Relation to the pipeline docs: doc 04 owns the eligibility
 contract this design extends with one field; doc 22 owns the
@@ -111,19 +113,31 @@ terse rule at every level instead of sold separately.
 ## 3. One derivation, read at the three gates that refuse today
 
 Three places refuse external items today, and all three must agree
-on trust or the feature silently half-works: `Store.claim` (and the
-release path beside it) raises `ExternalItem`; the mirror pass
-marks queued writes dropped with reason `external`; the
-ready-made policy's `_selectable` returns False for
-`row.external`. PROPOSED: one pure helper beside `is_external`,
-for example `trust_level(author, mapping)`, returning the level
-name or the empty string, with the mapping from section 1's single
-parser. Each of the three gates consults it with the item's author
-and the repo's trust map before refusing: a level at or above the
-gate's requirement admits the item, anything else refuses exactly
-as today, with the same exit codes and the same drop reasons (a
-revoked write drops as `trust-revoked`, section 5, so the journal
-tells it apart from `external`).
+on trust or the feature silently half-works: the claim path, where
+`claim`, `refresh_claim` and the agent/status `enqueue` raise
+`ExternalItem`, while `release` clears the held claim and drains
+silently on an external item, never raising, and `adopt_claim`
+returns False; the mirror pass, which marks queued writes dropped
+with reason `external`; and the ready-made policy, whose
+`_selectable` returns False for `row.external`. PROPOSED: one pure
+helper beside `is_external`, for example `trust_level(author,
+mapping)`, returning the level name or the empty string, with the
+mapping from section 1's single parser. Each gate consults it with
+the item's author and the repo's trust map before refusing, at its
+own minimum level: the claim path admits `work` and above
+(claiming is work; `release` and `adopt_claim` keep their no-raise
+behaviour at every level, which is what lets section 5 drain
+in-flight runs); the mirror admits `work` and above (the outbox
+carries only agent/status writes, which exist only with worker and
+reviewer launches, while `report`-level labels and terse comments
+bypass the outbox through direct tracker calls admitted at
+`report` at their call sites); the ready-made policy selects
+`work` rows and above (selection leads to a claim; `report` rows
+stay readable and triageable but never selectable for start).
+Anything below the gate's level refuses exactly as today, with the
+same exit codes and the same drop reasons (a revoked write drops
+as `trust-revoked`, section 5, so the journal tells it apart from
+`external`).
 
 The `TicketRow` contract in doc 04 section 2 gains one PROPOSED
 plain-data field, for example `trust: str`, carrying the level
