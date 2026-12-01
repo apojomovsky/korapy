@@ -122,6 +122,35 @@ class GarbageMemTotal(unittest.TestCase):
                 self.assertEqual(mine, theirs)
 
 
+class LoadAgreement(unittest.TestCase):
+    """The load-per-CPU fact has one resolver: both entry points divide
+    the same loadavg by the same CPU count with the same rounding."""
+
+    def test_load_per_cpu_agrees_with_resources_on_valid_and_garbage_input(self):
+        loadavgs = [
+            LOADAVG,
+            "8.016 0.10 0.10 1/100 1\n",
+            "also garbage\n",
+            "",
+            None,
+        ]
+        for ncpu in (4, 2, 1, 0, None, True):
+            for loadavg in loadavgs:
+                with self.subTest(loadavg=loadavg, ncpu=ncpu):
+                    mine = P.read(loadavg, MEMINFO, ncpu).load_per_cpu
+                    theirs = R.parse_pressure(loadavg, MEMINFO, ncpu).load_per_cpu
+                    self.assertEqual(mine, theirs)
+
+    def test_rounding_boundary_gives_one_verdict(self):
+        loadavg = "8.016 0.10 0.10 1/100 1\n"
+        found = P.read(loadavg, MEMINFO, 4)
+        snapshot = R.parse_pressure(loadavg, MEMINFO, 4)
+        self.assertEqual(found.load_per_cpu, 2.0)
+        self.assertEqual(snapshot.load_per_cpu, 2.0)
+        launch_hot, _detail = P.saturated(found, max_load_per_cpu=2.0, min_mem_available_pct=10.0)
+        self.assertEqual(launch_hot, snapshot.saturated)
+
+
 class Saturate(unittest.TestCase):
     def test_a_quiet_host_is_not_saturated(self):
         saturated, _detail = P.saturated(

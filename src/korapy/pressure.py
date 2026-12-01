@@ -36,15 +36,17 @@ class Reading:
 
 
 def _parse_loadavg(text: str | None, ncpu) -> float | None:
-    """The one-minute average divided by the CPU count, None when unknown."""
-    if text is None:
-        return None
-    if isinstance(ncpu, bool) or not isinstance(ncpu, int) or ncpu <= 0:
-        return None
-    try:
-        return float(text.split()[0]) / ncpu
-    except (ValueError, IndexError):
-        return None
+    """The one-minute average divided by the CPU count, None when unknown.
+
+    Reads through the resources resolver, so the launch gate and the
+    snapshot divide from one rounding: one loadavg and one CPU count
+    cannot saturate on one path and launch on the other.
+    """
+    # Local import: resources reads this module at its top level, so a
+    # top-level import here would bind the two modules in a cycle.
+    from korapy import resources as _resources
+
+    return _resources.load_per_cpu(text, ncpu)
 
 
 def _meminfo_fields(text):

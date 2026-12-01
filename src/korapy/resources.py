@@ -973,6 +973,25 @@ def _first_float(text):
         return None
 
 
+def _valid_ncpu(cpu_count):
+    """A usable CPU count, or None when missing, non-integer or non-positive."""
+    if isinstance(cpu_count, bool) or not isinstance(cpu_count, int) or cpu_count <= 0:
+        return None
+    return cpu_count
+
+
+def load_per_cpu(loadavg_text, cpu_count):
+    """The one-minute average divided by the CPU count, None when unknown.
+
+    The one resolver for this fact: the snapshot reader below and the
+    launch-time pressure reading both divide from here, so one loadavg
+    and one CPU count cannot give two verdicts.
+    """
+    load = _first_float(loadavg_text)
+    ncpu = _valid_ncpu(cpu_count)
+    return round(load / ncpu, 2) if load is not None and ncpu is not None else None
+
+
 def mem_total_mb(text):
     """Host total memory in MB from meminfo text, or None when unknown.
 
@@ -1038,12 +1057,8 @@ def parse_pressure(
     saturation rule stays testable without settings.
     """
     load = _first_float(loadavg_text)
-    ncpu = (
-        cpu_count
-        if isinstance(cpu_count, int) and not isinstance(cpu_count, bool) and cpu_count > 0
-        else None
-    )
-    per_cpu = round(load / ncpu, 2) if load is not None and ncpu is not None else None
+    ncpu = _valid_ncpu(cpu_count)
+    per_cpu = load_per_cpu(loadavg_text, cpu_count)
     pct = _meminfo_pct(meminfo_text)
     absolute = _meminfo_mb(meminfo_text)
     saturated = (per_cpu is not None and per_cpu > max_load_per_cpu) or (
