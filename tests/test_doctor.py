@@ -1440,5 +1440,118 @@ class TransportRow(unittest.TestCase):
         self.assertIn("gh subprocess", rows["github-transport"].detail)
 
 
+NOW = 1_800_000_000.0
+MAX_AGE_S = 14 * 86400
+
+
+def open_temp_store(directory):
+    from korapy import board as store
+
+    return store.open_store(os.path.join(directory, "board.sqlite"))
+
+
+def store_with(directory, *specs):
+    """A temp store holding open rows: specs are (number, labels, priority, age_s[, extra])."""
+    from korapy import board as store
+
+    handle = open_temp_store(directory)
+    try:
+        for spec in specs:
+            number, labels, priority, age_s = spec[:4]
+            extra = spec[4] if len(spec) > 4 else {}
+            handle.upsert_item(
+                store.Item(
+                    repo="app",
+                    number=number,
+                    author="op",
+                    state="open",
+                    labels=list(labels),
+                    priority=priority,
+                    tracker_updated_at=NOW - age_s,
+                    extra=dict(extra),
+                ),
+                operators=["op"],
+                now=NOW,
+            )
+    finally:
+        handle.close()
+
+
+def held_env(directory, **overrides):
+    fields = {
+        "held_label": "hold",
+        "held_max_age_s": MAX_AGE_S,
+        "board_open_store": lambda: open_temp_store(directory),
+    }
+    fields.update(overrides)
+    return env(**fields)
+
+
+def held_row(checks):
+    return next(check for check in checks if check.name == "held-tickets")
+
+
+class HeldTickets(unittest.TestCase):
+    def test_no_reading_means_no_row(self):
+        self.assertNotIn("held-tickets", names(doctor.run_checks(env())))
+
+    def test_held_high_priority_and_long_held_tickets_warn(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-held-") as directory:
+            store_with(
+                directory,
+                (7, ["hold", "priority:high"], "high", 100),
+                (8, ["hold"], "low", 21 * 86400),
+            )
+            checks = doctor.run_checks(held_env(directory), now=NOW)
+        row = held_row(checks)
+        self.assertEqual(row.status, "warn")
+        self.assertIn("app#7", row.detail)
+        self.assertIn("app#8", row.detail)
+        self.assertEqual(doctor.exit_code(checks), 0)
+
+    def test_quiet_store_reads_ok(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-held-") as directory:
+            store_with(
+                directory,
+                (7, ["hold"], "low", 100),
+                (8, [], "high", 100),
+            )
+            checks = doctor.run_checks(held_env(directory), now=NOW)
+        row = held_row(checks)
+        self.assertEqual(row.status, "ok")
+        self.assertEqual(doctor.exit_code(checks), 0)
+
+    def test_board_rank_only_high_priority_warns(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-held-") as directory:
+            store_with(directory, (9, ["hold"], "", 100, {"priority": "high"}))
+            checks = doctor.run_checks(held_env(directory), now=NOW)
+        row = held_row(checks)
+        self.assertEqual(row.status, "warn")
+        self.assertIn("app#9", row.detail)
+        self.assertEqual(doctor.exit_code(checks), 0)
+
+    def test_truncation_tail_counts_the_rest(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-held-") as directory:
+            store_with(
+                directory,
+                *[(number, ["hold", "priority:high"], "high", 100) for number in range(7, 13)],
+            )
+            checks = doctor.run_checks(held_env(directory), now=NOW)
+        row = held_row(checks)
+        self.assertEqual(row.status, "warn")
+        self.assertIn("6 held tickets need attention", row.detail)
+        self.assertIn("and 1 more", row.detail)
+        self.assertEqual(doctor.exit_code(checks), 0)
+
+    def test_unreadable_store_fails(self):
+        def broken():
+            raise OSError("no store")
+
+        checks = doctor.run_checks(held_env("unused", board_open_store=broken), now=NOW)
+        row = held_row(checks)
+        self.assertEqual(row.status, "fail")
+        self.assertEqual(doctor.exit_code(checks), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
