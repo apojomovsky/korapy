@@ -68,12 +68,49 @@ class PureCheck(unittest.TestCase):
         self.assertEqual(row.status, "warn")
         self.assertIn(".gitattributes", row.fix)
 
+    def test_an_unreadable_attributes_file_names_the_restore(self):
+        row = mergesetup.check_row(full_setup(attributes_text=None))
+        self.assertEqual(row.status, "warn")
+        self.assertIn("version control", row.fix)
+
     def test_comments_and_blanks_do_not_count_as_routes(self):
         text = "# a comment\n\n" + "\n".join(mergesetup.ATTRIBUTE_LINES) + "\n"
         self.assertEqual(mergesetup.missing_routes(text), ())
 
     def test_problems_are_empty_when_everything_is_active(self):
         self.assertEqual(mergesetup.problems(full_setup()), ())
+
+
+class MisorderedRoutes(unittest.TestCase):
+    def swapped_text(self):
+        lines = list(mergesetup.ATTRIBUTE_LINES)
+        md = lines.index("*.md merge=mergiraf")
+        union = lines.index("docs/README.md merge=union")
+        lines[md], lines[union] = lines[union], lines[md]
+        return "\n".join(lines) + "\n"
+
+    def test_ordered_lines_report_no_misorder(self):
+        text = "\n".join(mergesetup.ATTRIBUTE_LINES) + "\n"
+        self.assertEqual(mergesetup.misordered_routes(text), ())
+
+    def test_a_union_line_above_the_md_routing_reports_both_lines(self):
+        self.assertEqual(
+            mergesetup.misordered_routes(self.swapped_text()),
+            ("*.md merge=mergiraf", "docs/README.md merge=union"),
+        )
+
+    def test_missing_lines_are_not_misordered(self):
+        self.assertEqual(mergesetup.misordered_routes(None), ())
+        self.assertEqual(mergesetup.misordered_routes("*.py merge=mergiraf\n"), ())
+
+    def test_a_swapped_union_line_warns_about_order_not_absence(self):
+        text = self.swapped_text()
+        self.assertEqual(mergesetup.missing_routes(text), ())
+        row = mergesetup.check_row(full_setup(attributes_text=text))
+        self.assertEqual(row.status, "warn")
+        self.assertIn("out of order", row.detail)
+        self.assertIn(".gitattributes", row.fix)
+        self.assertIn("make setup-hooks", row.fix)
 
 
 class Load(unittest.TestCase):
@@ -89,8 +126,8 @@ class Load(unittest.TestCase):
         def git(args, cwd):
             if args == ["rev-parse", "--show-toplevel"]:
                 return proc(self.tmp.name + "\n")
-            if args[:2] == ["config", "--get"]:
-                return proc((values.get(args[2], "") + "\n") if args[2] in values else "")
+            if args[:3] == ["config", "--local", "--get"]:
+                return proc((values.get(args[3], "") + "\n") if args[3] in values else "")
             raise AssertionError(f"unexpected git call: {args}")
 
         return git
@@ -338,17 +375,35 @@ class MakefilePointsAtTheModule(unittest.TestCase):
         self.assertIn("python -m korapy.mergesetup", makefile)
 
 
-class CIPinsMergirafInstall(unittest.TestCase):
-    def test_ci_installs_mergiraf_through_the_documented_command(self):
-        import tomllib
+def load_dep_entries():
+    import tomllib
 
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(root, "src", "korapy", "system_deps.toml"), "rb") as handle:
+        return tomllib.load(handle)["dep"]
+
+
+class DepNameAgreement(unittest.TestCase):
+    def test_the_toml_still_names_the_mergiraf_entry(self):
+        names = [entry["name"] for entry in load_dep_entries()]
+        self.assertIn(mergesetup.MERGIRAF_DEP_NAME, names)
+
+
+class CIPinsMergirafInstall(unittest.TestCase):
+    def mergiraf_install(self):
+        entries = load_dep_entries()
+        return next(
+            entry["install"] for entry in entries if entry["name"] == mergesetup.MERGIRAF_DEP_NAME
+        )
+
+    def test_ci_installs_mergiraf_through_the_documented_command(self):
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        with open(os.path.join(root, "src", "korapy", "system_deps.toml"), "rb") as handle:
-            entries = tomllib.load(handle)["dep"]
-        install = next(entry["install"] for entry in entries if entry["name"] == "mergiraf")
         with open(os.path.join(root, ".github", "workflows", "ci.yml"), encoding="utf-8") as handle:
             workflow = handle.read()
-        self.assertIn(install, workflow)
+        self.assertIn(self.mergiraf_install(), workflow)
+
+    def test_the_install_pins_a_mergiraf_version(self):
+        self.assertRegex(self.mergiraf_install(), r"--version \d+\.\d+")
 
 
 if __name__ == "__main__":

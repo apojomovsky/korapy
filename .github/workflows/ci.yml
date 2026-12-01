@@ -14,6 +14,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
       # The driver test in tests/test_mergesetup.py skips without the
-      # program; install it so the positive half runs in CI.
-      - run: cargo install mergiraf
+      # program; install it so the positive half runs in CI. The
+      # command mirrors the system_deps.toml entry, pin included, and
+      # tests/test_mergesetup.py asserts the two agree.
+      - run: cargo install mergiraf --version 0.20.0
       - run: make check

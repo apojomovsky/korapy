@@ -91,7 +91,7 @@ name = "mergiraf"
 why = "syntax-aware merges through the merge=mergiraf routing (optional: git falls back to its line merge without it)"
 probe = ["mergiraf", "--version"]
 paths = ["~/.local/bin/mergiraf", "~/.cargo/bin/mergiraf"]
-install = "cargo install mergiraf"
+install = "cargo install mergiraf --version 0.20.0"
 optional = true
 
 [[dep]]

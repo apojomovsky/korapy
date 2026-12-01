@@ -103,6 +103,36 @@ def missing_routes(attributes_text: str | None) -> tuple[str, ...]:
     return tuple(line for line in ATTRIBUTE_LINES if line not in present)
 
 
+def misordered_routes(attributes_text: str | None) -> tuple[str, ...]:
+    """The expected routing lines sitting out of their file order.
+
+    Pure: later patterns win, so the expected lines must keep their
+    `ATTRIBUTE_LINES` relative order; the append-only index in
+    particular must stay after the `*.md` routing. The result is every
+    expected line outside the longest in-order run, in attribute order;
+    None and missing lines read as () here, `missing_routes` reports
+    those. Nine lines at most, so the quadratic scan is trivial.
+    """
+    if attributes_text is None:
+        return ()
+    lines = [
+        line.strip()
+        for line in attributes_text.splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    rank = {line: index for index, line in enumerate(ATTRIBUTE_LINES)}
+    ordered = [line for line in lines if line in rank]
+    runs: dict[str, list[str]] = {}
+    for line in ordered:
+        run = [line]
+        for prev, prev_run in runs.items():
+            if rank[prev] < rank[line] and len(prev_run) + 1 > len(run):
+                run = [*prev_run, line]
+        runs[line] = run
+    longest = max(runs.values(), key=len) if runs else []
+    return tuple(line for line in ATTRIBUTE_LINES if line in ordered and line not in longest)
+
+
 def problems(setup: MergeSetup) -> tuple[str, ...]:
     """Every gap between the readings and the expected setup, in order.
 
@@ -139,6 +169,12 @@ def problems(setup: MergeSetup) -> tuple[str, ...]:
             found.append("the .gitattributes routing is unreadable in this clone")
         else:
             found.append(f".gitattributes is missing {len(missing)} routing line(s)")
+    misordered = misordered_routes(setup.attributes_text)
+    if misordered:
+        found.append(
+            f".gitattributes has {len(misordered)} routing line(s) out of order"
+            " (later patterns win)"
+        )
     return tuple(found)
 
 
@@ -158,10 +194,13 @@ def check_row(setup: MergeSetup) -> MergeRow:
             "",
         )
     missing = missing_routes(setup.attributes_text)
-    if setup.attributes_text is not None and missing:
+    misordered = misordered_routes(setup.attributes_text)
+    if setup.attributes_text is None:
+        fix = "restore .gitattributes from version control, then run `make setup-hooks`"
+    elif missing or misordered:
         fix = (
-            "restore the missing .gitattributes routing lines from version control,"
-            " then run `make setup-hooks`"
+            "restore the .gitattributes routing lines from version control"
+            " (a line is missing or out of order), then run `make setup-hooks`"
         )
     else:
         fix = "run `make setup-hooks`, then run `korapy doctor` again"
@@ -171,9 +210,13 @@ def check_row(setup: MergeSetup) -> MergeRow:
 def _read_config(
     git: Callable[[Sequence[str], str], object | None], key: str, cwd: str
 ) -> str | None:
-    """One `git config --get` value, None when unset or unreadable."""
+    """One clone-local `git config --get` value, None when unset or unreadable.
+
+    The setup writes clone-local keys, so the reading scopes to `--local`:
+    a global registration must not report ok for this clone.
+    """
     try:
-        proc = git(["config", "--get", key], cwd)
+        proc = git(["config", "--local", "--get", key], cwd)
     except Exception:
         return None
     if proc is None or getattr(proc, "returncode", 1) != 0:
@@ -209,7 +252,7 @@ def load(
 ) -> MergeSetup | None:
     """The clone's merge readings for `cwd`, or None outside a git clone.
 
-    Read-only: five `git config --get` reads plus one
+    Read-only: five clone-local `git config --get` reads plus one
     `.gitattributes` file read. A git that cannot run, or a directory
     that is not a clone, reads as None (the doctor then carries no
     row); a directory that rev-parse rejects but that still holds a
