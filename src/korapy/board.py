@@ -1166,17 +1166,22 @@ class Store:
         that cannot be tightened is removed again, so no world-readable
         residue stays beside the store. A copy the database cannot
         finish is removed again too, so a partial file never poses as
-        the day's backup. Raises ``StoreError`` when the snapshot
-        cannot be written or protected.
+        the day's backup, unless the target was already there: a lost
+        backup-name race against a concurrent opener leaves the
+        winner's backup intact, since ``VACUUM INTO`` never overwrites
+        an existing file and only our own partial may go. Raises
+        ``StoreError`` when the snapshot cannot be written or protected.
         """
         literal = "'" + str(path).replace("'", "''") + "'"
+        existed = os.path.exists(path)
         try:
             self._conn.execute(f"VACUUM INTO {literal}")
         except sqlite3.Error as err:
-            try:
-                os.remove(path)
-            except OSError:
-                pass
+            if not existed and "already exists" not in str(err).lower():
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
             raise StoreError(f"cannot back up the board store into {path}: {err}") from err
         try:
             os.chmod(path, 0o600)
