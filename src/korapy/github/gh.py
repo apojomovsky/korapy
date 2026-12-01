@@ -1092,6 +1092,7 @@ def graphql_with_reset_wait(
     now=None,
     sleep=None,
     stop=None,
+    caller="drive",
     **variables,
 ) -> dict:
     """`graphql` under the reset-wait retry (docs/19, section 1).
@@ -1101,11 +1102,14 @@ def graphql_with_reset_wait(
     is the runner the forge merge gate and the board adapters are wired
     with, so an in-process caller waits the way a script would.
     `budget_s` defaults to the bound resolved once per process;
-    tests inject a fake clock, sleep, and stop. Like
-    `paced_run_with_reset_wait`, the guessed cooldown never lands
-    while a retry manages the call: the reported reset is the
-    authority, while the bucket still charges and still learns
-    reported counts.
+    `caller` names the call-log tag (default `"drive"`), shared by
+    every retried line including the reset read; tests inject a fake
+    clock, sleep, and stop. Like `paced_run_with_reset_wait`, the
+    guessed cooldown never lands while a retry manages the call: the
+    reported reset is the authority, while the bucket still charges
+    and still learns reported counts. The name is reserved for the
+    tag and is never sent as a variable, the way `graphql` reserves
+    `run`, `pacer`, `caller` and `priority`.
     """
     from korapy.github.retry import run_with_reset_wait
 
@@ -1115,8 +1119,8 @@ def graphql_with_reset_wait(
 
     def attempt(call_args):
         if list(call_args) == ["api", "rate_limit"]:
-            return paced_run(list(call_args), run=raw, pacer=inner_pacer)
-        return graphql(query, run=raw, pacer=inner_pacer, **variables)
+            return paced_run(list(call_args), run=raw, pacer=inner_pacer, caller=caller)
+        return graphql(query, run=raw, pacer=inner_pacer, caller=caller, **variables)
 
     # The reset read answers `str` for the helper; the GraphQL attempt
     # answers the `data` dict, which is what the caller gets back.
