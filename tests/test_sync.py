@@ -98,6 +98,37 @@ class SyncRepoTest(StoreCase):
         self.assertEqual((after.title, after.confidence), (before.title, before.confidence))
         self.assertIsNone(self.store.item(REPO, 2, now=T0)[0])
 
+    def test_fork_lookup_failure_keeps_cursor_and_stores_nothing(self):
+        from tests.test_tracker import FakeRun, item_payload
+
+        from korapy.github import tracker as ghtracker
+
+        gh = FakeRun()
+        cursor = tracker.format_cursor(T0 - 100)
+        gh.add(
+            f"repos/{REPO}/issues?state=all&sort=updated&direction=asc&per_page=100&since={cursor}",
+            [
+                item_payload(
+                    9,
+                    pull_request={},
+                    updated_at=tracker.format_cursor(T0),
+                )
+            ],
+        )
+        gh.fail(f"repos/{REPO}/pulls/9")
+        result = sync.sync_repo(
+            self.store,
+            ghtracker.GithubTracker(gh),
+            REPO,
+            operators=["alice"],
+            now=T0,
+            cursor=cursor,
+        )
+        self.assertEqual(result.items_seen, 0)
+        self.assertEqual(result.cursor, cursor)
+        self.assertEqual(len(result.errors), 1)
+        self.assertIsNone(self.store.item(REPO, 9, now=T0)[0])
+
     def test_rejected_feed_is_refused_not_an_error(self):
         class RejectingTracker(FakeTracker):
             def changes(self, repo, cursor):
