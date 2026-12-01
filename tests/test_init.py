@@ -2,6 +2,7 @@
 
 import inspect
 import io
+import json
 import os
 import shutil
 import stat
@@ -292,6 +293,7 @@ TAIL = """# Defaults: uncomment to override.
 # board.add_per_pass = 20  # missing board issues added per repo per pass (default: 20; 0 or less adopts nothing)
 # board.drift_max_age_s = 600  # seconds a card may stay out of step with its issue before the doctor fails the repo
 # board.hold_label = "hold"  # label that holds a ticket for a human
+# board.hold_max_age_s = 1209600  # seconds a held ticket may sit unchanged before the attention rows name it
 # board.item_max_age_s = 300  # seconds before a freshness-gated read re-reads a board row live
 # board.poll_pages = 5  # board poll page cap per pass (default: small)
 # board.schema_max_age_s = 3600  # seconds before the board step refreshes the cached board schema
@@ -313,7 +315,7 @@ TAIL = """# Defaults: uncomment to override.
 # drive.area_hold_until_merged = true  # area lock holds through the merge window: an open linked pull on another ticket keeps overlapping areas locked
 # drive.area_prefix = ""  # label prefix naming ticket areas for the area lock (empty means off; for example "area:")
 # drive.fix_round_threshold = "normal"  # lowest review finding severity that still opens a fix round (high, normal or low): an approving review below it is merge-ready
-# drive.max_starts_per_day = 50  # real starts one dispatch pass may launch per calendar day (plans never count)
+# drive.max_starts_per_day = 50  # fresh starts one dispatch pass may launch per calendar day (0 means no cap; only start and research launches count, never a resume, fix, review or restart; plans never count; the quota gate and the host budget are the real brakes)
 # drive.period = "5min"  # systemd timespan the installed timer waits after one pass ends before it starts the next
 # drive.pulls_max_calls = 20  # max GitHub calls one pass spends listing open pulls plus recently updated closed pulls (tickets past the cap fail closed)
 # drive.rest_max_calls = 300  # max REST calls one pass spends through its trackers (loop reads and writes; agent and forge-action calls draw the reserved share instead; the rest carries to the next pass)
@@ -378,6 +380,9 @@ TAIL = """# Defaults: uncomment to override.
 # serve.port = 8420  # port to bind (default 8420, a fixed unprivileged port with no common clash; 0 picks a free port for a second or throwaway instance)
 # serve.snapshot_ttl_s = 2  # seconds one built snapshot is shared between requests
 # serve.tail_max = 200  # maximum activity lines one tail read returns
+#
+# [sync]
+# sync.audit_per_pass = 5  # rolling audit rows re-read per repo per pass (default: 5; 0 or less disables the rolling audit)
 #
 # [tracker]
 # tracker.operators = []  # tracker logins treated as operators (default: the repository owner only)
@@ -485,6 +490,7 @@ commits.conventional = false
 # board.add_per_pass = 20  # missing board issues added per repo per pass (default: 20; 0 or less adopts nothing)
 # board.drift_max_age_s = 600  # seconds a card may stay out of step with its issue before the doctor fails the repo
 # board.hold_label = "hold"  # label that holds a ticket for a human
+# board.hold_max_age_s = 1209600  # seconds a held ticket may sit unchanged before the attention rows name it
 # board.item_max_age_s = 300  # seconds before a freshness-gated read re-reads a board row live
 # board.poll_pages = 5  # board poll page cap per pass (default: small)
 # board.schema_max_age_s = 3600  # seconds before the board step refreshes the cached board schema
@@ -506,7 +512,7 @@ commits.conventional = false
 # drive.area_hold_until_merged = true  # area lock holds through the merge window: an open linked pull on another ticket keeps overlapping areas locked
 # drive.area_prefix = ""  # label prefix naming ticket areas for the area lock (empty means off; for example "area:")
 # drive.fix_round_threshold = "normal"  # lowest review finding severity that still opens a fix round (high, normal or low): an approving review below it is merge-ready
-# drive.max_starts_per_day = 50  # real starts one dispatch pass may launch per calendar day (plans never count)
+# drive.max_starts_per_day = 50  # fresh starts one dispatch pass may launch per calendar day (0 means no cap; only start and research launches count, never a resume, fix, review or restart; plans never count; the quota gate and the host budget are the real brakes)
 # drive.period = "5min"  # systemd timespan the installed timer waits after one pass ends before it starts the next
 # drive.pulls_max_calls = 20  # max GitHub calls one pass spends listing open pulls plus recently updated closed pulls (tickets past the cap fail closed)
 # drive.rest_max_calls = 300  # max REST calls one pass spends through its trackers (loop reads and writes; agent and forge-action calls draw the reserved share instead; the rest carries to the next pass)
@@ -570,6 +576,9 @@ commits.conventional = false
 # serve.port = 8420  # port to bind (default 8420, a fixed unprivileged port with no common clash; 0 picks a free port for a second or throwaway instance)
 # serve.snapshot_ttl_s = 2  # seconds one built snapshot is shared between requests
 # serve.tail_max = 200  # maximum activity lines one tail read returns
+#
+# [sync]
+# sync.audit_per_pass = 5  # rolling audit rows re-read per repo per pass (default: 5; 0 or less disables the rolling audit)
 #
 # [tracker]
 # tracker.operators = []  # tracker logins treated as operators (default: the repository owner only)
@@ -909,7 +918,7 @@ class FlagsCase(Fixture):
                     self.assertIn(f"{leaf} = ", rendered)
                 else:
                     setting = settings.REGISTRY[key]
-                    self.assertIn(f"# {key} = {init._toml(setting.default)}", rendered)
+                    self.assertIn(f"# {key} = {json.dumps(setting.default)}", rendered)
 
 
 class ErrorsCase(Fixture):

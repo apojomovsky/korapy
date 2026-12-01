@@ -654,3 +654,75 @@ class SnapshotWiringTest(unittest.TestCase):
         self.assertEqual(
             [(snapshot[(other, 9)].kind, snapshot[(other, 9)].from_fork)], [("pr", True)]
         )
+
+
+class PerItemPacingTest(unittest.TestCase):
+    """Per-item REST reads pace, spend the pass budget, and log.
+
+    The poll's GraphQL pages already pace through the shared bucket
+    and log one redacted line each. The per-item issue reads the poll
+    spends on changed and first-seen cards must do the same, and must
+    spend the pass's REST budget like every other loop read, so a
+    large board cannot blow past the per-pass cap silently. Fakes
+    only: canned GraphQL pages and REST payloads at the injected
+    ``run`` seam, plus the suite's hermetic state dir for the call
+    log; no network, no subprocess.
+    """
+
+    def poll_changed(self, run, numbers, changed, pacer):
+        """One poll where only the ``changed`` cards read live."""
+        run.script("BoardSchemaByNumber", [schema_payload(*full_schema_fields())])
+        run.script(
+            "BoardItems",
+            [
+                items_payload(
+                    [node(n, issue_time=NEW_T) if n in changed else node(n) for n in numbers],
+                    end=None,
+                    more=False,
+                )
+            ],
+        )
+        stored = {(REPO, number): stored_row(number) for number in numbers}
+        reader = boardreader.BoardReader(config(), run, pacer=pacer)
+        return reader.poll(reader.schema(), max_pages=10, stored=stored)
+
+    def test_per_item_rest_read_acquires_the_shared_bucket(self):
+        from korapy.github import gh
+
+        run = BoardFakeRun()
+        rest_issue(run, 2, title="New title", updated_at=NEW_T)
+        pacer = FakePacer()
+        found, _ = self.poll_changed(run, (1, 2), (2,), pacer)
+        self.assertEqual([item.number for item in found], [1, 2])
+        self.assertEqual(single_issue_numbers(run), ["2"])
+        self.assertIn(gh.REST_READ_COST, pacer.acquired)
+
+    def test_per_item_rest_read_appends_a_call_log_line(self):
+        from korapy.github import ghshim
+
+        try:
+            with open(ghshim.log_path(), encoding="utf-8") as handle:
+                before = sum(1 for line in handle if line.strip())
+        except FileNotFoundError:
+            before = 0
+        run = BoardFakeRun()
+        rest_issue(run, 2, title="New title", updated_at=NEW_T)
+        stored = {(REPO, number): stored_row(number) for number in (1, 2)}
+        found, _ = poll_with(run, [node(1), node(2, issue_time=NEW_T)], stored)
+        self.assertEqual([item.number for item in found], [1, 2])
+        self.assertEqual(single_issue_numbers(run), ["2"])
+        with open(ghshim.log_path(), encoding="utf-8") as handle:
+            records = [
+                json.loads(line) for line in handle.read().splitlines()[before:] if line.strip()
+            ]
+        matches = [
+            rec
+            for rec in records
+            if rec.get("shape") == "api <arg>" and rec.get("caller") == "drive"
+        ]
+        self.assertEqual(len(matches), 1)
+        self.assertEqual(matches[0]["exit"], 0)
+        self.assertFalse(matches[0]["throttled"])
+        line = json.dumps(matches[0])
+        self.assertNotIn(REPO, line)
+        self.assertNotIn("issues/2", line)

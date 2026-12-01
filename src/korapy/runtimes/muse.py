@@ -189,7 +189,7 @@ def env(session_dir):
 
 def write_config(session_dir, config):
     """Write `muse.json` into the session dir, atomically: the run's audit record."""
-    os.makedirs(session_dir, exist_ok=True)
+    paths.ensure_dir(session_dir)
     text = json.dumps(config, indent=1) + "\n"
     paths.atomic_write_text(os.path.join(session_dir, CONFIG_NAME), text)
 
@@ -247,7 +247,7 @@ def sessions_root():
 
 def record_session_id(session_dir, session_id):
     """Record `session_id` as this session's muse id, atomically. Raises OSError."""
-    os.makedirs(session_dir, exist_ok=True)
+    paths.ensure_dir(session_dir)
     paths.atomic_write_text(os.path.join(session_dir, SESSION_ID_FILE), session_id + "\n")
 
 
@@ -295,7 +295,7 @@ def activity_file(session_dir):
 
 def write_message(session_dir, message):
     """Write `message` as `message.md`: the resume run reads it back. Raises OSError."""
-    os.makedirs(session_dir, exist_ok=True)
+    paths.ensure_dir(session_dir)
     paths.atomic_write_text(os.path.join(session_dir, MESSAGE_NAME), message)
 
 
@@ -340,6 +340,7 @@ def classify(returncode, stderr_text, stream_text):
 
 class Muse:
     name = NAME
+    process_names: tuple[str, ...] = ("claude", "muse")
     argv = staticmethod(argv)
     env = staticmethod(env)
     write_config = staticmethod(write_config)

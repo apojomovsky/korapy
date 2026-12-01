@@ -3,7 +3,13 @@
 Runs the incremental feed for the ops root's repositories (each
 ``[[repo]]`` entry; ``tracker.repo`` when set, else the clone's
 origin), with ``--resync`` for a full rebuild and ``--audit N`` for
-the rolling re-read of the N rows verified least recently. Exit codes:
+the rolling re-read of the N rows verified least recently. After a
+clean feed step each pass also runs a bounded rolling audit of the
+least-recently-verified rows (up to `sync.audit_per_pass` per repo),
+so an item the feed skipped still heals; a failing audit re-read is
+reported but never fails the pass, like a failed board add, and audit
+re-reads never count as synced, so a pass that only re-read healthy
+rows still exits 1. Exit codes:
 0 synced, 1 nothing changed, 2 a rename or a drive pass holds the
 drive lock, 3 tracker unreachable, 4 usage or configuration error.
 A read the tracker answers with a validation
@@ -107,6 +113,33 @@ def operator_disagreement(claims) -> str | None:
                 )
         else:
             seen[tracker_repo] = (project_name, ops)
+    return None
+
+
+def hold_label_disagreement(claims) -> str | None:
+    """The first hold-label disagreement across projects, or None. Pure.
+
+    `claims` is `[(project name, tracker repo, hold label)]` in load
+    order: two entries naming one tracker repo with different hold
+    labels disagree, and the problem names both projects, the repo and
+    both values, so the second registration never silently drives held
+    tickets under the wrong label. None when every shared repo agrees.
+    The one judge for shared-tracker hold labels: the dispatch pass
+    and the doctor report both read through here.
+    """
+    seen: dict = {}
+    for project_name, tracker_repo, label in claims:
+        if tracker_repo in seen:
+            first_name, first_label = seen[tracker_repo]
+            if first_label != label:
+                return (
+                    f"tracker repo {tracker_repo!r} uses different board.hold_label values "
+                    f"in projects {first_name!r} ({first_label!r}) "
+                    f"and {project_name!r} ({label!r}): "
+                    "make board.hold_label agree"
+                )
+        else:
+            seen[tracker_repo] = (project_name, label)
     return None
 
 
@@ -244,7 +277,7 @@ def _has_board_reader(tracker) -> bool:
     return trackers.is_board_tracker(tracker)
 
 
-def _board_step(store, tracker, tracker_repo, *, operators, now):
+def _board_step(store, tracker, tracker_repo, *, operators, now, root=None):
     """The board poll for one board repo, merged into the pass report.
 
     Only the board's own failures are caught here (a live check the
@@ -255,15 +288,20 @@ def _board_step(store, tracker, tracker_repo, *, operators, now):
     through the same reader; failed adds ride along as adopt lines
     without failing the sync. The same step also syncs the Status
     column every pass, at most `board.status_per_pass` writes per repo.
-    Anything else (a programming error, any other store failure)
-    propagates.
+    `root` adds the ops root's project file to the schema-age setting,
+    so a project-file override is honored on the sync path. A broken
+    schema-age setting propagates as `settings.SettingsError`, and the
+    caller fails the pass as a configuration error. Anything else (a
+    programming error, any other store failure) propagates.
     """
     try:
-        schema = tracker.board_schema()
+        schema = sync.cached_board_schema(store, tracker, tracker_repo, now=now, root=root)
     except iface.TrackerRejected as err:
         old = store.get_cursor(tracker_repo, sync.BOARD_CURSOR_NAME)
         return sync.SyncResult(0, old, (), refused=(f"{tracker_repo}: {err}",))
-    except (iface.TrackerError, settings.SettingsError) as err:
+    except settings.SettingsError:
+        raise
+    except iface.TrackerError as err:
         old = store.get_cursor(tracker_repo, sync.BOARD_CURSOR_NAME)
         return sync.SyncResult(0, old, (f"{tracker_repo}: {err}",))
     return sync.sync_board_repo(
@@ -383,6 +421,11 @@ def _sync_body(
     results: dict = {}
     mirror_ops: dict = {}
     repo_trackers: dict = {}
+    try:
+        audit_limit = sync.rolling_audit_limit(root)
+    except settings.SettingsError as problem:
+        _err(str(problem), err)
+        return USAGE
     for name in names or wanted:
         tracker_repo, operators = entries[name]
         if tracker_factory is not None:
@@ -402,6 +445,8 @@ def _sync_body(
             )
             return USAGE
         try:
+            rolling_seen = 0
+            rolling_audit_errors: list = []
             if resync:
                 result = sync.resync_repo(
                     store, repo_tracker, tracker_repo, operators=operators, now=now
@@ -424,12 +469,33 @@ def _sync_body(
                     now=now,
                     cursor=store.get_cursor(tracker_repo, sync.CURSOR_NAME),
                 )
+                if not result.errors and not result.refused and not result.store_errors:
+                    rolling = sync.audit_repo(
+                        store,
+                        repo_tracker,
+                        tracker_repo,
+                        operators=operators,
+                        now=now,
+                        limit=audit_limit,
+                    )
+                    rolling_seen = rolling.items_seen
+                    rolling_audit_errors = (
+                        list(rolling.errors) + list(rolling.refused) + list(rolling.store_errors)
+                    )
             board_result = None
             if variants[name] == "board":
                 board_result = _board_step(
-                    store, repo_tracker, tracker_repo, operators=operators, now=now
+                    store,
+                    repo_tracker,
+                    tracker_repo,
+                    operators=operators,
+                    now=now,
+                    root=root,
                 )
         except board.StoreError as problem:
+            _err(str(problem), err)
+            return USAGE
+        except settings.SettingsError as problem:
             _err(str(problem), err)
             return USAGE
         board_seen = board_result.items_seen if board_result is not None else 0
@@ -441,6 +507,7 @@ def _sync_body(
         results[name] = {
             "tracker": tracker_repo,
             "seen": result.items_seen + board_seen,
+            "audit_seen": rolling_seen,
             "cursor": result.cursor,
             "errors": list(result.errors) + board_errors,
             "refused": list(result.refused) + board_refused,
@@ -448,6 +515,7 @@ def _sync_body(
             "conflicts": list(result.conflicts),
             "adopt_errors": list(board_adopt_errors),
             "status_errors": list(board_status_errors),
+            "audit_errors": rolling_audit_errors,
         }
         if board_result is not None:
             results[name]["board_seen"] = board_seen
@@ -468,6 +536,8 @@ def _sync_body(
         for line in board_adopt_errors:
             _err(line, err)
         for line in board_status_errors:
+            _err(line, err)
+        for line in rolling_audit_errors:
             _err(line, err)
         for line in result.conflicts:
             _err(f"claim conflict: {line} (korapy wins)", err)
@@ -497,7 +567,11 @@ def _sync_body(
         for line in outcome.errors:
             _err(line, err)
     if as_json:
-        doc: dict = {"repos": results, "seen": seen}
+        doc: dict = {
+            "repos": results,
+            "seen": seen,
+            "audit_seen": sum(row["audit_seen"] for row in results.values()),
+        }
         if pushed is not None:
             doc["mirror"] = pushed
         out.write(json.dumps(doc, indent=2, sort_keys=True))

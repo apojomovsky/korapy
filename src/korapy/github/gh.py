@@ -482,8 +482,10 @@ class GraphqlPacer:
         return 0.0
 
     def _update(self, change) -> float:
+        from korapy import paths as paths_mod
+
         try:
-            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            paths_mod.ensure_dir(os.path.dirname(self.path))
             with open(self.path + ".lock", "a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 try:
@@ -1045,6 +1047,7 @@ def paced_run_with_reset_wait(
     now=None,
     sleep=None,
     stop=None,
+    caller="drive",
     priority: str = LOOP_PRIORITY,
 ) -> str:
     """`paced_run` under the reset-wait retry (docs/19, section 1).
@@ -1054,6 +1057,7 @@ def paced_run_with_reset_wait(
     is the runner the forge and tracker adapters are wired with in
     production, so an in-process caller waits the way a script would.
     `budget_s` defaults to the bound resolved once per process;
+    `caller` names the call-log tag (default `"drive"`);
     `priority` is the bucket class (loop reads stop at the reserve,
     agent and forge-action calls spend it). A loop-share stop is not
     a rate-limit answer, so the retry re-raises it at once instead of
@@ -1064,7 +1068,13 @@ def paced_run_with_reset_wait(
     active_pacer = _ResetWaitPacer(_pacer() if pacer is None else pacer)
     return run_with_reset_wait(
         lambda call_args: paced_run(
-            call_args, cost=cost, timeout=timeout, run=run, pacer=active_pacer, priority=priority
+            call_args,
+            cost=cost,
+            timeout=timeout,
+            run=run,
+            pacer=active_pacer,
+            caller=caller,
+            priority=priority,
         ),
         list(args),
         budget_s=_default_budget_s() if budget_s is None else budget_s,
@@ -1082,6 +1092,7 @@ def graphql_with_reset_wait(
     now=None,
     sleep=None,
     stop=None,
+    caller="drive",
     **variables,
 ) -> dict:
     """`graphql` under the reset-wait retry (docs/19, section 1).
@@ -1091,11 +1102,14 @@ def graphql_with_reset_wait(
     is the runner the forge merge gate and the board adapters are wired
     with, so an in-process caller waits the way a script would.
     `budget_s` defaults to the bound resolved once per process;
-    tests inject a fake clock, sleep, and stop. Like
-    `paced_run_with_reset_wait`, the guessed cooldown never lands
-    while a retry manages the call: the reported reset is the
-    authority, while the bucket still charges and still learns
-    reported counts.
+    `caller` names the call-log tag (default `"drive"`), shared by
+    every retried line including the reset read; tests inject a fake
+    clock, sleep, and stop. Like `paced_run_with_reset_wait`, the
+    guessed cooldown never lands while a retry manages the call: the
+    reported reset is the authority, while the bucket still charges
+    and still learns reported counts. The name is reserved for the
+    tag and is never sent as a variable, the way `graphql` reserves
+    `run`, `pacer`, `caller` and `priority`.
     """
     from korapy.github.retry import run_with_reset_wait
 
@@ -1105,8 +1119,8 @@ def graphql_with_reset_wait(
 
     def attempt(call_args):
         if list(call_args) == ["api", "rate_limit"]:
-            return paced_run(list(call_args), run=raw, pacer=inner_pacer)
-        return graphql(query, run=raw, pacer=inner_pacer, **variables)
+            return paced_run(list(call_args), run=raw, pacer=inner_pacer, caller=caller)
+        return graphql(query, run=raw, pacer=inner_pacer, caller=caller, **variables)
 
     # The reset read answers `str` for the helper; the GraphQL attempt
     # answers the `data` dict, which is what the caller gets back.
@@ -1135,24 +1149,6 @@ def pacer_cooldown_remaining() -> float:
         return _pacer().cooldown_remaining()
     except GhError:
         return 0.0
-
-
-def default_branch(owner: str, repo: str, gh_run=None, cache=None) -> str:
-    """Default branch of ``owner/repo`` from the REST repo object.
-
-    The REST field is ``default_branch`` (snake case). ``""`` when the
-    answer is empty; a failed read raises, and the caller picks the
-    fallback. ``cache`` is a per-pass dict keyed by ``owner/repo``:
-    a hit costs no call, and only non-empty answers are stored.
-    """
-    key = f"{owner}/{repo}"
-    if cache is not None and cache.get(key):
-        return cache[key]
-    out = (gh_run or run)(["api", f"repos/{key}", "--jq", ".default_branch"])
-    branch = (out or "").strip()
-    if branch and cache is not None:
-        cache[key] = branch
-    return branch
 
 
 def normalize_pr_body(body: str) -> str:
