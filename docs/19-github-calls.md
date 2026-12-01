@@ -124,9 +124,11 @@ agent calls as today and never waits until reset: it still naps
 through `acquire`, but its best-effort contract
 (a broken bucket must never break `gh`) is unchanged. Beside
 pacing, the shim refuses destructive verbs for agent roles by the
-session's role file (merges, closes, auth, credential and account-key
-changes, repository, ruleset, extension and label changes, direct api
-writes; reviewers narrow further to comment and review), matching the
+session's role file (merges, closes, moderation, auth and token display
+in every spelling, credential and account-key changes, repository,
+ruleset, extension, codespace, project and label changes, direct api
+writes; reviewers narrow further to comment and review, without checkout
+or clone), matching the
 dispatched command past any flags (`gh pr --repo o/r merge` reads as
 `pr merge`), exit 4 naming the korapy verb to use; korapy's own verbs
 stay exempt by parentage (a forged paced marker never exempts) and

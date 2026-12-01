@@ -141,14 +141,16 @@ _REPO_DENIED = frozenset({"delete", "archive", "rename", "transfer", "edit"})
 
 #: (`first`, `second`) shapes that mutate despite costing as reads, denied
 #: for reviewers on top of the shared list. The pacing heuristic costs them
-#: as reads (checking out, branching, copying label definitions), but none
-#: is commenting or reviewing. `auth` beyond `status` lives in the shared
-#: list instead, so every agent role keeps `status` only.
+#: as reads (checking out, branching, cloning, copying label
+#: definitions), but none is commenting or reviewing. `auth` beyond
+#: `status` lives in the shared list instead, so every agent role
+#: keeps `status` only.
 _REVIEWER_DENIED = frozenset(
     {
         ("pr", "checkout"),
         ("issue", "develop"),
         ("label", "clone"),
+        ("repo", "clone"),
     }
 )
 
@@ -728,16 +730,18 @@ def _agent_refusal(cmd, words, role):
 
     `cmd` holds the command words (`_command_words`): the group and
     subcommand `gh` dispatches, whatever flags precede them. `words` is
-    the raw argv, which the flag-content checks (`--show-token`,
-    `--approve`, `--dismiss`, label flags) read, since normalization
-    drops those tokens. Merges, closes, approving or dismissing reviews,
-    destructive repository, ruleset, extension, account-key, variable,
-    cache, run, release, fork, gist and workflow changes, issue, label
-    and secret changes, auth beyond `status` (plus `git-credential` past
-    `get`), alias writes, config set and clear, workflow runs,
-    protected-label edits (by long or `-l` flag) and direct api writes
-    are refused. Reads and the remaining writes pass; the reviewer
-    allowlist narrows further in `refusal_for`.
+    the raw argv, which the flag-content checks (token display in every
+    spelling, `--approve`, `--dismiss`, label flags) read, since
+    normalization drops those tokens. Merges, closes, approving or
+    dismissing reviews, destructive repository, ruleset, extension,
+    account-key, variable, cache, run, release, fork, gist, codespace
+    and workflow changes, mutative project changes, moderation (lock,
+    unlock, pin, unpin), issue, label and secret changes, auth beyond
+    `status` (plus `git-credential` past `get`), alias writes, config
+    set and clear, workflow runs, protected-label edits (by long or
+    `-l` flag) and direct api writes are refused. Reads and the
+    remaining writes pass; the reviewer allowlist narrows further in
+    `refusal_for`.
     """
     if len(cmd) >= 2:
         first, second = cmd[0], cmd[1]
@@ -747,7 +751,7 @@ def _agent_refusal(cmd, words, role):
         # in the shared gh config, so closing `get` would break pushes
         # without hiding the token. The uid boundary is the real fix.
         if first == "auth":
-            if "--show-token" in words:
+            if _shows_token(words):
                 return (
                     f"gh shim: refusing `gh auth {second}` for role {role}: no korapy "
                     "verb shows tokens; ask the operator instead of using gh directly"
@@ -766,6 +770,31 @@ def _agent_refusal(cmd, words, role):
                 f"gh shim: refusing `gh {first} {second}` for role {role}: no korapy "
                 "verb closes or reopens issues or pulls; ask the operator instead "
                 "of using gh directly"
+            )
+        if first in ("issue", "pr") and second in ("lock", "unlock", "pin", "unpin"):
+            return (
+                f"gh shim: refusing `gh {first} {second}` for role {role}: no korapy "
+                "verb locks, unlocks, pins or unpins issues or pulls; ask the "
+                "operator instead of using gh directly"
+            )
+        if first == "codespace":
+            return (
+                f"gh shim: refusing `gh codespace {second}` for role {role}: no korapy "
+                "verb manages codespaces; ask the operator instead of using gh directly"
+            )
+        if first == "project" and second in (
+            "create",
+            "delete",
+            "edit",
+            "close",
+            "item-add",
+            "item-edit",
+            "item-delete",
+            "item-archive",
+        ):
+            return (
+                f"gh shim: refusing `gh project {second}` for role {role}: no korapy "
+                "verb changes projects; ask the operator instead of using gh directly"
             )
         if first == "alias" and second in ("set", "delete", "import"):
             return (
@@ -926,6 +955,19 @@ def _has_approve(words):
     return any(word == "--approve" or word.startswith("--approve=") for word in words)
 
 
+def _shows_token(words):
+    """Whether argv asks `gh` to print the auth token.
+
+    `--show-token` in bare and `--show-token=` form, plus the `-t`
+    short form `gh auth status --help` lists. Read from the raw words
+    (normalization drops flags) and only consulted for `auth`, so an
+    unrelated `-t` elsewhere (`pr create -t title`) keeps working.
+    """
+    return any(
+        word == "--show-token" or word.startswith("--show-token=") or word == "-t" for word in words
+    )
+
+
 def _has_dismiss(words):
     """Whether argv dismisses a review (`--dismiss`, or `--dismiss=`)."""
     return any(word == "--dismiss" or word.startswith("--dismiss=") for word in words)
@@ -1011,7 +1053,7 @@ def _reviewer_allowed(cmd, words):
     here, so the residual is tracked, not claimed. Local-only commands
     and reads pass on cost; comment and review writes pass by shape.
     Shapes in `_REVIEWER_DENIED` mutate despite costing as reads
-    (checkout, branching, copying labels), so they are refused
+    (checkout, branching, cloning, copying labels), so they are refused
     explicitly; anything else costed as a write is refused too.
     """
     head = tuple(cmd[:2])
