@@ -344,6 +344,20 @@ class DrivePlanJsonTest(unittest.TestCase):
         self.assertIn("reason", row)
         self.assertIn("pulls_calls", doc)
 
+    def test_plan_json_names_a_foreign_held_worktree(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        code, out, _ = self.hermetic_plan(
+            store,
+            [("blue", [("app", 7, "start")])],
+            held_worktrees={("app", 7): "foreign-u"},
+        )
+        self.assertEqual(code, 0)
+        doc = json.loads(out)
+        (row,) = doc["candidates"]
+        self.assertEqual(row["verdict"], "skip")
+        self.assertIn("foreign-u", row["reason"])
+
 
 class ResolveTest(unittest.TestCase):
     def test_short_spelling_matches_every_tracker(self):
@@ -514,6 +528,7 @@ class SetupErrorTest(unittest.TestCase):
                 "agent_roles": {},
                 "agent_tickets": {},
                 "live_units": [],
+                "held_worktrees": {},
                 "repo_map": {},
                 "review_reader": None,
                 "driven": set(),
@@ -523,6 +538,49 @@ class SetupErrorTest(unittest.TestCase):
             with self.assertRaises(why.SetupError) as ctx:
                 why._production_plan_row(setup, ["owner/app"], 12)
         self.assertEqual(str(ctx.exception), "cannot read Status records: gone")
+
+    def test_production_plan_row_threads_held_worktrees(self):
+        seen = {}
+
+        def planned(*_args, **kwargs):
+            seen.update(kwargs)
+            return (
+                [
+                    drive.Candidate(
+                        project="blue",
+                        repo="owner/app",
+                        number=12,
+                        kind="start",
+                        verdict="skip",
+                        reason="owner/app#12: claimed by a foreign launcher",
+                    )
+                ],
+                [],
+                0,
+                False,
+                None,
+            )
+
+        setup = why.Setup(
+            store=None,
+            registered=[],
+            pairs=[],
+            inputs={
+                "agent_states": {},
+                "finished_for": {},
+                "agent_roles": {},
+                "agent_tickets": {},
+                "live_units": [],
+                "held_worktrees": {("owner/app", 12): "foreign-u"},
+                "repo_map": {},
+                "review_reader": None,
+                "driven": set(),
+            },
+        )
+        with mock.patch.object(drive, "plan_rows", planned):
+            found = why._production_plan_row(setup, ["owner/app"], 12)
+        self.assertEqual(seen.get("held_worktrees"), {("owner/app", 12): "foreign-u"})
+        self.assertIn("foreign launcher", found["reason"])
 
 
 class ProductionSessionTest(unittest.TestCase):
