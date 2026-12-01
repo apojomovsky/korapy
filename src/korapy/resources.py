@@ -973,62 +973,22 @@ def _first_float(text):
         return None
 
 
-def _meminfo_fields(text):
-    """Meminfo fields as token lists, empty when the text is not a string."""
-    if not isinstance(text, str):
-        return {}
-    fields = {}
-    for line in text.splitlines():
-        key, _, value = line.partition(":")
-        fields[key.strip()] = value.strip().split()
-    return fields
-
-
-def _mem_total_kb(fields):
-    """Positive `MemTotal` in kB from parsed fields, or None when unknown."""
-    try:
-        total = float(fields["MemTotal"][0])
-    except (KeyError, ValueError, IndexError):
-        return None
-    return total if total > 0 else None
-
-
 def mem_total_mb(text):
     """Host total memory in MB from meminfo text, or None when unknown.
 
     The one resolver for this fact for total-only readers: the heavy
     ledger host descriptor reads through here, and the paired meminfo
-    reader (`_meminfo_kb`) shares the same `_mem_total_kb` guard, so a
-    non-positive or unparsable `MemTotal` reads as unknown everywhere,
-    never as a negative or zero total.
+    reader (`pressure._meminfo_kb`) shares the same `_mem_total_kb`
+    guard, so a non-positive or unparsable `MemTotal` reads as unknown
+    everywhere, never as a negative or zero total.
     """
-    total = _mem_total_kb(_meminfo_fields(text))
+    total = pressure._mem_total_kb(pressure._meminfo_fields(text))
     return None if total is None else round(total / 1024, 1)
-
-
-def _meminfo_kb(text):
-    """`(total_kb, available_kb)` from meminfo text, or None when missing.
-
-    The one parser for the host memory facts: the percent and the
-    absolute megabytes both divide from this reading, so the pressure
-    line and the dashboard gauge can never disagree on garbage.
-    """
-    fields = _meminfo_fields(text)
-    total = _mem_total_kb(fields)
-    if total is None:
-        return None
-    try:
-        available = float(fields["MemAvailable"][0])
-    except (KeyError, ValueError, IndexError):
-        return None
-    if available < 0:
-        return None
-    return (total, available)
 
 
 def _meminfo_pct(text):
     """MemAvailable over MemTotal as a percent, or None when missing."""
-    absolute = _meminfo_kb(text)
+    absolute = pressure._meminfo_kb(text)
     if absolute is None:
         return None
     total, available = absolute
@@ -1041,7 +1001,7 @@ def _meminfo_mb(text):
     The one reader for the absolute host memory the dashboard memory
     gauge divides by; both it and the percent read one parser.
     """
-    absolute = _meminfo_kb(text)
+    absolute = pressure._meminfo_kb(text)
     if absolute is None:
         return None
     total, available = absolute

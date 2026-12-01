@@ -9,6 +9,7 @@ import unittest
 from unittest import mock
 
 from korapy import pressure as P
+from korapy import resources as R
 
 LOADAVG = "0.80 0.60 0.40 1/200 12345\n"
 
@@ -60,6 +61,53 @@ class Parse(unittest.TestCase):
     def test_a_meminfo_without_available_reads_as_unknown(self):
         found = P.read(LOADAVG, "MemTotal: 8000000 kB\n", 4)
         self.assertIsNone(found.mem_available_pct)
+
+
+class GarbageMemTotal(unittest.TestCase):
+    """The percent fact shares the resources parser: garbage MemTotal
+    reads as unknown everywhere, never as a negative percent."""
+
+    def test_negative_total_reads_unknown_and_never_saturates(self):
+        meminfo = "MemTotal: -8000000 kB\nMemAvailable: 4400000 kB\n"
+        found = P.read(LOADAVG, meminfo, 4)
+        self.assertIsNone(found.mem_available_pct)
+        saturated, _detail = P.saturated(found, max_load_per_cpu=2.0, min_mem_available_pct=10.0)
+        self.assertFalse(saturated)
+
+    def test_zero_total_reads_unknown(self):
+        found = P.read(LOADAVG, "MemTotal: 0 kB\nMemAvailable: 4400000 kB\n", 4)
+        self.assertIsNone(found.mem_available_pct)
+
+    def test_fractional_total_parses(self):
+        found = P.read(LOADAVG, "MemTotal: 8000000.5 kB\nMemAvailable: 4400000 kB\n", 4)
+        check_ratio(self, found.mem_available_pct, 55.0)
+
+    def test_duplicate_total_reads_the_last_line(self):
+        good = "MemTotal: 8000000 kB\n"
+        bad = "MemTotal: nope kB\n"
+        avail = "MemAvailable: 4400000 kB\n"
+        found = P.read(LOADAVG, bad + good + avail, 4)
+        check_ratio(self, found.mem_available_pct, 55.0)
+        found = P.read(LOADAVG, good + bad + avail, 4)
+        self.assertIsNone(found.mem_available_pct)
+
+    def test_percent_agrees_with_resources_on_valid_and_garbage_input(self):
+        meminfos = [
+            MEMINFO,
+            "MemTotal: 8000000 kB\n",
+            "also garbage\n",
+            "MemTotal: nope kB\nMemAvailable: 4400000 kB\n",
+            "MemTotal: -8000000 kB\nMemAvailable: 4400000 kB\n",
+            "MemTotal: 0 kB\nMemAvailable: 4400000 kB\n",
+            "MemTotal: 8000000.5 kB\nMemAvailable: 4400000 kB\n",
+            "MemTotal: 8000000 kB\nMemAvailable: -4 kB\n",
+            "MemTotal: nope kB\nMemTotal: 8000000 kB\nMemAvailable: 4400000 kB\n",
+        ]
+        for meminfo in meminfos:
+            with self.subTest(meminfo=meminfo):
+                mine = P.read(LOADAVG, meminfo, 4).mem_available_pct
+                theirs = R.parse_pressure(LOADAVG, meminfo, 4).mem_available_pct
+                self.assertEqual(mine, theirs)
 
 
 class Saturate(unittest.TestCase):

@@ -47,26 +47,58 @@ def _parse_loadavg(text: str | None, ncpu) -> float | None:
         return None
 
 
-def _parse_meminfo(text: str | None) -> float | None:
-    """``MemAvailable`` as a percent of ``MemTotal``, None when unknown."""
-    if text is None:
-        return None
-    values: dict[str, int] = {}
+def _meminfo_fields(text):
+    """Meminfo fields as token lists, empty when the text is not a string."""
+    if not isinstance(text, str):
+        return {}
+    fields = {}
     for line in text.splitlines():
-        key, _, rest = line.partition(":")
-        if key.strip() not in ("MemTotal", "MemAvailable"):
-            continue
-        try:
-            values[key.strip()] = int(rest.split()[0])
-        except (ValueError, IndexError):
-            return None
-    total = values.get("MemTotal")
-    available = values.get("MemAvailable")
-    if not total:
+        key, _, value = line.partition(":")
+        fields[key.strip()] = value.strip().split()
+    return fields
+
+
+def _mem_total_kb(fields):
+    """Positive `MemTotal` in kB from parsed fields, or None when unknown."""
+    try:
+        total = float(fields["MemTotal"][0])
+    except (KeyError, ValueError, IndexError):
         return None
-    if available is None or available < 0:
+    return total if total > 0 else None
+
+
+def _meminfo_kb(text):
+    """`(total_kb, available_kb)` from meminfo text, or None when missing.
+
+    The one parser for the host memory facts: the pressure percent here
+    and the resources absolutes both divide from this reading, so the
+    saturation line and the dashboard gauge can never disagree on garbage.
+    """
+    fields = _meminfo_fields(text)
+    total = _mem_total_kb(fields)
+    if total is None:
         return None
-    return available / total * 100
+    try:
+        available = float(fields["MemAvailable"][0])
+    except (KeyError, ValueError, IndexError):
+        return None
+    if available < 0:
+        return None
+    return (total, available)
+
+
+def _parse_meminfo(text: str | None) -> float | None:
+    """``MemAvailable`` as a percent of ``MemTotal``, None when unknown.
+
+    Reads through ``_meminfo_kb``, the one meminfo parser this module
+    shares with resources, rounded the same way, so a negative, zero or
+    unparsable ``MemTotal`` reads as unknown here exactly as it does there.
+    """
+    absolute = _meminfo_kb(text)
+    if absolute is None:
+        return None
+    total, available = absolute
+    return round(available / total * 100, 1)
 
 
 def read(loadavg: str | None, meminfo: str | None, ncpu) -> Reading:
