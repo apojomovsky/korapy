@@ -40,6 +40,8 @@ OK, UNREACHABLE, USAGE = 0, 3, 4
 #: records only.
 #: Version 6 adds the `github` request-budget section: the last
 #: recorded rate-limit reading per bucket plus the pacer cooldown.
+#: Version 7 adds the `needs_you` section: what needs the human across
+#: every registered project, plus the one-sentence verdict.
 #: Version 7 adds the `held_attention` rows to `attention`: the open
 #: held tickets carrying priority `high` and the tickets idle past
 #: `board.hold_max_age_s`, from the store's labels.
@@ -47,7 +49,16 @@ SCHEMA_VERSION = 7
 
 #: Sections whose `{"error"}` body marks the server degraded.
 #: The one owner of the section names; `serve` reads through this.
-ERROR_SECTIONS = ("agents", "quota", "capacity", "resources", "disk", "drive", "tickets")
+ERROR_SECTIONS = (
+    "agents",
+    "quota",
+    "capacity",
+    "resources",
+    "disk",
+    "drive",
+    "tickets",
+    "needs_you",
+)
 
 #: Panel sections that never degrade the server: they read their own
 #: `{"state"}` (`ready`, `unknown` or `error`) instead of the section
@@ -444,6 +455,7 @@ def build(
     github_view=None,
     github_pacing=0.0,
     holds_view=None,
+    needsyou_view=None,
 ):
     """The snapshot document from plain data (pure, except disk paths).
 
@@ -481,9 +493,12 @@ def build(
     seconds. `holds_view` is the collected holds inputs
     (`collect_holds_view`), or the exception collecting them raised;
     None reads the loop as unknown and the lists as unknown, since the
-    panel is additive and must not degrade the server. Sections fail
-    independently: a broken one reads `{"error": ...}` while the rest
-    still print.
+    panel is additive and must not degrade the server. `needsyou_view`
+    is the collected needs-you inputs (`needsyou.gather`), or the
+    exception collecting them raised; None reads no decisions, never
+    an error, since decisions only exist after a sync writes them.
+    Sections fail independently: a broken one reads `{"error": ...}`
+    while the rest still print.
     """
     from korapy import dashboard
     from korapy.github import budget as github_budget
@@ -576,6 +591,20 @@ def build(
             "tickets": "unknown",
             "area_locks": "unknown",
         }
+    try:
+        from korapy import needsyou
+
+        needs_you = needsyou.build_section(
+            now=now,
+            agents=agents,
+            tickets=tickets,
+            drive_view=drive if isinstance(drive, dict) else drive_view,
+            doctor_view=doctor_view,
+            holds=holds,
+            collected=needsyou_view,
+        )
+    except Exception as exc:  # noqa: BLE001 - a broken section errors while the rest still print
+        needs_you = _section_error(exc)
     return {
         "schema_version": SCHEMA_VERSION,
         "fleet_header": header,
@@ -586,6 +615,7 @@ def build(
         "disk": disk,
         "drive": drive,
         "tickets": tickets,
+        "needs_you": needs_you,
         "attention": attention,
         "plan": plan,
         "github": github,
@@ -951,6 +981,7 @@ def collect_kwargs() -> dict:
         doctorrecord,
         drivestate,
         freeze,
+        needsyou,
         projects,
         quota_ledger,
         quotacli,
@@ -1078,6 +1109,10 @@ def collect_kwargs() -> dict:
         )
     except Exception as exc:  # noqa: BLE001 - one broken reader must not break the rest
         tickets_view = exc
+    try:
+        needsyou_view = needsyou.gather()
+    except Exception as exc:  # noqa: BLE001 - one broken reader must not break the rest
+        needsyou_view = exc
     return {
         "now": now,
         "host": host,
@@ -1096,6 +1131,7 @@ def collect_kwargs() -> dict:
         "github_view": github_view,
         "github_pacing": github_pacing,
         "holds_view": holds_view,
+        "needsyou_view": needsyou_view,
     }
 
 
@@ -1123,7 +1159,7 @@ def add_parser(sub) -> None:
     """Register `snapshot` on the top-level subparsers."""
     p = sub.add_parser(
         "snapshot",
-        help="one read-only view of the host: agents, quota, capacity, resources, disks, drive, github, tickets, attention, plan and holds",
+        help="one read-only view of the host: agents, quota, capacity, resources, disks, drive, github, tickets, needs_you, attention, plan and holds",
     )
     p.add_argument("--json", action="store_true", help="print the stable machine-readable document")
     p.set_defaults(func=cmd_snapshot)
