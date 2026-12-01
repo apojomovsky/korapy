@@ -2,7 +2,7 @@
 //
 // Production file, copied into src/korapy/web/next/ unchanged. Load it as a
 // classic, blocking script in <head>, after the stylesheets and before
-// <body>:  <script src="theme.js"></script>
+// <body>:  <script src="/ui/next/theme.js"></script>
 // It runs before first paint, so a stored Dark never flashes Light.
 //
 // Rules:

@@ -16,6 +16,9 @@ SPEC = ROOT / "docs" / "27-web-ui-redesign.md"
 NEXT = "src/korapy/web/next/"
 STALE_RE = re.compile(r"src/korapy/web/(?!next/)")
 
+LOAD_PATH = "/ui/next/theme.js"
+RELATIVE_SCRIPT_RE = re.compile(r'src="theme\.js"')
+
 PRODUCTION_HEADERS = ("tokens.css", "components.css", "theme.js")
 MOCKUP_HEADER = "sheet.css"
 
@@ -46,6 +49,25 @@ class RedesignCopyPaths(unittest.TestCase):
         window = text[at : at + 200]
         self.assertIn(NEXT, window)
         self.assertIsNone(STALE_RE.search(window))
+
+    def test_theme_header_shows_the_absolute_load_path(self):
+        header = header_text("theme.js")
+        self.assertIn(LOAD_PATH, header, "theme.js header shows no absolute load path")
+        self.assertIsNone(
+            RELATIVE_SCRIPT_RE.search(header),
+            "theme.js header shows a relative script tag that 404s on nested routes",
+        )
+
+    def test_spec_no_flash_bullet_shows_the_absolute_load_path(self):
+        text = SPEC.read_text(encoding="utf-8")
+        at = text.find("- **No flash.**")
+        self.assertGreater(at, -1, "No flash bullet is missing from the spec")
+        window = text[at : at + 400]
+        self.assertIn(LOAD_PATH, window, "No flash bullet shows no absolute load path")
+        self.assertIsNone(
+            RELATIVE_SCRIPT_RE.search(window),
+            "No flash bullet shows a relative script tag that 404s on nested routes",
+        )
 
 
 if __name__ == "__main__":
