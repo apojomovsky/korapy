@@ -25,7 +25,8 @@ class TrackerRateLimited(TrackerError):
 
     A subclass of ``TrackerError`` so callers that do not pace still fail
     closed with exit code 3. ``retry_after`` is the seconds the answer
-    asked to wait before the next write.
+    asked to wait before the next write; past the reset-wait give-up it
+    stays the seconds until the reported reset, never the default.
     """
 
     def __init__(self, message: str, retry_after: float):
