@@ -5,17 +5,23 @@ ordering core decide over plain data; ``paths`` resolves directories.
 None of them may load the GitHub adapters, the drive or any other
 higher layer to be imported, or import order becomes load-bearing and
 "GitHub stays behind the tracker and forge interfaces" cannot be
-checked mechanically (AR-25). This test parses each module,
-top-level and function-level imports alike, and fails on any
+checked mechanically (AR-25). The static test parses each
+module, top-level and function-level imports alike, and fails on any
 ``korapy`` import outside the declared set below. Additions need an
-explicit allow-list entry with a comment.
+explicit allow-list entry with a comment. The transitive test then
+imports each module in a fresh interpreter and fails when
+``korapy.github`` rode along, so a declared edge can never smuggle
+the adapter graph back in transitively.
 
 ``if TYPE_CHECKING:`` imports are not load edges and are skipped, so
 annotations may name higher layers for the type checker.
 """
 
 import ast
+import os
 import pathlib
+import subprocess
+import sys
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1] / "src" / "korapy"
@@ -72,12 +78,19 @@ def korapy_imports(tree):
 
 
 def _is_type_checking(test):
-    """Whether an ``if`` test is exactly ``TYPE_CHECKING``."""
-    return isinstance(test, ast.Name) and test.id == "TYPE_CHECKING"
+    """Whether an ``if`` test is a ``TYPE_CHECKING`` guard."""
+    if isinstance(test, ast.Name):
+        return test.id == "TYPE_CHECKING"
+    return isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING"
 
 
 def _names(node):
-    """``(lineno, name)`` pairs for one import node, korapy ones only."""
+    """``(lineno, name)`` pairs for one import node, korapy ones only.
+
+    Relative imports resolve to the importing package: every pinned
+    module lives directly under ``korapy``, so ``from . import sibling``
+    and ``from .sibling import ...`` both report ``sibling``.
+    """
     if isinstance(node, ast.Import):
         return [
             (node.lineno, alias.name.split(".")[1])
@@ -85,7 +98,9 @@ def _names(node):
             if alias.name.startswith("korapy.")
         ]
     if node.level:
-        return []
+        if node.module:
+            return [(node.lineno, node.module.split(".")[0])]
+        return [(node.lineno, alias.name.split(".")[0]) for alias in node.names]
     if node.module == "korapy":
         return [(node.lineno, alias.name.split(".")[0]) for alias in node.names]
     if (node.module or "").startswith("korapy."):
@@ -114,6 +129,44 @@ class LayeringTest(unittest.TestCase):
         )
 
 
+class TransitiveTest(unittest.TestCase):
+    def test_pinned_modules_load_without_the_github_adapters(self):
+        failures = []
+        for module in sorted(ALLOWED):
+            code = (
+                f"import korapy.{module}\n"
+                "import sys\n"
+                "bad = sorted(\n"
+                "    m for m in sys.modules\n"
+                "    if m == 'korapy.github' or m.startswith('korapy.github.')\n"
+                ")\n"
+                "print(','.join(bad))\n"
+            )
+            env = dict(os.environ, PYTHONPATH=_src_path())
+            proc = subprocess.run(
+                [sys.executable, "-c", code],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            if proc.returncode != 0:
+                failures.append(f"{module}.py: cannot be imported: {proc.stderr.strip()}")
+            elif proc.stdout.strip():
+                failures.append(f"{module}.py loads korapy.github: {proc.stdout.strip()}")
+        self.assertEqual(
+            failures,
+            [],
+            "pinned modules must load without the GitHub adapters:\n" + "\n".join(failures),
+        )
+
+
+def _src_path():
+    """The ``src`` dir on ``PYTHONPATH``, ahead of anything installed."""
+    src = str(ROOT.parent)
+    existing = os.environ.get("PYTHONPATH", "")
+    return src + (os.pathsep + existing if existing else "")
+
+
 class CollectorTest(unittest.TestCase):
     def check(self, module, source):
         return violations(module, source)
@@ -129,14 +182,26 @@ class CollectorTest(unittest.TestCase):
         self.assertEqual(self.check("admission", "from korapy import settings\n"), [])
         self.assertEqual(self.check("ordering", "from korapy import tracker as iface\n"), [])
 
-    def test_stdlib_and_relative_imports_are_ignored(self):
-        source = "import os\nfrom . import sibling\nfrom korapy import settings\n"
+    def test_stdlib_imports_are_ignored(self):
+        source = "import os\nfrom korapy import settings\n"
         self.assertEqual(self.check("admission", source), [])
+
+    def test_relative_imports_report_their_target(self):
+        self.assertEqual(self.check("admission", "from . import sibling\n"), [(1, "sibling")])
+        self.assertEqual(self.check("admission", "from .sibling import helper\n"), [(1, "sibling")])
 
     def test_type_checking_imports_are_not_load_edges(self):
         source = (
             "from typing import TYPE_CHECKING\n"
             "if TYPE_CHECKING:\n"
+            "    from korapy.eligibility import StartRequest\n"
+        )
+        self.assertEqual(self.check("ordering", source), [])
+
+    def test_dotted_type_checking_imports_are_not_load_edges(self):
+        source = (
+            "import typing\n"
+            "if typing.TYPE_CHECKING:\n"
             "    from korapy.eligibility import StartRequest\n"
         )
         self.assertEqual(self.check("ordering", source), [])

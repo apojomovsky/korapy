@@ -67,7 +67,7 @@ from korapy import (
 from korapy import drivestate, repomaps, syncli
 from korapy import tracker as iface
 from korapy.eligibility import LinkedPull
-from korapy.ordering import GateInput, _milestone_suffix, order, priority_rank
+from korapy.ordering import GateInput, milestone_suffix, order, priority_rank
 
 OK, NO, RACE, UNREACHABLE, USAGE = 0, 1, 2, 3, 4
 
@@ -2528,7 +2528,7 @@ def _gate_all(
     for candidate in order(candidates, milestone_first=milestone_projects):
         suffix = ""
         if candidate.project in milestone_projects and candidate.row is not None:
-            suffix = _milestone_suffix(candidate.row)
+            suffix = milestone_suffix(candidate.row)
         if candidate.request is not None and candidate.row is not None:
             holder_now = candidate.row.agent if candidate.row is not None else ""
             effective_kind = route_kind(candidate.request.kind, holder_now)

@@ -208,7 +208,7 @@ def _milestone_key(item) -> tuple:
     )
 
 
-def _milestone_suffix(row) -> str:
+def milestone_suffix(row) -> str:
     """The plan-reason tail naming the row's milestone. Pure.
 
     The one computation for the milestone reason suffix, shared by
