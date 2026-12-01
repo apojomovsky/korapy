@@ -239,7 +239,9 @@ def _profile_tracker(seams, args, tgt):
         return None
     from korapy import trackers
 
-    mapping, problem = trackers.production_trackers(tgt.root, [tgt.repo], git=worktrees.git)
+    mapping, problem = trackers.production_trackers(
+        tgt.root, [tgt.repo], git=worktrees.git, caller="launch"
+    )
     if problem is not None:
         raise launch.LaunchError(problem)
     return mapping[tgt.repo].tracker

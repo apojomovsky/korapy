@@ -607,6 +607,51 @@ class CallerTagWiringTest(unittest.TestCase):
         self.assertEqual(reading["core"]["remaining"], 10)
         self.assertEqual(seen.get("caller"), "github")
 
+    def test_production_forge_threads_an_explicit_caller(self):
+        from tests.test_forge import threads_data
+
+        seen = {}
+
+        def paced(args, **kwargs):
+            seen.update(kwargs)
+            return "{}"
+
+        with mock.patch.object(trackers, "paced_run_with_reset_wait", side_effect=paced):
+            forge = trackers.production_forge(caller="takeoff")
+            self.assertTrue(forge.repo_exists("acme/app"))
+        self.assertEqual(seen.get("caller"), "takeoff")
+
+        gql = {}
+
+        def fake_graphql(query, **kwargs):
+            gql.update(kwargs)
+            return threads_data(decision="APPROVED")
+
+        with mock.patch.object(gh, "graphql_with_reset_wait", side_effect=fake_graphql):
+            threads = forge.review_threads("acme/app", 7)
+        self.assertFalse(threads.change_requested)
+        self.assertEqual(gql.get("caller"), "takeoff")
+
+    def test_http_production_forge_threads_an_explicit_caller(self):
+        from korapy.github import transport as ghtransport
+
+        seen = {}
+
+        def paced(args, *, run, **kwargs):
+            seen.update(kwargs)
+            return run(args)
+
+        def fake_transport(args, **kwargs):
+            return "{}"
+
+        with mock.patch.object(ghtransport, "http_selected", return_value=True):
+            with mock.patch.object(ghtransport, "HttpTransport", return_value=fake_transport):
+                with mock.patch.object(trackers, "paced_run_with_reset_wait", side_effect=paced):
+                    forge = trackers.production_forge(caller="takeoff")
+                    self.assertTrue(forge.repo_exists("acme/app"))
+        self.assertEqual(seen.get("caller"), "takeoff")
+        self.assertEqual(seen.get("priority"), gh.AGENT_PRIORITY)
+
 
 if __name__ == "__main__":
     unittest.main()

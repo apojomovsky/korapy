@@ -39,7 +39,8 @@ def _production_forge():
     from korapy.github import gh
 
     return ghforge.GithubForge(
-        lambda args, **kwargs: gh.paced_run_with_reset_wait(args, caller="gc", **kwargs)
+        lambda args, **kwargs: gh.paced_run_with_reset_wait(args, caller="gc", **kwargs),
+        caller="gc",
     )
 
 

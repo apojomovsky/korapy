@@ -75,8 +75,9 @@ def in_pass_forge(resolved=None, carried=None):
         return ghforge.GithubForge(
             lambda args: in_pass_gh_run(args, run=carried),
             graphql_run=carried,
+            caller="drive-merge",
         )
-    return ghforge.GithubForge(in_pass_gh_run)
+    return ghforge.GithubForge(in_pass_gh_run, caller="drive-merge")
 
 
 class HubMode:

@@ -1882,5 +1882,52 @@ class TakeoffDocstringCase(unittest.TestCase):
         self.assertIn("0 every check ok, skipped or planned", takeoff.__doc__ or "")
 
 
+class TakeoffCliCallerTagTest(unittest.TestCase):
+    """The takeoff forge tags its calls `takeoff`.
+
+    The ritual's reads ride the shared production forge with the
+    takeoff caller tag instead of the `korapy github` verbs' `github`,
+    so `gh-calls` attributes the ritual apart from both loop and verb
+    traffic.
+    """
+
+    def test_cmd_takeoff_builds_the_forge_with_the_takeoff_caller(self):
+        from types import SimpleNamespace
+
+        from korapy import takeoffcli, trackers
+
+        seen = {}
+        captured = {}
+
+        def fake_forge(*args, **kwargs):
+            seen.update(kwargs)
+            return FakeForge()
+
+        def fake_run_takeoff(*args, **kwargs):
+            captured.update(kwargs)
+            return SimpleNamespace(exit_code=0, checks=[])
+
+        args = SimpleNamespace(
+            path="work",
+            body="body.md",
+            test=False,
+            ops="ops",
+            skip=[],
+            plan=False,
+            json=False,
+        )
+        with mock.patch.object(trackers, "production_forge", side_effect=fake_forge):
+            with mock.patch.object(takeoff, "run_takeoff", side_effect=fake_run_takeoff):
+                code = takeoffcli.cmd_takeoff(
+                    args,
+                    ls_remote=lambda *a: None,
+                    run_cmd=lambda *a: None,
+                    heavy_run=lambda *a: None,
+                )
+        self.assertEqual(code, 0)
+        self.assertEqual(seen.get("caller"), "takeoff")
+        self.assertIsInstance(captured.get("forge"), FakeForge)
+
+
 if __name__ == "__main__":
     unittest.main()

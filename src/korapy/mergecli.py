@@ -79,12 +79,14 @@ def _production_forge(budget_s=None):
         return ghforge.GithubForge(
             lambda args, **kwargs: gh.paced_run_with_reset_wait(
                 args, caller="merge", priority=gh.AGENT_PRIORITY, **kwargs
-            )
+            ),
+            caller="merge",
         )
     return ghforge.GithubForge(
         lambda args, **kwargs: gh.paced_run_with_reset_wait(
             args, budget_s=budget_s, caller="merge", priority=gh.AGENT_PRIORITY, **kwargs
-        )
+        ),
+        caller="merge",
     )
 
 
