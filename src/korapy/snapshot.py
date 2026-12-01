@@ -483,7 +483,8 @@ def build(
     titles (or the exception reading them raised); None reads every row
     title as null, the way the dashboard read before titles existed.
     `repo_maps` is the per-project short-to-tracker maps the title join
-    resolves through; None joins on the ticket spelling as-is.
+    and the needs-you joins resolve through; None joins on the ticket
+    spelling as-is.
     `project_shares` rides the fleet share rows into the capacity
     section; None leaves the key absent.
     `github_view` is the budget `github.budget.load` returns, or None
@@ -602,6 +603,7 @@ def build(
             doctor_view=doctor_view,
             holds=holds,
             collected=needsyou_view,
+            repo_maps=repo_maps,
         )
     except Exception as exc:  # noqa: BLE001 - a broken section errors while the rest still print
         needs_you = _section_error(exc)
