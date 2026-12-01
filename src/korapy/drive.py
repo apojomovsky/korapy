@@ -158,9 +158,10 @@ settings.register(
 )
 
 #: Default cap on the REST calls one pass spends through its trackers:
-#: twelve passes an hour (the 5-minute period) may spend 3600 calls an
-#: hour between them, which is what refills between passes (60
-#: points a minute). A pass past its budget stops its loop reads early
+#: about six passes an hour (the 5-minute gap waits after each
+#: ~6-7 minute pass) may spend some 1800 calls an hour between them,
+#: about half of what refills between passes (60 points a minute, or
+#: 3600 an hour). A pass past its budget stops its loop reads early
 #: and leaves the rest for the next pass, while agent and forge-action
 #: calls keep spending the bucket's reserved share.
 DEFAULT_REST_MAX_CALLS = 300
@@ -4453,7 +4454,7 @@ def handle_stuck(
         title = item.title if item.title else ref
         restart_kind = "research" if iface.RESEARCH in (item.labels or ()) else "start"
         try:
-            unit = launch(
+            unit, note = launch(
                 project, claim.repo, claim.number, restart_kind, claim.agent, title, now=now
             )
         except Exception as problem:
@@ -4461,7 +4462,7 @@ def handle_stuck(
             print(f"{ref}: restart launch failed ({problem}), claim kept", file=out)
             continue
         print(
-            f"{ref}: restarted {unit} with the same agent id"
+            f"{ref}: restarted {unit}{note} with the same agent id"
             f" (restart {len(budgets[key])} of {RESTART_BUDGET} in 24h);"
             " to keep it stopped, use `korapy stop`, never stop the unit directly",
             file=out,
@@ -4874,7 +4875,20 @@ def _release_reviewer_claim(store, repo, number, agent, *, now) -> str:
     return _release_own_claim(store, repo, number, agent, now=now, role="reviewer")
 
 
-def _start_unit(launcher, *, project, repo, number, kind, agent, title, now, author=None):
+def idle_projects(gated_rows, registered):
+    """The projects with no startable candidate in the pass, as a set (pure).
+
+    `registered` names every registered project; a project is idle when
+    no gated row for it proceeds (every row skips, or it has no row at
+    all). The budget gate lends an idle project's unused share to a
+    project with something to start, so the pass computes this once per
+    pass, after gating and before any launch.
+    """
+    busy = {row.project for row in gated_rows or () if row.verdict != "skip"}
+    return frozenset(name for name in registered or () if name not in busy)
+
+
+def _start_unit(launcher, *, project, repo, number, kind, agent, title, now, author=None, idle=()):
     """`(unit, note, code, blocked, race)` for one launch-handoff attempt.
 
     `unit` is None when the launch failed; `note` appends to the gate
@@ -4882,18 +4896,23 @@ def _start_unit(launcher, *, project, repo, number, kind, agent, title, now, aut
     True only when the service manager was unreachable, and `race` is
     True only when a live unit already holds the ticket (a lost race,
     not a refusal: another party may own the ticket, so the caller
-    keeps the claim). Every launcher call carries the author (None
-    except for reviewers), so the seam stays one shape for every kind.
+    keeps the claim). The launcher returns the unit name with the
+    budget note (empty unless the launch ran at a built-in default
+    price), so a started row names its default like a refusal does.
+    Every launcher call carries the author (None except for reviewers)
+    and the pass's idle set, so the seam stays one shape for every kind.
     """
     try:
-        unit = launcher(project, repo, number, kind, agent, title, now=now, author=author)
+        unit, budget_note = launcher(
+            project, repo, number, kind, agent, title, now=now, author=author, idle=idle
+        )
     except units.UnitExists as err:
         return None, f"race lost, already live ({err})", "launch", False, True
     except units.Unreachable as err:
         return None, f"not started: {err}", "launch", True, False
     except Exception as err:
         return None, f"not started: {err}", "launch", False, False
-    return unit, f"started {unit}", "", False, False
+    return unit, f"started {unit}{budget_note}", "", False, False
 
 
 def _claim_and_launch(
@@ -4923,8 +4942,13 @@ def _claim_and_launch(
     driven,
     area_rows=None,
     area_configs=None,
+    idle=(),
 ):
     """Claim each proceeding candidate, launch each claim.
+
+    `idle` names the projects with no startable candidate in the pass
+    (from `idle_projects`, computed after gating): every launch carries
+    it, so the budget gate can lend their unused share.
 
     Returns (rows, started, blocked, launched): the verdict rows to
     print, the start launches, whether a launch failed because the
@@ -5035,6 +5059,7 @@ def _claim_and_launch(
                         "project": row.project,
                         "ticket": ref,
                         "kind": row.kind,
+                        "reason": row.reason,
                     }
                 )
             else:
@@ -5189,6 +5214,7 @@ def _claim_and_launch(
                 title=title,
                 now=now,
                 author=author,
+                idle=idle,
             )
             blocked = blocked or unreachable
             if unit is None:
@@ -5493,6 +5519,7 @@ def _claim_and_launch(
                 agent=agent,
                 title=title,
                 now=now,
+                idle=idle,
             )
             blocked = blocked or unreachable
             if unit is None:
@@ -5640,6 +5667,7 @@ def _claim_and_launch(
             agent=agent,
             title=title,
             now=now,
+            idle=idle,
         )
         blocked = blocked or unreachable
         if unit is None:
@@ -5958,7 +5986,8 @@ def production_reprompt_resume(
     """A `reprompt_missing_reviews` resume over the existing launch path.
 
     Returns `resume_one(repo, number, tgt, message)`: the unit name of
-    the resumed reviewer. The resume goes through `launch.resume`
+    the resumed reviewer with the budget note. The resume goes through
+    `launch.resume`
     with role reviewer (read-only preserved, like every reviewer
     resume), the store-backed hold check, and the production seams;
     a held ticket or a missing session raises before anything is
@@ -5992,7 +6021,7 @@ def production_reprompt_resume(
         def list_fn(prefix):
             return units.list_units(prefix, run=units.default_run)
 
-        unit, _ = launch.resume(
+        unit, _, _ = launch.resume(
             tgt,
             number,
             message,
@@ -6015,7 +6044,10 @@ def production_launcher(
     """The launch handoff over the existing launch path.
 
     Returns `launch_one(project, repo, number, kind, agent, title, *,
-    now, author=None)`: the unit name of the started agent. `start` and
+    now, author=None, idle=())`: the unit name of the started agent
+    with the budget note (empty unless the launch ran at a built-in
+    default price). `idle` carries the pass's idle set into every
+    launch. `start` and
     `fix` launch a worker (a fix reuses the ticket's branch through the
     launch path); `research` launches with the research prompt, which
     answers with one Findings comment instead of a change; `review`
@@ -6035,7 +6067,7 @@ def production_launcher(
     Failures raise with the public exit code.
     """
 
-    def launch_one(project, repo, number, kind, agent, title, *, now, author=None):
+    def launch_one(project, repo, number, kind, agent, title, *, now, author=None, idle=()):
         _ = (agent, now)
         if kind not in ("start", "review", "resume", "fix", "research"):
             raise launch.LaunchError(f"{repo}#{number}: unknown drive kind {kind!r}")
@@ -6061,7 +6093,7 @@ def production_launcher(
 
         if kind == "review":
             factory = _reviewer_prompt(entry.root, tgt, number, title, author)
-            unit, _ = launch.launch(
+            unit, _, note = launch.launch(
                 tgt,
                 number,
                 factory,
@@ -6071,8 +6103,9 @@ def production_launcher(
                 run=units.default_run,
                 usage=disk.production_usage,
                 host_ledger_fn=host_ledger.ensure,
+                idle=idle,
             )
-            return unit
+            return unit, note
         if kind == "resume":
             # Validated above: a resume always has the store hold check.
             project_label = (hold_labels or {}).get(project, hold_label)
@@ -6083,7 +6116,7 @@ def production_launcher(
                     _store_labels(store, now), (repo, number), (), hold_label=project_label
                 )
 
-            unit, _ = launch.resume(
+            unit, _, note = launch.resume(
                 tgt,
                 number,
                 fix_message(repo, number),
@@ -6093,11 +6126,12 @@ def production_launcher(
                 usage=disk.production_usage,
                 host_ledger_fn=host_ledger.ensure,
                 git=worktrees.git,
+                idle=idle,
             )
-            return unit
+            return unit, note
         worker_role = "research" if kind == "research" else "worker"
         factory = _worker_prompt(entry.root, tgt, number, title, role=worker_role)
-        unit, _ = launch.launch(
+        unit, _, note = launch.launch(
             tgt,
             number,
             factory,
@@ -6107,8 +6141,9 @@ def production_launcher(
             run=units.default_run,
             usage=disk.production_usage,
             host_ledger_fn=host_ledger.ensure,
+            idle=idle,
         )
-        return unit
+        return unit, note
 
     return launch_one
 
@@ -7090,6 +7125,7 @@ def _launching_pass_body(
             driven=driven,
             area_rows=area_rows,
             area_configs=area_configs,
+            idle=idle_projects(gated_rows, [project.name for project in registered]),
         )
     except HubConfigError as problem:
         print(f"korapy drive: {problem}", file=err)

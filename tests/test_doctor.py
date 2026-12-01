@@ -1647,5 +1647,107 @@ class HeldTickets(unittest.TestCase):
         self.assertEqual(doctor.exit_code(checks), 1)
 
 
+def outbox_with(directory, *specs):
+    """A temp store holding queued writes: specs are (number, age_s[, repo])."""
+    from korapy import board as store
+
+    handle = open_temp_store(directory)
+    try:
+        for spec in specs:
+            number, age_s = spec[:2]
+            repo = spec[2] if len(spec) > 2 else "app"
+            handle.upsert_item(
+                store.Item(repo=repo, number=number, author="op", state="open"),
+                operators=["op"],
+                now=NOW - age_s,
+            )
+            handle.enqueue(repo, number, "agent", "agent-1", now=NOW - age_s)
+    finally:
+        handle.close()
+
+
+def outbox_env(directory, **overrides):
+    fields = {"board_open_store": lambda: open_temp_store(directory)}
+    fields.update(overrides)
+    return env(**fields)
+
+
+def outbox_row(checks):
+    return next(check for check in checks if check.name == "outbox")
+
+
+class Outbox(unittest.TestCase):
+    def test_no_reading_means_no_row(self):
+        self.assertNotIn("outbox", names(doctor.run_checks(env())))
+
+    def test_drained_store_reads_ok(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-outbox-") as directory:
+            outbox_with(directory)
+            checks = doctor.run_checks(outbox_env(directory), now=NOW)
+        row = outbox_row(checks)
+        self.assertEqual(row.status, "ok")
+        self.assertEqual(doctor.exit_code(checks), 0)
+
+    def test_fresh_queued_writes_stay_green(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-outbox-") as directory:
+            outbox_with(directory, (7, 60))
+            checks = doctor.run_checks(outbox_env(directory), now=NOW)
+        row = outbox_row(checks)
+        self.assertEqual(row.status, "ok")
+        self.assertEqual(doctor.exit_code(checks), 0)
+
+    def test_old_queued_writes_warn_naming_the_repos(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-outbox-") as directory:
+            outbox_with(
+                directory,
+                (7, doctor.OUTBOX_WARN_AGE_S + 1),
+                (8, doctor.OUTBOX_WARN_AGE_S + 1, "other/repo"),
+            )
+            checks = doctor.run_checks(outbox_env(directory), now=NOW)
+        row = outbox_row(checks)
+        self.assertEqual(row.status, "warn")
+        self.assertIn("app", row.detail)
+        self.assertIn("other/repo", row.detail)
+        self.assertIn("korapy sync --push", row.fix)
+        self.assertEqual(doctor.exit_code(checks), 0)
+
+    def test_many_fresh_queued_writes_warn(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-outbox-") as directory:
+            outbox_with(
+                directory,
+                *[(number, 60) for number in range(7, 7 + doctor.OUTBOX_WARN_COUNT)],
+            )
+            checks = doctor.run_checks(outbox_env(directory), now=NOW)
+        row = outbox_row(checks)
+        self.assertEqual(row.status, "warn")
+        self.assertIn(str(doctor.OUTBOX_WARN_COUNT), row.detail)
+        self.assertEqual(doctor.exit_code(checks), 0)
+
+    def test_many_repos_count_the_rest(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-outbox-") as directory:
+            outbox_with(
+                directory,
+                *[
+                    (number, doctor.OUTBOX_WARN_AGE_S + 1, f"repo-{number}")
+                    for number in range(7, 13)
+                ],
+            )
+            checks = doctor.run_checks(outbox_env(directory), now=NOW)
+        row = outbox_row(checks)
+        self.assertEqual(row.status, "warn")
+        self.assertIn("6 queued writes", row.detail)
+        self.assertIn("and 1 more", row.detail)
+        self.assertEqual(doctor.exit_code(checks), 0)
+
+    def test_unreadable_store_fails(self):
+        def broken():
+            raise OSError("no store")
+
+        checks = doctor.run_checks(outbox_env("unused", board_open_store=broken), now=NOW)
+        row = outbox_row(checks)
+        self.assertEqual(row.status, "fail")
+        self.assertEqual(doctor.exit_code(checks), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
