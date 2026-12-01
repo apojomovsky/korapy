@@ -110,6 +110,22 @@ class CostTest(unittest.TestCase):
             with self.subTest(verb=verb):
                 self.assertEqual(ghshim.cost_for(["pr", verb, "12"]), 5.0)
 
+    def test_adjacent_mutative_verbs_cost_five(self):
+        for argv in (
+            ["variable", "set", "NAME"],
+            ["variable", "delete", "NAME"],
+            ["release", "delete"],
+            ["release", "delete-asset", "v1", "--yes"],
+            ["run", "cancel", "12"],
+            ["run", "delete", "12"],
+            ["run", "rerun", "12"],
+            ["workflow", "enable", "ci"],
+            ["workflow", "disable", "ci"],
+            ["workflow", "run", "ci"],
+        ):
+            with self.subTest(argv=argv):
+                self.assertEqual(ghshim.cost_for(argv), 5.0)
+
     def test_inline_graphql_costs_match_the_library_split(self):
         self.assertEqual(
             ghshim.cost_for(["api", "graphql", "-f", "query={ viewer { login } }"]),

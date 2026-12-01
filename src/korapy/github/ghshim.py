@@ -107,6 +107,7 @@ _WRITE_WORDS = frozenset(
         "unlock",
         "unpin",
         "upload",
+        "delete-asset",
         "item-add",
         "item-edit",
         "item-delete",
