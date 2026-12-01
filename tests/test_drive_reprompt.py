@@ -20,7 +20,7 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-from korapy import drive, paths, prompts, reviewrecord
+from korapy import drive, paths, prompts, reviewrecord, units
 from tests.test_reviewrecord import git_in
 
 REPO = "app"
@@ -44,6 +44,8 @@ def make_leaf(root, repo=REPO, number=NUMBER, gen=1, prompt=None):
     """A reviewer session leaf under a fake sessions root; returns the leaf."""
     leaf = os.path.join(root, f"{repo}-{number}", f"reviewer-{gen}")
     os.makedirs(leaf, exist_ok=True)
+    with open(os.path.join(leaf, units.UNITS_LOG), "w", encoding="utf-8") as handle:
+        handle.write(units.unit_name(PREFIX, repo, number, gen) + "\n")
     if prompt is not None:
         with open(os.path.join(leaf, "prompt.md"), "w", encoding="utf-8") as handle:
             handle.write(prompt)
@@ -321,12 +323,12 @@ class RepromptStepTest(unittest.TestCase):
         self.assertEqual(resume.calls, [])
         self.assertEqual(outcomes, {(REPO, NUMBER): "refused: the reprompt mark is unwritable"})
 
-    def test_an_unreadable_leaf_prompt_requests_no_resume(self):
+    def test_a_missing_leaf_prompt_requests_no_resume(self):
         make_leaf(self.root, prompt=None)
         resume = FakeResume()
         outcomes, _ = step(self.missing, resume, FakeRemote([SHA_A, SHA_A, SHA_A]), self.root)
         self.assertEqual(resume.calls, [])
-        self.assertEqual(outcomes, {(REPO, NUMBER): "refused: the reviewer prompt is unreadable"})
+        self.assertEqual(outcomes, {(REPO, NUMBER): "refused: the reviewer session is unknown"})
 
     def test_a_non_utf8_leaf_prompt_requests_no_resume(self):
         leaf = make_leaf(self.root, prompt=None)
@@ -693,13 +695,15 @@ class RepromptPassTest(unittest.TestCase):
         os.makedirs(self.sessions)
         make_leaf(self.sessions, prompt=reviewer_prompt())
 
-    def run_drive(self, resume, remote, **fields):
+    def run_drive(self, resume, remote, *, claim_agent=None, **fields):
         from tests.test_drive import stored
         from tests.test_drive_claims import drive_pass
         from tests.test_tracker import FakeTracker, reading
 
         store = stored(self.db, [(REPO, NUMBER, "open")])
         self.addCleanup(store.close)
+        if claim_agent is not None:
+            store.claim(REPO, NUMBER, claim_agent, "host-1", now=1900.0)
         tgt = make_tgt(self.tmp)
         values = {
             "found": [("blue", [(REPO, NUMBER, "review")])],
@@ -726,6 +730,19 @@ class RepromptPassTest(unittest.TestCase):
         self.assertEqual((repo, number), (REPO, NUMBER))
         self.assertIn(prompts.review_record_command(REPO, NUMBER, SHA_A, WORKER), message)
         self.assertIn("review missing", out)
+        self.assertIn("resumed", out)
+
+    def test_a_released_claim_resumes_the_finished_reviewers_unit(self):
+        resume = FakeResume()
+        code, out, _ = self.run_drive(
+            resume,
+            FakeRemote([SHA_A, SHA_A, SHA_A]),
+            claim_agent="drive-12345678-7",
+            agent_states={REVIEWER: (drive.registry.FINISHED, 1990.0)},
+            agent_tickets={REVIEWER: (REPO, NUMBER)},
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(len(resume.calls), 1, out)
         self.assertIn("resumed", out)
 
     def test_plan_prints_the_skip_and_resumes_nothing(self):
@@ -863,3 +880,27 @@ class ProductionRepromptWiringTest(unittest.TestCase):
             with self.assertRaises(launch.LaunchError):
                 resume_one(REPO, NUMBER, stray, "record this")
         self.assertEqual(fake.calls, [])
+
+    def test_unit_generation_does_not_replace_the_reviewer_role_generation(self):
+        leaf = make_leaf(self.root, prompt=reviewer_prompt(), gen=0)
+        with open(os.path.join(leaf, units.UNITS_LOG), "w", encoding="utf-8") as handle:
+            handle.write("blue-agent-app-7-r3\n")
+        tgt = make_tgt(self.root)
+        mark, refusal = drive._reprompt_mark_for(
+            REPO,
+            NUMBER,
+            "blue-agent-app-7-r3",
+            tgt=tgt,
+            sessions_root=self.root,
+        )
+        self.assertIsNone(refusal)
+        self.assertEqual(mark, os.path.join(leaf, ".reprompted"))
+
+    def test_never_resume_a_newer_reviewer_in_place_of_the_finished_unit(self):
+        make_leaf(self.root, prompt=reviewer_prompt())
+        make_leaf(self.root, gen=2, prompt=reviewer_prompt())
+        mark, refusal = drive._reprompt_mark_for(
+            REPO, NUMBER, REVIEWER, tgt=make_tgt(self.root), sessions_root=self.root
+        )
+        self.assertIsNone(mark)
+        self.assertEqual(refusal[1], "the reviewer session is unknown")

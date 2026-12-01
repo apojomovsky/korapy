@@ -16,10 +16,22 @@ import {
   POLL_MS,
   TOKEN_KEY,
   capActivity,
+  isErrorSection,
   loadActivity,
 } from "../api.js";
+import {
+  formatAge as formatStampAge,
+  formatBytes,
+  formatClock,
+  formatCountdown,
+  parseEpoch,
+} from "../fmt.js";
 
 const TICK_MS = 1000;
+
+// The SVG namespace for meters and ticks. It names the XML dialect
+// for element creation only; no request ever uses it.
+const SVG_NS = "http://www.w3.org/2000/svg";
 
 const VIEWS = [
   { id: "home", title: "Home", hash: "#/" },
@@ -31,7 +43,6 @@ const VIEWS = [
 const PLACEHOLDERS = {
   home: "The home view lands in a later ticket.",
   tickets: "The tickets view lands in a later ticket.",
-  limits: "The limits view lands in a later ticket.",
   ticket: "The ticket detail lands in a later ticket.",
   agent: "The agent pane lands in a later ticket.",
 };
@@ -228,6 +239,10 @@ function renderView(route) {
   document.title = title + " - korapy";
   const holder = document.getElementById("view");
   holder.replaceChildren();
+  if (route.view === "limits") {
+    renderLimits(holder);
+    return;
+  }
   const section = document.createElement("section");
   section.className = "card";
   section.setAttribute("aria-label", title);
@@ -261,6 +276,761 @@ function renderView(route) {
     section.appendChild(list);
   }
   holder.appendChild(section);
+}
+
+function svgEl(name, attrs) {
+  const node = document.createElementNS(SVG_NS, name);
+  for (const [key, value] of Object.entries(attrs)) {
+    node.setAttribute(key, value);
+  }
+  return node;
+}
+
+function clampPct(value) {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return null;
+  }
+  return Math.min(100, Math.max(0, value));
+}
+
+// One thin meter: the widths ride SVG attributes, never style writes,
+// so the content-security-policy holds. The value always reads beside
+// the bar in words; the bar is never the only signal.
+function meter(fillPct, tone, tickPct) {
+  const svg = svgEl("svg", {
+    class: "meter",
+    viewBox: "0 0 100 6",
+    preserveAspectRatio: "none",
+  });
+  svg.setAttribute("aria-hidden", "true");
+  svg.appendChild(
+    svgEl("rect", { class: "meter__track", width: "100", height: "6", rx: "3" }),
+  );
+  const fill = clampPct(fillPct);
+  if (fill !== null) {
+    const bar = svgEl("rect", {
+      class: "meter__fill",
+      width: String(Math.round(fill)),
+      height: "6",
+      rx: "3",
+    });
+    if (tone) {
+      bar.setAttribute("data-tone", tone);
+    }
+    svg.appendChild(bar);
+  }
+  const tick = clampPct(tickPct);
+  if (tick !== null && tick !== undefined) {
+    svg.appendChild(
+      svgEl("rect", {
+        class: "meter__tick",
+        x: String(Math.round(tick)),
+        width: "1",
+        height: "6",
+      }),
+    );
+  }
+  return svg;
+}
+
+function limitCard(id, title, sub) {
+  const card = document.createElement("section");
+  card.className = "card limit-card";
+  card.setAttribute("aria-labelledby", id);
+  const head = document.createElement("div");
+  head.className = "card__head";
+  const heading = textEl("h2", title);
+  heading.className = "card__title";
+  heading.id = id;
+  head.appendChild(heading);
+  card.appendChild(head);
+  const subEl = textEl("p", sub);
+  subEl.className = "card__sub";
+  card.appendChild(subEl);
+  return card;
+}
+
+function limitRows(card) {
+  const list = document.createElement("ul");
+  list.className = "rows";
+  card.appendChild(list);
+  return list;
+}
+
+function rowLabel(text, small) {
+  const label = textEl("span", text);
+  label.className = "row__label";
+  if (small) {
+    label.appendChild(textEl("small", small));
+  }
+  return label;
+}
+
+function rowValueText(text) {
+  const value = textEl("span", text);
+  value.className = "row__value";
+  return value;
+}
+
+function rowValuePill(word, tone) {
+  const value = document.createElement("span");
+  value.className = "row__value";
+  const pill = textEl("span", word);
+  pill.className = "status";
+  pill.setAttribute("data-status", tone);
+  value.appendChild(pill);
+  return value;
+}
+
+function sowhat(card, text) {
+  if (typeof text !== "string" || text === "") {
+    return;
+  }
+  const line = textEl("p", text);
+  line.className = "sowhat";
+  card.appendChild(line);
+}
+
+// A failed section's error body in words: the grey dashed notice, so
+// a card that cannot read its section never renders as fine.
+function dataNote(text) {
+  const note = document.createElement("p");
+  note.className = "notice";
+  const span = document.createElement("span");
+  span.appendChild(textEl("strong", "Data problem: "));
+  span.appendChild(document.createTextNode(text));
+  note.appendChild(span);
+  return note;
+}
+
+function sectionNote(card, name, section) {
+  let text = "The " + name + " section could not be read.";
+  if (section !== null && typeof section === "object" && typeof section.error === "string" && section.error !== "") {
+    text = "The " + name + " section could not be read: " + section.error;
+  }
+  card.appendChild(dataNote(text));
+}
+
+function groupDigits(value) {
+  return Number(value).toLocaleString("en-US");
+}
+
+function renderVerdict(holder, verdict) {
+  const chips = Array.isArray(verdict) ? verdict : [];
+  const shown = chips.filter(
+    (chip) =>
+      chip !== null &&
+      typeof chip === "object" &&
+      typeof chip.text === "string" &&
+      (chip.tone === "ok" || chip.tone === "warn" || chip.tone === "held"),
+  );
+  if (shown.length === 0) {
+    return;
+  }
+  const section = document.createElement("section");
+  section.className = "verdict";
+  section.setAttribute("role", "status");
+  section.setAttribute("aria-label", "Limits verdict");
+  const list = document.createElement("ul");
+  list.className = "verdict__chips";
+  for (const chip of shown) {
+    const item = document.createElement("li");
+    const pill = textEl("span", chip.text);
+    pill.className = "pill status";
+    pill.setAttribute("data-status", chip.tone);
+    item.appendChild(pill);
+    list.appendChild(item);
+  }
+  section.appendChild(list);
+  holder.appendChild(section);
+}
+
+function providerWindows(info) {
+  if (info === null || typeof info !== "object") {
+    return {};
+  }
+  const windows = info.windows;
+  return windows !== null && typeof windows === "object" && !Array.isArray(windows)
+    ? windows
+    : {};
+}
+
+function providerTightest(info) {
+  let tightest = null;
+  for (const window of Object.values(providerWindows(info))) {
+    const used = window !== null && typeof window === "object" ? window.used_pct : null;
+    if (typeof used === "number" && Number.isFinite(used)) {
+      tightest = tightest === null ? used : Math.max(tightest, used);
+    }
+  }
+  return tightest;
+}
+
+function providerResetNote(window, nowMs) {
+  if (window === null || typeof window !== "object") {
+    return "Reset time not reported.";
+  }
+  const resetsAt = window.resets_at;
+  if (typeof resetsAt !== "number" || !Number.isFinite(resetsAt)) {
+    return "Reset time not reported.";
+  }
+  const line = formatCountdown(resetsAt * 1000, nowMs);
+  return "Resets " + formatClock(resetsAt) + " local, " + line + ".";
+}
+
+function providerReadNote(info, tightest, nowMs) {
+  if (info.stale) {
+    if (info.stale_reason === "reader failed") {
+      const detail = typeof info.error === "string" && info.error !== "" ? ": " + info.error : "";
+      return "Reader failed" + detail + ". Run korapy quota refresh.";
+    }
+    const readAt = parseEpoch(info.read_at);
+    if (typeof readAt !== "number") {
+      return "No reading recorded. Run korapy quota refresh.";
+    }
+    const then = tightest === null ? "" : " (" + Math.round(tightest) + "% then)";
+    return "Read " + formatStampAge(readAt, nowMs) + then + ". The reading is too old to trust. Run korapy quota refresh.";
+  }
+  const readAt = parseEpoch(info.read_at);
+  if (typeof readAt !== "number") {
+    return "No reading recorded.";
+  }
+  return "Read " + formatStampAge(readAt, nowMs) + ".";
+}
+
+function providerRow(name, windowId, info, window, tightest, lowPct, nowMs) {
+  const row = document.createElement("li");
+  row.className = "row";
+  row.appendChild(rowLabel(name, windowId));
+  const used = window !== null && typeof window === "object" ? window.used_pct : null;
+  const share = typeof used === "number" && Number.isFinite(used) ? used : null;
+  let tone = null;
+  if (info.stale) {
+    tone = "idle";
+  } else if (info.state === "exhausted") {
+    tone = "err";
+  } else if (info.state === "low") {
+    tone = "warn";
+  }
+  row.appendChild(meter(share, tone, lowPct));
+  if (info.stale) {
+    row.appendChild(rowValuePill("too old", "warn"));
+  } else if (share === null) {
+    row.appendChild(rowValueText("not reported"));
+  } else {
+    row.appendChild(rowValueText(Math.round(share) + "% used"));
+  }
+  const reset = providerResetNote(info.stale ? null : window, nowMs);
+  const read = providerReadNote(info, tightest, nowMs);
+  const note = textEl("span", info.stale ? read : reset + " " + read);
+  note.className = "row__note";
+  row.appendChild(note);
+  return row;
+}
+
+function renderProviderCard(quota, limitsProvider, nowMs) {
+  const card = limitCard(
+    "prov-h",
+    "Agent provider allowance",
+    "What the providers allow before the gate stops new starts.",
+  );
+  const low =
+    limitsProvider !== null &&
+    typeof limitsProvider === "object" &&
+    typeof limitsProvider.low_pct === "number" &&
+    Number.isFinite(limitsProvider.low_pct)
+      ? Math.min(100, Math.max(0, limitsProvider.low_pct))
+      : null;
+  if (isErrorSection(quota) || quota === null || typeof quota !== "object") {
+    sectionNote(card, "quota", quota);
+  } else {
+    const providers =
+      quota.providers !== null && typeof quota.providers === "object" && !Array.isArray(quota.providers)
+        ? quota.providers
+        : {};
+    const names = Object.keys(providers).sort();
+    if (names.length === 0) {
+      const empty = textEl("p", "No providers configured.");
+      empty.className = "row__text";
+      card.appendChild(empty);
+    }
+    const rows = limitRows(card);
+    for (const name of names) {
+      const info =
+        providers[name] !== null && typeof providers[name] === "object" ? providers[name] : {};
+      const windows = providerWindows(info);
+      const ids = Object.keys(windows).sort();
+      const tightest = providerTightest(info);
+      if (ids.length === 0) {
+        rows.appendChild(providerRow(name, null, info, null, tightest, low, nowMs));
+      } else {
+        for (const id of ids) {
+          const window = windows[id] !== null && typeof windows[id] === "object" ? windows[id] : null;
+          rows.appendChild(providerRow(name, id, info, window, tightest, low, nowMs));
+        }
+      }
+    }
+  }
+  sowhat(card, limitsProvider !== null && typeof limitsProvider === "object" ? limitsProvider.so_what : null);
+  return card;
+}
+
+function recordedBucket(bucket) {
+  if (bucket === null || typeof bucket !== "object") {
+    return false;
+  }
+  return (
+    (typeof bucket.remaining === "number" && Number.isFinite(bucket.remaining)) ||
+    (typeof bucket.limit === "number" && Number.isFinite(bucket.limit))
+  );
+}
+
+function renderGithubCard(github, limitsGithub, nowMs) {
+  const card = limitCard(
+    "gh-h",
+    "GitHub request budget",
+    "Shared by every project on this host; the pacer slows calls before it runs out.",
+  );
+  if (isErrorSection(github) || github === null || typeof github !== "object") {
+    sectionNote(card, "github", github);
+  } else {
+    const buckets =
+      github.buckets !== null && typeof github.buckets === "object" ? github.buckets : {};
+    const rest = recordedBucket(buckets.rest) ? buckets.rest : null;
+    const graphql = recordedBucket(buckets.graphql) ? buckets.graphql : null;
+    const first = rest !== null ? rest : graphql;
+    const left = first !== null ? numberOrNull(first.remaining) : null;
+    const cap = first !== null ? numberOrNull(first.limit) : null;
+    const big = document.createElement("p");
+    big.className = "big-num";
+    if (left === null) {
+      big.textContent = "No reading yet";
+    } else {
+      big.appendChild(document.createTextNode(groupDigits(left) + " "));
+      const small = textEl(
+        "small",
+        cap === null ? "left (limit not reported)" : "of " + groupDigits(cap) + " left",
+      );
+      big.appendChild(small);
+    }
+    card.appendChild(big);
+    const names = [
+      ["REST", buckets.rest],
+      ["GraphQL", buckets.graphql],
+    ];
+    const rows = limitRows(card);
+    for (const [label, bucket] of names) {
+      if (!recordedBucket(bucket)) {
+        continue;
+      }
+      const row = document.createElement("li");
+      row.className = "row";
+      row.appendChild(rowLabel(label, null));
+      let fill = null;
+      if (
+        typeof bucket.remaining === "number" &&
+        typeof bucket.limit === "number" &&
+        Number.isFinite(bucket.remaining) &&
+        Number.isFinite(bucket.limit) &&
+        bucket.limit > 0
+      ) {
+        fill = ((bucket.limit - bucket.remaining) / bucket.limit) * 100;
+        if (bucket.remaining < 0) {
+          fill = 100;
+        }
+      }
+      let tone = null;
+      if (bucket.remaining === 0) {
+        tone = "err";
+      }
+      row.appendChild(meter(fill, tone, null));
+      const resetsAt = bucket.resets_at;
+      const value =
+        typeof resetsAt === "number" && Number.isFinite(resetsAt)
+          ? "resets " + formatClock(resetsAt)
+          : "reset time not reported";
+      row.appendChild(rowValueText(value));
+      rows.appendChild(row);
+    }
+  }
+  sowhat(card, limitsGithub !== null && typeof limitsGithub === "object" ? limitsGithub.so_what : null);
+  return card;
+}
+
+function numberOrNull(value) {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function reservedShare(charged, total) {
+  const part = numberOrNull(charged);
+  const whole = numberOrNull(total);
+  if (part === null || whole === null || whole <= 0 || part < 0) {
+    return null;
+  }
+  return (part / whole) * 100;
+}
+
+function renderSlotsCard(capacity, drive, resources, limitsSlots, nowMs) {
+  const card = limitCard(
+    "host-h",
+    "Slots and host",
+    "How many agents may run, and what the host can take.",
+  );
+  const rows = limitRows(card);
+  const cap =
+    !isErrorSection(capacity) && capacity !== null && typeof capacity === "object"
+      ? capacity
+      : null;
+  const drv =
+    !isErrorSection(drive) && drive !== null && typeof drive === "object" ? drive : null;
+  const res =
+    !isErrorSection(resources) && resources !== null && typeof resources === "object"
+      ? resources
+      : null;
+  if (cap === null) {
+    sectionNote(card, "capacity", capacity);
+  } else {
+    const total = numberOrNull(cap.total_cap);
+    const live = numberOrNull(cap.live);
+    const row = document.createElement("li");
+    row.className = "row";
+    row.appendChild(rowLabel("Agent slots", null));
+    row.appendChild(meter(total !== null && total > 0 && live !== null ? (live / total) * 100 : null, null, null));
+    row.appendChild(
+      rowValueText(total !== null && live !== null ? live + " of " + total : "not reported"),
+    );
+    rows.appendChild(row);
+  }
+  if (drv === null) {
+    sectionNote(card, "drive", drive);
+  } else {
+    const today = numberOrNull(drv.starts_today);
+    const max = numberOrNull(drv.max_starts_per_day);
+    const row = document.createElement("li");
+    row.className = "row";
+    row.appendChild(rowLabel("Daily starts", null));
+    row.appendChild(meter(today !== null && max !== null && max > 0 ? (today / max) * 100 : null, null, null));
+    row.appendChild(
+      rowValueText(today !== null && max !== null ? today + " of " + max : "not reported"),
+    );
+    rows.appendChild(row);
+  }
+  if (res === null) {
+    sectionNote(card, "resources", resources);
+  } else {
+    const pressure =
+      res.pressure !== null && typeof res.pressure === "object" ? res.pressure : {};
+    const charged =
+      res.charged !== null && typeof res.charged === "object" ? res.charged : {};
+    const load = numberOrNull(pressure.load_per_cpu);
+    const ncpu = numberOrNull(pressure.ncpu);
+    const cpuRow = document.createElement("li");
+    cpuRow.className = "row";
+    cpuRow.appendChild(rowLabel("CPU", null));
+    let cpuTone = null;
+    if (pressure.saturated === true) {
+      cpuTone = "err";
+    }
+    cpuRow.appendChild(
+      meter(load === null ? null : load * 100, cpuTone, reservedShare(charged.cpu_m, ncpu !== null ? ncpu * 1000 : null)),
+    );
+    cpuRow.appendChild(
+      rowValueText(load === null ? "not reported" : Math.round(load * 100) + "% busy"),
+    );
+    rows.appendChild(cpuRow);
+    const totalMb = numberOrNull(pressure.mem_total_mb);
+    const availMb = numberOrNull(pressure.mem_available_mb);
+    const saneMem =
+      totalMb !== null && totalMb > 0 && availMb !== null && availMb >= 0 && availMb <= totalMb;
+    const memRow = document.createElement("li");
+    memRow.className = "row";
+    memRow.appendChild(rowLabel("Memory", null));
+    let memTone = null;
+    if (pressure.saturated === true) {
+      memTone = "err";
+    }
+    memRow.appendChild(
+      meter(
+        saneMem ? ((totalMb - availMb) / totalMb) * 100 : null,
+        memTone,
+        reservedShare(charged.memory_mb, totalMb),
+      ),
+    );
+    memRow.appendChild(
+      rowValueText(
+        saneMem ? Math.round(((totalMb - availMb) / totalMb) * 100) + "% used" : "not reported",
+      ),
+    );
+    rows.appendChild(memRow);
+  }
+  if (cap !== null) {
+    const byProject =
+      cap.by_project !== null && typeof cap.by_project === "object" && !Array.isArray(cap.by_project)
+        ? cap.by_project
+        : {};
+    const names = Object.keys(byProject).sort();
+    if (names.length > 0) {
+      const shares =
+        Array.isArray(cap.shares) ? cap.shares.filter((row) => row !== null && typeof row === "object") : [];
+      const ceilingFor = (name) => {
+        const found = shares.find((row) => row.name === name);
+        const ceiling = found !== undefined ? found.ceiling : null;
+        return typeof ceiling === "number" && Number.isInteger(ceiling) ? ceiling : null;
+      };
+      const row = document.createElement("li");
+      row.className = "row";
+      row.appendChild(rowLabel("Shares", null));
+      const text = textEl(
+        "span",
+        names
+          .map((name) => {
+            const live = numberOrNull(byProject[name]);
+            const ceiling = ceilingFor(name);
+            if (live === null) {
+              return name + " not reported";
+            }
+            return ceiling === null ? name + " " + live : name + " " + live + " of " + ceiling;
+          })
+          .join(", "),
+      );
+      text.className = "row__text small";
+      row.appendChild(text);
+      row.appendChild(rowValueText(""));
+      rows.appendChild(row);
+    }
+  }
+  sowhat(card, limitsSlots !== null && typeof limitsSlots === "object" ? limitsSlots.so_what : null);
+  return card;
+}
+
+function renderDiskCard(disk, limitsDisk) {
+  const card = limitCard("disk-h", "Disk", "The state and cache disks korapy writes to.");
+  if (isErrorSection(disk) || disk === null || typeof disk !== "object") {
+    sectionNote(card, "disk", disk);
+  } else {
+    const paths = Array.isArray(disk.paths) ? disk.paths : null;
+    if (paths === null) {
+      card.appendChild(dataNote("The disk section carries no path list."));
+    } else {
+      const rows = limitRows(card);
+      for (const entry of paths) {
+        const row = document.createElement("li");
+        row.className = "row";
+        const path = entry !== null && typeof entry === "object" && typeof entry.path === "string" ? entry.path : null;
+        const label = textEl("span", path === null ? "unknown path" : path);
+        label.className = "row__label mono";
+        row.appendChild(label);
+        if (entry !== null && typeof entry === "object" && typeof entry.error === "string") {
+          const text = textEl("span", "could not be read: " + entry.error);
+          text.className = "row__text";
+          row.appendChild(text);
+          row.appendChild(rowValueText(""));
+          rows.appendChild(row);
+          continue;
+        }
+        const total = entry !== null && typeof entry === "object" ? numberOrNull(entry.total) : null;
+        const used = entry !== null && typeof entry === "object" ? numberOrNull(entry.used) : null;
+        const free = entry !== null && typeof entry === "object" ? numberOrNull(entry.free) : null;
+        const sane = total !== null && total > 0 && used !== null && used >= 0 && free !== null && free >= 0;
+        const full = sane && (free === 0 || used >= total);
+        row.appendChild(meter(sane ? (used / total) * 100 : null, full ? "err" : null, null));
+        row.appendChild(rowValueText(sane ? formatBytes(free) + " free" : "not reported"));
+        rows.appendChild(row);
+      }
+    }
+  }
+  sowhat(card, limitsDisk !== null && typeof limitsDisk === "object" ? limitsDisk.so_what : null);
+  return card;
+}
+
+function loopStatusWord(holds) {
+  const loop = holds !== null && typeof holds === "object" ? holds.loop : null;
+  if (loop === null || typeof loop !== "object") {
+    return null;
+  }
+  if (loop.paused === true) {
+    return "paused";
+  }
+  if (loop.frozen === true) {
+    return "frozen";
+  }
+  if (loop.paused === false && loop.frozen === false) {
+    return "running";
+  }
+  return null;
+}
+
+function renderHeldCard(holds, drive, nowMs) {
+  const card = limitCard("held-h", "Held and paused", "Everything a person stopped on purpose, and why.");
+  if (isErrorSection(drive)) {
+    sectionNote(card, "drive", drive);
+  }
+  if (isErrorSection(holds)) {
+    sectionNote(card, "holds", holds);
+  }
+  const rows = limitRows(card);
+  const status = loopStatusWord(holds);
+  const loopRow = document.createElement("li");
+  loopRow.className = "row";
+  loopRow.appendChild(rowLabel("Loop", null));
+  const loop =
+    holds !== null && typeof holds === "object" && holds.loop !== null && typeof holds.loop === "object"
+      ? holds.loop
+      : {};
+  let text = "No pass recorded.";
+  if (typeof loop.reason === "string" && loop.reason !== "" && status !== "running") {
+    text = loop.reason;
+  } else if (!isErrorSection(drive) && drive !== null && typeof drive === "object") {
+    const lastPass = parseEpoch(drive.last_pass_at);
+    if (typeof lastPass === "number") {
+      const exit = drive.last_exit;
+      const outcome = exit === 0 ? "finished cleanly" : "exit " + String(exit);
+      text = "last pass " + formatStampAge(lastPass, nowMs) + ", " + outcome;
+    }
+  }
+  const body = textEl("span", text);
+  body.className = "row__text";
+  loopRow.appendChild(body);
+  if (status === "paused" || status === "frozen") {
+    loopRow.appendChild(rowValuePill(status, "held"));
+  } else if (status === "running") {
+    loopRow.appendChild(rowValuePill("running", "ok"));
+  } else {
+    loopRow.appendChild(rowValueText("unknown"));
+  }
+  rows.appendChild(loopRow);
+  const tickets =
+    holds !== null && typeof holds === "object" && Array.isArray(holds.tickets) ? holds.tickets : [];
+  for (const ticket of tickets) {
+    if (ticket === null || typeof ticket !== "object" || typeof ticket.ref !== "string") {
+      continue;
+    }
+    const row = document.createElement("li");
+    row.className = "row";
+    const ref = textEl("span", ticket.ref);
+    ref.className = "row__label mono";
+    row.appendChild(ref);
+    const parts = [];
+    if (typeof ticket.reason === "string" && ticket.reason !== "") {
+      parts.push(ticket.reason);
+    }
+    if (typeof ticket.by === "string" && ticket.by !== "") {
+      parts.push("by " + ticket.by);
+    }
+    if (typeof ticket.since === "number" && Number.isFinite(ticket.since)) {
+      parts.push(formatStampAge(ticket.since * 1000, nowMs));
+    }
+    const detail = textEl("span", parts.length > 0 ? parts.join(", ") : "hold label");
+    detail.className = "row__text";
+    row.appendChild(detail);
+    row.appendChild(rowValuePill("held", "held"));
+    rows.appendChild(row);
+  }
+  const locks =
+    holds !== null && typeof holds === "object" && Array.isArray(holds.area_locks) ? holds.area_locks : [];
+  for (const lock of locks) {
+    if (lock === null || typeof lock !== "object" || typeof lock.area !== "string" || typeof lock.holder !== "string") {
+      continue;
+    }
+    const row = document.createElement("li");
+    row.className = "row";
+    row.appendChild(rowLabel("Area lock", null));
+    const detail = textEl("span", lock.area + " locked by " + lock.holder);
+    detail.className = "row__text";
+    row.appendChild(detail);
+    row.appendChild(rowValueText(""));
+    rows.appendChild(row);
+  }
+  return card;
+}
+
+function renderWaitingCard(drive, plan, nowMs) {
+  const card = limitCard(
+    "wait-h",
+    "Waiting on a limit",
+    "Tickets the loop wanted to start but did not, with the limit that said no.",
+  );
+  if (isErrorSection(drive) || drive === null || typeof drive !== "object") {
+    sectionNote(card, "drive", drive);
+    return card;
+  }
+  const waits = Array.isArray(drive.waits) ? drive.waits : null;
+  if (waits === null) {
+    card.appendChild(dataNote("The waiting list is unreadable."));
+    return card;
+  }
+  if (waits.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "empty";
+    const mark = document.createElement("span");
+    mark.className = "empty__mark";
+    empty.appendChild(mark);
+    const title = textEl("p", "Nothing waits on a limit");
+    title.className = "empty__title";
+    empty.appendChild(title);
+    let small = "A ticket that waits shows here with the limit that stopped it.";
+    const nextIn =
+      plan !== null && typeof plan === "object" ? plan.next_pass_in_s : null;
+    if (typeof nextIn === "number" && Number.isFinite(nextIn) && nextIn >= 0) {
+      small = "Next pass " + formatCountdown(nextIn * 1000, nowMs) + ". " + small;
+    }
+    const note = textEl("p", small);
+    note.className = "small";
+    empty.appendChild(note);
+    card.appendChild(empty);
+    return card;
+  }
+  const rows = limitRows(card);
+  for (const entry of waits) {
+    if (entry === null || typeof entry !== "object" || typeof entry.ticket !== "string") {
+      continue;
+    }
+    const row = document.createElement("li");
+    row.className = "row";
+    const ref = textEl("span", entry.ticket);
+    ref.className = "row__label mono";
+    row.appendChild(ref);
+    const reason = textEl(
+      "span",
+      typeof entry.reason === "string" && entry.reason !== "" ? entry.reason : "no reason recorded",
+    );
+    reason.className = "row__text";
+    row.appendChild(reason);
+    row.appendChild(rowValueText(""));
+    rows.appendChild(row);
+  }
+  return card;
+}
+
+function renderLimits(holder) {
+  const head = document.createElement("div");
+  head.className = "view-head";
+  const title = textEl("h1", "Limits");
+  title.className = "view-title";
+  head.appendChild(title);
+  const sub = textEl("span", "Every allowance and cap that can make work wait, and what it means now.");
+  sub.className = "t3 small";
+  head.appendChild(sub);
+  holder.appendChild(head);
+  const doc = state.doc;
+  if (doc === null || typeof doc !== "object") {
+    const pending = textEl("p", "No snapshot yet.");
+    pending.className = "row__text";
+    holder.appendChild(pending);
+    return;
+  }
+  const nowMs = state.snapshotNowS * 1000;
+  const limits = doc.limits !== null && typeof doc.limits === "object" ? doc.limits : {};
+  renderVerdict(holder, limits.verdict);
+  const grid = document.createElement("div");
+  grid.className = "limit-grid";
+  grid.appendChild(renderProviderCard(doc.quota, limits.provider, nowMs));
+  grid.appendChild(renderGithubCard(doc.github, limits.github, nowMs));
+  grid.appendChild(renderSlotsCard(doc.capacity, doc.drive, doc.resources, limits.slots, nowMs));
+  grid.appendChild(renderDiskCard(doc.disk, limits.disk, nowMs));
+  grid.appendChild(renderHeldCard(doc.holds, doc.drive, nowMs));
+  grid.appendChild(renderWaitingCard(doc.drive, doc.plan, nowMs));
+  holder.appendChild(grid);
 }
 
 function logHash(project, kind) {
@@ -680,11 +1450,17 @@ async function poll() {
   state.needsToken = false;
   renderFreshness();
   renderOffline();
-  if (
-    parseRoute(window.location.hash).view === "log" &&
-    (logState.loaded || logState.failed)
-  ) {
+  const route = parseRoute(window.location.hash);
+  if (route.view === "log" && (logState.loaded || logState.failed)) {
     refreshLog();
+  }
+  // A fresh snapshot redraws the limits view, unless the person is
+  // interacting with it: polling never steals focus.
+  if (route.view === "limits") {
+    const holder = document.getElementById("view");
+    if (holder !== null && !holder.contains(document.activeElement)) {
+      renderView(route);
+    }
   }
 }
 
