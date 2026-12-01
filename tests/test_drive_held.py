@@ -1,0 +1,239 @@
+"""A worktree held by another launcher's live unit blocks the start.
+
+`drive.foreign_worktree_holders` maps those worktrees to their holders
+from the systemd units' working directories; the gate turns the map
+into a foreign-held skip, and the launch path refuses the same way.
+Fakes only: no systemd, no network, no real clones.
+"""
+
+import io
+import os
+import subprocess
+import tempfile
+import unittest
+
+from korapy import drive, projects, units
+from tests.test_drive import stored
+from tests.test_drive_claims import FakeLauncher, drive_pass
+from tests.test_tracker import FakeTracker, reading
+
+TOML = """\
+[[repo]]
+name = "lib"
+clone = { path = "clones/lib" }
+tracker.repo = "acme/lib"
+
+[[repo]]
+name = "my-repo"
+clone = { path = "clones/my-repo" }
+tracker.repo = "acme/my-repo"
+"""
+
+
+def done(argv, returncode=0, stdout="", stderr=""):
+    return subprocess.CompletedProcess(argv, returncode, stdout, stderr)
+
+
+class TableRun:
+    """A `run` fake answering list-units and show from a unit table."""
+
+    def __init__(self, states, workdirs=None, error=None):
+        self.states = states
+        self.workdirs = workdirs or {}
+        self.error = error
+        self.calls = []
+
+    def __call__(self, argv, timeout=None):
+        self.calls.append(list(argv))
+        if self.error is not None:
+            raise self.error
+        if argv[2] == "list-units":
+            lines = [
+                f"{name}.service loaded {state} running" for name, state in self.states.items()
+            ]
+            return done(argv, stdout="".join(line + "\n" for line in lines))
+        assert argv[2] == "show"
+        blocks = []
+        for name in argv[3:]:
+            if name.startswith("--"):
+                continue
+            short = name[: -len(".service")] if name.endswith(".service") else name
+            blocks.append(
+                f"Id={short}.service\n"
+                f"ActiveState={self.states.get(short, 'inactive')}\n"
+                f"WorkingDirectory={self.workdirs.get(short, '')}"
+            )
+        return done(argv, stdout="".join(block + "\n\n" for block in blocks))
+
+
+def porcelain(entries):
+    """Porcelain `git worktree list` output for `{path: branch}` entries."""
+    lines = []
+    for path, branch in entries:
+        lines.append(f"worktree {path}")
+        if branch:
+            lines.append(f"branch refs/heads/{branch}")
+        lines.append("")
+    return "\n".join(lines)
+
+
+class ForeignHoldersTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-held-")
+        self.addCleanup(self.tmp.cleanup)
+        self.ops = os.path.join(self.tmp.name, "ops")
+        os.makedirs(self.ops)
+        with open(os.path.join(self.ops, "korapy.toml"), "w", encoding="utf-8") as handle:
+            handle.write(TOML)
+        self.clones = {}
+        for short in ("lib", "my-repo"):
+            clone = os.path.join(self.ops, "clones", short)
+            os.makedirs(os.path.join(clone, ".git"))
+            self.clones[short] = os.path.realpath(clone)
+        self.registered = [projects.Project(name="blue", unit_prefix="blue-agent-", root=self.ops)]
+        self.driven = {"blue": ("acme/lib", "acme/my-repo")}
+        self.lists = {}
+
+    def worktree(self, short, number, slug):
+        return os.path.join(self.clones[short], ".worktrees", f"{number}-{slug}")
+
+    def git(self, args, cwd):
+        assert args[:2] == ["worktree", "list"], args
+        return done(args, stdout=self.lists.get(cwd, ""))
+
+    def holders(self, states, workdirs=None, live_units=frozenset(), lists=None):
+        if lists is not None:
+            self.lists = lists
+        return drive.foreign_worktree_holders(
+            self.registered,
+            self.driven,
+            live_units,
+            run=TableRun(states, workdirs),
+            git=self.git,
+        )
+
+    def test_a_foreign_live_holder_of_a_listed_worktree_is_reported(self):
+        path = self.worktree("lib", 5, "add-the-thing")
+        lists = {self.clones["lib"]: porcelain([(path, "feat/5-add-the-thing")])}
+        found = self.holders({"foreign-u": "active"}, {"foreign-u": path}, lists=lists)
+        self.assertEqual(found, {("acme/lib", 5): "foreign-u"})
+
+    def test_an_inactive_holder_is_ignored(self):
+        path = self.worktree("lib", 5, "add-the-thing")
+        lists = {self.clones["lib"]: porcelain([(path, "feat/5-add-the-thing")])}
+        found = self.holders({"foreign-u": "inactive"}, {"foreign-u": path}, lists=lists)
+        self.assertEqual(found, {})
+
+    def test_a_same_ticket_registered_live_unit_is_not_foreign(self):
+        path = self.worktree("lib", 5, "add-the-thing")
+        lists = {self.clones["lib"]: porcelain([(path, "feat/5-add-the-thing")])}
+        found = self.holders(
+            {"blue-agent-lib-5": "active"},
+            {"blue-agent-lib-5": path},
+            live_units=frozenset({("acme/lib", 5)}),
+            lists=lists,
+        )
+        self.assertEqual(found, {})
+
+    def test_a_holder_outside_any_listed_worktree_is_ignored(self):
+        lists = {self.clones["lib"]: porcelain([])}
+        found = self.holders({"foreign-u": "active"}, {"foreign-u": "/elsewhere/5-x"}, lists=lists)
+        self.assertEqual(found, {})
+
+    def test_the_same_number_in_another_repo_is_not_confused(self):
+        lib = self.worktree("lib", 5, "add-the-thing")
+        repo = self.worktree("my-repo", 5, "other-thing")
+        lists = {
+            self.clones["lib"]: porcelain([(lib, "feat/5-add-the-thing")]),
+            self.clones["my-repo"]: porcelain([(repo, "feat/5-other-thing")]),
+        }
+        found = self.holders({"foreign-u": "active"}, {"foreign-u": repo}, lists=lists)
+        self.assertEqual(found, {("acme/my-repo", 5): "foreign-u"})
+
+    def test_detached_and_bare_entries_are_skipped(self):
+        path = self.worktree("lib", 5, "add-the-thing")
+        lists = {self.clones["lib"]: porcelain([(path, "")])}
+        found = self.holders({"foreign-u": "active"}, {"foreign-u": path}, lists=lists)
+        self.assertEqual(found, {})
+
+    def test_a_failed_worktree_listing_skips_only_that_repo(self):
+        repo = self.worktree("my-repo", 5, "other-thing")
+
+        def git(args, cwd):
+            if cwd == self.clones["lib"]:
+                return done(args, returncode=1, stderr="nope")
+            return done(args, stdout=porcelain([(repo, "feat/5-other-thing")]))
+
+        found = drive.foreign_worktree_holders(
+            self.registered,
+            self.driven,
+            frozenset(),
+            run=TableRun({"foreign-u": "active"}, {"foreign-u": repo}),
+            git=git,
+        )
+        self.assertEqual(found, {("acme/my-repo", 5): "foreign-u"})
+
+    def test_an_unreachable_bus_propagates(self):
+        with self.assertRaises(units.Unreachable):
+            drive.foreign_worktree_holders(
+                self.registered,
+                self.driven,
+                frozenset(),
+                run=TableRun({}, error=OSError("no bus")),
+                git=self.git,
+            )
+
+
+class HeldPlanTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-held-plan-")
+        self.addCleanup(self.tmp.cleanup)
+        self.db = os.path.join(self.tmp.name, "board.sqlite")
+        self.lock = os.path.join(self.tmp.name, "drive.lock")
+        self.policies = os.path.join(self.tmp.name, "policies")
+        os.makedirs(self.policies)
+
+    def test_plan_names_the_foreign_holder_instead_of_a_fresh_start(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        fake = FakeTracker([reading(repo="app", number=7, title="Title 7", updated_at=1900.0)])
+        launcher = FakeLauncher()
+        out, err = io.StringIO(), io.StringIO()
+        code = drive_pass(
+            store,
+            self.lock,
+            out,
+            err,
+            plan=True,
+            found=[("blue", [("app", 7, "start")])],
+            policy_dir=self.policies,
+            fake_tracker=fake,
+            launcher=launcher,
+            held_worktrees={("app", 7): "foreign-u"},
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("foreign", out.getvalue())
+        self.assertIn("foreign-u", out.getvalue())
+        self.assertNotIn("fresh start", out.getvalue())
+        self.assertEqual(launcher.calls, [])
+
+    def test_the_claiming_pass_never_launches_into_a_held_worktree(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        fake = FakeTracker([reading(repo="app", number=7, title="Title 7", updated_at=1900.0)])
+        launcher = FakeLauncher()
+        out, err = io.StringIO(), io.StringIO()
+        code = drive_pass(
+            store,
+            self.lock,
+            out,
+            err,
+            found=[("blue", [("app", 7, "start")])],
+            policy_dir=self.policies,
+            fake_tracker=fake,
+            launcher=launcher,
+            held_worktrees={("app", 7): "foreign-u"},
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(launcher.calls, [])
+        self.assertIn("foreign-u", out.getvalue())

@@ -402,6 +402,14 @@ Per-candidate gate order, cheapest first:
    "unreadable"), and so does a repository past the
    `drive.pulls_max_calls` setting (default in [`configuration.md`](configuration.md))
    cap (skip, record "pulls lookup limited").
+   A candidate whose worktree a live unit of another launcher
+   already holds skips as held by a foreign launcher, naming the
+   unit, instead of a fresh start: the pass reads every user unit's
+   working directory once, so a launcher no registry knows still
+   blocks a conflicting start, while our own live units keep their
+   existing verdicts. The same check runs inside the launch and
+   resume paths, so a held worktree refuses with exit 2 even when
+   the pass did not see it.
    A `fix`, `resume`, or takeover `review` on a claimed row reads the same row pulls:
    unreadable pulls refuse it with the cause named, and a hold label
    on a linked pull hold-skips it. `--plan` builds rows with no pulls

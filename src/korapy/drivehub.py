@@ -495,6 +495,7 @@ def cmd_drive(args: argparse.Namespace) -> int:
                 review_reader=inputs["review_reader"],
                 driven=inputs["driven"],
                 as_json=getattr(args, "json", False),
+                held_worktrees=inputs["held_worktrees"],
             )
         try:
             registered = projects.load_all()
