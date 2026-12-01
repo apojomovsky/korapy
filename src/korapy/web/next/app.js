@@ -10,6 +10,15 @@
 
 import { STAGES } from "./words.js";
 import {
+  buildAgentPane,
+  findAgent,
+  formatSpan,
+  renderUnknownPane,
+  stopPeek,
+  ticketRefOf,
+  updateAgentPane,
+} from "./agent.js";
+import {
   ACTIVITY_CAP,
   ACTIVITY_LIMIT_MAX,
   ACTIVITY_PAGE,
@@ -44,7 +53,6 @@ const PLACEHOLDERS = {
   home: "The home view lands in a later ticket.",
   tickets: "The tickets view lands in a later ticket.",
   ticket: "The ticket detail lands in a later ticket.",
-  agent: "The agent pane lands in a later ticket.",
 };
 
 const state = {
@@ -55,6 +63,17 @@ const state = {
   needsToken: false,
 };
 
+// The open agent pane: the live refs the polls write into and the id
+// they belong to. Escape returns focus by id, never by node: the old
+// view is destroyed on navigation, so a stored node is always detached.
+// The id is re-queried as a row link carrying data-agent-id in the
+// fresh view (a no-op until the home and tickets views list rows).
+let paneRefs = null;
+let paneAgentId = null;
+let agentOpenerId = null;
+// The Escape handoff: the key press stores the pane's id here and
+// navigates home; the home render below hands focus to the row link.
+let pendingAgentFocus = null;
 // The log view over the merged activity feed: newest first, every
 // entry tagged with its project. The project filter defaults to all
 // (a merged feed, never the old per-project picker); "load older"
@@ -92,6 +111,17 @@ function parseLogQuery(raw) {
   };
 }
 
+// The pane id off the hash: copy-link encodes it, so the router
+// decodes it back. A hand-typed hash no encoder ever wrote keeps
+// its raw slice instead of missing the pane.
+function decodeAgentId(raw) {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
 function parseRoute(raw) {
   const hash = (raw || "").split("?")[0];
   if (hash === "" || hash === "#" || hash === "#/") {
@@ -116,9 +146,9 @@ function parseRoute(raw) {
     }
   }
   if (hash.startsWith("#/a/")) {
-    const id = hash.slice("#/a/".length);
-    if (id !== "" && id.indexOf("/") === -1) {
-      return { view: "agent", id };
+    const raw = hash.slice("#/a/".length);
+    if (raw !== "" && raw.indexOf("/") === -1) {
+      return { view: "agent", id: decodeAgentId(raw) };
     }
   }
   return { view: "home", notice: "Unknown view. Showing Home instead." };
@@ -154,26 +184,11 @@ function formatTime(nowS) {
   return pad(date.getHours()) + ":" + pad(date.getMinutes()) + ":" + pad(date.getSeconds());
 }
 
-function formatAge(ageS) {
-  if (ageS < 60) {
-    return ageS + " s";
-  }
-  const mins = Math.floor(ageS / 60);
-  if (mins < 60) {
-    return mins + " min";
-  }
-  const hours = Math.floor(mins / 60);
-  if (hours < 48) {
-    return hours + " h";
-  }
-  return Math.floor(hours / 24) + " d";
-}
-
 function freshnessText() {
   if (state.snapshotNowS === null) {
     return "data as of --";
   }
-  return "data as of " + formatTime(state.snapshotNowS) + ", " + formatAge(state.ageS) + " old";
+  return "data as of " + formatTime(state.snapshotNowS) + ", " + formatSpan(state.ageS) + " old";
 }
 
 function renderFreshness() {
@@ -196,7 +211,7 @@ function renderOffline() {
     banner.textContent = "Cannot reach the server; no data yet.";
   } else {
     banner.textContent =
-      "Cannot reach the server; showing data from " + formatAge(state.ageS) + " ago.";
+      "Cannot reach the server; showing data from " + formatSpan(state.ageS) + " ago.";
   }
 }
 
@@ -222,8 +237,68 @@ function renderNotice(route) {
   }
 }
 
-function ticketRef(route) {
-  return route.repo === null ? "#" + route.number : route.repo + "#" + route.number;
+function effectiveNowS() {
+  if (state.snapshotNowS === null) {
+    return null;
+  }
+  return state.snapshotNowS + state.ageS;
+}
+
+// The agent route: the pane for a listed id, the miss wording for an
+// unknown one, a loading card until the first snapshot arrives. A
+// snapshot refresh writes the facts in place, so focus never moves;
+// only a new id rebuilds the pane and restarts the peek.
+function renderAgentRoute(route) {
+  document.title = "Agent " + route.id + " - korapy";
+  const holder = document.getElementById("view");
+  if (state.doc === null) {
+    stopPeek();
+    paneRefs = null;
+    paneAgentId = null;
+    agentOpenerId = null;
+    holder.replaceChildren();
+    const section = document.createElement("section");
+    section.className = "card";
+    section.setAttribute("aria-label", "Agent");
+    const heading = textEl("h1", "Agent");
+    heading.className = "visually-hidden";
+    section.appendChild(heading);
+    section.appendChild(textEl("p", "Loading agent " + route.id + "."));
+    holder.appendChild(section);
+    return;
+  }
+  const agent = findAgent(state.doc, route.id);
+  if (agent === null) {
+    stopPeek();
+    paneRefs = null;
+    paneAgentId = null;
+    agentOpenerId = null;
+    renderUnknownPane(holder, route.id);
+    return;
+  }
+  if (paneAgentId !== route.id || paneRefs === null) {
+    stopPeek();
+    holder.replaceChildren();
+    agentOpenerId = route.id;
+    paneRefs = buildAgentPane(holder, {
+      agent,
+      doc: state.doc,
+      nowS: effectiveNowS(),
+      token: readToken(),
+    });
+    paneAgentId = route.id;
+    return;
+  }
+  updateAgentPane(paneRefs, { agent, doc: state.doc, nowS: effectiveNowS() });
+}
+
+function leaveAgentPane() {
+  if (paneRefs !== null) {
+    stopPeek();
+    paneRefs = null;
+    paneAgentId = null;
+  }
+  agentOpenerId = null;
 }
 
 function renderView(route) {
@@ -233,7 +308,6 @@ function renderView(route) {
     limits: "Limits",
     log: "Log",
     ticket: "Ticket",
-    agent: "Agent",
   };
   const title = titles[route.view] || "Home";
   document.title = title + " - korapy";
@@ -258,12 +332,8 @@ function renderView(route) {
   heading.className = route.view === "home" ? "visually-hidden" : "card__title";
   section.appendChild(heading);
   if (route.view === "ticket") {
-    const ref = textEl("p", ticketRef(route));
-    ref.className = "ref";
-    section.appendChild(ref);
-  }
-  if (route.view === "agent") {
-    const ref = textEl("p", route.id);
+    const named = ticketRefOf(route.repo, route.number);
+    const ref = textEl("p", named === null ? "#" + route.number : named);
     ref.className = "ref";
     section.appendChild(ref);
   }
@@ -478,6 +548,11 @@ function providerResetNote(window, nowMs) {
   return "Resets " + formatClock(resetsAt) + " local, " + line + ".";
 }
 
+// Two duration wordings coexist by decision. Pane durations (running
+// for, last output age) and the shell freshness line use the shared
+// agent.js formatSpan in seconds words; stamped readings here (quota
+// reads, pass times, ticket ages) use fmt.js formatAge. Each side is
+// pinned by its own tests; unifying them would rewrite limits copy.
 function providerReadNote(info, tightest, nowMs) {
   if (info.stale) {
     if (info.stale_reason === "reader failed") {
@@ -1451,6 +1526,9 @@ async function poll() {
   renderFreshness();
   renderOffline();
   const route = parseRoute(window.location.hash);
+  if (route.view === "agent") {
+    renderAgentRoute(route);
+  }
   if (route.view === "log" && (logState.loaded || logState.failed)) {
     refreshLog();
   }
@@ -1473,16 +1551,60 @@ function tick() {
   if (state.offline) {
     renderOffline();
   }
+  if (parseRoute(window.location.hash).view === "agent" && paneRefs !== null) {
+    renderAgentRoute(parseRoute(window.location.hash));
+  }
+}
+
+// The focus handoff: after Escape navigates home, the fresh view
+// hands focus to the row link carrying the pane's agent id. A view
+// with no such row (today: every view) is a silent no-op.
+function focusAgentRow() {
+  if (pendingAgentFocus === null) {
+    return;
+  }
+  const id = pendingAgentFocus;
+  pendingAgentFocus = null;
+  const row = document.querySelector('[data-agent-id="' + id + '"]');
+  if (row instanceof HTMLElement) {
+    row.focus();
+  }
 }
 
 function render() {
   const route = parseRoute(window.location.hash);
   renderNav(route);
   renderNotice(route);
-  renderView(route);
+  if (route.view === "agent") {
+    renderAgentRoute(route);
+  } else {
+    leaveAgentPane();
+    renderView(route);
+    focusAgentRow();
+  }
   renderFreshness();
   renderOffline();
 }
+
+// Escape closes the agent pane and returns focus to the row that
+// opened it. The press only records the pane's id and navigates
+// home; the home render moves focus, after the fresh view exists.
+// Polling never moves focus; only this hand press does.
+window.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape") {
+    return;
+  }
+  if (event.target instanceof HTMLElement && (event.target.tagName === "INPUT" || event.target.tagName === "TEXTAREA")) {
+    return;
+  }
+  if (parseRoute(window.location.hash).view !== "agent") {
+    return;
+  }
+  event.preventDefault();
+  pendingAgentFocus = agentOpenerId;
+  agentOpenerId = null;
+  window.location.hash = "#/";
+});
 
 window.addEventListener("hashchange", render);
 render();
