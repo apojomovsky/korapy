@@ -243,18 +243,22 @@ class BoardReader:
         The owner queries ask one login as both halves; the losing half's
         ``NOT_FOUND`` noise rides beside the winning half's data, which
         ``gh.graphql`` refuses to return, so this goes through the one
-        two-alias helper instead. Rate limits map like any other read.
+        two-alias helper instead. A rate limit waits out the reported
+        reset through the reset-wait retry; anything past the bound maps
+        to ``TrackerRateLimited`` naming the reset.
         """
         return _two_alias_data(query, variables, self._run, self._pacer)
 
     def _graphql(self, query, **variables):
         """One paced GraphQL call as its ``data`` payload, else ``TrackerError``.
 
-        Rate-limit text maps to ``TrackerRateLimited`` through the shared
-        classifier, so the pass stops; anything else fails closed.
+        A rate limit waits out the reported reset through the
+        reset-wait retry; anything past the bound maps to
+        ``TrackerRateLimited`` naming the reset, and anything else
+        fails closed.
         """
         try:
-            return gh.graphql(query, run=self._run, pacer=self._pacer, **variables)
+            return gh.graphql_with_reset_wait(query, run=self._run, pacer=self._pacer, **variables)
         except gh.GhError as err:
             text = str(err) or repr(err)
             if gh.is_rate_limited(text):
@@ -1064,7 +1068,7 @@ def _list_issue_entries(run, pacer, repo, state, *, since=None):
     while True:
         path = base if page == 1 else f"{base}&page={page}"
         try:
-            payload = json.loads(gh.paced_run(["api", path], run=run, pacer=pacer))
+            payload = json.loads(gh.paced_run_with_reset_wait(["api", path], run=run, pacer=pacer))
         except gh.GhError as err:
             text = str(err) or repr(err)
             if gh.is_rate_limited(text):
@@ -1487,24 +1491,32 @@ class _BoardForbidden(iface.TrackerError):
     """
 
 
-def _two_alias_data(query, variables, run, pacer):
+def _two_alias_data(query, variables, run, pacer, budget_s=None, now=None, sleep=None, stop=None):
     """The ``data`` of a two-alias owner query, tolerating the losing half.
 
     One paced read through the raw ``run`` seam (``gh.graphql_args``):
     ``gh api graphql`` exits non-zero on any GraphQL ``errors`` entry even
     beside partial ``data``, which ``gh.graphql`` refuses to return, so the
     queries that ask one login as both halves read the body here instead.
-    A ``NOT_FOUND`` entry whose path is exactly the half that resolved to
-    null is the expected noise and is tolerated; a rate-limit entry (or
-    rate-limit wording) starts the shared cooldown and raises
-    ``TrackerRateLimited``; any other entry raises ``TrackerError``. A body
-    whose data resolves nothing is returned as-is: the caller decides a
-    missing board from the data, with its own message.
+    The ``paced=True`` run already captures the reported rate-limit
+    headers on the shared bucket at the ``gh`` seam, so this path adds no
+    second noting. A ``NOT_FOUND`` entry whose path is exactly the half
+    that resolved to null is the expected noise and is tolerated; a
+    rate-limit entry (or rate-limit wording) waits out the reported reset
+    through the reset-wait retry, and anything past the bound raises
+    ``TrackerRateLimited`` naming the reset; any other entry raises
+    ``TrackerError``. The guessed cooldown never lands while a retry
+    manages the call. ``budget_s``, ``now``, ``sleep`` and ``stop`` thread
+    the retry's bound, clock and sleep through (tests inject fakes). A
+    body whose data resolves nothing is returned as-is: the caller
+    decides a missing board from the data, with its own message.
 
-    Every attempt appends one redacted line to the shared call log, the
-    way ``gh.graphql`` does: the caller tag and the query shape ride
-    along, never query text or variables.
+    Every read appends one redacted line to the shared call log, the way
+    ``gh.graphql`` does: the caller tag and the query shape ride along,
+    never query text or variables.
     """
+    from korapy.github.retry import run_with_reset_wait
+
     active = pacer if pacer is not None else gh._pacer()
     args = gh.graphql_args(query, variables)
     start = time.monotonic()
@@ -1519,39 +1531,61 @@ def _two_alias_data(query, variables, run, pacer):
             throttled=throttled,
         )
 
-    try:
-        active.acquire(cost=gh.GRAPHQL_CALL_COST)
-        out = run(args, paced=True)
-    except gh.GhError as err:
-        text = str(err) or repr(err)
-        if err.kind == "unavailable" or gh.is_rate_limited(text):
-            active.cooldown(gh.retry_after_s(text))
-            _note(1, gh.is_rate_limited(text))
-            raise iface.TrackerRateLimited(text, gh.retry_after_s(text)) from err
-        body = _response_body(err)
-        if body is None:
-            _note(1, False)
-            raise iface.TrackerError(f"board unreachable: {text}") from err
-    except Exception as err:
-        _note(1, False)
-        raise iface.TrackerError(f"board unreachable: {err}") from err
-    else:
+    wrapped = gh._ResetWaitPacer(active)
+
+    def attempt(call_args):
+        if list(call_args) == ["api", "rate_limit"]:
+            return gh.paced_run(list(call_args), run=run, pacer=wrapped)
+        try:
+            wrapped.acquire(cost=gh.GRAPHQL_CALL_COST)
+            out = run(gh.graphql_args(query, variables), paced=True)
+        except gh.GhError as err:
+            text = str(err) or repr(err)
+            if err.kind == "unavailable" or gh.is_rate_limited(text):
+                raise
+            body = _response_body(err)
+            if body is None:
+                raise iface.TrackerError(f"board unreachable: {text}") from err
+            try:
+                _check_two_alias_errors(body.get("errors"), body.get("data"), wrapped)
+            except iface.TrackerRateLimited as limited:
+                raise gh.GhError("unavailable", str(limited)) from limited
+            return body
+        except Exception as err:
+            raise iface.TrackerError(f"board unreachable: {err}") from err
         try:
             body = json.loads(out)
         except ValueError:
-            _note(1, False)
             raise iface.TrackerError(f"unusable board answer: {out[:80]!r}") from None
+        if not isinstance(body, dict):
+            raise iface.TrackerError(f"unusable board answer: {body!r}")
+        try:
+            _check_two_alias_errors(body.get("errors"), body.get("data"), wrapped)
+        except iface.TrackerRateLimited as limited:
+            raise gh.GhError("unavailable", str(limited)) from limited
+        return body
+
+    try:
+        body = run_with_reset_wait(
+            attempt,
+            gh.graphql_args(query, variables),
+            budget_s=gh._default_budget_s() if budget_s is None else budget_s,
+            now=time.time if now is None else now,
+            sleep=time.sleep if sleep is None else sleep,
+            stop=stop,
+        )
+    except gh.GhError as err:
+        text = str(err) or repr(err)
+        _note(1, gh.is_rate_limited(text))
+        raise iface.TrackerRateLimited(text, gh.retry_after_s(text)) from err
+    except Exception as err:
+        _note(1, False)
+        raise iface.TrackerError(f"board unreachable: {err}") from err
     if not isinstance(body, dict):
         _note(1, False)
         raise iface.TrackerError(f"unusable board answer: {body!r}")
-    try:
-        _check_two_alias_errors(body.get("errors"), body.get("data"), active)
-    except iface.TrackerRateLimited:
-        _note(1, True)
-        raise
-    except iface.TrackerError:
-        _note(1, False)
-        raise
+    # The attempt already decided the body's error entries; the caller
+    # decides a missing board from the data, with its own message.
     data = body.get("data")
     if data is None or isinstance(data, dict):
         _note(0, False)
@@ -1565,8 +1599,10 @@ def _check_two_alias_errors(errors, data, pacer) -> None:
 
     The one classifier for two-alias answers, so the schema read, the
     title list and the provision lookup decide the same way: a rate-limit
-    entry cools the shared bucket down and raises ``TrackerRateLimited``;
-    a ``NOT_FOUND`` on exactly the half that resolved to null passes; and
+    entry raises ``TrackerRateLimited`` without cooling the bucket down;
+    the caller turns it into a reset-wait retry, which owns the wait.
+    ``pacer`` is reserved for that caller and unused here. A
+    ``NOT_FOUND`` on exactly the half that resolved to null passes; and
     anything else fails closed with ``TrackerError``. No errors passes,
     and the caller decides a missing board from the data.
     """
@@ -1574,7 +1610,6 @@ def _check_two_alias_errors(errors, data, pacer) -> None:
         return
     if _errors_rate_limited(errors):
         text = json.dumps(errors)
-        pacer.cooldown(gh.retry_after_s(text))
         raise iface.TrackerRateLimited(text, gh.retry_after_s(text))
     if not isinstance(errors, list):
         raise iface.TrackerError(f"board unreachable: {json.dumps(errors)}")
@@ -1605,7 +1640,9 @@ def _check_body_errors(body, pacer) -> None:
 
     The one classifier every single-alias provision read and mutation runs
     its failed response through, so the error contract holds on all
-    paths: a RATE_LIMITED entry raises ``TrackerRateLimited``, a
+    paths: a RATE_LIMITED entry raises ``TrackerRateLimited`` without
+    cooling the bucket down (the reset-wait retry owns the wait, and
+    ``pacer`` is reserved for that caller and unused here), a
     FORBIDDEN entry raises ``_BoardForbidden``, and any other entry
     besides NOT_FOUND entries (a read for a node that is not there)
     raises ``TrackerError`` instead of resolving to a missing board or a
@@ -1620,8 +1657,6 @@ def _check_body_errors(body, pacer) -> None:
         return
     if _errors_rate_limited(errors):
         text = json.dumps(errors)
-        if pacer is not None:
-            pacer.cooldown(gh.retry_after_s(text))
         raise iface.TrackerRateLimited(text, gh.retry_after_s(text))
     if any(isinstance(entry, dict) and entry.get("type") == "FORBIDDEN" for entry in errors):
         raise _BoardForbidden(json.dumps(errors))
@@ -1634,15 +1669,15 @@ def _mutate(run, pacer, query, **variables):
     """One paced GraphQL mutation as its ``data`` payload.
 
     The one mutation path every board write goes through, so setup and
-    the pass pace through the same shared bucket: rate-limit text maps
-    to ``TrackerRateLimited`` through the shared classifier, and a
-    response body surviving on the error is decided by the one body
-    classifier; anything else fails closed, like the board reads and
-    writes.
+    the pass pace through the same shared bucket: a rate limit waits
+    out the reported reset through the reset-wait retry, a response
+    body surviving on the error is decided by the one body
+    classifier, and anything else fails closed, like the board reads
+    and writes.
     """
     active = pacer if pacer is not None else gh._pacer()
     try:
-        return gh.graphql(query, run=run, pacer=pacer, **variables)
+        return gh.graphql_with_reset_wait(query, run=run, pacer=pacer, **variables)
     except gh.GhError as err:
         text = str(err) or repr(err)
         if err.kind == "unavailable" or gh.is_rate_limited(text):
@@ -1773,7 +1808,7 @@ class GithubBoardProvisioner:
         case, and then an unresolvable read fails closed instead).
         """
         try:
-            return gh.graphql(query, run=self._run, pacer=self._pacer, **variables)
+            return gh.graphql_with_reset_wait(query, run=self._run, pacer=self._pacer, **variables)
         except gh.GhError as err:
             text = str(err) or repr(err)
             if err.kind == "unavailable" or gh.is_rate_limited(text):
@@ -2055,7 +2090,9 @@ class GithubBoardProvisioner:
         """
         try:
             payload = json.loads(
-                gh.paced_run(["api", f"repos/{repo}"], run=self._run, pacer=self._pacer)
+                gh.paced_run_with_reset_wait(
+                    ["api", f"repos/{repo}"], run=self._run, pacer=self._pacer
+                )
             )
         except gh.GhError as err:
             text = str(err) or repr(err)
