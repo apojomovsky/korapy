@@ -18,6 +18,15 @@ import {
   STUCK_AFTER_S,
 } from "./words.js";
 import {
+  buildAgentPane,
+  findAgent,
+  formatSpan,
+  renderUnknownPane,
+  stopPeek,
+  ticketRefOf,
+  updateAgentPane,
+} from "./agent.js";
+import {
   ACTIVITY_CAP,
   ACTIVITY_LIMIT_MAX,
   ACTIVITY_PAGE,
@@ -33,6 +42,7 @@ import {
   formatClock as formatLimitClock,
   formatCountdown,
   parseEpoch,
+  parseIso,
 } from "../fmt.js";
 
 const TICK_MS = 1000;
@@ -50,7 +60,8 @@ const VIEWS = [
 
 const PLACEHOLDERS = {
   home: "The home view lands in a later ticket.",
-  agent: "The agent pane lands in a later ticket.",
+  tickets: "The tickets view lands in a later ticket.",
+  ticket: "The ticket detail lands in a later ticket.",
 };
 
 const STAGE_LABELS = {
@@ -82,6 +93,17 @@ const state = {
   folded: new Set(),
 };
 
+// The open agent pane: the live refs the polls write into and the id
+// they belong to. Escape returns focus by id, never by node: the old
+// view is destroyed on navigation, so a stored node is always detached.
+// The id is re-queried as a row link carrying data-agent-id in the
+// fresh view (a no-op until the home and tickets views list rows).
+let paneRefs = null;
+let paneAgentId = null;
+let agentOpenerId = null;
+// The Escape handoff: the key press stores the pane's id here and
+// navigates home; the home render below hands focus to the row link.
+let pendingAgentFocus = null;
 // The log view over the merged activity feed: newest first, every
 // entry tagged with its project. The project filter defaults to all
 // (a merged feed, never the old per-project picker); "load older"
@@ -158,6 +180,17 @@ function parseLogQuery(raw) {
   };
 }
 
+// The pane id off the hash: copy-link encodes it, so the router
+// decodes it back. A hand-typed hash no encoder ever wrote keeps
+// its raw slice instead of missing the pane.
+function decodeAgentId(raw) {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
 function parseRoute(raw) {
   const query = hashQuery(raw);
   const hash = (raw || "").split("?")[0];
@@ -183,9 +216,9 @@ function parseRoute(raw) {
     }
   }
   if (hash.startsWith("#/a/")) {
-    const id = hash.slice("#/a/".length);
-    if (id !== "" && id.indexOf("/") === -1) {
-      return { view: "agent", id };
+    const raw = hash.slice("#/a/".length);
+    if (raw !== "" && raw.indexOf("/") === -1) {
+      return { view: "agent", id: decodeAgentId(raw) };
     }
   }
   return { view: "home", notice: "Unknown view. Showing Home instead." };
@@ -221,47 +254,24 @@ function formatTime(nowS) {
   return pad(date.getHours()) + ":" + pad(date.getMinutes()) + ":" + pad(date.getSeconds());
 }
 
-function formatClock(value) {
-  if (typeof value === "number" && Number.isFinite(value)) {
-    return formatTime(value);
+// An optional epoch-seconds stamp as a stage age in words, or null
+// when the stamp is missing: the words come from agent.js formatSpan,
+// so this only decides whether there is an age to show.
+function stageAge(nowS, stamp) {
+  if (typeof nowS !== "number" || !Number.isFinite(nowS)) {
+    return null;
   }
-  if (typeof value === "string") {
-    const ms = Date.parse(value);
-    if (Number.isFinite(ms)) {
-      return formatTime(Math.floor(ms / 1000));
-    }
-  }
-  return "--:--";
-}
-
-function formatAge(ageS) {
-  if (ageS < 60) {
-    return ageS + " s";
-  }
-  const mins = Math.floor(ageS / 60);
-  if (mins < 60) {
-    return mins + " min";
-  }
-  const hours = Math.floor(mins / 60);
-  if (hours < 48) {
-    return hours + " h";
-  }
-  return Math.floor(hours / 24) + " d";
-}
-
-function ageText(nowS, stamp) {
   if (typeof stamp !== "number" || !Number.isFinite(stamp)) {
     return null;
   }
-  const age = Math.max(0, Math.floor(nowS - stamp));
-  return formatAge(age);
+  return formatSpan(Math.max(0, Math.floor(nowS - stamp)));
 }
 
 function freshnessText() {
   if (state.snapshotNowS === null) {
     return "data as of --";
   }
-  return "data as of " + formatTime(state.snapshotNowS) + ", " + formatAge(state.ageS) + " old";
+  return "data as of " + formatTime(state.snapshotNowS) + ", " + formatSpan(state.ageS) + " old";
 }
 
 function renderFreshness() {
@@ -284,7 +294,7 @@ function renderOffline() {
     banner.textContent = "Cannot reach the server; no data yet.";
   } else {
     banner.textContent =
-      "Cannot reach the server; showing data from " + formatAge(state.ageS) + " ago.";
+      "Cannot reach the server; showing data from " + formatSpan(state.ageS) + " ago.";
   }
 }
 
@@ -310,8 +320,68 @@ function renderNotice(route) {
   }
 }
 
-function ticketRef(route) {
-  return route.repo === null ? "#" + route.number : route.repo + "#" + route.number;
+function effectiveNowS() {
+  if (state.snapshotNowS === null) {
+    return null;
+  }
+  return state.snapshotNowS + state.ageS;
+}
+
+// The agent route: the pane for a listed id, the miss wording for an
+// unknown one, a loading card until the first snapshot arrives. A
+// snapshot refresh writes the facts in place, so focus never moves;
+// only a new id rebuilds the pane and restarts the peek.
+function renderAgentRoute(route) {
+  document.title = "Agent " + route.id + " - korapy";
+  const holder = document.getElementById("view");
+  if (state.doc === null) {
+    stopPeek();
+    paneRefs = null;
+    paneAgentId = null;
+    agentOpenerId = null;
+    holder.replaceChildren();
+    const section = document.createElement("section");
+    section.className = "card";
+    section.setAttribute("aria-label", "Agent");
+    const heading = textEl("h1", "Agent");
+    heading.className = "visually-hidden";
+    section.appendChild(heading);
+    section.appendChild(textEl("p", "Loading agent " + route.id + "."));
+    holder.appendChild(section);
+    return;
+  }
+  const agent = findAgent(state.doc, route.id);
+  if (agent === null) {
+    stopPeek();
+    paneRefs = null;
+    paneAgentId = null;
+    agentOpenerId = null;
+    renderUnknownPane(holder, route.id);
+    return;
+  }
+  if (paneAgentId !== route.id || paneRefs === null) {
+    stopPeek();
+    holder.replaceChildren();
+    agentOpenerId = route.id;
+    paneRefs = buildAgentPane(holder, {
+      agent,
+      doc: state.doc,
+      nowS: effectiveNowS(),
+      token: readToken(),
+    });
+    paneAgentId = route.id;
+    return;
+  }
+  updateAgentPane(paneRefs, { agent, doc: state.doc, nowS: effectiveNowS() });
+}
+
+function leaveAgentPane() {
+  if (paneRefs !== null) {
+    stopPeek();
+    paneRefs = null;
+    paneAgentId = null;
+  }
+  agentOpenerId = null;
 }
 
 function sectionList(doc, name) {
@@ -494,17 +564,17 @@ function cardMeta(doc, rowsByKey, held, row, nowS) {
   let words = null;
   if (lost) {
     status = "lost";
-    words = "lost" + (ageText(nowS, lost.since) ? " " + ageText(nowS, lost.since) : "");
+    words = "lost" + (stageAge(nowS, lost.since) ? " " + stageAge(nowS, lost.since) : "");
   } else if (failed) {
     status = "failed";
-    words = "failed" + (ageText(nowS, failed.since) ? " " + ageText(nowS, failed.since) : "");
+    words = "failed" + (stageAge(nowS, failed.since) ? " " + stageAge(nowS, failed.since) : "");
   } else if (agent && row.stage === "working") {
     status = agentStatus(agent);
-    const age = ageText(nowS, agent.started_at) || ageText(nowS, agent.last_seen);
+    const age = stageAge(nowS, agent.started_at) || stageAge(nowS, agent.last_seen);
     words = status + (age ? " " + age : "");
   }
   if (row.stage === "merged") {
-    const age = ageText(nowS, row.since);
+    const age = stageAge(nowS, row.since);
     meta.appendChild(statusEl("merged" + (age ? " " + age + " ago" : ""), "ok"));
     return meta;
   }
@@ -552,7 +622,7 @@ function cardMeta(doc, rowsByKey, held, row, nowS) {
     appendHeld();
     return meta;
   }
-  const age = ageText(nowS, row.since);
+  const age = stageAge(nowS, row.since);
   meta.appendChild(textEl("span", age ? row.stage + " " + age : row.stage));
   appendHeld();
   return meta;
@@ -785,7 +855,7 @@ function usualUnder(stage) {
   if (typeof seconds !== "number") {
     return null;
   }
-  return formatAge(seconds);
+  return formatSpan(seconds);
 }
 
 // The one-sentence answer to "why is it stuck", drawn from the row's
@@ -844,7 +914,7 @@ function whyAnswer(doc, rowsByKey, row, nowS) {
       linkEl("See the evidence.", "#/tickets"),
     ]);
   }
-  const age = ageText(nowS, row.since);
+  const age = stageAge(nowS, row.since);
   const threshold = usualUnder(row.stage);
   const stuck =
     age !== null &&
@@ -973,7 +1043,8 @@ function renderTimelineList(entries) {
     if (tone) {
       item.setAttribute("data-tone", tone);
     }
-    const time = textEl("time", formatClock(entry.at).slice(0, 5));
+    const clockMs = parseIso(entry.at);
+    const time = textEl("time", typeof clockMs === "number" ? formatLimitClock(clockMs) : "not reported");
     const dot = textEl("span", "");
     dot.className = "timeline__dot";
     dot.setAttribute("aria-hidden", "true");
@@ -1099,7 +1170,10 @@ function renderTicketDetail(layout, doc, rowsByKey, route, nowS) {
     const section = document.createElement("section");
     section.className = "card pane";
     section.setAttribute("aria-label", "Ticket not found");
-    section.appendChild(textEl("h2", "No ticket " + ticketRef(route) + " yet"));
+    const missing = ticketRefOf(route.repo, route.number);
+    section.appendChild(
+      textEl("h2", "No ticket " + (missing === null ? "#" + route.number : missing) + " yet"),
+    );
     section.lastChild.className = "pane__title";
     section.appendChild(linkEl("Back to all tickets.", "#/tickets"));
     layout.appendChild(section);
@@ -1116,7 +1190,7 @@ function renderTicketDetail(layout, doc, rowsByKey, route, nowS) {
   top.lastChild.className = "pane__ref";
   const pill = textEl(
     "span",
-    row.stage + (ageText(nowS, row.since) ? " " + ageText(nowS, row.since) : ""),
+    row.stage + (stageAge(nowS, row.since) ? " " + stageAge(nowS, row.since) : ""),
   );
   pill.className = "pill status";
   if (row.stage === "merged") {
@@ -1254,7 +1328,6 @@ function placeholderView(holder, route) {
     limits: "Limits",
     log: "Log",
     ticket: "Ticket",
-    agent: "Agent",
   };
   const title = titles[route.view] || "Home";
   document.title = title + " - korapy";
@@ -1272,8 +1345,9 @@ function placeholderView(holder, route) {
   const heading = textEl("h1", title);
   heading.className = route.view === "home" ? "visually-hidden" : "card__title";
   section.appendChild(heading);
-  if (route.view === "agent") {
-    const ref = textEl("p", "");
+  if (route.view === "ticket") {
+    const named = ticketRefOf(route.repo, route.number);
+    const ref = textEl("p", named === null ? "#" + route.number : named);
     ref.className = "ref";
     ref.id = "agent-ref";
     section.appendChild(ref);
@@ -1504,6 +1578,11 @@ function providerResetNote(window, nowMs) {
   return "Resets " + formatLimitClock(resetsAt) + " local, " + line + ".";
 }
 
+// Two duration wordings coexist by decision. Pane durations (running
+// for, last output age) and the shell freshness line use the shared
+// agent.js formatSpan in seconds words; stamped readings here (quota
+// reads, pass times, ticket ages) use fmt.js formatAge. Each side is
+// pinned by its own tests; unifying them would rewrite limits copy.
 function providerReadNote(info, tightest, nowMs) {
   if (info.stale) {
     if (info.stale_reason === "reader failed") {
@@ -2491,9 +2570,13 @@ async function poll() {
   renderFreshness();
   renderOffline();
   const route = parseRoute(window.location.hash);
-  // A fresh snapshot redraws every view, including the limits cards,
-  // unless focus sits inside the view: polling never steals focus.
-  if (!state.focusInside) {
+  if (route.view === "agent") {
+    renderAgentRoute(route);
+  }
+  // A fresh snapshot redraws every other view, including the limits
+  // cards, unless focus sits inside the view: polling never steals
+  // focus. This also subsumes the limits-only redraw: one guard.
+  if (route.view !== "agent" && !state.focusInside) {
     renderView(route, nowS);
   }
   if (route.view === "log" && (logState.loaded || logState.failed)) {
@@ -2510,13 +2593,37 @@ function tick() {
   if (state.offline) {
     renderOffline();
   }
+  if (parseRoute(window.location.hash).view === "agent" && paneRefs !== null) {
+    renderAgentRoute(parseRoute(window.location.hash));
+  }
+}
+
+// The focus handoff: after Escape navigates home, the fresh view
+// hands focus to the row link carrying the pane's agent id. A view
+// with no such row (today: every view) is a silent no-op.
+function focusAgentRow() {
+  if (pendingAgentFocus === null) {
+    return;
+  }
+  const id = pendingAgentFocus;
+  pendingAgentFocus = null;
+  const row = document.querySelector('[data-agent-id="' + id + '"]');
+  if (row instanceof HTMLElement) {
+    row.focus();
+  }
 }
 
 function render() {
   const route = parseRoute(window.location.hash);
   renderNav(route);
   renderNotice(route);
-  renderView(route, state.snapshotNowS);
+  if (route.view === "agent") {
+    renderAgentRoute(route);
+  } else {
+    leaveAgentPane();
+    renderView(route, state.snapshotNowS);
+    focusAgentRow();
+  }
   renderFreshness();
   renderOffline();
 }
@@ -2538,6 +2645,26 @@ document.addEventListener("focusout", (event) => {
       render();
     }
   }
+});
+
+// Escape closes the agent pane and returns focus to the row that
+// opened it. The press only records the pane's id and navigates
+// home; the home render moves focus, after the fresh view exists.
+// Polling never moves focus; only this hand press does.
+window.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape") {
+    return;
+  }
+  if (event.target instanceof HTMLElement && (event.target.tagName === "INPUT" || event.target.tagName === "TEXTAREA")) {
+    return;
+  }
+  if (parseRoute(window.location.hash).view !== "agent") {
+    return;
+  }
+  event.preventDefault();
+  pendingAgentFocus = agentOpenerId;
+  agentOpenerId = null;
+  window.location.hash = "#/";
 });
 
 window.addEventListener("hashchange", render);
