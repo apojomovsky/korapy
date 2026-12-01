@@ -310,7 +310,7 @@ in sections 2 and 3 changed except the presentation.
 
 The system ships as three production files under
 `docs/assets/ui-redesign/`, which ticket T1 copies into
-`src/korapy/web/` unchanged:
+`src/korapy/web/next/` unchanged:
 
 | File | What it holds |
 | --- | --- |
