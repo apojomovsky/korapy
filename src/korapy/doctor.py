@@ -976,14 +976,17 @@ def check_drive_pass(
 
 
 def check_day_cap(view: Mapping[str, object] | None, *, now=None) -> list[Check]:
-    """The `drive-cap` attention row: warn while the cap is blocking.
+    """The `drive-cap` attention row: fail while the cap is blocking.
 
-    No row without a reading, with the cap off, or while fresh starts
-    remain. A bad setting fails naming it. Otherwise one warn row
-    names the setting, the count and the UTC-midnight reset, through
-    the one wording in `drivestate.day_cap_attention`, so the row and
-    the pass summary line never disagree. Warn-only on a blocking cap,
-    so the row never flips the exit code on its own.
+    No row without a reading, with the cap off, while fresh starts
+    remain, or while the cap holds nothing. A bad setting fails naming
+    it. Otherwise one fail row names the setting, the count and the
+    UTC-midnight reset, through the one wording in
+    `drivestate.day_cap_attention`, so the row and the pass summary
+    line never disagree. Fail (not warn) on a blocking cap, so the
+    existing fail-only attention seam (`needsyou.doctor_failing`, read
+    by the dashboard band and the needs-you list) carries it; the exit
+    code follows the documented failing-check rule.
     """
     _ = now
     if view is None or not isinstance(view, dict):
@@ -1002,7 +1005,7 @@ def check_day_cap(view: Mapping[str, object] | None, *, now=None) -> list[Check]
     )
     if attention is None:
         return []
-    return [Check("drive-cap", "warn", attention["detail"], attention["fix"])]
+    return [Check("drive-cap", "fail", attention["detail"], attention["fix"])]
 
 
 #: How many flagged tickets one `held-tickets` row names before counting the rest.

@@ -254,12 +254,12 @@ class CapOffTest(unittest.TestCase):
 
 
 class DoctorCapRowTest(unittest.TestCase):
-    def test_a_blocking_cap_warns_naming_the_setting_and_the_reset(self):
+    def test_a_blocking_cap_fails_naming_the_setting_and_the_reset(self):
         rows = doctor.check_day_cap({"used": 50, "cap": 50, "held": 2}, now=NOW)
         self.assertEqual(len(rows), 1)
         row = rows[0]
         self.assertEqual(row.name, "drive-cap")
-        self.assertEqual(row.status, "warn")
+        self.assertEqual(row.status, "fail")
         self.assertIn("drive.max_starts_per_day", row.detail)
         self.assertIn("50", row.detail)
         self.assertIn("midnight", row.detail)
@@ -271,6 +271,24 @@ class DoctorCapRowTest(unittest.TestCase):
 
     def test_no_row_while_starts_remain(self):
         self.assertEqual(doctor.check_day_cap({"used": 49, "cap": 50, "held": 0}, now=NOW), [])
+
+    def test_no_row_at_the_cap_while_nothing_is_held(self):
+        self.assertEqual(doctor.check_day_cap({"used": 50, "cap": 50, "held": 0}, now=NOW), [])
+        self.assertIsNone(drivestate.day_cap_attention(used=50, cap=50, held=0))
+
+    def test_a_blocking_cap_row_reaches_the_attention_seam(self):
+        from korapy import dashboard, needsyou
+
+        rows = doctor.check_day_cap({"used": 50, "cap": 50, "held": 3}, now=NOW)
+        self.assertEqual(len(rows), 1)
+        view = [
+            {"name": row.name, "status": row.status, "detail": row.detail, "fix": row.fix}
+            for row in rows
+        ]
+        failing = needsyou.doctor_failing(view)
+        self.assertEqual([row["name"] for row in failing], ["drive-cap"])
+        band = dashboard.attention([], view)
+        self.assertEqual([row["name"] for row in band["doctor_failing"]], ["drive-cap"])
 
     def test_a_negative_cap_fails_naming_the_setting(self):
         rows = doctor.check_day_cap({"error": "negative"}, now=NOW)

@@ -210,12 +210,16 @@ def resolve_max_starts(raw):
 def day_cap_attention(*, used, cap, held=0):
     """The shared cap-blocked wording for the pass and the doctor. Pure.
 
-    None while the cap is off (`cap` None) or starts remain; else a
-    `{"detail", "fix"}` pair naming the setting, the count and the
-    UTC-midnight reset, so the pass summary line and the doctor
-    `drive-cap` row never disagree. `held` is how many
-    otherwise-startable candidates the cap held (0 when read between
-    passes). Anything wrong-typed reads as not blocking, never a row.
+    None while the cap is off (`cap` None), while starts remain, or
+    while the cap holds nothing (`held` 0): the row names a block only
+    while it holds otherwise-startable candidates, so reaching the cap
+    exactly at pass end with only exempt kinds left reads as at-cap,
+    never blocking. Otherwise a `{"detail", "fix"}` pair naming the
+    setting, the count and the UTC-midnight reset, so the pass summary
+    line and the doctor `drive-cap` row never disagree. `held` is how
+    many otherwise-startable candidates the cap held (0 when read
+    between passes). Anything wrong-typed reads as not blocking, never
+    a row.
     """
     if cap is None:
         return None
@@ -226,6 +230,8 @@ def day_cap_attention(*, used, cap, held=0):
     if isinstance(held, bool) or not isinstance(held, int) or held < 0:
         return None
     if used < cap:
+        return None
+    if held == 0:
         return None
     noun = "candidate" if held == 1 else "candidates"
     return {
