@@ -36,7 +36,8 @@ touched by a read (section 6).
 
 The single source of truth is the `korapy snapshot --json` document
 (schema version 7 today): `schema_version`, `fleet_header` (host, now,
-`tz_offset_s` and `now_iso` carrying the machine's local offset,
+`tz_offset_s`, `now_iso` carrying the machine's local offset, `stale_s`
+carrying the registry's quiet bound in seconds,
 live/stale/finished counts), `agents` rows (id, project, repo, number,
 runtime, role, profile, model, title, state, the panel facts `derived`,
 `idle_s` and `doing`, started_at, last_seen, note: `title` is the

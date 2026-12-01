@@ -23,7 +23,7 @@ import threading
 import unittest
 from importlib import resources
 
-from korapy import needsyou, serve, webui
+from korapy import needsyou, serve, tickets, webui
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 DESIGN = ROOT / "docs" / "assets" / "ui-redesign"
@@ -362,7 +362,10 @@ class NextSourceDiscipline(unittest.TestCase):
         self.assertIsNotNone(found, "STAGES")
         assert found is not None
         stages = re.findall(r'"([^"]+)"', found.group(1))
-        self.assertEqual(stages, STAGES)
+        # The stages are the server's vocabulary, not a copy of it: a
+        # new server stage fails here until the word table learns it.
+        self.assertEqual(stages, list(tickets.STAGES))
+        self.assertEqual(STAGES, list(tickets.STAGES))
         self.assertEqual(keys_of("AGENT_STATUSES"), AGENT_STATUSES)
         # The kinds are the server's vocabulary, not a copy of it: a new
         # server kind fails here until the word table learns its meaning.

@@ -260,6 +260,22 @@ class HomeSourceDiscipline(unittest.TestCase):
         text = self.text()
         self.assertIn('"Open agent " + id', text)
 
+    def test_agent_rows_link_to_the_agent_pane(self):
+        text = self.text()
+        # Selecting a row opens the agent pane route: the stage
+        # filtering later ticket must not lose this target.
+        self.assertIn('"#/a/" + encodeURIComponent(id)', text)
+
+    def test_pipeline_tiles_link_to_the_filtered_tickets_view(self):
+        text = self.text()
+        # Each cell links to the Tickets view filtered to that stage:
+        # the later Tickets ticket filters on both parameters.
+        self.assertIn(
+            '"#/tickets?project=" + encodeURIComponent(project)'
+            ' + "&stage=" + encodeURIComponent(stage)',
+            text,
+        )
+
     def test_quiet_bound_reads_the_snapshot_header(self):
         text = self.text()
         self.assertIn("quietBound", text)
