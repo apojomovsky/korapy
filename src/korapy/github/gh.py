@@ -1045,6 +1045,7 @@ def paced_run_with_reset_wait(
     now=None,
     sleep=None,
     stop=None,
+    caller="drive",
     priority: str = LOOP_PRIORITY,
 ) -> str:
     """`paced_run` under the reset-wait retry (docs/19, section 1).
@@ -1054,6 +1055,7 @@ def paced_run_with_reset_wait(
     is the runner the forge and tracker adapters are wired with in
     production, so an in-process caller waits the way a script would.
     `budget_s` defaults to the bound resolved once per process;
+    `caller` names the call-log tag (default `"drive"`);
     `priority` is the bucket class (loop reads stop at the reserve,
     agent and forge-action calls spend it). A loop-share stop is not
     a rate-limit answer, so the retry re-raises it at once instead of
@@ -1064,7 +1066,13 @@ def paced_run_with_reset_wait(
     active_pacer = _ResetWaitPacer(_pacer() if pacer is None else pacer)
     return run_with_reset_wait(
         lambda call_args: paced_run(
-            call_args, cost=cost, timeout=timeout, run=run, pacer=active_pacer, priority=priority
+            call_args,
+            cost=cost,
+            timeout=timeout,
+            run=run,
+            pacer=active_pacer,
+            caller=caller,
+            priority=priority,
         ),
         list(args),
         budget_s=_default_budget_s() if budget_s is None else budget_s,
