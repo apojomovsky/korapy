@@ -839,7 +839,7 @@ class SetupInvalidation(CacheBase):
             )
 
         class Tracker:
-            def ensure_labels(self, repo):
+            def ensure_labels(self, repo, *, hold_label=None):
                 return iface.LabelReport((), ("ready",), ())
 
         out, err = io.StringIO(), io.StringIO()
@@ -863,7 +863,7 @@ class SetupInvalidation(CacheBase):
             )
 
         class Tracker:
-            def missing_labels(self, repo):
+            def missing_labels(self, repo, *, hold_label=None):
                 return ("ready",)
 
         out, err = io.StringIO(), io.StringIO()
@@ -874,10 +874,11 @@ class SetupInvalidation(CacheBase):
 
 
 class _Entry:
-    """The two fields `_setup_labels` reads off a resolved setup entry."""
+    """The fields `_setup_labels` reads off a resolved setup entry."""
 
-    def __init__(self, tracker_repo):
+    def __init__(self, tracker_repo, hold_label=None):
         self.tracker_repo = tracker_repo
+        self.hold_label = hold_label
 
 
 class ReadcacheSeams(unittest.TestCase):
