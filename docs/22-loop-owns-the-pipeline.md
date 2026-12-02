@@ -99,7 +99,11 @@ derivation bug, which the raise makes visible. Actions are a closed
 set: `none`, `request_review`, `request_fix_round`,
 `request_merge`, `request_design`, `release`, `flag_stuck`,
 `flag_stalled`, where `request_design` is the one new action
-(ticket 7) and the rest the pass already performs. The pass
+(ticket 7) and the rest the pass already performs. A
+`needs-decision` label write always rides an action, never beside
+it: `flag_stuck` carries the limit and refusal writes
+(section 2), and the design-recorded `none` carries the section 4
+write once per recorded design. The pass
 derives events,
 calls `advance` per row, and executes the actions through the
 existing seams (`launch.resume`, the reviewer handover,
@@ -122,7 +126,7 @@ stage / action):
 | `verdict_ready` | - | `sent_back` / request_fix_round | - | `sent_back` / request_fix_round | `merging` / request_merge | `done` / release | - | - | - | - |
 | `merging` | - | - | - | `verdict_ready` / none | `merging` / request_merge | `done` / release | - | - | - | `stuck` / flag_stuck |
 | `stuck` | - | - | - | - | - | `done` / release | - | `sent_back` / request_fix_round | - | - |
-| `needs_design` | design recorded, `needs_design` / none (decision requested) | - | - | - | - | `done` / release | - | `working` / none | `needs_design` / request_design | - |
+| `needs_design` | design recorded, `needs_design` / none (needs-decision once, section 4) | - | - | - | - | `done` / release | - | `working` / none | `needs_design` / request_design | - |
 
 A dash means the event cannot arrive in that stage; `advance`
 raises rather than guessing, so an impossible event is visible
@@ -256,11 +260,18 @@ blocks every action (existing hold semantics: skips, resume
 refuses). `needs-decision` likewise blocks the pass and routes to
 the existing decision flow (`decision.py`): a decision entry plus
 label removal is derived as `decision_cleared` on the next pass,
-which moves `stuck` back to `sent_back` (the pass re-derives the
-resume payload from the record and checks when it executes the
-fix round; the launch path still enforces the restart budget, and a budget refusal applies the `stuck` move at once) and
-`needs_design` to `working`. Until the decision clears the stage
-is kept.
+which moves `stuck` back to `sent_back` and `needs_design` to
+`working`. Until the decision clears the stage is kept. The
+clearance-ordered fix round counts against `fix_rounds` like any
+other fix round (the same reset-then-increment on the observed
+head applies), and the launch path still enforces the restart
+budget, with a budget refusal applying the `stuck` move at once.
+The pass re-derives the resume payload from the record and
+checks, and for a row the merge step had refused it carries the
+recorded refusal cause (the journaled cause from the merge rule)
+plus the clearing decision entry text, so a still-approving
+record with green checks never resumes the worker with empty
+instructions.
 `priority:urgent` stays the maintainers' alone and is never set by
 the loop.
 
@@ -354,7 +365,10 @@ Design-first tickets get a design stage. A ticket the triage marks
 the ticket branch (ordered as `request_design` when the pass derives
 `design due`, section 1), and when the design round finishes
 (`worker finished`) the pass
-applies `needs-decision` pointing at it. The existing decision
+applies `needs-decision` pointing at it. The write lands once per
+recorded design: a later pass that sees the same recorded design
+with the label already present takes `none` with no new write,
+so a retry files nothing twice. The existing decision
 flow approves it (a decision entry plus label removal); only then
 does the stage advance to `working`. Designs stay human-approved;
 the loop only moves the paper.
@@ -444,11 +458,13 @@ pulls index already rides the existing per-repository listing (doc
    on (observed head, event) from section 2. Tests with a fake
    `launch.resume` at the existing seam: block verdict resumes once
    with the findings text, red CI resumes with the failing check
-   names, pending checks never resume; a head change racing a
-   send-back neither evades nor double-counts the limit; the joint
-   case with the budget: a session-reuse resume consumes no budget
-   unit while a fresh-launch fallback consumes one. No new
-   GitHub calls (checks reads already priced).
+   names, pending checks never resume; a decision-cleared resume
+   after a refused merge carries the recorded refusal cause plus
+   the decision text and still counts against `fix_rounds`; a head
+   change racing a send-back neither evades nor double-counts the
+   limit; the joint case with the budget: a session-reuse resume
+   consumes no budget unit while a fresh-launch fallback consumes
+   one. No new GitHub calls (checks reads already priced).
 3. Lows filing: the head-keyed filed set in the state dir, the
    once-per-review filing continuing the "review lows" shape, the
    section 2 precedence (the set decides, the body line is audit
@@ -500,7 +516,9 @@ pulls index already rides the existing per-repository listing (doc
    a `needs_design` row with no round in flight launches exactly
    one design round, no launch while a round is in flight or a
    design is recorded, no design round outside `needs_design`,
-   design-first never starts worker work, decision clearance
+   design-first never starts worker work, a recorded design
+   applies `needs-decision` once with no re-apply while the
+   design is unchanged, decision clearance
    advances to `working`. No new GitHub calls.
 8. Migration: per-duty proofs from the section 6 table observed on
    one host, then the daemon retires there. No code; the proof is

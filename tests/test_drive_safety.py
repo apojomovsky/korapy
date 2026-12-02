@@ -295,7 +295,7 @@ class DayCapTest(unittest.TestCase):
         store = stored(self.db, [("app", 7, "open")])
         self.addCleanup(store.close)
         drive.write_day_count(
-            self.paths["day_path"], drive._day_string(NOW), self.paths["max_starts"]
+            self.paths["day_path"], drivestate._day_string(NOW), self.paths["max_starts"]
         )
         code, _, _, launcher = self.passing(store, found=[("blue", [("app", 7, "start")])])
         self.assertEqual(code, 1)

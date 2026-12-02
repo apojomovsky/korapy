@@ -523,7 +523,10 @@ def cmd_heartbeat(args: argparse.Namespace) -> int:
             return USAGE
         stop_unit = drive.production_stopper(registered, mapping=repo_map)
         if args.once:
-            return _beat_once(mode, store, stop_unit)
+            try:
+                return _beat_once(mode, store, stop_unit)
+            except KeyboardInterrupt:
+                return OK
 
         # The daemon loop contract: refused configuration exits 4 at
         # once (before the first beat above, or instead of the next

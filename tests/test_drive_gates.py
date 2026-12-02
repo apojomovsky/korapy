@@ -2065,6 +2065,11 @@ class BlockedByGateTest(unittest.TestCase):
         self.assertEqual((gated.verdict, gated.code), ("skip", "blocked"))
         self.assertIn("other/repo#5", gated.reason)
 
+    def test_three_segment_reference_blocks_as_another_repository(self):
+        gated = self.blocked({"blocked_by": ["a/b/c#5"]}, {})
+        self.assertEqual((gated.verdict, gated.code), ("skip", "blocked"))
+        self.assertIn("a/b/c#5 (another repository)", gated.reason)
+
     def test_unknown_reference_blocks_as_not_found(self):
         gated = self.blocked({"blocked_by": ["app#9"]}, {})
         self.assertEqual((gated.verdict, gated.code), ("skip", "blocked"))
