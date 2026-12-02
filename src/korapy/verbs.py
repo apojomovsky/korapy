@@ -466,6 +466,18 @@ VERBS: tuple[Verb, ...] = (
         "exit_codes": [0, 1, 2, 3, 4],
     },
     {
+        "name": "pause",
+        "summary": "hold the dispatch loop by hand: dispatch only, or everything with --hard",
+        "args": [],
+        "flags": ["--hard", "--reason", "--status"],
+        "access": "write",
+        "supports_json": False,
+        "json_schema": None,
+        "no_json_reason": None,
+        "replays_inner": False,
+        "exit_codes": [0, 4],
+    },
+    {
         "name": "hub add-host",
         "summary": "mint a host id and its bearer token (prints the token once)",
         "args": [],
@@ -1178,7 +1190,7 @@ VERBS: tuple[Verb, ...] = (
     },
     {
         "name": "resume",
-        "summary": "resume the ticket's newest session in a new unit",
+        "summary": "resume the ticket's newest session in a new unit, or clear a hand-held pause",
         "args": ["repo", "number"],
         "flags": [
             "--message",
