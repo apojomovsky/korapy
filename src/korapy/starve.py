@@ -17,11 +17,10 @@ Pure cores, thin seams: `classify_refusal`, `summarize`, `verdict`,
 reads and writes go through the small helpers beside them.
 """
 
-import datetime
 import json
 import os
 
-from korapy import admission, paths, settings
+from korapy import admission, drivestate, paths, settings
 
 
 def _positive_int(raw, name):
@@ -176,8 +175,11 @@ def summarize(
     started counts as startable; a skip counts as startable only with a
     capacity cause, which it then feeds. A spent request allowance adds
     its cause once: the sync stopped reading boards early, so waiting
-    tickets never even reached the gate. Only the top causes are kept,
-    by count then ticket order.
+    tickets may never even have reached the gate. Exhaustion alone
+    never pressures: with no decided-startable row the line still
+    reads `startable=0`, so the verdict stays idle-ok rather than
+    alarming on repos the pass never read. Only the top causes are
+    kept, by count then ticket order.
     """
     rows = list(rows)
     counts: dict[str, int] = {}
@@ -413,9 +415,10 @@ def append_pass_line(path, line) -> None:
     paths.atomic_write_text(path, "".join(text + "\n" for text in trimmed))
 
 
-def _day_string(at) -> str:
-    """The UTC calendar date of `at`, the failure counter's key."""
-    return datetime.datetime.fromtimestamp(at, datetime.timezone.utc).date().isoformat()
+#: The UTC calendar date of `at`, the failure counter's key: the one
+#: resolver in `korapy.drivestate`, aliased here like `korapy.drive`
+#: does, so the watchdog reads the same day as the day counter.
+_day_string = drivestate._day_string
 
 
 def load_state(path):

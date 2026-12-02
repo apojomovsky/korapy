@@ -7799,7 +7799,7 @@ def run_pass(
                     return USAGE
             if reason is not None:
                 print(f"korapy drive: paused: {reason}", file=err)
-                if starve_log is not None or starve_state is not None:
+                if not plan and (starve_log is not None or starve_state is not None):
                     try:
                         _record_paused_starvation(
                             log_path=starve_log,

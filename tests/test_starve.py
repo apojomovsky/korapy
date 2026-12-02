@@ -293,6 +293,22 @@ class SummarizeTest(unittest.TestCase):
         )
         self.assertEqual(line["causes"], {"requests": 1})
 
+    def test_a_spent_allowance_without_decided_work_stays_quiet(self):
+        line = starve.summarize(
+            [("skip", "row", "app#8: merged, skipped")],
+            started=0,
+            live=0,
+            cap=4,
+            requests_spent=300,
+            requests_cap=300,
+            rest_exhausted=True,
+        )
+        self.assertEqual(line["startable"], 0)
+        self.assertEqual(line["causes"], {"requests": 1})
+        self.assertFalse(starve.pressured(line))
+        lines = [dict(line, at=1000.0 + n) for n in range(3)]
+        self.assertEqual(starve.verdict(lines, passes=3), ("idle-ok", None))
+
     def test_a_healthy_allowance_adds_no_cause(self):
         line = starve.summarize(
             [],
@@ -861,6 +877,38 @@ class DriveHookTest(unittest.TestCase):
         self.assertFalse(os.path.exists(self.log))
         self.assertFalse(os.path.exists(self.state))
 
+    def test_a_paused_plan_pass_writes_nothing(self):
+        from tests.test_drive import stored
+        from tests.test_drive_claims import drive_pass
+        from tests.test_tracker import FakeTracker, reading
+
+        pause = os.path.join(self.tmp.name, "drive.pause")
+        with open(pause, "w", encoding="utf-8") as handle:
+            handle.write("operator hold\n")
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        fake = FakeTracker([reading(repo="app", number=7, title="Title 7", updated_at=1900.0)])
+        out, err = io.StringIO(), io.StringIO()
+        code = drive_pass(
+            store,
+            self.lock,
+            out,
+            err,
+            plan=True,
+            pause_path=pause,
+            found=[("blue", [("app", 7, "start")])],
+            policy_dir=self.policies,
+            fake_tracker=fake,
+            launcher=None,
+            starve_log=self.log,
+            starve_state=self.state,
+            starve_send=self.send,
+        )
+        self.assertEqual(code, 1)
+        self.assertFalse(os.path.exists(self.log))
+        self.assertFalse(os.path.exists(self.state))
+        self.assertEqual(self.sent, [])
+
     def test_a_paused_pass_carries_the_last_numbers(self):
         pause = os.path.join(self.tmp.name, "drive.pause")
         with open(pause, "w", encoding="utf-8") as handle:
@@ -1050,6 +1098,9 @@ class FailureUnitTest(unittest.TestCase):
 
 
 class SettingsTest(unittest.TestCase):
+    def test_the_day_string_is_the_canonical_resolver(self):
+        self.assertIs(starve._day_string, drivestate._day_string)
+
     def test_starvation_settings_are_registered_with_the_ticket_defaults(self):
         from korapy import settings
 
