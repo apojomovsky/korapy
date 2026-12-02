@@ -19,39 +19,27 @@ Writers do not lock the rotation, so under concurrent writers a rotation
 can race and drop at most one generation of log lines. Nothing leaks into
 the wrong file, and the pacer state is never touched by rotation.
 
-`KORAPY_GH_PACED=1` (gh.PACED_MARKER) is an accounting hint, not an
-authorization. Korapy's own paced runner sets it on its children, which
-already paid the bucket, so the shim neither charges nor cools down for
-them. An agent that sets it by hand only skips its own accounting; the
-role allow list below ignores the marker either way. Forging it never
-reaches a refused verb, but it does underpay the forger's bucket share
-(the call is still logged, flagged paced, under the forger's caller
-id). A separate uid with its own login is the real boundary for that
-too and needs its own design.
-
-The allow list exempts korapy's own verbs by parentage, which the caller
-cannot choose: the shim's parent process id is assigned by the kernel,
-so a direct `gh pr merge` from an agent shell (parent `sh`, `bash`,
-...) is refused even with the marker set, while korapy's own runner
-(parent a python running korapy) passes through. Only a direct child
-of korapy is exempt; anything nested deeper (a gh extension, a git
-credential helper) is checked on its own merits, the way the helper's
-`get` passes and its `store` does not. Spoofing a korapy parent takes
-a python program file whose own name holds korapy, not one export and
-not a directory of that name; that deliberate-evasion residual, like
-the marker and role-file ones, waits on the separate uid.
+Korapy's own paced runner never enters the shim: `gh.run(paced=True)`
+resolves the real `gh` past every wrapper and execs it directly, so no
+exported variable can exempt a call from the role allow list below
+(872). Every call the shim sees is refused or paced under that list;
+a process with no readable session reads as the worker role, so
+unsetting variables never escapes the list. A same-uid agent can still
+run the real `gh` by path and skip the shim entirely; the separate
+uid with its own login stays the real boundary for that and needs its
+own design.
 
 Besides pacing, the shim enforces a per-role allow list: anything not
 named is refused. The agent's role comes from the session's role file
 (`launch.ROLE_FILE`), found through the session dir the launch exports
-(`launch.SESSION_VAR`). An operator shell has neither a session pointer
-nor an agent id, so it behaves as today; a process with an agent id but
-no readable session reads as the worker role, so unsetting the pointer
-never escapes the list. The session dir is same-uid writable, so a
-reviewer can still rewrite its own role file and read as worker; only
-the separate uid (the real boundary above) closes that. Every refusal
-names the role, the command and this module, plus the korapy verb to
-use, or the operator when no verb performs it.
+(`launch.SESSION_VAR`). A process with no session pointer and no agent
+id reads as the worker role too, so it is refused like any agent;
+operators keep the shim off their PATH (`install_shim` never puts it
+on one). The session dir is same-uid writable, so a reviewer can still
+rewrite its own role file and read as worker; only the separate uid
+(the real boundary above) closes that. Every refusal names the role,
+the command and this module, plus the korapy verb to use, or the
+operator when no verb performs it.
 
 Alias expansion happens inside the real `gh` after the shim approves the
 call, so a bare alias name reads as an unknown first word and is
@@ -115,8 +103,9 @@ TAIL_BYTES = 64 * 1024
 
 #: Environment entry naming the agent's session dir, exported by the launch.
 #: `launch.SESSION_VAR` is the writer; this module only reads. The copies
-#: agree by test. An operator shell has none and no agent id; a process
-#: with an agent id but no session reads as the worker role.
+#: agree by test. A process with no session (or no agent id either)
+#: reads as the worker role, so unsetting variables never escapes the
+#: list below.
 SESSION_ENV = "KORAPY_SESSION"
 #: The session file holding the launch's prompt role. `launch.ROLE_FILE`
 #: is the writer; this module only reads. The copies agree by test.
@@ -139,7 +128,7 @@ _READ_GROUPS = frozenset({"issue", "pr", "run", "release", "repo", "search", "st
 
 #: (`group`, `subcommand`) API reads every agent role may run. The list is
 #: closed on purpose: the loop drives every other read through korapy
-#: verbs, which are exempt by parentage, so nothing here needs a
+#: verbs, which never enter the shim, so nothing here needs a
 #: create, edit, close, checkout, clone or download shape. `codespace`
 #: list/view stay unnamed on purpose too: a remote dev-machine listing
 #: is inventory no agent flow needs, so it refuses like any other
@@ -396,85 +385,61 @@ def install_shim(directory=None, state=None):
     return target
 
 
+#: Bytes read from a candidate to check for the wrapper marker.
+_MARKER_PROBE = 512
+
+
+def _is_wrapper(path):
+    """Whether `path` is a korapy gh wrapper (it carries the marker line)."""
+    try:
+        with open(path, "rb") as handle:
+            head = handle.read(_MARKER_PROBE)
+    except OSError:
+        return False
+    return WRAPPER_MARKER.encode() in head
+
+
+def find_on_path(name, skip_dir, path=None):
+    """First executable `name` on PATH that is neither in `skip_dir` nor a korapy wrapper.
+
+    Directories compare by realpath, so a symlink to the shim directory on
+    PATH is skipped too. Any korapy wrapper is skipped, whichever directory
+    it sits in, so a second shim directory cannot loop with this one.
+    """
+    skip = os.path.realpath(skip_dir)
+    search = os.environ.get("PATH", "") if path is None else path
+    for entry in search.split(os.pathsep):
+        if not entry:
+            continue
+        if os.path.realpath(entry) == skip:
+            continue
+        candidate = os.path.join(entry, name)
+        if not (os.path.isfile(candidate) and os.access(candidate, os.X_OK)):
+            continue
+        if _is_wrapper(candidate):
+            continue
+        return candidate
+    return None
+
+
+def real_gh_path(env=None):
+    """Absolute path of the real `gh` for korapy's own paced runner, or None.
+
+    Skips the shim install dir (`SHIM_DIR_ENV` when set, else `shim_dir()`)
+    and any korapy wrapper anywhere, so the runner execs the real binary
+    instead of re-entering the shim. None when only wrappers resolve;
+    the caller raises instead of falling back to `gh` on PATH, which
+    could be the shim itself. (872)
+    """
+    env = os.environ if env is None else env
+    skip = env.get(SHIM_DIR_ENV) or shim_dir()
+    return find_on_path("gh", skip, path=env.get("PATH", ""))
+
+
 def caller_name(env=None):
     """Who made the call: the agent id from KORAPY_AGENT_ID, else "unknown"."""
     env = os.environ if env is None else env
     return (env.get(AGENT_ID_ENV) or "").strip() or "unknown"
-
-
-def paced_marker_set(env=None):
-    """Whether this call already went through the shared bucket.
-
-    `gh.run(paced=True)` sets the marker on its children, which already
-    charged the bucket and cooled it down on errors. An accounting hint
-    only: the deny list never consults it.
-    """
-    env = os.environ if env is None else env
-    return env.get(gh.PACED_MARKER) == "1"
-
-
-def is_korapy_parent(exe_name, cmdline):
-    """Whether a parent identity is korapy's own runner (pure).
-
-    `exe_name` is the parent executable's basename, `cmdline` its argv
-    words. Korapy always runs under a CPython interpreter whose program
-    names korapy: the installed `korapy` script or `python -m korapy`.
-    A shebang (or an explicit `python script`) puts the interpreter in
-    argv[0] and the script in argv[1], so the program word is argv[0],
-    or argv[1] when argv[0] is the interpreter itself. A shell, `gh`,
-    `git` or anything else is not, and neither is a script that merely
-    lives under a directory named korapy. A same-uid process can still
-    fake this with a program file whose own name holds korapy (or
-    `exec -a`), so this proves parentage only against the confused
-    deputy, never against deliberate evasion.
-    """
-    if not (exe_name or "").startswith("python"):
-        return False
-    words = list(cmdline or [])
-    if not words:
-        return False
-    if "korapy" in os.path.basename(words[0]):
-        return True
-    if not os.path.basename(words[0]).startswith("python") or len(words) < 2:
-        return False
-    if words[1] == "-m" or (words[1].startswith("-") and len(words) > 3 and words[2] == "-m"):
-        rest = words[2:] if words[1] == "-m" else words[3:]
-        return bool(rest) and rest[0] == "korapy"
-    return "korapy" in os.path.basename(words[1])
-
-
-def _read_parent_identity():
-    """(Parent exe basename, parent argv words), from `/proc`.
-
-    Raises OSError when the parent cannot be read (no procfs, a
-    reaped parent, ...); the caller fails closed. Linux-only, like the
-    rest of korapy.
-    """
-    with open("/proc/self/stat", encoding="utf-8") as handle:
-        stat = handle.read()
-    # The comm field (2) may hold spaces or parens, so split past its
-    # closing paren: state is next, then the parent pid.
-    rest = stat.rsplit(")", 1)[1].split()
-    ppid = rest[1]
-    exe = os.path.basename(os.readlink(f"/proc/{ppid}/exe"))
-    with open(f"/proc/{ppid}/cmdline", "rb") as handle:
-        raw = handle.read().split(b"\0")
-    words = [word.decode("utf-8", "replace") for word in raw if word]
-    return exe, words
-
-
-def korapy_parent():
-    """Whether this shim was spawned by korapy's own runner.
-
-    The parent pid is assigned by the kernel, so a direct agent call
-    can never carry a korapy parent no matter what it exports. False
-    on any read failure.
-    """
-    try:
-        exe, words = _read_parent_identity()
-    except OSError:
-        return False
-    return is_korapy_parent(exe, words)
 
 
 #: A second word that is a plain name (`list`, `create`). Anything else, such as
@@ -769,18 +734,16 @@ def _is_local(first, rest):
 def role_of(env=None):
     """The agent role for this process, from the session's role file.
 
-    None for an operator shell (no `SESSION_ENV` and no agent id), which
-    keeps today's behaviour. A process with an agent id but no session
-    reads as the worker role, so dropping the pointer never escapes the
-    list below. A session without a readable known role reads as the
-    worker role too, so every agent lands under the deny list.
+    Never None: a process with no session pointer (or no agent id
+    either) reads as the worker role, so unsetting variables never
+    escapes the list below. A session without a readable known role
+    reads as the worker role too, so every caller lands under the
+    deny list. Pure: reads `env` (default the process environment).
     """
     source = os.environ if env is None else env
     session = (source.get(SESSION_ENV) or "").strip()
     if not session:
-        if (source.get(AGENT_ID_ENV) or "").strip():
-            return DEFAULT_ROLE
-        return None
+        return DEFAULT_ROLE
     try:
         with open(os.path.join(session, ROLE_FILE), encoding="utf-8") as handle:
             role = handle.read().strip()
@@ -812,15 +775,16 @@ def _refuse(shape, role, hint):
 def refusal_for(argv, role):
     """Why `role` must not run `argv`, else None.
 
-    None for an operator shell (role None) and for anything the tables
-    allow. `api` reads (a bare endpoint, an explicit GET or HEAD, a
-    readable GraphQL query) pass; every other `api` shape is refused.
-    Every other refusal names the korapy verb to use, or the operator
-    when no verb performs it. Pure: no bucket, no clock, no log.
+    None for anything the tables allow. A None role reads as the worker
+    role, so every caller without a session lands under the deny list.
+    `api` reads (a bare endpoint, an explicit GET or HEAD, a readable
+    GraphQL query) pass; every other `api` shape is refused. Every
+    other refusal names the korapy verb to use, or the operator when no
+    verb performs it. Pure: no bucket, no clock, no log.
     """
-    words = [str(word) for word in (argv or [])]
     if role is None:
-        return None
+        role = DEFAULT_ROLE
+    words = [str(word) for word in (argv or [])]
     cmd = _command_words(words)
     if not cmd:
         # Bare `gh` (or only flags): prints help, runs nothing.
@@ -1185,8 +1149,10 @@ def append_call(
 ):
     """Append one redacted call record, rotating past ROTATE_BYTES.
 
-    `paced` flags calls the shared bucket already handled (the shim passed
-    them through); `summarize` counts them like any other call. `shape`
+    `paced` flags calls the bucket already charged upstream: the in-process
+    paced runner logs with it set, while the shim always passes False
+    (every call it sees pays the bucket there). `summarize` counts
+    flagged calls like any other call. `shape`
     defaults to `shape_for(argv)`, so every GraphQL record carries its
     query-shape token without the caller passing one.
     """
