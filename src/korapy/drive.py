@@ -59,6 +59,7 @@ from korapy import (
     research,
     reviewrecord,
     settings,
+    starve,
     sync,
     trackers,
     units,
@@ -93,6 +94,8 @@ drive_dir = drivestate.drive_dir
 journal_path = drivestate.journal_path
 pause_path = drivestate.pause_path
 day_path = drivestate.day_path
+starve_path = drivestate.starve_path
+starve_state_path = drivestate.starve_state_path
 log_event = drivestate.log_event
 pause_reason = drivestate.pause_reason
 read_day_count = drivestate.read_day_count
@@ -100,6 +103,7 @@ write_day_count = drivestate.write_day_count
 drive_status = drivestate.drive_status
 TIMER_NAME = drivestate.TIMER_NAME
 SERVICE_NAME = drivestate.SERVICE_NAME
+FAIL_SERVICE_NAME = drivestate.FAIL_SERVICE_NAME
 TIMER_TIMEOUT_S = drivestate.TIMER_TIMEOUT_S
 timer_state = drivestate.timer_state
 _day_string = drivestate._day_string
@@ -897,7 +901,10 @@ def service_text(korapy_bin=TIMER_KORAPY_BIN) -> str:
     `korapy_bin` is the binary the unit starts; the default is the
     `make install` location. The pass itself never installs or enables
     anything: only the explicit `install-timer` step writes units. The
-    start timeout kills a hung pass instead of freezing dispatch.
+    start timeout kills a hung pass instead of freezing dispatch. The
+    failure hook starts the fail unit, so a pass that exits non-zero
+    for any reason but "nothing to do" is announced even when the loop
+    cannot report itself.
     """
     return (
         "[Unit]\n"
@@ -906,7 +913,28 @@ def service_text(korapy_bin=TIMER_KORAPY_BIN) -> str:
         "[Service]\n"
         "Type=oneshot\n"
         f"ExecStart={korapy_bin} drive\n"
+        f"OnFailure={FAIL_SERVICE_NAME}\n"
         f"TimeoutStartSec={SERVICE_TIMEOUT_START_SEC}\n"
+    )
+
+
+def fail_service_text(korapy_bin=TIMER_KORAPY_BIN) -> str:
+    """The shipped failure unit: record one failed pass, then exit. Pure.
+
+    The manager starts it through the service's `OnFailure=` hook, so
+    it only ever runs after a pass failed. It reads the last pass end
+    from the journal and records a failed-pass episode through the
+    same announce path as a starved fleet; a pass end of 0 or 1 (or no
+    newer pass end at all) exits 1 with nothing recorded. No `[Install]`
+    section: nothing ever enables it, only the failure hook starts it.
+    """
+    return (
+        "[Unit]\n"
+        "Description=korapy dispatch pass failure reporter (one shot, exits when done)\n"
+        "\n"
+        "[Service]\n"
+        "Type=oneshot\n"
+        f"ExecStart={korapy_bin} drive note-failure\n"
     )
 
 
@@ -937,21 +965,14 @@ def timer_text(period=None) -> str:
     )
 
 
-def timer_dir(env=None) -> str:
-    """The systemd user unit dir: `systemd/user` under the XDG config home.
-
-    The base resolves through `paths.config_home`, so the fallback and
-    the relative-value rule agree with every other XDG dir in one
-    place. `env` maps `XDG_CONFIG_HOME`. This is systemd's dir, not one
-    of korapy's, so only this join lives here.
-    """
-    return os.path.normpath(os.path.join(paths.config_home(env), "systemd", "user"))
-
-
-def unit_paths(env=None) -> tuple:
-    """(service path, timer path) the install step writes. Pure."""
-    directory = timer_dir(env)
-    return os.path.join(directory, SERVICE_NAME), os.path.join(directory, TIMER_NAME)
+#: The systemd user unit dir, the unit paths and the failure-hook
+#: verdict: the one resolvers in `korapy.drivestate`, aliased here
+#: like the timer names above, so the install step and the doctor read
+#: the same files the manager acts on.
+timer_dir = drivestate.timer_dir
+unit_paths = drivestate.unit_paths
+fail_unit_path = drivestate.fail_unit_path
+failure_hook_problem = drivestate.failure_hook_problem
 
 
 def _timer_systemctl(args, run):
@@ -982,15 +1003,15 @@ def install_timer(
 ) -> tuple:
     """Install and enable the user timer: the one explicit operator step.
 
-    Writes the service and timer units, reloads the manager, then
-    `enable --now` the timer. Returns the (service, timer) paths. Only
-    this function writes or enables units: passes never call it, and the
-    CLI reaches it only through `korapy drive install-timer`. `period`
-    is the `OnUnitInactiveSec=` gap baked into the timer unit (None
-    keeps the shipped default); the install-timer step resolves it from
-    the `drive.period` setting. A blank, control-character, or
-    calendar-shaped period raises `TimerError` before anything is
-    written.
+    Writes the service, timer and failure-reporter units, reloads the
+    manager, then `enable --now` the timer. Returns the (service,
+    timer) paths. Only this function writes or enables units: passes
+    never call it, and the CLI reaches it only through
+    `korapy drive install-timer`. `period` is the `OnUnitInactiveSec=`
+    gap baked into the timer unit (None keeps the shipped default);
+    the install-timer step resolves it from the `drive.period`
+    setting. A blank, control-character, or calendar-shaped period
+    raises `TimerError` before anything is written.
     """
     timer = timer_text(period)
     directory = timer_dir(env)
@@ -1002,6 +1023,7 @@ def install_timer(
     try:
         paths.atomic_write_text(service_path, service_text(korapy_bin))
         paths.atomic_write_text(timer_path, timer)
+        paths.atomic_write_text(fail_unit_path(env), fail_service_text(korapy_bin))
     except OSError as err:
         raise TimerError(f"cannot write the timer units: {err}") from None
     _timer_systemctl(["daemon-reload"], run)
@@ -6468,6 +6490,147 @@ def _pass_end_entry(events, *, at, code, started, skipped, released, start_wall)
     }
 
 
+def _starve_sender(err):
+    """The default starvation sender: the notification text to the pass log stream."""
+
+    def send(text, *, key=None):
+        _ = key
+        print(text, file=err)
+
+    return send
+
+
+def _update_starve_state(
+    state_path, records, *, line, live, cap, now, passes, renotify_s, send, err
+):
+    """Fold fresh pass lines into the episode state, notifying on change. Impure.
+
+    `records` are the trailing pass lines the verdict reads; `line` is
+    the newest. A starved verdict sets (or continues) the episode and
+    notifies once per episode plus once per window; any other verdict
+    clears it, so recovery is quiet. Every write failure raises for the
+    caller to warn on: accounting never stops the pass.
+    """
+    threshold = starve.resolve_passes(passes)
+    window = starve.resolve_renotify_s(renotify_s)
+    verdict, cause = starve.verdict(records, passes=threshold)
+    state = starve.load_state(state_path)
+    new_state, notify = starve.update_on_pass(
+        state,
+        verdict=verdict,
+        cause=cause,
+        at=now,
+        startable=line["startable"],
+        live=live,
+        cap=cap,
+        passes=threshold,
+        renotify_s=window,
+    )
+    if new_state is None:
+        starve.clear_state(state_path)
+    else:
+        starve.save_state(state_path, new_state)
+    if notify is not None:
+        text, key = notify
+        sender = send if send is not None else _starve_sender(err)
+        sender(text, key=key)
+
+
+def _record_starvation(
+    *,
+    log_path,
+    state_path,
+    rows,
+    started,
+    live,
+    cap,
+    rest_budget,
+    now,
+    passes,
+    renotify_s,
+    send,
+    err,
+):
+    """Append one starvation pass line and fold it into the episode. Impure.
+
+    Warns-and-continues failures belong to the caller: the pass reads
+    the log back for the verdict, so a corrupt log raises here and the
+    doctor fails closed on the same corruption there.
+    """
+    if rest_budget is not None:
+        spent = rest_budget.spent
+        allowance = rest_budget.max_calls
+        exhausted = bool(rest_budget.exhausted)
+    else:
+        spent = None
+        allowance = None
+        exhausted = False
+    line = starve.summarize(
+        rows,
+        started=started,
+        live=live,
+        cap=cap,
+        requests_spent=spent,
+        requests_cap=allowance,
+        rest_exhausted=exhausted,
+    )
+    line["at"] = now
+    if log_path is not None:
+        starve.append_pass_line(log_path, line)
+    if state_path is None:
+        return
+    if log_path is not None:
+        records = starve.read_pass_lines(log_path)
+    else:
+        records = [line]
+    _update_starve_state(
+        state_path,
+        records,
+        line=line,
+        live=live,
+        cap=cap,
+        now=now,
+        passes=passes,
+        renotify_s=renotify_s,
+        send=send,
+        err=err,
+    )
+
+
+def _record_paused_starvation(*, log_path, state_path, reason, now, passes, renotify_s, send, err):
+    """Append one paused pass line and fold it into the episode. Impure.
+
+    A paused pass gates nothing, so the line carries the previous
+    pass's numbers forward with the pause reason; the verdict judges
+    the carried pressure, and a fleet paused while idle stays quiet.
+    """
+    previous = None
+    if log_path is not None:
+        lines = starve.read_pass_lines(log_path)
+        previous = lines[-1] if lines else None
+    line = starve.paused_line(previous, at=now, reason=reason)
+    if log_path is not None:
+        starve.append_pass_line(log_path, line)
+    if state_path is None:
+        return
+    if log_path is not None:
+        records = starve.read_pass_lines(log_path)
+    else:
+        records = [line]
+    _update_starve_state(
+        state_path,
+        records,
+        line=line,
+        live=line["live"],
+        cap=line["cap"],
+        now=now,
+        passes=passes,
+        renotify_s=renotify_s,
+        send=send,
+        err=err,
+    )
+
+
 def _launching_pass(
     store,
     out,
@@ -6522,6 +6685,11 @@ def _launching_pass(
     record_event=None,
     clock=None,
     held_worktrees=None,
+    starve_log=None,
+    starve_state=None,
+    starve_send=None,
+    starve_passes=None,
+    starve_renotify_s=None,
 ) -> int:
     """One claiming pass: sync, release, gate, claim, launch, merge, mirror, print.
 
@@ -6595,6 +6763,11 @@ def _launching_pass(
             comments_for=comments_for,
             record_event=record_event,
             held_worktrees=held_worktrees,
+            starve_log=starve_log,
+            starve_state=starve_state,
+            starve_send=starve_send,
+            starve_passes=starve_passes,
+            starve_renotify_s=starve_renotify_s,
         )
     except Exception as problem:
         print(f"korapy drive: pass failed: {problem}", file=err)
@@ -6679,6 +6852,11 @@ def _launching_pass_body(
     comments_for=None,
     record_event=None,
     held_worktrees=None,
+    starve_log=None,
+    starve_state=None,
+    starve_send=None,
+    starve_passes=None,
+    starve_renotify_s=None,
 ) -> int:
     """One claiming pass: sync, release, gate, claim, launch, merge, mirror, print.
 
@@ -7313,6 +7491,24 @@ def _launching_pass_body(
         if row.verdict == "skip":
             key = row.code or "skip"
             skipped[key] = skipped.get(key, 0) + 1
+    if starve_log is not None or starve_state is not None:
+        try:
+            _record_starvation(
+                log_path=starve_log,
+                state_path=starve_state,
+                rows=((row.verdict, row.code, row.reason) for row in final_rows),
+                started=started,
+                live=len(live_set),
+                cap=limits.total if limits is not None else None,
+                rest_budget=rest_budget,
+                now=now,
+                passes=starve_passes,
+                renotify_s=starve_renotify_s,
+                send=starve_send,
+                err=err,
+            )
+        except (OSError, ValueError, starve.StarveError) as problem:
+            print(f"korapy drive: cannot record starvation: {problem}", file=err)
     if tracker_factory is not None:
         try:
             queued_repos = sorted({row.repo for row in store.queued_writes()})
@@ -7443,6 +7639,11 @@ def run_pass(
     clock=None,
     as_json=False,
     held_worktrees=None,
+    starve_log=None,
+    starve_state=None,
+    starve_send=None,
+    starve_passes=None,
+    starve_renotify_s=None,
 ) -> int:
     """One pass: gate and print, or sync, claim, launch, merge, mirror and print.
 
@@ -7557,8 +7758,14 @@ def run_pass(
     candidate selection, the claim path and the stuck sweep on each
     project's own repositories; production always passes it.
     `as_json` prints the plan as the `render_json` document instead of
-    the table (plan only; the claiming pass ignores it). Returns
-    the exit code.
+    the table (plan only; the claiming pass ignores it). `starve_log`
+    and `starve_state` enable the starvation watchdog: the claiming
+    pass appends one numeric line to the log and folds it into the
+    episode state, announcing through `starve_send` (None prints the
+    text to the pass's error stream); None disables each write, and a
+    plan pass never writes either way. `starve_passes` and
+    `starve_renotify_s` tune the verdict and the renotify window (None
+    reads the `starvation.*` defaults). Returns the exit code.
     """
     moment = time.time() if now is None else now
     if pause_path is not None:
@@ -7580,6 +7787,20 @@ def run_pass(
                     return USAGE
             if reason is not None:
                 print(f"korapy drive: paused: {reason}", file=err)
+                if not plan and (starve_log is not None or starve_state is not None):
+                    try:
+                        _record_paused_starvation(
+                            log_path=starve_log,
+                            state_path=starve_state,
+                            reason=reason,
+                            now=moment,
+                            passes=starve_passes,
+                            renotify_s=starve_renotify_s,
+                            send=starve_send,
+                            err=err,
+                        )
+                    except (OSError, ValueError, starve.StarveError) as problem:
+                        print(f"korapy drive: cannot record starvation: {problem}", file=err)
                 return NO
     args = {
         "now": moment,
@@ -7656,6 +7877,11 @@ def run_pass(
                 record_event=record_event,
                 clock=clock,
                 held_worktrees=held_worktrees,
+                starve_log=starve_log,
+                starve_state=starve_state,
+                starve_send=starve_send,
+                starve_passes=starve_passes,
+                starve_renotify_s=starve_renotify_s,
                 **args,
             )
     except LockHeld as held:
@@ -7664,6 +7890,75 @@ def run_pass(
     except LockError as problem:
         print(f"korapy drive: {problem}", file=err)
         return USAGE
+
+
+def cmd_note_failure(
+    args, *, journal_path=None, state_path=None, send=None, now=None, renotify_s=None
+) -> int:
+    """Record one failed pass through the unit's failure hook.
+
+    Reads the last journal pass end: an exit outside 0 and 1 records a
+    failed-pass episode through the same announce path as a starved
+    fleet (a stale pass start older than the pass start timeout with no
+    newer pass end reads as a death with no exit); 0 or 1 clears a
+    failed-pass episode and stays quiet, like any other pass end with
+    nothing new. Returns 0 when an episode was recorded, 1 when there
+    was nothing to do, 4 when the journal or the notify state cannot be
+    read. `send` (None prints the text to stderr) and `now` are the
+    test seams; production resolves the journal, the state file and the
+    `starvation.renotify` window from the host.
+    """
+    _ = args
+    journal = journal_path if journal_path is not None else drivestate.journal_path()
+    state_file = state_path if state_path is not None else drivestate.starve_state_path()
+    moment = time.time() if now is None else now
+    try:
+        end, dangling = starve.last_pass_outcome(journal)
+    except OSError as problem:
+        print(f"korapy drive: cannot read the journal: {problem}", file=sys.stderr)
+        return USAGE
+    try:
+        state = starve.load_state(state_file)
+    except starve.StarveError as problem:
+        print(f"korapy drive: {problem}", file=sys.stderr)
+        return USAGE
+    if renotify_s is None:
+        try:
+            resolved = settings.load(root=None)
+            renotify_s = starve.resolve_renotify_s(resolved["starvation.renotify"])
+        except (settings.SettingsError, KeyError, ValueError):
+            renotify_s = starve.DEFAULT_RENOTIFY_S
+    outcome = None
+    if end is not None:
+        outcome = ("failed", end) if end["exit"] not in (0, 1) else ("quiet", end)
+    elif dangling is not None and moment - dangling > drivestate.SERVICE_TIMEOUT_START_SEC:
+        outcome = ("died", {"at": dangling, "exit": None})
+    if outcome is None:
+        return NO
+    kind, event = outcome
+    if kind == "quiet":
+        if isinstance(state, dict) and state.get("kind") == "failed-pass":
+            try:
+                starve.clear_state(state_file)
+            except OSError as problem:
+                print(f"korapy drive: cannot clear starvation: {problem}", file=sys.stderr)
+                return USAGE
+        return NO
+    new_state, notify = starve.update_on_failure(
+        state, at=event["at"], exit_code=event["exit"], renotify_s=renotify_s
+    )
+    try:
+        starve.save_state(state_file, new_state)
+    except OSError as problem:
+        print(f"korapy drive: cannot record starvation: {problem}", file=sys.stderr)
+        return USAGE
+    if notify is not None:
+        text, key = notify
+        if send is None:
+            print(text, file=sys.stderr)
+        else:
+            send(text, key=key)
+    return OK
 
 
 def cmd_install_timer(args: argparse.Namespace) -> int:
