@@ -109,6 +109,7 @@ PROVIDERS = (
     "korapy.github.transport",
     "korapy.hold",
     "korapy.hub",
+    "korapy.lane",
     "korapy.launch",
     "korapy.merge",
     "korapy.prompts",

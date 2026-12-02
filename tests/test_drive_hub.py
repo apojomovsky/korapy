@@ -19,7 +19,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
-from korapy import board, drive, drivehub, hub, paths, registry, settings, trackers, units
+from korapy import board, drive, drivehub, hub, paths, pressure, registry, settings, trackers, units
 from korapy import tracker as tracker_iface
 from tests.test_drive import policy_source, stored
 from tests.test_drive_claims import FakeLauncher, drive_pass
@@ -1196,6 +1196,14 @@ class CmdDriveHubBuildTest(unittest.TestCase):
         all_patch = mock.patch("korapy.units.list_all", return_value=[])
         all_patch.start()
         self.addCleanup(all_patch.stop)
+        # The load gate reads live pressure in production; the tests pin
+        # a quiet host so starts never depend on the machine's load.
+        quiet = mock.patch(
+            "korapy.pressure.production_read",
+            return_value=pressure.Reading(load_per_cpu=0.1, mem_available_pct=80.0),
+        )
+        quiet.start()
+        self.addCleanup(quiet.stop)
 
     def run_plan(self):
         out, err = io.StringIO(), io.StringIO()

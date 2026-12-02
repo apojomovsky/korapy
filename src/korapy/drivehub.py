@@ -520,6 +520,11 @@ def cmd_drive(args: argparse.Namespace) -> int:
         except settings.SettingsError as problem:
             print(f"korapy drive: {problem}", file=sys.stderr)
             return drive.USAGE
+        try:
+            load_per_cpu, max_load_factor = drive.production_load_inputs(host_settings)
+        except drive.admission.LimitsError as problem:
+            print(f"korapy drive: {problem}", file=sys.stderr)
+            return drive.USAGE
         hub = None
         if not args.plan and str(hub_url or "").strip():
             try:
@@ -556,6 +561,8 @@ def cmd_drive(args: argparse.Namespace) -> int:
                 driven=inputs["driven"],
                 as_json=getattr(args, "json", False),
                 held_worktrees=inputs["held_worktrees"],
+                load_per_cpu=load_per_cpu,
+                max_load_factor=max_load_factor,
             )
         try:
             registered = projects.load_all()
@@ -747,6 +754,8 @@ def cmd_drive(args: argparse.Namespace) -> int:
             reclaim_max_paths=host_settings["reclaim.max_paths"],
             reclaim_every_s=host_settings["reclaim.every_s"],
             reclaim_state_path=drive.reclaim_stamp_path(),
+            load_per_cpu=load_per_cpu,
+            max_load_factor=max_load_factor,
             starve_log=drive.starve_path(),
             starve_state=drive.starve_state_path(),
             starve_passes=host_settings["starvation.passes"],

@@ -91,7 +91,7 @@ _CAUSE_FIX = {
     "quota": "wait for the quota reset, or refresh readings with `korapy quota refresh`",
     "pause": "remove the pause file, or end the freeze with `korapy freeze end`",
     "ceiling": "raise the project's ceiling, or wait for a running agent to finish",
-    "load": "wait for a running agent to finish, or raise admission.total_cap",
+    "load": "wait for the host load to drop, or for a running agent to finish",
     "no-eligible-work": "run `korapy why` on a waiting ticket to see what holds it",
 }
 
@@ -134,7 +134,7 @@ def classify_refusal(code, reason) -> str | None:
         return "quota"
     if code in (admission.PROJECT_CEILING, admission.REPO_CAP):
         return "ceiling"
-    if code == admission.TOTAL_FULL:
+    if code in (admission.TOTAL_FULL, admission.LOAD):
         return "load"
     if code == "launch":
         text = reason if isinstance(reason, str) else ""
