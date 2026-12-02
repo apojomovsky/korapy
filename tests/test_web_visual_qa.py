@@ -14,19 +14,16 @@ the design copies. No `gh`, no network beyond loopback, no real state
 dirs.
 """
 
-import pathlib
 import re
 import unittest
-from importlib import resources
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
-DESIGN = ROOT / "docs" / "assets" / "ui-redesign"
+from tests.test_web_next import DESIGN, next_bytes
 
 MOCKUP_PAGES = ("home.html", "tickets.html", "limits.html", "agent.html")
 
 
 def next_text(name):
-    return resources.files("korapy").joinpath(f"web/next/{name}").read_bytes().decode("utf-8")
+    return next_bytes(name).decode("utf-8")
 
 
 def design_text(name):
@@ -35,8 +32,10 @@ def design_text(name):
 
 def function_body(source, name):
     """The brace-balanced body of `function <name>() {...}` in source."""
-    start = source.index("function " + name + "()")
-    open_at = source.index("{", start)
+    matches = list(re.finditer(r"function\s+" + re.escape(name) + r"\s*\(\)", source))
+    if len(matches) != 1:
+        raise AssertionError("want exactly one definition of " + name)
+    open_at = source.index("{", matches[0].end())
     depth = 0
     for pos in range(open_at, len(source)):
         if source[pos] == "{":
@@ -88,10 +87,16 @@ class FreshnessEmphasis(unittest.TestCase):
                     name + " draws the clock time plain",
                 )
 
+    def test_mockups_use_the_spec_lowercase_data_as_of(self):
+        for name in MOCKUP_PAGES:
+            with self.subTest(page=name):
+                self.assertIn("data as of <b>", design_text(name), name)
+
     def test_shell_renders_the_clock_time_in_bold(self):
         body = function_body(next_text("app.js"), "renderFreshness")
         self.assertIn('createElement("b")', body)
         self.assertIn("formatTime", body)
+        self.assertIn('"data as of "', body)
 
     def test_shell_keeps_the_unavailable_wording(self):
         body = function_body(next_text("app.js"), "renderFreshness")
