@@ -24,7 +24,7 @@ def readings(**overrides):
         "gone_s": 600.0,
         "now": 1_000_000.0,
         "limits_error": None,
-        "priced_roles": frozenset({"worker", "reviewer", "research", "triage"}),
+        "priced_roles": frozenset({"worker", "reviewer", "research", "triage", "coordinator"}),
         "live_roles": (),
         "controllers": frozenset({"cpu", "memory", "pids"}),
         "controllers_error": None,
@@ -252,7 +252,7 @@ class UnpricedRoles(unittest.TestCase):
     def test_every_launchable_role_without_a_price_warns(self):
         rows = by_name(resourcedoctor.check(readings(priced_roles=frozenset())))
         self.assertEqual(rows["resources"].status, "warn")
-        for role in ("worker", "reviewer", "research", "triage"):
+        for role in ("worker", "reviewer", "research", "triage", "coordinator"):
             self.assertIn(f"[resources.role.{role}]", rows["resources"].detail)
         self.assertIn(
             "add the missing [resources.role.worker] table"
@@ -279,7 +279,10 @@ class UnpricedRoles(unittest.TestCase):
         self.assertEqual(rows["resources"].status, "ok")
 
     def test_a_live_role_the_loop_cannot_launch_warns_without_a_charge(self):
-        rows = by_name(resourcedoctor.check(readings(live_roles=("bogus",))))
+        priced = {"worker", "reviewer", "research", "triage", "coordinator"}
+        rows = by_name(
+            resourcedoctor.check(readings(live_roles=("bogus",), priced_roles=frozenset(priced)))
+        )
         self.assertEqual(rows["resources"].status, "warn")
         self.assertIn("'bogus'", rows["resources"].detail)
         self.assertIn("no charge", rows["resources"].detail)
@@ -1081,6 +1084,7 @@ class ProductionAssembly(unittest.TestCase):
                     "[resources.role.reviewer]\ncpu_m = 500\nmemory_mb = 1024\n"
                     "[resources.role.research]\ncpu_m = 500\nmemory_mb = 1024\n"
                     "[resources.role.triage]\ncpu_m = 500\nmemory_mb = 1024\n"
+                    "[resources.role.coordinator]\ncpu_m = 500\nmemory_mb = 1024\n"
                 )
             ledger_path = os.path.join(state, "korapy", "host-resources.json")
             with open(ledger_path, "w", encoding="utf-8") as handle:
@@ -1136,7 +1140,7 @@ class ProductionAssembly(unittest.TestCase):
         self.assertEqual(state_readings.host, R.Usage(cpu_m=8000, memory_mb=16000, pids=4096))
         self.assertEqual(
             state_readings.priced_roles,
-            frozenset({"worker", "reviewer", "research", "triage"}),
+            frozenset({"worker", "reviewer", "research", "triage", "coordinator"}),
         )
         self.assertEqual(state_readings.live_roles, ())
         self.assertIsNone(state_readings.limits_error)

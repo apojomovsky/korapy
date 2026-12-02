@@ -812,6 +812,23 @@ stays one line: an embedded newline is a usage error. Record one
 decision at a time: the verb takes no lock. Exit 0 recorded, 4 usage,
 3 tracker unreachable.
 
+### The coordinator role and the verb manifest
+
+A coordinator run starts from the built-in role prompt instead of
+private notes:
+
+```sh
+korapy launch REPO N --role ROLE
+korapy prompts show ROLE
+```
+
+`ROLE` is `coordinator` for this work. The prompt states the sweep
+and its cadence, what the coordinator may decide alone, what always
+needs a maintainer, and how to hand off. `korapy verbs --json`
+lists every verb once with its flags, its read or write access, its
+`--json` schema version and its exit codes, so a shell loop and any
+future surface build on the same listing the reference checks.
+
 The agent-facing version of this section is `skills/coordinator.md`:
 the same verbs, exit codes and gate rules, written for the reviewer
 prompt instead of the operator.

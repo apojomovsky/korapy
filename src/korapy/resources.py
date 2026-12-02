@@ -105,6 +105,7 @@ DEFAULT_ROLE_CHARGES = {
     "reviewer": Usage(cpu_m=500, memory_mb=1024, pids=50),
     "research": Usage(cpu_m=500, memory_mb=1024, pids=50),
     "triage": Usage(cpu_m=500, memory_mb=1024, pids=50),
+    "coordinator": Usage(cpu_m=500, memory_mb=1024, pids=50),
 }
 
 
