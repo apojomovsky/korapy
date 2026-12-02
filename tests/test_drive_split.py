@@ -152,10 +152,32 @@ class DriveSplitTest(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertIs(getattr(drive, name), getattr(repomaps, name))
 
-    def test_pass_reads_the_canonical_day_string(self):
-        from korapy import drive, drivestate
+    def test_repomaps_takes_the_public_git_runner(self):
+        from korapy import syncli
 
-        self.assertIs(drive._day_string, drivestate._day_string)
+        self.assertIs(syncli.git, syncli._git)
+        tree = ast.parse((SRC / "repomaps.py").read_text(encoding="utf-8"))
+        hits = [
+            node.lineno
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "syncli"
+            and node.attr.startswith("_")
+        ]
+        self.assertEqual(hits, [])
+
+    def test_pass_reads_the_canonical_day_string(self):
+        from korapy import drive
+
+        for name in (
+            "_day_string",
+            "_is_project_maps",
+            "_tracker_key",
+            "_project_tracker_key",
+        ):
+            with self.subTest(name=name):
+                self.assertFalse(hasattr(drive, name))
         self.assertFalse(hasattr(drive, "_flock"))
         tree = ast.parse((SRC / "drive.py").read_text(encoding="utf-8"))
         forks = [

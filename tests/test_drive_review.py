@@ -17,7 +17,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from korapy import board, drive, registry
+from korapy import board, drive, drivestate, registry
 from korapy.tracker import NEEDS_DECISION
 from tests.test_drive import stored
 from tests.test_drive_claims import FakeLauncher, drive_pass
@@ -1283,7 +1283,7 @@ class ReviewFixDayCapTest(unittest.TestCase):
         self.day = os.path.join(self.tmp.name, "starts.json")
 
     def run_capped(self, store, found, fake_tracker, launcher, *, day_used, max_starts, **fields):
-        drive.write_day_count(self.day, drive._day_string(NOW), day_used)
+        drive.write_day_count(self.day, drivestate._day_string(NOW), day_used)
         out, err = io.StringIO(), io.StringIO()
         fields.setdefault("now", NOW)
         code = review_pass(

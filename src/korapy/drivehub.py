@@ -1,13 +1,14 @@
 """The drive side of the hub: composition the read paths never reach.
 
-`korapy.serve` (through `snapshot`) imports `korapy.drive`, so `drive`
-itself never names `korapy.hub`: the suite asserts the hub client is
-unreachable from the host read paths. Everything that touches the hub
-module therefore lives here, behind a facade the pass only
-duck-types. `drive` catches the facade's drive-local signals
+The host read paths take state through `korapy.drivestate` (the
+`serve` read through `snapshot` reaches `drivestate`, never `drive`),
+so `drive` itself never names `korapy.hub`: the suite asserts the hub
+client is unreachable from the host read paths. Everything that
+touches the hub module therefore lives here, behind a facade the pass
+only duck-types. `drive` catches the facade's drive-local signals
 (`drive.HubGone`, `drive.HubConflict`, `drive.HubConfigError`) and
-never the hub's own errors. Only CLI-side code (`cli`, this module's
-`cmd_drive`) imports this module.
+never the hub's own errors. Only CLI-side code imports `drivehub`
+and `drive` (`cli`, `hubcli`, `why`).
 """
 
 import argparse

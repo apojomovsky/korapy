@@ -29,7 +29,7 @@ LIVE = registry.LIVE
 def capped_day(tmp, used):
     """A day-counter path with `used` starts already on today's date."""
     path = os.path.join(tmp, "starts.json")
-    drive.write_day_count(path, drive._day_string(NOW), used)
+    drive.write_day_count(path, drivestate._day_string(NOW), used)
     return path
 
 
