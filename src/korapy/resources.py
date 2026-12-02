@@ -1136,13 +1136,11 @@ def mem_total_mb(text):
     """Host total memory in MB from meminfo text, or None when unknown.
 
     The one resolver for this fact for total-only readers: the heavy
-    ledger host descriptor reads through here, and the paired meminfo
-    reader (`pressure._meminfo_kb`) shares the same `_mem_total_kb`
-    guard, so a non-positive or unparsable `MemTotal` reads as unknown
-    everywhere, never as a negative or zero total.
+    ledger host descriptor reads through here, and the snapshot
+    absolutes below reuse it, so a non-positive or unparsable `MemTotal`
+    reads as unknown everywhere, never as a negative or zero total.
     """
-    total = pressure._mem_total_kb(pressure._meminfo_fields(text))
-    return None if total is None else round(total / 1024, 1)
+    return pressure.mem_total_mb(text)
 
 
 def _meminfo_pct(text):
@@ -1158,13 +1156,18 @@ def _meminfo_mb(text):
     """`(total_mb, available_mb)` from meminfo text, or None when missing.
 
     The one reader for the absolute host memory the dashboard memory
-    gauge divides by; both it and the percent read one parser.
+    gauge divides by; the total reuses `mem_total_mb`, the resolver the
+    heavy ledger host descriptor shares, so the snapshot and the ledger
+    cannot disagree. Both it and the percent read one parser.
     """
     absolute = pressure._meminfo_kb(text)
     if absolute is None:
         return None
-    total, available = absolute
-    return (round(total / 1024, 1), round(available / 1024, 1))
+    total_mb = mem_total_mb(text)
+    if total_mb is None:
+        return None
+    _total_kb, available = absolute
+    return (total_mb, round(available / 1024, 1))
 
 
 def _some_avg10(text):
