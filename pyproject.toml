@@ -22,9 +22,6 @@ dependencies = []
 [project.scripts]
 korapy = "korapy.cli:main"
 
-[dependency-groups]
-dev = ["ty==0.0.115"]  # the type checker `uv check` runs; the lockfile pins it
-
 [build-system]
 requires = ["uv_build>=0.13.5,<0.14.0"]
 build-backend = "uv_build"
@@ -209,3 +206,111 @@ target-version = "py311"
 "missing-type-argument" = "ignore"  # 420 findings at pin time; follow-up #1184
 "truthiness-test-of-none-union" = "ignore"  # 64 findings at pin time; follow-up #1184
 "unsound-return" = "ignore"  # 122 findings at pin time; follow-up #1184
+
+[tool.ruff.lint]
+# The measured rule set: TID carries no stock findings, so it lands
+# with the seam bans below; C4 lands with its findings fixed in the
+# same PR. Every other candidate family (F, B, UP, SIM, S, T20, PERF,
+# RUF) stays off until its own follow-up ticket lands and extends this.
+select = ["C4", "TID"]
+
+[tool.ruff.lint.flake8-tidy-imports]
+# Every subprocess and network call goes through one injectable seam
+# per tool; destructive calls prove nothing is lost first. The bans
+# land here, once, with their reasons in the message; the seams land
+# in per-file-ignores below, one comment per seam.
+banned-api."subprocess" = { msg = "route through the injectable seam; tests inject fakes" }
+banned-api."socket" = { msg = "route through the seam; hostname reads stay, traffic does not" }
+banned-api."urllib.request" = { msg = "route through the seam; tests inject values" }
+banned-api."http.client" = { msg = "route through the hub/transport seam" }
+banned-api."shutil.rmtree" = { msg = "prove nothing is lost first; removal stays behind --apply" }
+
+[tool.ruff.lint.per-file-ignores]
+# Tests inject fakes at the seams and the suite guard blocks the real
+# calls, so the ban never applies to them.
+"tests/**" = ["TID251"]
+# Operator script: git log through subprocess.
+"scripts/changelog.py" = ["TID251"]
+# Operator script: git through subprocess.
+"scripts/gen_releases_table.py" = ["TID251"]
+# Operator takeoff script: gates through subprocess.
+"scripts/pre_pr_check.py" = ["TID251"]
+# Operator release script: git and tags through subprocess.
+"scripts/release.py" = ["TID251"]
+# Grandfathered local git helper; no injection point yet.
+"src/korapy/budget.py" = ["TID251"]
+# The probe seam: one argv runner, tests inject.
+"src/korapy/deps.py" = ["TID251"]
+# The docker seam, plus proof-checked rmtree under --apply.
+"src/korapy/diskcli.py" = ["TID251"]
+# Probe seam: subprocess and urlopen readers, tests inject values.
+"src/korapy/doctor.py" = ["TID251"]
+# Hostname only, no traffic.
+"src/korapy/drive.py" = ["TID251"]
+# Grandfathered function-level git call.
+"src/korapy/drivestate.py" = ["TID251"]
+# The one git seam: tests inject fakes.
+"src/korapy/gc.py" = ["TID251"]
+# Proof-checked rmtree fallback under --apply.
+"src/korapy/gccli.py" = ["TID251"]
+# The raw gh runner seam: tests build the same args.
+"src/korapy/github/gh.py" = ["TID251"]
+# The paced gh shim: Popen behind the depth guard.
+"src/korapy/github/gh_shim.py" = ["TID251"]
+# The http.client keep-alive seam, one subprocess per read saved.
+"src/korapy/github/transport.py" = ["TID251"]
+# Grandfathered CLI runner use.
+"src/korapy/heavycli.py" = ["TID251"]
+# One subprocess seam per operation, tests inject.
+"src/korapy/heavy.py" = ["TID251"]
+# Grandfathered function-level hub call.
+"src/korapy/hubcli.py" = ["TID251"]
+# One seam for every hub network call.
+"src/korapy/hub.py" = ["TID251"]
+# run_in_lane takes run; tests inject fakes.
+"src/korapy/lane.py" = ["TID251"]
+# Hostname only, no traffic.
+"src/korapy/launch.py" = ["TID251"]
+# Local git helper plus hostname; grandfathered.
+"src/korapy/leakcli.py" = ["TID251"]
+# Local git seam for the origin lookup.
+"src/korapy/mergecli.py" = ["TID251"]
+# Production git runner; only main uses it, tests pass a fake.
+"src/korapy/mergesetup.py" = ["TID251"]
+# The one git seam here.
+"src/korapy/mergeup.py" = ["TID251"]
+# Socket address constants only; a pure helper, no traffic.
+"src/korapy/netbind.py" = ["TID251"]
+# Grandfathered git helper with scrubbed env.
+"src/korapy/prose.py" = ["TID251"]
+# Every git call goes through run.
+"src/korapy/push.py" = ["TID251"]
+# run defaults to subprocess; tests inject.
+"src/korapy/pushenv.py" = ["TID251"]
+# Hostname only, no traffic.
+"src/korapy/registry.py" = ["TID251"]
+# Grandfathered resource probes.
+"src/korapy/resourcedoctor.py" = ["TID251"]
+# Local git seam for the origin lookup.
+"src/korapy/reviewcli.py" = ["TID251"]
+# The dashboard server seam over stdlib http.server.
+"src/korapy/serve.py" = ["TID251"]
+# Hostname and disk usage only, no traffic.
+"src/korapy/snapshot.py" = ["TID251"]
+# Local git seam for the origin lookup.
+"src/korapy/syncli.py" = ["TID251"]
+# Injected run_cmd and ls-remote seams, no defaults.
+"src/korapy/takeoff.py" = ["TID251"]
+# The subprocess seam: list_units and start take run.
+"src/korapy/units.py" = ["TID251"]
+# run injects the git call for tests.
+"src/korapy/version.py" = ["TID251"]
+# The one git seam here.
+"src/korapy/worktrees.py" = ["TID251"]
+
+[dependency-groups]
+dev = [
+    "ruff==0.17.1",
+    # The type checker `uv check` runs; the lockfile pins the version.
+    "ty==0.0.115",
+]

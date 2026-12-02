@@ -1346,7 +1346,7 @@ def wt_plan(
     """`hygiene.plan` over `raw` tables with a fake scan and fake worktrees."""
     rules = hygiene.check_table(raw, "korapy.toml")
     if roots is None:
-        roots = {name: "/cache/builds" for name in raw}
+        roots = dict.fromkeys(raw, "/cache/builds")
 
     def scan(root):
         return list(entries_by_root.get(root, []))

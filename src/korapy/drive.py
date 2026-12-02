@@ -51,6 +51,7 @@ from korapy import (
     launch,
     mirror,
     paths,
+    pause,
     pressure,
     profiles,
     projects,
@@ -92,11 +93,13 @@ JOURNAL_ARCHIVE_PREFIX = drivestate.JOURNAL_ARCHIVE_PREFIX
 JOURNAL_MAX = drivestate.JOURNAL_MAX
 ARCHIVE_KEEP_DAYS = drivestate.ARCHIVE_KEEP_DAYS
 PAUSE_NAME = drivestate.PAUSE_NAME
+HARD_PAUSE_NAME = drivestate.HARD_PAUSE_NAME
 DAY_NAME = drivestate.DAY_NAME
 JournalError = drivestate.JournalError
 drive_dir = drivestate.drive_dir
 journal_path = drivestate.journal_path
 pause_path = drivestate.pause_path
+hard_pause_path = drivestate.hard_pause_path
 day_path = drivestate.day_path
 starve_path = drivestate.starve_path
 starve_state_path = drivestate.starve_state_path
@@ -2046,7 +2049,7 @@ def read_allowance_shares(weights, total, *, floor=READ_SHARE_FLOOR) -> dict:
     checked = {name: _checked_weight(name, weight) for name, weight in dict(weights or {}).items()}
     if not checked:
         return {}
-    shares = {name: floor for name in checked}
+    shares = dict.fromkeys(checked, floor)
     remaining = total - floor * len(checked)
     if remaining <= 0:
         return shares
@@ -8595,6 +8598,7 @@ def run_pass(
     finished_for=None,
     journal_path=None,
     pause_path=None,
+    hard_pause_path=None,
     freeze_path=None,
     day_path=None,
     max_starts=None,
@@ -8692,8 +8696,11 @@ def run_pass(
     its unit-name entry. The plan pass reads it too, so `--plan`
     prints the same reviewer-holder skips. When `pause_path` names an
     existing pause file, or `freeze_path` a standing freeze, either
-    pass reports it and exits 1, starting nothing; the non-plan pass
-    first ends a freeze whose until tickets all read merged, through
+    pass reports it and exits 1, starting nothing; when
+    `hard_pause_path` names an existing hard pause file, either pass
+    reports it and exits 0 without touching the tracker, the freeze,
+    the lock or any agent state; the non-plan pass first ends a
+    freeze whose until tickets all read merged, through
     `tracker_factory`, and then runs; a pause file the freeze did not
     own still holds the pass. A plan never releases, so a dry
     run changes nothing. When `journal_path` is set, the non-plan pass journals its
@@ -8790,6 +8797,15 @@ def run_pass(
     the exit code.
     """
     moment = time.time() if now is None else now
+    if hard_pause_path is not None:
+        try:
+            held = pause.hard_holds(hard_pause_path)
+        except OSError as problem:
+            print(f"korapy drive: cannot read the hard pause file: {problem}", file=err)
+            return USAGE
+        if held is not None:
+            print(f"korapy drive: hard paused: {held}", file=err)
+            return OK
     if pause_path is not None:
         try:
             reason = pause_reason(pause_path, freeze_path)

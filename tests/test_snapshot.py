@@ -365,6 +365,7 @@ class FullDocument(unittest.TestCase):
                         "frozen": "unknown",
                         "reason": "unknown",
                         "since": "unknown",
+                        "pause_kind": "unknown",
                     },
                     "tickets": "unknown",
                     "area_locks": "unknown",
@@ -1432,8 +1433,6 @@ class HubPathNeverWritesTheLedger(unittest.TestCase):
 
 class CliExits(unittest.TestCase):
     def run_main(self, argv, registry_view=None, quota=None, resolved=None, usage_fn=None):
-        from korapy import settings
-
         if registry_view is None:
             registry_view = view((entry("a1"), "live"))
         if quota is None:

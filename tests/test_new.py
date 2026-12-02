@@ -805,9 +805,20 @@ class ProviderLoading(unittest.TestCase):
         self.addCleanup(self._restore_launch, saved_module, saved)
 
     def _restore_launch(self, saved_module, saved):
+        # The import inside the window rebinds the `launch` attribute
+        # on the `korapy` package, which `from korapy import launch`
+        # reads before `sys.modules`: restoring the modules entry
+        # alone leaves two copies of the module behind, and a
+        # `LaunchError` raised from one no longer matches
+        # `assertRaises` against the other.
         sys.modules.pop("korapy.launch", None)
+        package = sys.modules.get("korapy")
         if saved_module is not None:
             sys.modules["korapy.launch"] = saved_module
+            if package is not None:
+                package.__dict__["launch"] = saved_module
+        elif package is not None:
+            package.__dict__.pop("launch", None)
         settings.REGISTRY.update(saved)
 
     def test_new_run_registers_the_branch_setting_without_launch(self):
@@ -818,6 +829,32 @@ class ProviderLoading(unittest.TestCase):
         self.assertEqual((code, err), (0, ""))
         self.assertIn("clone.default_branch", settings.REGISTRY)
         self.assertIn((["init", "-b", "main"], os.path.join(self.parent, FIXTURE)), fake.calls)
+
+
+class LaunchEvictionLeavesOneCopy(unittest.TestCase):
+    """The launch eviction restores the exact module object.
+
+    `_evict_launch` pops `korapy.launch` so the run proves `init`
+    loads its own providers; the import inside the window rebinds the
+    `launch` attribute on the `korapy` package, which `from korapy
+    import launch` reads before `sys.modules`. Restoring the modules
+    entry alone leaves two copies behind, and a `LaunchError` raised
+    from one copy no longer matches `assertRaises` against the other:
+    every later test mixing the two errors fails by order.
+    """
+
+    def test_a_full_evict_cycle_keeps_a_single_launch_module(self):
+        case = ProviderLoading("test_new_run_registers_the_branch_setting_without_launch")
+        result = unittest.TestResult()
+        case.run(result)
+        self.assertEqual(result.errors, [])
+        self.assertEqual(result.failures, [])
+        # Bound after the cycle: `from` reads the package attribute,
+        # which is the copy a later test would catch against.
+        from korapy import drive, launch
+
+        self.assertIs(sys.modules["korapy.launch"], launch)
+        self.assertIs(drive.launch, launch)
 
 
 class ConvergedOutput(unittest.TestCase):

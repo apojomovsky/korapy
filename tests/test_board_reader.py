@@ -30,19 +30,19 @@ T1 = "2026-10-28T13:00:00Z"
 
 def config(**over: Any):
     """A board config naming every concept, with overrides."""
-    base: dict[str, Any] = dict(
-        project_owner="example",
-        project_number=3,
-        project_id=None,
-        agent_field="Agent",
-        status_field="Agent state",
-        status_column="Status",
-        priority_column="Priority",
-        area_column="Area",
-        pool_column="Pool",
-        blocked_by_column="Blocked by",
-        priority_map={"opt-p0-id": "urgent", "opt-p1-id": "high"},
-    )
+    base: dict[str, Any] = {
+        "project_owner": "example",
+        "project_number": 3,
+        "project_id": None,
+        "agent_field": "Agent",
+        "status_field": "Agent state",
+        "status_column": "Status",
+        "priority_column": "Priority",
+        "area_column": "Area",
+        "pool_column": "Pool",
+        "blocked_by_column": "Blocked by",
+        "priority_map": {"opt-p0-id": "urgent", "opt-p1-id": "high"},
+    }
     base.update(over)
     return settings.BoardConfig(**base)
 

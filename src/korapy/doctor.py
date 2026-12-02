@@ -45,6 +45,7 @@ from korapy import (
     mergesetup,
     models,
     paths,
+    pause,
     pressure,
     profiles,
     projects,
@@ -271,6 +272,13 @@ class Env(NamedTuple):
     #: The `freeze.max_age_s` setting the staleness warning reads
     #: against, resolved once by production.
     freeze_max_age_s: int = freeze.DEFAULT_MAX_AGE_S
+    #: The pause reading: the dict `pause.pause_view` returns, the
+    #: exception reading it raised, or None. None means the caller has
+    #: no reading, and then the report carries no pause row.
+    pause_view: Mapping[str, object] | Exception | None = None
+    #: The `pause.max_age_s` setting the staleness warning reads
+    #: against, resolved once by production.
+    pause_max_age_s: int = pause.DEFAULT_MAX_AGE_S
     #: The drive pass reading: the dict `load_pass_view` returns (with
     #: `pending_since`, the last `pass_start` with no `pass_end` after
     #: it, or None when every pass finished), or None. None means the
@@ -1058,6 +1066,53 @@ def check_freeze(view: Mapping[str, object] | Exception | None, max_age_s: int) 
             "warn",
             f"{detail}: older than the {max_age_s}s freeze window",
             "run `korapy freeze end` to resume dispatch",
+        )
+    ]
+
+
+def check_pause(view: Mapping[str, object] | Exception | None, max_age_s: int) -> list[Check]:
+    """The `drive-pause` row: no row without a reading.
+
+    A standing pause reads ok with its kind, reason and age; past
+    `max_age_s` it warns, so a forgotten hand-held pause never blocks
+    dispatch silently. A frozen-only stand carries no row: the
+    `drive-freeze` row already owns it. An unreadable pause state
+    fails: the loop holds on broken state and the operator must repair
+    it.
+    """
+    if view is None:
+        return []
+    if isinstance(view, Exception):
+        return [
+            Check(
+                "drive-pause",
+                "fail",
+                f"pause state unreadable: {view}",
+                "repair or remove the pause files, then run `korapy doctor` again",
+            )
+        ]
+    if view.get("kind") == "frozen":
+        return []
+    kind = view.get("kind")
+    kind_text = f" ({kind})" if kind in ("soft", "hard") else ""
+    reason = view.get("reason") or "no reason recorded"
+    age = view.get("age_s")
+    detail = f"paused{kind_text}: {reason}"
+    if isinstance(age, bool) or not isinstance(age, (int, float)):
+        age_text = "age unknown"
+        stale = False
+    else:
+        age_text = f"age {quotacli.format_age(age)}"
+        stale = age > max_age_s
+    detail += f", {age_text}"
+    if not stale:
+        return [Check("drive-pause", "ok", detail, "")]
+    return [
+        Check(
+            "drive-pause",
+            "warn",
+            f"{detail}: older than the {max_age_s}s pause window",
+            "run `korapy resume` to resume dispatch",
         )
     ]
 
@@ -1905,6 +1960,7 @@ def run_checks(env: Env, *, now: float | None = None) -> list[Check]:
         *_check_area_sites(env.area_sites),
         *_check_merge_auto(env.merge_auto_sites),
         *check_freeze(env.freeze_view, env.freeze_max_age_s),
+        *check_pause(env.pause_view, env.pause_max_age_s),
         *check_held_tickets(
             env.held_label,
             max_age_s=env.held_max_age_s,
@@ -2093,6 +2149,29 @@ def load_freeze_view(resolved: settings.Resolved | None):
         return err
     try:
         return freeze.freeze_view(path, now=time.time(), max_age_s=max_age_s)
+    except freeze.FreezeError as err:
+        return err
+    except OSError as err:
+        return err
+
+
+def load_pause_view(resolved: settings.Resolved | None):
+    """The pause reading, or the exception reading it raised.
+
+    Only production builds it; tests inject the view into `Env`
+    directly. No pause file and no freeze is None (no row); a corrupt
+    freeze or an unreadable state dir is the exception the
+    `drive-pause` row fails on. Reading never lists units or reaches
+    the tracker.
+    """
+    try:
+        pause_file = drivestate.pause_path()
+        hard_pause_file = drivestate.hard_pause_path()
+        freeze_file = freeze.freeze_path()
+    except paths.PathError as err:
+        return err
+    try:
+        return pause.pause_view(pause_file, hard_pause_file, freeze_file, now=time.time())
     except freeze.FreezeError as err:
         return err
     except OSError as err:
@@ -3016,6 +3095,7 @@ def load_day_cap_view(resolved=None) -> dict | None:
             max_starts=raw,
             journal_path=drivestate.journal_path(),
             pause_path=drivestate.pause_path(),
+            hard_pause_path=drivestate.hard_pause_path(),
             freeze_path=freeze.freeze_path(),
             day_path=drivestate.day_path(),
             lock_path=drivestate.lock_path(),
@@ -3557,6 +3637,12 @@ def production_env() -> Env:
     except KeyError:
         freeze_max_age_s = freeze.DEFAULT_MAX_AGE_S
     try:
+        pause_max_age_s = (
+            resolved["pause.max_age_s"] if resolved is not None else pause.DEFAULT_MAX_AGE_S
+        )
+    except KeyError:
+        pause_max_age_s = pause.DEFAULT_MAX_AGE_S
+    try:
         held_label = resolved["board.hold_label"] if resolved is not None else hold.HOLD_LABEL
     except KeyError:
         held_label = hold.HOLD_LABEL
@@ -3623,6 +3709,8 @@ def production_env() -> Env:
         read_starvation_view=load_read_starvation_view(),
         freeze_view=load_freeze_view(resolved),
         freeze_max_age_s=freeze_max_age_s,
+        pause_view=load_pause_view(resolved),
+        pause_max_age_s=pause_max_age_s,
         held_label=held_label,
         held_max_age_s=held_max_age_s,
         hub_url=hub_url or None,

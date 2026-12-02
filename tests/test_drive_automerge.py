@@ -13,7 +13,6 @@ network, no real state dir.
 """
 
 import io
-import json
 import os
 import tempfile
 import unittest
@@ -55,7 +54,7 @@ def row(number=7, pulls=(LinkedPull(number=9, state="open"),), state="open"):
 
 class MergeCandidateTest(unittest.TestCase):
     def candidate(self, rows, reviews, project="blue"):
-        projects_for = {key: project for key in rows}
+        projects_for = dict.fromkeys(rows, project)
         return drive.merge_candidate(rows, projects_for, reviews)
 
     def test_no_rows_is_no_candidate(self):

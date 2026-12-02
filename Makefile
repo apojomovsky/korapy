@@ -41,7 +41,7 @@ test-pinned: ## Run the suite once on the pinned interpreter, stamping the proof
 	logdir=$$(mktemp -d "$$cache/check-logs.XXXXXX") && \
 	uv run --locked $(LANE_TESTS) $(UNITTEST) >"$$logdir/python-pinned.log" 2>&1; \
 	code=$$?; \
-	if [ "$$code" != "0" ]; then echo "test-pinned: pinned suite failed (see $$logdir/python-pinned.log)"; exit 1; fi; \
+	if [ "$$code" != "0" ]; then echo "test-pinned: pinned suite failed; last 80 lines of the log:"; tail -n 80 "$$logdir/python-pinned.log" 2>/dev/null || true; exit 1; fi; \
 	rm -rf "$$logdir" && \
 	tree_after=$$(git rev-parse 'HEAD^{tree}') && \
 	if [ "$$tree_before" != "$$tree_after" ]; then \
@@ -63,7 +63,7 @@ test-matrix: ## Run the suite on every supported Python in parallel (PYTHONS="3.
 	done; wait; \
 	fail=0; for v in $(PYTHONS); do \
 	  code=$$(cat "$$logdir/python-$$v.status" 2>/dev/null); \
-	  if [ "$$code" != "0" ]; then echo "test-matrix: Python $$v failed (see $$logdir/python-$$v.log)"; fail=1; fi; \
+	  if [ "$$code" != "0" ]; then echo "test-matrix: Python $$v failed; last 80 lines of the log:"; tail -n 80 "$$logdir/python-$$v.log" 2>/dev/null || true; fail=1; fi; \
 	done; \
 	if [ $$fail != 0 ]; then echo "test-matrix: logs kept in $$logdir"; exit 1; fi; \
 	rm -rf "$$logdir" && \
@@ -81,8 +81,9 @@ test-matrix: ## Run the suite on every supported Python in parallel (PYTHONS="3.
 format: ## Format the code (ruff, through uv)
 	uv format --preview-features format-command
 
-lint: ## Fail when the code is not formatted
+lint: ## Fail when the code is not formatted or ruff check fails
 	uv format --check --preview-features format-command
+	uv run --locked ruff check
 
 typecheck: ## Type-check the project (ty, through uv)
 	uv check --locked --preview-features check-command

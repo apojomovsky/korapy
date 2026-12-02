@@ -577,7 +577,7 @@ def _effective_caps(table, host, foreign_used, used_by, project, idle):
     """
     lenders = sorted(name for name in _idle_set(idle) if name in table and name != project)
     caps, weights = _caps(table, host, foreign_used, project)
-    borrowed = {dim: 0 for dim in DIMS}
+    borrowed = dict.fromkeys(DIMS, 0)
     helping = set()
     for name in lenders:
         lender_caps, _weights = _caps(table, host, foreign_used, name)

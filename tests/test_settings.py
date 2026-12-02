@@ -35,12 +35,18 @@ class Layers(unittest.TestCase):
         project = {"agents": {"cap": 3}, "repo": [{"name": "app", "agents": {"cap": 4}}]}
         env = {"KORAPY_AGENTS_CAP": "5"}
         cases = [
-            (dict(host=host), 2, S.HOST),
-            (dict(host=host, project=project), 3, S.PROJECT),
-            (dict(host=host, project=project, repo="app"), 4, S.REPO),
-            (dict(host=host, project=project, repo="app", env=env), 5, S.ENV),
+            ({"host": host}, 2, S.HOST),
+            ({"host": host, "project": project}, 3, S.PROJECT),
+            ({"host": host, "project": project, "repo": "app"}, 4, S.REPO),
+            ({"host": host, "project": project, "repo": "app", "env": env}, 5, S.ENV),
             (
-                dict(host=host, project=project, repo="app", env=env, flags={"agents.cap": 6}),
+                {
+                    "host": host,
+                    "project": project,
+                    "repo": "app",
+                    "env": env,
+                    "flags": {"agents.cap": 6},
+                },
                 6,
                 S.FLAG,
             ),

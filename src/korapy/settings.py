@@ -113,6 +113,7 @@ PROVIDERS = (
     "korapy.lane",
     "korapy.launch",
     "korapy.merge",
+    "korapy.pause",
     "korapy.prompts",
     "korapy.quota",
     "korapy.registry",
@@ -826,8 +827,8 @@ def resolve(
             "roles": role_profiles,
         },
         profile_sources={
-            **{name: project_name for name in project_profiles},
-            **{name: host_name for name in host_profiles},
+            **dict.fromkeys(project_profiles, project_name),
+            **dict.fromkeys(host_profiles, host_name),
         },
         profile_shadowed={name: project_name for name in project_profiles if name in host_profiles},
     )
