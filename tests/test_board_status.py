@@ -10,6 +10,7 @@ state dir.
 import os
 import tempfile
 import unittest
+from collections.abc import Iterable
 from unittest import mock
 
 from korapy import board, boardstatus, settings, sync, trackers
@@ -956,10 +957,11 @@ class RecordingReader(BoardStepReader):
 
     board_adopt_limit = 20
 
-    def __init__(self, items, *, added=(), resume=None, **kw):
+    def __init__(self, items, *, added: Iterable[str] = (), resume=None, **kw):
         super().__init__(items, **kw)
-        self._added = list(added)
-        self._added_done = set()
+        # Typed: `name in <untyped set>` reads as always true.
+        self._added: list[str] = list(added)
+        self._added_done: set[str] = set()
         self._resume = resume
 
     def poll(self, found_schema, *, after=None, max_pages=5, stored=None):

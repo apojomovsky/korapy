@@ -502,8 +502,20 @@ def _pr_from_payload(repo, number, payload):
         if not isinstance(body, str):
             return None
         if not all(
-            isinstance(payload[name], str) for name in ("base_sha", "head_sha", "checks_state")
+            isinstance(payload[name], str)
+            for name in (
+                "base_sha",
+                "head_sha",
+                "checks_state",
+                "base_ref",
+                "head_ref",
+                "author",
+            )
         ):
+            return None
+        if payload["state"] not in (forge_iface.OPEN, forge_iface.MERGED, forge_iface.CLOSED):
+            return None
+        if not isinstance(payload["from_fork"], bool):
             return None
         pr = forge_iface.PullRequest(
             repo=payload["repo"],
@@ -523,14 +535,8 @@ def _pr_from_payload(repo, number, payload):
         )
     except (KeyError, TypeError):
         return None
-    if (
-        not isinstance(pr.repo, str)
-        or pr.state not in (forge_iface.OPEN, forge_iface.MERGED, forge_iface.CLOSED)
-        or not isinstance(pr.from_fork, bool)
-    ):
-        return None
-    if not all(isinstance(getattr(pr, name), str) for name in ("base_ref", "head_ref", "author")):
-        return None
+    # Every field above is validated at the payload boundary (where the
+    # values are still untyped), so the built request is trusted here.
     return pr
 
 

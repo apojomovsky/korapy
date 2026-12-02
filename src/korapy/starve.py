@@ -588,7 +588,8 @@ def update_on_failure(state, *, at, exit_code, renotify_s) -> tuple:
         "detail": detail,
         "fix": _FAILED_PASS_FIX,
         "since": failures[0],
-        "notified_at": state.get("notified_at") if continued and isinstance(state, dict) else None,
+        # `continued` already proves `state` a dict (set above), so no re-test.
+        "notified_at": state.get("notified_at") if continued else None,
         "failures": failures,
         "exit": exit_code,
     }

@@ -96,7 +96,7 @@ settings.register(
 )
 
 
-def resolve_method(*, flag=None, resolved=None):
+def resolve_method(*, flag=None, resolved=None) -> str:
     """The effective merge method: the one place that decides it.
 
     The `--method` flag wins when given, else the resolved
