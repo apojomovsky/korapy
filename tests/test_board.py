@@ -194,6 +194,32 @@ class UpsertTest(TempStoreTest):
         item, _ = store.item("app", 7, now=1000.0)
         self.assertTrue(item.external)
 
+    def test_pr_reading_clears_a_guessed_external_flag(self):
+        store = self.stored(kind="pr", from_fork=True)
+        rows = {(row.repo, row.number): row for row in store.poll_snapshot()}
+        self.assertTrue(rows[("app", 7)].external)
+        store.upsert_item(
+            reading(kind="pr", from_fork=False, tracker_updated_at=2000.0),
+            operators=["alice"],
+            now=2000.0,
+        )
+        rows = {(row.repo, row.number): row for row in store.poll_snapshot()}
+        self.assertFalse(rows[("app", 7)].from_fork)
+        self.assertFalse(rows[("app", 7)].external)
+
+    def test_pr_reading_sets_external_on_a_new_fork(self):
+        store = self.stored(kind="pr", from_fork=False)
+        rows = {(row.repo, row.number): row for row in store.poll_snapshot()}
+        self.assertFalse(rows[("app", 7)].external)
+        store.upsert_item(
+            reading(kind="pr", from_fork=True, tracker_updated_at=2000.0),
+            operators=["alice"],
+            now=2000.0,
+        )
+        rows = {(row.repo, row.number): row for row in store.poll_snapshot()}
+        self.assertTrue(rows[("app", 7)].from_fork)
+        self.assertTrue(rows[("app", 7)].external)
+
     def test_extra_round_trips(self):
         store = self.open()
         extra = {"pool": "dispatch", "phase": "ready", "nested": {"a": [1, 2]}}

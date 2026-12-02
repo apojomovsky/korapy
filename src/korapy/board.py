@@ -27,7 +27,9 @@ no place to store it.
 
 External items are read-only. An item is external when its author is
 not in ``operators`` or it comes from a fork, and an item stays
-external once set. Every write to an external item is refused.
+external once set, except that a pull-request reading recomputes
+external from its successful fork lookup in both directions. Every
+write to an external item is refused.
 
 Exit codes for the callers later: ``ExternalItem`` is 1 (nothing to do),
 ``Claimed`` is 2 (the race was lost), ``StoreError`` is 4 (configuration
@@ -848,7 +850,10 @@ class Store:
         stored concepts. A reading for a pull request is stored like any
         other: only the board poll snapshot and the fork seeding read it
         (ticket readers hide it), and its fork flag rides along because
-        a fork origin never changes. The claim and the queued writes are
+        a fork origin never changes. Its external bit is recomputed from
+        the reading instead of staying sticky: the reading carries a
+        successful fork lookup, so a healed flag clears and a new fork
+        sets. The claim and the queued writes are
         still dropped for a pull request: coordination state is never kept
         for one, so the mirror pass cannot write to it."""
         with _txn(self._conn):
@@ -862,9 +867,18 @@ class Store:
                     (DROPPED, "not-a-ticket", item.repo, item.number, QUEUED),
                 )
             stored = self._row(item.repo, item.number)
-            external = bool(
-                (stored and stored[14]) or is_external(item.author, operators, item.from_fork)
-            )
+            if item.kind == "pr":
+                # A pull-request reading carries a successful fork lookup
+                # (a failed one raises before the upsert), so it
+                # recomputes external in both directions: a later
+                # successful read heals a guessed flag, and a failed
+                # read never reaches this line to change the stored
+                # value.
+                external = is_external(item.author, operators, item.from_fork)
+            else:
+                external = bool(
+                    (stored and stored[14]) or is_external(item.author, operators, item.from_fork)
+                )
             try:
                 labels = json.dumps(list(item.labels or []))
                 assignees = json.dumps(list(item.assignees or []))
