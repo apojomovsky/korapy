@@ -6,7 +6,7 @@
 // clock. Data reaches the DOM as text nodes only.
 
 import { STAGES } from "./words.js";
-import { agentStatus, quietBound } from "./agent.js";
+import { rowStatus } from "./agent.js";
 import { isErrorSection } from "../api.js";
 import {
   bandFor,
@@ -69,7 +69,7 @@ function safeHash(href, fallback) {
 // Presentation order for Running now: running work first, then quiet,
 // then the ones needing the human, failed last. Ended rows never reach
 // the list; they fold into one line. The status word itself comes from
-// the shared classifier in the agent pane module.
+// the server, read through the shared reader in the agent pane module.
 const STATUS_RANK = { running: 0, quiet: 1, lost: 2, failed: 3 };
 
 // A needs-you kind in title words, derived from its key: no new word.
@@ -393,26 +393,17 @@ function runningSection(doc, nowMs) {
   title.setAttribute("id", "run-h");
   head.appendChild(title);
   const rows = sectionOk(doc, "agents");
-  const quietAfterS = quietBound(doc);
   const listed = Array.isArray(rows)
     ? rows
-        .filter(
-          (row) => row && typeof row === "object" && agentStatus(row, quietAfterS) !== "ended",
-        )
-        .sort(
-          (a, b) =>
-            (STATUS_RANK[agentStatus(a, quietAfterS)] ?? 4) -
-            (STATUS_RANK[agentStatus(b, quietAfterS)] ?? 4),
-        )
+        .filter((row) => row && typeof row === "object" && rowStatus(row) !== "ended")
+        .sort((a, b) => (STATUS_RANK[rowStatus(a)] ?? 4) - (STATUS_RANK[rowStatus(b)] ?? 4))
     : null;
   const ended = Array.isArray(rows)
-    ? rows.filter(
-        (row) => row && typeof row === "object" && agentStatus(row, quietAfterS) === "ended",
-      )
+    ? rows.filter((row) => row && typeof row === "object" && rowStatus(row) === "ended")
     : [];
-  const active = listed === null ? 0 : listed.filter((row) => agentStatus(row, quietAfterS) === "running" || agentStatus(row, quietAfterS) === "quiet").length;
-  const lost = listed === null ? 0 : listed.filter((row) => agentStatus(row, quietAfterS) === "lost").length;
-  const failed = listed === null ? 0 : listed.filter((row) => agentStatus(row, quietAfterS) === "failed").length;
+  const active = listed === null ? 0 : listed.filter((row) => rowStatus(row) === "running" || rowStatus(row) === "quiet").length;
+  const lost = listed === null ? 0 : listed.filter((row) => rowStatus(row) === "lost").length;
+  const failed = listed === null ? 0 : listed.filter((row) => rowStatus(row) === "failed").length;
   let meta = active + " running";
   if (lost > 0) {
     meta += ", " + lost + " lost";
@@ -450,7 +441,7 @@ function runningSection(doc, nowMs) {
   }
   list.appendChild(headRow);
   for (const row of listed) {
-    const status = agentStatus(row, quietAfterS);
+    const status = rowStatus(row);
     const id = typeof row.id === "string" && row.id ? row.id : null;
     const node = document.createElement(id ? "a" : "div");
     node.setAttribute("class", "agent");
