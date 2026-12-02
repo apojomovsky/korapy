@@ -317,6 +317,12 @@ class R3QualifiedRefs(unittest.TestCase):
             "'depends on #2' reads like a dependency but creates none", found["R3"].detail
         )
 
+    def test_an_over_qualified_ref_on_a_depends_on_line_declares(self):
+        found = findings_for("Depends on: a/b/c#5\n")
+        self.assertIn("R3", found)
+        self.assertIn("'Depends on #5' declares a dependency", found["R3"].detail)
+        self.assertFalse(ticketlint.r3_has_undeclared("Depends on: a/b/c#5\n"))
+
 
 class R3Structured(unittest.TestCase):
     def test_a_proper_declaration_has_nothing_undeclared(self):
