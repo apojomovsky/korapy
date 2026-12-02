@@ -43,7 +43,12 @@ impl TerminalGuard {
     }
 
     /// Give the terminal back early: the same restore drop runs.
+    /// A second call (including the one `Drop` makes) is a no-op,
+    /// so an explicit `restore` followed by `Drop` restores once.
     pub fn restore(&mut self) {
+        if !self.active {
+            return;
+        }
         if let Some(backend) = self.backend.as_mut() {
             restore_with(&mut **backend);
         }
@@ -159,8 +164,10 @@ mod tests {
     }
 
     #[test]
-    fn take_holds_an_active_guard() {
-        let guard = TerminalGuard::take().unwrap();
+    fn with_backend_holds_an_active_guard() {
+        // `take` builds the real backend, so no test calls it: the
+        // injected backend proves the guard starts active instead.
+        let guard = TerminalGuard::with_backend(Box::new(Recording { calls: Vec::new() }));
         assert!(guard.is_active());
     }
 
@@ -198,14 +205,36 @@ mod tests {
     }
 
     #[test]
+    fn restore_then_drop_restores_exactly_once() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        {
+            let mut guard = TerminalGuard::with_backend(Box::new(SharedRecording {
+                calls: Arc::clone(&calls),
+            }));
+            guard.restore();
+        }
+        assert_eq!(
+            *calls.lock().unwrap(),
+            ["raw", "screen", "cursor"],
+            "explicit restore plus drop restores exactly once"
+        );
+    }
+
+    #[test]
     fn restore_runs_every_step_in_order() {
         let mut backend = Recording { calls: Vec::new() };
         restore_with(&mut backend);
         assert_eq!(backend.calls, ["raw", "screen", "cursor"]);
     }
 
+    /// The panic hook is process-wide, so the test swapping it holds
+    /// this lock: parallel tests never see each other's hook.
+    #[cfg(test)]
+    static PANIC_HOOK_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn the_panic_hook_restores_through_the_injected_backend() {
+        let _lock = PANIC_HOOK_LOCK.lock().unwrap();
         let calls: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
         let previous = std::panic::take_hook();
         install_panic_hook_with(Box::new(SharedRecording {
