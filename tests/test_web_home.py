@@ -20,7 +20,7 @@ import unittest
 from importlib import resources
 
 from korapy import needsyou, registry, serve, webui
-from tests.test_web_agent_detail import js_body
+from tests.test_web_next import js_body
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 FIXTURE = ROOT / "docs" / "assets" / "dashboard-fixture.json"

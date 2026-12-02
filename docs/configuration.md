@@ -106,8 +106,8 @@ the kernel enforces the limits through nested slices (`korapy.slice`,
 then `korapy-<project>.slice`) with the agent unit under them. The
 host table needs all three dimensions; a missing dimension in a role
 table reads as zero. A role with no charge table runs at a built-in
-default (worker 1000 cpu_m, 2048 MB, 100 pids; reviewer, research and
-triage 500 cpu_m, 1024 MB, 50 pids) so the launch still starts, and
+default (worker 1000 cpu_m, 2048 MB, 100 pids; reviewer, research,
+triage and coordinator 500 cpu_m, 1024 MB, 50 pids) so the launch still starts, and
 the verdict reason and `korapy doctor` both name the default: price
 the role for real from the measured usage below. A weight of zero
 keeps only the floors; floors summing above
@@ -263,6 +263,7 @@ what it means. Do not edit this table by hand.
 | `lanes.wait_s` | `1800.0` | seconds a lane wait holds before the waiter exits 75 |
 | `merge.auto` | `False` | the drive pass merges a pull request that meets every readiness criterion; false only reports readiness, never merges (opt in per project by setting merge.auto = true) |
 | `merge.method` | `'squash'` | how korapy merge lands a PR: a squash, or a merge commit |
+| `prompts.coordinator` | `''` | override file for the coordinator prompt (relative to the ops root) |
 | `prompts.research` | `''` | override file for the research prompt (relative to the ops root) |
 | `prompts.reviewer` | `''` | override file for the reviewer prompt (relative to the ops root) |
 | `prompts.triage` | `''` | override file for the triage prompt (relative to the ops root) |

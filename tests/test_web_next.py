@@ -1,9 +1,10 @@
-"""T1: the new UI shell at /next (host mode).
+"""T1: the new UI shell at / (host mode), kept at /next for one release.
 
-The foundation of the redesigned web UI lives beside the old one: the
-document at `/next`, its assets at `/ui/next/<name>`, served through
-the same asset table, content types, ETags and security headers. The
-three visual-system files ship byte-identical to the design copies;
+The redesigned web UI: the document answers `/` (and `/next`, the
+one-release alias), its assets ride at `/ui/next/<name>`, the shared
+modules at `/ui/api.js` and `/ui/fmt.js`, all served through the same
+asset table, content types, ETags and security headers. The three
+visual-system files ship byte-identical to the design copies;
 `words.js` is the one table of UI words; the shell polls the snapshot
 and dates everything from the snapshot's own `now`.
 
@@ -270,6 +271,24 @@ class NextSourceDiscipline(unittest.TestCase):
             text = next_bytes(name).decode("utf-8")
             self.assertNotIn('"korapy.token"', text, name)
 
+    def test_token_prompt_verifies_before_saving(self):
+        html = next_bytes("index.html").decode("utf-8")
+        for token_id in ("token-btn", "token", "token-input", "token-save", "token-forget"):
+            self.assertIn('id="' + token_id + '"', html)
+        app = next_bytes("app.js").decode("utf-8")
+        imports = re.findall(r'import\s*\{([^}]*)\}\s*from\s*"\.\./api\.js"', app)
+        self.assertTrue(imports, "app.js imports from ../api.js")
+        for name in ("saveToken", "forgetToken", "loadVersion"):
+            self.assertIn(name, " ".join(imports))
+        self.assertIn('getElementById("token-btn")', app)
+        self.assertIn("Wrong token: this server answered 401.", app)
+        self.assertLess(
+            app.index("loadVersion("),
+            app.index("saveToken("),
+            "the save path verifies before persisting",
+        )
+        self.assertIn("showToken(", app)
+
     def test_poll_cadence_has_a_single_resolver(self):
         app = next_bytes("app.js").decode("utf-8")
         imports = re.findall(r'import\s*\{([^}]*)\}\s*from\s*"\.\./api\.js"', app)
@@ -468,10 +487,37 @@ class NextVisualSystem(unittest.TestCase):
         raise AssertionError("unbalanced braces in media block")
 
 
-class OldUiUntouched(NextCase):
-    def test_root_still_serves_the_old_shell(self):
+class RootServesNewShell(NextCase):
+    def test_root_serves_the_new_shell(self):
         server = self.start_server(lambda: {"schema_version": 1})
         status, headers, body = self.fetch(server, "GET", "/")
         self.assertEqual(status, 200)
-        self.assertEqual(body, resources.files("korapy").joinpath("web/index.html").read_bytes())
+        self.assertEqual(
+            body, resources.files("korapy").joinpath("web/next/index.html").read_bytes()
+        )
         self.assertEqual(headers.get("Content-Type"), "text/html; charset=utf-8")
+
+    def test_old_asset_paths_are_gone(self):
+        server = self.start_server(lambda: {"schema_version": 1})
+        for target in ("/ui/app.js", "/ui/app.css", "/ui/views.js", "/ui/index.html"):
+            status, _, body = self.fetch(server, "GET", target)
+            self.assertEqual(status, 404, target)
+            self.assertEqual(json.loads(body), {"error": "not found"})
+
+
+def function_body(source, name):
+    match = re.search(
+        r"(?:export )?function " + re.escape(name) + r"\(.*?^\}",
+        source,
+        re.MULTILINE | re.DOTALL,
+    )
+    assert match is not None, "no function " + name
+    return match.group(0)
+
+
+def js_body(text, signature):
+    start = text.find(signature)
+    assert start > -1, signature
+    end = text.find("\n}\n", start)
+    assert end > start, signature
+    return text[start:end]

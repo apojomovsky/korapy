@@ -352,6 +352,7 @@ TAIL = """# Defaults: uncomment to override.
 # merge.method = "squash"  # how korapy merge lands a PR: a squash, or a merge commit
 #
 # [prompts]
+# prompts.coordinator = ""  # override file for the coordinator prompt (relative to the ops root)
 # prompts.research = ""  # override file for the research prompt (relative to the ops root)
 # prompts.reviewer = ""  # override file for the reviewer prompt (relative to the ops root)
 # prompts.triage = ""  # override file for the triage prompt (relative to the ops root)
@@ -361,10 +362,6 @@ TAIL = """# Defaults: uncomment to override.
 # quota.low_pct = 90  # usage percent at which a provider reads low
 # quota.refresh_after_s = 900  # explicit refresh age for quota readings; when unset the pass refreshes at half the strictest stale bound
 # quota.unknown_blocks = false  # an unknown provider blocks its roles instead of passing them
-#
-# [reclaim]
-# reclaim.every_s = 21600  # seconds between automatic hygiene reclaim sweeps (0 sweeps every pass; a pass still reclaims right after a ticket ends)
-# reclaim.max_paths = 25  # hygiene paths one pass reclaims at most (0 disables the sweep)
 #
 # [registry]
 # registry.count_toward_cap = true  # live registered ticket workers take cap slots
@@ -561,6 +558,7 @@ commits.conventional = false
 # merge.method = "squash"  # how korapy merge lands a PR: a squash, or a merge commit
 #
 # [prompts]
+# prompts.coordinator = ""  # override file for the coordinator prompt (relative to the ops root)
 # prompts.research = ""  # override file for the research prompt (relative to the ops root)
 # prompts.reviewer = ""  # override file for the reviewer prompt (relative to the ops root)
 # prompts.triage = ""  # override file for the triage prompt (relative to the ops root)
@@ -570,10 +568,6 @@ commits.conventional = false
 # quota.low_pct = 90  # usage percent at which a provider reads low
 # quota.refresh_after_s = 900  # explicit refresh age for quota readings; when unset the pass refreshes at half the strictest stale bound
 # quota.unknown_blocks = false  # an unknown provider blocks its roles instead of passing them
-#
-# [reclaim]
-# reclaim.every_s = 21600  # seconds between automatic hygiene reclaim sweeps (0 sweeps every pass; a pass still reclaims right after a ticket ends)
-# reclaim.max_paths = 25  # hygiene paths one pass reclaims at most (0 disables the sweep)
 #
 # [registry]
 # registry.count_toward_cap = true  # live registered ticket workers take cap slots

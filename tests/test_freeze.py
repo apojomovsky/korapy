@@ -616,21 +616,12 @@ class DoctorFreezeRowTest(unittest.TestCase):
         self.assertEqual(rows[0].status, "fail")
 
 
-class WebFreezeCardTest(unittest.TestCase):
-    def test_drive_card_names_the_snapshot_freeze_file(self):
-        import re
-        from importlib import resources
-
-        views = resources.files("korapy").joinpath("web/views.js").read_text(encoding="utf-8")
-        match = re.search(r"function driveCard\(.*?\n\}", views, re.DOTALL)
-        assert match is not None, "no function driveCard"
-        self.assertIn("freeze_file", match.group(0))
-
+class HeldCardTest(unittest.TestCase):
     def test_no_hardcoded_freeze_file_name_in_the_dashboard(self):
         from importlib import resources
 
-        views = resources.files("korapy").joinpath("web/views.js").read_text(encoding="utf-8")
-        self.assertNotIn("drive.freeze", views)
+        app = resources.files("korapy").joinpath("web/next/app.js").read_text(encoding="utf-8")
+        self.assertNotIn("drive.freeze", app)
 
 
 if __name__ == "__main__":

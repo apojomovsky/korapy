@@ -87,6 +87,23 @@ class CmdRun(unittest.TestCase):
             with self.subTest(code=code):
                 self.assertEqual(self.drive("--", "make", "check", exit_code=code), code)
 
+    def test_a_run_replays_an_inner_exit_outside_the_manifest_row(self):
+        """`lane run` returns its command's exit unchanged.
+
+        The manifest row lists [0, 4, 75] and carries
+        `replays_inner`: an inner exit of 2 (a public code the row
+        does not list) passes through as 2, and a replayed 75 is
+        indistinguishable from a lane-wait 75.
+        """
+        from korapy import verbs
+
+        row = next(entry for entry in verbs.VERBS if entry["name"] == "lane run")
+        self.assertTrue(row["replays_inner"])
+        self.assertNotIn(2, row["exit_codes"])
+        for inner in (2, 75):
+            with self.subTest(inner=inner):
+                self.assertEqual(self.drive("--", "make", "check", exit_code=inner), inner)
+
     def test_a_run_reports_what_it_ran(self):
         import io
         from contextlib import redirect_stdout
