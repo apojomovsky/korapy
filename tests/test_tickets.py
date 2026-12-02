@@ -750,7 +750,7 @@ class GatherWiring(unittest.TestCase):
         )
         drive_view = {"waits": [{"ticket": f"{REPO}#1", "code": "cap", "reason": "cap reached"}]}
         with mock.patch(
-            "korapy.syncli._git", side_effect=AssertionError("gather must not shell git")
+            "korapy.syncli.git", side_effect=AssertionError("gather must not shell git")
         ):
             found = tickets.gather(now=T0, drive_view=drive_view)
         self.assertNotIn("now", found)

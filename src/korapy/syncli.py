@@ -61,6 +61,12 @@ def _git(args, cwd):
         return None
 
 
+#: The public origin-lookup runner: the same seam as `_git`, so modules
+#: outside `syncli` never reach a private name. Tests inject a fake
+#: through the `git` parameter instead.
+git = _git
+
+
 def _operators(configured, tracker_repo):
     """Effective operators: the configured logins, else the repo owner.
 
