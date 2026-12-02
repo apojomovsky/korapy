@@ -121,7 +121,17 @@ around theirs, so an in-process caller (the drive pass, `korapy
 merge`) waits the same way a script does. The shim keeps pacing
 agent calls as today and never waits until reset: it still naps
 through `acquire`, but its best-effort contract
-(a broken bucket must never break `gh`) is unchanged.
+(a broken bucket must never break `gh`) is unchanged. Beside
+pacing, the shim enforces a per-role allow list from the session's
+role file: reads, comments, and (reviewers only) plain reviews pass,
+and anything not named is refused, matching the
+dispatched command past any flags (`gh pr --repo o/r merge` reads as
+`pr merge`, refused; `gh pr --repo o/r view` reads as `pr view`,
+allowed), exit 4 naming the role, the command and the allow-list
+module. Bare alias names read as unknown groups and are refused, and
+direct `api` writes stay closed; korapy's own verbs
+stay exempt by parentage (a forged paced marker never exempts) and
+operator shells without a session keep today's behaviour.
 
 ## 2. Verbs for what the scripts do
 

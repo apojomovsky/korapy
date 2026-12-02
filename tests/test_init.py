@@ -365,10 +365,14 @@ TAIL = """# Defaults: uncomment to override.
 # quota.refresh_after_s = 900  # explicit refresh age for quota readings; when unset the pass refreshes at half the strictest stale bound
 # quota.unknown_blocks = false  # an unknown provider blocks its roles instead of passing them
 #
+# [reclaim]
+# reclaim.every_s = 21600  # seconds between automatic hygiene reclaim sweeps (0 sweeps every pass; a pass still reclaims right after a ticket ends)
+# reclaim.max_paths = 25  # hygiene paths one pass reclaims at most (0 disables the sweep)
+#
 # [registry]
 # registry.count_toward_cap = true  # live registered ticket workers take cap slots
 # registry.gone_s = 3600  # seconds without a heartbeat before an agent is dropped
-# registry.stale_s = 600  # seconds without a heartbeat before an agent reads stale
+# registry.stale_s = 600  # seconds without a heartbeat before an idle agent reads stale (a live unit busy with a command reads live)
 #
 # [resources]
 # resources.gone_s = 600  # seconds a foreign claim counts against the pool
@@ -573,10 +577,14 @@ commits.conventional = false
 # quota.refresh_after_s = 900  # explicit refresh age for quota readings; when unset the pass refreshes at half the strictest stale bound
 # quota.unknown_blocks = false  # an unknown provider blocks its roles instead of passing them
 #
+# [reclaim]
+# reclaim.every_s = 21600  # seconds between automatic hygiene reclaim sweeps (0 sweeps every pass; a pass still reclaims right after a ticket ends)
+# reclaim.max_paths = 25  # hygiene paths one pass reclaims at most (0 disables the sweep)
+#
 # [registry]
 # registry.count_toward_cap = true  # live registered ticket workers take cap slots
 # registry.gone_s = 3600  # seconds without a heartbeat before an agent is dropped
-# registry.stale_s = 600  # seconds without a heartbeat before an agent reads stale
+# registry.stale_s = 600  # seconds without a heartbeat before an idle agent reads stale (a live unit busy with a command reads live)
 #
 # [resources]
 # resources.gone_s = 600  # seconds a foreign claim counts against the pool

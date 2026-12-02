@@ -17,6 +17,7 @@ Fakes only: canned GraphQL pages and REST payloads at the injected
 import json
 import os
 import re
+import sqlite3
 import tempfile
 import unittest
 from dataclasses import replace as dc_replace
@@ -358,6 +359,16 @@ class UnchangedSkipTest(unittest.TestCase):
         with self.assertRaises(iface.TrackerError):
             poll_with(run, [item_node(1, repo=REPO, updated=ISSUE_T)], stored)
 
+    def test_missing_issue_time_without_covering_row_reads_live(self):
+        # No covering snapshot row means the gate never validates the
+        # node's issue time: the item reads live instead of failing.
+        for stored in ({}, None):
+            run = BoardFakeRun()
+            rest_issue(run, 1, updated_at=ISSUE_T)
+            found, _ = poll_with(run, [item_node(1, repo=REPO, updated=ISSUE_T)], stored)
+            self.assertEqual(single_issue_numbers(run), ["1"])
+            self.assertEqual(found[0].title, "Title 1")
+
 
 class QuietPassBudgetTest(unittest.TestCase):
     """A quiet 400-item board pass costs a constant number of REST calls.
@@ -528,6 +539,22 @@ class QuietPassBudgetTest(unittest.TestCase):
         self.assertEqual(row.title, "Edited title")
 
 
+class _FailingSnapshotStore(store.Store):
+    """A store whose snapshot read fails like a low-level I/O error.
+
+    It shares the wrapped store's connection, so only the bulk
+    snapshot read is broken: exactly what a failing disk read looks
+    like to the sync step.
+    """
+
+    def __init__(self, inner, error):
+        super().__init__(inner._conn)
+        self._error = error
+
+    def poll_snapshot(self):
+        raise self._error
+
+
 class SnapshotWiringTest(unittest.TestCase):
     """The sync step hands the poll its stored snapshot, or nothing usable."""
 
@@ -596,6 +623,20 @@ class SnapshotWiringTest(unittest.TestCase):
         self.assertEqual(reader.calls[0]["stored"], None)
         self.assertEqual(result.errors, ())
         self.assertEqual(len(result.store_errors), 1)
+
+    def test_store_read_failure_falls_back_to_live_reads(self):
+        # A snapshot read that fails below StoreError (a low-level
+        # sqlite failure) is no snapshot at all: the poll reads live
+        # instead of crashing the step with a traceback.
+        self.seed(1, T0)
+        broken = _FailingSnapshotStore(self.store, sqlite3.DatabaseError("disk I/O error"))
+        reader = FakeBoardReader([reading(repo=SYNC_REPO, number=1, updated_at=T0)])
+        result = sync.sync_board_repo(
+            broken, reader, sync_schema(), SYNC_REPO, operators=["alice"], now=T0, max_pages=5
+        )
+        self.assertEqual(reader.calls[0]["stored"], None)
+        self.assertEqual(result.errors, ())
+        self.assertEqual(result.items_seen, 1)
 
     def test_stale_pr_on_cold_reader_rereads_the_fork_flag_live(self):
         other = "example/other"

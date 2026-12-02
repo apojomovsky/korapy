@@ -181,14 +181,37 @@ def main(argv=None):
         # Without the directory the shim cannot tell itself from the real gh.
         sys.stderr.write(f"gh shim: {ghshim.SHIM_DIR_ENV} is not set\n")
         return USAGE
+    # Library-paced callers (`gh.run(paced=True)`) already charged the bucket
+    # and cooled it down on errors; the marker is an accounting hint only.
+    # Korapy's own verbs are exempt from the role allow list below by
+    # parentage instead (see `ghshim.korapy_parent`): a marker the caller
+    # exports can never prove who spawned the shim.
+    library_paced = ghshim.paced_marker_set()
+    refusal = ghshim.refusal_for(args, ghshim.role_of())
+    # Only korapy's own runner is exempt, by parentage it cannot forge;
+    # the marker only skips the already-paid pacing below, never this.
+    if refusal is not None and not ghshim.korapy_parent():
+        sys.stderr.write(refusal + "\n")
+        try:
+            ghshim.append_call(
+                caller=ghshim.caller_name(),
+                argv=args,
+                exit_code=ghshim.REFUSED_EXIT,
+                duration_s=0.0,
+                throttled=False,
+            )
+        except Exception:
+            # The audit record is lost; the refusal stands, and the
+            # message goes out again so the failure is visible.
+            try:
+                sys.stderr.write(refusal + "\n")
+            except OSError:
+                pass
+        return ghshim.REFUSED_EXIT
     real_gh = find_on_path("gh", shim_dir)
     if real_gh is None:
         sys.stderr.write("gh shim: no real gh on PATH\n")
         return NOT_FOUND
-    # Library-paced callers (`gh.run(paced=True)`) already charged the bucket
-    # and cooled it down on errors. Pacing here would charge twice, so those
-    # calls are logged but not paced again.
-    library_paced = ghshim.paced_marker_set()
     cost = None if library_paced else ghshim.cost_for(args)
     capped = False
     if cost is not None:
