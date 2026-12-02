@@ -130,7 +130,8 @@ dispatched command past any flags (`gh pr --repo o/r merge` reads as
 allowed), exit 4 naming the role, the command and the allow-list
 module. Bare alias names read as unknown groups and are refused, and
 direct `api` writes stay closed; korapy's own verbs
-stay exempt by parentage (a forged paced marker never exempts) and
+never enter the shim (the paced runner execs the real `gh` past
+every wrapper, so no exported variable can exempt a call) and
 operator shells without a session keep today's behaviour.
 
 ## 2. Verbs for what the scripts do

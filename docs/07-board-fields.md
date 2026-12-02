@@ -156,8 +156,9 @@ read, and a live check that fails for any reason skips the claim instead
 of using the stale row.
 
 The pacing shim needs no change: `graphql()` and `paced_run()` charge the
-shared bucket upstream and mark the child with `PACED_MARKER`, so the
-`gh` on agents' PATH logs the call without charging twice.
+shared bucket upstream and exec the real `gh` directly, never the
+agent-unit shim, so their calls are paced once, never refused, and
+still logged.
 
 Caching and staleness: board schema (project id, field ids, option ids and
 names) is cached in a small store table with a `fetched_at` stamp, under a

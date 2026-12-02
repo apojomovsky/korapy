@@ -757,7 +757,7 @@ class FindOnPathTest(unittest.TestCase):
         return path
 
     def test_skips_the_shim_directory(self):
-        found = gh_shim.find_on_path(
+        found = ghshim.find_on_path(
             "gh", self.shimdir, path=f"{self.shimdir}{os.pathsep}{self.bindir}"
         )
         self.assertEqual(found, os.path.join(self.bindir, "gh"))
@@ -765,7 +765,7 @@ class FindOnPathTest(unittest.TestCase):
     def test_skips_a_symlink_to_the_shim_directory(self):
         alias = os.path.join(self.root, "alias")
         os.symlink(self.shimdir, alias)
-        found = gh_shim.find_on_path("gh", self.shimdir, path=f"{alias}{os.pathsep}{self.bindir}")
+        found = ghshim.find_on_path("gh", self.shimdir, path=f"{alias}{os.pathsep}{self.bindir}")
         self.assertEqual(found, os.path.join(self.bindir, "gh"))
 
     def test_skips_a_non_executable_candidate(self):
@@ -773,7 +773,7 @@ class FindOnPathTest(unittest.TestCase):
         os.makedirs(plain)
         with open(os.path.join(plain, "gh"), "w", encoding="utf-8") as handle:
             handle.write("not run\n")
-        found = gh_shim.find_on_path(
+        found = ghshim.find_on_path(
             "gh", self.shimdir, path=f"{self.shimdir}{os.pathsep}{plain}{os.pathsep}{self.bindir}"
         )
         self.assertEqual(found, os.path.join(self.bindir, "gh"))
@@ -781,11 +781,50 @@ class FindOnPathTest(unittest.TestCase):
     def test_skips_another_korapy_wrapper_in_a_second_shim_dir(self):
         other = os.path.join(self.root, "other")
         ghshim.install_shim(other, state=self.root)
-        found = gh_shim.find_on_path("gh", self.shimdir, path=f"{other}{os.pathsep}{self.bindir}")
+        found = ghshim.find_on_path("gh", self.shimdir, path=f"{other}{os.pathsep}{self.bindir}")
         self.assertEqual(found, os.path.join(self.bindir, "gh"))
 
     def test_none_when_only_the_shim_is_on_path(self):
-        self.assertIsNone(gh_shim.find_on_path("gh", self.shimdir, path=self.shimdir))
+        self.assertIsNone(ghshim.find_on_path("gh", self.shimdir, path=self.shimdir))
+
+
+class RealGhPathTest(unittest.TestCase):
+    """Korapy's own runner resolves the real gh past every wrapper. (872)"""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = tmp.name
+        self.shimdir = os.path.join(self.root, "shim")
+        self.bindir = os.path.join(self.root, "bin")
+        os.makedirs(self.shimdir)
+        os.makedirs(self.bindir)
+        install = ghshim.install_shim(self.shimdir, state=self.root)
+        self.assertTrue(install.startswith(self.shimdir))
+        real = os.path.join(self.bindir, "gh")
+        with open(real, "w", encoding="utf-8") as handle:
+            handle.write("#!/bin/sh\nexit 0\n")
+        os.chmod(real, os.stat(real).st_mode | stat.S_IXUSR)
+
+    def _env(self, extra=""):
+        path = (
+            os.pathsep.join([self.shimdir, extra, self.bindir])
+            if extra
+            else (os.pathsep.join([self.shimdir, self.bindir]))
+        )
+        return {ghshim.SHIM_DIR_ENV: self.shimdir, "PATH": path}
+
+    def test_resolves_the_real_gh_past_the_wrapper(self):
+        self.assertEqual(ghshim.real_gh_path(self._env()), os.path.join(self.bindir, "gh"))
+
+    def test_skips_a_second_wrapper_directory(self):
+        other = os.path.join(self.root, "other")
+        ghshim.install_shim(other, state=self.root)
+        self.assertEqual(ghshim.real_gh_path(self._env(other)), os.path.join(self.bindir, "gh"))
+
+    def test_none_when_only_wrappers_are_on_path(self):
+        env = {ghshim.SHIM_DIR_ENV: self.shimdir, "PATH": self.shimdir}
+        self.assertIsNone(ghshim.real_gh_path(env))
 
 
 class ShimScriptTest(unittest.TestCase):
@@ -805,7 +844,6 @@ class ShimScriptTest(unittest.TestCase):
             KORAPY_STATE=self.tmp.name,
             KORAPY_AGENT_ID="shim-test@h",
         )
-        self.env.pop(gh.PACED_MARKER, None)
         self.env.pop(ghshim.DEPTH_ENV, None)
 
     def _stub(self, body):
@@ -907,22 +945,22 @@ class ShimScriptTest(unittest.TestCase):
         self.assertEqual(proc.stdout, b"ok\n")
         self.assertEqual(proc.stderr, b"oops\n")
 
-    def test_library_paced_calls_skip_charge_and_cooldown(self):
-        # `gh.run(paced=True)` children carry the marker: the shim logs
-        # them flagged but never charges the bucket or cools it down, even
-        # on a rate-limit answer (the library already did both).
+    def test_shim_call_always_charges_and_cools_down(self):
+        # Every call the shim sees is paced: no exported variable can
+        # skip the bucket charge or the cooldown. The stale marker
+        # export (which old runners set) is inert. (872)
         self._stub(
             "#!/bin/sh\necho 'HTTP 403: You have exceeded a "
             "secondary rate limit. Please wait a few minutes.' >&2\n"
             "exit 1\n"
         )
-        env = dict(self.env, **{gh.PACED_MARKER: "1"})
+        env = dict(self.env, **{"KORAPY_GH_PACED": "1"})
         proc = self._shim("pr", "list", env=env)
         self.assertEqual(proc.returncode, 1)
         (rec,) = self._log()
-        self.assertTrue(rec["paced"])
-        self.assertFalse(rec["throttled"])
-        self.assertEqual(self._cooldown(), 0.0)
+        self.assertFalse(rec["paced"])
+        self.assertTrue(rec["throttled"])
+        self.assertGreater(self._cooldown(), 0.0)
 
     def test_missing_caller_is_logged_as_unknown(self):
         self._stub("#!/bin/sh\nexit 0\n")
@@ -1328,66 +1366,6 @@ class RoleOfTest(unittest.TestCase):
         self.assertEqual(ghshim.SESSION_ENV, launch.SESSION_VAR)
         self.assertEqual(reviewcli.SESSION_ENV, launch.SESSION_VAR)
         self.assertEqual(reviewcli.AGENT_ID_ENV, launch.AGENT_ID_VAR)
-
-
-class KorapyParentTest(unittest.TestCase):
-    """Only korapy's own runner is exempt, by parentage nothing can forge."""
-
-    def test_python_running_korapy_is_korapy(self):
-        for exe, cmdline in (
-            ("python", ["/tools/korapy", "merge"]),
-            ("python3", ["python", "-m", "korapy", "drive"]),
-            ("python3", ["/usr/bin/python3", "-m", "korapy", "drive"]),
-            ("python3", ["/usr/bin/python3", "-P", "-m", "korapy", "drive"]),
-            ("python3.11", ["/tools/bin/korapy", "review", "record"]),
-        ):
-            with self.subTest(exe=exe, cmdline=cmdline):
-                self.assertTrue(ghshim.is_korapy_parent(exe, cmdline))
-
-    def test_a_directory_named_korapy_is_not_korapy(self):
-        # Only the program file's own name counts: a script that merely
-        # lives under a korapy directory reads as any other program.
-        for exe, cmdline in (
-            ("python3", ["/tmp/korapy-evil/run.py"]),
-            ("python3", ["/tmp/korapy/run.py", "merge"]),
-        ):
-            with self.subTest(exe=exe, cmdline=cmdline):
-                self.assertFalse(ghshim.is_korapy_parent(exe, cmdline))
-
-    def test_anything_else_is_not_korapy(self):
-        for exe, cmdline in (
-            ("bash", ["bash", "-c", "gh pr merge 12"]),
-            ("sh", ["sh", "-c", "gh pr merge 12"]),
-            ("gh", ["gh", "pr", "merge", "12"]),
-            ("git", ["git", "credential", "fill"]),
-            ("systemd", ["systemd", "--user"]),
-            ("python3", ["operate.py", "merge"]),
-            ("python3", []),
-            ("pypy3", ["korapy", "merge"]),
-            ("python3", ["/usr/bin/python3", "-c", "import korapy"]),
-            ("", []),
-            (None, None),
-        ):
-            with self.subTest(exe=exe, cmdline=cmdline):
-                self.assertFalse(ghshim.is_korapy_parent(exe, cmdline))
-
-    def test_unreadable_parent_fails_closed(self):
-        with mock.patch.object(ghshim, "_read_parent_identity", side_effect=OSError):
-            self.assertFalse(ghshim.korapy_parent())
-
-    def test_readable_korapy_parent_passes(self):
-        with mock.patch.object(
-            ghshim,
-            "_read_parent_identity",
-            return_value=("python3", ["korapy", "merge"]),
-        ):
-            self.assertTrue(ghshim.korapy_parent())
-
-    def test_readable_other_parent_does_not_pass(self):
-        with mock.patch.object(
-            ghshim, "_read_parent_identity", return_value=("bash", ["-c", "gh"])
-        ):
-            self.assertFalse(ghshim.korapy_parent())
 
 
 class AllowListTest(unittest.TestCase):
@@ -1964,7 +1942,6 @@ class RefusalEndToEndTest(unittest.TestCase):
             PYTHONPATH=SRC_DIR,
             KORAPY_STATE=self.tmp.name,
         )
-        self.env.pop(gh.PACED_MARKER, None)
         self.env.pop(ghshim.DEPTH_ENV, None)
         self.env.pop(ghshim.SESSION_ENV, None)
         self.env.pop("KORAPY_AGENT_ID", None)
@@ -2073,57 +2050,21 @@ class RefusalEndToEndTest(unittest.TestCase):
         self.assertEqual(proc.stdout, b"ok\n")
 
     def test_forged_marker_does_not_exempt_refusal(self):
-        # One export used to bypass the whole list; the allow list
-        # ignores the marker, so the merge is refused and gh never runs.
+        # The 872 bypass: one export used to skip the whole list. The
+        # marker is deleted, so whatever the environment carries, the
+        # merge is refused and gh never runs.
         self._stub("#!/bin/sh\necho ran\nexit 0\n")
-        env = dict(self._agent_env("worker"), **{gh.PACED_MARKER: "1"})
+        env = dict(self._agent_env("worker"), **{"KORAPY_GH_PACED": "1"})
         proc = self._shim("pr", "merge", "12", env=env)
         self.assertEqual(proc.returncode, 4)
         self.assertNotIn(b"ran", proc.stdout)
         self.assertIn(b"korapy merge", proc.stderr)
 
-    def _korapy_parent_shim(self, *argv, env=None):
-        """Run the wrapper under a korapy-shaped parent, like `gh.run`.
-
-        The probe is a python process whose command line names korapy
-        and which execs the wrapper, so the shim's parent reads as
-        korapy's own runner through real /proc.
-        """
-        probe = os.path.join(self.tmp.name, "korapy-parent-probe")
-        with open(probe, "w", encoding="utf-8") as handle:
-            handle.write(
-                "#!%s\nimport subprocess\nimport sys\n"
-                "child = subprocess.run([sys.argv[1], *sys.argv[2:]])\n"
-                "sys.exit(child.returncode)\n" % sys.executable
-            )
-        os.chmod(probe, os.stat(probe).st_mode | stat.S_IXUSR)
-        return subprocess.run(
-            [probe, self.wrapper, *argv],
-            capture_output=True,
-            env=self.env if env is None else env,
-            timeout=120,
+    def test_allowed_comment_passes_through(self):
+        self._stub("#!/bin/sh\necho ok\nexit 0\n")
+        proc = self._shim(
+            "issue", "comment", "12", "--body", "noted", env=self._agent_env("worker")
         )
-
-    def test_korapy_parent_is_exempt_with_the_marker(self):
-        # Korapy's own paced runner: marker set, korapy parent.
-        self._stub("#!/bin/sh\necho ok\nexit 0\n")
-        env = dict(self._agent_env("worker"), **{gh.PACED_MARKER: "1"})
-        proc = self._korapy_parent_shim("pr", "merge", "12", env=env)
-        self.assertEqual(proc.returncode, 0)
-        self.assertEqual(proc.stdout, b"ok\n")
-
-    def test_korapy_parent_is_exempt_without_the_marker(self):
-        # The exemption proves parentage, not the marker: an unpaced
-        # korapy call passes the same way.
-        self._stub("#!/bin/sh\necho ok\nexit 0\n")
-        proc = self._korapy_parent_shim("pr", "merge", "12", env=self._agent_env("worker"))
-        self.assertEqual(proc.returncode, 0)
-        self.assertEqual(proc.stdout, b"ok\n")
-
-    def test_library_paced_comment_passes_through(self):
-        self._stub("#!/bin/sh\necho ok\nexit 0\n")
-        env = dict(self._agent_env("worker"), **{gh.PACED_MARKER: "1"})
-        proc = self._shim("issue", "comment", "12", "--body", "noted", env=env)
         self.assertEqual(proc.returncode, 0)
         self.assertEqual(proc.stdout, b"ok\n")
 

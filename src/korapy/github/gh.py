@@ -16,15 +16,6 @@ import threading
 import time
 from typing import cast
 
-#: Marker the pacing shim (the `gh` on agents' PATH) honors: `run` already
-#: charges the shared bucket (and sets the shared cooldown on errors)
-#: through `graphql`/`paced_run`, so a `gh` it spawns inside an agent
-#: unit must not be charged or cooled down a second time by the shim.
-#: An accounting hint only: the shim's role allow list ignores it and
-#: exempts korapy's own verbs by parentage instead. The shim still logs
-#: the call.
-PACED_MARKER = "KORAPY_GH_PACED"
-
 _active_lock = threading.Lock()
 _active_procs = set()
 _stop = threading.Event()
@@ -189,29 +180,42 @@ def clear_stop():
 def run(args: list[str], timeout: float | None = GH_TIMEOUT_S, paced: bool = False) -> str:
     """Run `gh` with `args`. Raises GhError on a non-zero exit or a stall.
 
-    `paced` marks the child for the agent-unit shim (the `gh` on agents' PATH):
-    only `graphql` and `paced_run` set it, since they already charged the
-    shared bucket (and cool down on errors) upstream. Every other caller
-    leaves it unset so the shim paces the call as usual. The mark skips
-    pacing only; the shim's role allow list exempts korapy's own verbs by
-    parentage, never by this mark.
+    `paced` runs the real `gh` directly, never the agent-unit shim: only
+    `graphql` and `paced_run` set it, since they already charged the
+    shared bucket (and cool down on errors) upstream. The runner resolves
+    the real binary past every korapy wrapper, so no exported variable
+    can exempt a call from the shim's role allow list (872); when no
+    real binary resolves it falls back to `gh` on PATH. Every other
+    caller leaves it unset and runs `gh` on PATH as usual.
     """
     # Session leader: stop signals reach the whole group, and an
     # interactive Ctrl-C no longer lands on `gh` directly (it exits on
     # the closing pipe instead).
-    env = dict(os.environ, **{PACED_MARKER: "1"}) if paced else None
     # A paced call asks for the rate-limit headers (`gh api -i`): this
     # subprocess seam is the one place they are captured, split off
     # the body, and noted on the shared bucket, so every paced caller
     # (REST and GraphQL alike) learns what the provider reported.
     child_args = _include_args(args) if paced else list(args)
+    binary = "gh"
+    if paced:
+        # Function-local import: ghshim imports this module, and the
+        # `_log_call` precedent keeps the edge out of module scope.
+        from korapy.github import ghshim
+
+        try:
+            binary = ghshim.real_gh_path() or "gh"
+        except Exception:
+            # Best-effort like the rest of the pacing path: a broken
+            # lookup must never break a call, and the shim paces
+            # whatever reaches it.
+            binary = "gh"
     proc = subprocess.Popen(
-        ["gh", *child_args],
+        [binary, *child_args],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
         start_new_session=True,
-        env=env,
+        env=None,
     )
     with _active_lock:
         _active_procs.add(proc)
