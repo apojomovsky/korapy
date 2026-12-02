@@ -6735,9 +6735,9 @@ def _maybe_reclaim(
     a skipped pass costs no host reads; an unreadable registry (None)
     skips the sweep, since nothing is proven. A finished ticket sweeps
     at once; otherwise the stamp in `state_path` gates the period,
-    defaulting to `reclaim.every_s` (without a stamp only the
-    finished-ticket trigger sweeps, since the period cannot be
-    proven). Each removal prints one line and journals a `reclaim`
+    defaulting to `reclaim.every_s` (with no stamp the sweep runs
+    once, then the stamp gates the period). Each removal prints one
+    line and journals a `reclaim`
     event. A skipped root or a failed sweep never changes the exit
     code: hygiene must never break dispatch (bad rules stay loud
     through the `hygiene` doctor row and `korapy disk`).
