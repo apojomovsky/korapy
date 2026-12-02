@@ -22,7 +22,7 @@ from korapy import cli, verbs
 
 PUBLIC_CODES = {0, 1, 2, 3, 4, 75}
 
-#: Every read verb a coordinator needs as `--json`. The ticket pins
+#: Every verb a coordinator needs as `--json`. The ticket pins
 #: this list: `why`, `status`, `doctor`, `drive --plan`, `coord
 #: brief`, `coord events`, `quota` and `agents`.
 COORDINATOR_JSON = (

@@ -14,11 +14,14 @@ unreachable, 4 usage, 75 no free slot).
 
 ``access`` is labeled by the writing invocation, not the default
 one: ``projects share`` only reads bare but sets weights with
-assignments, and ``disk``, ``gc`` and ``board sweep`` only read by
-default but change things under ``--apply``, so all four are
-``write``, matching the ``drive``/``takeoff``/``merge`` precedent
-where the plan-capable verb is still labeled by its writing
-invocation. A generated adapter may auto-run ``read`` verbs only.
+assignments, ``paths`` only reads bare but creates directories
+under ``--mkdir``, ``hub export`` only prints bare but writes a
+file under ``--file``, and ``disk``, ``gc`` and ``board sweep``
+only read by default but change things under ``--apply``, so all
+six are ``write``, matching the ``drive``/``takeoff``/``merge``
+precedent where the plan-capable verb is still labeled by its
+writing invocation. A generated adapter may auto-run ``read``
+verbs only.
 
 ``json_schema`` is the version stamped in the document where the
 verb stamps one (snapshot 9, the rest 1); everywhere else it is 1,
@@ -93,7 +96,7 @@ VERBS: tuple[Verb, ...] = (
         "summary": "the directories korapy keeps on this host",
         "args": ["name"],
         "flags": ["--mkdir"],
-        "access": "read",
+        "access": "write",
         "supports_json": False,
         "json_schema": None,
         "no_json_reason": "plain path lines for shell capture",
@@ -557,7 +560,7 @@ VERBS: tuple[Verb, ...] = (
         ),
         "args": [],
         "flags": ["--file"],
-        "access": "read",
+        "access": "write",
         "supports_json": False,
         "json_schema": None,
         "no_json_reason": "already prints the JSON document; --file writes it to a file instead",
