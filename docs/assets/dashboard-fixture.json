@@ -557,7 +557,8 @@
    "paused": false,
    "frozen": false,
    "reason": null,
-   "since": null
+   "since": null,
+   "pause_kind": null
   },
   "tickets": [
    {

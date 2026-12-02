@@ -335,7 +335,9 @@ def _production_setup():
         for short, tracker in project_map.items()
     ]
     try:
-        paused = drive.pause_reason(drive.pause_path(), freeze.freeze_path())
+        paused = drive.pause_reason(
+            drive.pause_path(), freeze.freeze_path(), hard_path=drive.hard_pause_path()
+        )
     except (OSError, freeze.FreezeError) as problem:
         store.close()
         raise SetupError(f"cannot read the pause file: {problem}") from None

@@ -590,7 +590,13 @@ def plan_projection(drive_view, now):
 
 #: The holds loop when the drive section is missing or broken: every
 #: field reads unknown, never a guessed unpaused loop.
-UNKNOWN_LOOP = {"paused": "unknown", "frozen": "unknown", "reason": "unknown", "since": "unknown"}
+UNKNOWN_LOOP = {
+    "paused": "unknown",
+    "frozen": "unknown",
+    "reason": "unknown",
+    "since": "unknown",
+    "pause_kind": "unknown",
+}
 
 
 def _holds_loop(drive_view, holds_view):
@@ -598,8 +604,11 @@ def _holds_loop(drive_view, holds_view):
 
     `since` is the freeze record's creation time while frozen (the
     pause file the freeze holds as fallback), the pause file's
-    modification time while paused, else None. Anything but a bool
-    `paused`/`frozen` pair reads the unknown loop, never a guess.
+    modification time while paused, else None. `pause_kind` names the
+    standing operator pause file (`"hard"` or `"soft"`, None when
+    neither stands), so a hard pause never reads like a soft one.
+    Anything but a bool `paused`/`frozen` pair reads the unknown
+    loop, never a guess.
     """
     if not isinstance(drive_view, dict) or "error" in drive_view:
         return dict(UNKNOWN_LOOP)
@@ -610,6 +619,9 @@ def _holds_loop(drive_view, holds_view):
     reason = drive_view.get("pause_reason")
     if reason is not None and not isinstance(reason, str):
         return dict(UNKNOWN_LOOP)
+    kind = drive_view.get("pause_kind")
+    if kind is not None and kind not in ("hard", "soft"):
+        return dict(UNKNOWN_LOOP)
     since = None
     if isinstance(holds_view, dict):
         freeze_created = holds_view.get("freeze_created")
@@ -618,7 +630,13 @@ def _holds_loop(drive_view, holds_view):
             since = freeze_created
         elif paused and _is_time(pause_since):
             since = pause_since
-    return {"paused": paused, "frozen": frozen, "reason": reason, "since": since}
+    return {
+        "paused": paused,
+        "frozen": frozen,
+        "reason": reason,
+        "since": since,
+        "pause_kind": kind,
+    }
 
 
 def _is_time(value):
