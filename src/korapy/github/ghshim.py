@@ -19,10 +19,58 @@ Writers do not lock the rotation, so under concurrent writers a rotation
 can race and drop at most one generation of log lines. Nothing leaks into
 the wrong file, and the pacer state is never touched by rotation.
 
-`KORAPY_GH_PACED=1` (gh.PACED_MARKER) is a trusted-environment marker. Korapy's
-own paced runner sets it on its children, which already paid the bucket. An
-agent that sets it by hand only skips its own accounting; it gains no
-other access.
+`KORAPY_GH_PACED=1` (gh.PACED_MARKER) is an accounting hint, not an
+authorization. Korapy's own paced runner sets it on its children, which
+already paid the bucket, so the shim neither charges nor cools down for
+them. An agent that sets it by hand only skips its own accounting; the
+role allow list below ignores the marker either way. Forging it never
+reaches a refused verb, but it does underpay the forger's bucket share
+(the call is still logged, flagged paced, under the forger's caller
+id). A separate uid with its own login is the real boundary for that
+too and needs its own design.
+
+The allow list exempts korapy's own verbs by parentage, which the caller
+cannot choose: the shim's parent process id is assigned by the kernel,
+so a direct `gh pr merge` from an agent shell (parent `sh`, `bash`,
+...) is refused even with the marker set, while korapy's own runner
+(parent a python running korapy) passes through. Only a direct child
+of korapy is exempt; anything nested deeper (a gh extension, a git
+credential helper) is checked on its own merits, the way the helper's
+`get` passes and its `store` does not. Spoofing a korapy parent takes
+a python program file whose own name holds korapy, not one export and
+not a directory of that name; that deliberate-evasion residual, like
+the marker and role-file ones, waits on the separate uid.
+
+Besides pacing, the shim enforces a per-role allow list: anything not
+named is refused. The agent's role comes from the session's role file
+(`launch.ROLE_FILE`), found through the session dir the launch exports
+(`launch.SESSION_VAR`). An operator shell has neither a session pointer
+nor an agent id, so it behaves as today; a process with an agent id but
+no readable session reads as the worker role, so unsetting the pointer
+never escapes the list. The session dir is same-uid writable, so a
+reviewer can still rewrite its own role file and read as worker; only
+the separate uid (the real boundary above) closes that. Every refusal
+names the role, the command and this module, plus the korapy verb to
+use, or the operator when no verb performs it.
+
+Alias expansion happens inside the real `gh` after the shim approves the
+call, so a bare alias name reads as an unknown first word and is
+refused, and no `alias` write is allowlisted for any agent role: neither
+a new alias nor a pre-existing one (aliases persist in the shared home
+directory) can run a verb the list does not name. Units share the home
+directory, so only the separate home directory (part of the uid
+boundary above) closes alias use outside the shim entirely.
+
+Flags never hide the dispatched command: the allow list matches the
+command words (`gh pr --repo o/r merge` reads as `pr merge`, refused;
+`gh pr --repo o/r view` reads as `pr view`, allowed), skipping
+`--flag value`, `--flag=value` and short flags the way `gh` itself
+skips them when it finds the subcommand. A flag `gh` would reject as
+unknown is skipped here as well, so the shape reads as its bare group
+and passes the shim, then fails closed inside the real `gh`, which
+rejects the flag.
+Help for a refused verb is refused too and points at the korapy verb;
+help for anything allowed still prints.
 
 The stderr scan runs on every exit code, so a stderr warning that mentions a
 rate limit can still start a cooldown. That false positive is accepted.
@@ -65,6 +113,90 @@ TIMED_OUT_EXIT = 124
 #: Bytes of stdout and stderr kept (the last ones) for the rate-limit check.
 TAIL_BYTES = 64 * 1024
 
+#: Environment entry naming the agent's session dir, exported by the launch.
+#: `launch.SESSION_VAR` is the writer; this module only reads. The copies
+#: agree by test. An operator shell has none and no agent id; a process
+#: with an agent id but no session reads as the worker role.
+SESSION_ENV = "KORAPY_SESSION"
+#: The session file holding the launch's prompt role. `launch.ROLE_FILE`
+#: is the writer; this module only reads. The copies agree by test.
+ROLE_FILE = "role"
+#: Every prompt role the shim knows (`prompts.ROLES` by test).
+AGENT_ROLES = ("worker", "reviewer", "triage", "research", "coordinator")
+#: The role limited to commenting and reviewing (`prompts.ROLES` by test).
+REVIEWER_ROLE = "reviewer"
+#: The role a session without a readable known role runs as
+#: (`prompts.DEFAULT_ROLE` by test).
+DEFAULT_ROLE = "worker"
+#: Exit code of a refused call: a usage error, like the depth refusal.
+REFUSED_EXIT = 4
+
+#: Groups an agent may name with no subcommand (`gh <group>` prints help
+#: and runs nothing). Every read group below, plus `status` (assigned
+#: work); anything else bare (`gh auth`, `gh config`, a bare alias name)
+#: is refused like any unnamed shape.
+_READ_GROUPS = frozenset({"issue", "pr", "run", "release", "repo", "search", "status"})
+
+#: (`group`, `subcommand`) API reads every agent role may run. The list is
+#: closed on purpose: the loop drives every other read through korapy
+#: verbs, which are exempt by parentage, so nothing here needs a
+#: create, edit, close, checkout, clone or download shape. `codespace`
+#: list/view stay unnamed on purpose too: a remote dev-machine listing
+#: is inventory no agent flow needs, so it refuses like any other
+#: unnamed shape. Search stays to
+#: the issue/pr/repo triplets; code and commit search across the account
+#: is not allowlisted. Local reads live with the costing split
+#: (`_is_local`): `auth status` (never with a token flag) and
+#: `extension list` only; `config`, `alias` and every other local entry
+#: point is refused, even read-only.
+_AGENT_READS = frozenset(
+    {
+        ("issue", "view"),
+        ("issue", "list"),
+        ("issue", "status"),
+        ("pr", "view"),
+        ("pr", "list"),
+        ("pr", "status"),
+        ("pr", "diff"),
+        ("pr", "checks"),
+        ("run", "view"),
+        ("run", "list"),
+        ("release", "view"),
+        ("release", "list"),
+        ("repo", "view"),
+        ("repo", "list"),
+        ("search", "issues"),
+        ("search", "prs"),
+        ("search", "repos"),
+        ("extension", "list"),
+    }
+)
+
+#: (`group`, `subcommand`) writes every agent role may run: posting
+#: comments (the research flow posts `gh issue comment`). The unit's push
+#: path (`auth git-credential get`) lives in the `auth` branch instead,
+#: which checks the third word; no create, edit, close, merge, label or
+#: project shape is allowlisted: those run through korapy verbs. The
+#: comment shapes allow posting only: `--edit-last`, `--delete-last`
+#: and `--create-if-none` are refused by `_edits_comment` below.
+_AGENT_WRITES = frozenset(
+    {
+        ("issue", "comment"),
+        ("pr", "comment"),
+    }
+)
+
+#: Write shapes only the reviewer role may run, on top of the shared
+#: tables: posting (never approving or dismissing) reviews, the way the
+#: project review flow needs. Workers, triage, research and coordinators
+#: post comments only; approvals are recorded with `korapy review record`,
+#: never with gh.
+_REVIEWER_WRITES = frozenset(
+    {
+        ("pr", "review"),
+    }
+)
+
 #: `gh` entry points that never reach the API, so the shim logs them but
 #: charges nothing (auth status reads the local keyring, config/alias are
 #: local files, completion/help print text).
@@ -75,6 +207,81 @@ _LOCAL_SECOND = {
     "extension": {"list"},
 }
 _LOCAL_FIRST = {"completion", "help", "--help", "-h", "--version", "-V"}
+
+#: Flags that never take a value, so a following token stays a command
+#: word. Every other `-...` token mirrors cobra's `Find`: `gh` skips the
+#: flag and, without an `=`, the next token too, assuming a value. Only
+#: these booleans drop alone; anything unknown drops its neighbour exactly
+#: like `gh` does, so the command words below are the ones `gh` dispatches.
+#: Help for a refused verb is refused too: it points at the korapy verb.
+#: `--version`/`-V` drop alone the same way, so `gh --version pr merge`
+#: reads as `pr merge` (refused, like its help shape) instead of bare
+#: `merge`; a bare `gh --version` still reads as help text and passes.
+_HELP_FLAGS = frozenset({"-h", "--help", "--version", "-V"})
+
+
+def _command_words(argv):
+    """Command tokens of argv with flag words removed.
+
+    Drops `--flag value`, `--flag=value` and short flags (an attached
+    short form like `-XPOST` drops whole; any other short flag drops its
+    neighbour, the way `gh` assumes a value). A bare `--` ends flag
+    parsing and keeps the rest verbatim, as `gh` does. The first two
+    command words are the group and subcommand `gh` dispatches, so the
+    deny list matches them instead of the raw positions: `gh pr --repo
+    o/r merge` reads as `pr merge`, and a flag value can never smuggle
+    a denied word past the match.
+    """
+    words = [str(word) for word in (argv or [])]
+    out = []
+    index = 0
+    while index < len(words):
+        word = words[index]
+        if word == "--":
+            out.append(word)
+            out.extend(words[index + 1 :])
+            break
+        if len(word) > 1 and word.startswith("-"):
+            if "=" in word or (len(word) > 2 and word[1] != "-"):
+                index += 1
+                continue
+            if word in _HELP_FLAGS:
+                index += 1
+                continue
+            index += 2
+            continue
+        out.append(word)
+        index += 1
+    return out
+
+
+def _api_words(words, cmd):
+    """The argv `api` analysis reads, or None when this is no `api` call.
+
+    Plain `gh api ...` reads as-is. A leading `-R`/`--repo` or
+    `-H`/`--hostname` pair (the value flags `gh` accepts at root) is
+    stripped, attached short form included, so `gh --repo o/r api ...`
+    and `gh -Ro/r api ...` both read from the `api` word on. Anything
+    else before `api` is a shape `gh` itself rejects, so there is no
+    analysis for it.
+    """
+    if not cmd or cmd[0] != "api":
+        return None
+    if words and words[0] == "api":
+        return list(words)
+    rest = list(words or [])
+    while len(rest) > 1 and rest[0] in ("-R", "--repo", "-H", "--hostname"):
+        del rest[:2]
+    while rest and (
+        rest[0].startswith("--repo=")
+        or rest[0].startswith("--hostname=")
+        or (len(rest[0]) > 2 and rest[0][:2] in ("-R", "-H") and not rest[0].startswith("--"))
+    ):
+        del rest[:1]
+    if rest and rest[0] == "api":
+        return rest
+    return None
+
 
 #: Subcommand words that mutate state, charged at the write cost. A
 #: heuristic, not a rule: a missed word undercharges one call, and the
@@ -199,10 +406,75 @@ def paced_marker_set(env=None):
     """Whether this call already went through the shared bucket.
 
     `gh.run(paced=True)` sets the marker on its children, which already
-    charged the bucket and cooled it down on errors.
+    charged the bucket and cooled it down on errors. An accounting hint
+    only: the deny list never consults it.
     """
     env = os.environ if env is None else env
     return env.get(gh.PACED_MARKER) == "1"
+
+
+def is_korapy_parent(exe_name, cmdline):
+    """Whether a parent identity is korapy's own runner (pure).
+
+    `exe_name` is the parent executable's basename, `cmdline` its argv
+    words. Korapy always runs under a CPython interpreter whose program
+    names korapy: the installed `korapy` script or `python -m korapy`.
+    A shebang (or an explicit `python script`) puts the interpreter in
+    argv[0] and the script in argv[1], so the program word is argv[0],
+    or argv[1] when argv[0] is the interpreter itself. A shell, `gh`,
+    `git` or anything else is not, and neither is a script that merely
+    lives under a directory named korapy. A same-uid process can still
+    fake this with a program file whose own name holds korapy (or
+    `exec -a`), so this proves parentage only against the confused
+    deputy, never against deliberate evasion.
+    """
+    if not (exe_name or "").startswith("python"):
+        return False
+    words = list(cmdline or [])
+    if not words:
+        return False
+    if "korapy" in os.path.basename(words[0]):
+        return True
+    if not os.path.basename(words[0]).startswith("python") or len(words) < 2:
+        return False
+    if words[1] == "-m" or (words[1].startswith("-") and len(words) > 3 and words[2] == "-m"):
+        rest = words[2:] if words[1] == "-m" else words[3:]
+        return bool(rest) and rest[0] == "korapy"
+    return "korapy" in os.path.basename(words[1])
+
+
+def _read_parent_identity():
+    """(Parent exe basename, parent argv words), from `/proc`.
+
+    Raises OSError when the parent cannot be read (no procfs, a
+    reaped parent, ...); the caller fails closed. Linux-only, like the
+    rest of korapy.
+    """
+    with open("/proc/self/stat", encoding="utf-8") as handle:
+        stat = handle.read()
+    # The comm field (2) may hold spaces or parens, so split past its
+    # closing paren: state is next, then the parent pid.
+    rest = stat.rsplit(")", 1)[1].split()
+    ppid = rest[1]
+    exe = os.path.basename(os.readlink(f"/proc/{ppid}/exe"))
+    with open(f"/proc/{ppid}/cmdline", "rb") as handle:
+        raw = handle.read().split(b"\0")
+    words = [word.decode("utf-8", "replace") for word in raw if word]
+    return exe, words
+
+
+def korapy_parent():
+    """Whether this shim was spawned by korapy's own runner.
+
+    The parent pid is assigned by the kernel, so a direct agent call
+    can never carry a korapy parent no matter what it exports. False
+    on any read failure.
+    """
+    try:
+        exe, words = _read_parent_identity()
+    except OSError:
+        return False
+    return is_korapy_parent(exe, words)
 
 
 #: A second word that is a plain name (`list`, `create`). Anything else, such as
@@ -244,17 +516,24 @@ def cost_for(argv):
     words = _strip_leading_globals([str(word) for word in (argv or [])])
     if not words:
         return None
-    first = words[0]
+    cmd = _command_words(words)
+    if not cmd:
+        return None
+    first = cmd[0]
     if first in _LOCAL_FIRST:
         return None
-    rest = words[1:]
+    rest = cmd[1:]
     if first in _LOCAL_SECOND and _is_local(first, rest):
         # `auth status`, every `config`/`alias` read, `extension list`:
         # local files, never the API. Other subcommands (`auth login`,
         # `extension install`) fall through to normal costing below.
         return None
     if first == "api":
-        return _api_cost(words)
+        api = _api_words(words, cmd)
+        if api is None:
+            # Flags `gh` itself rejects before `api`: never a cheap read.
+            return gh.REST_WRITE_COST
+        return _api_cost(api)
     if rest and rest[0] in _WRITE_WORDS:
         return gh.REST_WRITE_COST
     return gh.REST_READ_COST
@@ -383,6 +662,19 @@ def _preceded_by_spread(text, index):
     return text[max(0, j - 2) : j + 1] == "..."
 
 
+def _is_mutation(query):
+    """Whether GraphQL text opens with the `mutation` keyword.
+
+    The word rule is shared with `shape_for`: `mutationx` is not a
+    mutation, only the keyword followed by a non-name character.
+    """
+    head = _stripped(query).lstrip()
+    return head.startswith("mutation") and (
+        len(head) == len("mutation")
+        or not (head[len("mutation")].isalnum() or head[len("mutation")] == "_")
+    )
+
+
 def _root_fields(query):
     """Sorted root selection names of one GraphQL operation.
 
@@ -454,11 +746,7 @@ def shape_for(argv):
     query = _query_text(words)
     if not query:
         return None
-    head = _stripped(query).lstrip()
-    mutation = head.startswith("mutation") and (
-        len(head) == len("mutation")
-        or not (head[len("mutation")].isalnum() or head[len("mutation")] == "_")
-    )
+    mutation = _is_mutation(query)
     roots = _root_fields(query)
     if not roots:
         return None
@@ -476,6 +764,314 @@ def _is_local(first, rest):
     if first in ("config", "alias"):
         return True
     return bool(rest) and rest[0] in allowed
+
+
+def role_of(env=None):
+    """The agent role for this process, from the session's role file.
+
+    None for an operator shell (no `SESSION_ENV` and no agent id), which
+    keeps today's behaviour. A process with an agent id but no session
+    reads as the worker role, so dropping the pointer never escapes the
+    list below. A session without a readable known role reads as the
+    worker role too, so every agent lands under the deny list.
+    """
+    source = os.environ if env is None else env
+    session = (source.get(SESSION_ENV) or "").strip()
+    if not session:
+        if (source.get(AGENT_ID_ENV) or "").strip():
+            return DEFAULT_ROLE
+        return None
+    try:
+        with open(os.path.join(session, ROLE_FILE), encoding="utf-8") as handle:
+            role = handle.read().strip()
+    except OSError:
+        return DEFAULT_ROLE
+    if not role or role not in AGENT_ROLES:
+        return DEFAULT_ROLE
+    return role
+
+
+#: The default refusal pointer, when no korapy verb performs the shape.
+_OPERATOR_HINT = "use the korapy verb for the task or ask the operator instead of using gh directly"
+
+#: Refusal hints for shapes the ticket names: the korapy verb that
+#: performs them, so the refusal points somewhere runnable.
+_HINTS = {
+    ("pr", "merge"): "merge through `korapy merge` instead of merging with gh directly",
+}
+
+
+def _refuse(shape, role, hint):
+    """The refusal line for `shape`: names the role, the command and this module."""
+    return (
+        f"gh shim: refusing `gh {shape}` for role {role}: not in the agent allow "
+        f"list (korapy.github.ghshim); {hint}"
+    )
+
+
+def refusal_for(argv, role):
+    """Why `role` must not run `argv`, else None.
+
+    None for an operator shell (role None) and for anything the tables
+    allow. `api` reads (a bare endpoint, an explicit GET or HEAD, a
+    readable GraphQL query) pass; every other `api` shape is refused.
+    Every other refusal names the korapy verb to use, or the operator
+    when no verb performs it. Pure: no bucket, no clock, no log.
+    """
+    words = [str(word) for word in (argv or [])]
+    if role is None:
+        return None
+    cmd = _command_words(words)
+    if not cmd:
+        # Bare `gh` (or only flags): prints help, runs nothing.
+        return None
+    first = cmd[0]
+    if first == "api":
+        return _api_refusal(words, cmd, role)
+    if first == "auth":
+        return _auth_refusal(words, cmd, role)
+    if len(cmd) == 1:
+        # Bare `gh <group>`: help text, no API call.
+        if first in _READ_GROUPS or first in _LOCAL_FIRST:
+            return None
+        return _refuse(first, role, _OPERATOR_HINT)
+    head = (cmd[0], cmd[1])
+    shape = " ".join(cmd[:2])
+    if head in _AGENT_WRITES and _edits_comment(words):
+        return _refuse(
+            shape,
+            role,
+            "comments are posted with plain `gh issue comment` or `gh pr comment`, "
+            "never edited or deleted with gh; ask the operator instead",
+        )
+    if head in _AGENT_READS or head in _AGENT_WRITES:
+        return None
+    if head == ("pr", "review"):
+        # Approving or dismissing is moderation for every role: approvals
+        # are recorded with `korapy review record`, never posted with gh.
+        # A plain review is the reviewer role's own write.
+        if _has_approve(words):
+            return _refuse(
+                shape,
+                role,
+                "approvals are recorded with `korapy review record` by a separate "
+                "reviewer, never posted with gh",
+            )
+        if _has_dismiss(words):
+            return _refuse(
+                shape,
+                role,
+                "dismissing a review is moderation; no korapy verb dismisses "
+                "reviews, so ask the operator instead of using gh directly",
+            )
+        if role == REVIEWER_ROLE:
+            return None
+    if role == REVIEWER_ROLE:
+        hint = _HINTS.get(head)
+        if hint is None:
+            hint = (
+                "reviewers may only read, comment and review (plus `gh issue comment`, "
+                "`gh pr comment` and plain `gh pr review`); " + _OPERATOR_HINT
+            )
+        return _refuse(shape, role, hint)
+    return _refuse(shape, role, _HINTS.get(head, _OPERATOR_HINT))
+
+
+def _auth_refusal(words, cmd, role):
+    """The `auth` branch of the allow list, or None when allowed.
+
+    `status` without a token flag is a local read; `git-credential get`
+    is the unit's push path. Every other `auth` shape (token display in
+    every spelling, login, `git-credential` past `get`) is refused.
+    """
+    rest = cmd[1:]
+    # Before anything else: a token flag anywhere in the raw words
+    # refuses, even when normalization drops the flag and its neighbour
+    # together (`auth --show-token status` reads as bare `auth`, which
+    # the real `gh` rejects today, but a future `gh` could hoist the
+    # flag and print the token).
+    if _shows_token(words):
+        return _refuse(
+            " ".join(cmd[:2]),
+            role,
+            "no korapy verb shows tokens; ask the operator instead of using gh directly",
+        )
+    if not rest:
+        # Bare `gh auth`: help text, runs nothing.
+        return None
+    second = rest[0]
+    if second == "status":
+        return None
+    # `cmd` (not `words`): flags before the subcommand must not shift
+    # the position `gh` dispatches on. This is the credential helper
+    # `pushenv` installs, which git runs as a child of the unit (korapy
+    # parentage never applies to it); `store` stays refused below.
+    if second == "git-credential" and len(cmd) > 2 and cmd[2] == "get":
+        return None
+    return _refuse(
+        " ".join(cmd[:2]),
+        role,
+        "no korapy verb changes auth or the credential store; ask the operator "
+        "instead of using gh directly",
+    )
+
+
+def _api_merges(api):
+    """Whether this `api` argv merges: a bare `merge` word or a `merge` endpoint path segment.
+
+    Payload text (a `-f` value merely containing "merge") never counts:
+    only the endpoint the call writes to earns the merge pointer.
+    """
+    for word in api:
+        if word == "merge":
+            return True
+        if "/" in word and "merge" in word.split("/"):
+            return True
+    return False
+
+
+def _api_refusal(words, cmd, role):
+    """The `api` branch of the allow list, or None for a read."""
+    api = _api_words(words, cmd)
+    if api is None:
+        return _refuse(
+            "api",
+            role,
+            "flags the shim cannot read before `api`; " + _OPERATOR_HINT,
+        )
+    write = _api_write(api)
+    if write is None:
+        return None
+    if _api_merges(api):
+        return _refuse("api", role, _HINTS[("pr", "merge")])
+    return _refuse(
+        "api",
+        role,
+        f"direct api writes are not allowlisted for agents ({write[1]}); "
+        "use the korapy verb for the task or ask the operator instead",
+    )
+
+
+#: Single-letter boolean flags of `gh pr review`: `-a`/`--approve`,
+#: `-c`/`--comment`, `-r`/`--request-changes`. `-b`/`-F` take values,
+#: so a cluster stops at them the way `gh` stops parsing it.
+_REVIEW_BOOL_LETTERS = frozenset("acr")
+
+#: Single-letter boolean flags across `gh auth`: `-a`/`--active` and
+#: `-t`/`--show-token` on `status`, `-c`/`--clipboard` on login and
+#: refresh, `-f`/`--force` on setup-git, `-w`/`--web` on login. Every
+#: other shorthand takes a value, so a cluster stops at it the way
+#: `gh` stops parsing it.
+_AUTH_BOOL_LETTERS = frozenset("acftw")
+
+
+def _bundle_hits(word, target, bools):
+    """Whether a single-dash flag word sets the `target` shorthand.
+
+    Bare (`-t`), `=`-attached (`-t=true`) and shorthand bundles
+    (`-at`, `-ca`) all count: the cluster before any `=` is walked
+    left to right, and the first boolean letter that is `target`
+    hits. A value-taking or unknown letter stops the walk, the way
+    `gh` stops parsing the cluster there (`-baX` is body `aX`, never
+    approve; `-ht` is hostname `t`, never show-token), and an unknown
+    letter is rejected by `gh` itself, so stopping there stays
+    fail-closed. Residual: a future `gh` adding a new boolean
+    shorthand reopens bundles pairing it before the target.
+    """
+    if not word.startswith("-") or word.startswith("--") or len(word) < 2:
+        return False
+    cluster = word[1:].split("=", 1)[0]
+    for letter in cluster:
+        if letter == target:
+            return True
+        if letter not in bools:
+            return False
+    return False
+
+
+def _has_approve(words):
+    """Whether argv posts an approving review.
+
+    `--approve` in bare and `--approve=` form, plus the `-a` short
+    form `gh pr review --help` lists in every spelling: bare, `-a=`
+    attached, and shorthand bundles (`-abLGTM` is approve plus body,
+    `-ca` is comment plus approve). Only consulted for `pr review`,
+    so an unrelated `-a` elsewhere never reaches this match.
+    """
+    return any(
+        word == "--approve"
+        or word.startswith("--approve=")
+        or _bundle_hits(word, "a", _REVIEW_BOOL_LETTERS)
+        for word in words
+    )
+
+
+def _shows_token(words):
+    """Whether argv asks `gh` to print the auth token.
+
+    `--show-token` in bare and `--show-token=` form, plus the `-t`
+    short form `gh auth status --help` lists in every spelling: bare,
+    `-t=` attached, and shorthand bundles (`-at` is active plus
+    show-token). Read from the raw words (normalization drops flags)
+    and only consulted for `auth`, so an unrelated `-t` elsewhere
+    (`pr create -t title`) keeps working.
+    """
+    return any(
+        word == "--show-token"
+        or word.startswith("--show-token=")
+        or _bundle_hits(word, "t", _AUTH_BOOL_LETTERS)
+        for word in words
+    )
+
+
+def _has_dismiss(words):
+    """Whether argv dismisses a review (`--dismiss`, or `--dismiss=`)."""
+    return any(word == "--dismiss" or word.startswith("--dismiss=") for word in words)
+
+
+#: Flags that rewrite or delete a posted comment instead of posting one.
+#: Matched on the raw words (normalization drops flags), bare and `=`
+#: form, the way `_has_approve` matches. Only consulted for the comment
+#: shapes in `_AGENT_WRITES`, so the same words elsewhere are unaffected.
+_COMMENT_EDIT_FLAGS = ("--edit-last", "--delete-last", "--create-if-none")
+
+
+def _edits_comment(words):
+    """Whether argv edits or deletes a comment instead of posting one."""
+    return any(
+        word in _COMMENT_EDIT_FLAGS
+        or any(word.startswith(flag + "=") for flag in _COMMENT_EDIT_FLAGS)
+        for word in words
+    )
+
+
+def _api_write(words):
+    """`(method, reason)` when this `gh api` call writes, else None.
+
+    Reads are a bare endpoint, an explicit GET or HEAD, or a GraphQL
+    query; anything else (an explicit mutating method, a body without an
+    explicit GET, a mutation, or a query the shim cannot read) writes.
+    """
+    if not words or words[0] != "api":
+        return None
+    if _is_graphql(words):
+        query = _query_text(words)
+        if query is None or query.lstrip().startswith("@"):
+            # A query read from a file or stdin is unknown, so it reads as
+            # a write, the way the cost split charges it at mutation cost.
+            return ("UNKNOWN", "a query the shim cannot read (from a file or stdin)")
+        if _is_mutation(query):
+            return ("MUTATION", "a GraphQL mutation")
+        return None
+    rest = words[1:]
+    method = _api_method(rest)
+    if method is None:
+        if _has_body_flag(rest):
+            return ("POST", "a request body without an explicit GET")
+        return None
+    if method in ("GET", "HEAD"):
+        return None
+    return (method, f"{method} with a request body")
 
 
 def pace_before(cost, resource="graphql"):
