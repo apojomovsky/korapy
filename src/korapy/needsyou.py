@@ -607,9 +607,10 @@ def build_section(
 def gather(*, store=None, project_by_repo=None):
     """The decision inputs from the host's board store.
 
-    `store` is a board store (None opens the host's); a missing store
-    file reads as no decisions, never an error, since decisions only
-    exist after a sync writes them. `project_by_repo` maps tracker
+    `store` is a board store (None opens the host's and closes it
+    before returning); a missing store file reads as no decisions,
+    never an error, since decisions only exist after a sync writes
+    them. `project_by_repo` maps tracker
     repos to project names (None resolves it from the registered
     projects through `repomaps.production_repo_maps`, so the section
     and the dispatch pass never disagree on who drives what). Only open
@@ -627,7 +628,8 @@ def gather(*, store=None, project_by_repo=None):
 
         if not os.path.exists(board.db_path()):
             return {"decisions": [], "claims": set(), "failed_checks": {}}
-        store = board.open_store()
+        with board.open_store() as owned:
+            return gather(store=owned, project_by_repo=project_by_repo)
     if project_by_repo is None:
         registered = projects.load_all()
         project_by_repo = {}
