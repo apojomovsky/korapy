@@ -826,9 +826,12 @@ def collect_holds_view(resolved, repo_maps):
         if isinstance(created, (int, float)) and not isinstance(created, bool):
             freeze_created = created
     try:
-        pause_since = os.path.getmtime(drivestate.pause_path())
+        pause_since = os.path.getmtime(drivestate.hard_pause_path())
     except OSError:
-        pause_since = None
+        try:
+            pause_since = os.path.getmtime(drivestate.pause_path())
+        except OSError:
+            pause_since = None
     try:
         registered = projects.load_all()
     except Exception:  # noqa: BLE001 - without names rows list with null projects
@@ -929,6 +932,7 @@ def collect_kwargs() -> dict:
             max_starts=resolved["drive.max_starts_per_day"],
             journal_path=drivestate.journal_path(),
             pause_path=drivestate.pause_path(),
+            hard_pause_path=drivestate.hard_pause_path(),
             freeze_path=freeze.freeze_path(),
             day_path=drivestate.day_path(),
             lock_path=drivestate.lock_path(),

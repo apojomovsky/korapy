@@ -314,8 +314,32 @@ def cmd_launch(args, seams: Seams) -> int:
     return OK
 
 
-def cmd_resume(args, seams: Seams) -> int:
+def cmd_resume(
+    args, seams: Seams, *, pause_file=None, hard_pause_file=None, freeze_file=None
+) -> int:
+    """Run the `resume` verb: a bare call clears a hand-held pause.
+
+    With `REPO N` this resumes the ticket's newest session, as before;
+    without them it clears either pause kind (never a pause the freeze
+    still owns) through `pausecli`, without touching the launch seams.
+    A half ticket or a session resume without `--message` fails closed;
+    so does a bare call carrying session flags, instead of silently
+    ignoring them. The pause files default to the live host; tests
+    pass fakes.
+    """
     from korapy import syncli
+
+    if args.repo is None and args.number is None:
+        return _cmd_resume_pause(
+            args,
+            pause_file=pause_file,
+            hard_pause_file=hard_pause_file,
+            freeze_file=freeze_file,
+        )
+    if args.repo is None or args.number is None:
+        raise launch.LaunchError("korapy resume: REPO and N go together to resume a session")
+    if not args.message:
+        raise launch.LaunchError("korapy resume: --message is required to resume a session")
 
     tgt = _target(args)
     tracker_repo, problem = syncli.tracker_repo(tgt.root, tgt.repo, tgt.resolved, worktrees.git)
@@ -354,6 +378,27 @@ def cmd_resume(args, seams: Seams) -> int:
     )
     print(f"resumed as {unit} in {workdir}")
     return OK
+
+
+def _cmd_resume_pause(args, *, pause_file, hard_pause_file, freeze_file) -> int:
+    """Clear a hand-held pause: the bare-`resume` half of `cmd_resume`."""
+    from korapy import pausecli
+
+    for flag in ("message", "model", "runtime", "profile", "root"):
+        if getattr(args, flag, None) is not None:
+            raise launch.LaunchError(
+                f"korapy resume: --{flag} needs REPO N; bare `korapy resume` clears a pause"
+            )
+    if getattr(args, "role", prompts.DEFAULT_ROLE) != prompts.DEFAULT_ROLE:
+        raise launch.LaunchError(
+            "korapy resume: --role needs REPO N; bare `korapy resume` clears a pause"
+        )
+    return pausecli.cmd_resume(
+        args,
+        pause_file=pause_file,
+        hard_pause_file=hard_pause_file,
+        freeze_file=freeze_file,
+    )
 
 
 def cmd_stop(args, seams: Seams) -> int:
@@ -423,9 +468,20 @@ def add_parser(sub, seams: Seams) -> None:
     p.add_argument("--runtime-config", default=None, help="a JSON object file, the runtime config")
     p.set_defaults(func=_verb(cmd_launch, seams))
 
-    p = sub.add_parser("resume", help="resume the ticket's newest session in a new unit")
-    _common(p)
-    p.add_argument("--message", required=True, help="what the resumed agent is told")
+    p = sub.add_parser(
+        "resume",
+        help="resume the ticket's newest session in a new unit, or clear a hand-held pause",
+    )
+    p.add_argument("repo", nargs="?", default=None, help="the repository's name in korapy.toml")
+    p.add_argument("number", nargs="?", type=int, default=None, help="the ticket number")
+    p.add_argument(
+        "--root", default=None, help="the ops root (default: nearest korapy.toml upward)"
+    )
+    p.add_argument(
+        "--message",
+        default=None,
+        help="what the resumed agent is told (required with REPO N)",
+    )
     p.add_argument("--model", default=None, help="the model the runtime should use")
     p.add_argument("--runtime", default=None, help="the runtime for this resume only")
     p.add_argument("--profile", default=None, help="the agent profile for this resume only")

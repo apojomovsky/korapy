@@ -209,6 +209,7 @@ what it means. Do not edit this table by hand.
 | `hub.url` | `''` | address of the hub, for example http://host-1:8000 (empty means single-host) |
 | `merge.auto` | `False` | the drive pass merges a pull request that meets every readiness criterion; false only reports readiness, never merges (opt in per project by setting merge.auto = true) |
 | `merge.method` | `'squash'` | how korapy merge lands a PR: a squash, or a merge commit |
+| `pause.max_age_s` | `86400` | age in seconds after which a standing pause warns in doctor instead of silently blocking dispatch |
 | `prompts.research` | `''` | override file for the research prompt (relative to the ops root) |
 | `prompts.reviewer` | `''` | override file for the reviewer prompt (relative to the ops root) |
 | `prompts.triage` | `''` | override file for the triage prompt (relative to the ops root) |
