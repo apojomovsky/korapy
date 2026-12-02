@@ -207,7 +207,7 @@ class FullDocument(unittest.TestCase):
         self.assertEqual(
             doc,
             {
-                "schema_version": 10,
+                "schema_version": 11,
                 "fleet_header": {
                     "host": HOST,
                     "now": T0,
@@ -235,6 +235,7 @@ class FullDocument(unittest.TestCase):
                         "started_at": T0 - 100,
                         "last_seen": T0 - 700,
                         "note": "working",
+                        "status": "lost",
                     },
                     {
                         "id": "a1",
@@ -255,6 +256,7 @@ class FullDocument(unittest.TestCase):
                         "started_at": T0 - 100,
                         "last_seen": T0 - 10,
                         "note": "working",
+                        "status": "running",
                     },
                     {
                         "id": "a3",
@@ -275,6 +277,7 @@ class FullDocument(unittest.TestCase):
                         "started_at": T0 - 100,
                         "last_seen": T0 - 10,
                         "note": "working",
+                        "status": "ended",
                     },
                 ],
                 "quota": {
@@ -476,6 +479,7 @@ class FullDocument(unittest.TestCase):
                     "started_at": T0 - 100,
                     "last_seen": T0 - 10,
                     "note": "working",
+                    "status": "running",
                 }
             ],
         )
@@ -506,7 +510,7 @@ class FullDocument(unittest.TestCase):
             resources_view=made,
             drive_view={"last_exit": 0},
         )
-        self.assertEqual(doc["schema_version"], 10)
+        self.assertEqual(doc["schema_version"], 11)
         self.assertEqual(
             doc["resources"]["pressure"],
             {
@@ -570,6 +574,7 @@ class FullDocument(unittest.TestCase):
                 "started_at": None,
                 "last_seen": None,
                 "note": None,
+                "status": "running",
             },
         )
 
@@ -644,6 +649,33 @@ class SectionErrors(unittest.TestCase):
     def test_quiet_bound_key_is_absent_by_default(self):
         doc = doc_of()
         self.assertNotIn("stale_s", doc["fleet_header"])
+
+
+class AgentStatusRow(unittest.TestCase):
+    """Every agent row carries the one server-decided status word."""
+
+    def test_every_agent_row_carries_a_valid_status(self):
+        doc = doc_of()
+        self.assertTrue(doc["agents"], "needs agent rows")
+        for row in doc["agents"]:
+            self.assertIn(row["status"], ("running", "quiet", "lost", "failed", "ended"), row["id"])
+
+    def test_status_follows_state_derived_idle_and_command(self):
+        doc = doc_of()
+        by_id = {row["id"]: row for row in doc["agents"]}
+        self.assertEqual(by_id["a1"]["status"], "running")
+        self.assertEqual(by_id["a2"]["status"], "lost")
+        self.assertEqual(by_id["a3"]["status"], "ended")
+
+    def test_silent_live_row_past_the_bound_reads_quiet(self):
+        rows = view((entry("q1", age=700), "live"))
+        doc = doc_of(registry_view=rows)
+        self.assertEqual(doc["agents"][0]["status"], "quiet")
+
+    def test_quiet_bound_tunes_the_status_word(self):
+        rows = view((entry("q1", age=700), "live"))
+        doc = doc_of(registry_view=rows, stale_s=900)
+        self.assertEqual(doc["agents"][0]["status"], "running")
 
 
 class ProjectsSection(unittest.TestCase):
@@ -1491,7 +1523,7 @@ class CliExits(unittest.TestCase):
                 "limits",
             ],
         )
-        self.assertEqual(doc["schema_version"], 10)
+        self.assertEqual(doc["schema_version"], 11)
         self.assertEqual(len(doc["agents"]), 1)
         self.assertEqual(doc["drive"], {"last_exit": 0})
         self.assertEqual(doc["resources"]["schema_version"], 1)

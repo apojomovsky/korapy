@@ -125,6 +125,108 @@ class AgentState(unittest.TestCase):
         got = dashboard.agent_state(entry(last_seen="soon"), "live", T0)
         self.assertEqual(got["idle_s"], "unknown")
 
+    def test_agent_status_words_are_the_five_server_words(self):
+        words = set()
+        for state in ("live", "stale", "finished"):
+            for derived in ("working", "failed", "timed-out", "finished"):
+                for idle in (0, 10_000, "unknown"):
+                    for command in (None, "make check"):
+                        words.add(
+                            dashboard.agent_status(
+                                {
+                                    "state": state,
+                                    "derived": derived,
+                                    "idle_s": idle,
+                                    "command": command,
+                                },
+                                600,
+                            )
+                        )
+        self.assertEqual(words, {"running", "quiet", "lost", "failed", "ended"})
+
+    def test_agent_status_finished_failed_and_timed_out(self):
+        for derived in ("failed", "timed-out"):
+            self.assertEqual(
+                dashboard.agent_status({"state": "finished", "derived": derived}, 600),
+                "failed",
+                derived,
+            )
+
+    def test_agent_status_finished_other_outcomes_end(self):
+        for derived in ("finished", "working", None, "unknown"):
+            self.assertEqual(
+                dashboard.agent_status({"state": "finished", "derived": derived}, 600),
+                "ended",
+                repr(derived),
+            )
+
+    def test_agent_status_stale_is_lost(self):
+        self.assertEqual(
+            dashboard.agent_status(
+                {"state": "stale", "derived": "stalled", "idle_s": 10_000, "command": "make check"},
+                600,
+            ),
+            "lost",
+        )
+
+    def test_agent_status_live_command_runs_past_the_quiet_bound(self):
+        self.assertEqual(
+            dashboard.agent_status(
+                {"state": "live", "derived": "working", "idle_s": 10_000, "command": "make check"},
+                600,
+            ),
+            "running",
+        )
+
+    def test_agent_status_live_empty_command_falls_back_to_idle(self):
+        for command in (None, ""):
+            quiet = dashboard.agent_status(
+                {"state": "live", "derived": "working", "idle_s": 900, "command": command},
+                600,
+            )
+            self.assertEqual(quiet, "quiet", repr(command))
+            running = dashboard.agent_status(
+                {"state": "live", "derived": "working", "idle_s": 10, "command": command},
+                600,
+            )
+            self.assertEqual(running, "running", repr(command))
+
+    def test_agent_status_quiet_bound_is_inclusive(self):
+        row = {"state": "live", "derived": "working", "idle_s": 600, "command": None}
+        self.assertEqual(dashboard.agent_status(row, 600), "quiet")
+        row = {"state": "live", "derived": "working", "idle_s": 599, "command": None}
+        self.assertEqual(dashboard.agent_status(row, 600), "running")
+
+    def test_agent_status_unreadable_idle_runs(self):
+        for idle in ("unknown", None, True):
+            self.assertEqual(
+                dashboard.agent_status(
+                    {"state": "live", "derived": "working", "idle_s": idle, "command": None},
+                    600,
+                ),
+                "running",
+                repr(idle),
+            )
+
+    def test_agent_status_non_rows_read_unknown(self):
+        for row in (None, [], "agent-a1"):
+            self.assertEqual(dashboard.agent_status(row, 600), "unknown", repr(row))
+
+    def test_agent_status_unexpected_state_falls_back_to_idle(self):
+        quiet = dashboard.agent_status(
+            {"state": "gone", "derived": "working", "idle_s": 900, "command": None}, 600
+        )
+        self.assertEqual(quiet, "quiet")
+        running = dashboard.agent_status(
+            {"state": "gone", "derived": "working", "idle_s": 1, "command": None}, 600
+        )
+        self.assertEqual(running, "running")
+
+    def test_agent_status_unusable_bound_runs(self):
+        row = {"state": "live", "derived": "working", "idle_s": 10_000, "command": None}
+        for bound in (None, "soon", float("nan")):
+            self.assertEqual(dashboard.agent_status(row, bound), "running", repr(bound))
+
     def test_urgency_orders_blocked_before_finished(self):
         rows = [
             {"derived": "finished", "project": "", "repo": "", "number": None, "id": "b"},

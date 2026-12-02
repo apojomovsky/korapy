@@ -92,7 +92,9 @@ a value the API did not send):
   the order it receives and does no sorting of its own in
   version 1. Columns: `id`, ticket as `repo#number` (blank when
   `repo` or `number` is null), `project`, `role`, `runtime`,
-  `profile`, `model`, `state` with `derived`, `idle_s` shown as
+  `profile`, `model`, `state` with the server-decided `status`
+  word (`running`, `quiet`, `lost`, `failed`, `ended`), `derived`,
+  `idle_s` shown as
   sent (the string `unknown` stays `unknown`), and `doing` (the
   row's `note` fallback is the server's business, already applied
   in `derived`/`doing`; the TUI prints `doing`), plus the
@@ -180,7 +182,7 @@ exactly these routes, all GET, all read-only:
 
 | Route | When | What the TUI does with it |
 | --- | --- | --- |
-| `GET /v1/version` | once at startup, once after any schema warning | reads `{api, schema_version}` (`serve.API_VERSION` is 1 and `snapshot.SCHEMA_VERSION` is 6 in the tree) and compares with the versions it was built for |
+| `GET /v1/version` | once at startup, once after any schema warning | reads `{api, schema_version}` (`serve.API_VERSION` is 1 and `snapshot.SCHEMA_VERSION` is 11 in the tree) and compares with the versions it was built for |
 | `GET /v1/snapshot` | every poll (default 2 s, section 2.2) | the one document the header, attention band and agent list format |
 | `GET /v1/tail?repo=&number=&last=` | on peek focus or `r` while peeked | plain text into the peek pane; `last` at most the server cap (`serve.tail_max`, default 200, larger values clamp server side) |
 | `GET /v1/board?body=0&limit=1` | every poll | reads only `total` and `drift` from the reply envelope |
@@ -278,9 +280,10 @@ variants with mutated fixtures (section 6).
 The never-derive rule, enforced there:
 
 - Every field the server derives arrives ready made and is only
-  formatted: `derived`, `idle_s`, `doing`, `command` and
+  formatted: `status`, `derived`, `idle_s`, `doing`, `command` and
   `command_age_s` per agent
-  (`dashboard.agent_state` on the server), `stale` and confidence
+  (`dashboard.agent_status` and `dashboard.agent_state` on the
+  server), `stale` and confidence
   facts, `attention` and `plan` verdicts, board `drift`. The TUI
   contains no urgency table, no idle computation, no staleness
   math beyond showing an age the snapshot's own `now` anchors
@@ -291,7 +294,7 @@ The never-derive rule, enforced there:
   as null or absent and render as the no-reading wording in
   section 1.1, and no field is renamed on the way to the screen.
 - The fixture is the contract test: `docs/assets/dashboard-fixture.json`
-  (schema version 10 in the tree) must deserialize into the model
+  (schema version 11 in the tree) must deserialize into the model
   with no error and no field silently dropped that a panel shows
   (section 3.2).
 
@@ -430,8 +433,9 @@ real state dir, no `gh`, no systemd). Three layers:
   `docs/assets/dashboard-fixture.json` by a path relative to the
   crate (the Docker build copies it in; a host build reads the
   repository file directly), deserialize it into `model.rs`, and
-  assert the panels' facts survive: `schema_version` 10, five
-  agents with their `derived` and `idle_s` values as sent, both
+  assert the panels' facts survive: `schema_version` 11, five
+  agents with their `status`, `derived` and `idle_s` values as
+  sent, both
   quota providers including the stale one, `attention` and
   `plan` states, and the `drive` counts. A fixture that stops
   parsing fails the gate: that is the schema drift alarm, and it

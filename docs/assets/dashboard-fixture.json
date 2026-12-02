@@ -1,5 +1,5 @@
 {
- "schema_version": 10,
+ "schema_version": 11,
  "fleet_header": {
   "host": "host-1",
   "now": 1794091336.6496754,
@@ -28,7 +28,8 @@
    "command_age_s": null,
    "started_at": 1794088336.6496754,
    "last_seen": 1794090336.6496754,
-   "note": "waiting on checks"
+   "note": "waiting on checks",
+   "status": "lost"
   },
   {
    "id": "agent-b2",
@@ -48,7 +49,8 @@
    "command_age_s": null,
    "started_at": 1794090136.6496754,
    "last_seen": 1794091306.6496754,
-   "note": "running the board sync"
+   "note": "running the board sync",
+   "status": "running"
   },
   {
    "id": "agent-a1",
@@ -68,7 +70,8 @@
    "command_age_s": null,
    "started_at": 1794089536.6496754,
    "last_seen": 1794091236.6496754,
-   "note": "reviewing the dashboard patch"
+   "note": "reviewing the dashboard patch",
+   "status": "running"
   },
   {
    "id": "agent-a0",
@@ -88,7 +91,8 @@
    "command_age_s": null,
    "started_at": 1794087336.6496754,
    "last_seen": 1794090836.6496754,
-   "note": "landed the fix"
+   "note": "landed the fix",
+   "status": "ended"
   },
   {
    "id": "agent-a8",
@@ -108,7 +112,8 @@
    "command_age_s": null,
    "started_at": 1794087336.6496754,
    "last_seen": 1794091036.6496754,
-   "note": "running the checks"
+   "note": "running the checks",
+   "status": "failed"
   }
  ],
  "quota": {

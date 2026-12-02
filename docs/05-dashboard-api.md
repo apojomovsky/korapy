@@ -35,11 +35,15 @@ touched by a read (section 6).
 ## 1. What the API serves, and what it does not
 
 The single source of truth is the `korapy snapshot --json` document
-(schema version 10 today): `schema_version`, `fleet_header` (host, now,
+(schema version 11 today): `schema_version`, `fleet_header` (host, now,
 `tz_offset_s` and `now_iso` carrying the machine's local offset, `stale_s`
-carrying the registry's quiet bound in seconds,
+carrying the registry's quiet bound in seconds, the bound the `status`
+word reads,
 live/stale/finished counts), `agents` rows (id, project, repo, number,
-runtime, role, profile, model, title, state, the panel facts `derived`,
+runtime, role, profile, model, title, state, the one server-decided
+status word `status` (`running`, `quiet`, `lost`, `failed`, `ended`,
+from `dashboard.agent_status` over the row's state, derived word, idle
+time and command), the panel facts `derived`,
 `idle_s` and `doing`, the busy-command facts `command` and
 `command_age_s`, started_at, last_seen, note: `title` is the
 ticket's board title, null when the ticket is unknown; `command`
@@ -183,7 +187,7 @@ the snapshot only summarizes:
   over the journal, the event queue, and a snapshot generation
   counter. The `events` and `journal` topics follow one project
   (`?project=`); without it only `snapshot` streams.
-- `GET /v1/version`: `{api: 1, schema_version: 2}` for change
+- `GET /v1/version`: `{api: 1, schema_version: 11}` for change
   detection (section 4).
 - `GET /v1/health`: `{ok, host, now, uptime_s, requests_total,
   requests_304, degraded}` where `ok` is false exactly when

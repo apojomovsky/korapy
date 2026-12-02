@@ -6,6 +6,7 @@ source is missing. No subprocess, no network, no file reads here; the
 snapshot layer owns collecting, this module owns deriving.
 """
 
+import math as _math
 import re as _re
 import time as _time
 
@@ -151,6 +152,55 @@ def agent_state(entry, state, now, command=None):
             if derived == "idle":
                 derived = "working"
     return {"derived": derived, "idle_s": idle, "doing": doing}
+
+
+#: Status words, one per agent row, decided here for every client.
+#: The web words table (`web/next/words.js`, `AGENT_STATUSES`) labels
+#: exactly these words: a new word fails the web suite until the table
+#: learns its meaning, like the stages and the needs-you kinds.
+STATUSES = ("running", "quiet", "lost", "failed", "ended")
+
+
+def _finite_number(value):
+    """Whether `value` is a finite int or float (bools are never numbers)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return _math.isfinite(value)
+
+
+def agent_status(row, quiet_after_s):
+    """One agent's status word from its snapshot row (pure).
+
+    The one classifier every client reads: the web pane, Home and
+    Tickets views render the row's `status` verbatim, and the TUI reads
+    the same word. Finished rows read their outcome (`failed` stays
+    `failed`, like `timed-out`, anything else reads `ended`). Stale
+    rows read `lost`: only a live unit is ever busy, so a command fact
+    never overrides it. A live row carrying the snapshot's command
+    reads `running` past the quiet bound: the agent is silent because
+    the command holds it, not because it went quiet. A silent row past
+    the bound reads `quiet`, everything else reads `running`. Anything
+    but a row reads `unknown`, never a guess; an unusable bound reads
+    as no bound, so the row reads `running` instead of `quiet`.
+    """
+    word = "unknown"
+    if isinstance(row, dict):
+        state = row.get("state")
+        if state == "finished":
+            word = "failed" if row.get("derived") in ("failed", "timed-out") else "ended"
+        elif state == "stale":
+            word = "lost"
+        elif state == "live" and isinstance(row.get("command"), str) and row.get("command") != "":
+            word = "running"
+        elif (
+            _finite_number(row.get("idle_s"))
+            and _finite_number(quiet_after_s)
+            and row.get("idle_s") >= quiet_after_s
+        ):
+            word = "quiet"
+        else:
+            word = "running"
+    return word if word in STATUSES else "unknown"
 
 
 def sort_key(row):
