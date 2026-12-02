@@ -604,7 +604,7 @@ class SnapshotContract(unittest.TestCase):
             resources_view={},
             tickets_view=rows,
         )
-        self.assertEqual(doc["schema_version"], 10)
+        self.assertEqual(doc["schema_version"], 11)
         self.assertEqual(doc["tickets"], rows)
 
     def test_missing_tickets_view_errors_the_section(self):
@@ -750,7 +750,7 @@ class GatherWiring(unittest.TestCase):
         )
         drive_view = {"waits": [{"ticket": f"{REPO}#1", "code": "cap", "reason": "cap reached"}]}
         with mock.patch(
-            "korapy.syncli._git", side_effect=AssertionError("gather must not shell git")
+            "korapy.syncli.git", side_effect=AssertionError("gather must not shell git")
         ):
             found = tickets.gather(now=T0, drive_view=drive_view)
         self.assertNotIn("now", found)

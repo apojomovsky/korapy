@@ -17,7 +17,7 @@ import unittest
 from dataclasses import replace
 from unittest import mock
 
-from korapy import board, drive, registry, reviewrecord
+from korapy import board, drive, drivestate, registry, reviewrecord
 from korapy import tracker as iface
 from korapy import projects as projects_mod
 from korapy.tracker import NEEDS_DECISION
@@ -2487,7 +2487,7 @@ class StuckDayCapTest(unittest.TestCase):
         store = stored(self.db, [("app", 7, "open")])
         self.addCleanup(store.close)
         claimed(store, "app", 7)
-        drive.write_day_count(self.day, drive._day_string(NOW), 0)
+        drive.write_day_count(self.day, drivestate._day_string(NOW), 0)
         stop, launcher = FakeStop(), FakeLauncher()
         out, err = io.StringIO(), io.StringIO()
         code = stuck_pass(
@@ -2512,7 +2512,7 @@ class StuckDayCapTest(unittest.TestCase):
         store = stored(self.db, [("app", 7, "open")])
         self.addCleanup(store.close)
         claimed(store, "app", 7)
-        drive.write_day_count(self.day, drive._day_string(NOW), 1)
+        drive.write_day_count(self.day, drivestate._day_string(NOW), 1)
         stop, launcher = FakeStop(), FakeLauncher()
         out, err = io.StringIO(), io.StringIO()
         code = stuck_pass(
@@ -2539,7 +2539,7 @@ class StuckDayCapTest(unittest.TestCase):
         store = stored(self.db, [("app", 7, "open"), ("app", 9, "open")])
         self.addCleanup(store.close)
         claimed(store, "app", 9, agent="drive-host-1-16000-acme--app-9")
-        drive.write_day_count(self.day, drive._day_string(NOW), 0)
+        drive.write_day_count(self.day, drivestate._day_string(NOW), 0)
         fake = FakeTracker([reading(repo="app", number=7, updated_at=19000.0)])
         stop, launcher, restarter = FakeStop(), FakeLauncher(), FakeLauncher()
         out, err = io.StringIO(), io.StringIO()
@@ -2572,7 +2572,7 @@ class StuckDayCapTest(unittest.TestCase):
         self.addCleanup(store.close)
         claimed(store, "app", 7)
         drive.save_restarts(self.budget, {"app#7": [NOW - 100.0, NOW - 200.0, NOW - 300.0]})
-        drive.write_day_count(self.day, drive._day_string(NOW), 1)
+        drive.write_day_count(self.day, drivestate._day_string(NOW), 1)
         fake = FakeTracker([reading(repo="app", number=7, updated_at=19000.0)])
         stop, restarter = FakeStop(), FakeLauncher()
         out, err = io.StringIO(), io.StringIO()
@@ -2605,7 +2605,7 @@ class StuckDayCapTest(unittest.TestCase):
         self.addCleanup(store.close)
         claimed(store, "app", 7)
         claimed(store, "app", 8, agent="drive-host-1-16000-acme--app-8")
-        drive.write_day_count(self.day, drive._day_string(NOW), 0)
+        drive.write_day_count(self.day, drivestate._day_string(NOW), 0)
         stop, restarter = FakeStop(), FakeLauncher()
         out, err = io.StringIO(), io.StringIO()
         code = stuck_pass(

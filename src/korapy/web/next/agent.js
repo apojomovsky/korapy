@@ -13,22 +13,6 @@
 import { AGENT_STATUSES } from "./words.js";
 import { PEEK_POLL_MS, loadPeek } from "../api.js";
 
-// Seconds of silence before a live agent reads quiet. The fallback
-// when a snapshot predates the header stamp below, kept equal to the
-// registry default by the suite. Every view reads the bound through
-// quietBound, so tuning registry.stale_s moves all views together.
-export const QUIET_AFTER_S = 600;
-
-// The quiet bound in force: the snapshot header's, else the fallback.
-export function quietBound(doc) {
-  const header = doc && typeof doc === "object" ? doc.fleet_header : null;
-  const bound = header && typeof header === "object" ? header.stale_s : null;
-  if (typeof bound === "number" && Number.isFinite(bound) && bound > 0) {
-    return bound;
-  }
-  return QUIET_AFTER_S;
-}
-
 // The miss wordings, stated in words per the spec: an unknown id names
 // the miss, and a not-available peek states the miss, never a blank.
 export const UNKNOWN_AGENT_TEXT = "this agent is no longer listed";
@@ -47,41 +31,21 @@ export function findAgent(doc, id) {
   return null;
 }
 
-// One agent's status word from the registry state, the outcome guess,
-// the silence since its last output and the command it runs. The
-// single classifier for every view: the Home running list, the
-// shell's tickets cards and this pane all import it, so stale reads
-// lost everywhere (the section-2 table) and a new state can never
-// split the views. A live row carrying the snapshot's command reads
-// running past the quiet bound: the agent is silent because the
-// command holds it, not because it went quiet. The shown words read
-// through AGENT_STATUSES, the one table of words.
-export function agentStatus(row, quietAfterS = QUIET_AFTER_S) {
+// One agent's status word, decided on the server: the snapshot row
+// carries it as `status`, and every view renders it through this one
+// reader, so a new word can never split the views. A row from a
+// server older than the status word reads unknown instead of a
+// guessed word, so the pane says so instead of misreading it. The
+// shown words read through AGENT_STATUSES, the one table of words.
+export function rowStatus(row) {
   let word = "unknown";
-  if (row !== null && typeof row === "object") {
-    if (row.state === "finished") {
-      if (row.derived === "failed" || row.derived === "timed-out") {
-        word = "failed";
-      } else {
-        word = "ended";
-      }
-    } else if (row.state === "stale") {
-      word = "lost";
-    } else if (
-      row.state === "live" &&
-      typeof row.command === "string" &&
-      row.command !== ""
-    ) {
-      word = "running";
-    } else if (
-      typeof row.idle_s === "number" &&
-      Number.isFinite(row.idle_s) &&
-      row.idle_s >= quietAfterS
-    ) {
-      word = "quiet";
-    } else {
-      word = "running";
-    }
+  if (
+    row !== null &&
+    typeof row === "object" &&
+    typeof row.status === "string" &&
+    row.status !== ""
+  ) {
+    word = row.status;
   }
   return Object.hasOwn(AGENT_STATUSES, word) ? word : "unknown";
 }
@@ -268,7 +232,7 @@ function outSeconds(agent, nowS) {
 export function buildAgentPane(holder, ctx) {
   const agent = ctx.agent;
   const ref = ticketRef(agent);
-  const status = agentStatus(agent, quietBound(ctx.doc));
+  const status = rowStatus(agent);
 
   const heading = textEl("h1", "Agent " + (ref === null ? String(agent.id) : ref));
   heading.className = "visually-hidden";
@@ -452,7 +416,7 @@ export function buildAgentPane(holder, ctx) {
 export function updateAgentPane(refs, ctx) {
   const agent = ctx.agent;
   const stage = stageFor(ctx.doc, agent);
-  const status = agentStatus(agent, quietBound(ctx.doc));
+  const status = rowStatus(agent);
   const ref = ticketRef(agent);
   refs.refEl.textContent = ref === null ? String(agent.id) : ref;
   refs.roleEl.textContent = roleName(agent);
