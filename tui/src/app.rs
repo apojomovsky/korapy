@@ -307,7 +307,10 @@ fn update_key(app: &mut App, key: &str) -> Vec<Effect> {
 /// each pane group dispatches to its slot's stub handler so T2, T3
 /// and later tickets never edit the same match arm.
 fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
-    let count = app.keys.count.take();
+    // The pending count is only spent by the arms that honor it
+    // (the step motions): a count before any other action stays
+    // parked for the next step motion instead of evaporating.
+    let count = app.keys.count;
     match action {
         Some(Action::BackOrQuit) => {
             if app.screen == Screen::Home {
@@ -341,9 +344,13 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
         // quiet.
         Some(Action::Help) | Some(Action::CommandLine) | None => Vec::new(),
         Some(home_action) => {
-            // A count turns a step motion into a counted one.
+            // A count turns a step motion into a counted one, and
+            // only that arm spends it.
             let home_action = match (count, home_action) {
-                (Some(_), Action::MoveUp) | (Some(_), Action::MoveDown) => Action::MoveCount,
+                (Some(_), Action::MoveUp) | (Some(_), Action::MoveDown) => {
+                    app.keys.count.take();
+                    Action::MoveCount
+                }
                 _ => home_action,
             };
             home::on_action(&mut app.home, home_action)
@@ -416,7 +423,10 @@ impl App {
     /// Like the `Event::Fetched` arm, a fresh snapshot carrying a
     /// schema different from the last one seen emits a version
     /// re-check, and a snapshot at the warned-about schema keeps the
-    /// startup warning instead of flipping back to ok.
+    /// startup warning instead of flipping back to ok. Before any
+    /// version answer arrived the first snapshot compares against
+    /// the built-for schema, so down-at-startup then up at a newer
+    /// schema still re-checks instead of absorbing the change.
     pub fn note_fetch(&mut self, answer: Result<SnapshotFetch, ClientError>) -> Vec<Effect> {
         if matches!(self.footer, Some(Footer::ApiMismatch { .. })) {
             return Vec::new();
@@ -425,7 +435,7 @@ impl App {
             Ok(SnapshotFetch::Fresh { snapshot, etag }) => {
                 let changed = match self.last_schema {
                     Some(seen) => seen != snapshot.schema_version,
-                    None => false,
+                    None => snapshot.schema_version != BUILT_SCHEMA_VERSION,
                 };
                 self.last_schema = Some(snapshot.schema_version);
                 self.snapshot = Some(*snapshot);
@@ -652,6 +662,20 @@ mod tests {
     }
 
     #[test]
+    fn a_count_before_a_non_step_action_stays_parked() {
+        // `5G` jumps to the last row but spends no count: only a
+        // step motion consumes the pending count, so a later `j`
+        // still moves by five instead of the `5` evaporating.
+        let mut app = app_with_snapshot();
+        assert_eq!(press(&mut app, "5"), Vec::new());
+        assert_eq!(press(&mut app, "G"), Vec::new());
+        assert_eq!(app.keys.count, Some(5), "a non-step action spends no count");
+        assert_eq!(press(&mut app, "j"), Vec::new());
+        assert_eq!(app.keys.count, None, "the next step motion spends it");
+        assert!(!app.quit);
+    }
+
+    #[test]
     fn two_key_sequences_resolve_through_the_table() {
         // `gg` parks the prefix, then resolves as one table row.
         let mut app = app_with_snapshot();
@@ -802,6 +826,54 @@ mod tests {
             })),
         );
         assert_eq!(quiet, Vec::new());
+    }
+
+    #[test]
+    fn a_first_snapshot_at_a_new_schema_emits_a_version_recheck() {
+        use crate::client::ClientError;
+        use crate::client::SnapshotFetch;
+        use crate::model::VersionDoc;
+        // Down at startup, back up at schema 11 against built-for 10:
+        // no version answer ever arrived, so the first fresh snapshot
+        // compares against the built-for schema and re-reads the
+        // version route instead of settling on a permanent ok.
+        let mut app = App::default();
+        app.note_fetch(Err(ClientError::Down("refused".to_string())));
+        assert_eq!(app.last_schema, None);
+        let recheck = app.note_fetch(Ok(SnapshotFetch::Fresh {
+            snapshot: Box::new(Snapshot {
+                schema_version: BUILT_SCHEMA_VERSION + 1,
+                ..Default::default()
+            }),
+            etag: None,
+        }));
+        assert_eq!(recheck, vec![Effect::FetchVersion]);
+        assert!(app.snapshot.is_some());
+        // The re-check lands the startup-style warning on the footer.
+        update(
+            &mut app,
+            Event::Version {
+                version: Some(VersionDoc {
+                    api: BUILT_API_VERSION,
+                    schema_version: BUILT_SCHEMA_VERSION + 1,
+                }),
+            },
+        );
+        assert!(
+            matches!(app.footer, Some(Footer::SchemaWarning { .. })),
+            "the newer schema warns instead of a permanent ok"
+        );
+        // A first snapshot at the built-for schema stays quiet.
+        let mut quiet_app = App::default();
+        let quiet = quiet_app.note_fetch(Ok(SnapshotFetch::Fresh {
+            snapshot: Box::new(Snapshot {
+                schema_version: BUILT_SCHEMA_VERSION,
+                ..Default::default()
+            }),
+            etag: None,
+        }));
+        assert_eq!(quiet, Vec::new());
+        assert_eq!(quiet_app.footer, Some(Footer::Ok { age_s: 0 }));
     }
 
     #[test]

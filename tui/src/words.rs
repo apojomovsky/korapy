@@ -77,6 +77,8 @@ pub fn age_ago(age_s: u64) -> String {
 }
 /// The host fallback when the snapshot names none.
 pub const UNKNOWN_HOST: &str = "unknown host";
+/// The skeleton screen title, pinned by the T1 snapshots.
+pub const SKELETON_TITLE: &str = "korapy-tui skeleton";
 /// Pane titles (T2 owns the rows; the skeleton shows titles only).
 pub const NEEDS_YOU_TITLE: &str = "Needs you";
 pub const AGENTS_TITLE: &str = "Running now";
@@ -164,6 +166,7 @@ mod tests {
     #[test]
     fn banned_words_stay_off_the_word_table() {
         let table = [
+            SKELETON_TITLE,
             NOTHING_NEEDS_YOU,
             LOOP_PAUSED,
             DATA_AS_OF,
@@ -184,6 +187,7 @@ mod tests {
     #[test]
     fn composed_lines_carry_no_banned_word() {
         let lines = [
+            SKELETON_TITLE.to_string(),
             down_line(NEVER),
             down_line("3 s ago"),
             down_line(&age_ago(40)),

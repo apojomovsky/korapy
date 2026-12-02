@@ -126,7 +126,7 @@ pub fn render_skeleton(
             .direction(Direction::Vertical)
             .constraints([Constraint::Min(1), Constraint::Length(1)])
             .split(area);
-        frame.render_widget(Paragraph::new("korapy-tui skeleton"), areas[0]);
+        frame.render_widget(Paragraph::new(words::SKELETON_TITLE), areas[0]);
         frame.render_widget(Paragraph::new(line.as_str()), areas[1]);
     })?;
     Ok(())
