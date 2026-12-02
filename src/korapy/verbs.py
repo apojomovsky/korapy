@@ -354,6 +354,16 @@ VERBS: tuple[Verb, ...] = (
         "exit_codes": [0, 3, 4],
     },
     {
+        "name": "drive note-failure",
+        "summary": "record one failed pass (the failure hook's verb, not a pass)",
+        "args": [],
+        "flags": ["--plan"],
+        "access": "write",
+        "supports_json": False,
+        "json_schema": None,
+        "exit_codes": [0, 1, 4],
+    },
+    {
         "name": "freeze start",
         "summary": "hold the loop now, wait until no agent is live",
         "args": [],
