@@ -24,7 +24,6 @@ ones.
 import argparse
 import json
 import sys
-from collections.abc import Sequence
 from typing import TypedDict
 
 #: The version of the `verbs --json` document itself.
@@ -1065,15 +1064,3 @@ def add_parser(sub) -> None:
     p = sub.add_parser("verbs", help="list every public verb from the manifest")
     p.add_argument("--json", action="store_true", help="print the stable document")
     p.set_defaults(func=_verb)
-
-
-def run_verb(argv: Sequence[str]) -> int:
-    """Parse and run one verb. Returns the exit code."""
-    parser = argparse.ArgumentParser(prog="korapy")
-    sub = parser.add_subparsers(dest="command", required=True)
-    add_parser(sub)
-    try:
-        args = parser.parse_args(list(argv))
-    except SystemExit as err:
-        return 0 if err.code == 0 else 4
-    return args.func(args)
