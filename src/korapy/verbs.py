@@ -24,7 +24,7 @@ writing invocation. A generated adapter may auto-run ``read``
 verbs only.
 
 ``json_schema`` is the version stamped in the document where the
-verb stamps one (snapshot 9, the rest 1); everywhere else it is 1,
+verb stamps one (snapshot 10, the rest 1); everywhere else it is 1,
 meaning the shape this tree prints. A shape change bumps the
 entry's version in the same PR.
 
@@ -394,7 +394,7 @@ VERBS: tuple[Verb, ...] = (
     {
         "name": "disk",
         "summary": (
-            "disk pressure and the reclaim plan; --apply removes safe pr-body and session rows"
+            "disk pressure and the reclaim plan; --apply removes safe pr-body, session and hygiene rows"
         ),
         "args": [],
         "flags": ["--apply", "--json"],
@@ -440,6 +440,18 @@ VERBS: tuple[Verb, ...] = (
         "no_json_reason": None,
         "replays_inner": False,
         "exit_codes": [0, 1, 4],
+    },
+    {
+        "name": "drive reclaim",
+        "summary": "run the loop's bounded hygiene sweep now (same bound and stamp as the pass)",
+        "args": [],
+        "flags": ["--plan", "--json", "--max-paths"],
+        "access": "write",
+        "supports_json": True,
+        "json_schema": 1,
+        "no_json_reason": None,
+        "replays_inner": False,
+        "exit_codes": [0, 1, 3, 4],
     },
     {
         "name": "freeze start",
@@ -967,7 +979,7 @@ VERBS: tuple[Verb, ...] = (
         "flags": ["--json"],
         "access": "read",
         "supports_json": True,
-        "json_schema": 9,
+        "json_schema": 10,
         "no_json_reason": None,
         "replays_inner": False,
         "exit_codes": [0, 3, 4],

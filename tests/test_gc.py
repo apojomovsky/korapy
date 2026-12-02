@@ -736,6 +736,85 @@ class GcTest(unittest.TestCase):
         cmds = {b["name"]: b["delete_command"] for b in body["branches"]}
         self.assertEqual(cmds[name], f"git branch -d {quoted}")
 
+    # -- hygiene-managed roots -------------------------------------------------
+
+    def test_dangling_path_under_a_managed_root_is_kept(self):
+        path = self._dangling()
+        plan = gc.plan(
+            self.repo.path,
+            base=BASE,
+            pr_index={},
+            root=".worktrees/",
+            managed=(os.path.realpath(path),),
+        )
+        rows = {d.path: d for d in plan.dangling}
+        self.assertIn(path, rows)
+        self.assertFalse(rows[path].planned)
+        self.assertIn("hygiene-managed", rows[path].reason)
+
+    def test_managed_parent_keeps_every_dangling_path_below_it(self):
+        self._dangling()
+        plan = gc.plan(
+            self.repo.path,
+            base=BASE,
+            pr_index={},
+            root=".worktrees/",
+            managed=(os.path.realpath(self.repo.worktrees_root()),),
+        )
+        self.assertTrue(plan.dangling)
+        for row in plan.dangling:
+            self.assertFalse(row.planned)
+
+    def test_registered_worktree_under_a_managed_root_is_kept(self):
+        self._land("wt-managed")
+        path = self._add_worktree("m-wt", "on-managed")
+        plan = gc.plan(
+            self.repo.path,
+            base=BASE,
+            pr_index={"on-managed": "merged"},
+            root=".worktrees/",
+            managed=(os.path.realpath(path),),
+        )
+        rows = {os.path.basename(r.path): r for r in plan.registered}
+        self.assertFalse(rows["m-wt"].planned)
+        self.assertIn("hygiene-managed", rows["m-wt"].reason)
+
+    def test_apply_keeps_its_hands_off_a_managed_path(self):
+        path = self._dangling()
+        removed = []
+        _, result = gc.apply(
+            self.repo.path,
+            base=BASE,
+            pr_index={},
+            root=".worktrees/",
+            remove=removed.append,
+            managed=(os.path.realpath(path),),
+        )
+        self.assertEqual(removed, [])
+        self.assertEqual(result.removed, [])
+        self.assertTrue(os.path.isdir(path))
+
+    def test_bad_hygiene_rule_refuses_through_the_verb(self):
+        from korapy import settings
+
+        with mock.patch.object(
+            gccli.hygiene, "rules", side_effect=settings.SettingsError("bad hygiene")
+        ):
+            code, _out = self._run_gc(self._args())
+        self.assertEqual(code, 4)
+
+    def test_managed_paths_are_kept_through_the_verb(self):
+        path = self._dangling()
+        with mock.patch.object(gccli.hygiene, "rules", return_value={}):
+            with mock.patch.object(
+                gccli.hygiene,
+                "declared_roots",
+                return_value={"x": os.path.realpath(path)},
+            ):
+                code, out = self._run_gc(self._args())
+        self.assertEqual(code, 1)
+        self.assertIn("hygiene-managed", out)
+
 
 class ProductionForgeCallerTest(unittest.TestCase):
     """The gc forge tags its calls `gc`.
