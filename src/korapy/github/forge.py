@@ -439,7 +439,7 @@ def _parse_changed_file(item, number):
 class GithubForge:
     """``korapy.forge.Forge`` over ``gh api`` REST calls."""
 
-    def __init__(self, run, pacer=None, graphql_run=None, branch_cache=None):
+    def __init__(self, run, pacer=None, graphql_run=None, caller="drive", branch_cache=None):
         """``run(args)`` returns stdout and raises when ``gh`` fails.
 
         ``pacer`` meters the one GraphQL read (the review threads);
@@ -450,11 +450,14 @@ class GithubForge:
         dict the default-branch read stores into (None owns a fresh
         one): a repeated read for one repository costs no second
         repo-object call.
+        ``caller`` names the call-log tag the review-threads read
+        logs, so ``gh-calls`` attributes the verb that spent it.
         """
         self._run = run
         self._pacer = pacer
         self._graphql_run = gh.run if graphql_run is None else graphql_run
         self._branch_cache = {} if branch_cache is None else branch_cache
+        self._caller = caller
 
     def current_user(self) -> str:
         try:
@@ -593,6 +596,7 @@ class GithubForge:
                 _THREADS_QUERY,
                 run=self._graphql_run,
                 pacer=self._pacer,
+                caller=self._caller,
                 owner=owner,
                 name=name,
                 number=number,

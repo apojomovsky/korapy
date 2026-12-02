@@ -1428,6 +1428,36 @@ class CmdDriveHubBuildTest(unittest.TestCase):
         self.assertIn("repos/acme/app/issues/12", run.call_args_list[0].args[0])
         board_tracker.item.assert_not_called()
 
+    def test_linked_pull_label_reads_log_the_drive_caller(self):
+        board_tracker = mock.Mock()
+        entry = trackers.RepoTracker("app", "acme/app", [], "board", board_tracker)
+        payloads = {
+            "repos/acme/app/issues/12": item_payload(
+                12, labels=[{"name": "hold"}], pull_request={}
+            ),
+            "repos/acme/app/pulls/12": pull_payload(12),
+        }
+        calls = []
+
+        def fake_run(args, **kwargs):
+            calls.append((list(args), dict(kwargs)))
+            return json.dumps(payloads[args[1]])
+
+        def run_pass(**kwargs):
+            self.assertEqual(kwargs["read_labels"]("pr", "acme/app", 12), ["hold"])
+            return 0
+
+        with (
+            mock.patch.object(trackers, "production_trackers", return_value=({"app": entry}, None)),
+            mock.patch.object(drivehub, "in_pass_gh_run", side_effect=fake_run),
+            mock.patch.object(drive, "run_pass", side_effect=run_pass),
+        ):
+            code, _logged, errors = self.run_non_plan()
+        self.assertEqual(code, 0, errors)
+        self.assertTrue(calls, "the pull-label read must reach in_pass_gh_run")
+        for _args, kwargs in calls:
+            self.assertEqual(kwargs.get("caller"), "drive")
+
     def test_linked_pull_label_reads_spend_the_rest_budget(self):
         board_tracker = mock.Mock()
         entry = trackers.RepoTracker("app", "acme/app", [], "board", board_tracker)
@@ -1756,6 +1786,45 @@ class InPassForgePriorityTest(unittest.TestCase):
         )
         self.assertEqual(out, "{}")
         self.assertEqual(priorities, [gh.AGENT_PRIORITY])
+
+    def test_in_pass_run_tags_drive_merge(self):
+        from unittest import mock
+
+        from korapy.github import gh
+
+        seen = {}
+        with mock.patch.object(
+            drivehub,
+            "paced_run_with_reset_wait",
+            side_effect=lambda args, **kwargs: seen.update(kwargs) or "{}",
+        ):
+            out = drivehub.in_pass_gh_run(
+                ["api", "repos/acme/app/merges"],
+                run=lambda args, **kwargs: "{}",
+                pacer=mock.Mock(),
+            )
+        self.assertEqual(out, "{}")
+        self.assertEqual(seen.get("caller"), "drive-merge")
+        self.assertEqual(seen.get("priority"), gh.AGENT_PRIORITY)
+        self.assertEqual(seen.get("budget_s"), drivehub.DRIVE_MERGE_BUDGET_S)
+
+    def test_in_pass_run_threads_a_caller_override(self):
+        from unittest import mock
+
+        seen = {}
+        with mock.patch.object(
+            drivehub,
+            "paced_run_with_reset_wait",
+            side_effect=lambda args, **kwargs: seen.update(kwargs) or "{}",
+        ):
+            out = drivehub.in_pass_gh_run(
+                ["api", "repos/acme/app/issues/12"],
+                caller="drive",
+                run=lambda args, **kwargs: "{}",
+                pacer=mock.Mock(),
+            )
+        self.assertEqual(out, "{}")
+        self.assertEqual(seen.get("caller"), "drive")
 
 
 class InPassForgeBranchCacheTest(unittest.TestCase):
