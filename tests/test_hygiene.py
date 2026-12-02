@@ -1944,14 +1944,25 @@ def container_row(image, name):
 
 
 def plan_images(raw, by_prefix, containers, *, now=NOW, live_tags=frozenset()):
-    """`hygiene.plan` over `raw` tables with fake image and container listings."""
+    """`hygiene.plan` over `raw` tables with fake image and container listings.
+
+    A `by_prefix` value of None (or a `by_prefix` of None) reads as an
+    unreadable image listing, mirroring the containers-None case.
+    """
     rules = hygiene.check_table(raw, "korapy.toml")
+
+    def list_images(prefix):
+        if by_prefix is None:
+            return None
+        rows = by_prefix.get(prefix, [])
+        return None if rows is None else list(rows)
+
     return hygiene.plan(
         rules,
         {},
         now=now,
         scan=lambda root: [],
-        list_images=lambda prefix: list(by_prefix.get(prefix, [])),
+        list_images=list_images,
         list_containers=lambda: None if containers is None else list(containers),
         live_tags=live_tags,
     )
@@ -2074,6 +2085,12 @@ class ImagePlanCase(unittest.TestCase):
         self.assertFalse(found.safe)
         self.assertIn("container listing unreadable", found.proof)
         self.assertTrue(any("container listing unreadable" in note for note in notes))
+
+    def test_unreadable_images_plan_nothing_with_a_note(self):
+        candidates, notes = plan_images({"acme-dev": image_rule()}, {"acme-dev": None}, [])
+        self.assertEqual(candidates, ())
+        self.assertEqual(len(notes), 1)
+        self.assertIn("image listing unreadable", notes[0])
 
     def test_live_tag_is_always_kept_naming_the_tag(self):
         rows = [

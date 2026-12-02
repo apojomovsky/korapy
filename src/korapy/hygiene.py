@@ -1304,9 +1304,10 @@ def _plan_image(rule, *, now, list_images, list_containers, live_tags, notes):
 
     One row per image ID listing all its tags, so tags sharing one ID
     never plan twice. A row whose repository is not the rule prefix is
-    dropped with a note. A `None` container listing (Docker or the
-    daemon is unreachable) keeps every row with its reason, once
-    noted, and so does a `None` live-tag set (the tag script was
+    dropped with a note. A `None` image listing (Docker or the daemon
+    is unreachable) plans no candidates, once noted. A `None`
+    container listing keeps every row with its reason, once noted,
+    and so does a `None` live-tag set (the tag script was
     unreadable). Missing seams refuse naming the rule: a declared
     image rule with no wiring fails loudly, never silently doing
     nothing.
@@ -1314,6 +1315,9 @@ def _plan_image(rule, *, now, list_images, list_containers, live_tags, notes):
     if list_images is None or list_containers is None:
         raise settings.SettingsError(f"[hygiene.{rule.name}] needs the image listing seams")
     rows = list_images(rule.prefix)
+    if rows is None:
+        notes.append(f"rule {rule.name}: image listing unreadable: no image candidates are planned")
+        return []
     containers = list_containers()
     if containers is None:
         notes.append(f"rule {rule.name}: container listing unreadable: image candidates are kept")
