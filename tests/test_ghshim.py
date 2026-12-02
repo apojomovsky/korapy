@@ -1750,6 +1750,20 @@ class AllowListTest(unittest.TestCase):
             self.assertNotIn("korapy merge", message)
             self.assertIn("operator", message)
 
+    def test_unreadable_flags_before_api_are_refused(self):
+        # A flag the shim skips alone (`--version` drops without its
+        # neighbour) leaves `api` past a word the analysis cannot read,
+        # so the shape refuses instead of guessing. (872)
+        for argv in (
+            ["--version", "api", "repos/o/r"],
+            ["--help", "api", "repos/o/r"],
+        ):
+            with self.subTest(argv=argv):
+                for role in self.ROLES:
+                    message = ghshim.refusal_for(argv, role)
+                    self.assertIsNotNone(message, f"{argv} allowed for {role}")
+                    self.assertIn("cannot read", message)
+
 
 class CommandWordsTest(unittest.TestCase):
     """Flag words never hide the dispatched command.

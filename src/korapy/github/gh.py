@@ -177,39 +177,29 @@ def clear_stop():
         _active_procs.clear()
 
 
-def run(args: list[str], timeout: float | None = GH_TIMEOUT_S, paced: bool = False) -> str:
-    """Run `gh` with `args`. Raises GhError on a non-zero exit or a stall.
+def _real_gh() -> str:
+    """Absolute path of the real `gh` past every korapy wrapper, or raise `unavailable`.
 
-    `paced` runs the real `gh` directly, never the agent-unit shim: only
-    `graphql` and `paced_run` set it, since they already charged the
-    shared bucket (and cool down on errors) upstream. The runner resolves
-    the real binary past every korapy wrapper, so no exported variable
-    can exempt a call from the shim's role allow list (872); when no
-    real binary resolves it raises `unavailable` instead of falling back
-    to `gh` on PATH, which could be the shim itself. Every other caller
-    leaves it unset and runs `gh` on PATH as usual.
+    Falling back to `gh` on PATH could re-enter the shim itself, so a
+    miss surfaces instead of running. (872)
     """
-    # Session leader: stop signals reach the whole group, and an
-    # interactive Ctrl-C no longer lands on `gh` directly (it exits on
-    # the closing pipe instead).
-    # A paced call asks for the rate-limit headers (`gh api -i`): this
-    # subprocess seam is the one place they are captured, split off
-    # the body, and noted on the shared bucket, so every paced caller
-    # (REST and GraphQL alike) learns what the provider reported.
-    child_args = _include_args(args) if paced else list(args)
-    binary = "gh"
-    if paced:
-        # Function-local import: ghshim imports this module, and the
-        # `_log_call` precedent keeps the edge out of module scope.
-        from korapy.github import ghshim
+    # Function-local import: ghshim imports this module, and the
+    # `_log_call` precedent keeps the edge out of module scope.
+    from korapy.github import ghshim
 
-        try:
-            resolved = ghshim.real_gh_path()
-        except Exception:
-            resolved = None
-        if resolved is None:
-            raise GhError("unavailable", "no real gh on PATH (only korapy wrappers resolve)")
-        binary = resolved
+    try:
+        resolved = ghshim.real_gh_path()
+    except Exception:
+        resolved = None
+    if resolved is None:
+        raise GhError("unavailable", "no real gh on PATH (only korapy wrappers resolve)")
+    return resolved
+
+
+def _exec(
+    binary: str, child_args: list[str], timeout: float | None
+) -> "tuple[str, str, int | None]":
+    """Run `binary` with `child_args`, stop-aware; return `(stdout, stderr, returncode)`."""
     proc = subprocess.Popen(
         [binary, *child_args],
         stdout=subprocess.PIPE,
@@ -229,13 +219,56 @@ def run(args: list[str], timeout: float | None = GH_TIMEOUT_S, paced: bool = Fal
     finally:
         with _active_lock:
             _active_procs.discard(proc)
+    return stdout, stderr, proc.returncode
+
+
+def run_past_shim(args: list[str], timeout: float | None = GH_TIMEOUT_S) -> str:
+    """Run `args` against the real `gh` past every korapy wrapper.
+
+    For korapy's own calls that must survive an agent session on PATH:
+    `auth token` is refused for every shim role, so `run` by name would
+    fail wherever the shim sits on PATH with a session, while the paced
+    runner's `-i` headers would corrupt a non-`api` answer. Raises
+    `unavailable` when no real binary resolves, the same as the paced
+    runner, instead of falling back to `gh` on PATH. (872)
+    """
+    stdout, stderr, returncode = _exec(_real_gh(), list(args), timeout)
+    if returncode != 0:
+        err = (stderr or "").strip()
+        raise GhError(classify_error(err), err or f"gh exited {returncode}", output=stdout or "")
+    return stdout
+
+
+def run(args: list[str], timeout: float | None = GH_TIMEOUT_S, paced: bool = False) -> str:
+    """Run `gh` with `args`. Raises GhError on a non-zero exit or a stall.
+
+    `paced` runs the real `gh` directly, never the agent-unit shim: only
+    `graphql` and `paced_run` set it, since they already charged the
+    shared bucket (and cool down on errors) upstream. The runner resolves
+    the real binary past every korapy wrapper, so no exported variable
+    can exempt a call from the shim's role allow list (872); when no
+    real binary resolves it raises `unavailable` instead of falling back
+    to `gh` on PATH, which could be the shim itself. Korapy's own
+    non-`api` calls that must survive the shim (the token fetch) use
+    `run_past_shim` instead, which resolves the same way without the
+    `-i` headers. Every other caller leaves `paced` unset and runs `gh`
+    on PATH as usual.
+    """
+    # Session leader: stop signals reach the whole group, and an
+    # interactive Ctrl-C no longer lands on `gh` directly (it exits on
+    # the closing pipe instead).
+    # A paced call asks for the rate-limit headers (`gh api -i`): this
+    # subprocess seam is the one place they are captured, split off
+    # the body, and noted on the shared bucket, so every paced caller
+    # (REST and GraphQL alike) learns what the provider reported.
+    child_args = _include_args(args) if paced else list(args)
+    binary = _real_gh() if paced else "gh"
+    stdout, stderr, returncode = _exec(binary, child_args, timeout)
     if paced:
         stdout = _note_run_headers(child_args, stdout or "")
-    if proc.returncode != 0:
+    if returncode != 0:
         err = (stderr or "").strip()
-        raise GhError(
-            classify_error(err), err or f"gh exited {proc.returncode}", output=stdout or ""
-        )
+        raise GhError(classify_error(err), err or f"gh exited {returncode}", output=stdout or "")
     return stdout
 
 

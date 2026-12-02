@@ -130,6 +130,52 @@ class RunTest(unittest.TestCase):
         self.assertEqual(caught.exception.kind, "unavailable")
 
 
+class RunPastShimTest(unittest.TestCase):
+    def test_auth_token_runs_the_resolved_real_gh(self):
+        # `auth token` is refused for every shim role, so korapy's own
+        # token fetch must run past the shim; the paced runner's `-i`
+        # headers would corrupt this non-`api` answer. (872)
+        with (
+            mock.patch("subprocess.Popen", return_value=_popen(stdout="tok\n")) as spawn,
+            mock.patch("korapy.github.ghshim.real_gh_path", return_value="/real/gh"),
+            mock.patch.object(
+                gh, "run", side_effect=AssertionError("token fetch resolves nothing by name")
+            ),
+        ):
+            self.assertEqual(gh.run_past_shim(["auth", "token"]), "tok\n")
+        self.assertEqual(spawn.call_args[0][0], ["/real/gh", "auth", "token"])
+        self.assertIsNone(spawn.call_args[1].get("env"))
+
+    def test_without_a_real_gh_is_unavailable(self):
+        with (
+            mock.patch("subprocess.Popen", return_value=_popen(stdout="x")) as spawn,
+            mock.patch("korapy.github.ghshim.real_gh_path", return_value=None),
+        ):
+            with self.assertRaises(gh.GhError) as caught:
+                gh.run_past_shim(["auth", "token"])
+        self.assertEqual(caught.exception.kind, "unavailable")
+        spawn.assert_not_called()
+
+    def test_with_a_broken_lookup_is_unavailable(self):
+        with (
+            mock.patch("subprocess.Popen", return_value=_popen(stdout="x")) as spawn,
+            mock.patch("korapy.github.ghshim.real_gh_path", side_effect=OSError("broken PATH")),
+        ):
+            with self.assertRaises(gh.GhError) as caught:
+                gh.run_past_shim(["auth", "token"])
+        self.assertEqual(caught.exception.kind, "unavailable")
+        spawn.assert_not_called()
+
+    def test_failed_fetch_is_classified(self):
+        with (
+            mock.patch("subprocess.Popen", return_value=_popen(1, stderr="boom")),
+            mock.patch("korapy.github.ghshim.real_gh_path", return_value="/real/gh"),
+        ):
+            with self.assertRaises(gh.GhError) as caught:
+                gh.run_past_shim(["auth", "token"])
+        self.assertEqual(caught.exception.kind, "other")
+
+
 class RateLimitKindTest(unittest.TestCase):
     def test_rest_primary_is_rest(self):
         self.assertEqual(
