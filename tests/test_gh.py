@@ -924,6 +924,30 @@ class HeaderCaptureTest(unittest.TestCase):
                 {"x-ratelimit-remaining": "1", "x-ratelimit-reset": "2"}, "core"
             )
 
+    def test_note_transport_headers_threads_a_pacer(self):
+        pacer = self.RecordingPacer()
+        gh.note_transport_headers(
+            {
+                "X-RateLimit-Remaining": "2500",
+                "X-RateLimit-Reset": "2000",
+                "X-RateLimit-Resource": "graphql",
+            },
+            "graphql",
+            pacer=pacer,
+        )
+        self.assertEqual(pacer.notes, [("graphql", 2500, 2000.0)])
+
+    def test_note_transport_headers_never_breaks_a_threaded_pacer(self):
+        class Exploding:
+            def note_reported(self, resource, remaining, reset_epoch):
+                raise RuntimeError("no bucket")
+
+        gh.note_transport_headers(
+            {"x-ratelimit-remaining": "1", "x-ratelimit-reset": "2"},
+            "core",
+            pacer=Exploding(),
+        )
+
 
 class DefaultBudgetTest(unittest.TestCase):
     def test_the_retry_bound_resolves_once_per_process(self):

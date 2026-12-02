@@ -662,21 +662,23 @@ def _note_rate_limit_headers(pacer, text: str, default_resource: str) -> str:
     return body
 
 
-def note_transport_headers(headers: dict, default_resource: str) -> None:
-    """Fold one transport answer's reported limits into the shared bucket.
+def note_transport_headers(headers: dict, default_resource: str, pacer=None) -> None:
+    """Fold one transport answer's reported limits into a bucket.
 
     `headers` is the stdlib transport's response header mapping (any
     case); `default_resource` is "core" for REST and "graphql" for the
-    GraphQL read. Only an answer carrying both reported headers moves
-    the pacer, downward only, the way the subprocess path does through
-    the `-i` text. Best-effort and never raising: a bucket that cannot
-    be written never breaks a call that already answered. The transport
-    calls this for its paced answers (success and failure alike); the
-    subprocess path notes through the `-i` text instead, so both
-    selections learn the same signal (docs/19, section 5).
+    GraphQL read. `pacer` is the bucket the caller meters (tests inject
+    a fake); None keeps the shared bucket. Only an answer carrying both
+    reported headers moves the pacer, downward only, the way the
+    subprocess path does through the `-i` text. Best-effort and never
+    raising: a bucket that cannot be written never breaks a call that
+    already answered. The transport calls this for its paced answers
+    (success and failure alike); the subprocess path notes through the
+    `-i` text instead, so both selections learn the same signal
+    (docs/19, section 5).
     """
     try:
-        _note_headers_on(_pacer(), headers or {}, default_resource)
+        _note_headers_on(pacer if pacer is not None else _pacer(), headers or {}, default_resource)
     except Exception:
         pass
 
