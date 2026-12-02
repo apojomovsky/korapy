@@ -99,6 +99,118 @@ class SyncRepoTest(StoreCase):
         self.assertEqual((after.title, after.confidence), (before.title, before.confidence))
         self.assertIsNone(self.store.item(REPO, 2, now=T0)[0])
 
+    def test_fork_lookup_failure_keeps_cursor_and_stores_nothing(self):
+        from tests.test_tracker import FakeRun, item_payload
+
+        from korapy.github import tracker as ghtracker
+
+        gh = FakeRun()
+        cursor = tracker.format_cursor(T0 - 100)
+        gh.add(
+            f"repos/{REPO}/issues?state=all&sort=updated&direction=asc&per_page=100&since={cursor}",
+            [
+                item_payload(
+                    9,
+                    pull_request={},
+                    updated_at=tracker.format_cursor(T0),
+                )
+            ],
+        )
+        gh.fail(f"repos/{REPO}/pulls/9")
+        result = sync.sync_repo(
+            self.store,
+            ghtracker.GithubTracker(gh),
+            REPO,
+            operators=["alice"],
+            now=T0,
+            cursor=cursor,
+        )
+        self.assertEqual(result.items_seen, 0)
+        self.assertEqual(result.cursor, cursor)
+        self.assertEqual(len(result.errors), 1)
+        self.assertIsNone(self.store.item(REPO, 9, now=T0)[0])
+
+    def test_deleted_fork_repo_syncs_as_external_and_advances_cursor(self):
+        from tests.test_tracker import FakeRun, item_payload
+
+        from korapy.github import tracker as ghtracker
+
+        gh = FakeRun()
+        cursor = tracker.format_cursor(T0 - 100)
+        gh.add(
+            f"repos/{REPO}/issues?state=all&sort=updated&direction=asc&per_page=100&since={cursor}",
+            [
+                item_payload(
+                    9,
+                    pull_request={},
+                    updated_at=tracker.format_cursor(T0),
+                )
+            ],
+        )
+        gh.add(f"repos/{REPO}/pulls/9", {"head": {"repo": None}})
+        result = sync.sync_repo(
+            self.store,
+            ghtracker.GithubTracker(gh),
+            REPO,
+            operators=["alice"],
+            now=T0,
+            cursor=cursor,
+        )
+        self.assertEqual(result.items_seen, 1)
+        self.assertEqual(result.errors, ())
+        self.assertEqual(result.cursor, tracker.format_cursor(T0))
+        self.assertIsNone(self.store.item(REPO, 9, now=T0)[0])
+        snapshot = {(row.repo, row.number): row for row in self.store.poll_snapshot()}
+        self.assertTrue(snapshot[(REPO, 9)].from_fork)
+        self.assertTrue(snapshot[(REPO, 9)].external)
+
+    def test_successful_pr_reading_heals_a_guessed_flag(self):
+        self.stored(9, kind="pr", from_fork=True, tracker_updated_at=T0 - 100)
+        rows = {(row.repo, row.number): row for row in self.store.poll_snapshot()}
+        self.assertTrue(rows[(REPO, 9)].external)
+        feed = FakeTracker(
+            [reading(repo=REPO, number=9, kind="pr", from_fork=False, updated_at=T0)]
+        )
+        result = sync.sync_repo(self.store, feed, REPO, operators=["alice"], now=T0, cursor=None)
+        self.assertEqual(result.items_seen, 1)
+        self.assertEqual(result.errors, ())
+        rows = {(row.repo, row.number): row for row in self.store.poll_snapshot()}
+        self.assertFalse(rows[(REPO, 9)].from_fork)
+        self.assertFalse(rows[(REPO, 9)].external)
+
+    def test_failed_lookup_keeps_a_correct_row_and_cursor(self):
+        from tests.test_tracker import FakeRun, item_payload
+
+        from korapy.github import tracker as ghtracker
+
+        self.stored(9, kind="pr", from_fork=False, tracker_updated_at=T0 - 100)
+        rows = {(row.repo, row.number): row for row in self.store.poll_snapshot()}
+        self.assertFalse(rows[(REPO, 9)].external)
+        gh = FakeRun()
+        cursor = tracker.format_cursor(T0 - 100)
+        gh.add(
+            f"repos/{REPO}/issues?state=all&sort=updated&direction=asc&per_page=100&since={cursor}",
+            [item_payload(10, pull_request={}, updated_at=tracker.format_cursor(T0))],
+        )
+        gh.fail(f"repos/{REPO}/pulls/10")
+        result = sync.sync_repo(
+            self.store,
+            ghtracker.GithubTracker(gh),
+            REPO,
+            operators=["alice"],
+            now=T0,
+            cursor=cursor,
+        )
+        self.assertEqual(result.items_seen, 0)
+        self.assertEqual(result.cursor, cursor)
+        self.assertEqual(len(result.errors), 1)
+        rows = {(row.repo, row.number): row for row in self.store.poll_snapshot()}
+        self.assertEqual(
+            (rows[(REPO, 9)].title, rows[(REPO, 9)].from_fork, rows[(REPO, 9)].external),
+            ("Title", False, False),
+        )
+        self.assertNotIn((REPO, 10), rows)
+
     def test_rejected_feed_is_refused_not_an_error(self):
         class RejectingTracker(FakeTracker):
             def changes(self, repo, cursor):
@@ -302,18 +414,21 @@ class PullRequestSyncTest(StoreCase):
 
 
 class SeedForksSyncTest(StoreCase):
-    """The sync primes a tracker's fork cache from the stored PR rows.
+    """The sync primes a tracker's fork cache from the stored non-fork rows.
 
-    A fork origin never changes, so a known pull request costs no
-    ``pulls/{n}`` read even on a cold tracker with an empty cache.
+    A stored non-fork flag always came from a successful read, so a
+    known same-repo pull request costs no ``pulls/{n}`` read even on
+    a cold tracker with an empty cache. A stored fork flag may be a
+    guess an old failed lookup stored, so the feed re-reads it live
+    when the item is delivered again.
     """
 
-    def test_sync_repo_seeds_known_forks_before_the_feed(self):
+    def test_sync_repo_seeds_known_non_forks_before_the_feed(self):
         from tests.test_tracker import FakeRun, item_payload
 
         from korapy.github import tracker as ghtracker
 
-        self.stored(9, kind="pr", from_fork=True, tracker_updated_at=T0 - 100)
+        self.stored(9, kind="pr", from_fork=False, tracker_updated_at=T0 - 100)
         gh = FakeRun()
         gh.add(
             f"repos/{REPO}/issues?state=all&sort=updated&direction=asc&per_page=100",
@@ -335,6 +450,78 @@ class SeedForksSyncTest(StoreCase):
         )
         self.assertEqual(result.errors, ())
         self.assertEqual([path for path in gh.paths() if path == f"repos/{REPO}/pulls/9"], [])
+        rows = {(row.repo, row.number): row for row in self.store.poll_snapshot()}
+        self.assertFalse(rows[(REPO, 9)].from_fork)
+
+    def test_sync_repo_rereads_a_stored_fork_flag_live(self):
+        from tests.test_tracker import FakeRun, item_payload, pull_payload
+
+        from korapy.github import tracker as ghtracker
+
+        self.stored(9, kind="pr", from_fork=True, tracker_updated_at=T0 - 100)
+        gh = FakeRun()
+        gh.add(
+            f"repos/{REPO}/issues?state=all&sort=updated&direction=asc&per_page=100",
+            [
+                item_payload(
+                    9,
+                    pull_request={},
+                    updated_at=tracker.format_cursor(T0),
+                )
+            ],
+        )
+        gh.add(f"repos/{REPO}/pulls/9", pull_payload(9, fork=True))
+        result = sync.sync_repo(
+            self.store,
+            ghtracker.GithubTracker(gh),
+            REPO,
+            operators=["alice"],
+            now=T0,
+            cursor=None,
+        )
+        self.assertEqual(result.errors, ())
+        self.assertEqual(
+            [path for path in gh.paths() if path == f"repos/{REPO}/pulls/9"],
+            [f"repos/{REPO}/pulls/9"],
+        )
+        rows = {(row.repo, row.number): row for row in self.store.poll_snapshot()}
+        self.assertTrue(rows[(REPO, 9)].from_fork)
+        self.assertTrue(rows[(REPO, 9)].external)
+
+    def test_poisoned_flag_heals_on_the_next_successful_lookup(self):
+        from tests.test_tracker import FakeRun, item_payload, pull_payload
+
+        from korapy.github import tracker as ghtracker
+
+        self.stored(9, kind="pr", from_fork=True, tracker_updated_at=T0 - 100)
+        rows = {(row.repo, row.number): row for row in self.store.poll_snapshot()}
+        self.assertTrue(rows[(REPO, 9)].external)
+        gh = FakeRun()
+        gh.add(
+            f"repos/{REPO}/issues?state=all&sort=updated&direction=asc&per_page=100",
+            [
+                item_payload(
+                    9,
+                    pull_request={},
+                    updated_at=tracker.format_cursor(T0),
+                )
+            ],
+        )
+        gh.add(f"repos/{REPO}/pulls/9", pull_payload(9, fork=False))
+        result = sync.sync_repo(
+            self.store,
+            ghtracker.GithubTracker(gh),
+            REPO,
+            operators=["alice"],
+            now=T0,
+            cursor=None,
+        )
+        self.assertEqual(result.errors, ())
+        self.assertEqual(result.items_seen, 1)
+        self.assertEqual(result.cursor, tracker.format_cursor(T0))
+        rows = {(row.repo, row.number): row for row in self.store.poll_snapshot()}
+        self.assertFalse(rows[(REPO, 9)].from_fork)
+        self.assertFalse(rows[(REPO, 9)].external)
 
 
 class ResyncTest(StoreCase):
