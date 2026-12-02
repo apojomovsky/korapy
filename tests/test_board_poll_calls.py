@@ -597,7 +597,7 @@ class SnapshotWiringTest(unittest.TestCase):
         self.assertEqual(result.errors, ())
         self.assertEqual(len(result.store_errors), 1)
 
-    def test_stale_pr_on_cold_reader_costs_no_pulls_read(self):
+    def test_stale_pr_on_cold_reader_rereads_the_fork_flag_live(self):
         other = "example/other"
         self.store.upsert_item(
             store.Item(
@@ -632,9 +632,12 @@ class SnapshotWiringTest(unittest.TestCase):
             ],
         )
         # The stale card's issue facts are re-read live (necessary),
-        # but no pulls route is scripted: any fork re-read fails the
-        # run instead of reaching the network.
+        # and so is its fork flag: a stored fork flag may be a guess
+        # an old failed lookup stored, so it is never primed into the
+        # fork cache. A fresh card still reuses the snapshot with no
+        # per-item read.
         rest_issue(run, 9, repo=other, pull_request={}, updated_at=NEW_T)
+        run.add_rest(f"repos/{other}/pulls/9", pull_payload(9, fork=True))
         reader = boardreader.BoardReader(config(), run, pacer=FakePacer())
         result = sync.sync_board_repo(
             self.store,
@@ -649,7 +652,9 @@ class SnapshotWiringTest(unittest.TestCase):
         self.assertEqual(result.items_seen, 1)
         rest = [args for args, _ in run.calls if args[1] != "graphql"]
         self.assertIn(f"repos/{other}/issues/9", [args[1] for args in rest])
-        self.assertEqual([args[1] for args in rest if "/pulls/" in args[1]], [])
+        self.assertEqual(
+            [args[1] for args in rest if "/pulls/" in args[1]], [f"repos/{other}/pulls/9"]
+        )
         snapshot = {(row.repo, row.number): row for row in self.store.poll_snapshot()}
         self.assertEqual(
             [(snapshot[(other, 9)].kind, snapshot[(other, 9)].from_fork)], [("pr", True)]
@@ -718,7 +723,7 @@ class PerItemPacingTest(unittest.TestCase):
         matches = [
             rec
             for rec in records
-            if rec.get("shape") == "api <arg>" and rec.get("caller") == "drive"
+            if rec.get("shape") == "api <arg>" and rec.get("caller") == "board"
         ]
         self.assertEqual(len(matches), 1)
         self.assertEqual(matches[0]["exit"], 0)

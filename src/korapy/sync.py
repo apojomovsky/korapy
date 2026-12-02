@@ -677,12 +677,17 @@ def _stored_rows(store: board.Store):
 
 
 def _seed_forks(store: board.Store, tracker, repo: str | None = None) -> None:
-    """Prime the tracker's fork cache from the stored pull-request rows.
+    """Prime the tracker's fork cache from the stored non-fork rows.
 
-    A fork origin never changes, so a known pull request costs no
-    ``pulls/{n}`` read even on a cold tracker. With ``repo`` only that
-    repository's rows seed the cache (the feed's own repo); with None
-    every repository's rows seed it (the board poll walks
+    Only a stored non-fork flag seeds the cache: a failed lookup
+    once stored a guessed fork flag, so a stored fork flag may
+    predate any verified read and is re-read live when the item is
+    delivered, with the successful read overriding the stored value
+    through the upsert. A stored non-fork flag always came from a
+    successful read, so a known same-repo pull request still costs
+    no ``pulls/{n}`` read even on a cold tracker. With ``repo`` only
+    that repository's rows seed the cache (the feed's own repo);
+    with None every repository's rows seed it (the board poll walks
     cross-repository cards, and the reader's fork cache is shared).
     A reader without the seam keeps today's behavior, and an
     unreadable store seeds nothing: the read then goes live and the
@@ -697,9 +702,11 @@ def _seed_forks(store: board.Store, tracker, repo: str | None = None) -> None:
         return
     seed(
         {
-            (row.repo, row.number): bool(row.from_fork)
+            (row.repo, row.number): False
             for row in rows
-            if (repo is None or row.repo == repo) and getattr(row, "kind", "issue") == "pr"
+            if (repo is None or row.repo == repo)
+            and getattr(row, "kind", "issue") == "pr"
+            and not row.from_fork
         }
     )
 

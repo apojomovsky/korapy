@@ -32,7 +32,10 @@ def cmd_takeoff(args, *, ls_remote=None, run_cmd=None, heavy_run=None, forge=Non
             scope_cgroup=heavy.show_cgroup,
         )
     if forge is None:
-        forge = trackers.production_forge()
+        # Takeoff reads through its own call-log tag (`takeoff`), apart
+        # from the drive loop's own `drive` and the `korapy github`
+        # verbs' `github`, so `gh-calls` attributes the ritual on its own.
+        forge = trackers.production_forge(caller="takeoff")
     try:
         result = takeoff.run_takeoff(
             args.path or os.getcwd(),

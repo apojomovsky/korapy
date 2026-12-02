@@ -410,19 +410,32 @@ def _kept_line(target, rel, template):
 
 
 def _production_forge():
-    """The live forge over the production `gh` runner."""
-    from korapy.github import forge as ghforge
-    from korapy.github.gh import paced_run_with_reset_wait
+    """The live forge over the production `gh` runner.
 
-    return ghforge.GithubForge(paced_run_with_reset_wait)
+    The call log tag is `new`, apart from the drive loop's own
+    `drive`, so `gh-calls` attributes the setup calls on their own.
+    """
+    from korapy.github import forge as ghforge
+    from korapy.github import gh
+
+    return ghforge.GithubForge(
+        lambda args, **kwargs: gh.paced_run_with_reset_wait(args, caller="new", **kwargs),
+        caller="new",
+    )
 
 
 def _production_tracker():
-    """The live tracker over the production `gh` runner."""
-    from korapy.github import tracker as ghtracker
-    from korapy.github.gh import paced_run_with_reset_wait
+    """The live tracker over the production `gh` runner.
 
-    return ghtracker.GithubTracker(paced_run_with_reset_wait)
+    The call log tag is `new`, apart from the drive loop's own
+    `drive`, so `gh-calls` attributes the setup calls on their own.
+    """
+    from korapy.github import tracker as ghtracker
+    from korapy.github import gh
+
+    return ghtracker.GithubTracker(
+        lambda args, **kwargs: gh.paced_run_with_reset_wait(args, caller="new", **kwargs)
+    )
 
 
 def _production_provisioner_factory():
