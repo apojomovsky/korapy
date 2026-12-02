@@ -36,37 +36,71 @@ class Reading:
 
 
 def _parse_loadavg(text: str | None, ncpu) -> float | None:
-    """The one-minute average divided by the CPU count, None when unknown."""
-    if text is None:
+    """The one-minute average divided by the CPU count, None when unknown.
+
+    Reads through the resources resolver, so the launch gate and the
+    snapshot divide from one rounding: one loadavg and one CPU count
+    cannot saturate on one path and launch on the other.
+    """
+    # Local import: resources reads this module at its top level, so a
+    # top-level import here would bind the two modules in a cycle.
+    from korapy import resources as _resources
+
+    return _resources.load_per_cpu(text, ncpu)
+
+
+def _meminfo_fields(text):
+    """Meminfo fields as token lists, empty when the text is not a string."""
+    if not isinstance(text, str):
+        return {}
+    fields = {}
+    for line in text.splitlines():
+        key, _, value = line.partition(":")
+        fields[key.strip()] = value.strip().split()
+    return fields
+
+
+def _mem_total_kb(fields):
+    """Positive `MemTotal` in kB from parsed fields, or None when unknown."""
+    try:
+        total = float(fields["MemTotal"][0])
+    except (KeyError, ValueError, IndexError):
         return None
-    if isinstance(ncpu, bool) or not isinstance(ncpu, int) or ncpu <= 0:
+    return total if total > 0 else None
+
+
+def _meminfo_kb(text):
+    """`(total_kb, available_kb)` from meminfo text, or None when missing.
+
+    The one parser for the host memory facts: the pressure percent here
+    and the resources absolutes both divide from this reading, so valid
+    and ordinary-garbage inputs cannot disagree.
+    """
+    fields = _meminfo_fields(text)
+    total = _mem_total_kb(fields)
+    if total is None:
         return None
     try:
-        return float(text.split()[0]) / ncpu
-    except (ValueError, IndexError):
+        available = float(fields["MemAvailable"][0])
+    except (KeyError, ValueError, IndexError):
         return None
+    if available < 0:
+        return None
+    return (total, available)
 
 
 def _parse_meminfo(text: str | None) -> float | None:
-    """``MemAvailable`` as a percent of ``MemTotal``, None when unknown."""
-    if text is None:
+    """``MemAvailable`` as a percent of ``MemTotal``, None when unknown.
+
+    Reads through ``_meminfo_kb``, the one meminfo parser this module
+    shares with resources, rounded the same way, so a negative, zero or
+    unparsable ``MemTotal`` reads as unknown here exactly as it does there.
+    """
+    absolute = _meminfo_kb(text)
+    if absolute is None:
         return None
-    values: dict[str, int] = {}
-    for line in text.splitlines():
-        key, _, rest = line.partition(":")
-        if key.strip() not in ("MemTotal", "MemAvailable"):
-            continue
-        try:
-            values[key.strip()] = int(rest.split()[0])
-        except (ValueError, IndexError):
-            return None
-    total = values.get("MemTotal")
-    available = values.get("MemAvailable")
-    if not total:
-        return None
-    if available is None or available < 0:
-        return None
-    return available / total * 100
+    total, available = absolute
+    return round(available / total * 100, 1)
 
 
 def read(loadavg: str | None, meminfo: str | None, ncpu) -> Reading:

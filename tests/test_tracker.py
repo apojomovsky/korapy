@@ -5,7 +5,7 @@ import json
 import unittest
 from typing import Any
 
-from korapy import board, hold, tracker
+from korapy import hold, tracker
 from korapy.github import gh as ghmod
 from korapy.github import tracker as ghtracker
 
@@ -305,14 +305,40 @@ class ItemTest(unittest.TestCase):
         self.gh.add("repos/acme/app/pulls/9", pull_payload(9, fork=True))
         self.assertTrue(self.adapter.item("acme/app", 9).from_fork)
 
-    def test_unreadable_pull_payload_is_external(self):
+    def test_unreadable_pull_payload_raises(self):
         payload = item_payload(9)
         payload["pull_request"] = {}
         self.gh.add("repos/acme/app/issues/9", payload)
         self.gh.fail("repos/acme/app/pulls/9")
+        with self.assertRaises(tracker.TrackerError):
+            self.adapter.item("acme/app", 9)
+
+    def test_failed_fork_lookup_is_not_cached(self):
+        payload = item_payload(9)
+        payload["pull_request"] = {}
+        self.gh.add("repos/acme/app/issues/9", payload)
+        self.gh.fail("repos/acme/app/pulls/9")
+        with self.assertRaises(tracker.TrackerError):
+            self.adapter.item("acme/app", 9)
+        self.gh.add("repos/acme/app/pulls/9", pull_payload(9, fork=False))
+        found = self.adapter.item("acme/app", 9)
+        self.assertFalse(found.from_fork)
+
+    def test_pull_payload_without_a_fork_flag_raises(self):
+        payload = item_payload(9)
+        payload["pull_request"] = {}
+        self.gh.add("repos/acme/app/issues/9", payload)
+        self.gh.add("repos/acme/app/pulls/9", {"number": 9})
+        with self.assertRaises(tracker.TrackerError):
+            self.adapter.item("acme/app", 9)
+
+    def test_deleted_fork_repo_reads_external(self):
+        payload = item_payload(9)
+        payload["pull_request"] = {}
+        self.gh.add("repos/acme/app/issues/9", payload)
+        self.gh.add("repos/acme/app/pulls/9", {"head": {"repo": None}})
         found = self.adapter.item("acme/app", 9)
         self.assertTrue(found.from_fork)
-        self.assertTrue(board.is_external(found.author, ["alice"], found.from_fork))
 
     def test_a_closed_pull_request_in_the_feed_reads_closed(self):
         payload = item_payload(9, state="closed")
