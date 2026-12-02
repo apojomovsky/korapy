@@ -30,8 +30,11 @@ import {
   POLL_MS,
   TOKEN_KEY,
   capActivity,
+  forgetToken,
   isErrorSection,
   loadActivity,
+  loadVersion,
+  saveToken,
 } from "../api.js";
 import {
   canonicalJson,
@@ -281,12 +284,96 @@ function snapshotNow(header) {
   return null;
 }
 
+// A page-only token for browsers that refuse storage (private
+// mode): readToken prefers it, so a verified token still polls
+// until the reload. Forget clears it beside the stored copy.
+let memoryToken = null;
+
 function readToken() {
+  if (memoryToken !== null) {
+    return memoryToken;
+  }
   try {
     return window.localStorage.getItem(TOKEN_KEY) || null;
   } catch {
     return null;
   }
+}
+
+// The token panel: unhidden on 401 and on the Token button, hidden
+// on the first good poll. It never moves focus itself: a poll that
+// opens it while the reader types elsewhere would steal the page.
+function showToken(message) {
+  document.getElementById("token").hidden = false;
+  const msg = document.getElementById("token-msg");
+  msg.textContent = "";
+  if (message) {
+    msg.appendChild(document.createTextNode(message));
+  }
+}
+
+function hideToken() {
+  document.getElementById("token").hidden = true;
+  document.getElementById("token-msg").textContent = "";
+}
+
+function bindToken() {
+  const save = document.getElementById("token-save");
+  const forget = document.getElementById("token-forget");
+  const input = document.getElementById("token-input");
+  save.addEventListener("click", async () => {
+    const value = input.value.trim();
+    if (!value) {
+      showToken("Paste a token first.");
+      return;
+    }
+    let reply = null;
+    try {
+      reply = await loadVersion(value);
+    } catch {
+      reply = null;
+    }
+    if (reply && reply.status === 200) {
+      const kept = saveToken(value);
+      if (!kept) {
+        memoryToken = value;
+      }
+      input.value = "";
+      hideToken();
+      await poll();
+      if (!kept) {
+        showToken(
+          "This device cannot keep this token, so it works for this page only. Paste it again after a reload.",
+        );
+      }
+    } else if (reply && reply.status === 401) {
+      showToken("Wrong token: this server answered 401.");
+    } else {
+      showToken("Cannot reach the API. Showing nothing yet.");
+    }
+  });
+  forget.addEventListener("click", () => {
+    // A private-mode browser can refuse the remove: reloading then
+    // would resurrect the token through readToken, so a failed
+    // forget says so on screen instead of reloading.
+    memoryToken = null;
+    if (forgetToken()) {
+      input.value = "";
+      window.location.reload();
+    } else {
+      showToken(
+        "This device cannot forget this token, so it stays saved here. Clear this site's storage by hand to remove it.",
+      );
+    }
+  });
+  document.getElementById("token-btn").addEventListener("click", () => {
+    const panel = document.getElementById("token");
+    if (panel.hidden) {
+      showToken(null);
+    } else {
+      hideToken();
+    }
+  });
 }
 
 function formatTime(nowS) {
@@ -335,7 +422,7 @@ function renderOffline() {
   document.documentElement.setAttribute("data-offline", "true");
   banner.hidden = false;
   if (state.needsToken) {
-    banner.textContent = "This server needs a token. Showing the shell without data.";
+    banner.textContent = "This server needs a token. Choose Token to paste it.";
   } else if (state.snapshotNowS === null) {
     banner.textContent = "Cannot reach the server; no data yet.";
   } else {
@@ -2620,6 +2707,7 @@ async function poll() {
   }
   if (res.status === 401) {
     markOffline(true);
+    showToken("This server needs a token.");
     return;
   }
   if (!res.ok) {
@@ -2643,6 +2731,7 @@ async function poll() {
   state.ageS = 0;
   state.offline = false;
   state.needsToken = false;
+  hideToken();
   // A failed timeline retries on the next good poll instead of
   // sticking on its error until the ticket changes, and a ready one
   // refetches while its ticket detail stays open so the entries never
@@ -3429,6 +3518,7 @@ if (typeof window.matchMedia === "function") {
     }
   });
 }
+bindToken();
 render();
 poll();
 window.setInterval(poll, POLL_MS);

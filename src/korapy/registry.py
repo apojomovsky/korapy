@@ -491,7 +491,8 @@ def register(
     explicit; a re-register without one keeps the previous ticket and its
     source, so a hook retry never drops an inferred ticket. ``role`` is
     the prompt role the agent was launched with (worker, reviewer,
-    triage or research), or None; a re-register without one keeps the previous role.
+    triage, research or coordinator), or None; a re-register without
+    one keeps the previous role.
     ``model`` is the model the agent runs (the launch's `--model`
     refinement), or None for the runtime default; a re-register without
     one keeps the previous model, so a retry never drops it.

@@ -243,7 +243,7 @@ def _check_config(state: ResourceReadings) -> ResourceRow:
                 f"role {role!r} is live but no role the loop can launch matches it:"
                 " it runs with no charge while the host budget is set",
                 "relaunch the agent with a launchable role"
-                " (--role worker, reviewer, research or triage),"
+                " (--role worker, reviewer, research, triage or coordinator),"
                 " then run `korapy doctor` again",
             )
         )
