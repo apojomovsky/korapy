@@ -55,6 +55,10 @@ DRIVESTATE_NAMES = (
     "TIMER_TIMEOUT_S",
     "SERVICE_TIMEOUT_START_SEC",
     "timer_state",
+    "timer_dir",
+    "unit_paths",
+    "fail_unit_path",
+    "failure_hook_problem",
 )
 
 #: Every per-project map name living in `repomaps`, re-exported by `drive`.

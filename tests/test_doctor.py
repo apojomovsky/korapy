@@ -781,6 +781,39 @@ class DriveRows(unittest.TestCase):
         self.assertEqual([check.status for check in found], ["fail"])
         self.assertEqual(doctor.exit_code(checks), 3)
 
+    def test_a_stale_service_warns_with_the_reinstall_command(self):
+        stale = (
+            "the installed korapy-drive.service predates the failure reporter "
+            "(no OnFailure=korapy-drive-fail.service)"
+        )
+        checks = doctor.run_checks(env(timer_state="enabled", drive_unit_stale=stale))
+        found = [check for check in checks if check.name == "drive-timer"]
+        self.assertEqual([check.status for check in found], ["ok", "warn"])
+        self.assertEqual(found[1].detail, stale)
+        self.assertIn("korapy drive install-timer", found[1].fix)
+        self.assertEqual(doctor.exit_code(checks), 0)
+
+    def test_a_stale_service_warns_beside_a_disabled_timer(self):
+        checks = doctor.run_checks(
+            env(timer_state="disabled", drive_unit_stale="the installed service is stale")
+        )
+        found = [check for check in checks if check.name == "drive-timer"]
+        self.assertEqual([check.status for check in found], ["warn", "warn"])
+        self.assertEqual(doctor.exit_code(checks), 0)
+
+    def test_a_fresh_service_adds_no_warning(self):
+        checks = doctor.run_checks(env(timer_state="enabled"))
+        found = [check for check in checks if check.name == "drive-timer"]
+        self.assertEqual(len(found), 1)
+
+    def test_no_stale_reading_warns_nothing_on_a_missing_timer(self):
+        checks = doctor.run_checks(
+            env(timer_state="missing", drive_unit_stale="the installed service is stale")
+        )
+        found = [check for check in checks if check.name == "drive-timer"]
+        self.assertEqual([check.status for check in found], ["warn"])
+        self.assertNotIn("stale", found[0].detail)
+
     def test_no_project_problems_is_an_ok_row(self):
         checks = doctor.run_checks(env(project_problems=()))
         found = [check for check in checks if check.name == "drive-projects"]

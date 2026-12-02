@@ -469,7 +469,12 @@ pinned the old calendar value (`drive.period='*:0/5'`), rewrite it as
 a timespan (for example `5min`) and reinstall: calendar shapes are
 rejected now. The shipped service kills a pass hung past 900 seconds
 (`TimeoutStartSec`), whatever the gap, and `korapy doctor` warns on a
-pass start that old with no pass end. Passes
+pass start that old with no pass end. The shipped service also starts
+the failure reporter through `OnFailure=`, so a loop that keeps
+failing records a failed-pass episode even when the loop cannot
+report itself. Units installed before that reporter existed still
+start passes but never report their failures: `korapy doctor` warns
+on the `drive-timer` row, and a reinstall fixes it. Passes
 never install the timer themselves; installing is an explicit operator
 step. There is no dry run: `install-timer` refuses `--plan`.
 
@@ -640,7 +645,12 @@ live host in fixture mode; the peek route answers the fixture's
 The page is vanilla JS and CSS, no framework. A sticky strip names
 fleet counts, the loop state, quota freshness, host load per core and
 disk free. Under it a full-width banner lists only items that need a
-human, or "nothing needs you". The Overview, Board and Log tabs sit
+human, or "nothing needs you". A starvation episode lists there too,
+with its cause and the one fix line (the same `starvation` doctor row
+the needs-you list carries): idle capacity while work waits, or a
+loop failing pass after pass. It clears when the fleet recovers, so
+fix the cause it names (or wait for the reset it names) rather than
+dismissing the banner. The Overview, Board and Log tabs sit
 in the top bar beside the brand. The agents table leads: what runs
 now with a project picker and a filter box (live rows carry a state
 chip and a thin accent on the left edge, finished runs sit behind a
