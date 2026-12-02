@@ -76,9 +76,42 @@ fn parse_args(argv: &[String]) -> Result<Config, String> {
 }
 
 /// Fetch one snapshot and fold the answer into the app state.
-fn poll_once(client: &Client, app: &mut App, etag: Option<&str>) {
+/// Returns the follow-up effects: a snapshot carrying a new schema
+/// asks for a version re-check, exactly like a worker answer.
+fn poll_once(client: &Client, app: &mut App, etag: Option<&str>) -> Vec<Effect> {
     let answer = client.snapshot(etag);
-    app.note_fetch(answer);
+    app.note_fetch(answer)
+}
+
+/// Re-read `GET /v1/version` and fold the answer through the pure
+/// transition, like a worker answer. One level only: a deeper schema
+/// change resolves on the next worker poll. Returns a quit code when
+/// a follow-up effect asks to quit.
+fn recheck_version(
+    client: &Client,
+    app: &mut App,
+    etag_slot: &Arc<Mutex<Option<String>>>,
+    refused: &Arc<AtomicBool>,
+) -> Option<i32> {
+    let version = client.version().ok();
+    let mut quit = None;
+    for follow in app::update(app, Event::Version { version }) {
+        match follow {
+            Effect::FetchSnapshot => {
+                let etag = app.etag.clone();
+                let _ = poll_once(client, app, etag.as_deref());
+                *etag_slot.lock().unwrap() = app.etag.clone();
+            }
+            Effect::Quit(code) => quit = Some(code),
+            // T3 owns peek fetching; a version answer never re-emits
+            // a version fetch, and deeper re-checks wait for the next
+            // worker poll.
+            Effect::FetchPeek { .. } | Effect::FetchVersion => {}
+        }
+    }
+    *etag_slot.lock().unwrap() = app.etag.clone();
+    refused.store(is_refused(app), Ordering::SeqCst);
+    quit
 }
 
 /// What the startup `GET /v1/version` said (design 2.4).
@@ -308,7 +341,16 @@ fn main() {
     match startup {
         Startup::Refused(_) => {}
         Startup::Go | Startup::Down => {
-            poll_once(&client, &mut app, None);
+            // The startup warning survives this poll (note_fetch
+            // keeps it at the same schema); a schema that moved
+            // between the two reads re-checks the version route now.
+            for effect in poll_once(&client, &mut app, None) {
+                if matches!(effect, Effect::FetchVersion)
+                    && recheck_version(&client, &mut app, &etag_slot, &refused).is_some()
+                {
+                    break;
+                }
+            }
             *etag_slot.lock().unwrap() = app.etag.clone();
         }
     }
@@ -324,47 +366,50 @@ fn main() {
         Arc::clone(&refused),
     );
     let _input = spawn_input(tx.clone());
-    for event in rx {
-        let effects = app::update(&mut app, event);
+    // Quits break out of the loop so `TerminalGuard` drops (restoring
+    // the terminal) before the process exits with the quit code.
+    let mut quit_code: Option<i32> = None;
+    'events: for event in rx {
+        let mut pending = app::update(&mut app, event);
         // Mirror the authoritative tag into the worker's slot, so a
         // manual refetch is visible to the next worker poll, and the
         // sticky refusal into the worker's mode flag.
         *etag_slot.lock().unwrap() = app.etag.clone();
         refused.store(is_refused(&app), Ordering::SeqCst);
-        for effect in effects {
-            match effect {
+        let mut i = 0;
+        while i < pending.len() {
+            match &pending[i] {
                 Effect::FetchSnapshot => {
                     let etag = app.etag.clone();
-                    poll_once(&client, &mut app, etag.as_deref());
+                    // A manual refetch is a direct poll: its schema
+                    // change, if any, joins this batch as a re-check
+                    // instead of absorbing silently.
+                    pending.extend(poll_once(&client, &mut app, etag.as_deref()));
                     *etag_slot.lock().unwrap() = app.etag.clone();
                 }
                 Effect::FetchVersion => {
                     // A snapshot carried a new schema: re-read the
                     // version route now and fold the answer through
                     // the pure transition, like a worker answer.
-                    let version = client.version().ok();
-                    for follow in app::update(&mut app, Event::Version { version }) {
-                        match follow {
-                            Effect::FetchSnapshot => {
-                                let etag = app.etag.clone();
-                                poll_once(&client, &mut app, etag.as_deref());
-                                *etag_slot.lock().unwrap() = app.etag.clone();
-                            }
-                            Effect::Quit(code) => std::process::exit(code),
-                            // A version answer never re-emits a
-                            // version fetch, and T3 owns peek.
-                            Effect::FetchPeek { .. } | Effect::FetchVersion => {}
-                        }
+                    if let Some(code) = recheck_version(&client, &mut app, &etag_slot, &refused) {
+                        quit_code = Some(code);
+                        break 'events;
                     }
-                    *etag_slot.lock().unwrap() = app.etag.clone();
-                    refused.store(is_refused(&app), Ordering::SeqCst);
                 }
-                Effect::Quit(code) => std::process::exit(code),
+                Effect::Quit(code) => {
+                    quit_code = Some(*code);
+                    break 'events;
+                }
                 // T3 owns peek fetching; the skeleton produces no
                 // peek effect yet.
                 Effect::FetchPeek { .. } => {}
             }
+            i += 1;
         }
+    }
+    drop(_guard);
+    if let Some(code) = quit_code {
+        std::process::exit(code);
     }
 }
 
