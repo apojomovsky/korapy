@@ -365,6 +365,7 @@ class FullDocument(unittest.TestCase):
                         "frozen": "unknown",
                         "reason": "unknown",
                         "since": "unknown",
+                        "pause_kind": "unknown",
                     },
                     "tickets": "unknown",
                     "area_locks": "unknown",

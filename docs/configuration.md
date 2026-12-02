@@ -292,6 +292,7 @@ what it means. Do not edit this table by hand.
 | `lanes.wait_s` | `1800.0` | seconds a lane wait holds before the waiter exits 75 |
 | `merge.auto` | `False` | the drive pass merges a pull request that meets every readiness criterion; false only reports readiness, never merges (opt in per project by setting merge.auto = true) |
 | `merge.method` | `'squash'` | how korapy merge lands a PR: a squash, or a merge commit |
+| `pause.max_age_s` | `86400` | age in seconds after which a standing pause warns in doctor instead of silently blocking dispatch |
 | `prompts.coordinator` | `''` | override file for the coordinator prompt (relative to the ops root) |
 | `prompts.research` | `''` | override file for the research prompt (relative to the ops root) |
 | `prompts.reviewer` | `''` | override file for the reviewer prompt (relative to the ops root) |
