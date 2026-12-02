@@ -170,9 +170,13 @@ A project declares its own host hygiene rules in the ops root's
 `korapy.toml` as top-level `[hygiene.<name>]` tables, one table per
 rule. Each rule names the repo it belongs to and exactly one kind:
 `dir` (`base` plus `path` with an `age`, `count` or `size` selector),
-`image` (a repo-scoped `prefix` with the `unreferenced` selector), or
+`image` (a repo-scoped `prefix` with the `unreferenced` selector,
+the `tag_resolver` command mapping each live worktree and the
+default branch to the `repository:tag` it needs, and an optional
+`older_than_days` floor so a fresh build is never a candidate), or
 `session` (`base` plus `path` with `retention_days`). Tables are
-strict: an unknown key, a bad selector, a prefix that does not start
+strict: an unknown key, a bad selector, a missing `tag_resolver`,
+a prefix that does not start
 with the rule's repo, and overlapping image prefixes are all
 configuration errors (exit 4) that refuse the whole load. Roots must
 sit strictly below their base and never touch protected ground

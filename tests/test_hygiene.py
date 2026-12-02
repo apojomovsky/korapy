@@ -1,14 +1,18 @@
 """Tests for korapy.hygiene: config and validation for [hygiene.<name>] rules.
 
-Design: docs/15-project-hygiene.md, section 9 ticket 1. Config shape,
-strict keys, exit 4 refusals, `rules`, `declared_roots`, and the guard
-test pinning one fact one place (no second `base` plus `path` join).
+Design: docs/15-project-hygiene.md, section 9 tickets 1 and 3.
+Config shape, strict keys, exit 4 refusals, `rules`,
+`declared_roots`, image planning with the tag-resolver keep-set,
+image apply with re-verification, and the guard test pinning one
+fact one place (no second `base` plus `path` join).
 
 Fakes and temp dirs only: every XDG base is redirected at a temp dir,
-so no test touches the real state, sessions or cache dirs.
+so no test touches the real state, sessions or cache dirs. Image and
+container listings are injected fakes; no test calls Docker.
 """
 
 import ast
+import inspect
 import os
 import pathlib
 import tempfile
@@ -49,6 +53,7 @@ def image_rule(**over):
         "kind": "image",
         "prefix": "acme-dev",
         "selector": "unreferenced",
+        "tag_resolver": "acme-dev-tag",
     }
     rule.update(over)
     return rule
@@ -131,6 +136,18 @@ class CheckTableCase(unittest.TestCase):
         self.assertIsNone(rules["plain"].older_than_days)
         self.assertEqual(rules["floored"].older_than_days, 3)
         self.assertIsNone(rules["plain"].base)
+
+    def test_image_resolver_is_required_and_stored(self):
+        rules = hygiene.check_table({"x": image_rule()}, "korapy.toml")
+        self.assertEqual(rules["x"].tag_resolver, "acme-dev-tag")
+        for bad in (None, "", 7, ["acme-dev-tag"]):
+            with self.subTest(resolver=bad):
+                with self.assertRaises(settings.SettingsError):
+                    hygiene.check_table({"x": image_rule(tag_resolver=bad)}, "korapy.toml")
+        raw = image_rule()
+        del raw["tag_resolver"]
+        with self.assertRaisesRegex(settings.SettingsError, "tag_resolver"):
+            hygiene.check_table({"x": raw}, "korapy.toml")
 
     def test_session_parses(self):
         rules = hygiene.check_table({"acme-old": session_rule()}, "korapy.toml")
@@ -1168,7 +1185,7 @@ def container(name, image_id):
     return hygiene.ContainerEntry(name=name, image_id=image_id)
 
 
-def image_plan(raw, *, images=(), containers=(), now=NOW, roots=None):
+def image_plan(raw, *, images=(), containers=(), keep_tags=None, now=NOW, roots=None):
     """`hygiene.plan` over `raw` tables with injected image listings (no Docker)."""
     rules = hygiene.check_table(raw, "korapy.toml")
     if roots is None:
@@ -1180,7 +1197,38 @@ def image_plan(raw, *, images=(), containers=(), now=NOW, roots=None):
         scan=lambda root: [],
         images=list(images),
         containers=list(containers),
+        keep_tags=keep_tags,
     )
+
+
+def fake_resolver(mapping, calls=None, failures=()):
+    """A `resolve_tag` fake answering `mapping[subject]`, recording calls.
+
+    Subjects in `failures` raise, proving the unresolved path; anything
+    unmapped answers None (the checkout needs no image).
+    """
+
+    def resolve(command, subject):
+        if calls is not None:
+            calls.append((command, subject))
+        if subject in failures:
+            raise OSError(f"cannot resolve {subject}")
+        return mapping.get(subject)
+
+    return resolve
+
+
+def keep_for(rule_name, resolver, *, worktrees, branch="main"):
+    """The `KeepTags` `resolver` reports for one rule's checkouts."""
+    rules = hygiene.check_table({rule_name: image_rule()}, "korapy.toml")
+    return {
+        rule_name: hygiene.resolve_keep_tags(
+            rules[rule_name],
+            worktree_paths=list(worktrees),
+            default_branch=branch,
+            resolve_tag=resolver,
+        )
+    }
 
 
 class ImagePlanProofCase(unittest.TestCase):
@@ -1373,6 +1421,443 @@ class ImagePlanScopeCase(unittest.TestCase):
         self.assertEqual(by_path["/cache/acme/scratch/run-4"].kind, "hygiene-dir")
         self.assertTrue(by_path["deadbee"].safe)
         self.assertEqual(by_path["deadbee"].kind, "hygiene-image")
+
+
+class ResolveKeepTagsCase(unittest.TestCase):
+    def setUp(self):
+        rules = hygiene.check_table({"acme-images": image_rule()}, "korapy.toml")
+        self.rule = rules["acme-images"]
+
+    def resolve(self, resolver, *, worktrees=("/wt/12", "/wt/13"), branch="main"):
+        return hygiene.resolve_keep_tags(
+            self.rule,
+            worktree_paths=list(worktrees),
+            default_branch=branch,
+            resolve_tag=resolver,
+        )
+
+    def test_resolves_every_worktree_plus_the_default_branch(self):
+        calls = []
+        keep = self.resolve(
+            fake_resolver(
+                {
+                    "/wt/12": "acme-dev:abc123",
+                    "/wt/13": "acme-dev:def456",
+                    "main": "acme-dev:aaa001",
+                },
+                calls=calls,
+            )
+        )
+        self.assertEqual(
+            calls,
+            [
+                ("acme-dev-tag", "/wt/12"),
+                ("acme-dev-tag", "/wt/13"),
+                ("acme-dev-tag", "main"),
+            ],
+        )
+        self.assertEqual(
+            keep.needs,
+            (
+                hygiene.KeepTag(tag="acme-dev:abc123", source="worktree /wt/12"),
+                hygiene.KeepTag(tag="acme-dev:def456", source="worktree /wt/13"),
+                hygiene.KeepTag(tag="acme-dev:aaa001", source="default branch main"),
+            ),
+        )
+        self.assertEqual(keep.unresolved, ())
+
+    def test_no_worktrees_still_resolves_the_default_branch(self):
+        calls = []
+        keep = self.resolve(fake_resolver({"main": "acme-dev:aaa001"}, calls=calls), worktrees=())
+        self.assertEqual(calls, [("acme-dev-tag", "main")])
+        self.assertEqual(
+            keep.needs,
+            (hygiene.KeepTag(tag="acme-dev:aaa001", source="default branch main"),),
+        )
+
+    def test_empty_answer_and_none_mean_no_image_needed(self):
+        keep = self.resolve(fake_resolver({"/wt/12": "  \n", "/wt/13": None}))
+        self.assertEqual(keep.needs, ())
+        self.assertEqual(keep.unresolved, ())
+
+    def test_whitespace_is_stripped(self):
+        keep = self.resolve(fake_resolver({"/wt/12": "  acme-dev:abc123\n"}), worktrees=("/wt/12",))
+        self.assertEqual(
+            keep.needs,
+            (hygiene.KeepTag(tag="acme-dev:abc123", source="worktree /wt/12"),),
+        )
+
+    def test_failure_marks_only_that_checkout_unresolved(self):
+        keep = self.resolve(
+            fake_resolver(
+                {"/wt/12": "acme-dev:abc123", "main": "acme-dev:aaa001"}, failures=("/wt/13",)
+            )
+        )
+        self.assertEqual(
+            keep.needs,
+            (
+                hygiene.KeepTag(tag="acme-dev:abc123", source="worktree /wt/12"),
+                hygiene.KeepTag(tag="acme-dev:aaa001", source="default branch main"),
+            ),
+        )
+        self.assertEqual(keep.unresolved, ("worktree /wt/13",))
+
+    def test_non_string_answer_marks_the_checkout_unresolved(self):
+        keep = self.resolve(fake_resolver({"/wt/12": 7}), worktrees=("/wt/12",), branch="main")
+        self.assertEqual(keep.needs, ())
+        self.assertEqual(keep.unresolved, ("worktree /wt/12",))
+
+
+class ImageKeepTagsPlanCase(unittest.TestCase):
+    def test_idle_worktree_need_keeps_the_image(self):
+        candidates, _notes = image_plan(
+            {"acme-images": image_rule(older_than_days=3)},
+            images=[image_row("acme-dev", "abc123", image_id="deadbee", created=NOW - 8 * DAY)],
+            keep_tags=keep_for(
+                "acme-images",
+                fake_resolver({"/wt/12": "acme-dev:abc123"}),
+                worktrees=("/wt/12",),
+            ),
+        )
+        (found,) = candidates
+        self.assertFalse(found.safe)
+        self.assertIn("acme-dev:abc123", found.proof)
+        self.assertIn("worktree /wt/12", found.proof)
+        self.assertIn("acme-images", found.proof)
+
+    def test_default_branch_need_keeps_the_image(self):
+        candidates, _notes = image_plan(
+            {"acme-images": image_rule()},
+            images=[image_row("acme-dev", "aaa001", image_id="cafe00", created=NOW - DAY)],
+            keep_tags=keep_for(
+                "acme-images",
+                fake_resolver({"main": "acme-dev:aaa001"}),
+                worktrees=(),
+            ),
+        )
+        (found,) = candidates
+        self.assertFalse(found.safe)
+        self.assertIn("default branch main", found.proof)
+
+    def test_needed_tag_on_multi_tag_id_keeps_once(self):
+        candidates, _notes = image_plan(
+            {"acme-images": image_rule(older_than_days=3)},
+            images=[
+                image_row("acme-dev", "abc123", image_id="deadbee", created=NOW - 8 * DAY),
+                image_row("acme-dev", "old999", image_id="deadbee", created=NOW - 8 * DAY),
+            ],
+            keep_tags=keep_for(
+                "acme-images",
+                fake_resolver({"/wt/12": "acme-dev:abc123"}),
+                worktrees=("/wt/12",),
+            ),
+        )
+        (found,) = candidates
+        self.assertFalse(found.safe)
+        self.assertIn("acme-dev:abc123", found.proof)
+
+    def test_unneeded_ids_are_still_safe(self):
+        candidates, _notes = image_plan(
+            {"acme-images": image_rule(older_than_days=3)},
+            images=[
+                image_row("acme-dev", "abc123", image_id="deadbee", created=NOW - 8 * DAY),
+                image_row("acme-dev", "old999", image_id="cafe00", created=NOW - 8 * DAY),
+            ],
+            keep_tags=keep_for(
+                "acme-images",
+                fake_resolver({"/wt/12": "acme-dev:abc123"}),
+                worktrees=("/wt/12",),
+            ),
+        )
+        by_path = {found.path: found for found in candidates}
+        self.assertFalse(by_path["deadbee"].safe)
+        self.assertTrue(by_path["cafe00"].safe)
+
+    def test_unresolved_checkout_keeps_everything_with_a_note(self):
+        candidates, notes = image_plan(
+            {"acme-images": image_rule(older_than_days=3)},
+            images=[
+                image_row("acme-dev", "abc123", image_id="deadbee", created=NOW - 8 * DAY),
+                image_row("acme-dev", "old999", image_id="cafe00", created=NOW - 8 * DAY),
+            ],
+            keep_tags=keep_for(
+                "acme-images",
+                fake_resolver({}, failures=("/wt/12",)),
+                worktrees=("/wt/12",),
+            ),
+        )
+        self.assertEqual(len(candidates), 2)
+        for found in candidates:
+            self.assertFalse(found.safe)
+            self.assertIn("worktree /wt/12", found.proof)
+        self.assertEqual(len(notes), 1)
+        self.assertIn("worktree /wt/12", notes[0])
+        self.assertIn("acme-images", notes[0])
+
+    def test_unmatched_need_is_noted_and_plans_the_rest(self):
+        candidates, notes = image_plan(
+            {"acme-images": image_rule(older_than_days=3)},
+            images=[image_row("acme-dev", "old999", image_id="cafe00", created=NOW - 8 * DAY)],
+            keep_tags=keep_for(
+                "acme-images",
+                fake_resolver({"/wt/12": "acme-dev:gone001"}),
+                worktrees=("/wt/12",),
+            ),
+        )
+        (found,) = candidates
+        self.assertTrue(found.safe)
+        self.assertEqual(len(notes), 1)
+        self.assertIn("acme-dev:gone001", notes[0])
+        self.assertIn("worktree /wt/12", notes[0])
+
+    def test_stale_keep_key_is_refused(self):
+        with self.assertRaisesRegex(settings.SettingsError, "no-such-rule"):
+            image_plan(
+                {"acme-images": image_rule()},
+                images=[image_row("acme-dev", "abc123", image_id="deadbee", created=NOW - 8 * DAY)],
+                keep_tags={"no-such-rule": hygiene.KeepTags()},
+            )
+        with self.assertRaisesRegex(settings.SettingsError, "acme-scratch"):
+            image_plan(
+                {"acme-scratch": dir_rule(), "acme-images": image_rule()},
+                keep_tags={"acme-scratch": hygiene.KeepTags()},
+            )
+
+
+class ApplyImagesCase(unittest.TestCase):
+    def apply(self, raw, candidates, *, images, containers=(), keep_tags=None):
+        """`hygiene.apply_images` with fakes, returning `(result, removed)`."""
+        rules = hygiene.check_table(raw, "korapy.toml")
+        removed = []
+        result = hygiene.apply_images(
+            candidates,
+            rules=rules,
+            list_images=lambda: list(images),
+            list_containers=lambda: list(containers),
+            keep_tags=keep_tags,
+            remove_image=removed.append,
+            now=NOW,
+        )
+        return result, removed
+
+    def planned_safe(self, raw, **kw):
+        """The safe candidates `hygiene.plan` reports for `raw`."""
+        candidates, _notes = image_plan(raw, **kw)
+        return [found for found in candidates if found.safe]
+
+    def test_safe_candidate_is_removed_by_id(self):
+        raw = {"acme-images": image_rule(older_than_days=3)}
+        rows = [
+            image_row("acme-dev", "aa00001", image_id="deadbee", created=NOW - 8 * DAY),
+            image_row("acme-dev", "aa00002", image_id="deadbee", created=NOW - 8 * DAY),
+        ]
+        result, removed = self.apply(raw, self.planned_safe(raw, images=rows), images=rows)
+        self.assertEqual(removed, ["deadbee"])
+        self.assertEqual(result.removed, ["deadbee"])
+        self.assertEqual(result.kept, [])
+
+    def test_container_started_since_plan_keeps(self):
+        raw = {"acme-images": image_rule(older_than_days=3)}
+        rows = [image_row("acme-dev", "aa00001", image_id="deadbee", created=NOW - 8 * DAY)]
+        result, removed = self.apply(
+            raw,
+            self.planned_safe(raw, images=rows),
+            images=rows,
+            containers=[container("web", "deadbee")],
+        )
+        self.assertEqual(removed, [])
+        self.assertEqual(result.removed, [])
+        ((path, reason),) = result.kept
+        self.assertEqual(path, "deadbee")
+        self.assertIn("web", reason)
+        self.assertIn("now", reason)
+
+    def test_needed_tag_moved_onto_planned_id_keeps(self):
+        raw = {"acme-images": image_rule(older_than_days=3)}
+        planned = [image_row("acme-dev", "unrelated", image_id="deadbee", created=NOW - 8 * DAY)]
+        fresh = [
+            image_row("acme-dev", "unrelated", image_id="deadbee", created=NOW - 8 * DAY),
+            image_row("acme-dev", "abc123", image_id="deadbee", created=NOW - 8 * DAY),
+        ]
+        result, removed = self.apply(
+            raw,
+            self.planned_safe(raw, images=planned),
+            images=fresh,
+            keep_tags=keep_for(
+                "acme-images",
+                fake_resolver({"/wt/12": "acme-dev:abc123"}),
+                worktrees=("/wt/12",),
+            ),
+        )
+        self.assertEqual(removed, [])
+        ((path, reason),) = result.kept
+        self.assertEqual(path, "deadbee")
+        self.assertIn("acme-dev:abc123", reason)
+        self.assertIn("worktree /wt/12", reason)
+
+    def test_tag_moved_off_planned_id_never_removes_the_tag(self):
+        raw = {"acme-images": image_rule(older_than_days=3)}
+        planned = [image_row("acme-dev", "aa00001", image_id="deadbee", created=NOW - 8 * DAY)]
+        fresh = [
+            image_row("<none>", "<none>", image_id="deadbee", created=NOW - 8 * DAY),
+            image_row("acme-dev", "aa00001", image_id="cafe00", created=NOW - 8 * DAY),
+        ]
+        result, removed = self.apply(raw, self.planned_safe(raw, images=planned), images=fresh)
+        self.assertEqual(removed, [])
+        ((path, _reason),) = result.kept
+        self.assertEqual(path, "deadbee")
+        self.assertIn(
+            "acme-dev:aa00001",
+            {f"{row.repository}:{row.tag}" for row in fresh},
+        )
+
+    def test_missing_id_is_kept(self):
+        raw = {"acme-images": image_rule(older_than_days=3)}
+        planned = [image_row("acme-dev", "aa00001", image_id="deadbee", created=NOW - 8 * DAY)]
+        result, removed = self.apply(raw, self.planned_safe(raw, images=planned), images=[])
+        self.assertEqual(removed, [])
+        self.assertEqual(result.kept, [("deadbee", "no longer listed")])
+
+    def test_foreign_tag_at_apply_keeps(self):
+        raw = {"acme-images": image_rule(older_than_days=3)}
+        planned = [image_row("acme-dev", "aa00001", image_id="deadbee", created=NOW - 8 * DAY)]
+        fresh = planned + [
+            image_row("other-dev", "bb00001", image_id="deadbee", created=NOW - 8 * DAY)
+        ]
+        result, removed = self.apply(raw, self.planned_safe(raw, images=planned), images=fresh)
+        self.assertEqual(removed, [])
+        ((path, reason),) = result.kept
+        self.assertEqual(path, "deadbee")
+        self.assertIn("no single image rule covers it now", reason)
+
+    def test_unreadable_created_at_apply_keeps(self):
+        raw = {"acme-images": image_rule(older_than_days=3)}
+        planned = [image_row("acme-dev", "aa00001", image_id="deadbee", created=NOW - 8 * DAY)]
+        fresh = [image_row("acme-dev", "aa00001", image_id="deadbee", created=None)]
+        result, removed = self.apply(raw, self.planned_safe(raw, images=planned), images=fresh)
+        self.assertEqual(removed, [])
+        ((path, reason),) = result.kept
+        self.assertEqual(path, "deadbee")
+        self.assertIn("creation time is unreadable now", reason)
+
+    def test_remove_failure_keeps_and_continues(self):
+        raw = {"acme-images": image_rule(older_than_days=3)}
+        rows = [
+            image_row("acme-dev", "aa00001", image_id="deadbee", created=NOW - 8 * DAY),
+            image_row("acme-dev", "bb00001", image_id="cafe00", created=NOW - 8 * DAY),
+        ]
+        rules = hygiene.check_table(raw, "korapy.toml")
+        removed = []
+        failures = {"deadbee": OSError("daemon refused")}
+
+        def remove(image_id):
+            if image_id in failures:
+                raise failures[image_id]
+            removed.append(image_id)
+
+        result = hygiene.apply_images(
+            self.planned_safe(raw, images=rows),
+            rules=rules,
+            list_images=lambda: list(rows),
+            list_containers=lambda: [],
+            keep_tags=None,
+            remove_image=remove,
+            now=NOW,
+        )
+        self.assertEqual(removed, ["cafe00"])
+        self.assertEqual(result.removed, ["cafe00"])
+        self.assertEqual(len(result.kept), 1)
+        self.assertIn("daemon refused", result.kept[0][1])
+
+    def test_ineligible_rows_are_kept(self):
+        raw = {"acme-images": image_rule(older_than_days=3)}
+        rows = [image_row("acme-dev", "aa00001", image_id="deadbee", created=NOW - 8 * DAY)]
+        kept_row = hygiene.Candidate(hygiene.HYGIENE_IMAGE, "deadbee", 200, "kept: used", False)
+        foreign = hygiene.Candidate(hygiene.HYGIENE_DIR, "/cache/x", 10, "safe", True)
+        result, removed = self.apply(
+            raw, [kept_row, foreign] + self.planned_safe(raw, images=rows), images=rows
+        )
+        self.assertEqual(removed, ["deadbee"])
+        self.assertEqual(result.removed, ["deadbee"])
+        self.assertEqual(
+            result.kept,
+            [
+                ("deadbee", "not eligible for --apply"),
+                ("/cache/x", "not eligible for --apply"),
+            ],
+        )
+
+    def test_unresolved_checkout_keeps_everything(self):
+        raw = {"acme-images": image_rule(older_than_days=3)}
+        rows = [image_row("acme-dev", "aa00001", image_id="deadbee", created=NOW - 8 * DAY)]
+        result, removed = self.apply(
+            raw,
+            self.planned_safe(raw, images=rows),
+            images=rows,
+            keep_tags=keep_for(
+                "acme-images",
+                fake_resolver({}, failures=("/wt/12",)),
+                worktrees=("/wt/12",),
+            ),
+        )
+        self.assertEqual(removed, [])
+        ((path, reason),) = result.kept
+        self.assertEqual(path, "deadbee")
+        self.assertIn("worktree /wt/12", reason)
+
+    def test_unreadable_listing_keeps_everything(self):
+        raw = {"acme-images": image_rule(older_than_days=3)}
+        rows = [image_row("acme-dev", "aa00001", image_id="deadbee", created=NOW - 8 * DAY)]
+        rules = hygiene.check_table(raw, "korapy.toml")
+        candidates = self.planned_safe(raw, images=rows)
+
+        def failing():
+            raise OSError("daemon down")
+
+        images_down = hygiene.apply_images(
+            candidates,
+            rules=rules,
+            list_images=failing,
+            list_containers=lambda: [],
+            keep_tags=None,
+            remove_image=lambda image_id: None,
+            now=NOW,
+        )
+        self.assertEqual(images_down.removed, [])
+        self.assertIn("image listing failed", images_down.kept[0][1])
+
+        containers_down = hygiene.apply_images(
+            candidates,
+            rules=rules,
+            list_images=lambda: list(rows),
+            list_containers=failing,
+            keep_tags=None,
+            remove_image=lambda image_id: None,
+            now=NOW,
+        )
+        self.assertEqual(containers_down.removed, [])
+        self.assertIn("container listing failed", containers_down.kept[0][1])
+
+    def test_stale_keep_key_is_refused(self):
+        raw = {"acme-images": image_rule(older_than_days=3)}
+        rows = [image_row("acme-dev", "aa00001", image_id="deadbee", created=NOW - 8 * DAY)]
+        with self.assertRaisesRegex(settings.SettingsError, "no-such-rule"):
+            self.apply(
+                raw,
+                self.planned_safe(raw, images=rows),
+                images=rows,
+                keep_tags={"no-such-rule": hygiene.KeepTags()},
+            )
+
+
+class DestructiveSeamGuardCase(unittest.TestCase):
+    def test_remove_image_has_no_default(self):
+        params = inspect.signature(hygiene.apply_images).parameters
+        self.assertIs(params["remove_image"].default, inspect.Parameter.empty)
+
+    def test_resolve_tag_has_no_default(self):
+        params = inspect.signature(hygiene.resolve_keep_tags).parameters
+        self.assertIs(params["resolve_tag"].default, inspect.Parameter.empty)
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[1] / "src" / "korapy"

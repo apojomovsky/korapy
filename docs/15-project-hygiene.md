@@ -1,6 +1,8 @@
 # 15: project-declared hygiene rules for gc and disk
 
-Status: partly built (approved option 1: ticket 1, config and validation, ships; the remaining work follows the tickets in section 9). This doc decides how a project declares its own host
+Status: partly built (approved option 1: tickets 1 and 3, config,
+validation, image planning and image apply, ship; the remaining work
+follows the tickets in section 9). This doc decides how a project declares its own host
 hygiene rules for things korapy does not know about, so `korapy
 gc` and `korapy disk` can clean them safely. The remaining work
 follows the tickets in section 9.
@@ -89,6 +91,7 @@ repo = "acme"
 kind = "image"
 prefix = "acme-dev"
 selector = "unreferenced"
+tag_resolver = "acme-dev-tag"
 older_than_days = 3
 
 [hygiene.acme-sessions]
@@ -106,9 +109,11 @@ Kinds and their keys:
   `keep` (newest entries to keep by mtime); `size` takes
   `max_bytes` (budget for the whole root).
 - `image`: `prefix` (a repository name prefix, section 3.2),
-  `selector` is always `unreferenced`, optional
-  `older_than_days` as a floor so a fresh build is never a
-  candidate.
+  `selector` is always `unreferenced`, `tag_resolver` naming the
+  one script or command that maps a live worktree or the default
+  branch to the `repository:tag` it needs (section 4.2), and
+  optional `older_than_days` as a floor so a fresh build is never
+  a candidate.
 - `session`: `base` plus `path`, `retention_days`. The proof
   mirrors the existing `disk.py` session proof, never a weaker
   one (section 4.3).
@@ -162,7 +167,11 @@ reason. Refused roots:
   with the rule's `repo` followed by `-` or `/` (repo
   scoping, so `acme-dev` is fine for repo `acme` but
   `other-dev` is refused), or that overlaps another
-  rule's prefix (one prefix starts with the other).
+  rule's prefix (one prefix starts with the other);
+- an image rule with no `tag_resolver`, or an empty one:
+  without the one command that maps a checkout to its tag,
+  an idle worktree's need is unprovable, so the rule that
+  cannot name it is refused.
   Repo scoping makes cross-project races impossible by
   construction; the overlap refusal covers two rules in
   the same repo racing `docker rmi` over the same image.
@@ -208,19 +217,31 @@ kept sessions.
 The lister runs `docker images --filter reference=<prefix>:*`
 and parses repository, tag, image ID and creation time; the
 container side runs `docker ps` and resolves each container to
-its image digest. An image is safe when no running container
-uses its ID and, when the rule sets `older_than_days`, its
-creation time is older than the floor. The plan carries one
-row per image ID, listing all its tags, so several tags
-sharing one ID never plan twice. Kept images say why:
-"used by container `<name>`" or "built `<n>`d ago, floor is
+its image digest. A stopped container proves nothing about an
+idle worktree, so the rule also declares `tag_resolver`: the
+one script or command that maps a checkout to the tag it
+needs. Planning resolves it for every live worktree plus the
+default branch (the command receives the worktree path, or the
+branch name for the default branch, and prints the full
+`repository:tag`; an empty answer means the checkout needs no
+image). An image is safe when no running container uses its
+ID, no resolved tag names one of its tags, and, when the rule
+sets `older_than_days`, its creation time is older than the
+floor. A checkout whose tag the resolver fails to return keeps
+every image under the rule: its need is unknown, so no ID is
+proven unneeded. The plan carries one row per image ID,
+listing all its tags, so several tags sharing one ID never
+plan twice. Kept images say why: "used by container
+`<name>`", "tag `<repo:tag>` is needed by worktree `<path>`"
+(or the default branch), or "built `<n>`d ago, floor is
 `<m>`d".
 
-Apply re-lists both sides just before `docker rmi <id>` and
-keeps anything that became referenced or cannot be resolved
-to a digest anymore. Removal names the ID, never the tag: a
-tag can move to a new image between plan and apply, an ID
-cannot.
+Apply re-lists both sides just before `docker rmi <id>`,
+re-resolves every rule's tags just as fresh, and keeps
+anything that became referenced, became needed, or cannot be
+resolved anymore. Removal names the ID, never the tag: a tag
+can move to a new image between plan and apply, an ID cannot,
+so a moved tag is never removed.
 
 ### 4.3 Session rules
 
@@ -306,10 +327,17 @@ goes through an injectable seam, following the `gc.git`,
 - `scan(root)` lists directory entries with mtime, size and
   symlink bits. Production reuses the `disk.measure` /
   `disk.newest_mtime` walk shape; tests inject canned trees.
-- `list_images(prefix)` and `list_containers()` wrap the two
-  Docker reads. Production parses the `--format` output;
-  tests inject canned rows. Nothing in core imports Docker or
-  runs a subprocess.
+- `list_images()` and `list_containers()` wrap the two
+  Docker reads, one listing across rules (production unions
+  the per-prefix `reference=` filters). Production parses
+  the `--format` output; tests inject canned rows. Nothing
+  in core imports Docker or runs a subprocess.
+- `resolve_tag(command, subject)` runs the rule's one
+  `tag_resolver` command, once per live worktree (subject is
+  the path) plus once for the default branch (subject is the
+  branch name). Tests inject a fake; the disk wiring passes
+  the declared command. It is a required argument with no
+  default, like every seam that answers what is safe.
 - `remove_path(path)` reuses the contained remover shape
   (inside declared roots, never a root itself, never a
   symlink). `remove_image(image_id)` runs `docker rmi`
@@ -345,6 +373,7 @@ repo = "acme"
 kind = "image"
 prefix = "acme-dev"
 selector = "unreferenced"
+tag_resolver = "acme-dev-tag"
 older_than_days = 3
 
 [hygiene.acme-build-cache]
@@ -372,6 +401,7 @@ pressure: low
   /home/someone/state/korapy: 6.00 GB free (12%)
   [safe] hygiene-image deadbee (tags acme-dev:aa00001, acme-dev:aa00002; 2.00 GB): rule acme-images; no container uses it; built 8d ago, floor 3d
   [keep] hygiene-image facefeed (tags acme-dev:aa00003; 2.00 GB): kept: built 21h ago, floor is 3d
+  [keep] hygiene-image bead1234 (tags acme-dev:abc123; 2.00 GB): kept: tag acme-dev:abc123 is needed by worktree ~/acme/.worktrees/12-x (rule acme-images)
   [safe] hygiene-dir /home/someone/cache/acme/scratch/run-4 (1.50 GB): rule acme-scratch; untouched for 9d, a regular entry inside the cache dir
   [keep] hygiene-dir /home/someone/cache/acme/scratch/run-9 (5.00 MB): kept: touched 2d ago, rule keeps 7d
 ```
@@ -447,11 +477,15 @@ real filesystem in tests.
    code over injected scans, with adversarial fakes
    (symlink, unreadable mtime, escape, an mtime tie under
    `count` proving the documented name order).
-3. Image planning: prefix filtering and the unreferenced
+3. Image planning (built): prefix filtering and the unreferenced
    proof over injected image and container listings, one row
-   per image ID listing all its tags, including a tag that
-   moves between plan and apply; starts after the section 8
-   multi-tag `rmi` probe settles.
+   per image ID listing all its tags, the `tag_resolver`
+   keep-set for every live worktree plus the default branch,
+   and `apply_images` with re-listing, re-verification and
+   removal by ID, including a tag that moves between plan and
+   apply. The section 8 multi-tag `rmi` probe still settles on
+   a scratch host before the ticket 5 wiring removes real
+   images.
 4. Session planning: the `disk.py` proof reused, non-ticket
    names kept as unproven, `reviews/` never a candidate.
 5. Disk wiring: plan section, `--apply` with re-verification,

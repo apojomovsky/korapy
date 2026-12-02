@@ -24,10 +24,15 @@ Planning (`plan`) is pure over injected listings: `dir` rules plan
 age, count and size selectors, `session` rules plan the `disk.py`
 session proof unchanged (done registry entry, no live unit, older
 than `retention_days`), and `image` rules plan one row per image ID
-over the injected `images` and `containers` listings. An image is
-safe when no running container uses its ID and, when the rule sets
-`older_than_days`, its creation time is past the floor; the row
-lists every tag sharing the ID so multi-tag images never plan twice.
+over the injected `images` and `containers` listings plus the
+injected `keep_tags` needs. An image is safe when no running
+container uses its ID, no live worktree or the default branch
+resolves to one of its tags through the rule's `tag_resolver`, and,
+when the rule sets `older_than_days`, its creation time is past the
+floor; the row lists every tag sharing the ID so multi-tag images
+never plan twice. `apply_images` re-lists both sides just before
+removing, and removes by ID through the required `remove_image`
+seam, never by tag.
 """
 
 import os
@@ -111,6 +116,35 @@ class ContainerEntry:
 
 
 @dataclass(frozen=True)
+class KeepTag:
+    """One tag a live checkout needs, as the tag resolver reports it.
+
+    `tag` is the full `repository:tag` reference the rule's
+    `tag_resolver` command printed; `source` names the checkout that
+    needs it (`worktree <path>` or `default branch <name>`).
+    """
+
+    tag: str
+    source: str
+
+
+@dataclass(frozen=True)
+class KeepTags:
+    """What an image rule must keep for live checkouts.
+
+    `needs` is one entry per checkout whose tag the resolver
+    returned; `unresolved` names the checkouts whose tag the
+    resolver failed to return (a failed command, or output the
+    contract does not define). An unresolved checkout keeps every
+    image under the rule: its need is unknown, so no ID is proven
+    unneeded.
+    """
+
+    needs: tuple[KeepTag, ...] = ()
+    unresolved: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class Candidate:
     """One reclaim row: what, how big, why, and whether proven safe."""
 
@@ -135,6 +169,7 @@ class Rule(NamedTuple):
     max_bytes: int | None = None
     prefix: str | None = None
     older_than_days: int | None = None
+    tag_resolver: str | None = None
     retention_days: int | None = None
 
 
@@ -204,8 +239,8 @@ def _check_dir(raw, where, name):
 
 
 def _check_image(raw, where, name, repo):
-    """`(prefix, older_than_days)` for an image rule, repo-scoped."""
-    allowed = {"repo", "kind", "prefix", "selector", "older_than_days"}
+    """`(prefix, older_than_days, tag_resolver)` for an image rule, repo-scoped."""
+    allowed = {"repo", "kind", "prefix", "selector", "older_than_days", "tag_resolver"}
     for key in raw:
         if key not in allowed and raw[key] is not None:
             raise _fail(where, name, f"has no key {key!r}")
@@ -223,10 +258,13 @@ def _check_image(raw, where, name, repo):
             name,
             f"prefix {prefix!r} must start with the rule's repo {repo!r} plus '-' or '/'",
         )
+    resolver = raw.get("tag_resolver")
+    if not isinstance(resolver, str) or not resolver:
+        raise _fail(where, name, f"tag_resolver {resolver!r} must be a non-empty string")
     floor = raw.get("older_than_days")
     if floor is None:
-        return prefix, None
-    return prefix, _whole(floor, where, name, "older_than_days", 0)
+        return prefix, None, resolver
+    return prefix, _whole(floor, where, name, "older_than_days", 0), resolver
 
 
 def _check_session(raw, where, name):
@@ -270,7 +308,7 @@ def _rule(name, raw, where):
             max_bytes=max_bytes,
         )
     if kind == "image":
-        prefix, floor = _check_image(raw, where, name, repo)
+        prefix, floor, resolver = _check_image(raw, where, name, repo)
         return Rule(
             name=name,
             repo=repo,
@@ -280,6 +318,7 @@ def _rule(name, raw, where):
             selector="unreferenced",
             prefix=prefix,
             older_than_days=floor,
+            tag_resolver=resolver,
         )
     base, path, retention = _check_session(raw, where, name)
     return Rule(
@@ -786,22 +825,77 @@ def _group_images(rows):
     return groups
 
 
-def _plan_image(rule, groups, containers, *, now, notes):
+def resolve_keep_tags(rule, *, worktree_paths, default_branch, resolve_tag):
+    """The `KeepTags` one image rule must keep for live checkouts.
+
+    Calls `resolve_tag(rule.tag_resolver, subject)` for every live
+    worktree path plus the default branch name: the one injectable
+    seam, so tests inject a fake and production runs the rule's one
+    declared command. The command prints the full `repository:tag`
+    the checkout needs (surrounding whitespace is stripped; an empty
+    answer or None means the checkout needs no image). A checkout
+    whose tag the seam fails to return lands in `unresolved` instead
+    of `needs`: its need is unknown, so the planner keeps every
+    image under the rule rather than guessing.
+    """
+    assert rule.tag_resolver is not None
+    needs = []
+    unresolved = []
+    subjects = [(path, f"worktree {path}") for path in worktree_paths]
+    subjects.append((default_branch, f"default branch {default_branch}"))
+    for subject, source in subjects:
+        try:
+            tag = resolve_tag(rule.tag_resolver, subject)
+        except Exception:  # noqa: BLE001 - a failed resolution keeps everything
+            unresolved.append(source)
+            continue
+        if tag is None:
+            continue
+        if not isinstance(tag, str):
+            unresolved.append(source)
+            continue
+        cleaned = tag.strip()
+        if not cleaned:
+            continue
+        needs.append(KeepTag(tag=cleaned, source=source))
+    return KeepTags(needs=tuple(needs), unresolved=tuple(unresolved))
+
+
+def _check_keep_keys(rules, keep_tags):
+    """Refuse keep-tags naming no image rule, naming the key (exit 4).
+
+    A stale entry (a renamed rule) would silently drop the needs the
+    resolver reported, so doubt here refuses the plan instead.
+    """
+    for key in keep_tags:
+        rule = rules.get(key)
+        if rule is None or rule.kind != "image":
+            raise settings.SettingsError(f"[hygiene.{key}] has keep-tags but no image rule")
+
+
+def _plan_image(rule, groups, containers, *, now, keep, notes):
     """Safe and keep rows for one image rule, one row per image ID.
 
     Only groups with a tag under the rule's prefix belong to the
     rule; a group sharing a tag outside the prefix is dropped with a
     note, since removing by ID would reach past what the rule proves
-    safe. A referenced ID is kept naming every using container; an
+    safe. An ID carrying a tag a live worktree or the default branch
+    needs is kept naming the tag and who needs it; an ID kept while
+    any checkout is unresolved names the failed checkouts instead. A
+    referenced ID is kept naming every using container; an
     unreferenced ID past the `older_than_days` floor (when set) is
-    safe. Apply must re-list both sides before `docker rmi <id>`: a
-    tag can move and a container can start between plan and apply.
+    safe. `apply_images` re-lists both sides before `docker rmi
+    <id>`: a tag can move and a container can start between plan and
+    apply.
     """
     assert rule.prefix is not None
     used = {}
     for found in containers:
         used.setdefault(_canon_image_id(found.image_id), []).append(found.name)
     cutoff = None if rule.older_than_days is None else now - rule.older_than_days * DAY_S
+    wanted: dict[str, list[str]] = {}
+    for need in keep.needs:
+        wanted.setdefault(need.tag, []).append(need.source)
     rows = []
     for image_id in sorted(groups):
         group = groups[image_id]
@@ -819,6 +913,31 @@ def _plan_image(rule, groups, containers, *, now, notes):
             notes.append(
                 f"dropped {image_id}: shares tags outside "
                 f"rule {rule.name}'s prefix {rule.prefix!r}: {', '.join(foreign)}"
+            )
+            continue
+        if keep.unresolved:
+            sources = ", ".join(sorted(set(keep.unresolved)))
+            rows.append(
+                Candidate(
+                    HYGIENE_IMAGE,
+                    image_id,
+                    group[0].size,
+                    f"kept: tag resolver failed for {sources} (rule {rule.name})",
+                    False,
+                )
+            )
+            continue
+        hit = sorted({tag for tag in tags if tag in wanted})
+        if hit:
+            sources = ", ".join(sorted({source for tag in hit for source in wanted[tag]}))
+            rows.append(
+                Candidate(
+                    HYGIENE_IMAGE,
+                    image_id,
+                    group[0].size,
+                    f"kept: tag {', '.join(hit)} is needed by {sources} (rule {rule.name})",
+                    False,
+                )
             )
             continue
         names = sorted(set(used.get(_canon_image_id(image_id), ())))
@@ -873,10 +992,35 @@ def _plan_image(rule, groups, containers, *, now, notes):
                 True,
             )
         )
+    listed = set()
+    for group in groups.values():
+        if any(row.repository.startswith(rule.prefix) for row in group):
+            listed.update(f"{row.repository}:{row.tag}" for row in group)
+    if keep.unresolved:
+        sources = ", ".join(sorted(set(keep.unresolved)))
+        notes.append(
+            f"rule {rule.name}: tag resolver failed for {sources}: "
+            f"keeping every image under {rule.prefix!r}"
+        )
+    for tag in sorted(wanted):
+        if tag not in listed:
+            sources = ", ".join(sorted(set(wanted[tag])))
+            notes.append(f"rule {rule.name}: tag {tag} needed by {sources} matches no listed image")
     return rows
 
 
-def plan(rules, roots, *, now, scan, entries=(), live=None, images=(), containers=()):
+def plan(
+    rules,
+    roots,
+    *,
+    now,
+    scan,
+    entries=(),
+    live=None,
+    images=(),
+    containers=(),
+    keep_tags=None,
+):
     """`(candidates, notes)` planning every rule kind over injected listings.
 
     `rules` is `{name: Rule}`, `roots` is `{name: realpath}` from
@@ -886,19 +1030,34 @@ def plan(rules, roots, *, now, scan, entries=(), live=None, images=(), container
     `DirEntry` rows. `images` is the injected `list_images` output
     across rules (each rule plans the groups with a tag under its
     prefix) and `containers` is the injected `list_containers`
-    output. `entries` is `registry.load_all()` output and `live` is
-    the `(repo, number)` ticket set, None when the listing itself
-    failed (every session leaf is then kept). Nothing is deleted and
-    nothing joins a base and a path here; `declared_roots` stays the
-    one join.
+    output. `keep_tags` maps an image rule name to its `KeepTags` as
+    `resolve_keep_tags` returned (an image rule with no entry plans
+    with no worktree needs; the disk wiring resolves every image
+    rule before planning, and a key naming no image rule refuses,
+    naming the key). `entries` is `registry.load_all()` output and
+    `live` is the `(repo, number)` ticket set, None when the listing
+    itself failed (every session leaf is then kept). Nothing is
+    deleted and nothing joins a base and a path here;
+    `declared_roots` stays the one join.
     """
     candidates: list[Candidate] = []
     notes: list[str] = []
     grounds = tuple(roots.values())
     groups = _group_images(images)
+    resolved = keep_tags or {}
+    _check_keep_keys(rules, resolved)
     for name, rule in rules.items():
         if rule.kind == "image":
-            candidates.extend(_plan_image(rule, groups, containers, now=now, notes=notes))
+            candidates.extend(
+                _plan_image(
+                    rule,
+                    groups,
+                    containers,
+                    now=now,
+                    keep=resolved.get(name, KeepTags()),
+                    notes=notes,
+                )
+            )
             continue
         root = roots.get(name)
         if root is None:
@@ -923,3 +1082,134 @@ def plan(rules, roots, *, now, scan, entries=(), live=None, images=(), container
                 f"[hygiene.{name}] selector {rule.selector!r} is not planned"
             )
     return tuple(candidates), tuple(notes)
+
+
+def _covering_rule(image_rules, group):
+    """The one image rule proving every tag in `group`, else None.
+
+    Removal names an image ID, so every tag sharing the ID must sit
+    under a single rule's prefix. Zero or several covering rules (a
+    changed config between plan and apply) proves nothing: the
+    caller keeps the ID.
+    """
+    covering = [
+        rule for rule in image_rules if all(row.repository.startswith(rule.prefix) for row in group)
+    ]
+    if len(covering) != 1:
+        return None
+    return covering[0]
+
+
+def apply_images(candidates, *, rules, list_images, list_containers, keep_tags, remove_image, now):
+    """Remove safe `hygiene-image` candidates, re-verified just before removing.
+
+    `list_images()` and `list_containers()` are the read seams, called
+    once when apply starts so no plan-time listing is trusted: a tag
+    can move and a container can start between plan and apply.
+    `keep_tags` maps an image rule name to its freshly resolved
+    `KeepTags` (a stale key naming no image rule refuses, naming the
+    key); resolve them immediately before calling, never reuse the
+    plan-time set. `remove_image(image_id)` is the required
+    destruction seam (no default): it runs `docker rmi <id>`,
+    naming the ID, never a tag. Anything else is kept with its
+    reason: a non-image or unsafe row, an unreadable listing, an ID
+    no longer listed, an ID whose fresh tags no single rule covers,
+    an ID carrying a needed tag, an unresolved checkout, a fresh
+    container reference, an unreadable creation time under a floor,
+    or an ID younger than the floor. Returns a `disk.ApplyResult`.
+    """
+    result = disk.ApplyResult()
+    image_rules = [rule for rule in rules.values() if rule.kind == "image"]
+    resolved = keep_tags or {}
+    _check_keep_keys(rules, resolved)
+    try:
+        images = list(list_images())
+    except Exception as err:  # noqa: BLE001 - an unreadable listing keeps everything
+        images = None
+        images_error = str(err) or "image listing failed"
+    else:
+        images_error = ""
+    try:
+        containers = list(list_containers())
+    except Exception as err:  # noqa: BLE001 - an unreadable listing keeps everything
+        containers = None
+        containers_error = str(err) or "container listing failed"
+    else:
+        containers_error = ""
+    groups = _group_images(images) if images is not None else {}
+    used: dict[str, list[str]] = {}
+    if containers is not None:
+        for found in containers:
+            used.setdefault(_canon_image_id(found.image_id), []).append(found.name)
+    for candidate in candidates:
+        if candidate.kind != HYGIENE_IMAGE or not candidate.safe:
+            result.kept.append((candidate.path, "not eligible for --apply"))
+            continue
+        if images is None:
+            result.kept.append((candidate.path, f"image listing failed: {images_error}"))
+            continue
+        if containers is None:
+            result.kept.append((candidate.path, f"container listing failed: {containers_error}"))
+            continue
+        group = groups.get(_canon_image_id(candidate.path))
+        if group is None:
+            result.kept.append((candidate.path, "no longer listed"))
+            continue
+        rule = _covering_rule(image_rules, group)
+        if rule is None:
+            result.kept.append((candidate.path, "no single image rule covers it now"))
+            continue
+        assert rule.prefix is not None
+        keep = resolved.get(rule.name, KeepTags())
+        cutoff = None if rule.older_than_days is None else now - rule.older_than_days * DAY_S
+        if keep.unresolved:
+            sources = ", ".join(sorted(set(keep.unresolved)))
+            result.kept.append(
+                (candidate.path, f"tag resolver failed for {sources} now (rule {rule.name})")
+            )
+            continue
+        wanted: dict[str, list[str]] = {}
+        for need in keep.needs:
+            wanted.setdefault(need.tag, []).append(need.source)
+        tags = {f"{row.repository}:{row.tag}" for row in group}
+        hit = sorted(tag for tag in tags if tag in wanted)
+        if hit:
+            sources = ", ".join(sorted({source for tag in hit for source in wanted[tag]}))
+            result.kept.append(
+                (
+                    candidate.path,
+                    f"tag {', '.join(hit)} is needed by {sources} now (rule {rule.name})",
+                )
+            )
+            continue
+        names = sorted(set(used.get(_canon_image_id(candidate.path), ())))
+        if names:
+            quoted = ", ".join(f"'{name}'" for name in names)
+            noun = "container" if len(names) == 1 else "containers"
+            result.kept.append((candidate.path, f"used by {noun} {quoted} now (rule {rule.name})"))
+            continue
+        created = group[0].created
+        if rule.older_than_days is not None:
+            if created is None:
+                result.kept.append(
+                    (candidate.path, f"creation time is unreadable now (rule {rule.name})")
+                )
+                continue
+            aged = _aged_days(now, created)
+            assert cutoff is not None
+            if not created < cutoff:
+                result.kept.append(
+                    (
+                        candidate.path,
+                        f"built {aged}d ago, floor is {rule.older_than_days}d "
+                        f"now (rule {rule.name})",
+                    )
+                )
+                continue
+        try:
+            remove_image(candidate.path)
+        except Exception as err:  # noqa: BLE001 - one failure must not stop the rest
+            result.kept.append((candidate.path, str(err) or "removal failed"))
+        else:
+            result.removed.append(candidate.path)
+    return result
