@@ -637,27 +637,24 @@ committed example. Board, tail, events and journal still read the
 live host in fixture mode; the peek route answers the fixture's
 `peek` entry.
 
-The page is vanilla JS and CSS, no framework. A sticky strip names
-fleet counts, the loop state, quota freshness, host load per core and
-disk free. Under it a full-width banner lists only items that need a
-human, or "nothing needs you". The Overview, Board and Log tabs sit
-in the top bar beside the brand. The agents table leads: what runs
-now with a project picker and a filter box (live rows carry a state
-chip and a thin accent on the left edge, finished runs sit behind a
-toggle for six hours); the ticket links to the row detail and an
-empty table names the loop state instead of showing blank. CPU,
-memory and disk sit in one row of equal gauge cards showing the
-actual host values, with the share the loop reserved drawn as a tick
-inside the CPU and memory bars (the loop reserves no disk, so its
-bar carries no tick); quota and capacity sit in the next row, quota
-as bars per window with a reset countdown and a dated stale badge.
-Backend mode, API and schema versions and the server time read as a
-small footer line. The page polls on an interval with an "updated Ns
-ago" stamp, keeps the last data with its age when a poll fails, and
-renders the last good snapshot from local storage at once on load.
-Keys: `j`/`k` move between agent rows, Enter opens the row, `/`
-focuses the filter, `?` lists the keys; every key action also works
-by click.
+The page is vanilla JS and CSS, no framework. Home answers one
+question first (all fine, what runs, what needs me) with the
+server's verdict sentence, the needs-you list, the running agents,
+the per-project pipeline and the tightest limits. Tickets shows the
+pipeline per project with a detail that answers why a ticket waits.
+Limits names every allowance and cap with a "so what" sentence and
+everything held or waiting. Log merges every project's activity.
+The agent pane opens from any agent row with a live peek. The go-to
+palette (`:`) jumps to a ticket, an agent or a view; deep links
+(`#/tickets`, `#/limits`, `#/log`, `#/t/<n>`, `#/a/<id>`) name every
+view. Backend mode, API and schema versions read as a small footer
+line. The freshness line reads "data as of ..." from the snapshot's
+own clock, never the browser's; a failed poll greys the page instead
+of passing old data for current. Keys: `g h`, `g t`, `g l`, `g o`
+switch views, `j`/`k` move, Enter opens, `p` toggles the peek, `n`
+jumps to the first needs-you item, `/` filters, `:` opens go-to, `?`
+lists the keys; every key action also works by click. A
+light/dark/system toggle sits in the top bar.
 
 `coord events` lists what is open (`--all` includes resolved rows);
 `coord wait` blocks until an unresolved event exists (or the timeout,
