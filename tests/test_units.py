@@ -1163,6 +1163,7 @@ class SealTest(unittest.TestCase):
                 ("units.py", "systemctl", "list_units"),
                 ("units.py", "systemctl", "list_all"),
                 ("units.py", "systemctl", "unit_workdirs"),
+                ("units.py", "systemctl", "_show_tree"),
                 ("units.py", "systemctl", STOP_NAME),
                 ("units.py", "systemctl", "slice_set_property_argv"),
                 ("units.py", "systemctl", "slice_start_argv"),
@@ -1277,6 +1278,199 @@ class SealTest(unittest.TestCase):
                     self.assertNotEqual(node.asname, STOP_NAME, name)
                 elif isinstance(node, ast.Constant) and isinstance(node.value, str):
                     self.assertNotIn(STOP_NAME, node.value, name)
+
+
+class AgentUnitsTest(unittest.TestCase):
+    """Ticket 1089: registry ids resolve to units under known prefixes (pure)."""
+
+    def test_id_under_a_known_prefix_resolves(self):
+        self.assertEqual(
+            units.agent_units(["korapy-agent-lib-5"], ["korapy-agent-", "other-"]),
+            {"korapy-agent-lib-5": "korapy-agent-lib-5"},
+        )
+
+    def test_generation_suffix_still_resolves(self):
+        self.assertEqual(
+            units.agent_units(["korapy-agent-lib-5-r2"], ["korapy-agent-"]),
+            {"korapy-agent-lib-5-r2": "korapy-agent-lib-5-r2"},
+        )
+
+    def test_foreign_ids_and_other_prefixes_do_not_resolve(self):
+        self.assertEqual(
+            units.agent_units(["codex-abc", "other-lib-5", "a1"], ["korapy-agent-"]),
+            {},
+        )
+
+    def test_empty_ids_or_prefixes_resolve_nothing(self):
+        self.assertEqual(units.agent_units([], ["korapy-agent-"]), {})
+        self.assertEqual(units.agent_units(["korapy-agent-lib-5"], []), {})
+
+
+def stat_text(pid, comm="agent", utime=0, stime=0, starttime=0):
+    """A /proc/<pid>/stat line with the fields tree_table reads."""
+    rest = ["R", "1", "1", "1", "0", "0", "0", "0", "0", "0", "0"]
+    rest += [str(utime), str(stime), "0", "0", "20", "0", "1", "0", str(starttime)]
+    return f"{pid} ({comm}) {' '.join(rest)} 0 0 0 0 0 0 0\n"
+
+
+class TreeTableTest(unittest.TestCase):
+    """Ticket 1089: one batched read of the named units' process trees."""
+
+    HZ = 100
+    BOOT = 1_799_999_000
+    NOW = 1_800_000_000.0
+    UNIT = "korapy-agent-lib-5"
+
+    def show(self, active="active", main=100, load="loaded"):
+        return f"Id={self.UNIT}.service\nLoadState={load}\nActiveState={active}\nMainPID={main}\n"
+
+    def files(self, start_age_s, cpu_s=5, cmdline="make\x00check\x00", extra=None):
+        """A fake /proc where MainPID 100 has one child 101 of the given age."""
+        starttime = int((self.NOW - start_age_s - self.BOOT) * self.HZ)
+        cpu_ticks = int(cpu_s * self.HZ)
+        found = {
+            "/proc/stat": f"cpu 0 0 0 0 0 0 0 0 0 0\nbtime {self.BOOT}\n",
+            "/proc/100/task/100/children": "101",
+            "/proc/101/stat": stat_text(101, "make", cpu_ticks, 0, starttime),
+            "/proc/101/cmdline": cmdline,
+        }
+        found.update(extra or {})
+        return found
+
+    def show_run(self, stdout="", returncode=0, error=None):
+        return FakeRun(
+            result=done(["systemctl", "show"], returncode=returncode, stdout=stdout),
+            error=error,
+        )
+
+    def reader(self, files):
+        def read(path):
+            try:
+                return files[path]
+            except KeyError:
+                raise FileNotFoundError(f"no file {path}") from None
+
+        def listdir(path):
+            if path == "/proc/100/task":
+                return ["100"]
+            raise OSError(f"no dir {path}")
+
+        return read, listdir
+
+    def no_proc(self):
+        """Seams that fail loudly: dead units never reach /proc."""
+
+        def read(path):
+            raise AssertionError(f"must not read {path}")
+
+        def listdir(path):
+            raise AssertionError(f"must not list {path}")
+
+        return read, listdir
+
+    def test_empty_names_read_nothing(self):
+        fake = self.show_run()
+        read, listdir = self.no_proc()
+        self.assertEqual(units.tree_table([], read=read, listdir=listdir), {})
+        self.assertEqual(fake.calls, [])
+
+    def test_busy_child_reads_alive_with_its_command(self):
+        table = units.tree_table(
+            [self.UNIT],
+            now=self.NOW,
+            run=self.show_run(self.show()),
+            read=self.reader(self.files(start_age_s=840))[0],
+            listdir=self.reader(self.files(start_age_s=840))[1],
+            clock_tick=self.HZ,
+        )
+        self.assertTrue(table[self.UNIT]["alive"])
+        (proc,) = table[self.UNIT]["procs"]
+        self.assertEqual(proc["pid"], 101)
+        self.assertEqual(proc["argv"], ["make", "check"])
+        self.assertAlmostEqual(proc["age_s"], 840, delta=1)
+        self.assertAlmostEqual(proc["cpu_s"], 5, delta=0.5)
+
+    def test_manager_failure_reads_no_table(self):
+        self.assertIsNone(
+            units.tree_table([self.UNIT], run=self.show_run(returncode=1, stdout=""), now=self.NOW)
+        )
+        self.assertIsNone(
+            units.tree_table([self.UNIT], run=self.show_run(error=OSError("no bus")), now=self.NOW)
+        )
+
+    def test_unknown_unit_reads_dead_not_unreadable(self):
+        read, listdir = self.no_proc()
+        table = units.tree_table(
+            [self.UNIT],
+            now=self.NOW,
+            run=self.show_run(self.show(load="not-found", main=0)),
+            read=read,
+            listdir=listdir,
+        )
+        self.assertEqual(table[self.UNIT], {"alive": False, "procs": []})
+
+    def test_inactive_unit_reads_dead(self):
+        read, listdir = self.no_proc()
+        table = units.tree_table(
+            [self.UNIT],
+            now=self.NOW,
+            run=self.show_run(self.show(active="inactive", main=0)),
+            read=read,
+            listdir=listdir,
+        )
+        self.assertEqual(table[self.UNIT], {"alive": False, "procs": []})
+
+    def test_no_main_process_reads_alive_without_children(self):
+        read, listdir = self.no_proc()
+        table = units.tree_table(
+            [self.UNIT],
+            now=self.NOW,
+            run=self.show_run(self.show(main=0)),
+            read=read,
+            listdir=listdir,
+        )
+        self.assertEqual(table[self.UNIT], {"alive": True, "procs": []})
+
+    def test_a_child_that_exits_mid_read_is_skipped(self):
+        files = self.files(start_age_s=840)
+        del files["/proc/101/stat"]
+        table = units.tree_table(
+            [self.UNIT],
+            now=self.NOW,
+            run=self.show_run(self.show()),
+            read=self.reader(files)[0],
+            listdir=self.reader(files)[1],
+            clock_tick=self.HZ,
+        )
+        self.assertTrue(table[self.UNIT]["alive"])
+        self.assertEqual(table[self.UNIT]["procs"], [])
+
+    def test_comm_with_spaces_and_parens_parses(self):
+        files = self.files(start_age_s=10)
+        starttime = int((self.NOW - 10 - self.BOOT) * self.HZ)
+        files["/proc/101/stat"] = stat_text(101, "my (fancy) worker", 500, 0, starttime)
+        table = units.tree_table(
+            [self.UNIT],
+            now=self.NOW,
+            run=self.show_run(self.show()),
+            read=self.reader(files)[0],
+            listdir=self.reader(files)[1],
+            clock_tick=self.HZ,
+        )
+        (proc,) = table[self.UNIT]["procs"]
+        self.assertAlmostEqual(proc["age_s"], 10, delta=1)
+
+    def test_zombie_children_carry_no_command(self):
+        files = self.files(start_age_s=840, cmdline="")
+        table = units.tree_table(
+            [self.UNIT],
+            now=self.NOW,
+            run=self.show_run(self.show()),
+            read=self.reader(files)[0],
+            listdir=self.reader(files)[1],
+            clock_tick=self.HZ,
+        )
+        self.assertEqual(table[self.UNIT]["procs"], [])
 
 
 if __name__ == "__main__":
