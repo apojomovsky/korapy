@@ -1326,6 +1326,7 @@ class RoleOfTest(unittest.TestCase):
 
         self.assertEqual(ghshim.ROLE_FILE, launch.ROLE_FILE)
         self.assertEqual(ghshim.SESSION_ENV, launch.SESSION_VAR)
+        self.assertEqual(reviewcli.SESSION_ENV, launch.SESSION_VAR)
         self.assertEqual(reviewcli.AGENT_ID_ENV, launch.AGENT_ID_VAR)
 
 
@@ -1511,6 +1512,9 @@ class AllowListTest(unittest.TestCase):
         ["auth", "status", "--show-token"],
         ["auth", "status", "--show-token=true"],
         ["auth", "status", "-t"],
+        ["auth", "status", "-t=true"],
+        ["auth", "status", "-at"],
+        ["auth", "status", "-ta"],
         # The token flag before the subcommand: normalization drops the
         # flag and its neighbour together, so the shape must still refuse.
         ["auth", "--show-token", "status"],
@@ -1546,9 +1550,21 @@ class AllowListTest(unittest.TestCase):
         # Review moderation is refused for every role, reviewers included:
         # approvals are recorded with `korapy review record`.
         ["pr", "review", "12", "--approve"],
+        ["pr", "review", "12", "-a", "--body", "LGTM"],
+        ["pr", "review", "12", "--approve=true"],
+        ["pr", "review", "12", "-a=true", "--body", "x"],
+        ["pr", "review", "12", "-abLGTM"],
+        ["pr", "review", "12", "-ca", "--body", "x"],
         ["pr", "review", "12", "--request-changes", "--approve"],
         ["pr", "review", "12", "--dismiss", "--body", "x"],
         ["pr", "review", "12", "--request-changes", "--dismiss"],
+        # Comment shapes allow posting only: editing or deleting a
+        # posted comment is refused for every role.
+        ["issue", "comment", "12", "--edit-last", "--body", "x"],
+        ["issue", "comment", "12", "--delete-last", "--yes"],
+        ["issue", "comment", "12", "--edit-last", "--create-if-none"],
+        ["pr", "comment", "12", "--edit-last", "--body", "x"],
+        ["pr", "comment", "12", "--delete-last", "--yes"],
         # Unknown groups, bare alias names, and subcommands no list
         # entry names: a future gh release adds shapes, and the default
         # refuses them until the list does.
@@ -1564,6 +1580,7 @@ class AllowListTest(unittest.TestCase):
         ["api", "repos/o/r", "-f", "x=1"],
         ["--repo", "o/r", "api", "repos/o/r/issues/12", "-X", "DELETE"],
         ["-Ro/r", "api", "repos/o/r/issues/12", "-X", "DELETE"],
+        ["-H", "github.com", "api", "repos/o/r/issues/12", "-X", "DELETE"],
         ["api", "graphql", "-f", "query=mutation { x }"],
         ["api", "graphql", "-F", "query=@q.graphql"],
     ]
@@ -1598,6 +1615,7 @@ class AllowListTest(unittest.TestCase):
         ["extension", "list"],
         ["auth", "status"],
         ["auth", "status", "--hostname", "example.com"],
+        ["auth", "status", "-h", "example.com"],
         # The unit's push path: git runs `!gh auth git-credential`
         # through the shim on HTTPS-fallback hosts, so `get` stays open
         # while `store` (above) is refused.
@@ -1606,6 +1624,9 @@ class AllowListTest(unittest.TestCase):
         ["api", "repos/o/r/pulls/12"],
         ["-Ro/r", "api", "repos/o/r"],
         ["-Ro/r", "api", "repos/o/r/pulls/12", "-X", "GET"],
+        ["-H", "github.com", "api", "repos/o/r"],
+        ["-Hgithub.com", "api", "repos/o/r"],
+        ["--hostname=github.com", "api", "repos/o/r"],
         ["api", "repos/o/r/pulls/12", "-X", "GET"],
         ["api", "repos/o/r/pulls/12", "--method", "HEAD"],
         ["api", "repos/o/r/pulls/12", "-X", "GET", "-f", "x=1"],
@@ -1666,11 +1687,26 @@ class AllowListTest(unittest.TestCase):
                 ghshim.refusal_for(["pr", "review", "12", "--dismiss", "--body", "x"], role),
             )
 
+    def test_bundle_walk_stops_at_value_taking_shorthands(self):
+        # `-baX` is body `aX`, never approve; `-ht` is hostname `t`,
+        # never show-token. The walk stops at the value letter the
+        # way `gh` stops parsing the cluster, so neither over-denies.
+        self.assertFalse(ghshim._bundle_hits("-baX", "a", ghshim._REVIEW_BOOL_LETTERS))
+        self.assertFalse(ghshim._bundle_hits("-ht", "t", ghshim._AUTH_BOOL_LETTERS))
+        self.assertTrue(ghshim._bundle_hits("-at", "t", ghshim._AUTH_BOOL_LETTERS))
+        self.assertTrue(ghshim._bundle_hits("-ca", "a", ghshim._REVIEW_BOOL_LETTERS))
+        self.assertFalse(ghshim._bundle_hits("--approve", "a", ghshim._REVIEW_BOOL_LETTERS))
+        self.assertFalse(ghshim._bundle_hits("-t", "a", ghshim._AUTH_BOOL_LETTERS))
+        self.assertFalse(ghshim._bundle_hits("-", "t", ghshim._AUTH_BOOL_LETTERS))
+
     def test_token_display_names_the_operator(self):
         for argv in (
             ["auth", "status", "--show-token"],
             ["auth", "status", "--show-token=true"],
             ["auth", "status", "-t"],
+            ["auth", "status", "-t=true"],
+            ["auth", "status", "-at"],
+            ["auth", "status", "-ta"],
         ):
             with self.subTest(argv=argv):
                 for role in self.ROLES:
@@ -1802,6 +1838,9 @@ class ReviewerAllowTest(unittest.TestCase):
         ["pr", "review", "12"],
         ["pr", "review", "12", "--request-changes", "--body", "fix"],
         ["pr", "--repo", "o/r", "review", "12", "--comment", "--body", "lgtm"],
+        # A value shorthand stops the bundle walk: `-baX` is body
+        # `aX`, never approve, so the plain review stays allowed.
+        ["pr", "review", "12", "-baX"],
     ]
 
     def test_reviewer_writes_beyond_comment_and_review_are_refused(self):
@@ -1827,8 +1866,16 @@ class ReviewerAllowTest(unittest.TestCase):
             ["pr", "--repo", "o/r", "edit", "12", "--title", "t"],
             ["pr", "--repo", "o/r", "checkout", "12"],
             ["pr", "review", "12", "--approve"],
+            ["pr", "review", "12", "-a", "--body", "LGTM"],
+            ["pr", "review", "12", "-a=true", "--body", "x"],
+            ["pr", "review", "12", "-abLGTM"],
+            ["pr", "review", "12", "-ca", "--body", "x"],
             ["pr", "review", "12", "--dismiss", "--body", "x"],
+            ["issue", "comment", "12", "--edit-last", "--body", "x"],
+            ["issue", "comment", "12", "--delete-last", "--yes"],
             ["auth", "status", "--show-token"],
+            ["auth", "status", "-t=true"],
+            ["auth", "status", "-at"],
         ):
             with self.subTest(argv=argv):
                 message = ghshim.refusal_for(argv, "reviewer")

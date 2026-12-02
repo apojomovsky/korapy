@@ -176,7 +176,9 @@ _AGENT_READS = frozenset(
 #: comments (the research flow posts `gh issue comment`). The unit's push
 #: path (`auth git-credential get`) lives in the `auth` branch instead,
 #: which checks the third word; no create, edit, close, merge, label or
-#: project shape is allowlisted: those run through korapy verbs.
+#: project shape is allowlisted: those run through korapy verbs. The
+#: comment shapes allow posting only: `--edit-last`, `--delete-last`
+#: and `--create-if-none` are refused by `_edits_comment` below.
 _AGENT_WRITES = frozenset(
     {
         ("issue", "comment"),
@@ -256,22 +258,24 @@ def _command_words(argv):
 def _api_words(words, cmd):
     """The argv `api` analysis reads, or None when this is no `api` call.
 
-    Plain `gh api ...` reads as-is. A leading `-R`/`--repo` pair (the
-    value flag `gh` accepts at root) is stripped, attached short form
-    included, so `gh --repo o/r api ...` and `gh -Ro/r api ...` both
-    read from the `api` word on. Anything else before `api` is a shape
-    `gh` itself rejects, so there is no analysis for it.
+    Plain `gh api ...` reads as-is. A leading `-R`/`--repo` or
+    `-H`/`--hostname` pair (the value flags `gh` accepts at root) is
+    stripped, attached short form included, so `gh --repo o/r api ...`
+    and `gh -Ro/r api ...` both read from the `api` word on. Anything
+    else before `api` is a shape `gh` itself rejects, so there is no
+    analysis for it.
     """
     if not cmd or cmd[0] != "api":
         return None
     if words and words[0] == "api":
         return list(words)
     rest = list(words or [])
-    while len(rest) > 1 and rest[0] in ("-R", "--repo"):
+    while len(rest) > 1 and rest[0] in ("-R", "--repo", "-H", "--hostname"):
         del rest[:2]
     while rest and (
         rest[0].startswith("--repo=")
-        or (rest[0].startswith("-R") and not rest[0].startswith("--") and len(rest[0]) > 2)
+        or rest[0].startswith("--hostname=")
+        or (len(rest[0]) > 2 and rest[0][:2] in ("-R", "-H") and not rest[0].startswith("--"))
     ):
         del rest[:1]
     if rest and rest[0] == "api":
@@ -833,6 +837,13 @@ def refusal_for(argv, role):
         return _refuse(first, role, _OPERATOR_HINT)
     head = (cmd[0], cmd[1])
     shape = " ".join(cmd[:2])
+    if head in _AGENT_WRITES and _edits_comment(words):
+        return _refuse(
+            shape,
+            role,
+            "comments are posted with plain `gh issue comment` or `gh pr comment`, "
+            "never edited or deleted with gh; ask the operator instead",
+        )
     if head in _AGENT_READS or head in _AGENT_WRITES:
         return None
     if head == ("pr", "review"):
@@ -941,27 +952,97 @@ def _api_refusal(words, cmd, role):
     )
 
 
+#: Single-letter boolean flags of `gh pr review`: `-a`/`--approve`,
+#: `-c`/`--comment`, `-r`/`--request-changes`. `-b`/`-F` take values,
+#: so a cluster stops at them the way `gh` stops parsing it.
+_REVIEW_BOOL_LETTERS = frozenset("acr")
+
+#: Single-letter boolean flags across `gh auth`: `-a`/`--active` and
+#: `-t`/`--show-token` on `status`, `-c`/`--clipboard` on login and
+#: refresh, `-f`/`--force` on setup-git, `-w`/`--web` on login. Every
+#: other shorthand takes a value, so a cluster stops at it the way
+#: `gh` stops parsing it.
+_AUTH_BOOL_LETTERS = frozenset("acftw")
+
+
+def _bundle_hits(word, target, bools):
+    """Whether a single-dash flag word sets the `target` shorthand.
+
+    Bare (`-t`), `=`-attached (`-t=true`) and shorthand bundles
+    (`-at`, `-ca`) all count: the cluster before any `=` is walked
+    left to right, and the first boolean letter that is `target`
+    hits. A value-taking or unknown letter stops the walk, the way
+    `gh` stops parsing the cluster there (`-baX` is body `aX`, never
+    approve; `-ht` is hostname `t`, never show-token), and an unknown
+    letter is rejected by `gh` itself, so stopping there stays
+    fail-closed. Residual: a future `gh` adding a new boolean
+    shorthand reopens bundles pairing it before the target.
+    """
+    if not word.startswith("-") or word.startswith("--") or len(word) < 2:
+        return False
+    cluster = word[1:].split("=", 1)[0]
+    for letter in cluster:
+        if letter == target:
+            return True
+        if letter not in bools:
+            return False
+    return False
+
+
 def _has_approve(words):
-    """Whether argv posts an approving review (`--approve`, or `--approve=`)."""
-    return any(word == "--approve" or word.startswith("--approve=") for word in words)
+    """Whether argv posts an approving review.
+
+    `--approve` in bare and `--approve=` form, plus the `-a` short
+    form `gh pr review --help` lists in every spelling: bare, `-a=`
+    attached, and shorthand bundles (`-abLGTM` is approve plus body,
+    `-ca` is comment plus approve). Only consulted for `pr review`,
+    so an unrelated `-a` elsewhere never reaches this match.
+    """
+    return any(
+        word == "--approve"
+        or word.startswith("--approve=")
+        or _bundle_hits(word, "a", _REVIEW_BOOL_LETTERS)
+        for word in words
+    )
 
 
 def _shows_token(words):
     """Whether argv asks `gh` to print the auth token.
 
     `--show-token` in bare and `--show-token=` form, plus the `-t`
-    short form `gh auth status --help` lists. Read from the raw words
-    (normalization drops flags) and only consulted for `auth`, so an
-    unrelated `-t` elsewhere (`pr create -t title`) keeps working.
+    short form `gh auth status --help` lists in every spelling: bare,
+    `-t=` attached, and shorthand bundles (`-at` is active plus
+    show-token). Read from the raw words (normalization drops flags)
+    and only consulted for `auth`, so an unrelated `-t` elsewhere
+    (`pr create -t title`) keeps working.
     """
     return any(
-        word == "--show-token" or word.startswith("--show-token=") or word == "-t" for word in words
+        word == "--show-token"
+        or word.startswith("--show-token=")
+        or _bundle_hits(word, "t", _AUTH_BOOL_LETTERS)
+        for word in words
     )
 
 
 def _has_dismiss(words):
     """Whether argv dismisses a review (`--dismiss`, or `--dismiss=`)."""
     return any(word == "--dismiss" or word.startswith("--dismiss=") for word in words)
+
+
+#: Flags that rewrite or delete a posted comment instead of posting one.
+#: Matched on the raw words (normalization drops flags), bare and `=`
+#: form, the way `_has_approve` matches. Only consulted for the comment
+#: shapes in `_AGENT_WRITES`, so the same words elsewhere are unaffected.
+_COMMENT_EDIT_FLAGS = ("--edit-last", "--delete-last", "--create-if-none")
+
+
+def _edits_comment(words):
+    """Whether argv edits or deletes a comment instead of posting one."""
+    return any(
+        word in _COMMENT_EDIT_FLAGS
+        or any(word.startswith(flag + "=") for flag in _COMMENT_EDIT_FLAGS)
+        for word in words
+    )
 
 
 def _api_write(words):
