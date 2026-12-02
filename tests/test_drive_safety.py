@@ -746,17 +746,16 @@ class DriveStatusTest(unittest.TestCase):
             handle.write('{"event": "pass_end", "at": 2, "exit": "zero"}\n')
         with self.assertRaises(drive.JournalError):
             self.status()
-        try:
+        with self.assertRaises(drive.JournalError) as raised:
             self.status()
-        except drive.JournalError as err:
-            doc = snapshot.build(
-                NOW,
-                "host-1",
-                [],
-                {},
-                {"admission.total_cap": 4, "admission.repo_cap": 0},
-                drive_view=err,
-            )
+        doc = snapshot.build(
+            NOW,
+            "host-1",
+            [],
+            {},
+            {"admission.total_cap": 4, "admission.repo_cap": 0},
+            drive_view=raised.exception,
+        )
         self.assertIn("error", doc["drive"])
 
     def test_pause_file_shows_in_status(self):

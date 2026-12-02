@@ -2979,7 +2979,7 @@ def _gate_all(
         if candidate.project in milestone_projects and candidate.row is not None:
             suffix = milestone_suffix(candidate.row)
         if candidate.request is not None and candidate.row is not None:
-            holder_now = candidate.row.agent if candidate.row is not None else ""
+            holder_now = candidate.row.agent
             effective_kind = route_kind(candidate.request.kind, holder_now)
             if (
                 stop_starts
@@ -8442,8 +8442,10 @@ def _launching_pass_body(
             started += stuck_restarted
         except (board.StoreError, sqlite3.Error) as problem:
             print(f"korapy drive: stuck handling skipped ({problem})", file=err)
+    # Bound on every path: the cap note below reads `total` even when day
+    # tracking is off (its attention reads None then, the cap being off).
+    total = day_units.total if day_units is not None else day_used + started
     if day_today is not None and day_path is not None:
-        total = day_units.total if day_units is not None else day_used + started
         try:
             write_day_count(day_path, day_today, total)
         except OSError as problem:

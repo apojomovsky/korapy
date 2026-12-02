@@ -22,6 +22,9 @@ dependencies = []
 [project.scripts]
 korapy = "korapy.cli:main"
 
+[dependency-groups]
+dev = ["ty==0.0.115"]  # the type checker `uv check` runs; the lockfile pins it
+
 [build-system]
 requires = ["uv_build>=0.13.5,<0.14.0"]
 build-backend = "uv_build"
@@ -32,3 +35,177 @@ required-version = ">=0.13.5"
 [tool.ruff]
 line-length = 100
 target-version = "py311"
+
+[tool.ty]
+
+[tool.ty.rules]
+# Every rule is pinned: error-defaults restate the ty default so an
+# upgrade cannot silently weaken the gate; the rest is measured in
+# #1172 (zero findings enabled, small counts fixed, the four
+# held-off rules record their count and follow-up #1184).
+"abstract-and-final-method" = "error"
+"abstract-class-instantiation" = "error"
+"abstract-method-call" = "error"
+"abstract-method-in-final-class" = "error"
+"assert-type-unspellable-subtype" = "error"
+"call-to-function-with-unknown-signature" = "error"
+"conflicting-declarations" = "error"
+"conflicting-metaclass" = "error"
+"cyclic-class-definition" = "error"
+"cyclic-type-alias-definition" = "error"
+"disjoint-type-is-narrowing" = "error"
+"duplicate-base" = "error"
+"duplicate-kw-only" = "error"
+"escape-character-in-forward-annotation" = "error"
+"final-on-non-method" = "error"
+"final-without-value" = "error"
+"implicit-string-concatenation-in-annotation" = "error"
+"import-not-found" = "error"
+"incompatible-attribute-override" = "error"
+"incompatible-method-override" = "error"
+"incompatible-mutable-override" = "error"
+"incompatible-property-override" = "error"
+"inconsistent-mro" = "error"
+"inconsistent-overload-decorator" = "error"
+"inconsistent-overload-implementation" = "error"
+"index-out-of-bounds" = "error"
+"instance-layout-conflict" = "error"
+"invalid-argument-type" = "error"
+"invalid-assignment" = "error"
+"invalid-attribute-access" = "error"
+"invalid-await" = "error"
+"invalid-base" = "error"
+"invalid-context-manager" = "error"
+"invalid-dataclass" = "error"
+"invalid-dataclass-field-order" = "error"
+"invalid-dataclass-override" = "error"
+"invalid-dataclass-post-init" = "error"
+"invalid-declaration" = "error"
+"invalid-exception-caught" = "error"
+"invalid-explicit-override" = "error"
+"invalid-explicit-return" = "error"
+"invalid-frozen-dataclass-subclass" = "error"
+"invalid-generator-return-type" = "error"
+"invalid-generic-class" = "error"
+"invalid-generic-enum" = "error"
+"invalid-implicit-return" = "error"
+"invalid-implicit-return-in-function-with-stub-body" = "error"
+"invalid-init-type-variable" = "error"
+"invalid-legacy-type-variable" = "error"
+"invalid-match-pattern" = "error"
+"invalid-metaclass" = "error"
+"invalid-module-getattr-call" = "error"
+"invalid-named-tuple" = "error"
+"invalid-newtype" = "error"
+"invalid-parameter-default" = "error"
+"invalid-paramspec" = "error"
+"invalid-protocol" = "error"
+"invalid-raise" = "error"
+"invalid-super-argument" = "error"
+"invalid-syntax-in-forward-annotation" = "error"
+"invalid-total-ordering" = "error"
+"invalid-type-alias-type" = "error"
+"invalid-type-arguments" = "error"
+"invalid-type-checking-constant" = "error"
+"invalid-type-form" = "error"
+"invalid-type-guard-definition" = "error"
+"invalid-type-variable-bound" = "error"
+"invalid-type-variable-constraints" = "error"
+"invalid-type-variable-default" = "error"
+"invalid-typed-dict-field" = "error"
+"invalid-typed-dict-header" = "error"
+"invalid-typed-dict-key" = "error"
+"invalid-typed-dict-statement" = "error"
+"invalid-yield" = "error"
+"isinstance-against-protocol" = "error"
+"isinstance-against-typed-dict" = "error"
+"lost-keyword-for-regular-parameter" = "error"
+"misplaced-overload-decorator" = "error"
+"missing-argument" = "error"
+"missing-attribute" = "error"
+"missing-module-member" = "error"
+"missing-overload-implementation" = "error"
+"missing-slot" = "error"
+"missing-typed-dict-key" = "error"
+"missing-union-attribute" = "error"
+"no-matching-overload" = "error"
+"non-callable-init-subclass" = "error"
+"non-literal-typed-dict-key" = "error"
+"not-callable" = "error"
+"not-iterable" = "error"
+"not-subscriptable" = "error"
+"override-of-final-method" = "error"
+"override-of-final-variable" = "error"
+"parameter-already-assigned" = "error"
+"positional-only-parameter-as-kwarg" = "error"
+"raw-string-type-annotation" = "error"
+"shadowed-type-variable" = "error"
+"static-assert-error" = "error"
+"subclass-of-final-class" = "error"
+"super-call-in-named-tuple-method" = "error"
+"too-many-positional-arguments" = "error"
+"type-assertion-failure" = "error"
+"unavailable-implicit-super-arguments" = "error"
+"unbound-type-variable" = "error"
+"unknown-argument" = "error"
+"unknown-typed-dict-constructor-key" = "error"
+"unresolved-reference" = "error"
+"unsupported-bool-conversion" = "error"
+"unsupported-operator" = "error"
+"zero-stepsize-in-slice" = "error"
+# Enabled: no findings at pin time (ty 0.0.115).
+"ambiguous-protocol-member" = "error"  # no findings at pin time; enabled to freeze the gate
+"blanket-ignore-comment" = "error"  # no findings at pin time; enabled to freeze the gate
+"deprecated" = "error"  # no findings at pin time; enabled to freeze the gate
+"division-by-zero" = "error"  # no findings at pin time; enabled to freeze the gate
+"dynamic-function-decorator-return" = "error"  # no findings at pin time; enabled to freeze the gate
+"experimental-syntax" = "error"  # no findings at pin time; enabled to freeze the gate
+"ineffective-final" = "error"  # no findings at pin time; enabled to freeze the gate
+"invalid-enum-member-annotation" = "error"  # no findings at pin time; enabled to freeze the gate
+"invalid-ignore-comment" = "error"  # no findings at pin time; enabled to freeze the gate
+"invalid-legacy-positional-parameter" = "error"  # no findings at pin time; enabled to freeze the gate
+"invalid-named-tuple-override" = "error"  # no findings at pin time; enabled to freeze the gate
+"mismatched-enum-name" = "error"  # no findings at pin time; enabled to freeze the gate
+"mismatched-namedtuple-name" = "error"  # no findings at pin time; enabled to freeze the gate
+"mismatched-newtype-name" = "error"  # no findings at pin time; enabled to freeze the gate
+"mismatched-paramspec-name" = "error"  # no findings at pin time; enabled to freeze the gate
+"mismatched-sentinel-name" = "error"  # no findings at pin time; enabled to freeze the gate
+"mismatched-type-alias-name" = "error"  # no findings at pin time; enabled to freeze the gate
+"mismatched-typeddict-name" = "error"  # no findings at pin time; enabled to freeze the gate
+"mismatched-typevar-name" = "error"  # no findings at pin time; enabled to freeze the gate
+"mismatched-typevartuple-name" = "error"  # no findings at pin time; enabled to freeze the gate
+"missing-direct-dependency" = "error"  # no findings at pin time; enabled to freeze the gate
+"possibly-missing-attribute" = "error"  # no findings at pin time; enabled to freeze the gate
+"possibly-missing-implicit-call" = "error"  # no findings at pin time; enabled to freeze the gate
+"possibly-missing-import" = "error"  # no findings at pin time; enabled to freeze the gate
+"possibly-missing-submodule" = "error"  # no findings at pin time; enabled to freeze the gate
+"pydantic-discarded-extra-argument" = "error"  # no findings at pin time; enabled to freeze the gate
+"redundant-cast" = "error"  # no findings at pin time; enabled to freeze the gate
+"redundant-condition" = "error"  # no findings at pin time; enabled to freeze the gate
+"redundant-final-classvar" = "error"  # no findings at pin time; enabled to freeze the gate
+"renamed-rule-in-ignore-comment" = "error"  # no findings at pin time; enabled to freeze the gate
+"single-overload" = "error"  # no findings at pin time; enabled to freeze the gate
+"subclass-of-dataclass-with-order" = "error"  # no findings at pin time; enabled to freeze the gate
+"suspicious-type-is-narrowing" = "error"  # no findings at pin time; enabled to freeze the gate
+"truthiness-test-of-callable" = "error"  # no findings at pin time; enabled to freeze the gate
+"truthiness-test-of-iterable" = "error"  # no findings at pin time; enabled to freeze the gate
+"undefined-reveal" = "error"  # no findings at pin time; enabled to freeze the gate
+"unknown-rule-in-ignore-comment" = "error"  # no findings at pin time; enabled to freeze the gate
+"unresolved-global" = "error"  # no findings at pin time; enabled to freeze the gate
+"unsound-yield" = "error"  # no findings at pin time; enabled to freeze the gate
+"unsupported-base" = "error"  # no findings at pin time; enabled to freeze the gate
+"unsupported-dynamic-base" = "error"  # no findings at pin time; enabled to freeze the gate
+"unused-awaitable" = "error"  # no findings at pin time; enabled to freeze the gate
+"unused-ignore-comment" = "error"  # no findings at pin time; enabled to freeze the gate
+"unused-type-ignore-comment" = "error"  # no findings at pin time; enabled to freeze the gate
+"useless-overload-body" = "error"  # no findings at pin time; enabled to freeze the gate
+# Fixed in #1172, then enabled.
+"disjoint-cast" = "error"  # 1 findings across the tree; fixed in #1172
+"possibly-unresolved-reference" = "error"  # 2 findings across the tree; fixed in #1172
+"redundant-condition-strict" = "error"  # 29 findings across the tree; fixed in #1172
+"unsound-assignment" = "error"  # 9 findings across the tree; fixed in #1172
+# Held off: counts at pin time; follow-up #1184.
+"missing-override-decorator" = "ignore"  # 429 findings at pin time; follow-up #1184
+"missing-type-argument" = "ignore"  # 420 findings at pin time; follow-up #1184
+"truthiness-test-of-none-union" = "ignore"  # 64 findings at pin time; follow-up #1184
+"unsound-return" = "ignore"  # 122 findings at pin time; follow-up #1184

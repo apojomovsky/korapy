@@ -136,7 +136,9 @@ def snapshot(pool, ledger, now, *, low_pct):
                     else:
                         windows[window_id] = None
                 read_at = _number(reading.get("read_at"))
-                if windows is not None and read_at is not None and now - read_at <= bound:
+                # `windows` is a fresh dict on this path (built above), so
+                # only the read time decides freshness here.
+                if read_at is not None and now - read_at <= bound:
                     stale, reason = False, None
                 else:
                     stale, reason = True, TOO_OLD

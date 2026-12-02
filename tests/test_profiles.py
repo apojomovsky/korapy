@@ -339,13 +339,13 @@ class LookupGuard(unittest.TestCase):
     def test_a_non_string_unhashable_name_is_exit_4_not_a_bare_type_error(self):
         parsed = profiles.validate({"slim": raw_profile("omp")}, ["provider-a"])
         with self.assertRaises(settings.SettingsError):
-            profiles.lookup(parsed, ["slim"])  # ty: ignore[invalid-argument-type]
+            profiles.lookup(parsed, ["slim"])
 
 
 class DefensiveBranches(unittest.TestCase):
     def test_lookup_with_a_non_dict_parsed_value_is_exit_4(self):
         with self.assertRaises(settings.SettingsError):
-            profiles.lookup(None, "default")  # ty: ignore[invalid-argument-type]
+            profiles.lookup(None, "default")
 
     def test_a_bare_type_schema_entry_checks_the_type_itself(self):
         declarations = {"p": raw_profile("omp", options={"a": "x"})}

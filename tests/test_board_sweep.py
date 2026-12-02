@@ -11,6 +11,7 @@ import io
 import os
 import tempfile
 import unittest
+from collections.abc import Iterable
 from unittest import mock
 
 from korapy import board, boardcli, boardstatus, settings, sync
@@ -61,7 +62,7 @@ class FakeBoardTracker:
         adopt_limit=20,
         ids=None,
         pulls=None,
-        added=(),
+        added: Iterable[str] = (),
         refused=(),
         stopped=None,
         write_errors=None,
@@ -76,7 +77,7 @@ class FakeBoardTracker:
         self.board_adopt_limit = adopt_limit
         self.board_status_ids = dict(ids) if ids is not None else dict(IDS)
         self.pulls = dict(pulls or {})
-        self.added = list(added)
+        self.added: list[str] = list(added)
         self.refused = list(refused)
         self.stopped = stopped
         self.write_errors = dict(write_errors or {})
@@ -126,7 +127,8 @@ class FakeBoardTracker:
         # NOTE: BoardAdopt is (added, kept, refused, stopped): refused
         # lines ride third, kept stays empty in this fake.
         if not hasattr(self, "_adopted_done"):
-            self._adopted_done = set()
+            # Typed: `name in <untyped set>` reads as always true.
+            self._adopted_done: set[str] = set()
         present_numbers = {number for key_repo, number in present if key_repo == repo}
         added = []
         for name in self.added:

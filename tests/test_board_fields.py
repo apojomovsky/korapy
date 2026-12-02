@@ -186,9 +186,11 @@ class ReadingCopyTest(unittest.TestCase):
     def test_reading_copy_is_isolated_both_ways(self):
         extra = {"priority": "high"}
         found = sync._reading(reading(extra=extra))
+        assert isinstance(found.extra, dict)
         found.extra["priority"] = "low"
         self.assertEqual(extra, {"priority": "high"})
         other = sync._reading(reading(extra=extra))
+        assert isinstance(other.extra, dict)
         other.extra["pool"] = "dispatch"
         self.assertEqual(extra, {"priority": "high"})
 

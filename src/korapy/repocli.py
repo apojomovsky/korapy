@@ -53,8 +53,8 @@ def _counts_text(counts):
 def _remove_fresh_backup(path):
     """Remove the backup this run wrote after a refused move. Best effort.
 
-    Call only when this run's `backup_into` returned cleanly: the flag
-    at the call site proves the file is ours. A path alone never proves
+    Call only when this run's `backup_into` returned cleanly: control
+    flow past it proves the file is ours. A path alone never proves
     it, since a concurrent writer can plant the target between selection
     and removal. Earlier backups are never touched; a refused run rotates
     nothing, and a later success prunes by retention.
@@ -261,23 +261,21 @@ def _rename_body(
             " repository name and are not touched by this verb; see #479\n"
         )
         return OK
-    backup_created = False
     try:
         store.backup_into(backup)
-        backup_created = True
     except board.StoreError as problem:
         _err(str(problem), err)
         return USAGE
+    # A backup exists on every path past here (a failed backup returns
+    # above), so a refused rename always removes the fresh backup.
     try:
         counts = store.rename_repo(old, new)
     except board.RenameRefused as problem:
-        if backup_created:
-            _remove_fresh_backup(backup)
+        _remove_fresh_backup(backup)
         _err(str(problem), err)
         return USAGE
     except board.StoreError as problem:
-        if backup_created:
-            _remove_fresh_backup(backup)
+        _remove_fresh_backup(backup)
         _err(str(problem), err)
         return USAGE
     reponame.prune_backups(os.path.dirname(store_path))
