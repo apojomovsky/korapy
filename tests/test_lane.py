@@ -7,7 +7,11 @@ through; a wait past the deadline exits 75. Every run appends one
 journal row the doctor's readiness row reads.
 """
 
+import contextlib
+import io
+import json
 import os
+import tempfile
 import unittest
 
 from korapy import lane
@@ -220,6 +224,67 @@ class RunInLane(unittest.TestCase):
         self.assertEqual(row["exit"], 0)
         self.assertEqual(row["waited_s"], 0.0)
         self.assertGreaterEqual(row["duration_s"], 0.0)
+
+    def test_a_failing_journal_warns_and_keeps_the_command_exit(self):
+        def failing(row):
+            raise OSError("state dir full")
+
+        for exit_code in (0, 3):
+            with self.subTest(exit_code=exit_code):
+                warned = io.StringIO()
+                with contextlib.redirect_stderr(warned):
+                    result = lane.run_in_lane(
+                        "tests",
+                        ["make", "check"],
+                        cwd="/tmp/work",
+                        env=self.env,
+                        slots=3,
+                        wait_s=60.0,
+                        run=runner(exit_code, []),
+                        flock=self.flock.flock,
+                        release=self.flock.release,
+                        sleep=self.clock.sleep,
+                        monotonic=self.clock.monotonic,
+                        now=1700000000.0,
+                        journal=failing,
+                    )
+                self.assertEqual(result.exit_code, exit_code)
+                self.assertIn("journal append failed", warned.getvalue())
+                self.assertEqual(self.flock.held, {})
+
+
+class AppendJournalTrim(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-lane-journal-")
+        self.addCleanup(self.tmp.cleanup)
+        self.env = {"KORAPY_STATE": self.tmp.name}
+
+    def test_rows_older_than_a_day_trim_on_append(self):
+        now = 1700000000.0
+        lane.append_journal({"at": now - lane.DAY_S - 1.0, "name": "tests"}, self.env)
+        lane.append_journal({"at": now - 10.0, "name": "tests"}, self.env)
+        lane.append_journal({"at": now, "name": "tests"}, self.env)
+        self.assertEqual(
+            [row["at"] for row in lane.read_journal(self.env)],
+            [now - 10.0, now],
+        )
+
+    def test_a_row_on_the_window_edge_is_kept(self):
+        now = 1700000000.0
+        lane.append_journal({"at": now - lane.DAY_S, "name": "tests"}, self.env)
+        lane.append_journal({"at": now, "name": "tests"}, self.env)
+        self.assertEqual(len(lane.read_journal(self.env)), 2)
+
+    def test_timeless_and_unparseable_lines_survive_the_trim(self):
+        path = lane.journal_path(self.env)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("not json\n")
+            handle.write(json.dumps({"name": "tests"}) + "\n")
+        lane.append_journal({"at": 1700000000.0, "name": "tests"}, self.env)
+        rows = lane.read_journal(self.env)
+        self.assertEqual(len(rows), 2)
+        self.assertNotIn("at", rows[0])
 
 
 class JournalStats(unittest.TestCase):

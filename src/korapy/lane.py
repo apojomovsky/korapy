@@ -27,6 +27,7 @@ import json
 import math
 import os
 import subprocess
+import sys
 from dataclasses import dataclass
 
 from korapy import paths, settings
@@ -181,11 +182,47 @@ def live_run(argv, cwd):
     return proc.returncode
 
 
+def _journal_recent(text, now):
+    """Whether one journal line survives the append trim: recent or timeless.
+
+    Pure: a line older than the readiness read window is dropped, and a
+    line without a readable timestamp is kept, never dropped on a guess.
+    """
+    if now is None or not math.isfinite(now):
+        return True
+    try:
+        parsed = json.loads(text)
+        at = float(parsed.get("at"))
+    except (ValueError, TypeError, AttributeError):
+        return True
+    if not math.isfinite(at):
+        return True
+    return at >= now - DAY_S
+
+
 def append_journal(row, env=None):
-    """Append one journal row, creating the lane dir on first use."""
+    """Append one journal row, dropping rows older than the read window.
+
+    Creates the lane dir on first use. Only the last day feeds
+    `day_stats`, so rows older than that are unread evidence:
+    trimming them on append keeps the journal bounded no matter how
+    long the host lives, and the doctor stops re-parsing ancient rows
+    on every run.
+    """
     os.makedirs(lane_dir(env), exist_ok=True)
-    with open(journal_path(env), "a", encoding="utf-8") as handle:
-        handle.write(json.dumps(row, sort_keys=True) + "\n")
+    path = journal_path(env)
+    try:
+        with open(path, encoding="utf-8") as handle:
+            lines = handle.read().splitlines()
+    except OSError:
+        lines = []
+    try:
+        now = float(row.get("at"))
+    except (TypeError, ValueError, AttributeError):
+        now = None
+    kept = [text for text in lines if _journal_recent(text, now)]
+    kept.append(json.dumps(row, sort_keys=True))
+    paths.atomic_write_text(path, "".join(text + "\n" for text in kept))
 
 
 def read_journal(env=None, read=None):
@@ -243,7 +280,9 @@ def run_in_lane(
     appends the journal row. Past the deadline with no free slot the
     waiter leaves with LaneTimeout (exit 75). `run` is required, so a
     missed fake fails closed instead of running the suite outside the
-    lane; `journal` defaults to the live file append. Returns the
+    lane; `journal` defaults to the live file append. A journal write
+    that fails warns on stderr and still returns the RunResult, so a
+    full state dir never masks the command's own exit. Returns the
     RunResult with the command's exit unchanged.
     """
     append = journal if journal is not None else (lambda row: append_journal(row, env))
@@ -263,16 +302,19 @@ def run_in_lane(
     finally:
         release(handle)
     duration_s = monotonic() - start
-    append(
-        {
-            "schema_version": SCHEMA_VERSION,
-            "at": now,
-            "name": name,
-            "waited_s": waited_s,
-            "duration_s": duration_s,
-            "exit": exit_code,
-        }
-    )
+    try:
+        append(
+            {
+                "schema_version": SCHEMA_VERSION,
+                "at": now,
+                "name": name,
+                "waited_s": waited_s,
+                "duration_s": duration_s,
+                "exit": exit_code,
+            }
+        )
+    except OSError as err:
+        print(f"korapy lane: journal append failed: {err}", file=sys.stderr)
     return RunResult(exit_code=exit_code, waited_s=waited_s, duration_s=duration_s)
 
 
