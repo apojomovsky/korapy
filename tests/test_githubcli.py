@@ -1082,10 +1082,14 @@ class ProductionWiringTest(SetupRootCase):
         with (
             mock.patch("os.getcwd", return_value=self.root),
             mock.patch("korapy.github.gh.run", fake_run),
-            # The production factories default to the shared bucket; the
-            # suite tripwire forbids it, so the default factory serves
-            # the established fake pacer instead. The run and git seams
-            # stay the only production seams under test.
+            # The token fetch runs past the shim (`run_past_shim`), not
+            # through `run` by name, so the same fake covers both gh
+            # entry points. The production factories default to the
+            # shared bucket; the suite tripwire forbids it, so the
+            # default factory serves the established fake pacer instead.
+            # The run and git seams stay the only production seams under
+            # test.
+            mock.patch("korapy.github.gh.run_past_shim", fake_run),
             mock.patch("korapy.github.gh._pacer", lambda: FakePacer()),
             contextlib.redirect_stdout(io.StringIO()) as out,
         ):
