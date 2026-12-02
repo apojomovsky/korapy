@@ -30,8 +30,8 @@ pub enum Action {
     MoveUp,
     /// Move the selection by one row.
     MoveDown,
-    /// Move by a count (`5j`).
-    MoveCount,
+    /// Move by a count (`5j` carries 5).
+    MoveCount(u32),
     /// First row.
     FirstRow,
     /// Last row.

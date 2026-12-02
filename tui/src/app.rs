@@ -283,9 +283,14 @@ fn update_key(app: &mut App, key: &str) -> Vec<Effect> {
         }
         app.keys.count = None;
     }
-    // A digit extends the pending count: `5j` moves five rows.
+    // A digit extends the pending count: `5j` moves five rows. A
+    // lone `0` never starts one: `0` alone carries no count, while
+    // the `0` in `10` still extends the pending one.
     if key.len() == 1 && key.bytes().all(|b| b.is_ascii_digit()) {
         let digit = u32::from(key.bytes().next().unwrap_or(b'0') - b'0');
+        if digit == 0 && app.keys.count.is_none() {
+            return Vec::new();
+        }
         let count = app.keys.count.unwrap_or(0);
         app.keys.count = Some(count.saturating_mul(10).saturating_add(digit));
         return Vec::new();
@@ -307,10 +312,11 @@ fn update_key(app: &mut App, key: &str) -> Vec<Effect> {
 /// each pane group dispatches to its slot's stub handler so T2, T3
 /// and later tickets never edit the same match arm.
 fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
-    // The pending count is only spent by the arms that honor it
-    // (the step motions): a count before any other action stays
-    // parked for the next step motion instead of evaporating.
-    let count = app.keys.count;
+    // The pending count spends on exactly one dispatched action and
+    // only the step motions honor it (section 3 allows counts on
+    // `j`/`k` only): a count before any other action evaporates
+    // instead of parking across unrelated keys.
+    let count = app.keys.count.take();
     match action {
         Some(Action::BackOrQuit) => {
             if app.screen == Screen::Home {
@@ -343,18 +349,17 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
         // replaces this arm with its dispatcher. Unmapped keys stay
         // quiet.
         Some(Action::Help) | Some(Action::CommandLine) | None => Vec::new(),
-        Some(home_action) => {
-            // A count turns a step motion into a counted one, and
-            // only that arm spends it.
-            let home_action = match (count, home_action) {
-                (Some(_), Action::MoveUp) | (Some(_), Action::MoveDown) => {
-                    app.keys.count.take();
-                    Action::MoveCount
-                }
-                _ => home_action,
+        Some(home_action @ (Action::MoveUp | Action::MoveDown)) => {
+            // A count rides along into the motion: `5j` reaches the
+            // Home slot as one counted motion, so T2 moves five rows
+            // without editing this arm.
+            let home_action = match count {
+                Some(n) => Action::MoveCount(n),
+                None => home_action,
             };
             home::on_action(&mut app.home, home_action)
         }
+        Some(home_action) => home::on_action(&mut app.home, home_action),
     }
 }
 
@@ -456,8 +461,12 @@ impl App {
             Err(_) => {
                 self.missed += 1;
                 // A wrong token keeps its own sentence: a later failed
-                // poll must not flip it back to the down state.
-                if !matches!(self.footer, Some(Footer::WrongToken)) {
+                // poll must not flip it back to the down state. And
+                // before the first read the waiting line stays: a
+                // failed first poll must not flip waiting to down.
+                let waiting_for_first =
+                    self.snapshot.is_none() && matches!(self.footer, Some(Footer::Waiting { .. }));
+                if !matches!(self.footer, Some(Footer::WrongToken)) && !waiting_for_first {
                     let age_s = self.footer_age().unwrap_or(0);
                     self.footer = Some(Footer::Down { age_s });
                 }
@@ -651,27 +660,50 @@ mod tests {
     #[test]
     fn a_count_turns_a_step_motion_into_a_counted_one() {
         // `5j` parks the count, then resolves through the key table
-        // as a counted motion instead of a single step.
+        // as one counted motion: the 5 rides along into the Home
+        // slot instead of evaporating.
         let mut app = app_with_snapshot();
         assert_eq!(press(&mut app, "5"), Vec::new());
         assert_eq!(app.keys.count, Some(5));
         assert_eq!(press(&mut app, "j"), Vec::new());
         assert_eq!(app.keys.count, None, "the count clears once used");
         assert_eq!(app.keys.prefix, None);
+        assert_eq!(app.home.last_count, Some(5), "the count reaches the motion");
         assert!(!app.quit);
     }
 
     #[test]
-    fn a_count_before_a_non_step_action_stays_parked() {
-        // `5G` jumps to the last row but spends no count: only a
-        // step motion consumes the pending count, so a later `j`
-        // still moves by five instead of the `5` evaporating.
+    fn a_count_clears_on_every_dispatched_action() {
+        // Section 3 allows counts on `j`/`k` only: `5G` jumps to the
+        // last row and spends the count doing it, so a later `j`
+        // moves one row instead of five.
         let mut app = app_with_snapshot();
         assert_eq!(press(&mut app, "5"), Vec::new());
         assert_eq!(press(&mut app, "G"), Vec::new());
-        assert_eq!(app.keys.count, Some(5), "a non-step action spends no count");
+        assert_eq!(app.keys.count, None, "a non-step action clears the count");
         assert_eq!(press(&mut app, "j"), Vec::new());
-        assert_eq!(app.keys.count, None, "the next step motion spends it");
+        assert_eq!(
+            app.home.last_count, None,
+            "`5G` then `j` moves one row, not five"
+        );
+        assert!(!app.quit);
+    }
+
+    #[test]
+    fn a_lone_zero_starts_no_count() {
+        // `0` alone carries no count: `0j` is one single step, while
+        // the `0` in `10j` still extends the pending count to ten.
+        let mut app = app_with_snapshot();
+        assert_eq!(press(&mut app, "0"), Vec::new());
+        assert_eq!(app.keys.count, None, "a lone `0` parks no count");
+        assert_eq!(press(&mut app, "j"), Vec::new());
+        assert_eq!(app.home.last_count, None);
+        let mut app = app_with_snapshot();
+        assert_eq!(press(&mut app, "1"), Vec::new());
+        assert_eq!(press(&mut app, "0"), Vec::new());
+        assert_eq!(app.keys.count, Some(10));
+        assert_eq!(press(&mut app, "j"), Vec::new());
+        assert_eq!(app.home.last_count, Some(10));
         assert!(!app.quit);
     }
 
@@ -981,6 +1013,31 @@ mod tests {
             app.footer,
             Some(Footer::WrongToken),
             "a later miss must not overwrite the wrong-token sentence"
+        );
+    }
+
+    #[test]
+    fn a_failed_first_poll_keeps_waiting() {
+        use crate::client::ClientError;
+        use crate::render::footer_line;
+        // Startup sets the waiting footer; the first poll failing
+        // must not flip it to down before any read happened.
+        let mut app = App {
+            footer: Some(Footer::Waiting {
+                addr: "127.0.0.1:8420".to_string(),
+            }),
+            ..Default::default()
+        };
+        app.note_fetch(Err(ClientError::Down("refused".to_string())));
+        assert_eq!(app.missed, 1, "the miss still counts");
+        assert!(
+            matches!(app.footer, Some(Footer::Waiting { .. })),
+            "waiting survives the failed first poll"
+        );
+        assert!(
+            footer_line(&app).contains("no snapshot yet (trying"),
+            "the screen still names the address it tries, got {:?}",
+            footer_line(&app)
         );
     }
 

@@ -37,12 +37,16 @@ fn as_of_line(app: &App) -> String {
         Some(doc) => match &doc.fleet_header {
             Some(header) => {
                 let host = clean(header.host.as_deref().unwrap_or(words::UNKNOWN_HOST));
+                // The clock text is server text too: it runs
+                // through the same clean as the host, so an
+                // escape sequence in `now_iso` can never move the
+                // cursor or the terminal state.
                 let when = header
                     .now_iso
                     .as_deref()
                     .and_then(|iso| iso.split('T').nth(1))
-                    .and_then(|time| time.split('.').next())
-                    .unwrap_or("--");
+                    .map(|time| clean(time.split('.').next().unwrap_or("--")))
+                    .unwrap_or_else(|| "--".to_string());
                 format!(
                     "{host}  {}{when}, {}",
                     words::DATA_AS_OF,
@@ -280,6 +284,30 @@ mod tests {
         let line = footer_line(&app);
         assert_eq!(line, refusal, "refused data never reaches the screen");
         assert!(!line.contains("host-1"));
+    }
+
+    #[test]
+    fn an_escape_in_now_iso_never_reaches_the_screen() {
+        // A server clock text carrying an escape sequence renders
+        // its readable prefix only: the footer cleans it first.
+        let mut app = app_with_read();
+        app.snapshot
+            .as_mut()
+            .unwrap()
+            .fleet_header
+            .as_mut()
+            .unwrap()
+            .now_iso = Some("2026-11-07T19:42:16\x1b[2J".to_string());
+        app.footer = Some(Footer::Ok { age_s: 0 });
+        let line = footer_line(&app);
+        assert!(
+            line.contains("19:42:16"),
+            "the readable clock survives cleaning, got {line:?}"
+        );
+        assert!(
+            !line.contains('\u{1b}'),
+            "no escape reaches the screen, got {line:?}"
+        );
     }
 
     #[test]

@@ -16,6 +16,10 @@ pub struct HomeState {
     pub fold_ended: bool,
     /// Which pane holds focus.
     pub focus: Pane,
+    /// The count the last motion carried (`5j` records 5, a plain
+    /// `j` clears it). T2 replaces this stub bookkeeping with the
+    /// real row motion; until then it pins the count handoff.
+    pub last_count: Option<u32>,
 }
 
 fn focus_next(pane: Pane) -> Pane {
@@ -40,6 +44,14 @@ fn focus_prev(pane: Pane) -> Pane {
 /// search rows; until then they resolve and stay quiet.
 pub fn on_action(state: &mut HomeState, action: Action) -> Vec<Effect> {
     match action {
+        Action::MoveCount(n) => {
+            state.last_count = Some(n);
+            Vec::new()
+        }
+        Action::MoveUp | Action::MoveDown => {
+            state.last_count = None;
+            Vec::new()
+        }
         Action::FoldEnded => {
             state.fold_ended = !state.fold_ended;
             Vec::new()
@@ -81,7 +93,7 @@ mod tests {
         for action in [
             Action::MoveUp,
             Action::MoveDown,
-            Action::MoveCount,
+            Action::MoveCount(5),
             Action::FirstRow,
             Action::LastRow,
             Action::HalfDown,
