@@ -67,7 +67,7 @@ every other setting and read in exactly one place. The bound is
 wall-clock around `run`, measured through the injected `now`, so
 it includes pacer `acquire` naps (each retried call runs
 `paced_run`, whose `acquire` can nap up to `GRAPHQL_MAX_WAIT_S`)
-as well as the reset sleeps and the calls themselves. Past the bound the verb gives up with
+as well as the reset sleeps and the calls themselves. An `acquire` raise inside a retried call propagates as that give-up (exit 3 naming the reset) and never re-enters the retry loop. Past the bound the verb gives up with
 exit 3 (GitHub unreachable), and the message names the reset
 time, for example `rate limited until 2026-01-02T03:04:05Z;
 giving up after 1800s`. A give-up is never a bare exit 1: exit 1
@@ -323,7 +323,8 @@ cache. `docs/commands.md` updates ride with the verb PRs.
    lack them) never trip the corrupt-state backoff. Tests with
    fake `run`, clock and sleep: reset read from `rate_limit`
    not guessed, bound honored as wall-clock around `run` (reset
-   sleeps, calls, and pacer naps), give-up
+   sleeps, calls, and pacer naps), an `acquire` raise
+   propagating as the give-up without re-entering the loop, give-up
    exits 3 naming the reset, safe verbs retried, bare comment
    retry on rate-limit answers but `--expect` required past a
    timeout, merged-at-pinned-head returns the SHA, `merge_sha
