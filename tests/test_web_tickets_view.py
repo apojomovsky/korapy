@@ -307,7 +307,7 @@ class TicketsWords(unittest.TestCase):
         self.assertIsNotNone(match, "words.js names the stuck thresholds")
         assert match is not None
         found = dict(re.findall(r'"([^"]+)"\s*:\s*(\d+)', match.group(1)))
-        want = {stage: seconds for stage, seconds in tickets.STUCK_AFTER_S.items()}
+        want = dict(tickets.STUCK_AFTER_S.items())
         self.assertEqual({stage: int(found[stage]) for stage in want}, want)
 
     def test_project_modes_match_the_tracker_variants(self):

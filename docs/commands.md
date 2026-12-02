@@ -106,6 +106,11 @@ verbs is [`guide.md`](guide.md); every setting they read is listed in
 
 ## Takeoff checks
 
+The local lint gate behind the checks is `make lint`: the format
+check plus `ruff check` with the measured rule set and the seam bans
+configured in `pyproject.toml` (`make check` adds the type check and
+the suite).
+
 `korapy takeoff` gates a worktree on eight checks: the remote base (read fresh with `git ls-remote`, never from a local tracking ref), the ticket worktree (under the `git.worktrees` root, on a `git.branch` ticket branch, clean, merged up with the base), the commit rules (`git.commits.conventional`), the em-dash rule (`checks.no_em_dash`), the PR body link and review record, the leak guard, the approving review record on the head commit (`review.required`), and the `checks.takeoff` commands (`checks.test` by default, `--test` adds it when it is not already listed; a command that runs past `checks.timeout_s`, 1800 seconds by default, fails the check). A command that a project's `[heavy]` table lists runs through the heavy lane instead of beside it: in a transient scope with CPU and memory limits from the lane budget, with role `takeoff`, recording one ledger row per run with the host cores, memory and interpreter; an unlisted command runs as before. Takeoff exits 0 when every check passes, 1 on a failure, 3 when the remote cannot be read or a lane scope cannot be created, and 4 on usage or configuration. Each check reports `ok`, `FAIL` (with its fix line), `skipped`, or `planned`; rows that echo repository content are scrubbed with the leak guard's terms, so takeoff output never names a private term and is safe to paste into a PR. Repeatable `--skip NAME` waives one policy check (`commits`, `em-dash`, `body`, `leak`, `review` or `checks`) and records the skip: the `--json` row carries `skipped_by: "flag"` with detail `skipped by --skip NAME`, and the text line reads `takeoff NAME: skipped - skipped by --skip NAME`. A skip turned off in config reports `skipped_by: "config"` instead. The identity checks (`base`, `worktree`) establish what is being gated and cannot be skipped, and an unknown check name is refused; both are exit 4. `--plan` reports each configured command as a `planned` row with the command string as detail, without running anything; exit codes mirror the resolved rows.
 
 ## Release

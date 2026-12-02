@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# pre-commit: format check plus a staged-line scan. No tests here: the
-# full suite is the CI and takeoff gate, not a per-commit gate, so a
-# commit pays seconds, not minutes. Install with: make setup-hooks
+# pre-commit: format check, ruff check, plus a staged-line scan. No
+# tests here: the full suite is the CI and takeoff gate, not a
+# per-commit gate, so a commit pays seconds, not minutes. Install with:
+# make setup-hooks
 #
-# Two gates, both on staged content. The format check reads the worktree
-# files of the staged Python names, which is exact whenever the index
-# matches the worktree and approximate when it does not; the scan reads
-# the staged diff itself, so it is always exact. Anything the hook
-# misses, `make check` and CI still catch.
+# Three gates, all on staged content. The format and ruff checks read
+# the worktree files of the staged Python names, which is exact whenever
+# the index matches the worktree and approximate when it does not; the
+# scan reads the staged diff itself, so it is always exact. Anything the
+# hook misses, `make check` and CI still catch.
 set -uo pipefail
 
 # Git exports GIT_DIR, GIT_INDEX_FILE and friends for the repo being
@@ -20,6 +21,11 @@ if [ "${#staged_py[@]}" -gt 0 ]; then
     out=$(uv format --check --preview-features format-command -- "${staged_py[@]}" 2>&1) || {
         printf '%s\n' "$out" >&2
         echo "pre-commit: format check failed (run: make format)" >&2
+        exit 1
+    }
+    out=$(uv run --locked ruff check -- "${staged_py[@]}" 2>&1) || {
+        printf '%s\n' "$out" >&2
+        echo "pre-commit: ruff check failed (run: make lint)" >&2
         exit 1
     }
 fi

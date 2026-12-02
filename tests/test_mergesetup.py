@@ -133,12 +133,12 @@ class Load(unittest.TestCase):
         return git
 
     def test_outside_a_clone_reads_as_no_reading(self):
-        git = lambda args, cwd: proc("", 1)  # noqa: E731
+        git = lambda args, cwd: proc("", 1)  # noqa: E731 - one-line test fake
         self.assertIsNone(mergesetup.load(git, self.tmp.name, available_fn=lambda: True))
 
     def test_a_rev_parse_failure_with_clone_markers_warns_instead_of_vanishing(self):
         self.write_attributes("*.py merge=mergiraf\n")
-        git = lambda args, cwd: proc("", 1)  # noqa: E731
+        git = lambda args, cwd: proc("", 1)  # noqa: E731 - one-line test fake
         setup = mergesetup.load(git, self.tmp.name, available_fn=lambda: True)
         assert setup is not None
         self.assertIsNone(setup.driver_value)

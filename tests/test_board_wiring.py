@@ -276,7 +276,7 @@ class MirrorSplitTest(WiringCase):
         self.assertEqual(code, 0)
         self.assertIn(("write", APP, 1, "agent", "agent-1"), app.calls)
         self.assertNotIn(("write", DEMO, 7, "agent", "agent-1"), demo.calls)
-        queued = [row for row in self.store.queued_writes()]
+        queued = list(self.store.queued_writes())
         self.assertEqual([(row.repo, row.number) for row in queued], [(DEMO, 7)])
 
     def test_unknown_repo_is_exit_four_naming_the_repo(self):
