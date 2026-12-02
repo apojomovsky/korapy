@@ -56,7 +56,10 @@ OK, UNREACHABLE, USAGE = 0, 3, 4
 #: null when the unit is idle, dead or unread. A busy row reads its
 #: command as `doing` instead of `stalled`, so a long suite shows what
 #: it runs and for how long.
-SCHEMA_VERSION = 10
+#: Version 11 adds the agent `status` word: the one server-decided
+#: status per row (`dashboard.agent_status`), read verbatim by the web
+#: pane, Home and Tickets views and the TUI, so no client classifies.
+SCHEMA_VERSION = 11
 
 #: Sections whose `{"error"}` body marks the server degraded.
 #: The one owner of the section names; `serve` reads through this.
@@ -160,7 +163,38 @@ def _live_command(entry, state, trees, host, now):
     )
 
 
-def _agent_row(entry, state, now=None, *, board_titles=None, repo_maps=None, trees=None, host=None):
+def _quiet_after_s(stale_s):
+    """The bound the status word reads, else the registry default (pure).
+
+    The one fallback for the quiet bound: `registry.default_config`
+    owns the default, and every row resolves through it, so tuning
+    `registry.stale_s` moves the server word together with the stamped
+    header. An unusable bound (missing, non-numeric, non-positive)
+    reads as the default, never as no bound.
+    """
+    from korapy import registry
+
+    if (
+        isinstance(stale_s, bool)
+        or not isinstance(stale_s, (int, float))
+        or not math.isfinite(stale_s)
+        or stale_s <= 0
+    ):
+        return registry.default_config()["stale_s"]
+    return stale_s
+
+
+def _agent_row(
+    entry,
+    state,
+    now=None,
+    *,
+    board_titles=None,
+    repo_maps=None,
+    trees=None,
+    host=None,
+    quiet_after_s=None,
+):
     """One agent row from a registry entry and its status (pure).
 
     Fields missing on the entry read as null, never absent, except the
@@ -175,7 +209,10 @@ def _agent_row(entry, state, now=None, *, board_titles=None, repo_maps=None, tre
     `title` is the ticket's board title
     through `_row_title` (null when the ticket is unknown); `project` is
     the ticket's project, so an agent on a known ticket is never grouped
-    under "no project".
+    under "no project". `status` is the one server-decided status word
+    (`dashboard.agent_status` over the built row); `quiet_after_s` is
+    the bound it reads, falling back to the registry default through
+    `_quiet_after_s` when unusable.
     """
     from korapy import dashboard, profiles, registry
 
@@ -196,7 +233,7 @@ def _agent_row(entry, state, now=None, *, board_titles=None, repo_maps=None, tre
             panel = dashboard.agent_state(entry, state, moment, command=command)
     except Exception:  # noqa: BLE001 - a broken note never breaks the row
         panel = {"derived": "unknown", "idle_s": "unknown", "doing": "unknown"}
-    return {
+    row = {
         "id": entry.get("id"),
         "project": ticket.get("project") or None,
         "repo": held[0] if held else None,
@@ -216,6 +253,8 @@ def _agent_row(entry, state, now=None, *, board_titles=None, repo_maps=None, tre
         "last_seen": entry.get("last_seen"),
         "note": entry.get("note"),
     }
+    row["status"] = dashboard.agent_status(row, _quiet_after_s(quiet_after_s))
+    return row
 
 
 def _sort_key(row):
@@ -282,7 +321,13 @@ def default_unit_trees(entries, prefixes, host):
 
 
 def _agents_and_header(
-    registry_view, now=None, board_titles=None, repo_maps=None, trees=None, host=None
+    registry_view,
+    now=None,
+    board_titles=None,
+    repo_maps=None,
+    trees=None,
+    host=None,
+    quiet_after_s=None,
 ):
     """`(fleet_header, agents)`: both error when the registry cannot be read."""
     rows = [
@@ -294,6 +339,7 @@ def _agents_and_header(
             repo_maps=repo_maps,
             trees=trees,
             host=host,
+            quiet_after_s=quiet_after_s,
         )
         for entry, state in registry_view
     ]
@@ -597,8 +643,9 @@ def build(
     exception collecting them raised; None reads no decisions, never
     an error, since decisions only exist after a sync writes them.
     `stale_s` is the registry's quiet bound in seconds, stamped on the
-    fleet header for clients that derive quiet agents; None leaves the
-    key absent, like `project_shares`. `unit_trees` maps unit names to
+    fleet header and read by the agent `status` word; None leaves the
+    key absent and the word falls back to the registry default, like
+    `project_shares`. `unit_trees` maps unit names to
     their `units.tree_table` readings for the rows' command facts; None
     reads every row heartbeat-only, exactly as before.
     `projects_view` is the list `collect_kwargs` builds from
@@ -625,6 +672,7 @@ def build(
                 repo_maps=repo_maps,
                 trees=unit_trees,
                 host=host,
+                quiet_after_s=_quiet_after_s(stale_s),
             )
         except Exception as exc:  # noqa: BLE001 - one broken section must not break the rest
             header = agents = _section_error(exc)

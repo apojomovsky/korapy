@@ -409,11 +409,13 @@ class TicketsSource(unittest.TestCase):
         app = next_text("app.js")
         self.assertIn("data-status", app)
         self.assertIn("setAttribute", app)
-        # Status words reach cards through the shared classifier in the
-        # agent pane module, which itself reads the AGENT_STATUSES
-        # table: one owner, no per-view copies.
-        self.assertIn("agentStatus", app)
-        self.assertNotIn("function agentStatus(", app)
+        # Status words reach cards through the shared server-word
+        # reader in the agent pane module, which passes the snapshot
+        # word through untouched: one owner, no per-view copies and
+        # no client-side classifier.
+        self.assertIn("rowStatus", app)
+        self.assertNotIn("agentStatus", app)
+        self.assertNotIn("function rowStatus(", app)
         self.assertIn("AGENT_STATUSES", next_text("agent.js"))
 
     def test_views_keep_landmarks_and_headings(self):
