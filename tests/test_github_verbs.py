@@ -508,6 +508,41 @@ class CommentTest(unittest.TestCase):
             self.assertEqual(tracker.posted, [])
             self.assertEqual(tracker.calls, [])
 
+    def test_a_multiline_expect_is_exit_4_and_posts_nothing(self):
+        for expect in ("first\nsecond", "first\r\nsecond", "trailing\n", "first\x0bsecond"):
+            tracker = FakeTracker(make_item(), comments=("first\nsecond",))
+            code, _, err = run_comment(
+                REPO,
+                NUMBER,
+                body="the decision",
+                expect=expect,
+                tracker=tracker,
+            )
+            self.assertEqual(code, 4, msg=f"expect={expect!r}")
+            self.assertIn("--expect", err)
+            self.assertEqual(tracker.posted, [])
+            self.assertEqual(tracker.calls, [])
+
+    def test_an_empty_body_is_exit_4_and_lists_nothing(self):
+        tracker = FakeTracker(make_item(), comments=("hello",))
+        code, _, err = run_comment(REPO, NUMBER, body="", tracker=tracker)
+        self.assertEqual(code, 4)
+        self.assertIn("empty body", err)
+        self.assertEqual(tracker.posted, [])
+        self.assertEqual(tracker.calls, [])
+
+    def test_an_empty_body_file_is_exit_4_and_lists_nothing(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-verbs-") as tmp:
+            path = os.path.join(tmp, "body.md")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("")
+            tracker = FakeTracker(make_item(), comments=("hello",))
+            code, _, err = run_comment(REPO, NUMBER, body_file=path, tracker=tracker)
+        self.assertEqual(code, 4)
+        self.assertIn("empty body", err)
+        self.assertEqual(tracker.posted, [])
+        self.assertEqual(tracker.calls, [])
+
     def test_a_body_file_posts_its_text(self):
         with tempfile.TemporaryDirectory(prefix="korapy-verbs-") as tmp:
             path = os.path.join(tmp, "body.md")
@@ -673,6 +708,45 @@ class ReadRateLimitTest(unittest.TestCase):
 
         with self.assertRaises(ghmod.GhError):
             read_rate_limit(blow_up)
+
+
+class VerbErrorPrefixTest(unittest.TestCase):
+    def test_a_verb_error_names_the_verb_not_setup(self):
+        forge = FakeForge(make_pr())
+        code, _, err = run_pr_state("not a repo", NUMBER, forge=forge)
+        self.assertEqual(code, 4)
+        self.assertIn("pr-state:", err)
+        self.assertNotIn("setup", err)
+
+    def test_a_pr_merge_head_error_names_pr_merge_not_setup(self):
+        forge = FakeForge(make_pr())
+        code, _, err = run_pr_merge(
+            REPO, NUMBER, head="short", method="squash", forge=forge, locker=FakeLock()
+        )
+        self.assertEqual(code, 4)
+        self.assertIn("pr-merge:", err)
+        self.assertNotIn("setup", err)
+
+    def test_the_setup_printer_keeps_its_prefix(self):
+        out = io.StringIO()
+        err = io.StringIO()
+        githubcli._setup_err("no [[repo]] entries", err)
+        self.assertEqual(err.getvalue(), "korapy github setup: no [[repo]] entries\n")
+        self.assertEqual(out.getvalue(), "")
+
+    def test_the_verb_printer_prints_as_is(self):
+        err = io.StringIO()
+        githubcli._err("pr-state: no such PR: acme/app#7", err)
+        self.assertEqual(err.getvalue(), "pr-state: no such PR: acme/app#7\n")
+
+
+class IsoTest(unittest.TestCase):
+    def test_a_normal_epoch_formats_as_utc(self):
+        self.assertEqual(githubcli._iso(1700000600.0), "2023-11-14T22:23:20Z")
+
+    def test_an_unrepresentable_reset_reads_as_unknown(self):
+        self.assertEqual(githubcli._iso(float("inf")), "unknown")
+        self.assertEqual(githubcli._iso(10**20), "unknown")
 
 
 class NoGhProofTest(unittest.TestCase):
