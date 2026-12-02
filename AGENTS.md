@@ -36,7 +36,7 @@ One exception: the repository's own owner and name may appear in the README's CI
 
 ## Code
 
-Python 3.11+, standard library only, at runtime and in tests. uv runs everything: it provides the Python (`.python-version`), the locked environment (`uv.lock`), ruff (`uv format`) and ty (`uv check`). Never call a system `python3` or `pip`. Use `unittest`, never pytest.
+Python 3.11+, standard library only, at runtime and in tests. uv runs everything: it provides the Python (`.python-version`), the locked environment (`uv.lock`), ruff (format through `uv format`, the pinned `ruff check` in `make lint`) and ty (`uv check`). Never call a system `python3` or `pip`. Use `unittest`, never pytest.
 
 ```bash
 make bootstrap     # first run; needs only uv

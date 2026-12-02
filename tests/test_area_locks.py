@@ -12,7 +12,7 @@ from typing import Any
 from unittest import mock
 
 from korapy import admission, board, drive, drivehub, eligibility, settings
-from korapy.eligibility import LinkedPull, StartRequest, TicketRow
+from korapy.eligibility import LinkedPull, StartRequest
 from tests.test_drive import policy_source, stored
 from tests.test_drive_hub import FakeHub
 from tests.test_tracker import FakeTracker, reading
@@ -806,7 +806,7 @@ class InPassAreaTest(unittest.TestCase):
         self.assertEqual(started, 0)
         self.assertEqual((rows[0].verdict, rows[0].code), ("skip", "area"))
         self.assertEqual(rows[0].kind, "start")
-        self.assertEqual([call for call in launcher.calls], [])
+        self.assertEqual(list(launcher.calls), [])
         self.assertIsNone(store.claim_of("app", 12))
 
 

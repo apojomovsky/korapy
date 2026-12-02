@@ -2046,7 +2046,7 @@ def read_allowance_shares(weights, total, *, floor=READ_SHARE_FLOOR) -> dict:
     checked = {name: _checked_weight(name, weight) for name, weight in dict(weights or {}).items()}
     if not checked:
         return {}
-    shares = {name: floor for name in checked}
+    shares = dict.fromkeys(checked, floor)
     remaining = total - floor * len(checked)
     if remaining <= 0:
         return shares

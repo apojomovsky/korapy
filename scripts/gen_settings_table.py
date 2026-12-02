@@ -16,7 +16,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from tests.test_docs import (  # noqa: E402
+from tests.test_docs import (  # noqa: E402 - path enters before the import
     CONFIGURATION,
     TABLE_END,
     TABLE_START,
