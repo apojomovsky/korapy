@@ -548,6 +548,12 @@ class UnitLivenessTest(RegistryCase):
         self.assertEqual(self.states(T0 + 900, trees={self.UNIT: {}}), {self.UNIT: reg.STALE})
         self.assertEqual(self.states(T0 + 10, trees={self.UNIT: {}}), {self.UNIT: reg.LIVE})
 
+    def test_alive_unit_with_unknown_procs_reads_heartbeat_only(self):
+        self.register_unit()
+        trees = {self.UNIT: {"alive": True, "procs": None}}
+        self.assertEqual(self.states(T0 + 900, trees=trees), {self.UNIT: reg.STALE})
+        self.assertEqual(self.states(T0 + 10, trees=trees), {self.UNIT: reg.LIVE})
+
     def test_dead_unit_is_gone(self):
         self.register_unit()
         trees = {self.UNIT: self.tree(alive=False)}

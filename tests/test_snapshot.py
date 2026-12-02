@@ -1622,6 +1622,12 @@ class BusyCommandRows(unittest.TestCase):
         self.assertIsNone(rows[self.UNIT]["command"])
         self.assertIsNone(rows[self.UNIT]["command_age_s"])
 
+    def test_unknown_procs_row_carries_no_command(self):
+        trees = {self.UNIT: {"alive": True, "procs": None}}
+        rows = self.by_id(doc_of(registry_view=self.rows(), unit_trees=trees))
+        self.assertIsNone(rows[self.UNIT]["command"])
+        self.assertIsNone(rows[self.UNIT]["command_age_s"])
+
     def test_without_trees_rows_read_as_before(self):
         rows = self.by_id(doc_of(registry_view=self.rows()))
         self.assertIsNone(rows[self.UNIT]["command"])
@@ -1656,6 +1662,14 @@ class DefaultUnitTrees(unittest.TestCase):
             {"id": "codex-abc", "host": HOST},
             {"id": self.UNIT, "host": "host-2"},
         ]
+        with mock.patch("korapy.units.tree_table", return_value={}) as table:
+            self.assertEqual(snap.default_unit_trees(entries, ["korapy-agent-"], HOST), {})
+        table.assert_called_once_with([])
+
+    def test_hostless_ids_are_never_read(self):
+        from korapy import snapshot as snap
+
+        entries = [{"id": self.UNIT}]
         with mock.patch("korapy.units.tree_table", return_value={}) as table:
             self.assertEqual(snap.default_unit_trees(entries, ["korapy-agent-"], HOST), {})
         table.assert_called_once_with([])

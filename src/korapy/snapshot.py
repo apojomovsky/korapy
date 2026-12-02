@@ -257,7 +257,10 @@ def default_unit_trees(entries, prefixes, host):
 
     The thin seam `collect_kwargs` reads through (tests inject fakes at
     this name): entries are the registry entries as `registry.load_all`
-    returns. None when the manager cannot be asked, so the caller reads
+    returns. An entry without a recorded host is never queried: the
+    judge (`registry.status`) treats a hostless entry as foreign, so
+    querying it would only spend a manager read on a table the judge
+    ignores. None when the manager cannot be asked, so the caller reads
     heartbeat-only liveness, never worse; {} when no entry names a
     unit, without touching the manager at all.
     """
@@ -267,7 +270,7 @@ def default_unit_trees(entries, prefixes, host):
         ids = [
             entry.get("id")
             for entry in entries or ()
-            if isinstance(entry, dict) and entry.get("host", host) == host
+            if isinstance(entry, dict) and entry.get("host") and entry.get("host") == host
         ]
         wanted = units.agent_units(ids, prefixes or ())
         return units.tree_table(sorted(wanted))
