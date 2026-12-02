@@ -24,7 +24,7 @@ writing invocation. A generated adapter may auto-run ``read``
 verbs only.
 
 ``json_schema`` is the version stamped in the document where the
-verb stamps one (snapshot 9, the rest 1); everywhere else it is 1,
+verb stamps one (snapshot 10, the rest 1); everywhere else it is 1,
 meaning the shape this tree prints. A shape change bumps the
 entry's version in the same PR.
 
@@ -979,7 +979,7 @@ VERBS: tuple[Verb, ...] = (
         "flags": ["--json"],
         "access": "read",
         "supports_json": True,
-        "json_schema": 9,
+        "json_schema": 10,
         "no_json_reason": None,
         "replays_inner": False,
         "exit_codes": [0, 3, 4],
