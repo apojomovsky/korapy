@@ -75,12 +75,13 @@ _GENERIC_SUFFIXES = (".invalid", ".test", ".example")
 #: literal home path (the pre-commit scan refuses those literals).
 _HOME_ROOTS = ("/" + "home/", "/" + "Users/")
 
-#: A home path: a root above plus its first component, `$HOME`, or a
-#: leading `~`. The `~/.config/korapy/` stand-in never counts.
+#: A home path: a root above plus its first component, `$HOME`, or
+#: `~` with a path after it (a bare `~`, as in `A ~ B`, is prose, not
+#: a path). The `~/.config/korapy/` stand-in never counts.
 _HOME_RE = re.compile(
     "(?<!\\w)(?:"
     + "|".join(re.escape(root) for root in _HOME_ROOTS)
-    + r"[\w.~-]+|\$HOME\b|~(?:/[\w.~-]+)?(?![\w])"
+    + r"[\w.~-]+|\$HOME\b|~(?:/[\w.~-]+)+(?![\w])"
     + ")"
 )
 
@@ -251,9 +252,10 @@ def check_r1(body, *, owner="") -> Finding | None:
     # Handles read outside fenced blocks and inline code spans (one
     # line at a time, so the reported line numbers stay true): a
     # decorator in pasted code is not a mention. `gh` owns the fence
-    # parsing (one fact, one place); each outside line rides through
-    # its public outside-code reader for the inline-span strip.
-    for lineno, (line, outside) in enumerate(gh._split_outside_fences(body), start=1):
+    # parsing (one fact, one place) through its public line reader;
+    # each outside line rides through its public outside-code reader
+    # for the inline-span strip.
+    for lineno, (line, outside) in enumerate(gh.split_outside_fences(body), start=1):
         if not outside:
             continue
         text = gh.body_text_outside_code(line)
@@ -296,15 +298,16 @@ def bare_refs(body) -> tuple[int, ...]:
 
 
 def kind_of(tracker, repo, number) -> str | None:
-    """`"issue"`, `"pr"` or None (missing) for one bare ref. Pure lookup.
+    """`"issue"`, `"pr"` or None (proven missing) for one bare ref. Pure lookup.
 
-    Only `TrackerError` reads as missing: anything else propagates to
-    the verb, which exits 3 instead of printing a traceback. Any other
-    kind reads as an issue: only pulls link differently.
+    Only `TrackerNotFound` reads as missing: any other `TrackerError`
+    (a transport failure, a rate limit, an unusable answer) propagates
+    to the verb, which exits 3 instead of printing a traceback. Any
+    other kind reads as an issue: only pulls link differently.
     """
     try:
         item = tracker.item(repo, number)
-    except iface.TrackerError:
+    except iface.TrackerNotFound:
         return None
     return "pr" if getattr(item, "kind", "issue") == "pr" else "issue"
 
@@ -358,13 +361,13 @@ def _declared_refs(body) -> set[tuple[str | None, int]]:
     return refs
 
 
-def check_r3(body) -> Finding | None:
-    """The R3 dependency-wording finding, or None when the body names none.
+def _r3_parts(body) -> list[tuple[str, bool]]:
+    """Every dependency wording as `(text, declares)`. Pure.
 
-    Every wording is listed so the author confirms the dependency is
-    real. Only a `Depends on` line creates a dependency (checked
-    against `gh.depends_on`, the same resolver the gate reads), so any
-    other wording is named as creating none.
+    `declares` is True for a proper `Depends on` line (checked against
+    `gh.depends_on`, the same resolver the gate reads) and False for
+    any other wording, which reads like a dependency but creates none.
+    The finding and the doctor row both read this, never the prose.
     """
     declared = _declared_refs(body)
     parts = []
@@ -383,20 +386,48 @@ def check_r3(body) -> Finding | None:
                 continue
             qualifier, number = match.group(1), match.group(2)
             if word.lower() == "depends on" and (qualifier or None, int(number)) in declared:
-                parts.append(f"'{word} #{number}' declares a dependency; confirm it is real")
+                parts.append(
+                    (f"'{word} #{number}' declares a dependency; confirm it is real", True)
+                )
             else:
                 parts.append(
-                    f"'{word} #{number}' reads like a dependency but creates none;"
-                    " use a 'Depends on: ...' line or reword it"
+                    (
+                        f"'{word} #{number}' reads like a dependency but creates none;"
+                        " use a 'Depends on: ...' line or reword it",
+                        False,
+                    )
                 )
+    return list(dict.fromkeys(parts))
+
+
+def check_r3(body) -> Finding | None:
+    """The R3 dependency-wording finding, or None when the body names none.
+
+    Every wording is listed so the author confirms the dependency is
+    real. Only a `Depends on` line creates a dependency (checked
+    against `gh.depends_on`, the same resolver the gate reads), so any
+    other wording is named as creating none.
+    """
+    parts = _r3_parts(body)
     if not parts:
         return None
     return Finding(
         "R3",
-        "; ".join(dict.fromkeys(parts)),
+        "; ".join(text for text, _ in parts),
         "keep only real dependencies, each on its own 'Depends on: ...' line"
         " (see docs/ticketing.md R3)",
     )
+
+
+def r3_has_undeclared(body) -> bool:
+    """Whether R3 lists a wording that creates no dependency. Pure.
+
+    The doctor row reads this, so a ticket whose wordings are all
+    proper `Depends on` declarations never flags: only prose that
+    creates nothing actionable stays. Structured, never matched on
+    the finding's English detail.
+    """
+    return any(not declares for _, declares in _r3_parts(body))
 
 
 #: Acceptance: any line naming it. Markers: words that say the work is
@@ -406,13 +437,21 @@ _MARKER_RE = re.compile(r"(?i)\b(todo|fixme|xxx|hack|tbd|wip)\b")
 
 
 def check_r4(body) -> Finding | None:
-    """The R4 acceptance finding, or None when criteria exist and no work is open."""
+    """The R4 acceptance finding, or None when criteria exist and no work is open.
+
+    Markers read the text outside fenced code and inline code, one
+    line at a time so the line numbers stay true: a pasted snippet's
+    TODO comment is not unfinished work.
+    """
     parts = []
     if not _ACCEPT_RE.search(body or ""):
         parts.append("no acceptance criteria found (add an '## Acceptance' section)")
     markers = []
-    for match in _MARKER_RE.finditer(body or ""):
-        markers.append(f"{match.group(1).upper()} (line {_line_no(body, match.start())})")
+    for lineno, (line, outside) in enumerate(gh.split_outside_fences(body or ""), start=1):
+        if not outside:
+            continue
+        for match in _MARKER_RE.finditer(gh.body_text_outside_code(line)):
+            markers.append(f"{match.group(1).upper()} (line {lineno})")
     if markers:
         parts.append("unfinished-work markers: " + "; ".join(dict.fromkeys(markers)))
     if not parts:
@@ -467,7 +506,9 @@ def lint(
     `labels`, `priority` and `milestone` its pickup metadata (R5);
     `tracker` the issue lookup R2 resolves bare refs through (None
     skips R2, as does an empty `repo`); `rules` selects the subset to
-    run (the doctor row passes `("R2", "R3", "R5")`).
+    run (the doctor row passes `("R2", "R3", "R5")`). A lookup failure
+    other than `TrackerNotFound` propagates to the caller (the verb
+    exits 3); only a proven miss reads as missing.
     """
     selected = set(rules or ())
     text = body if isinstance(body, str) else ""
@@ -499,8 +540,9 @@ def lint(
 class _KindsTracker:
     """A tracker over a plain `{(repo, number): kind}` map.
 
-    Missing entries raise `TrackerError`, like a tracker that cannot
-    find the item, so the core reads the same seam whatever feeds it.
+    Missing entries raise `TrackerNotFound`: the map is the whole
+    known world (the doctor row builds it from the store), so an
+    absent key is proven missing, never unreachable.
     """
 
     def __init__(self, kinds):
@@ -509,7 +551,7 @@ class _KindsTracker:
     def item(self, repo, number):
         kind = self._kinds.get((repo, number))
         if kind is None:
-            raise iface.TrackerError(f"missing {repo}#{number}")
+            raise iface.TrackerNotFound(f"missing {repo}#{number}")
         return SimpleNamespace(kind=kind)
 
 
@@ -568,7 +610,7 @@ def cmd_lint(args: argparse.Namespace, *, tracker=None) -> int:
         tracker = tracker if tracker is not None else _production_tracker()
         try:
             item = tracker.item(repo, number)
-        except iface.TrackerError as err:
+        except iface.TrackerNotFound as err:
             print(f"korapy ticket lint: cannot read {repo}#{number}: {err}", file=sys.stderr)
             return USAGE
         except Exception as err:  # noqa: BLE001 - a transport failure reads as unreachable

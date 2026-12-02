@@ -17,7 +17,9 @@ even when it names a ticket.
 Before filing: lint the draft by hand (`korapy ticket lint [--repo
 R] FILE`) and refuse to file while R1 fires; fix or reword the rest
 first. Nothing in the tool files issues, so no verb runs this check;
-it is a must-do step for every filer.
+it is a must-do step for every filer. When the tool learns to file
+issues, that path wires in `refuses()` (R1 refuses, exit 4); a guard
+test pins the seam create-free until then.
 
 ## R1 privacy
 
@@ -56,7 +58,9 @@ finding, read through the same `depends_on` resolver the gate uses.
 Incident: a ticket with no acceptance criteria and open TODOs started
 work nobody could verify as done. Rule: the body carries acceptance
 criteria and no unfinished-work markers (`TODO`, `FIXME`, `XXX`,
-`HACK`, `TBD`, `WIP`, any case). Check: the R4 lint finding.
+`HACK`, `TBD`, `WIP`, any case). Markers inside fenced code or inline
+code never count (a pasted snippet is not unfinished work). Check: the
+R4 lint finding.
 
 ## R5 pickup
 

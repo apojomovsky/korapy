@@ -86,14 +86,18 @@ def pr_item(number):
 
 
 class FakeTracker:
-    """An issue (1), a pull request (2) and a missing number (3)."""
+    """An issue (1), a pull request (2) and a missing number (3).
+
+    The missing number raises `TrackerNotFound`: the map is the whole
+    known world, so an absent key is proven missing, never unreachable.
+    """
 
     def item(self, repo, number):
         if repo == REPO and number == 1:
             return issue_item(1)
         if repo == REPO and number == 2:
             return pr_item(2)
-        raise iface.TrackerError(f"missing {repo}#{number}")
+        raise iface.TrackerNotFound(f"missing {repo}#{number}")
 
 
 def findings_for(body, **kwargs):
@@ -155,6 +159,18 @@ class R1Privacy(unittest.TestCase):
     def test_r1_refuses_while_other_rules_only_warn(self):
         self.assertTrue(ticketlint.refuses([ticketlint.Finding("R1", "d", "f")]))
         self.assertFalse(ticketlint.refuses([ticketlint.Finding("R2", "d", "f")]))
+
+    def test_a_bare_tilde_is_prose_not_a_path(self):
+        body = "Migrate A ~ B after the sync pass lands.\n\n## Acceptance\n"
+        self.assertNotIn("R1", findings_for(body))
+
+    def test_a_tilde_path_still_fires(self):
+        # Concatenated so the tree carries no home-path literal
+        # (the pre-commit scan refuses those literals everywhere).
+        body = "Notes live under ~" + "/src/notes.\n\n## Acceptance\n"
+        found = findings_for(body)
+        self.assertIn("R1", found)
+        self.assertIn("home path", found["R1"].detail)
 
 
 class R1IPv6(unittest.TestCase):
@@ -302,6 +318,21 @@ class R3QualifiedRefs(unittest.TestCase):
         )
 
 
+class R3Structured(unittest.TestCase):
+    def test_a_proper_declaration_has_nothing_undeclared(self):
+        self.assertFalse(ticketlint.r3_has_undeclared("Depends on: example/demo#1\n"))
+
+    def test_a_prose_wording_is_undeclared(self):
+        self.assertTrue(ticketlint.r3_has_undeclared("Blocked by #1.\n"))
+
+    def test_plain_prose_has_nothing_undeclared(self):
+        self.assertFalse(ticketlint.r3_has_undeclared("The sync pass retries once.\n"))
+
+    def test_a_declaration_beside_prose_is_still_undeclared(self):
+        body = "Depends on: example/demo#1\n\nMerges after #2 lands.\n"
+        self.assertTrue(ticketlint.r3_has_undeclared(body))
+
+
 class R4Acceptance(unittest.TestCase):
     def test_a_missing_acceptance_section_fires(self):
         found = findings_for("Add a retry to the sync pass.\n")
@@ -315,6 +346,19 @@ class R4Acceptance(unittest.TestCase):
 
     def test_acceptance_without_markers_passes_clean(self):
         self.assertNotIn("R4", findings_for(CLEAN_BODY))
+
+    def test_a_marker_inside_a_fence_is_not_unfinished_work(self):
+        body = "```\n# TODO: wire the flag through\n```\n\n" + CLEAN_BODY
+        self.assertNotIn("R4", findings_for(body))
+
+    def test_a_marker_inside_inline_code_is_not_unfinished_work(self):
+        body = "Run with `--flag` (not `TODO: wire it`) today.\n\n" + CLEAN_BODY
+        self.assertNotIn("R4", findings_for(body))
+
+    def test_a_marker_in_prose_still_fires_with_its_true_line(self):
+        found = findings_for(CLEAN_BODY + "TODO: wire the flag through.\n")
+        self.assertIn("R4", found)
+        self.assertIn("TODO (line 6)", found["R4"].detail)
 
 
 class R5Pickup(unittest.TestCase):
@@ -377,6 +421,18 @@ class RaisingTracker:
 
     def item(self, repo, number):
         raise RuntimeError("transport down")
+
+
+class UnreachableTracker:
+    """A tracker whose reads fail the way the production tracker fails.
+
+    Every failed read (a refused connection, a bad answer, a rate
+    limit) surfaces as `TrackerError`, the shape the real adapter
+    maps any failed read to: only a proven miss is `TrackerNotFound`.
+    """
+
+    def item(self, repo, number):
+        raise iface.TrackerError("tracker unreachable: boom")
 
 
 def run_lint_full(args, tracker):
@@ -458,6 +514,40 @@ class LintVerb(unittest.TestCase):
         self.assertEqual(out, "")
         self.assertNotIn("Traceback", err)
 
+    def test_a_tracker_error_on_a_bare_ref_is_unreachable_not_missing(self):
+        with tempfile.NamedTemporaryFile(
+            "w", suffix=".md", delete=False, encoding="utf-8"
+        ) as handle:
+            handle.write("See #1 for context.\n")
+            path = handle.name
+        try:
+            code, out, err = run_lint_full(lint_args(path, repo=REPO), UnreachableTracker())
+        finally:
+            os.unlink(path)
+        self.assertEqual(code, 3)
+        self.assertEqual(out, "")
+        self.assertNotIn("Traceback", err)
+
+    def test_a_tracker_error_on_a_number_is_unreachable_not_usage(self):
+        code, out, err = run_lint_full(lint_args("1", repo=REPO), UnreachableTracker())
+        self.assertEqual(code, 3)
+        self.assertEqual(out, "")
+        self.assertIn("example/demo#1", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_a_tracker_error_on_a_number_stays_clean_in_json_mode(self):
+        code, out, err = run_lint_full(
+            lint_args("1", repo=REPO, json_mode=True), UnreachableTracker()
+        )
+        self.assertEqual(code, 3)
+        self.assertEqual(out, "")
+        self.assertNotIn("Traceback", err)
+
+    def test_a_proven_missing_number_is_still_a_usage_error(self):
+        code, out, err = run_lint_full(lint_args("3", repo=REPO), FakeTracker())
+        self.assertEqual(code, 4)
+        self.assertIn("cannot read", err)
+
     def test_a_file_without_a_repo_never_touches_the_tracker(self):
         with tempfile.NamedTemporaryFile(
             "w", suffix=".md", delete=False, encoding="utf-8"
@@ -485,6 +575,40 @@ class LintVerb(unittest.TestCase):
         document = json.loads(out)
         self.assertEqual(document["schema_version"], 1)
         self.assertEqual(document["findings"][0]["rule"], "R1")
+
+
+class FilingGate(unittest.TestCase):
+    """Nothing in the tool files issues, so no verb runs the R1 gate.
+
+    The filing rule in `docs/ticketing.md` is a must-do step for every
+    filer until issue creation ships in the tool. These pins fail the
+    moment a filing path appears, so the docs claim cannot rot
+    silently: when it lands, wire `refuses()` into that seam and point
+    the docs at the verb.
+    """
+
+    def test_the_tracker_seam_files_no_issues(self):
+        creating = [
+            name
+            for name in dir(iface.Tracker)
+            if not name.startswith("_") and "create" in name.lower()
+        ]
+        self.assertEqual(creating, [])
+
+    def test_no_call_site_posts_a_new_issue(self):
+        root = Path(__file__).resolve().parent.parent / "src" / "korapy"
+        patterns = (
+            'repos/{repo}/issues"',
+            "repos/{repo}/issues'",
+            "create_issue",
+            "issue_create",
+        )
+        hits = []
+        for path in sorted(root.rglob("*.py")):
+            for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+                if any(pattern in line for pattern in patterns):
+                    hits.append(f"{path}:{lineno}: {line.strip()}")
+        self.assertEqual(hits, [])
 
 
 def open_temp_store(directory):

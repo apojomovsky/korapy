@@ -1262,11 +1262,15 @@ def check_ticket_lint(open_store) -> list[Check]:
                 # R3 lists every wording so the author confirms it: a proper
                 # `Depends on:` line always reports "declares a dependency".
                 # That confirmation is not a failure the row should chase,
-                # so a pure-confirmation R3 never flags the ticket.
+                # so a pure-confirmation R3 never flags the ticket. The
+                # question goes to the structured check, never the
+                # finding's English detail, so a rewording cannot re-flag
+                # every properly-declared ticket.
+                body = row.body or ""
                 found = [
                     item
                     for item in found
-                    if not (item.rule == "R3" and "creates none" not in item.detail)
+                    if not (item.rule == "R3" and not ticketlint.r3_has_undeclared(body))
                 ]
                 if found:
                     flagged.append((row.repo, row.number))
