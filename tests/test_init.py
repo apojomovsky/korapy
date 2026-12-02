@@ -366,7 +366,7 @@ TAIL = """# Defaults: uncomment to override.
 # [registry]
 # registry.count_toward_cap = true  # live registered ticket workers take cap slots
 # registry.gone_s = 3600  # seconds without a heartbeat before an agent is dropped
-# registry.stale_s = 600  # seconds without a heartbeat before an agent reads stale
+# registry.stale_s = 600  # seconds without a heartbeat before an idle agent reads stale (a live unit busy with a command reads live)
 #
 # [resources]
 # resources.gone_s = 600  # seconds a foreign claim counts against the pool
@@ -572,7 +572,7 @@ commits.conventional = false
 # [registry]
 # registry.count_toward_cap = true  # live registered ticket workers take cap slots
 # registry.gone_s = 3600  # seconds without a heartbeat before an agent is dropped
-# registry.stale_s = 600  # seconds without a heartbeat before an agent reads stale
+# registry.stale_s = 600  # seconds without a heartbeat before an idle agent reads stale (a live unit busy with a command reads live)
 #
 # [resources]
 # resources.gone_s = 600  # seconds a foreign claim counts against the pool

@@ -181,6 +181,7 @@ class SnapshotCapTest(PrefixOps):
                 mock.patch("korapy.accounts.providers", return_value=[]),
                 mock.patch("korapy.quota_ledger.load", return_value={"readings": {}, "marks": {}}),
                 mock.patch("korapy.units.list_units", side_effect=self.units_for),
+                mock.patch("korapy.units.tree_table", return_value={}),
                 mock.patch(
                     "korapy.resources.read_pressure",
                     return_value=(resources.Pressure(), []),
@@ -405,6 +406,7 @@ class SnapshotOutsideTreeTest(PrefixOps):
                 mock.patch("korapy.accounts.providers", return_value=[]),
                 mock.patch("korapy.quota_ledger.load", return_value={"readings": {}, "marks": {}}),
                 mock.patch("korapy.units.list_units", side_effect=self.units_for),
+                mock.patch("korapy.units.tree_table", return_value={}),
                 mock.patch(
                     "korapy.resources.read_pressure",
                     return_value=(resources.Pressure(), []),

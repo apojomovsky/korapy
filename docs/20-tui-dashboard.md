@@ -95,7 +95,12 @@ a value the API did not send):
   `profile`, `model`, `state` with `derived`, `idle_s` shown as
   sent (the string `unknown` stays `unknown`), and `doing` (the
   row's `note` fallback is the server's business, already applied
-  in `derived`/`doing`; the TUI prints `doing`). Finished rows
+  in `derived`/`doing`; the TUI prints `doing`), plus the
+  busy-command facts `command` and `command_age_s` when present: a
+  row carrying a command shows it with its age (as `doing` reads
+  it, for example `make check, 14 min`) instead of `stalled`, so
+  an agent blocked in a long suite reads as running, never
+  stalled. Finished rows
   stay in place in version 1; there is no collapse toggle.
 - **Peek pane.** `GET /v1/tail?repo=&number=&last=` for the
   selected row's ticket, plain text as returned (section 2),
@@ -273,7 +278,8 @@ variants with mutated fixtures (section 6).
 The never-derive rule, enforced there:
 
 - Every field the server derives arrives ready made and is only
-  formatted: `derived`, `idle_s` and `doing` per agent
+  formatted: `derived`, `idle_s`, `doing`, `command` and
+  `command_age_s` per agent
   (`dashboard.agent_state` on the server), `stale` and confidence
   facts, `attention` and `plan` verdicts, board `drift`. The TUI
   contains no urgency table, no idle computation, no staleness
@@ -285,7 +291,7 @@ The never-derive rule, enforced there:
   as null or absent and render as the no-reading wording in
   section 1.1, and no field is renamed on the way to the screen.
 - The fixture is the contract test: `docs/assets/dashboard-fixture.json`
-  (schema version 6 in the tree) must deserialize into the model
+  (schema version 10 in the tree) must deserialize into the model
   with no error and no field silently dropped that a panel shows
   (section 3.2).
 
@@ -424,7 +430,7 @@ real state dir, no `gh`, no systemd). Three layers:
   `docs/assets/dashboard-fixture.json` by a path relative to the
   crate (the Docker build copies it in; a host build reads the
   repository file directly), deserialize it into `model.rs`, and
-  assert the panels' facts survive: `schema_version` 6, four
+  assert the panels' facts survive: `schema_version` 10, five
   agents with their `derived` and `idle_s` values as sent, both
   quota providers including the stale one, `attention` and
   `plan` states, and the `drive` counts. A fixture that stops
