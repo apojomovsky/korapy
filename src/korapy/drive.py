@@ -114,15 +114,11 @@ SERVICE_NAME = drivestate.SERVICE_NAME
 FAIL_SERVICE_NAME = drivestate.FAIL_SERVICE_NAME
 TIMER_TIMEOUT_S = drivestate.TIMER_TIMEOUT_S
 timer_state = drivestate.timer_state
-_day_string = drivestate._day_string
 production_repo_maps = repomaps.production_repo_maps
 is_project_maps = repomaps.is_project_maps
 tracker_key = repomaps.tracker_key
 project_tracker_key = repomaps.project_tracker_key
 area_configs_for = repomaps.area_configs_for
-_is_project_maps = repomaps.is_project_maps
-_tracker_key = repomaps.tracker_key
-_project_tracker_key = repomaps.project_tracker_key
 
 settings.register(
     "drive.agent_host",
