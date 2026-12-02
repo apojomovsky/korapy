@@ -64,6 +64,11 @@ pub struct App {
     pub snapshot: Option<Snapshot>,
     /// The ETag of the last good snapshot, for 304s.
     pub etag: Option<String>,
+    /// The last `schema_version` seen on either route: the startup
+    /// version answer and every fresh snapshot mirror it here, so a
+    /// snapshot carrying a different schema emits a version re-check
+    /// (design 2.4 step 1).
+    pub last_schema: Option<u32>,
     /// The selected agent id (never a row index).
     pub selected: Option<String>,
     /// Consecutive missed polls.
@@ -98,6 +103,13 @@ pub enum Event {
         /// Whether this poll missed (down, 401, bad body).
         missed: bool,
     },
+    /// A version fetch answered: the worker's version-only poll
+    /// while an API refusal holds, or a re-check after a schema
+    /// change. `None` means the version route did not answer.
+    Version {
+        /// The version document, when the poll succeeded.
+        version: Option<VersionDoc>,
+    },
     /// The user asked to quit (`q` on Home, `Ctrl-C` anywhere).
     Quit,
 }
@@ -107,6 +119,9 @@ pub enum Event {
 pub enum Effect {
     /// Fetch the snapshot now.
     FetchSnapshot,
+    /// Re-read `GET /v1/version`: a fresh snapshot carried a
+    /// `schema_version` different from the last one seen.
+    FetchVersion,
     /// Fetch peek for one ticket and role.
     FetchPeek {
         /// The ticket repo.
@@ -144,15 +159,54 @@ pub fn update(app: &mut App, event: Event) -> Vec<Effect> {
                 return Vec::new();
             }
             if let Some(doc) = snapshot {
+                // A schema that moved since the last one seen needs a
+                // version re-check before the next render (design 2.4
+                // step 1); the first snapshot only records the schema
+                // the startup check already compared.
+                let changed = match app.last_schema {
+                    Some(seen) => seen != doc.schema_version,
+                    None => false,
+                };
+                app.last_schema = Some(doc.schema_version);
                 app.snapshot = Some(*doc);
                 app.etag = etag;
                 app.missed = 0;
                 app.footer = Some(Footer::Ok { age_s: 0 });
+                if changed {
+                    return vec![Effect::FetchVersion];
+                }
             } else if missed {
                 app.missed += 1;
                 let age_s = app.footer_age().unwrap_or(0);
                 app.footer = Some(Footer::Down { age_s });
             }
+            Vec::new()
+        }
+        Event::Version { version } => {
+            let was_refused = matches!(app.footer, Some(Footer::ApiMismatch { .. }));
+            if let Some(doc) = version {
+                let check = check_version(&doc);
+                app.note_version(&doc);
+                if was_refused && !matches!(check, VersionCheck::ApiMismatch { .. }) {
+                    // The server was rebuilt back to a compatible
+                    // major: drop the refusal and resume snapshot
+                    // polling at once. A schema warning the
+                    // re-check just set survives; only a clean
+                    // match restores the live footer.
+                    if matches!(check, VersionCheck::Current) {
+                        let age_s = app.footer_age().unwrap_or(0);
+                        app.footer = if app.snapshot.is_some() {
+                            Some(Footer::Ok { age_s })
+                        } else {
+                            None
+                        };
+                    }
+                    return vec![Effect::FetchSnapshot];
+                }
+            }
+            // A failed version poll while refused keeps the refusal
+            // and the version-only cadence; a failed re-check after
+            // a schema change keeps the snapshot the poll just stored.
             Vec::new()
         }
         Event::Quit => {
@@ -265,6 +319,7 @@ impl App {
     /// performs the IO and hands the answer over. A match changes
     /// nothing; a mismatch sets the warning or refusal footer.
     pub fn note_version(&mut self, doc: &VersionDoc) {
+        self.last_schema = Some(doc.schema_version);
         match check_version(doc) {
             VersionCheck::Current => {}
             VersionCheck::ApiMismatch { server_api } => {
@@ -296,6 +351,7 @@ impl App {
         }
         match answer {
             Ok(SnapshotFetch::Fresh { snapshot, etag }) => {
+                self.last_schema = Some(snapshot.schema_version);
                 self.snapshot = Some(*snapshot);
                 self.etag = etag;
                 self.missed = 0;
@@ -519,6 +575,122 @@ mod tests {
             matches!(app.footer, Some(Footer::ApiMismatch { .. })),
             "the refusal footer survives a worker poll"
         );
+    }
+
+    #[test]
+    fn a_changed_schema_emits_a_version_recheck() {
+        use crate::model::VersionDoc;
+        let mut app = App::default();
+        app.note_version(&VersionDoc {
+            api: BUILT_API_VERSION,
+            schema_version: BUILT_SCHEMA_VERSION,
+        });
+        assert_eq!(app.last_schema, Some(BUILT_SCHEMA_VERSION));
+        // The first snapshot at the checked schema re-checks nothing.
+        let same = update(
+            &mut app,
+            Event::Snapshot {
+                snapshot: Some(Box::new(Snapshot {
+                    schema_version: BUILT_SCHEMA_VERSION,
+                    ..Default::default()
+                })),
+                etag: None,
+                missed: false,
+            },
+        );
+        assert_eq!(same, Vec::new());
+        // A snapshot carrying a new schema re-reads the version route.
+        let recheck = update(
+            &mut app,
+            Event::Snapshot {
+                snapshot: Some(Box::new(Snapshot {
+                    schema_version: BUILT_SCHEMA_VERSION + 1,
+                    ..Default::default()
+                })),
+                etag: None,
+                missed: false,
+            },
+        );
+        assert_eq!(recheck, vec![Effect::FetchVersion]);
+        assert_eq!(app.last_schema, Some(BUILT_SCHEMA_VERSION + 1));
+        // The same schema on the next poll is quiet again.
+        let quiet = update(
+            &mut app,
+            Event::Snapshot {
+                snapshot: Some(Box::new(Snapshot {
+                    schema_version: BUILT_SCHEMA_VERSION + 1,
+                    ..Default::default()
+                })),
+                etag: None,
+                missed: false,
+            },
+        );
+        assert_eq!(quiet, Vec::new());
+    }
+
+    #[test]
+    fn a_version_answer_while_refused_polls_version_only_until_rebuilt() {
+        use crate::model::VersionDoc;
+        let mut app = App::default();
+        app.footer = Some(Footer::ApiMismatch {
+            line: words::api_mismatch_line(BUILT_API_VERSION, BUILT_API_VERSION + 1),
+        });
+        // A failed version poll keeps the refusal and resumes nothing.
+        assert_eq!(
+            update(&mut app, Event::Version { version: None }),
+            Vec::new()
+        );
+        assert!(matches!(app.footer, Some(Footer::ApiMismatch { .. })));
+        assert!(app.snapshot.is_none());
+        // A still-mismatched answer keeps the refusal without a fetch.
+        assert_eq!(
+            update(
+                &mut app,
+                Event::Version {
+                    version: Some(VersionDoc {
+                        api: BUILT_API_VERSION + 1,
+                        schema_version: BUILT_SCHEMA_VERSION,
+                    }),
+                }
+            ),
+            Vec::new()
+        );
+        assert!(matches!(app.footer, Some(Footer::ApiMismatch { .. })));
+        // A rebuilt server drops the refusal and resumes snapshots.
+        assert_eq!(
+            update(
+                &mut app,
+                Event::Version {
+                    version: Some(VersionDoc {
+                        api: BUILT_API_VERSION,
+                        schema_version: BUILT_SCHEMA_VERSION,
+                    }),
+                }
+            ),
+            vec![Effect::FetchSnapshot]
+        );
+        assert!(!matches!(app.footer, Some(Footer::ApiMismatch { .. })));
+    }
+
+    #[test]
+    fn a_version_recheck_sets_the_warning_without_a_snapshot_poll() {
+        use crate::model::VersionDoc;
+        let mut app = app_with_snapshot();
+        app.last_schema = Some(BUILT_SCHEMA_VERSION);
+        assert_eq!(
+            update(
+                &mut app,
+                Event::Version {
+                    version: Some(VersionDoc {
+                        api: BUILT_API_VERSION,
+                        schema_version: BUILT_SCHEMA_VERSION + 1,
+                    }),
+                }
+            ),
+            Vec::new()
+        );
+        assert!(matches!(app.footer, Some(Footer::SchemaWarning { .. })));
+        assert!(app.snapshot.is_some(), "the warning keeps the panes");
     }
 
     #[test]

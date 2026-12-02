@@ -7,6 +7,7 @@
 //! proving a real read. T2 owns the full Home panes and motions.
 
 use std::io::IsTerminal;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -124,23 +125,37 @@ fn spawn_ticker(tx: Sender<Event>) -> thread::JoinHandle<()> {
     })
 }
 
-/// The fetch worker: owns the poll timer and feeds snapshot answers
-/// into the one channel. A failed poll retries with a capped
-/// backoff (the poll interval doubling to at most the design
-/// ceiling, reset on the first success) and never exits the loop.
-/// The ETag has one owner: the slot the main loop mirrors
-/// `App.etag` into, which the worker re-reads before every poll, so
-/// a manual refetch never leaves the worker sending a stale tag.
+/// The fetch worker: owns the poll timer and feeds answers into the
+/// one channel. While no API refusal holds it polls `GET
+/// /v1/snapshot`; while one holds it polls `GET /v1/version` only
+/// (design 2.4 step 2), so a refused server is re-read on the
+/// version route and never on the snapshot route. A failed snapshot
+/// poll retries with a capped backoff (the poll interval doubling
+/// to at most the design ceiling, reset on the first success) and
+/// never exits the loop. The ETag has one owner: the slot the main
+/// loop mirrors `App.etag` into, which the worker re-reads before
+/// every poll, so a manual refetch never leaves the worker sending
+/// a stale tag. The refusal flag has one owner too: the main loop
+/// mirrors `App`'s sticky footer into it after every event.
 fn spawn_fetcher(
     tx: Sender<Event>,
     client: Client,
     poll_s: u64,
     etag_slot: Arc<Mutex<Option<String>>>,
+    refused: Arc<AtomicBool>,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let mut wait_s = poll_s;
         loop {
             thread::sleep(Duration::from_secs(wait_s));
+            if refused.load(Ordering::SeqCst) {
+                let version = client.version().ok();
+                wait_s = poll_s;
+                if tx.send(Event::Version { version }).is_err() {
+                    return;
+                }
+                continue;
+            }
             let etag = etag_slot.lock().unwrap().clone();
             let event = match client.snapshot(etag.as_deref()) {
                 Ok(SnapshotFetch::Fresh {
@@ -279,12 +294,17 @@ fn main() {
     // skips the snapshot poll exactly like `run_plain` does and
     // keeps the refusal footer: the sticky guard in `note_fetch`
     // and `update` drops every later snapshot answer, so refused
-    // fleet data is never rendered.
+    // fleet data is never rendered. The worker starts in version-only
+    // mode on this path and returns to snapshot polls once the server
+    // reports a compatible major again.
     let startup = startup_version(&client, &mut app);
     // The one ETag owner both poll paths share: the worker re-reads
     // it before every poll, and the main loop mirrors `App.etag`
     // into it after every event (see below).
     let etag_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    // The one refusal owner the worker reads: while an API-major
+    // refusal holds, the worker polls the version route only.
+    let refused = Arc::new(AtomicBool::new(matches!(startup, Startup::Refused(_))));
     match startup {
         Startup::Refused(_) => {}
         Startup::Go | Startup::Down => {
@@ -301,19 +321,43 @@ fn main() {
         client.clone(),
         config.poll_s,
         Arc::clone(&etag_slot),
+        Arc::clone(&refused),
     );
     let _input = spawn_input(tx.clone());
     for event in rx {
         let effects = app::update(&mut app, event);
         // Mirror the authoritative tag into the worker's slot, so a
-        // manual refetch is visible to the next worker poll.
+        // manual refetch is visible to the next worker poll, and the
+        // sticky refusal into the worker's mode flag.
         *etag_slot.lock().unwrap() = app.etag.clone();
+        refused.store(is_refused(&app), Ordering::SeqCst);
         for effect in effects {
             match effect {
                 Effect::FetchSnapshot => {
                     let etag = app.etag.clone();
                     poll_once(&client, &mut app, etag.as_deref());
                     *etag_slot.lock().unwrap() = app.etag.clone();
+                }
+                Effect::FetchVersion => {
+                    // A snapshot carried a new schema: re-read the
+                    // version route now and fold the answer through
+                    // the pure transition, like a worker answer.
+                    let version = client.version().ok();
+                    for follow in app::update(&mut app, Event::Version { version }) {
+                        match follow {
+                            Effect::FetchSnapshot => {
+                                let etag = app.etag.clone();
+                                poll_once(&client, &mut app, etag.as_deref());
+                                *etag_slot.lock().unwrap() = app.etag.clone();
+                            }
+                            Effect::Quit(code) => std::process::exit(code),
+                            // A version answer never re-emits a
+                            // version fetch, and T3 owns peek.
+                            Effect::FetchPeek { .. } | Effect::FetchVersion => {}
+                        }
+                    }
+                    *etag_slot.lock().unwrap() = app.etag.clone();
+                    refused.store(is_refused(&app), Ordering::SeqCst);
                 }
                 Effect::Quit(code) => std::process::exit(code),
                 // T3 owns peek fetching; the skeleton produces no
@@ -322,4 +366,10 @@ fn main() {
             }
         }
     }
+}
+
+/// Whether an API-major refusal currently holds: the worker's
+/// version-only mode follows this, mirrored from the sticky footer.
+fn is_refused(app: &App) -> bool {
+    matches!(app.footer, Some(Footer::ApiMismatch { .. }))
 }
