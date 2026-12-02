@@ -453,6 +453,14 @@ def cmd_drive(args: argparse.Namespace) -> int:
             )
             return drive.USAGE
         return drive.cmd_install_timer(args)
+    if getattr(args, "drive_verb", None) == "note-failure":
+        if getattr(args, "plan", False):
+            print(
+                "korapy drive: --plan changes nothing, note-failure records; pick one",
+                file=sys.stderr,
+            )
+            return drive.USAGE
+        return drive.cmd_note_failure(args)
     try:
         store = board.open_store()
     except board.StoreError as problem:
@@ -466,6 +474,11 @@ def cmd_drive(args: argparse.Namespace) -> int:
             hub_url = host_settings["hub.url"]
             quota_refresh_override = quota.refresh_override(host_settings)
         except settings.SettingsError as problem:
+            print(f"korapy drive: {problem}", file=sys.stderr)
+            return drive.USAGE
+        try:
+            load_per_cpu, max_load_factor = drive.production_load_inputs(host_settings)
+        except drive.admission.LimitsError as problem:
             print(f"korapy drive: {problem}", file=sys.stderr)
             return drive.USAGE
         hub = None
@@ -504,6 +517,8 @@ def cmd_drive(args: argparse.Namespace) -> int:
                 driven=inputs["driven"],
                 as_json=getattr(args, "json", False),
                 held_worktrees=inputs["held_worktrees"],
+                load_per_cpu=load_per_cpu,
+                max_load_factor=max_load_factor,
             )
         try:
             registered = projects.load_all()
@@ -681,6 +696,12 @@ def cmd_drive(args: argparse.Namespace) -> int:
             comments_for=drive.research_comments_for(tracker_factory),
             record_event=record_research_event,
             rest_budget=rest_budget,
+            load_per_cpu=load_per_cpu,
+            max_load_factor=max_load_factor,
+            starve_log=drive.starve_path(),
+            starve_state=drive.starve_state_path(),
+            starve_passes=host_settings["starvation.passes"],
+            starve_renotify_s=host_settings["starvation.renotify"],
         )
         if pass_transport is not None:
             # The pass owned its keep-alive set; drop it now rather
@@ -715,5 +736,16 @@ def add_parser(sub) -> None:
         action="store_true",
         default=argparse.SUPPRESS,
         help="refused: installing changes the host, so there is no dry run",
+    )
+    note = verbs.add_parser(
+        "note-failure",
+        help="record one failed pass (the failure hook's verb, not a pass)",
+    )
+    # SUPPRESS keeps a verb-last `--plan` intact, like install-timer above.
+    note.add_argument(
+        "--plan",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="refused: noting a failure changes state, so there is no dry run",
     )
     p.set_defaults(func=cmd_drive)

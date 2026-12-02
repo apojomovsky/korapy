@@ -14,7 +14,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest import mock
 
-from korapy import cli, deps, doctor, mergesetup, registry, units
+from korapy import cli, deps, doctor, lane, mergesetup, registry, units
 
 
 def _quiet_git(*argv, **kwargs):
@@ -780,6 +780,39 @@ class DriveRows(unittest.TestCase):
         found = [check for check in checks if check.name == "drive-timer"]
         self.assertEqual([check.status for check in found], ["fail"])
         self.assertEqual(doctor.exit_code(checks), 3)
+
+    def test_a_stale_service_warns_with_the_reinstall_command(self):
+        stale = (
+            "the installed korapy-drive.service predates the failure reporter "
+            "(no OnFailure=korapy-drive-fail.service)"
+        )
+        checks = doctor.run_checks(env(timer_state="enabled", drive_unit_stale=stale))
+        found = [check for check in checks if check.name == "drive-timer"]
+        self.assertEqual([check.status for check in found], ["ok", "warn"])
+        self.assertEqual(found[1].detail, stale)
+        self.assertIn("korapy drive install-timer", found[1].fix)
+        self.assertEqual(doctor.exit_code(checks), 0)
+
+    def test_a_stale_service_warns_beside_a_disabled_timer(self):
+        checks = doctor.run_checks(
+            env(timer_state="disabled", drive_unit_stale="the installed service is stale")
+        )
+        found = [check for check in checks if check.name == "drive-timer"]
+        self.assertEqual([check.status for check in found], ["warn", "warn"])
+        self.assertEqual(doctor.exit_code(checks), 0)
+
+    def test_a_fresh_service_adds_no_warning(self):
+        checks = doctor.run_checks(env(timer_state="enabled"))
+        found = [check for check in checks if check.name == "drive-timer"]
+        self.assertEqual(len(found), 1)
+
+    def test_no_stale_reading_warns_nothing_on_a_missing_timer(self):
+        checks = doctor.run_checks(
+            env(timer_state="missing", drive_unit_stale="the installed service is stale")
+        )
+        found = [check for check in checks if check.name == "drive-timer"]
+        self.assertEqual([check.status for check in found], ["warn"])
+        self.assertNotIn("stale", found[0].detail)
 
     def test_no_project_problems_is_an_ok_row(self):
         checks = doctor.run_checks(env(project_problems=()))
@@ -1747,6 +1780,90 @@ class Outbox(unittest.TestCase):
         row = outbox_row(checks)
         self.assertEqual(row.status, "fail")
         self.assertEqual(doctor.exit_code(checks), 1)
+
+
+def capacity(**overrides):
+    values = {
+        "slots": 3,
+        "runs": 10,
+        "max_wait_s": 2.0,
+        "max_concurrent": 1,
+        "load_per_cpu": 0.4,
+        "max_load_factor": 1.2,
+        "total_cap": 8,
+        "live": 3,
+    }
+    values.update(overrides)
+    return lane.Capacity(**values)
+
+
+def lane_row(checks):
+    rows = [check for check in checks if check.name == "test-lane"]
+    assert len(rows) == 1
+    return rows[0]
+
+
+class LaneReadiness(unittest.TestCase):
+    def test_no_row_without_a_reading(self):
+        self.assertNotIn("test-lane", names(doctor.run_checks(env())))
+
+    def test_a_quiet_host_reports_headroom(self):
+        row = lane_row(doctor.run_checks(env(lane_readiness=capacity())))
+        self.assertEqual(row.status, "ok")
+        self.assertIn("higher agent count", row.detail)
+        self.assertEqual(row.fix, "")
+        self.assertEqual(doctor.exit_code(doctor.run_checks(env(lane_readiness=capacity()))), 0)
+
+    def test_a_hot_host_warns(self):
+        row = lane_row(doctor.run_checks(env(lane_readiness=capacity(load_per_cpu=2.5))))
+        self.assertEqual(row.status, "warn")
+        self.assertIn("2.5", row.detail)
+
+    def test_a_saturated_lane_warns(self):
+        row = lane_row(
+            doctor.run_checks(env(lane_readiness=capacity(max_concurrent=3, max_wait_s=90.0)))
+        )
+        self.assertEqual(row.status, "warn")
+        self.assertIn("lane", row.detail)
+
+    def test_the_loader_builds_from_settings_and_journal(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        state = {"KORAPY_STATE": os.path.join(tmp.name, "state")}
+        resolved = {
+            "lanes.tests": 3,
+            "lanes.wait_s": 1800.0,
+            "admission.total_cap": 8,
+            "admission.max_load_factor": 1.2,
+        }
+        lane.append_journal(
+            {
+                "schema_version": 1,
+                "at": 1_700_000_000.0,
+                "name": "tests",
+                "waited_s": 2.0,
+                "duration_s": 60.0,
+                "exit": 0,
+            },
+            state,
+        )
+        reading = doctor.load_lane_readiness(
+            resolved, ((live_entry(), registry.LIVE),), env=state, now=1_700_000_100.0
+        )
+        self.assertEqual((reading.slots, reading.runs, reading.live), (3, 1, 1))
+        self.assertEqual(reading.max_load_factor, 1.2)
+
+    def test_the_loader_reads_no_row_without_settings(self):
+        self.assertIsNone(doctor.load_lane_readiness(None, ()))
+
+    def test_the_loader_reads_no_row_for_a_broken_factor(self):
+        resolved = {
+            "lanes.tests": 3,
+            "lanes.wait_s": 1800.0,
+            "admission.total_cap": 8,
+            "admission.max_load_factor": 0,
+        }
+        self.assertIsNone(doctor.load_lane_readiness(resolved, ()))
 
 
 if __name__ == "__main__":

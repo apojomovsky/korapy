@@ -36,6 +36,7 @@ from korapy import (
     hold,
     host_ledger,
     hub,
+    lane,
     launch,
     merge,
     mergesetup,
@@ -54,6 +55,7 @@ from korapy import (
     resourcedoctor,
     resources,
     settings,
+    starve,
     syncli,
     units,
 )
@@ -183,6 +185,9 @@ class Env(NamedTuple):
     #: The disk pressure (`ok`, `low`, `critical`, `unknown`), or None when
     #: the caller has no reading: then the report carries no disk row.
     disk: str | None = None
+    #: The test-lane readiness reading (`lane.Capacity`): None means the
+    #: caller has no reading, and then the report carries no test-lane row.
+    lane_readiness: lane.Capacity | None = None
     #: The host-budget readings for the `resources*` rows. None means the
     #: caller has no reading, and then the report carries no resources row.
     resource_readings: resourcedoctor.ResourceReadings | None = None
@@ -209,6 +214,12 @@ class Env(NamedTuple):
     #: "missing", or "unreachable: ..."): None means the caller has no
     #: reading, and then the report carries no `drive-timer` row.
     timer_state: str | None = None
+    #: Why the installed pass units cannot report a dying loop (a
+    #: service file predating the failure reporter, or a missing
+    #: reporter unit), or None when the hook reads complete. None
+    #: means the caller has no reading, and then the timer row carries
+    #: no reinstall warning.
+    drive_unit_stale: str | None = None
     #: The resolved `hub.url`: None or empty means single-host, and then
     #: the report carries no hub rows. Every hub call site branches on
     #: this once, so single-host behavior is the absence of the step.
@@ -268,6 +279,12 @@ class Env(NamedTuple):
     #: no reading, or the cap is off, and then the report carries no
     #: `drive-cap` row.
     day_cap_view: Mapping[str, object] | None = None
+    #: The starvation reading: the dict `load_starvation_view`
+    #: returns (with the active `episode`, or None when the fleet is
+    #: quiet), the `{"error": ...}` refusal for an unreadable watchdog
+    #: input, or None. None means the watchdog has no reading yet, and
+    #: then the report carries no `starvation` row.
+    starvation_view: Mapping[str, object] | None = None
     #: The selected GitHub transport (`"http"` or `"gh"`), resolved
     #: once by production. None means the caller has no reading, and
     #: then the report carries no `github-transport` row.
@@ -382,13 +399,20 @@ def _check_manager(prefix: str, list_fn: Callable[[str], list]) -> Check:
     return Check("user-manager", "ok", f"the user manager answers ({len(found)} units)", "")
 
 
-def _check_drive_timer(state: str | None) -> list[Check]:
-    """The drive timer row: no row without a reading, warn when the pass
-    would never wake on its own, fail when the manager cannot be asked."""
+def _check_drive_timer(state: str | None, unit_stale: str | None = None) -> list[Check]:
+    """The drive timer rows: no row without a reading, warn when the pass
+    would never wake on its own, fail when the manager cannot be asked.
+
+    `unit_stale` is the install step's own verdict on the installed
+    units (None when the hook reads complete): an installed timer
+    whose service predates the failure reporter warns with the
+    reinstall fix, so a dying loop is reported even when the loop
+    cannot report itself.
+    """
     if state is None:
         return []
     if state == "enabled":
-        return [
+        rows = [
             Check(
                 "drive-timer",
                 "ok",
@@ -396,8 +420,8 @@ def _check_drive_timer(state: str | None) -> list[Check]:
                 "",
             )
         ]
-    if state == "disabled":
-        return [
+    elif state == "disabled":
+        rows = [
             Check(
                 "drive-timer",
                 "warn",
@@ -405,8 +429,8 @@ def _check_drive_timer(state: str | None) -> list[Check]:
                 "run `korapy drive install-timer`",
             )
         ]
-    if state == "masked":
-        return [
+    elif state == "masked":
+        rows = [
             Check(
                 "drive-timer",
                 "warn",
@@ -415,16 +439,20 @@ def _check_drive_timer(state: str | None) -> list[Check]:
                 "then `korapy drive install-timer`",
             )
         ]
-    if state.startswith("unreachable:"):
+    elif state.startswith("unreachable:"):
         return [Check("drive-timer", "fail", state, _MANAGER_BUS_FIX)]
-    return [
-        Check(
-            "drive-timer",
-            "warn",
-            f"the user timer {drivestate.TIMER_NAME} is not installed ({state})",
-            "run `korapy drive install-timer`",
-        )
-    ]
+    else:
+        rows = [
+            Check(
+                "drive-timer",
+                "warn",
+                f"the user timer {drivestate.TIMER_NAME} is not installed ({state})",
+                "run `korapy drive install-timer`",
+            )
+        ]
+    if unit_stale and state in ("enabled", "disabled", "masked"):
+        rows.append(Check("drive-timer", "warn", unit_stale, "run `korapy drive install-timer`"))
+    return rows
 
 
 def _check_drive_projects(
@@ -868,6 +896,19 @@ def _check_disk(pressure: str | None) -> list[Check]:
     ]
 
 
+def _check_lane(env: Env) -> list[Check]:
+    """The test-lane row: no row without a reading, else one verdict.
+
+    Pure over the `lane.Capacity` in the env: a hot host or a saturated
+    lane warns with the numbers, so the cap is raised on data; anything
+    else is ok with headroom named.
+    """
+    if env.lane_readiness is None:
+        return []
+    status, detail, fix = lane.readiness_verdict(env.lane_readiness)
+    return [Check("test-lane", status, detail, fix)]
+
+
 def _check_resources(env: Env) -> list[Check]:
     """The host-budget rows: no row without a reading, else one per aspect."""
     if env.resource_readings is None:
@@ -1006,6 +1047,43 @@ def check_day_cap(view: Mapping[str, object] | None, *, now=None) -> list[Check]
     if attention is None:
         return []
     return [Check("drive-cap", "fail", attention["detail"], attention["fix"])]
+
+
+#: The fix for an unreadable watchdog input: the operator's state dir.
+_STARVATION_INPUT_FIX = "make the state dir usable, then run `korapy doctor` again"
+
+
+def check_starvation(view: Mapping[str, object] | None) -> list[Check]:
+    """The `starvation` attention row: fail while an episode is active.
+
+    No row without a reading or while the fleet is quiet: a
+    ticket-less fleet is not an incident. An active episode fails
+    naming the cause and the one fix line, so the existing fail-only
+    attention seam (`needsyou.doctor_failing`, read by the dashboard
+    band and the needs-you list) carries it; the exit code follows the
+    documented failing-check rule. An unreadable watchdog input fails
+    with the loader's exact message instead.
+    """
+    if view is None or not isinstance(view, dict):
+        return []
+    if "error" in view:
+        error = view["error"]
+        if not isinstance(error, str) or not error:
+            error = "unknown starvation reading"
+        return [Check("starvation", "fail", error, _STARVATION_INPUT_FIX)]
+    episode = view.get("episode")
+    if episode is None:
+        return []
+    if not isinstance(episode, dict):
+        detail = "unknown starvation reading"
+        return [Check("starvation", "fail", detail, _STARVATION_INPUT_FIX)]
+    detail = episode.get("detail")
+    fix = episode.get("fix")
+    if not isinstance(detail, str) or not detail:
+        detail = "unknown starvation reading"
+    if not isinstance(fix, str) or not fix:
+        fix = _STARVATION_INPUT_FIX
+    return [Check("starvation", "fail", detail, fix)]
 
 
 #: How many flagged tickets one `held-tickets` row names before counting the rest.
@@ -1551,7 +1629,7 @@ def run_checks(env: Env, *, now: float | None = None) -> list[Check]:
         _check_state_dirs(env.state_error),
         _check_linger(env.user, env.run),
         _check_manager(env.unit_prefix, env.list_fn),
-        *_check_drive_timer(env.timer_state),
+        *_check_drive_timer(env.timer_state, env.drive_unit_stale),
         *_check_drive_projects(env.project_problems, env.project_policies),
         *_check_drive_operators(env.operator_problems),
         *_check_drive_hold_labels(env.hold_label_problems),
@@ -1561,6 +1639,7 @@ def run_checks(env: Env, *, now: float | None = None) -> list[Check]:
             timeout_s=drivestate.SERVICE_TIMEOUT_START_SEC,
         ),
         *check_day_cap(env.day_cap_view),
+        *check_starvation(env.starvation_view),
         *_check_area_sites(env.area_sites),
         *_check_merge_auto(env.merge_auto_sites),
         *check_freeze(env.freeze_view, env.freeze_max_age_s),
@@ -1581,6 +1660,7 @@ def run_checks(env: Env, *, now: float | None = None) -> list[Check]:
         *_check_repos(env.repo_sites),
         *_check_merge_setup(env.merge_setup),
         *_check_disk(env.disk),
+        *_check_lane(env),
         *_check_resources(env),
         *_check_hub_auth(env.hub_url, env.hub_auth),
         *_check_hub(env.hub_url, env.hub_probe),
@@ -2565,6 +2645,35 @@ def load_day_cap_view(resolved=None) -> dict | None:
     return {"used": used, "cap": cap, "held": held}
 
 
+def load_starvation_view(log_path=None, state_path=None) -> dict | None:
+    """The starvation reading for the live report, or None.
+
+    `{"episode": ...}` carries the recorded episode (None when the
+    fleet is quiet); `{"error": ...}` carries the exact message when
+    the pass log or the notify state is unreadable or corrupt, so the
+    row fails closed. Missing files read as no reading (a fleet with
+    no passes yet), and an empty state file reads as a cleared
+    episode. Only the CLI calls this with the defaults; tests inject
+    the view directly or pass temporary paths.
+    """
+    log = log_path if log_path is not None else drivestate.starve_path()
+    state_file = state_path if state_path is not None else drivestate.starve_state_path()
+    log_missing = not os.path.exists(log)
+    try:
+        starve.read_pass_lines(log)
+    except OSError:
+        return {"error": f"starvation pass log {log} is unreadable"}
+    except starve.StarveError as problem:
+        return {"error": str(problem)}
+    try:
+        episode = starve.load_state(state_file)
+    except starve.StarveError as problem:
+        return {"error": str(problem)}
+    if log_missing and episode is None:
+        return None
+    return {"episode": episode}
+
+
 def load_project_problems() -> list[str]:
     """The registry problems for the live report: bad files and policy
     entries that do not resolve. A gathering failure is one problem
@@ -2728,6 +2837,19 @@ def load_timer_state() -> str:
         return drivestate.timer_state()
     except units.Unreachable as err:
         return f"unreachable: {err}"
+
+
+def load_drive_unit_stale():
+    """Why the installed pass units cannot report a dying loop, or None.
+
+    Only the CLI calls this; tests inject the reading. The verdict
+    lives in `drivestate` beside the unit names, never through the
+    module that launches agents.
+    """
+    try:
+        return drivestate.failure_hook_problem()
+    except (OSError, ValueError):
+        return None
 
 
 def read_hub_token() -> str | None:
@@ -2899,6 +3021,40 @@ def _production_hub_url(resolved: settings.Resolved | None) -> str:
         return ""
 
 
+def load_lane_readiness(resolved, registry_rows, *, env=None, now=None):
+    """The test-lane readiness reading, or None when it cannot be built.
+
+    The slot count and caps come from the resolved host settings, the
+    live count from the registry rows, the load live, and the waits
+    from the last day of lane journal rows. A broken setting reads as
+    no row, never a traceback; an empty journal reads as a quiet lane.
+    Only the CLI calls this; tests inject `lane.Capacity` data instead.
+    """
+    if resolved is None:
+        return None
+    try:
+        slots, _ = lane.resolve_lane("tests", resolved)
+        total_cap = resolved["admission.total_cap"]
+        max_load_factor = admission.check_load_factor(resolved["admission.max_load_factor"])
+    except (settings.SettingsError, lane.LaneError, admission.LimitsError):
+        return None
+    if isinstance(total_cap, bool) or not isinstance(total_cap, int) or total_cap < 0:
+        return None
+    live = sum(1 for _, state in (registry_rows or ()) if state == registry.LIVE)
+    moment = time.time() if now is None else now
+    stats = lane.day_stats(lane.read_journal(env), now=moment)
+    return lane.Capacity(
+        slots=slots,
+        runs=stats["runs"],
+        max_wait_s=stats["max_wait_s"],
+        max_concurrent=stats["max_concurrent"],
+        load_per_cpu=pressure.production_read().load_per_cpu,
+        max_load_factor=max_load_factor,
+        total_cap=total_cap,
+        live=live,
+    )
+
+
 def production_env() -> Env:
     """The live environment. Only the CLI calls this; tests never call this.
 
@@ -2948,6 +3104,7 @@ def production_env() -> Env:
     resource_readings = load_resource_readings(
         resolved, list_fn=production_list_fn, run=production_run
     )
+    lane_readiness = load_lane_readiness(resolved, registry_rows)
     board_sites, board_error = load_board_sites(settings_error, git=production_git)
     # The push readings, gathered once per report: one SSH probe and one
     # `gh` login check feed every site, so neither runs per repo. Both
@@ -3016,6 +3173,7 @@ def production_env() -> Env:
         prompts_stale=prompts_stale,
         prompts_error=prompts_error,
         disk=disk_pressure,
+        lane_readiness=lane_readiness,
         resource_readings=resource_readings,
         board_sites=board_sites,
         board_fetch=production_board_fetch,
@@ -3030,8 +3188,10 @@ def production_env() -> Env:
         area_sites=area_sites,
         merge_auto_sites=merge_auto_sites,
         timer_state=timer_state,
+        drive_unit_stale=load_drive_unit_stale(),
         pass_view=load_pass_view(),
         day_cap_view=load_day_cap_view(resolved),
+        starvation_view=load_starvation_view(),
         freeze_view=load_freeze_view(resolved),
         freeze_max_age_s=freeze_max_age_s,
         held_label=held_label,

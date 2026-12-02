@@ -1802,8 +1802,14 @@ a.tcard:hover { border-color: var(--border-strong); color: var(--text); text-dec
   }
 
   .topbar__inner { padding: 0 var(--sp-4); gap: var(--sp-3); }
+  .brand__word { display: none; }
   .topbar .nav,
   .hide-phone { display: none; }
+  /* The palette stays reachable without a keyboard: Go to collapses
+     to its icon, keeping the full tap target for the phone bar. */
+  #go-to .go-to__text,
+  #go-to kbd { display: none; }
+  #go-to { width: var(--tap); padding: 0; }
   .view-head { flex-direction: column; align-items: flex-start; gap: var(--sp-3); }
   .freshness { font-size: var(--fs-xs); }
 
@@ -1978,6 +1984,15 @@ a.tcard:hover { border-color: var(--border-strong); color: var(--text); text-dec
   .bottom-nav a:hover { text-decoration: none; }
   .bottom-nav .icon { width: 1.25rem; height: 1.25rem; }
   .bottom-nav a[aria-current="page"] { color: var(--accent); }
+
+  /* The page itself never scrolls sideways at phone widths: wide
+     children (meters, chains, long refs) scroll or ellipsize inside
+     their own box instead of pushing the page. */
+  html, body { overflow-x: clip; }
+
+  /* The dialogs keep side padding and full tap targets on phones. */
+  .scrim { padding-left: var(--sp-4); padding-right: var(--sp-4); }
+  .palette__item { min-height: var(--tap); }
 }
 
 @media print {
@@ -2014,4 +2029,41 @@ a.tcard:hover { border-color: var(--border-strong); color: var(--text); text-dec
 @media (min-width: 761px) {
   .pane--wide { max-height: none; position: static; }
   .pane--wide .facts { grid-template-columns: 7.5rem minmax(0, 1fr); }
+}
+
+/* ================================================================== */
+/* Additions: the API token panel (beside the banner, above the view) */
+/* ================================================================== */
+.token {
+  border: 1px solid var(--border);
+  border-radius: var(--r-lg);
+  background: var(--surface);
+  box-shadow: var(--shadow-card);
+  padding: var(--sp-4);
+  margin-bottom: var(--sp-4);
+}
+
+.token h2 { font-size: var(--fs-base); margin-bottom: var(--sp-2); }
+.token p { color: var(--text-2); font-size: var(--fs-sm); margin-bottom: var(--sp-3); }
+.token p:last-child { margin-bottom: 0; }
+
+.token__row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  margin-bottom: var(--sp-3);
+}
+
+.token__row label { font-weight: var(--fw-medium); }
+
+.token__input {
+  flex: 1;
+  min-width: 0;
+  min-height: var(--tap);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-sm);
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+  padding: 0 var(--sp-3);
 }

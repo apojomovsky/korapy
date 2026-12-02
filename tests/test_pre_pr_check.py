@@ -190,10 +190,9 @@ class StampReuse(TicketWorktree):
         return self.run_git(self.tree, "rev-parse", "HEAD^{tree}").stdout.strip()
 
     def write_stamp(self, tree=None, pythons="3.11 3.14", now=None):
-        text = checkstamp.format_stamp(
-            tree or self.tree_hash(), pythons, now if now is not None else time.time()
-        )
-        path = Path(checkstamp.stamp_path())
+        resolved = tree or self.tree_hash()
+        text = checkstamp.format_stamp(resolved, pythons, now if now is not None else time.time())
+        path = Path(checkstamp.stamp_path(resolved))
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
 
@@ -219,7 +218,7 @@ class StampReuse(TicketWorktree):
         code, out, err = self.takeoff_test()
         self.assertEqual((code, err), (0, ""))
         self.assertEqual(self.suite_calls, [])
-        self.assertIn("reusing the green matrix", out)
+        self.assertIn("reusing the green proof", out)
 
     def test_a_missing_stamp_runs_the_suite(self):
         self.commit(self.tree, "feat(x): add the thing", name="g")
@@ -252,6 +251,47 @@ class StampReuse(TicketWorktree):
         code, out, err = self.takeoff_test()
         self.assertEqual(code, 1)
         self.assertIn("the test suite failed", err)
+
+
+class LaneWrap(unittest.TestCase):
+    """The takeoff ritual runs the suite through the test lane."""
+
+    def test_the_suite_runs_inside_a_lane_slot(self):
+        seen = {}
+
+        def fake_run(argv, cwd=None):
+            seen["argv"] = argv
+            return subprocess.CompletedProcess(argv, 0)
+
+        with mock.patch.object(check.subprocess, "run", fake_run):
+            self.assertEqual(check.run_suite("/tmp/work"), 0)
+        self.assertEqual(
+            seen["argv"],
+            ["uv", "run", "--locked", *check.LANE_ARGV, "uv", "run", "--locked", *check.SUITE_ARGV],
+        )
+
+    def test_the_lane_wrap_matches_the_makefile(self):
+        makefile = Path(__file__).resolve().parent.parent / "Makefile"
+        definition = next(
+            line
+            for line in makefile.read_text(encoding="utf-8").splitlines()
+            if line.startswith("LANE_TESTS = ")
+        )
+        self.assertEqual(definition.removeprefix("LANE_TESTS = ").split(), list(check.LANE_ARGV))
+
+    def test_a_matrix_stamp_covers_a_pinned_takeoff(self):
+        text = checkstamp.format_stamp("9" * 40, ["3.11", "3.14"], time.time())
+        reused, _ = check.suite_proof_with(text, "9" * 40, ["3.14"], time.time())
+        self.assertTrue(reused)
+
+    def test_one_proof_skips_both_the_takeoff_and_the_gate(self):
+        from korapy import push
+
+        text = checkstamp.format_stamp("9" * 40, ["3.14"], time.time())
+        reused, _ = check.suite_proof_with(text, "9" * 40, ["3.14"], time.time())
+        self.assertTrue(reused)
+        skip, reason = push.proof_decision(text, tree="9" * 40, now=time.time(), dirty=False)
+        self.assertEqual((skip, reason), (True, "proof"))
 
 
 if __name__ == "__main__":
