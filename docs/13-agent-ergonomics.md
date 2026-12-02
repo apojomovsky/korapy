@@ -645,11 +645,11 @@ Only the GitHub adapter implements it (a `gh api` merge call
 against the pinned head, verified as in section 7.2). Everything
 else takes a `Forge`, per the rule that nothing outside the two
 adapters calls `gh`. Coordinators calling `gh pr merge` directly
-today migrate to `korapy merge`; from an operator shell the direct
-call keeps working, but it loses serialization and the recorded
-verdict. From inside an agent session the shim refuses it (exit 4,
-naming `korapy merge`), along with everything else the per-role
-allow list in `github/ghshim.py` does not name.
+today migrate to `korapy merge`; from an operator shell (whose PATH
+has no shim) the direct call keeps working, but it loses
+serialization and the recorded verdict. Any call the shim does see
+is refused unless the per-role allow list in `github/ghshim.py`
+names it (exit 4, naming `korapy merge` for a merge).
 
 ## 9. Core versus project
 
