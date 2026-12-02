@@ -183,7 +183,7 @@ the snapshot only summarizes:
   over the journal, the event queue, and a snapshot generation
   counter. The `events` and `journal` topics follow one project
   (`?project=`); without it only `snapshot` streams.
-- `GET /v1/version`: `{api: 1, schema_version: 2}` for change
+- `GET /v1/version`: `{api: 1, schema_version: 10}` for change
   detection (section 4).
 - `GET /v1/health`: `{ok, host, now, uptime_s, requests_total,
   requests_304, degraded}` where `ok` is false exactly when
