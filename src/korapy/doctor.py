@@ -36,6 +36,7 @@ from korapy import (
     hold,
     host_ledger,
     hub,
+    lane,
     launch,
     merge,
     mergesetup,
@@ -184,6 +185,9 @@ class Env(NamedTuple):
     #: The disk pressure (`ok`, `low`, `critical`, `unknown`), or None when
     #: the caller has no reading: then the report carries no disk row.
     disk: str | None = None
+    #: The test-lane readiness reading (`lane.Capacity`): None means the
+    #: caller has no reading, and then the report carries no test-lane row.
+    lane_readiness: lane.Capacity | None = None
     #: The host-budget readings for the `resources*` rows. None means the
     #: caller has no reading, and then the report carries no resources row.
     resource_readings: resourcedoctor.ResourceReadings | None = None
@@ -890,6 +894,19 @@ def _check_disk(pressure: str | None) -> list[Check]:
             "check the state, cache and sessions dirs, then run `korapy doctor` again",
         )
     ]
+
+
+def _check_lane(env: Env) -> list[Check]:
+    """The test-lane row: no row without a reading, else one verdict.
+
+    Pure over the `lane.Capacity` in the env: a hot host or a saturated
+    lane warns with the numbers, so the cap is raised on data; anything
+    else is ok with headroom named.
+    """
+    if env.lane_readiness is None:
+        return []
+    status, detail, fix = lane.readiness_verdict(env.lane_readiness)
+    return [Check("test-lane", status, detail, fix)]
 
 
 def _check_resources(env: Env) -> list[Check]:
@@ -1643,6 +1660,7 @@ def run_checks(env: Env, *, now: float | None = None) -> list[Check]:
         *_check_repos(env.repo_sites),
         *_check_merge_setup(env.merge_setup),
         *_check_disk(env.disk),
+        *_check_lane(env),
         *_check_resources(env),
         *_check_hub_auth(env.hub_url, env.hub_auth),
         *_check_hub(env.hub_url, env.hub_probe),
@@ -3003,6 +3021,40 @@ def _production_hub_url(resolved: settings.Resolved | None) -> str:
         return ""
 
 
+def load_lane_readiness(resolved, registry_rows, *, env=None, now=None):
+    """The test-lane readiness reading, or None when it cannot be built.
+
+    The slot count and caps come from the resolved host settings, the
+    live count from the registry rows, the load live, and the waits
+    from the last day of lane journal rows. A broken setting reads as
+    no row, never a traceback; an empty journal reads as a quiet lane.
+    Only the CLI calls this; tests inject `lane.Capacity` data instead.
+    """
+    if resolved is None:
+        return None
+    try:
+        slots, _ = lane.resolve_lane("tests", resolved)
+        total_cap = resolved["admission.total_cap"]
+        max_load_factor = admission.check_load_factor(resolved["admission.max_load_factor"])
+    except (settings.SettingsError, lane.LaneError, admission.LimitsError):
+        return None
+    if isinstance(total_cap, bool) or not isinstance(total_cap, int) or total_cap < 0:
+        return None
+    live = sum(1 for _, state in (registry_rows or ()) if state == registry.LIVE)
+    moment = time.time() if now is None else now
+    stats = lane.day_stats(lane.read_journal(env), now=moment)
+    return lane.Capacity(
+        slots=slots,
+        runs=stats["runs"],
+        max_wait_s=stats["max_wait_s"],
+        max_concurrent=stats["max_concurrent"],
+        load_per_cpu=pressure.production_read().load_per_cpu,
+        max_load_factor=max_load_factor,
+        total_cap=total_cap,
+        live=live,
+    )
+
+
 def production_env() -> Env:
     """The live environment. Only the CLI calls this; tests never call this.
 
@@ -3052,6 +3104,7 @@ def production_env() -> Env:
     resource_readings = load_resource_readings(
         resolved, list_fn=production_list_fn, run=production_run
     )
+    lane_readiness = load_lane_readiness(resolved, registry_rows)
     board_sites, board_error = load_board_sites(settings_error, git=production_git)
     # The push readings, gathered once per report: one SSH probe and one
     # `gh` login check feed every site, so neither runs per repo. Both
@@ -3120,6 +3173,7 @@ def production_env() -> Env:
         prompts_stale=prompts_stale,
         prompts_error=prompts_error,
         disk=disk_pressure,
+        lane_readiness=lane_readiness,
         resource_readings=resource_readings,
         board_sites=board_sites,
         board_fetch=production_board_fetch,

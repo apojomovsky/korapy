@@ -10,7 +10,8 @@ on the default branch, clean, freshly fetched and in sync with the
 remote, the version greater than the last tag, the tag not taken yet,
 CHANGELOG.md carrying a section for the version with a curated
 Highlights paragraph, and a fresh green-matrix proof for this tree
-(`make check` stamps one). Then it bumps the `pyproject.toml` version,
+(`make check MATRIX=1` stamps one). Then it bumps the `pyproject.toml`
+version,
 re-locks with `uv lock`, commits both files as `chore(release): vX.Y.Z`,
 creates the annotated tag `vX.Y.Z`, and prints the one command that
 pushes both. `--dry-run` prints everything it would do and changes
@@ -272,7 +273,7 @@ def decide(facts, requested):
             "missing": "no check stamp: run make check on this tree",
             "corrupt": "the check stamp is corrupt: run make check on this tree",
             "different-tree": "the check stamp is for another tree: run make check",
-            "different-pythons": "the check stamp covers other interpreters: run make check",
+            "different-pythons": "the check stamp covers other interpreters: run make check MATRIX=1",
             "stale": "the check stamp is stale: run make check",
         }
         found.append(reasons.get(verdict, "no usable check stamp: run make check"))
@@ -407,10 +408,10 @@ class Seams:
         assert now is not None
         return now()
 
-    def stamp_text(self):
+    def stamp_text(self, tree):
         stamp = self.stamp
         assert stamp is not None
-        return stamp()
+        return stamp(tree)
 
 
 def _lines(seams, args, cwd):
@@ -465,7 +466,7 @@ def collect(cwd, seams):
     except OSError:
         changelog = None
     try:
-        stamp_text = seams.stamp_text() or ""
+        stamp_text = seams.stamp_text(tree) or ""
     except OSError:
         stamp_text = ""
     return ReleaseFacts(
