@@ -453,6 +453,14 @@ def cmd_drive(args: argparse.Namespace) -> int:
             )
             return drive.USAGE
         return drive.cmd_install_timer(args)
+    if getattr(args, "drive_verb", None) == "note-failure":
+        if getattr(args, "plan", False):
+            print(
+                "korapy drive: --plan changes nothing, note-failure records; pick one",
+                file=sys.stderr,
+            )
+            return drive.USAGE
+        return drive.cmd_note_failure(args)
     try:
         store = board.open_store()
     except board.StoreError as problem:
@@ -692,6 +700,10 @@ def cmd_drive(args: argparse.Namespace) -> int:
             reclaim_max_paths=host_settings["reclaim.max_paths"],
             reclaim_every_s=host_settings["reclaim.every_s"],
             reclaim_state_path=drive.reclaim_stamp_path(),
+            starve_log=drive.starve_path(),
+            starve_state=drive.starve_state_path(),
+            starve_passes=host_settings["starvation.passes"],
+            starve_renotify_s=host_settings["starvation.renotify"],
         )
         if pass_transport is not None:
             # The pass owned its keep-alive set; drop it now rather
@@ -726,5 +738,16 @@ def add_parser(sub) -> None:
         action="store_true",
         default=argparse.SUPPRESS,
         help="refused: installing changes the host, so there is no dry run",
+    )
+    note = verbs.add_parser(
+        "note-failure",
+        help="record one failed pass (the failure hook's verb, not a pass)",
+    )
+    # SUPPRESS keeps a verb-last `--plan` intact, like install-timer above.
+    note.add_argument(
+        "--plan",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="refused: noting a failure changes state, so there is no dry run",
     )
     p.set_defaults(func=cmd_drive)
