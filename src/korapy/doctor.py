@@ -1259,6 +1259,15 @@ def check_ticket_lint(open_store) -> list[Check]:
                     tracker=lookup,
                     rules=_TICKET_LINT_RULES,
                 )
+                # R3 lists every wording so the author confirms it: a proper
+                # `Depends on:` line always reports "declares a dependency".
+                # That confirmation is not a failure the row should chase,
+                # so a pure-confirmation R3 never flags the ticket.
+                found = [
+                    item
+                    for item in found
+                    if not (item.rule == "R3" and "creates none" not in item.detail)
+                ]
                 if found:
                     flagged.append((row.repo, row.number))
     except Exception as err:

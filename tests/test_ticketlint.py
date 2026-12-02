@@ -182,6 +182,12 @@ class R1IPv6(unittest.TestCase):
         )
         self.assertNotIn("R1", findings_for(body))
 
+    def test_a_bare_mapped_loopback_passes_clean(self):
+        body = (
+            "Saw addr ::ffff:127.0.0.1 end\n\n## Acceptance\n\n- [ ] the sync pass retries once\n"
+        )
+        self.assertNotIn("R1", findings_for(body))
+
     def test_a_clock_time_is_not_an_address(self):
         body = (
             "Meet at 12:34 to review the sync pass.\n"
@@ -223,6 +229,12 @@ class R3DependencyWording(unittest.TestCase):
         found = findings_for("Depends on: example/demo#1\n")
         self.assertIn("R3", found)
         self.assertIn("declares a dependency", found["R3"].detail)
+
+    def test_every_ref_after_a_wording_is_listed(self):
+        found = findings_for("Blocked by #1 and #2.\n")
+        self.assertIn("R3", found)
+        self.assertIn("Blocked by #1", found["R3"].detail)
+        self.assertIn("Blocked by #2", found["R3"].detail)
 
     def test_plain_prose_passes_clean(self):
         self.assertNotIn("R3", findings_for("The sync pass retries once.\n"))
@@ -498,6 +510,17 @@ class DoctorRow(unittest.TestCase):
         self.assertNotIn("app#8", row.detail)
         self.assertIn("korapy ticket lint --repo", row.fix)
         self.assertEqual(doctor.exit_code(checks), 0)
+
+    def test_a_proper_depends_on_line_reads_ok(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-ticket-lint-") as directory:
+            store_with(
+                directory,
+                (7, "Depends on: app#9\n\n" + CLEAN_BODY, ("bug",), "high", "v3"),
+            )
+            fields = {"board_open_store": lambda: open_temp_store(directory)}
+            checks = doctor.run_checks(env(**fields))
+        row = next(check for check in checks if check.name == "ticket-lint")
+        self.assertEqual(row.status, "ok")
 
     def test_r1_findings_stay_out_of_the_doctor_row(self):
         with tempfile.TemporaryDirectory(prefix="korapy-ticket-lint-") as directory:

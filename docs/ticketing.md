@@ -6,7 +6,8 @@ Lint a draft file or an open issue with `korapy ticket lint
 [--repo R] [--json] FILE|N` (exit 0 clean, 1 findings, 3 tracker
 unreachable, 4 usage error; a number needs `--repo owner/name`). The
 same checks run as the advisory `ticket-lint` doctor row over R2, R3
-and R5.
+and R5; a pure R3 confirmation (a proper `Depends on` line and nothing
+else) never flags the row.
 
 The supported dependency syntax is one line containing `Depends on`
 naming the ticket refs, for example `Depends on: example/demo#12`.

@@ -185,7 +185,7 @@ def _ipv6_doc(groups) -> bool:
         return True
     if groups[0] == "2001" and groups[1] == "0db8":
         return True
-    if groups[:5] == ["0"] * 5 and groups[5] in ("0", "ffff"):
+    if groups[:5] == ["0000"] * 5 and groups[5] in ("0000", "ffff"):
         quads = [
             str(int(groups[6][:2], 16)),
             str(int(groups[6][2:], 16)),
@@ -318,27 +318,15 @@ def check_r2(body, *, repo, tracker) -> Finding | None:
     )
 
 
-#: Dependency wording naming a ref on the same line: `depends on`,
-#: `blocked by`, `blocks`, `after` or `requires` followed by `#N`.
-#: The segment between the word and the ref is captured too, so the
-#: wording's qualifier (if any) joins the declaration compare below.
-_WORDING_RE = re.compile(
-    r"(?i)\b(depends on|blocked by|blocks|after|requires)\b([^\n#]{0,60})#(\d+)\b"
-)
+#: A dependency-wording keyword. Every `#N` on the same line after one
+#: of these keywords is listed, so `Blocked by #1 and #2` names both
+#: refs, never just the first.
+_WORDING_KEY_RE = re.compile(r"(?i)\b(depends on|blocked by|blocks|after|requires)\b")
 
-#: A trailing `repo` or `owner/repo` qualifier in front of a wording's `#N`.
-_QUALIFIER_RE = re.compile(r"([\w.-]+(?:/[\w.-]+)?)\s*$")
-
-
-def _wording_ref(segment, number) -> tuple[str | None, int]:
-    """The wording's ref as a `(qualifier, number)` pair.
-
-    A bare `#N` pairs with None; `repo#N` or `owner/repo#N` pairs with
-    its qualifier, read off the segment between the wording and the
-    ref. Compared against `_declared_refs`, never by suffix.
-    """
-    match = _QUALIFIER_RE.search(segment or "")
-    return (match.group(1) if match else None, int(number))
+#: A ticket ref on a wording line: an optional `repo` or `owner/repo`
+#: qualifier plus `#N`. A leading `/` carries no qualifier (`/#2` reads
+#: as a bare `#2`), matching the declaration compare below.
+_LINE_REF_RE = re.compile(r"(?:([\w.-]+(?:/[\w.-]+)?))?#(\d+)\b")
 
 
 def _declared_refs(body) -> set[tuple[str | None, int]]:
@@ -365,15 +353,27 @@ def check_r3(body) -> Finding | None:
     """
     declared = _declared_refs(body)
     parts = []
-    for match in _WORDING_RE.finditer(body or ""):
-        word, segment, number = match.group(1), match.group(2), match.group(3)
-        if word.lower() == "depends on" and _wording_ref(segment, number) in declared:
-            parts.append(f"'{word} #{number}' declares a dependency; confirm it is real")
-        else:
-            parts.append(
-                f"'{word} #{number}' reads like a dependency but creates none;"
-                " use a 'Depends on: ...' line or reword it"
-            )
+    for line in (body or "").splitlines():
+        wordings = list(_WORDING_KEY_RE.finditer(line))
+        if not wordings:
+            continue
+        for match in _LINE_REF_RE.finditer(line):
+            word = None
+            for wording in wordings:
+                if wording.end() <= match.start():
+                    word = wording.group(1)
+                else:
+                    break
+            if word is None:
+                continue
+            qualifier, number = match.group(1), match.group(2)
+            if word.lower() == "depends on" and (qualifier or None, int(number)) in declared:
+                parts.append(f"'{word} #{number}' declares a dependency; confirm it is real")
+            else:
+                parts.append(
+                    f"'{word} #{number}' reads like a dependency but creates none;"
+                    " use a 'Depends on: ...' line or reword it"
+                )
     if not parts:
         return None
     return Finding(
