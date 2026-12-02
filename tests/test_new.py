@@ -1881,5 +1881,46 @@ class TemplateDir(unittest.TestCase):
             self.assertIn("# demo", handle.read())
 
 
+class ProductionCallerTagTest(unittest.TestCase):
+    """The setup forge and tracker tag their calls `new`.
+
+    The `korapy new` verbs' traffic must read apart from the drive
+    loop's own reads in `gh-calls`, so both production runners thread
+    the setup caller tag through the reset-wait retry.
+    """
+
+    def test_production_forge_tags_new(self):
+        from korapy.github import gh
+
+        seen = {}
+
+        def recording(args, **kwargs):
+            seen.update(kwargs)
+            return "{}"
+
+        with mock.patch.object(gh, "paced_run_with_reset_wait", side_effect=recording):
+            with mock.patch.object(gh, "_default_budget_s", return_value=0):
+                self.assertTrue(new._production_forge().repo_exists("acme/app"))
+        self.assertEqual(seen.get("caller"), "new")
+
+    def test_production_tracker_tags_new(self):
+        import json
+
+        from korapy.github import gh
+        from tests.test_tracker import item_payload
+
+        seen = {}
+
+        def recording(args, **kwargs):
+            seen.update(kwargs)
+            return json.dumps(item_payload(7))
+
+        with mock.patch.object(gh, "paced_run_with_reset_wait", side_effect=recording):
+            with mock.patch.object(gh, "_default_budget_s", return_value=0):
+                item = new._production_tracker().item("acme/app", 7)
+        self.assertEqual(sorted(item.labels), ["priority:high", "ready"])
+        self.assertEqual(seen.get("caller"), "new")
+
+
 if __name__ == "__main__":
     unittest.main()
