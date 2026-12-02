@@ -6660,6 +6660,7 @@ def reclaim_sweep(
     scan,
     list_images=None,
     list_containers=None,
+    resolve_tags=None,
     entries,
     live,
     list_worktrees,
@@ -6675,19 +6676,25 @@ def reclaim_sweep(
     remover over the swept roots and `remove_image` removes one image
     ID; both are required with no default: a caller that passes
     nothing fails closed instead of falling back to a real deletion.
-    `scan`, `list_images`, `list_containers`, `entries`, `live`,
-    `list_worktrees` and `worktrees_setting` are the `hygiene.plan`
-    seams (`entries=None` skips the sweep: an unreadable registry
-    proves nothing, while a failed worktree listing only keeps that
-    root's rows, like the `disk` plan). An image rule with no listing
-    seams refuses loudly through `hygiene.plan`. A root whose rules
-    are unusable is skipped with a note; other roots still sweep.
+    `scan`, `list_images`, `list_containers`, `resolve_tags`,
+    `entries`, `live`, `list_worktrees` and `worktrees_setting` are
+    the `hygiene.plan` seams (`entries=None` skips the sweep: an
+    unreadable registry proves nothing, while a failed worktree
+    listing only keeps that root's rows, like the `disk` plan).
+    `resolve_tags(script, checkouts)` runs one image rule's tag
+    script; it is required when an image rule exists, and a missing
+    seam refuses naming the rule, like the listing seams. An image
+    rule with no listing seams refuses loudly through
+    `hygiene.plan`. A root whose rules are unusable is skipped with
+    a note; other roots still sweep. Roots sharing ground across
+    different ops roots are all skipped: one tree never sweeps
+    under two owners.
     """
     if max_paths <= 0:
         return ReclaimOutcome([], [], (), False)
     if not ops_roots or entries is None:
         return ReclaimOutcome([], [], (), False)
-    planned = []
+    loaded = []
     notes: list[str] = []
     for root in dict.fromkeys(ops_roots):
         try:
@@ -6706,7 +6713,32 @@ def reclaim_sweep(
             continue
         if not hroots and not any(rule.kind == "image" for rule in rules.values()):
             continue
+        loaded.append((root, rules, hroots))
+    skipped, overlap_notes = hygiene.cross_root_overlaps(
+        [(root, hroots) for root, _rules, hroots in loaded]
+    )
+    notes.extend(overlap_notes)
+    swept_images = sorted(
+        name
+        for root, rules, _hroots in loaded
+        if root not in skipped
+        for name, rule in rules.items()
+        if rule.kind == "image"
+    )
+    if swept_images and resolve_tags is None:
+        raise settings.SettingsError(f"[hygiene.{swept_images[0]}] needs the tag script seam")
+    planned = []
+    for root, rules, hroots in loaded:
+        if root in skipped:
+            continue
         listing = list_worktrees(root, worktrees_setting)
+        live_tags = hygiene.root_live_tags(
+            root,
+            rules,
+            list(listing.mains),
+            None if listing.failed else list(listing.pairs),
+            resolve=resolve_tags,
+        )
         rows, plan_notes = hygiene.plan(
             rules,
             hroots,
@@ -6718,12 +6750,13 @@ def reclaim_sweep(
             mains=list(listing.mains),
             list_images=list_images,
             list_containers=list_containers,
+            live_tags=live_tags,
         )
         notes.extend(plan_notes)
         notes.extend(listing.notes)
-        planned.append((rules, hroots, rows, listing))
+        planned.append((rules, hroots, rows, listing, live_tags))
     safe = sorted(
-        (row for _rules, _hroots, rows, _listing in planned for row in rows if row.safe),
+        (row for _rules, _hroots, rows, _listing, _tags in planned for row in rows if row.safe),
         key=lambda row: row.bytes,
         reverse=True,
     )[:max_paths]
@@ -6731,11 +6764,11 @@ def reclaim_sweep(
         return ReclaimOutcome([], [], tuple(notes), True)
     wanted = set(safe)
     remove = make_remove(
-        [hroot for _rules, hroots, _rows, _listing in planned for hroot in hroots.values()]
+        [hroot for _rules, hroots, _rows, _listing, _tags in planned for hroot in hroots.values()]
     )
     removed: list[str] = []
     kept: list[tuple[str, str]] = []
-    for rules, hroots, rows, listing in planned:
+    for rules, hroots, rows, listing, live_tags in planned:
         due = [row for row in rows if row in wanted]
         if not due:
             continue
@@ -6753,6 +6786,7 @@ def reclaim_sweep(
             remove_image=remove_image,
             list_images=list_images,
             list_containers=list_containers,
+            live_tags=live_tags,
         )
         removed.extend(result.removed)
         kept.extend(result.kept)
@@ -6771,6 +6805,7 @@ def _maybe_reclaim(
     scan,
     list_images=None,
     list_containers=None,
+    resolve_tags=None,
     entries_fn,
     live_fn,
     list_worktrees,
@@ -6790,18 +6825,19 @@ def _maybe_reclaim(
     skips the sweep, since nothing is proven. A finished ticket sweeps
     at once; otherwise the stamp in `state_path` gates the period,
     defaulting to `reclaim.every_s` (with no stamp the sweep runs
-    once, then the stamp gates the period). The image seams pass
-    through unset: with no image rules they never fire, and an image
-    rule with no listing seams skips the sweep loudly through
-    `hygiene.plan`. Each removal prints one line and journals a
-    `reclaim`
-    event. A skipped root or a failed sweep never changes the exit
-    code: hygiene must never break dispatch (bad rules stay loud
-    through the `hygiene` doctor row and `korapy disk`).
+    once, then the stamp gates the period). The listing and tag
+    seams pass through unset: with no image rules they never fire,
+    and an image rule with no listing or tag seams skips the sweep
+    loudly through `hygiene.plan` and `reclaim_sweep`. Each removal
+    prints one line and journals a `reclaim` event. A skipped root or
+    a failed sweep never changes the exit code: hygiene must never
+    break dispatch (bad rules stay loud through the `hygiene` doctor
+    row and `korapy disk`).
     """
     limit = DEFAULT_RECLAIM_MAX_PATHS if max_paths is None else max_paths
     if (
         make_remove is None
+        or remove_image is None
         or scan is None
         or entries_fn is None
         or live_fn is None
@@ -6829,6 +6865,7 @@ def _maybe_reclaim(
             scan=scan,
             list_images=list_images,
             list_containers=list_containers,
+            resolve_tags=resolve_tags,
             entries=entries,
             live=live_fn(),
             list_worktrees=list_worktrees,
@@ -6861,6 +6898,7 @@ def manual_reclaim(
     scan,
     list_images,
     list_containers,
+    resolve_tags,
     entries,
     live,
     list_worktrees,
@@ -6906,6 +6944,7 @@ def manual_reclaim(
             scan=scan,
             list_images=list_images,
             list_containers=list_containers,
+            resolve_tags=resolve_tags,
             entries=entries,
             live=live,
             list_worktrees=list_worktrees,
@@ -7150,6 +7189,7 @@ def _launching_pass(
     reclaim_scan=None,
     reclaim_list_images=None,
     reclaim_list_containers=None,
+    reclaim_resolve_tags=None,
     reclaim_entries_fn=None,
     reclaim_live_fn=None,
     reclaim_list_worktrees=None,
@@ -7242,6 +7282,7 @@ def _launching_pass(
             reclaim_scan=reclaim_scan,
             reclaim_list_images=reclaim_list_images,
             reclaim_list_containers=reclaim_list_containers,
+            reclaim_resolve_tags=reclaim_resolve_tags,
             reclaim_entries_fn=reclaim_entries_fn,
             reclaim_live_fn=reclaim_live_fn,
             reclaim_list_worktrees=reclaim_list_worktrees,
@@ -7345,6 +7386,7 @@ def _launching_pass_body(
     reclaim_scan=None,
     reclaim_list_images=None,
     reclaim_list_containers=None,
+    reclaim_resolve_tags=None,
     reclaim_entries_fn=None,
     reclaim_live_fn=None,
     reclaim_list_worktrees=None,
@@ -7754,6 +7796,7 @@ def _launching_pass_body(
         scan=reclaim_scan,
         list_images=reclaim_list_images,
         list_containers=reclaim_list_containers,
+        resolve_tags=reclaim_resolve_tags,
         entries_fn=reclaim_entries_fn,
         live_fn=reclaim_live_fn,
         list_worktrees=reclaim_list_worktrees,
@@ -8178,6 +8221,7 @@ def run_pass(
     reclaim_scan=None,
     reclaim_list_images=None,
     reclaim_list_containers=None,
+    reclaim_resolve_tags=None,
     reclaim_entries_fn=None,
     reclaim_live_fn=None,
     reclaim_list_worktrees=None,
@@ -8446,6 +8490,7 @@ def run_pass(
                 reclaim_scan=reclaim_scan,
                 reclaim_list_images=reclaim_list_images,
                 reclaim_list_containers=reclaim_list_containers,
+                reclaim_resolve_tags=reclaim_resolve_tags,
                 reclaim_entries_fn=reclaim_entries_fn,
                 reclaim_live_fn=reclaim_live_fn,
                 reclaim_list_worktrees=reclaim_list_worktrees,

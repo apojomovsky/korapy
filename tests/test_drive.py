@@ -1662,6 +1662,7 @@ IMAGE_OPS_TOML = (
     OPS_TOML + "[hygiene.acme-dev]\n"
     'repo = "acme"\nkind = "image"\n'
     'prefix = "acme-dev"\nselector = "unreferenced"\nolder_than_days = 3\n'
+    'tag_script = "bin/acme-tags"\n'
 )
 
 NOW = 1_700_000_000.0
@@ -1739,6 +1740,7 @@ class ReclaimSweepTest(unittest.TestCase):
             "scan": lambda root: [],
             "list_images": lambda prefix: [],
             "list_containers": lambda: [],
+            "resolve_tags": lambda script, checkouts: set(),
             "entries": [],
             "live": set(),
             "list_worktrees": lambda root, setting: empty_listing(),
@@ -1960,6 +1962,86 @@ class ReclaimSweepTest(unittest.TestCase):
         self.assertEqual(removed, [image_id])
         self.assertTrue(os.path.exists(small))
 
+    def test_live_tagged_image_is_kept(self):
+        image_id = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+        images = [
+            hygiene.ImageEntry(
+                repository="acme-dev",
+                tag="aa00001",
+                id=image_id,
+                created=NOW - 8 * 24 * HOUR,
+                size=2_000_000_000,
+            )
+        ]
+        outcome, removed, _seen = self.sweep(
+            self.write_ops(IMAGE_OPS_TOML),
+            list_images=lambda prefix: list(images),
+            list_containers=lambda: [],
+            resolve_tags=lambda script, checkouts: {"acme-dev:aa00001"},
+            entries=[],
+        )
+        self.assertTrue(outcome.swept)
+        self.assertEqual(removed, [])
+
+    def test_unresolvable_tags_keep_every_image(self):
+        image_id = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+        images = [
+            hygiene.ImageEntry(
+                repository="acme-dev",
+                tag="aa00001",
+                id=image_id,
+                created=NOW - 8 * 24 * HOUR,
+                size=2_000_000_000,
+            )
+        ]
+        outcome, removed, _seen = self.sweep(
+            self.write_ops(IMAGE_OPS_TOML),
+            list_images=lambda prefix: list(images),
+            list_containers=lambda: [],
+            resolve_tags=lambda script, checkouts: None,
+            entries=[],
+        )
+        self.assertTrue(outcome.swept)
+        self.assertEqual(removed, [])
+        self.assertTrue(any("tag script unreadable" in note for note in outcome.notes))
+
+    def test_missing_tag_seam_refuses_naming_the_rule(self):
+        with self.assertRaisesRegex(settings.SettingsError, "acme-dev"):
+            self.sweep(
+                self.write_ops(IMAGE_OPS_TOML),
+                list_images=lambda prefix: [],
+                list_containers=lambda: [],
+                resolve_tags=None,
+                entries=[],
+            )
+
+    def test_roots_sharing_ground_are_all_skipped(self):
+        first = os.path.join(self.tmp.name, "ops-a")
+        second = os.path.join(self.tmp.name, "ops-b")
+        for ops in (first, second):
+            os.makedirs(ops, exist_ok=True)
+            with open(os.path.join(ops, "korapy.toml"), "w", encoding="utf-8") as handle:
+                handle.write(OPS_TOML)
+        outcome = drive.reclaim_sweep(
+            [first, second],
+            now=NOW,
+            max_paths=25,
+            make_remove=lambda roots: lambda path: None,
+            remove_image=lambda image_id: None,
+            scan=lambda root: [],
+            list_images=lambda prefix: [],
+            list_containers=lambda: [],
+            resolve_tags=lambda script, checkouts: set(),
+            entries=[],
+            live=set(),
+            list_worktrees=lambda root, setting: empty_listing(),
+            worktrees_setting=".worktrees/",
+            env=self.env,
+        )
+        self.assertTrue(outcome.swept)
+        self.assertEqual(outcome.removed, [])
+        self.assertTrue(any("overlaps" in note for note in outcome.notes))
+
 
 class ManualReclaimTest(unittest.TestCase):
     def setUp(self):
@@ -2015,6 +2097,7 @@ class ManualReclaimTest(unittest.TestCase):
             "scan": lambda root: list(scan_rows),
             "list_images": lambda prefix: list(images),
             "list_containers": lambda: list(containers),
+            "resolve_tags": lambda script, checkouts: set(),
             "entries": None if entries is None else list(entries),
             "live": set(),
             "list_worktrees": lambda root, setting: empty_listing(),
@@ -2092,6 +2175,7 @@ class ManualReclaimTest(unittest.TestCase):
             scan=lambda root: [],
             list_images=lambda prefix: [],
             list_containers=lambda: [],
+            resolve_tags=lambda script, checkouts: set(),
             entries=[],
             live=set(),
             list_worktrees=lambda root, setting: empty_listing(),
@@ -2201,6 +2285,7 @@ class ReclaimPassTest(unittest.TestCase):
 
         return {
             "reclaim_make_remove": make_remove,
+            "reclaim_remove_image": removed.append,
             "reclaim_scan": lambda root: [dir_entry(target, mtime=NOW - 9 * HOUR)],
             "reclaim_entries_fn": lambda: entries,
             "reclaim_live_fn": lambda: set(),
@@ -2290,6 +2375,7 @@ class ReclaimPassTest(unittest.TestCase):
                     )
                 ],
                 reclaim_list_containers=lambda: [],
+                reclaim_resolve_tags=lambda script, checkouts: set(),
                 reclaim_entries_fn=lambda: [],
                 reclaim_live_fn=lambda: set(),
                 reclaim_list_worktrees=lambda root, setting: empty_listing(),

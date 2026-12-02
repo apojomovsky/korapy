@@ -23,8 +23,9 @@ per-ticket planning tickets exclude live leaves at plan time.
 Planning (`plan`) is pure over injected scans: `dir` rules plan age,
 count, size and worktree selectors, `image` rules plan the
 unreferenced proof over injected image and container listings (one
-row per image ID, safe when no container uses it and the creation
-floor passes), and `session` rules plan the `disk.py` session proof
+row per image ID, safe when no container uses it, no live tag names
+it and the creation floor passes), and `session` rules plan the
+`disk.py` session proof
 unchanged (done registry entry, no live unit, older than
 `retention_days`). The worktree selector keys per-ticket build
 directories off the live worktrees and the ticket proof: a matching
@@ -160,6 +161,7 @@ class Rule(NamedTuple):
     max_bytes: int | None = None
     prefix: str | None = None
     older_than_days: int | None = None
+    tag_script: str | None = None
     retention_days: int | None = None
     owner: str | None = None
     template: str | None = None
@@ -273,8 +275,14 @@ def _check_dir(raw, where, name):
 
 
 def _check_image(raw, where, name, repo):
-    """`(prefix, older_than_days)` for an image rule, repo-scoped."""
-    allowed = {"repo", "kind", "prefix", "selector", "older_than_days"}
+    """`(prefix, older_than_days, tag_script)` for an image rule, repo-scoped.
+
+    `tag_script` is the project's tag script (the one resolver): the
+    rule declares it, and the caller runs it once per live checkout
+    to learn which tags are still live. A rule without it cannot prove
+    the current image is not live, so it is required, never defaulted.
+    """
+    allowed = {"repo", "kind", "prefix", "selector", "older_than_days", "tag_script"}
     for key in raw:
         if key not in allowed and raw[key] is not None:
             raise _fail(where, name, f"has no key {key!r}")
@@ -292,10 +300,13 @@ def _check_image(raw, where, name, repo):
             name,
             f"prefix {prefix!r} must start with the rule's repo {repo!r} plus '-' or '/'",
         )
+    script = raw.get("tag_script")
+    if not isinstance(script, str) or not script:
+        raise _fail(where, name, f"tag_script {script!r} must be the project's tag script path")
     floor = raw.get("older_than_days")
     if floor is None:
-        return prefix, None
-    return prefix, _whole(floor, where, name, "older_than_days", 0)
+        return prefix, None, script
+    return prefix, _whole(floor, where, name, "older_than_days", 0), script
 
 
 def _check_session(raw, where, name):
@@ -352,7 +363,7 @@ def _rule(name, raw, where):
             max_bytes=max_bytes,
         )
     if kind == "image":
-        prefix, floor = _check_image(raw, where, name, repo)
+        prefix, floor, script = _check_image(raw, where, name, repo)
         return Rule(
             name=name,
             repo=repo,
@@ -362,6 +373,7 @@ def _rule(name, raw, where):
             selector="unreferenced",
             prefix=prefix,
             older_than_days=floor,
+            tag_script=script,
         )
     base, path, retention = _check_session(raw, where, name)
     return Rule(
@@ -400,7 +412,8 @@ def check_table(raw, where):
 
     `raw` is the carried table (the `[heavy]` precedent): strict keys,
     one kind per rule with exactly its own keys, repo-scoped image
-    prefixes with no overlaps. Any bad rule refuses the whole load.
+    prefixes with no overlaps, every image rule declaring the
+    project's tag script. Any bad rule refuses the whole load.
     """
     if raw is None:
         return {}
@@ -574,6 +587,39 @@ def _check_root_overlap(found, rules):
                 raise settings.SettingsError(
                     f"[hygiene.{first}] root {one} overlaps [hygiene.{second}] root {other}"
                 )
+
+
+def cross_root_overlaps(swept):
+    """`(skipped, notes)` for ops roots sharing ground across projects.
+
+    `swept` is `[(ops_root, {name: real})]` holding every swept
+    root's declared roots. `declared_roots` already refuses overlaps
+    inside one ops root, but two projects sharing one host cache dir
+    can still declare the same real root under different repos and
+    race `apply` over one tree, so an overlap across different ops
+    roots skips every ops root touching it here, naming both rule
+    names, instead of planning either. Pure: the sweep only reads
+    the verdict.
+    """
+    flat = [
+        (ops_root, name, real)
+        for ops_root, hroots in swept
+        for name, real in sorted(hroots.items())
+    ]
+    skipped: set = set()
+    notes: list[str] = []
+    for pos, (root, name, real) in enumerate(flat):
+        for other_root, other_name, other in flat[pos + 1 :]:
+            if root == other_root:
+                continue
+            if real == other or _below_any(real, (other,)) or _below_any(other, (real,)):
+                skipped.add(root)
+                skipped.add(other_root)
+                notes.append(
+                    f"reclaim skipped {root}: [{name}] root {real} overlaps "
+                    f"[{other_name}] root {other} of {other_root}"
+                )
+    return skipped, notes
 
 
 def _resolved(entry):
@@ -1138,8 +1184,14 @@ def _image_user(image_id, tags, containers):
     return None
 
 
-def _plan_image_id(rule, image_id, rows, *, now, containers, unreadable):
-    """The one row for an image ID: safe when unused and past the floor."""
+def _plan_image_id(rule, image_id, rows, *, now, containers, unreadable, live_tags):
+    """The one row for an image ID: safe when unused, untagged-live, past the floor.
+
+    An ID carrying a tag the project's tag script resolves for a live
+    checkout is always kept: the next start from that checkout would
+    rebuild or repull it. `live_tags=None` (the script was unreadable)
+    keeps everything: an unknown live set proves nothing.
+    """
     tags = sorted(f"{row.repository}:{row.tag}" for row in rows)
     size = max(row.size for row in rows)
     known = [row.created for row in rows if row.created is not None]
@@ -1150,6 +1202,23 @@ def _plan_image_id(rule, image_id, rows, *, now, containers, unreadable):
             image_id,
             size,
             f"kept: container listing unreadable (rule {rule.name})",
+            False,
+        )
+    if live_tags is None:
+        return Candidate(
+            HYGIENE_IMAGE,
+            image_id,
+            size,
+            f"kept: live tags unreadable (rule {rule.name})",
+            False,
+        )
+    live = sorted(set(tags) & set(live_tags))
+    if live:
+        return Candidate(
+            HYGIENE_IMAGE,
+            image_id,
+            size,
+            f"kept: tag {live[0]} is live (rule {rule.name})",
             False,
         )
     user = _image_user(image_id, tags, containers)
@@ -1197,15 +1266,50 @@ def _plan_image_id(rule, image_id, rows, *, now, containers, unreadable):
     )
 
 
-def _plan_image(rule, *, now, list_images, list_containers, notes):
+def root_live_tags(root, rules, mains, pairs, *, resolve):
+    """The `repository:tag` set for one ops root's image rules, None when unproven.
+
+    The one assembly every image plan reads through: each image
+    rule's tag script (a relative path joins `root`, the ops root
+    declaring it) runs once per checkout (the main-clone paths
+    plus the rule repo's live worktree paths) through
+    `resolve(script, checkouts)`. `pairs=None` (the worktree listing
+    failed) reads as None: unknown checkouts prove nothing. Roots
+    with no image rules resolve as empty without running anything;
+    any `None` resolution reads the whole set as None, never
+    partial: a partial live set could name a live image safe.
+    """
+    if not any(rule.kind == "image" for rule in rules.values()):
+        return set()
+    if pairs is None:
+        return None
+    tags: set[str] = set()
+    for rule in rules.values():
+        if rule.kind != "image":
+            continue
+        assert rule.tag_script is not None
+        script = rule.tag_script
+        if not os.path.isabs(script):
+            script = os.path.normpath(os.path.join(root, script))
+        checkouts = list(mains) + [path for path, repo in pairs if repo == rule.repo]
+        resolved = resolve(script, checkouts)
+        if resolved is None:
+            return None
+        tags.update(resolved)
+    return tags
+
+
+def _plan_image(rule, *, now, list_images, list_containers, live_tags, notes):
     """Safe rows for images no container uses past the floor, keeps else.
 
     One row per image ID listing all its tags, so tags sharing one ID
     never plan twice. A row whose repository is not the rule prefix is
     dropped with a note. A `None` container listing (Docker or the
     daemon is unreachable) keeps every row with its reason, once
-    noted. Missing seams refuse naming the rule: a declared image
-    rule with no wiring fails loudly, never silently doing nothing.
+    noted, and so does a `None` live-tag set (the tag script was
+    unreadable). Missing seams refuse naming the rule: a declared
+    image rule with no wiring fails loudly, never silently doing
+    nothing.
     """
     if list_images is None or list_containers is None:
         raise settings.SettingsError(f"[hygiene.{rule.name}] needs the image listing seams")
@@ -1213,6 +1317,8 @@ def _plan_image(rule, *, now, list_images, list_containers, notes):
     containers = list_containers()
     if containers is None:
         notes.append(f"rule {rule.name}: container listing unreadable: image candidates are kept")
+    if live_tags is None:
+        notes.append(f"rule {rule.name}: tag script unreadable: image candidates are kept")
     groups: dict[str, list[ImageEntry]] = {}
     for row in rows:
         if row.repository != rule.prefix:
@@ -1230,6 +1336,7 @@ def _plan_image(rule, *, now, list_images, list_containers, notes):
             now=now,
             containers=() if unreadable else containers,
             unreadable=unreadable,
+            live_tags=live_tags,
         )
         for image_id, grouped in sorted(groups.items())
     ]
@@ -1247,6 +1354,7 @@ def plan(
     mains=(),
     list_images=None,
     list_containers=None,
+    live_tags=None,
 ):
     """`(candidates, notes)` planning every rule kind over injected seams.
 
@@ -1262,9 +1370,12 @@ def plan(
     lists `ImageEntry` rows and `list_containers()` lists
     `ContainerEntry` rows; both are required when an image rule
     exists, and a declared image rule with no wiring refuses naming
-    the rule instead of planning nothing. Nothing is deleted and
-    nothing joins a base and a path here; `declared_roots` stays the
-    one join.
+    the rule instead of planning nothing. `live_tags` is the
+    `repository:tag` set the caller resolved through each image
+    rule's tag script, None when a script was unreadable (every image
+    row is then kept: an unknown live set proves nothing). Nothing is
+    deleted and nothing joins a base and a path here;
+    `declared_roots` stays the one join.
     """
     candidates: list[Candidate] = []
     notes: list[str] = []
@@ -1277,6 +1388,7 @@ def plan(
                     now=now,
                     list_images=list_images,
                     list_containers=list_containers,
+                    live_tags=live_tags,
                     notes=notes,
                 )
             )
@@ -1361,20 +1473,21 @@ def apply(
     remove_image,
     list_images=None,
     list_containers=None,
+    live_tags=None,
 ):
     """Remove only the safe hygiene rows still safe on a fresh plan.
 
     `remove(path)` and `remove_image(image_id)` are the required
     destruction seams (no defaults): a caller that passes nothing
     fails closed instead of falling back to a real deletion. Each
-    removal re-plans from a fresh `scan`, live set, worktree listing
-    and image listings first and deletes only rows safe in both runs,
-    so a touched entry, a live unit, a reappeared worktree, a
-    container started since the plan, or a tag that moved is kept
-    with its fresh reason (the registry entries are the plan's
-    snapshot, as in `disk.apply`). Containment mirrors the plan:
-    inside a declared root, never a root itself, never a symlink.
-    Returns a `disk.ApplyResult`.
+    removal re-plans from a fresh `scan`, live set, worktree listing,
+    image listings and live-tag set first and deletes only rows safe
+    in both runs, so a touched entry, a live unit, a reappeared
+    worktree, a container started since the plan, a tag that went
+    live, or a tag that moved is kept with its fresh reason (the
+    registry entries are the plan's snapshot, as in `disk.apply`).
+    Containment mirrors the plan: inside a declared root, never a
+    root itself, never a symlink. Returns a `disk.ApplyResult`.
     """
     grounds = tuple(roots.values())
     fresh, _ = plan(
@@ -1388,6 +1501,7 @@ def apply(
         mains=mains,
         list_images=list_images,
         list_containers=list_containers,
+        live_tags=live_tags,
     )
     fresh_by_path = {found.path: found for found in fresh}
     result = disk.ApplyResult()

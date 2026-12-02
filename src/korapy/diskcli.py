@@ -71,6 +71,22 @@ class WorktreeListing(NamedTuple):
     failed: bool
 
 
+def image_live_tags(root, hrules, listing, *, resolve=None):
+    """The `live_tags` set for one ops root's image rules, None when unproven.
+
+    The `hygiene.root_live_tags` assembly over this root's
+    worktree listing (the `production_live_tags` seam runs each tag
+    script; tests inject a fake). A missing or failed listing reads
+    as None, so every image row is kept.
+    """
+    call = production_live_tags if resolve is None else resolve
+    if listing is None or listing.failed:
+        pairs, mains = None, ()
+    else:
+        pairs, mains = listing.pairs, listing.mains
+    return hygiene.root_live_tags(root, hrules, mains, pairs, resolve=call)
+
+
 def to_disk_candidate(row):
     """`row` as a `disk.Candidate`: the plan renders and applies both shapes."""
     return disk.Candidate(
@@ -253,9 +269,7 @@ def production_list_images(prefix, *, run=None):
         if len(parts) != 5:
             continue
         repository, tag, image_id, created_at, size = parts
-        digest = image_id.strip()
-        if digest.startswith("sha256:"):
-            digest = digest[len("sha256:") :]
+        digest = hygiene._normalize_digest(image_id)
         if not digest:
             continue
         rows.append(
@@ -295,6 +309,39 @@ def production_list_containers(*, run=None):
             continue
         rows.append(hygiene.ContainerEntry(image=image.strip(), name=name.strip()))
     return rows
+
+
+def _run_tag_script(args):
+    """The one tag-script runner: a CompletedProcess, never raised. Tests inject fakes."""
+    return subprocess.run(args, capture_output=True, text=True, env=gitenv.clean_env())
+
+
+def production_live_tags(script, checkouts, *, run=None):
+    """Live `repository:tag` set from the project's tag script, None when unproven.
+
+    The one resolver every image plan reads through: `script` runs
+    once per checkout path and its first stdout line is that
+    checkout's live tag. A script that cannot run, fails, or prints
+    no tag for any checkout reads the whole set as None (every image
+    row is then kept): a partial live set could name a live image
+    safe. `run` is the script seam; tests inject a fake, so no test
+    spawns a real script. A checkout list that is empty resolves as
+    empty, never as unknown.
+    """
+    call = _run_tag_script if run is None else run
+    tags: set[str] = set()
+    for path in checkouts:
+        try:
+            proc = call([script, path])
+        except OSError:
+            return None
+        if proc.returncode != 0:
+            return None
+        tag = (proc.stdout or "").splitlines()
+        if not tag or not tag[0].strip():
+            return None
+        tags.add(tag[0].strip())
+    return tags
 
 
 def production_remove_image(image_id, *, run=None):
@@ -493,7 +540,8 @@ def cmd_disk(args):
         managed=tuple(hroots.values()),
     )
     need_worktrees = any(
-        rule.kind == "dir" and rule.selector == "worktree" for rule in hrules.values()
+        (rule.kind == "dir" and rule.selector == "worktree") or rule.kind == "image"
+        for rule in hrules.values()
     )
     listing = ticket_worktrees(root, worktrees_setting) if need_worktrees else None
     if hrules:
@@ -510,6 +558,7 @@ def cmd_disk(args):
             mains=listing.mains if listing is not None else (),
             list_images=production_list_images,
             list_containers=production_list_containers,
+            live_tags=image_live_tags(root, hrules, listing),
         )
         merged = list(checked.candidates) + [to_disk_candidate(row) for row in hrows]
         merged.sort(key=lambda c: c.bytes, reverse=True)
@@ -561,6 +610,7 @@ def cmd_disk(args):
                 remove_image=production_remove_image,
                 list_images=production_list_images,
                 list_containers=production_list_containers,
+                live_tags=image_live_tags(root, hrules, relisting),
             )
             result.removed.extend(hresult.removed)
             result.kept.extend(hresult.kept)

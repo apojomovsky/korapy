@@ -1,6 +1,6 @@
 # 15: project-declared hygiene rules for gc and disk
 
-Status: partly built (tickets 1 through 5 shipped: planning for dir age, count and size selectors, the ticket-keyed `worktree` dir selector, image `unreferenced` planning with the multi-tag `rmi` proof, and session rules; the `disk` plan and `--apply` wiring with re-verification for every rule kind, the `drive reclaim` verb running the same bounded sweep on demand, the loop automation, and the `hygiene` doctor row, with the `gc` plan skipping hygiene-managed roots so the two plans agree. The section 8 scratch-host probes, including the multi-tag `rmi` probe, and the builder-cache decision (ticket 6) remain). This doc decides how a project declares its own host
+Status: partly built (tickets 1 through 5 shipped: planning for dir age, count and size selectors, the ticket-keyed `worktree` dir selector, image `unreferenced` planning with the multi-tag `rmi` proof and the live-tag keep through each rule's tag script, and session rules; the `disk` plan and `--apply` wiring with re-verification for every rule kind, the `drive reclaim` verb running the same bounded sweep on demand, the loop automation, and the `hygiene` doctor row, with the `gc` plan skipping hygiene-managed roots so the two plans agree. The section 8 scratch-host probes, including the multi-tag `rmi` probe, and the builder-cache decision (ticket 6) remain). This doc decides how a project declares its own host
 hygiene rules for things korapy does not know about, so `korapy
 gc` and `korapy disk` can clean them safely. The remaining work
 follows the tickets in section 9.
@@ -89,6 +89,7 @@ repo = "acme"
 kind = "image"
 prefix = "acme-dev"
 selector = "unreferenced"
+tag_script = "bin/acme-tags"
 older_than_days = 3
 
 [hygiene.acme-sessions]
@@ -111,9 +112,10 @@ Kinds and their keys:
   `grace_hours` floor (default 1). Section 4.1 plans the
   ticket-keyed proof.
 - `image`: `prefix` (a repository name prefix, section 3.2),
-  `selector` is always `unreferenced`, optional
-  `older_than_days` as a floor so a fresh build is never a
-  candidate.
+  `selector` is always `unreferenced`, a required `tag_script`
+  naming the project's tag script whose live tags are always
+  kept, and an optional `older_than_days` floor so a fresh
+  build is never a candidate.
 - `session`: `base` plus `path`, `retention_days`. The proof
   mirrors the existing `disk.py` session proof, never a weaker
   one (section 4.3).
@@ -175,6 +177,9 @@ reason. Refused roots:
   Repo scoping makes cross-project races impossible by
   construction; the overlap refusal covers two rules in
   the same repo racing `docker rmi` over the same image.
+  An image rule with no `tag_script` is refused: without
+  the one resolver nothing can prove the current image
+  is not live.
 
 Validation failure refuses the command before anything is
 planned: no partial plan from a half-valid file. Doubt at
@@ -232,13 +237,19 @@ kept sessions.
 The lister runs `docker images --filter reference=<prefix>:*`
 and parses repository, tag, image ID and creation time; the
 container side runs `docker ps` and resolves each container to
-its image digest. An image is safe when no running container
-uses its ID and, when the rule sets `older_than_days`, its
-creation time is older than the floor. The plan carries one
-row per image ID, listing all its tags, so several tags
-sharing one ID never plan twice. Kept images say why:
-"used by container `<name>`" or "built `<n>`d ago, floor is
-`<m>`d".
+its image digest. Every image rule also declares `tag_script`,
+the project's tag script (the one resolver): the caller runs it
+once per live checkout (the main clones plus the rule repo's
+live worktrees) and the first stdout line is that checkout's
+live tag. An image is safe when no running container uses its
+ID, none of its tags is live, and, when the rule sets
+`older_than_days`, its creation time is older than the floor.
+The plan carries one row per image ID, listing all its tags,
+so several tags sharing one ID never plan twice. Kept images
+say why: "used by container `<name>`", "tag `<repo:tag>` is
+live", or "built `<n>`d ago, floor is `<m>`d". An unreadable
+tag script keeps every image row with a note: an unknown live
+set proves nothing.
 
 Apply re-lists both sides just before `docker rmi <id>` and
 keeps anything that became referenced or cannot be resolved
@@ -373,6 +384,7 @@ repo = "acme"
 kind = "image"
 prefix = "acme-dev"
 selector = "unreferenced"
+tag_script = "bin/acme-tags"
 older_than_days = 3
 
 [hygiene.acme-build-cache]
@@ -490,7 +502,8 @@ real filesystem in tests.
 3. Image planning (shipped): prefix filtering and the unreferenced
    proof over injected image and container listings, one row
    per image ID listing all its tags, including a tag that
-   moves between plan and apply. The section 8 multi-tag
+   moves between plan and apply, plus the live-tag keep through
+   each rule's declared tag script. The section 8 multi-tag
    `rmi` probe still settles on a scratch host; removal names
    the ID, so a moved tag is still removed.
 4. Session planning: the `disk.py` proof reused, non-ticket

@@ -467,6 +467,7 @@ def cmd_drive_reclaim(args: argparse.Namespace) -> int:
         scan=diskcli.production_scan,
         list_images=diskcli.production_list_images,
         list_containers=diskcli.production_list_containers,
+        resolve_tags=diskcli.production_live_tags,
         entries=drive.production_registry_entries(),
         live=diskcli.production_live(),
         list_worktrees=lambda root, setting: diskcli.ticket_worktrees(root, setting, run=gc.git),
@@ -745,6 +746,7 @@ def cmd_drive(args: argparse.Namespace) -> int:
             reclaim_scan=diskcli.production_scan,
             reclaim_list_images=diskcli.production_list_images,
             reclaim_list_containers=diskcli.production_list_containers,
+            reclaim_resolve_tags=diskcli.production_live_tags,
             reclaim_entries_fn=drive.production_registry_entries,
             reclaim_live_fn=diskcli.production_live,
             reclaim_list_worktrees=lambda root, setting: diskcli.ticket_worktrees(

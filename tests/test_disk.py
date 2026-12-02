@@ -829,6 +829,99 @@ class HygieneWireTest(DiskCase):
         diskcli.production_remove_image("abc123", run=run)
         self.assertEqual(seen, [["rmi", "abc123"]])
 
+    def test_production_live_tags_runs_the_script_once_per_checkout(self):
+        seen = []
+
+        def run(args):
+            seen.append(args)
+            tag = {"/main": "acme-dev:main", "/wt/1": "acme-dev:aa00001"}[args[1]]
+            return SimpleNamespace(returncode=0, stdout=tag + "\nextra\n", stderr="")
+
+        tags = diskcli.production_live_tags("/ops/bin/acme-tags", ["/main", "/wt/1"], run=run)
+        self.assertEqual(tags, {"acme-dev:main", "acme-dev:aa00001"})
+        self.assertEqual(seen, [["/ops/bin/acme-tags", "/main"], ["/ops/bin/acme-tags", "/wt/1"]])
+
+    def test_production_live_tags_reads_failures_as_none(self):
+        self.assertIsNone(
+            diskcli.production_live_tags(
+                "/s",
+                ["/main"],
+                run=lambda args: SimpleNamespace(returncode=1, stdout="", stderr=""),
+            )
+        )
+        self.assertIsNone(
+            diskcli.production_live_tags(
+                "/s", ["/main"], run=lambda args: (_ for _ in ()).throw(OSError("gone"))
+            )
+        )
+        self.assertIsNone(
+            diskcli.production_live_tags(
+                "/s",
+                ["/main"],
+                run=lambda args: SimpleNamespace(returncode=0, stdout="\n", stderr=""),
+            )
+        )
+
+    def test_production_live_tags_of_no_checkouts_is_empty(self):
+        def fail(args):
+            raise AssertionError("no script may run without checkouts")
+
+        self.assertEqual(diskcli.production_live_tags("/s", [], run=fail), set())
+
+    def test_image_live_tags_resolves_each_rule_script(self):
+        from korapy import hygiene
+
+        rules = hygiene.check_table(
+            {
+                "dev": {
+                    "repo": "acme",
+                    "kind": "image",
+                    "prefix": "acme-dev",
+                    "selector": "unreferenced",
+                    "tag_script": "bin/acme-tags",
+                }
+            },
+            "korapy.toml",
+        )
+        listing = diskcli.WorktreeListing(
+            pairs=(("/wt/1", "acme"),), mains=("/main",), notes=(), failed=False
+        )
+        seen = []
+        tags = diskcli.image_live_tags(
+            "/ops",
+            rules,
+            listing,
+            resolve=lambda script, checkouts: (
+                seen.append((script, checkouts)) or {"acme-dev:aa00001"}
+            ),
+        )
+        self.assertEqual(tags, {"acme-dev:aa00001"})
+        ((script, checkouts),) = seen
+        self.assertEqual(script, "/ops/bin/acme-tags")
+        self.assertEqual(sorted(checkouts), ["/main", "/wt/1"])
+
+    def test_image_live_tags_of_a_failed_listing_is_unknown(self):
+        from korapy import hygiene
+
+        rules = hygiene.check_table(
+            {
+                "dev": {
+                    "repo": "acme",
+                    "kind": "image",
+                    "prefix": "acme-dev",
+                    "selector": "unreferenced",
+                    "tag_script": "bin/acme-tags",
+                }
+            },
+            "korapy.toml",
+        )
+        listing = diskcli.WorktreeListing(pairs=(), mains=(), notes=("down",), failed=True)
+
+        def fail(script, checkouts):
+            raise AssertionError("no script may run without checkouts")
+
+        self.assertIsNone(diskcli.image_live_tags("/ops", rules, listing, resolve=fail))
+
     def test_production_remove_image_raises_on_failure(self):
         def run(args):
             return SimpleNamespace(returncode=1, stdout="", stderr="is in use")
@@ -950,6 +1043,7 @@ class HygieneDiskCliTest(DiskCase):
         OPS_TOML + "[hygiene.acme-dev]\n"
         'repo = "acme"\nkind = "image"\n'
         'prefix = "acme-dev"\nselector = "unreferenced"\nolder_than_days = 3\n'
+        'tag_script = "bin/acme-tags"\n'
     )
     IMAGE_ID = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
 
@@ -969,7 +1063,8 @@ class HygieneDiskCliTest(DiskCase):
     def run_disk_images(self, ops, args):
         with mock.patch.object(diskcli, "production_list_images", return_value=self.fake_images()):
             with mock.patch.object(diskcli, "production_list_containers", return_value=[]):
-                return self.run_disk(ops, args)
+                with mock.patch.object(diskcli, "production_live_tags", return_value=set()):
+                    return self.run_disk(ops, args)
 
     def write_image_ops(self):
         ops = os.path.join(self.tmp.name, "ops")
@@ -1020,8 +1115,9 @@ class HygieneDiskCliTest(DiskCase):
             with mock.patch.object(
                 diskcli, "production_list_containers", side_effect=[[], late_container]
             ):
-                with mock.patch.object(diskcli, "production_remove_image", removed.append):
-                    code, out, _ = self.run_disk(ops, argparse.Namespace(json=True, apply=True))
+                with mock.patch.object(diskcli, "production_live_tags", return_value=set()):
+                    with mock.patch.object(diskcli, "production_remove_image", removed.append):
+                        code, out, _ = self.run_disk(ops, argparse.Namespace(json=True, apply=True))
         self.assertEqual(code, 0)
         doc = json.loads(out)
         plans = [c for c in doc["candidates"] if c["path"] == self.IMAGE_ID]

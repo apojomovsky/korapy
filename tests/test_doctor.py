@@ -1946,7 +1946,8 @@ class HygieneViewTest(unittest.TestCase):
             ops = self.write_ops(
                 tmp,
                 '[hygiene.acme-dev]\nrepo = "acme"\nkind = "image"\n'
-                'prefix = "acme-dev"\nselector = "unreferenced"\nolder_than_days = 3\n',
+                'prefix = "acme-dev"\nselector = "unreferenced"\nolder_than_days = 3\n'
+                'tag_script = "bin/acme-tags"\n',
             )
             _cache, _state, env_map = self.base_env(tmp)
             error, uncovered, shadowed = doctor.load_hygiene_view(

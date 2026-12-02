@@ -171,24 +171,31 @@ A project declares its own host hygiene rules in the ops root's
 rule. Each rule names the repo it belongs to and exactly one kind:
 `dir` (`base` plus `path` with an `age`, `count`, `size` or `worktree`
 selector), `image` (a repo-scoped `prefix` with the `unreferenced`
-selector), or `session` (`base` plus `path` with `retention_days`). A
-`worktree` dir rule is ticket-keyed: it also sets `owner = "worktree"`
-and a `template` with one `{worktree}` placeholder naming one entry
-(for example `build-{worktree}`), plus an optional `grace_hours`
-(default 1). A matching entry is a candidate when its worktree no
-longer exists, or its ticket is done with no live unit, and nothing
-wrote to it within the grace; open tickets and the main clone's entry
-are never candidates, and entries matching no template are skipped.
-Tables are strict: an unknown key, a bad selector, a prefix that does
-not start with the rule's repo, overlapping image prefixes, and
-overlapping dir-rule roots are all configuration errors (exit 4) that
-refuse the whole load. Roots must sit strictly below their base and
-never touch protected ground
-(home, clones, worktree roots, state, sessions, cache, ledgers).
-`korapy disk` plans every rule and `--apply` removes the safe rows
-after re-verifying each proof, never silently doing nothing (a bad
-rule refuses with exit 4, and the `hygiene` doctor row fails loudly
-on it). `drive reclaim` runs the same bounded sweep on demand.
+selector and a required `tag_script`), or `session` (`base` plus
+`path` with `retention_days`). A `worktree` dir rule is
+ticket-keyed: it also sets `owner = "worktree"` and a `template`
+with one `{worktree}` placeholder naming one entry (for example
+`build-{worktree}`), plus an optional `grace_hours` (default 1). A
+matching entry is a candidate when its worktree no longer exists, or
+its ticket is done with no live unit, and nothing wrote to it within
+the grace; open tickets and the main clone's entry are never
+candidates, and entries matching no template are skipped. An image
+rule also declares the project's tag script (a relative path joins
+the ops root): the caller runs it once per live checkout and always
+keeps the tags it resolves, so the image a live checkout would start
+from is never a candidate; an unreadable script keeps every image
+row. Tables are strict: an unknown key, a bad selector, a missing
+tag script, a prefix that does not start with the rule's repo,
+overlapping image prefixes, and overlapping dir-rule roots are all
+configuration errors (exit 4) that refuse the whole load. Roots must
+sit strictly below their base and never touch protected ground
+(home, clones, worktree roots, state, sessions, cache, ledgers), and
+roots shared across different ops roots are all skipped by the
+sweep: one tree never sweeps under two owners. `korapy disk` plans
+every rule and `--apply` removes the safe rows after re-verifying
+each proof, never silently doing nothing (a bad rule refuses with
+exit 4, and the `hygiene` doctor row fails loudly on it).
+`drive reclaim` runs the same bounded sweep on demand.
 Details: [`15-project-hygiene.md`](15-project-hygiene.md).
 
 ## GitHub transport

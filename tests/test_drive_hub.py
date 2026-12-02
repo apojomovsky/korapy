@@ -1760,6 +1760,7 @@ class DriveReclaimVerbTest(unittest.TestCase):
         "[hygiene.acme-dev]\n"
         'repo = "acme"\nkind = "image"\n'
         'prefix = "acme-dev"\nselector = "unreferenced"\nolder_than_days = 3\n'
+        'tag_script = "bin/acme-tags"\n'
     )
 
     def setUp(self):
@@ -1849,9 +1850,14 @@ class DriveReclaimVerbTest(unittest.TestCase):
                                                 "production_remove_image",
                                                 rmi.append,
                                             ):
-                                                out, err = io.StringIO(), io.StringIO()
-                                                with redirect_stdout(out), redirect_stderr(err):
-                                                    code = drivehub.cmd_drive(args)
+                                                with mock.patch.object(
+                                                    drivehub.diskcli,
+                                                    "production_live_tags",
+                                                    return_value=set(),
+                                                ):
+                                                    out, err = io.StringIO(), io.StringIO()
+                                                    with redirect_stdout(out), redirect_stderr(err):
+                                                        code = drivehub.cmd_drive(args)
         return code, out.getvalue(), err.getvalue(), rmi
 
     def test_reclaim_sweeps_dirs_and_images_then_stamps(self):
