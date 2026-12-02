@@ -604,7 +604,7 @@ class SnapshotContract(unittest.TestCase):
             resources_view={},
             tickets_view=rows,
         )
-        self.assertEqual(doc["schema_version"], 10)
+        self.assertEqual(doc["schema_version"], 11)
         self.assertEqual(doc["tickets"], rows)
 
     def test_missing_tickets_view_errors_the_section(self):

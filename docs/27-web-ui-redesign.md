@@ -55,7 +55,7 @@ asserts that the UI's word table and the server's enums match.
 | **stage** | Where a ticket is in the pipeline, one of the seven stages below. Derived by the server from evidence, never copied from the board's Status column. | new `tickets[].stage` (gap G1) |
 | **agent** | One runtime process working on one ticket in one role. "worker" and "reviewer" are roles of an agent, never synonyms for it. "claimed" is not shown as a word: a claim is evidence behind a stage. | `agents[]` |
 | **role** | `worker` (writes the change, or the fixes of a round) or `reviewer` (reviews a round). Never blank: a missing role is a data gap, shown as "role not recorded". | `agents[].role` (gap G4) |
-| **status** (of an agent) | `running` (output within the quiet threshold), `quiet` (running, no output for N min), `lost` (process gone, no exit recorded), `failed` (exited with an error or timed out), `ended` (exited cleanly). Five words, each with its own glyph. | `agents[].state` plus `derived` |
+| **status** (of an agent) | `running` (output within the quiet threshold), `quiet` (running, no output for N min), `lost` (process gone, no exit recorded), `failed` (exited with an error or timed out), `ended` (exited cleanly). Five words, each with its own glyph. | `agents[].status`, decided on the server |
 | **activity** | The one-line "what it is doing now" text of an agent. | `agents[].doing` |
 | **needs you** | Something only the human can resolve, with one sentence of what to do. Never a server error, never information. | new `needs_you` section (gap G2) |
 | **blocked** | A ticket that waits on another ticket (`blocked by #N`). Only tickets are blocked. | `Depends on` lines (gap G1) |

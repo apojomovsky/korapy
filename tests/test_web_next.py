@@ -24,7 +24,7 @@ import threading
 import unittest
 from importlib import resources
 
-from korapy import needsyou, serve, tickets, webui
+from korapy import dashboard, needsyou, serve, tickets, webui
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 DESIGN = ROOT / "docs" / "assets" / "ui-redesign"
@@ -391,11 +391,12 @@ class NextSourceDiscipline(unittest.TestCase):
         self.assertEqual(stages, list(tickets.STAGES))
         self.assertEqual(STAGES, list(tickets.STAGES))
         self.assertEqual(keys_of("AGENT_STATUSES"), AGENT_STATUSES)
+        self.assertEqual(keys_of("AGENT_STATUSES"), list(dashboard.STATUSES))
         # The kinds are the server's vocabulary, not a copy of it: a new
         # server kind fails here until the word table learns its meaning.
         self.assertEqual(keys_of("NEEDS_YOU_KINDS"), list(needsyou.KINDS))
-        # The quiet bound is the snapshot header's, read through
-        # quietBound in the agent module: no third copy lives here.
+        # The status word is decided on the server: no classifier and
+        # no quiet-bound fallback live in this shell.
         self.assertNotIn("QUIET_AFTER_S", text)
 
     def test_retired_words_are_absent_from_words(self):
