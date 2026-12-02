@@ -335,12 +335,62 @@ def check_constant_docstrings(testcase, source, names):
     testcase.assertEqual(tuple(remaining), ())
 
 
-class ConstantsTest(unittest.TestCase):
-    def test_hold_labels_match_tracker_needs_decision(self):
+class HoldLabelTest(unittest.TestCase):
+    """`basic` holds the resolved hold label, not a hard-coded one.
+
+    The drive passes the project's resolved `board.hold_label`; the
+    default is the shared `tracker.HOLD_LABEL` fact, never a second
+    literal. The human-owned labels always hold, whatever the
+    configured hold label is.
+    """
+
+    def selected_with(self, rows, hold_label):
+        return [
+            (request.repo, request.number)
+            for request in policies.basic(rows, now=1000.0, hold_label=hold_label)
+        ]
+
+    def test_custom_hold_label_is_skipped(self):
+        self.assertEqual(self.selected_with([row(7, labels=("paused",))], "paused"), [])
+
+    def test_default_hold_label_selects_under_a_custom_hold(self):
+        self.assertEqual(self.selected_with([row(7, labels=("hold",))], "paused"), [("app", 7)])
+
+    def test_default_hold_label_is_skipped(self):
+        self.assertEqual(selected([row(7, labels=("hold",))]), [])
+
+    def test_default_hold_label_is_the_shared_fact(self):
+        for name in ("basic", "_selectable"):
+            with self.subTest(func=name):
+                default = (
+                    inspect.signature(getattr(policies, name)).parameters["hold_label"].default
+                )
+                self.assertIs(default, tracker.HOLD_LABEL)
+
+    def test_empty_hold_label_reads_as_the_default(self):
+        self.assertEqual(self.selected_with([row(7, labels=("hold",))], ""), [])
+
+    def test_needs_labels_still_hold_under_a_custom_hold(self):
+        for label in (
+            tracker.NEEDS_DECISION,
+            tracker.NEEDS_HARDWARE,
+            tracker.NEEDS_TRIAGE,
+        ):
+            with self.subTest(label=label):
+                self.assertEqual(self.selected_with([row(7, labels=(label,))], "paused"), [])
+
+    def test_claimed_ticket_with_a_custom_hold_is_skipped(self):
         self.assertEqual(
-            policies.HOLD_LABELS,
-            ("hold", tracker.NEEDS_DECISION, tracker.NEEDS_HARDWARE, tracker.NEEDS_TRIAGE),
+            self.selected_with([row(7, agent="drive-x", labels=("paused",))], "paused"),
+            [],
         )
+
+
+class ConstantsTest(unittest.TestCase):
+    def test_hold_reads_the_shared_fact(self):
+        source = inspect.getsource(policies)
+        self.assertIn("tracker.HOLD_LABEL", source)
+        self.assertNotIn('"hold"', source)
 
     def test_hold_labels_reference_tracker_constant(self):
         source = inspect.getsource(policies)
@@ -348,14 +398,16 @@ class ConstantsTest(unittest.TestCase):
         self.assertIn("tracker.NEEDS_HARDWARE", source)
         self.assertIn("tracker.NEEDS_TRIAGE", source)
 
+    def test_weights_follow_the_shared_rank(self):
+        source = inspect.getsource(policies)
+        self.assertIn("tracker.priority_rank", source)
+
     def test_constants_have_docstrings(self):
-        check_constant_docstrings(
-            self, inspect.getsource(policies), ("HOLD_LABELS", "HOLD_TITLE_WORD")
-        )
+        check_constant_docstrings(self, inspect.getsource(policies), ("HOLD_TITLE_WORD",))
 
     def test_trailing_constant_fails_without_an_index_error(self):
         with self.assertRaises(AssertionError):
-            check_constant_docstrings(self, 'HOLD_LABELS = ("hold",)\n', ("HOLD_LABELS",))
+            check_constant_docstrings(self, 'HOLD_TITLE_WORD = "HOLD"\n', ("HOLD_TITLE_WORD",))
 
 
 class ResolveTest(unittest.TestCase):
@@ -370,13 +422,13 @@ class ResolveTest(unittest.TestCase):
         )
 
     def test_weights_match_the_tracker_vocabulary_order(self):
-        ranks = {
-            name: len(tracker.PRIORITIES) - tracker.PRIORITIES.index(name)
-            for name in tracker.PRIORITIES
-        }
         rows = [row(number, priority=name) for number, name in enumerate(tracker.PRIORITIES)]
         for request, name in zip(policies.basic(rows, now=1.0), tracker.PRIORITIES):
-            self.assertEqual(request.weight, ranks[name])
+            self.assertEqual(request.weight, tracker.priority_rank(name))
+        self.assertEqual(
+            [request.weight for request in policies.basic([row(1, priority="someday")], now=1.0)],
+            [tracker.priority_rank("someday")],
+        )
 
 
 if __name__ == "__main__":

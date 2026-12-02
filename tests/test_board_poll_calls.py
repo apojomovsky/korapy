@@ -597,7 +597,7 @@ class SnapshotWiringTest(unittest.TestCase):
         self.assertEqual(result.errors, ())
         self.assertEqual(len(result.store_errors), 1)
 
-    def test_stale_pr_on_cold_reader_costs_no_pulls_read(self):
+    def test_stale_pr_on_cold_reader_rereads_the_fork_flag_live(self):
         other = "example/other"
         self.store.upsert_item(
             store.Item(
@@ -632,9 +632,12 @@ class SnapshotWiringTest(unittest.TestCase):
             ],
         )
         # The stale card's issue facts are re-read live (necessary),
-        # but no pulls route is scripted: any fork re-read fails the
-        # run instead of reaching the network.
+        # and so is its fork flag: a stored fork flag may be a guess
+        # an old failed lookup stored, so it is never primed into the
+        # fork cache. A fresh card still reuses the snapshot with no
+        # per-item read.
         rest_issue(run, 9, repo=other, pull_request={}, updated_at=NEW_T)
+        run.add_rest(f"repos/{other}/pulls/9", pull_payload(9, fork=True))
         reader = boardreader.BoardReader(config(), run, pacer=FakePacer())
         result = sync.sync_board_repo(
             self.store,
@@ -649,8 +652,82 @@ class SnapshotWiringTest(unittest.TestCase):
         self.assertEqual(result.items_seen, 1)
         rest = [args for args, _ in run.calls if args[1] != "graphql"]
         self.assertIn(f"repos/{other}/issues/9", [args[1] for args in rest])
-        self.assertEqual([args[1] for args in rest if "/pulls/" in args[1]], [])
+        self.assertEqual(
+            [args[1] for args in rest if "/pulls/" in args[1]], [f"repos/{other}/pulls/9"]
+        )
         snapshot = {(row.repo, row.number): row for row in self.store.poll_snapshot()}
         self.assertEqual(
             [(snapshot[(other, 9)].kind, snapshot[(other, 9)].from_fork)], [("pr", True)]
         )
+
+
+class PerItemPacingTest(unittest.TestCase):
+    """Per-item REST reads pace, spend the pass budget, and log.
+
+    The poll's GraphQL pages already pace through the shared bucket
+    and log one redacted line each. The per-item issue reads the poll
+    spends on changed and first-seen cards must do the same, and must
+    spend the pass's REST budget like every other loop read, so a
+    large board cannot blow past the per-pass cap silently. Fakes
+    only: canned GraphQL pages and REST payloads at the injected
+    ``run`` seam, plus the suite's hermetic state dir for the call
+    log; no network, no subprocess.
+    """
+
+    def poll_changed(self, run, numbers, changed, pacer):
+        """One poll where only the ``changed`` cards read live."""
+        run.script("BoardSchemaByNumber", [schema_payload(*full_schema_fields())])
+        run.script(
+            "BoardItems",
+            [
+                items_payload(
+                    [node(n, issue_time=NEW_T) if n in changed else node(n) for n in numbers],
+                    end=None,
+                    more=False,
+                )
+            ],
+        )
+        stored = {(REPO, number): stored_row(number) for number in numbers}
+        reader = boardreader.BoardReader(config(), run, pacer=pacer)
+        return reader.poll(reader.schema(), max_pages=10, stored=stored)
+
+    def test_per_item_rest_read_acquires_the_shared_bucket(self):
+        from korapy.github import gh
+
+        run = BoardFakeRun()
+        rest_issue(run, 2, title="New title", updated_at=NEW_T)
+        pacer = FakePacer()
+        found, _ = self.poll_changed(run, (1, 2), (2,), pacer)
+        self.assertEqual([item.number for item in found], [1, 2])
+        self.assertEqual(single_issue_numbers(run), ["2"])
+        self.assertIn(gh.REST_READ_COST, pacer.acquired)
+
+    def test_per_item_rest_read_appends_a_call_log_line(self):
+        from korapy.github import ghshim
+
+        try:
+            with open(ghshim.log_path(), encoding="utf-8") as handle:
+                before = sum(1 for line in handle if line.strip())
+        except FileNotFoundError:
+            before = 0
+        run = BoardFakeRun()
+        rest_issue(run, 2, title="New title", updated_at=NEW_T)
+        stored = {(REPO, number): stored_row(number) for number in (1, 2)}
+        found, _ = poll_with(run, [node(1), node(2, issue_time=NEW_T)], stored)
+        self.assertEqual([item.number for item in found], [1, 2])
+        self.assertEqual(single_issue_numbers(run), ["2"])
+        with open(ghshim.log_path(), encoding="utf-8") as handle:
+            records = [
+                json.loads(line) for line in handle.read().splitlines()[before:] if line.strip()
+            ]
+        matches = [
+            rec
+            for rec in records
+            if rec.get("shape") == "api <arg>" and rec.get("caller") == "board"
+        ]
+        self.assertEqual(len(matches), 1)
+        self.assertEqual(matches[0]["exit"], 0)
+        self.assertFalse(matches[0]["throttled"])
+        line = json.dumps(matches[0])
+        self.assertNotIn(REPO, line)
+        self.assertNotIn("issues/2", line)

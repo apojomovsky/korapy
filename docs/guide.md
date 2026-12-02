@@ -43,10 +43,13 @@ ok  omp        18.14.0  agent runtime (major 18 until the cutover to 19)
 ok  muse       1.4.14   agent runtime (major 1 until the cutover to 2)
 ```
 
-Ten programs are required. An eleventh, `tailscale`, matters only for
-multi-host setups: any network that gives each host an address works.
-`make bootstrap` (needs only `uv`) installs the Python, the locked
-environment and the git hooks, then runs this check. It never uses
+Ten programs are required. Two more are optional: `tailscale` matters
+only for multi-host setups (any network that gives each host an address
+works), and `mergiraf` gives syntax-aware merges through the
+`merge=mergiraf` routing in `.gitattributes` (without it git falls back
+to its line merge). `make bootstrap` (needs only `uv`) installs the
+Python, the locked environment, the git hooks and the merge setup, then
+runs this check. It never uses
 sudo: for anything missing it prints the commands to run yourself and
 exits 1.
 
@@ -74,7 +77,7 @@ What you should see is one row per check, `ok`, `warn` (`!`) or `fail`
 ✓ deps: 10 required programs present
 ✓ accounts: the accounts file is usable
 ✓ settings: the host config and korapy.toml resolve
-✓ state-dir: the state and config dirs are writable
+✓ state-dir: the state and config dirs are writable and owner-only
 ✓ linger: linger is on for LOGIN
 ✓ user-manager: the user manager answers (0 units)
 ✓ drive-timer: the user timer korapy-drive.timer is enabled
@@ -83,8 +86,8 @@ What you should see is one row per check, `ok`, `warn` (`!`) or `fail`
 ✓ registry: 0 entries (live=0, stale=0, finished=0)
 ✓ prompts: the role prompts are built-in or valid overrides
 ✓ disk: disk pressure ok
-! resources: no host budget configured: the budget gate passes everything and launches set no slice or limit properties
-  fix: set [resources.host] in CONFIG/config.toml to enforce budgets, then run `korapy doctor` again
+! resources: no host budget configured with 2 projects registered: the budget gate passes everything and only the count ceiling governs, so agents contend for cores
+  fix: set [resources.host] in CONFIG/config.toml to enforce budgets (see docs/configuration.md Host budget), then run `korapy doctor` again
 ✓ resources-ledger: the host ledger reads (0 projects, 0 foreign claims)
 ✓ resources-marker: no ledger marker yet: the next launch records STATE
 ✓ resources-pressure: host pressure readings are available
@@ -216,7 +219,8 @@ min_mem_available_pct = 10.0
 ```
 
 The host table needs all three dimensions. A role with no charge table
-is refused at launch with exit 4. An exhausted budget or share refuses
+runs at a built-in default, named in the verdict and warned in
+`korapy doctor`. An exhausted budget or share refuses
 the launch with exit 75 and the numbers that refused it. Past the
 `[resources.pressure]` saturation line, new launches refuse with exit
 75 even with shares free; running agents are never paused or killed by
@@ -465,7 +469,12 @@ pinned the old calendar value (`drive.period='*:0/5'`), rewrite it as
 a timespan (for example `5min`) and reinstall: calendar shapes are
 rejected now. The shipped service kills a pass hung past 900 seconds
 (`TimeoutStartSec`), whatever the gap, and `korapy doctor` warns on a
-pass start that old with no pass end. Passes
+pass start that old with no pass end. The shipped service also starts
+the failure reporter through `OnFailure=`, so a loop that keeps
+failing records a failed-pass episode even when the loop cannot
+report itself. Units installed before that reporter existed still
+start passes but never report their failures: `korapy doctor` warns
+on the `drive-timer` row, and a reinstall fixes it. Passes
 never install the timer themselves; installing is an explicit operator
 step. There is no dry run: `install-timer` refuses `--plan`.
 
@@ -482,6 +491,19 @@ keeping the epoch, and logs the reason:
 ```sh
 korapy hub release REPO N --reason TEXT
 ```
+
+In hub mode also install the heartbeat timer next to the drive
+timer, so held claims renew between passes:
+
+```sh
+korapy hub install-timer
+```
+
+That writes the `korapy-hub-heartbeat` user units, reloads the
+manager and enables the timer, which posts a `hub heartbeat
+--once` beat every `hub.heartbeat_s`. The gap is baked at install
+time, so a new gap needs a reinstall. A refused configuration
+exits 4 at once; a down hub retries every beat until it is back.
 
 Workers and reviewers ride the same loop in different roles
 (`worker`, `reviewer`, `triage`, `research`). Resume and fix rounds for
@@ -620,27 +642,24 @@ committed example. Board, tail, events and journal still read the
 live host in fixture mode; the peek route answers the fixture's
 `peek` entry.
 
-The page is vanilla JS and CSS, no framework. A sticky strip names
-fleet counts, the loop state, quota freshness, host load per core and
-disk free. Under it a full-width banner lists only items that need a
-human, or "nothing needs you". The Overview, Board and Log tabs sit
-in the top bar beside the brand. The agents table leads: what runs
-now with a project picker and a filter box (live rows carry a state
-chip and a thin accent on the left edge, finished runs sit behind a
-toggle for six hours); the ticket links to the row detail and an
-empty table names the loop state instead of showing blank. CPU,
-memory and disk sit in one row of equal gauge cards showing the
-actual host values, with the share the loop reserved drawn as a tick
-inside the CPU and memory bars (the loop reserves no disk, so its
-bar carries no tick); quota and capacity sit in the next row, quota
-as bars per window with a reset countdown and a dated stale badge.
-Backend mode, API and schema versions and the server time read as a
-small footer line. The page polls on an interval with an "updated Ns
-ago" stamp, keeps the last data with its age when a poll fails, and
-renders the last good snapshot from local storage at once on load.
-Keys: `j`/`k` move between agent rows, Enter opens the row, `/`
-focuses the filter, `?` lists the keys; every key action also works
-by click.
+The page is vanilla JS and CSS, no framework. Home answers one
+question first (all fine, what runs, what needs me) with the
+server's verdict sentence, the needs-you list, the running agents,
+the per-project pipeline and the tightest limits. Tickets shows the
+pipeline per project with a detail that answers why a ticket waits.
+Limits names every allowance and cap with a "so what" sentence and
+everything held or waiting. Log merges every project's activity.
+The agent pane opens from any agent row with a live peek. The go-to
+palette (`:`) jumps to a ticket, an agent or a view; deep links
+(`#/tickets`, `#/limits`, `#/log`, `#/t/<n>`, `#/a/<id>`) name every
+view. Backend mode, API and schema versions read as a small footer
+line. The freshness line reads "data as of ..." from the snapshot's
+own clock, never the browser's; a failed poll greys the page instead
+of passing old data for current. Keys: `g h`, `g t`, `g l`, `g o`
+switch views, `j`/`k` move, Enter opens, `p` toggles the peek, `n`
+jumps to the first needs-you item, `/` filters, `:` opens go-to, `?`
+lists the keys; every key action also works by click. A
+light/dark/system toggle sits in the top bar.
 
 `coord events` lists what is open (`--all` includes resolved rows);
 `coord wait` blocks until an unresolved event exists (or the timeout,
@@ -700,6 +719,19 @@ reports the verdict without queueing or running. Everything after
 `--` is the queued command. `heavy status` is the rollup of the lane:
 holders, waiters, learned costs and the last few recent rows. An empty lane is an empty list,
 not a failure.
+
+Suites share one test lane across agents on a host: `korapy lane run
+--name tests -- CMD` takes one of `lanes.tests` slots (default 3) and
+runs the command, waiting in a queue otherwise; a wait past
+`lanes.wait_s` exits 75, and the command's exit passes through
+unchanged. `make check` runs the suite once on the pinned interpreter
+(the full matrix stays in CI with `make check MATRIX=1`), and one green
+proof per tree is written once and reused by the takeoff ritual, the
+push gate and the ship, so a ticket pays for the suite once per tree.
+No fresh agent starts while the one-minute load per cpu sits above
+`admission.max_load_factor` (default 1.2); `korapy doctor` carries a
+`test-lane` row saying whether the host can carry a higher agent
+count.
 
 A renamed tracker repository keeps its issues, so plain reads keep
 working through the forge redirect; but the board store keys every
@@ -795,9 +827,26 @@ stays one line: an embedded newline is a usage error. Record one
 decision at a time: the verb takes no lock. Exit 0 recorded, 4 usage,
 3 tracker unreachable.
 
+### The coordinator role and the verb manifest
+
+A coordinator run starts from the built-in role prompt instead of
+private notes:
+
+```sh
+korapy launch REPO N --role ROLE
+korapy prompts show ROLE
+```
+
+`ROLE` is `coordinator` for this work. The prompt states the sweep
+and its cadence, what the coordinator may decide alone, what always
+needs a maintainer, and how to hand off. `korapy verbs --json`
+lists every verb once with its flags, its read or write access, its
+`--json` schema version and its exit codes, so a shell loop and any
+future surface build on the same listing the reference checks.
+
 The agent-facing version of this section is `skills/coordinator.md`:
-the same verbs, exit codes and gate rules, written for the reviewer
-prompt instead of the operator.
+the same verbs, exit codes and gate rules, written for the coordinator
+instead of the operator.
 
 ## Troubleshooting
 
@@ -828,16 +877,57 @@ korapy sync --push
 
 ## Upgrading, backups, and where state lives
 
-Upgrade from a fresh checkout, the reverse of install:
+Quiesce the loop before an upgrade: hold the dispatch loop until no
+agent is live, reinstall from a fresh checkout, check health, then
+resume:
 
 ```sh
+korapy freeze start --reason upgrade
 make install
+korapy doctor
+korapy freeze end
 ```
 
-That reinstalls the tool in place. korapy supports one major version
-of each agent runtime at a time, so a runtime cutover is a single
-change: upgrade the runtime, re-run `korapy deps`, and read what the
-doctor says before the next pass.
+`freeze start` stops new starts at once and waits, reporting each
+poll, until no agent of a registered project is live, then records
+the freeze with its reason. `doctor` must read all ok before the next
+pass runs, and `freeze end` resumes dispatch. The shims agents exec
+run from the same checkout, so never `make install` under a running
+loop: an upgrade landing mid-pass can strand live agents on the old
+code.
+
+Every migration leaves an owner-only backup beside the store before
+bumping the schema version, and a quiet day leaves one daily backup;
+only the newest five are kept (`board-backup-*.sqlite` beside
+`board.sqlite`). A routine backup that cannot be written is skipped
+quietly and retried on the next open, so it never blocks a pass; the
+gap only matters at restore time. When the store fails to open, the
+error names the newest backup and the rebuild command: while the loop
+is held, restore the backup file over the store, or rebuild with
+`korapy sync --resync`.
+
+A named release installs without a checkout. Each pushed `v*` tag
+builds a GitHub release carrying the wheel, the sdist and `SHA256SUMS`:
+fetch the wheel and the checksums, check the wheel against them, then
+install the file (`example-owner` stands for the repository owner):
+
+```sh
+curl -fsSLO https://github.com/example-owner/korapy/releases/download/v0.2.0/korapy-0.2.0-py3-none-any.whl
+curl -fsSLO https://github.com/example-owner/korapy/releases/download/v0.2.0/SHA256SUMS
+sha256sum -c --ignore-missing SHA256SUMS
+uv tool install --reinstall korapy-0.2.0-py3-none-any.whl
+korapy --version  # the installed release and its build commit
+```
+
+`korapy --version` names the running release, for example
+`korapy 0.2.0 (commit 0123456789abcdef...)`, so a failed upgrade names
+what to go back to. Roll back by reinstalling the previous wheel the
+same way: keep the last working wheel file beside the new one until
+the replacement has proven itself, then run the install line above
+against the old file and confirm with `korapy --version`. The rollback
+keeps the previous wheel: never delete the last working wheel until
+one passing `korapy doctor` and one passing `korapy drive --plan` have
+run on its replacement.
 
 Back up the store while the loop is quiet. Pause the timer's effect
 with the pause file (the loop section above), wait for any live pass
@@ -863,7 +953,8 @@ Where state lives, so the copy covers it:
   `~/.config/korapy/`): `config.toml`, `accounts.toml`, the
   `projects.d/` registrations, and the dashboard API token file.
 - The state dir (`korapy paths state`): the board store
-  (`board.sqlite`), the drive lock, pause file and day counter, the
+  (`board.sqlite`) and its `board-backup-*.sqlite` backups, the
+  drive lock, pause file and day counter, the
   drive journal (`drive/journal.jsonl`), the quota ledger
   (`quota.json`), and the sessions tree. Never hand-edit the store:
   the pass, `sync` and `mirror` own its writes.

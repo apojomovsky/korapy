@@ -2,6 +2,7 @@
 
 import inspect
 import io
+import json
 import os
 import shutil
 import stat
@@ -279,6 +280,7 @@ class ExistingCase(unittest.TestCase):
 TAIL = """# Defaults: uncomment to override.
 #
 # [admission]
+# admission.max_load_factor = 1.2  # one-minute load per cpu above this refuses fresh starts
 # admission.repo_cap = 0  # live plus pending agents per repo (0 means none)
 # admission.total_cap = 4  # live plus pending agents the host admits in total
 #
@@ -292,6 +294,7 @@ TAIL = """# Defaults: uncomment to override.
 # board.add_per_pass = 20  # missing board issues added per repo per pass (default: 20; 0 or less adopts nothing)
 # board.drift_max_age_s = 600  # seconds a card may stay out of step with its issue before the doctor fails the repo
 # board.hold_label = "hold"  # label that holds a ticket for a human
+# board.hold_max_age_s = 1209600  # seconds a held ticket may sit unchanged before the attention rows name it
 # board.item_max_age_s = 300  # seconds before a freshness-gated read re-reads a board row live
 # board.poll_pages = 5  # board poll page cap per pass (default: small)
 # board.schema_max_age_s = 3600  # seconds before the board step refreshes the cached board schema
@@ -313,9 +316,10 @@ TAIL = """# Defaults: uncomment to override.
 # drive.area_hold_until_merged = true  # area lock holds through the merge window: an open linked pull on another ticket keeps overlapping areas locked
 # drive.area_prefix = ""  # label prefix naming ticket areas for the area lock (empty means off; for example "area:")
 # drive.fix_round_threshold = "normal"  # lowest review finding severity that still opens a fix round (high, normal or low): an approving review below it is merge-ready
-# drive.max_starts_per_day = 50  # real starts one dispatch pass may launch per calendar day (plans never count)
+# drive.max_starts_per_day = 50  # fresh starts one dispatch pass may launch per calendar day (0 means no cap; only start and research launches count, never a resume, fix, review or restart; plans never count; the quota gate and the host budget are the real brakes)
 # drive.period = "5min"  # systemd timespan the installed timer waits after one pass ends before it starts the next
 # drive.pulls_max_calls = 20  # max GitHub calls one pass spends listing open pulls plus recently updated closed pulls (tickets past the cap fail closed)
+# drive.rest_max_calls = 300  # max REST calls one pass spends through its trackers (loop reads and writes; agent and forge-action calls draw the reserved share instead; the rest carries to the next pass)
 #
 # [eligibility]
 # eligibility.milestone_first = false  # order one project's start requests by milestone first (earliest due date, then version title, unmilestoned and closed-milestone last) instead of by priority alone
@@ -339,6 +343,10 @@ TAIL = """# Defaults: uncomment to override.
 # hub.stale_after_s = 90  # seconds after the last heartbeat a host reads stale on the merged dashboard
 # hub.url = ""  # address of the hub, for example http://host-1:8000 (empty means single-host)
 #
+# [lanes]
+# lanes.tests = 3  # test-lane slots: commands queued per lane lock under the state dir
+# lanes.wait_s = 1800.0  # seconds a lane wait holds before the waiter exits 75
+#
 # [merge]
 # merge.auto = false  # the drive pass merges a pull request that meets every readiness criterion; false only reports readiness, never merges (opt in per project by setting merge.auto = true)
 # merge.method = "squash"  # how korapy merge lands a PR: a squash, or a merge commit
@@ -347,6 +355,7 @@ TAIL = """# Defaults: uncomment to override.
 # pause.max_age_s = 86400  # age in seconds after which a standing pause warns in doctor instead of silently blocking dispatch
 #
 # [prompts]
+# prompts.coordinator = ""  # override file for the coordinator prompt (relative to the ops root)
 # prompts.research = ""  # override file for the research prompt (relative to the ops root)
 # prompts.reviewer = ""  # override file for the reviewer prompt (relative to the ops root)
 # prompts.triage = ""  # override file for the triage prompt (relative to the ops root)
@@ -360,7 +369,7 @@ TAIL = """# Defaults: uncomment to override.
 # [registry]
 # registry.count_toward_cap = true  # live registered ticket workers take cap slots
 # registry.gone_s = 3600  # seconds without a heartbeat before an agent is dropped
-# registry.stale_s = 600  # seconds without a heartbeat before an agent reads stale
+# registry.stale_s = 600  # seconds without a heartbeat before an idle agent reads stale (a live unit busy with a command reads live)
 #
 # [resources]
 # resources.gone_s = 600  # seconds a foreign claim counts against the pool
@@ -380,6 +389,13 @@ TAIL = """# Defaults: uncomment to override.
 # serve.port = 8420  # port to bind (default 8420, a fixed unprivileged port with no common clash; 0 picks a free port for a second or throwaway instance)
 # serve.snapshot_ttl_s = 2  # seconds one built snapshot is shared between requests
 # serve.tail_max = 200  # maximum activity lines one tail read returns
+#
+# [starvation]
+# starvation.passes = 3  # consecutive pressuring passes before the watchdog calls the fleet starved (a pass pressures while startable work waits and the live count stays below the smaller of the cap and the waiting count)
+# starvation.renotify = 7200  # seconds between starvation notifications while one episode stays active
+#
+# [sync]
+# sync.audit_per_pass = 5  # rolling audit rows re-read per repo per pass (default: 5; 0 or less disables the rolling audit)
 #
 # [tracker]
 # tracker.operators = []  # tracker logins treated as operators (default: the repository owner only)
@@ -475,6 +491,7 @@ commits.conventional = false
 # Defaults: uncomment to override.
 #
 # [admission]
+# admission.max_load_factor = 1.2  # one-minute load per cpu above this refuses fresh starts
 # admission.repo_cap = 0  # live plus pending agents per repo (0 means none)
 # admission.total_cap = 4  # live plus pending agents the host admits in total
 #
@@ -487,6 +504,7 @@ commits.conventional = false
 # board.add_per_pass = 20  # missing board issues added per repo per pass (default: 20; 0 or less adopts nothing)
 # board.drift_max_age_s = 600  # seconds a card may stay out of step with its issue before the doctor fails the repo
 # board.hold_label = "hold"  # label that holds a ticket for a human
+# board.hold_max_age_s = 1209600  # seconds a held ticket may sit unchanged before the attention rows name it
 # board.item_max_age_s = 300  # seconds before a freshness-gated read re-reads a board row live
 # board.poll_pages = 5  # board poll page cap per pass (default: small)
 # board.schema_max_age_s = 3600  # seconds before the board step refreshes the cached board schema
@@ -508,9 +526,10 @@ commits.conventional = false
 # drive.area_hold_until_merged = true  # area lock holds through the merge window: an open linked pull on another ticket keeps overlapping areas locked
 # drive.area_prefix = ""  # label prefix naming ticket areas for the area lock (empty means off; for example "area:")
 # drive.fix_round_threshold = "normal"  # lowest review finding severity that still opens a fix round (high, normal or low): an approving review below it is merge-ready
-# drive.max_starts_per_day = 50  # real starts one dispatch pass may launch per calendar day (plans never count)
+# drive.max_starts_per_day = 50  # fresh starts one dispatch pass may launch per calendar day (0 means no cap; only start and research launches count, never a resume, fix, review or restart; plans never count; the quota gate and the host budget are the real brakes)
 # drive.period = "5min"  # systemd timespan the installed timer waits after one pass ends before it starts the next
 # drive.pulls_max_calls = 20  # max GitHub calls one pass spends listing open pulls plus recently updated closed pulls (tickets past the cap fail closed)
+# drive.rest_max_calls = 300  # max REST calls one pass spends through its trackers (loop reads and writes; agent and forge-action calls draw the reserved share instead; the rest carries to the next pass)
 #
 # [eligibility]
 # eligibility.milestone_first = false  # order one project's start requests by milestone first (earliest due date, then version title, unmilestoned and closed-milestone last) instead of by priority alone
@@ -533,6 +552,10 @@ commits.conventional = false
 # hub.stale_after_s = 90  # seconds after the last heartbeat a host reads stale on the merged dashboard
 # hub.url = ""  # address of the hub, for example http://host-1:8000 (empty means single-host)
 #
+# [lanes]
+# lanes.tests = 3  # test-lane slots: commands queued per lane lock under the state dir
+# lanes.wait_s = 1800.0  # seconds a lane wait holds before the waiter exits 75
+#
 # [merge]
 # merge.auto = false  # the drive pass merges a pull request that meets every readiness criterion; false only reports readiness, never merges (opt in per project by setting merge.auto = true)
 # merge.method = "squash"  # how korapy merge lands a PR: a squash, or a merge commit
@@ -541,6 +564,7 @@ commits.conventional = false
 # pause.max_age_s = 86400  # age in seconds after which a standing pause warns in doctor instead of silently blocking dispatch
 #
 # [prompts]
+# prompts.coordinator = ""  # override file for the coordinator prompt (relative to the ops root)
 # prompts.research = ""  # override file for the research prompt (relative to the ops root)
 # prompts.reviewer = ""  # override file for the reviewer prompt (relative to the ops root)
 # prompts.triage = ""  # override file for the triage prompt (relative to the ops root)
@@ -554,7 +578,7 @@ commits.conventional = false
 # [registry]
 # registry.count_toward_cap = true  # live registered ticket workers take cap slots
 # registry.gone_s = 3600  # seconds without a heartbeat before an agent is dropped
-# registry.stale_s = 600  # seconds without a heartbeat before an agent reads stale
+# registry.stale_s = 600  # seconds without a heartbeat before an idle agent reads stale (a live unit busy with a command reads live)
 #
 # [resources]
 # resources.gone_s = 600  # seconds a foreign claim counts against the pool
@@ -574,6 +598,13 @@ commits.conventional = false
 # serve.port = 8420  # port to bind (default 8420, a fixed unprivileged port with no common clash; 0 picks a free port for a second or throwaway instance)
 # serve.snapshot_ttl_s = 2  # seconds one built snapshot is shared between requests
 # serve.tail_max = 200  # maximum activity lines one tail read returns
+#
+# [starvation]
+# starvation.passes = 3  # consecutive pressuring passes before the watchdog calls the fleet starved (a pass pressures while startable work waits and the live count stays below the smaller of the cap and the waiting count)
+# starvation.renotify = 7200  # seconds between starvation notifications while one episode stays active
+#
+# [sync]
+# sync.audit_per_pass = 5  # rolling audit rows re-read per repo per pass (default: 5; 0 or less disables the rolling audit)
 #
 # [tracker]
 # tracker.operators = []  # tracker logins treated as operators (default: the repository owner only)
@@ -913,7 +944,7 @@ class FlagsCase(Fixture):
                     self.assertIn(f"{leaf} = ", rendered)
                 else:
                     setting = settings.REGISTRY[key]
-                    self.assertIn(f"# {key} = {init._toml(setting.default)}", rendered)
+                    self.assertIn(f"# {key} = {json.dumps(setting.default)}", rendered)
 
 
 class ErrorsCase(Fixture):

@@ -1,6 +1,6 @@
 # 01: onboarding a project
 
-Status: slices 1 to 3 built (inline `korapy init` with detection, `korapy.toml`, hooks, the overlay and the host registration, plus `korapy uninit`; and the split layout with `korapy init --ops`/`uninit --ops`); prompts are still design, not built. Decided 2026-10-26: `korapy.toml` at the root, `init` asks with detected defaults (`--yes` and `--set` for headless), `new` scaffolds a minimal language-agnostic repository.
+Status: partly built (slices 1 to 3 ship: inline `korapy init` with detection, `korapy.toml`, hooks, the overlay and the host registration, plus `korapy uninit`, and the split layout with `korapy init --ops`/`uninit --ops`; onboarding prompts remain design). Decided 2026-10-26: `korapy.toml` at the root, `init` asks with detected defaults (`--yes` and `--set` for headless), `new` scaffolds a minimal language-agnostic repository.
 
 korapy should take a project from zero to its first agent in a few commands, whether the project is a repository that already exists or one that does not exist yet. korapy is opinionated about how agents run. It should not be opinionated about the project: its language, its branch names, its labels, its test command or its prompts.
 
@@ -186,7 +186,7 @@ When in doubt, put it in the overlay first. A rule that turns out to hold for ev
 
 ## 4. Overrides without forking
 
-- **Prompts.** Each role (worker, reviewer, triage, research) has a built-in template with named placeholders: `{issue}`, `{title}`, `{branch}`, `{worktree}`, `{checks.test}`, `{overlay}`, `{project_agents_md}`. `korapy prompts eject worker` copies the template to `.korapy/prompts/worker.md` for editing. korapy warns when the built-in template changes after the ejected copy was taken.
+- **Prompts.** Each role (worker, reviewer, triage, research, coordinator) has a built-in template with named placeholders: `{issue}`, `{title}`, `{branch}`, `{worktree}`, `{checks.test}`, `{overlay}`, `{project_agents_md}`. `korapy prompts eject worker` copies the template to `.korapy/prompts/worker.md` for editing. korapy warns when the built-in template changes after the ejected copy was taken.
 - **Code hooks**, for what a setting cannot express: custom eligibility, a keep-check, a takeoff gate. `korapy.toml` names a Python entry point (`hooks = "my_tools.korapy:Project"`) that implements the project protocol from [`00-design.md`](00-design.md), section 2. Without it, the defaults apply: GitHub issues with the ready label are eligible, and a branch is kept while it has an open PR or unpushed commits.
 - **Where hook code lives:** in the ops root. In the split layout, the ops repository becomes a small uv project: a `pyproject.toml` that depends on korapy (pinned through `[tool.uv.sources]`), and a module with the hooks that `korapy.toml` names. The code is versioned with the rest of the ops side, and the project never sees it. In the inline layout, the same module lives in the project.
 - **Language.** korapy is a tool installed on the host, not a dependency of the project. A project with no Python in it never needs any. Only a project with code hooks depends on korapy as a library, pinned through `[tool.uv.sources]`.

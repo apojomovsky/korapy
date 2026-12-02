@@ -1,6 +1,6 @@
 # 05: the dashboard API (`korapy serve`)
 
-Status: design, not built. This doc fixes a read-only HTTP API over the
+Status: built (S1-S5 ship as `serve.py`; S6 is the takeoff ritual). This doc fixes a read-only HTTP API over the
 fleet state korapy already keeps, served by a new `korapy serve` verb
 from the standard library only. Nothing here changes the snapshot
 schema, the registry, the board store, the coordinator files, quota,
@@ -35,12 +35,21 @@ touched by a read (section 6).
 ## 1. What the API serves, and what it does not
 
 The single source of truth is the `korapy snapshot --json` document
-(schema version 6 today): `schema_version`, `fleet_header` (host, now,
-`tz_offset_s` and `now_iso` carrying the machine's local offset,
+(schema version 10 today): `schema_version`, `fleet_header` (host, now,
+`tz_offset_s` and `now_iso` carrying the machine's local offset, `stale_s`
+carrying the registry's quiet bound in seconds,
 live/stale/finished counts), `agents` rows (id, project, repo, number,
 runtime, role, profile, model, title, state, the panel facts `derived`,
-`idle_s` and `doing`, started_at, last_seen, note: `title` is the
-ticket's board title, null when the ticket is unknown), `tickets` rows
+`idle_s` and `doing`, the busy-command facts `command` and
+`command_age_s`, started_at, last_seen, note: `title` is the
+ticket's board title, null when the ticket is unknown; `command`
+names the command a live, busy unit is blocked on and `command_age_s`
+its age in seconds, both null when the unit is idle, dead or unread;
+busy means a child younger than the heartbeat, or tree CPU time
+advanced since the previous sample (lifetime CPU alone never counts);
+a busy row reads `working` with the command and its age as `doing`,
+while a silent, idle row past `registry.stale_s` reads `stalled`, so
+a long suite shows what it runs, never stalled), `tickets` rows
 (repo, number, title, project, pipeline `stage`, `round`, open
 `blocked_by` refs, linked `pull`, `since`, the drive's latest `wait`,
 board `board_status` with `board_matches`),
@@ -57,14 +66,36 @@ coordinator-handled count from the event queue, `unknown` when the
 queue has no reading, plus `doctor_failing`: the failing rows of the
 last recorded `korapy doctor` run with their fix text, through the
 one record reader in `doctorrecord`; `unknown` when no run has been
-recorded, so the poll never runs a check or a GitHub call) and `plan` (the next starts with their named
+recorded, so the poll never runs a check or a GitHub call, plus
+`held_attention`: one row per open held ticket carrying priority
+`high` or above (the board rank wins over the label when set) and per
+held ticket idle past `board.hold_max_age_s`, from the store's labels
+with no GitHub calls (`unknown` when the holds inputs
+have no reading, empty when nothing qualifies)) and `plan` (the next starts with their named
 waits, identical waits collapsed with a count and the ticket list,
 and the next-pass countdown, `unknown` when the drive journal has no
-reading) and `holds` (the paused/frozen loop with its reason and
-start, the open tickets wearing the hold label with null `by`,
-`since` and `reason` the store does not record, and the claim-held
-area locks: open-pull holders need a tracker read, so the pass-time
-lock stays wider than this list).
+reading), `github` (the GitHub request budget: `buckets` with one
+`remaining`/`limit`/`resets_at` reading per bucket (`rest` for the REST
+core budget, `graphql` for the GraphQL budget), `read_at` for the
+reading, and `pacing` with the pacer's remaining cooldown
+(`cooldown_remaining_s`, `limited`). The reading is the last one the
+`gh` seam recorded into its cache file, so no endpoint makes a GitHub
+call; both buckets read as null with null `read_at` when nothing has
+been recorded yet, rendered as "no reading yet") and `holds` (the
+paused/frozen loop with its reason and start, the open tickets wearing
+the hold label with null `by`, `since` and `reason` the store does not
+record, and the claim-held area locks: open-pull holders need a tracker
+read, so the pass-time lock stays wider than this list), and
+`needs_you` (one item per thing only the human can resolve, across
+every registered project, plus the `verdict` with the counts and the
+one plain sentence: see below), `projects` (per-project tracker
+`mode` for the Tickets swim lanes), and `limits` (the Limits view's
+`verdict` chips plus one `so_what` sentence per metered card:
+provider allowance, GitHub budget, slots and host, disk; derived from
+the snapshot's own sections by `korapy.limits`, with the effective
+`quota.low_pct` carried as the allowance tick. An unreadable source
+reads as no sentence and no chip, never an error, while each card
+renders its own data-problem note).
 `GET /v1/snapshot` returns that
 document unchanged, built by the same `snapshot.build` with the same
 injected views, so the CLI and the API can never disagree.
@@ -200,6 +231,63 @@ the drift shows instead of silently winning. The section errors
 (degrading the server, like `drive`) when the store cannot be read;
 a missing store file reads as no tickets, and merged tickets older
 than today live only in the log.
+
+### The needs-you section
+
+One item per thing only the human can resolve, across every registered
+project (no `--project` needed: the section reads every project the
+host drives), sorted by kind, then project and ref. Each item carries
+`kind` (one of `decision`, `agent-lost`, `agent-failed`, `stuck`,
+`ci-failed`, `limit-blocked`, `doctor`), `project` (null for doctor
+items, which name no ticket), `ref` (`repo#n`, or the check name for
+doctor items), `title`, `why` (the cause in one sentence), `do` (what
+to do in one sentence), `since` (epoch seconds behind the item, null
+when the cause carries no time: decisions, limit waits and doctor
+rows), and `link` (the hash route that shows the cause: the ticket
+detail `#/t/<repo>/<n>`, the agent pane `#/a/<id>`, or `#/limits` for
+limits and doctor rows).
+
+The kinds, each from local evidence only, never a GitHub call:
+
+- `decision`: an open ticket with an Options block (an `Options:` line
+  followed by numbered options, with a `(recommended)` marker when the
+  author names one) or the needs-decision label. The loop will not
+  start it; only the human's answer moves it.
+- `agent-lost`: a stale registry entry (the process is gone, no exit
+  recorded). The `why` adds that the ticket is still claimed, so
+  nothing else picks it up, when the store holds a claim for it.
+- `agent-failed`: a finished entry whose outcome is an error or a
+  timeout.
+- `stuck`: a ticket row whose time in stage (`since`) passed the
+  per-stage constant in `tickets.STUCK_AFTER_S` (two hours for
+  `in review`, longer elsewhere). Merged rows never stick; a row with
+  no `since` never sticks.
+- `ci-failed`: a `shipping` ticket with recorded failed checks and no
+  live agent on it. The check state is an explicit input to the
+  builder; no host writer records it yet, so the kind stays quiet
+  until one lands.
+- `limit-blocked`: a ticket the last pass skipped with a skip code
+  that names a limit (the daily start cap, the provider allowance
+  gate, or an admission verdict). The project and title join through
+  the tickets rows; a wait for a ticket with no row stays unlisted.
+- `doctor`: one item per `fail` row of the last recorded `korapy
+  doctor` run, through the same reader the attention band uses, with
+  its detail as `why` and its fix text as `do`.
+
+What never becomes an item: a section that failed to build stays in
+its own `{"error"}` body (a broken registry skips the agent kinds, a
+broken drive skips the limit kind); a failed doctor read skips the
+doctor kind instead of listing it; and a failed quota build is not
+reported here at all (quota failures surface in the quota section).
+
+`verdict` carries the counts and one plain sentence for the Home
+screen: `needs_you` (the item count), `running` (live agents),
+`waiting` (limit-blocked items), `held` (held tickets plus one for a
+paused or frozen loop), and `sentence` (for example `2 things need
+you (1 running, 1 waiting, 0 held).`, or `Nothing needs you (...)`
+when the list is empty). The section errors (degrading the server,
+like `tickets`) only when its own inputs are wrong-shaped; missing
+inputs skip their kinds instead.
 
 What is NOT served in v1:
 
@@ -395,7 +483,11 @@ design in `08-hub-multihost.md`.
   read never touches the quota ledger or any other launch machinery.
   The `gh` seam is unreachable from any request handler, and a test
   asserts the transitive import closure (section 7). A dashboard that
-  polls forever cannot pace-limit the fleet.
+  polls forever cannot pace-limit the fleet. The `github` section is
+  the one place budget numbers appear, and it still makes no call: it
+  reads the cache file the seam maintains (`github-budget.json` in
+  the state dir, resolved through `paths`), which holds only the
+  numbers, never a token, login or header.
 - Cost bounds: a snapshot is local file reads plus one SQLite query
   set; `tail` is capped at a server side maximum (`serve.tail_max`,
   default 200 lines: a larger `last` is clamped, not refused);

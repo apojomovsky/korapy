@@ -1,7 +1,14 @@
-.PHONY: help bootstrap deps sync setup-hooks test test-matrix format lint typecheck audit check pre-pr-check install
+.PHONY: help bootstrap deps sync setup-hooks test test-matrix test-pinned format lint typecheck audit check pre-pr-check install dist release changelog
 
 PYTHONS ?= 3.11 3.14
+PINNED := $(shell cat .python-version 2>/dev/null)
 UNITTEST = python -m unittest discover -t . -s tests
+# MATRIX=1 runs the full interpreter matrix (CI); the local default is the
+# pinned interpreter only, so one green proof per tree is cheap to mint.
+MATRIX ?= 0
+# Every suite run takes one test-lane slot, so concurrent agents on the
+# host queue instead of running the suite on top of each other.
+LANE_TESTS = korapy lane run --name tests --
 
 help: ## List the targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | sed -E 's/:.*## /\t/' | expand -t 16
@@ -20,19 +27,39 @@ deps: ## Check the host programs in system-deps.toml; print how to install what 
 sync: ## Install the locked environment into .venv
 	uv sync --locked
 
-setup-hooks: ## Point git at .githooks (commit-msg, pre-commit, pre-push)
+setup-hooks: ## Point git at .githooks, register the mergiraf driver, rerere and zdiff3
 	git config core.hooksPath .githooks
+	uv run --locked python -m korapy.mergesetup
 	@echo "git hooks installed (commit-msg, pre-commit, pre-push)"
 
-test: ## Run the unittest suite on the pinned Python
-	uv run --locked $(UNITTEST) -v
+test: ## Run the unittest suite on the pinned Python through the test lane
+	uv run --locked $(LANE_TESTS) $(UNITTEST) -v
+
+test-pinned: ## Run the suite once on the pinned interpreter, stamping the proof
+	@cache=$$(uv run --locked korapy paths cache --mkdir) && \
+	tree_before=$$(git rev-parse 'HEAD^{tree}') && \
+	logdir=$$(mktemp -d "$$cache/check-logs.XXXXXX") && \
+	uv run --locked $(LANE_TESTS) $(UNITTEST) >"$$logdir/python-pinned.log" 2>&1; \
+	code=$$?; \
+	if [ "$$code" != "0" ]; then echo "test-pinned: pinned suite failed (see $$logdir/python-pinned.log)"; exit 1; fi; \
+	rm -rf "$$logdir" && \
+	tree_after=$$(git rev-parse 'HEAD^{tree}') && \
+	if [ "$$tree_before" != "$$tree_after" ]; then \
+	  echo "test-pinned: suite passed on $(PINNED) (tree changed mid-run, no proof stamped)"; \
+	elif [ -z "$$(git status --porcelain)" ]; then \
+	  now=$$(date +%s) && \
+	  printf '%s %s %s\n' "$$tree_before" "$(PINNED)" "$$now" >"$$cache/korapy-check-stamp-$$tree_before" && \
+	  echo "test-pinned: the green proof passed on $(PINNED) (proof in $$cache/korapy-check-stamp-$$tree_before)"; \
+	else \
+	  echo "test-pinned: suite passed on $(PINNED) (tree is dirty, no proof stamped)"; \
+	fi
 
 test-matrix: ## Run the suite on every supported Python in parallel (PYTHONS="3.11 3.14")
 	@cache=$$(uv run --locked korapy paths cache --mkdir) && \
 	tree_before=$$(git rev-parse 'HEAD^{tree}') && \
 	logdir=$$(mktemp -d "$$cache/check-logs.XXXXXX") && \
 	for v in $(PYTHONS); do \
-	  (uv run --locked --isolated --python $$v $(UNITTEST) >"$$logdir/python-$$v.log" 2>&1; echo $$? >"$$logdir/python-$$v.status") & \
+	  (uv run --locked --isolated --python $$v $(LANE_TESTS) $(UNITTEST) >"$$logdir/python-$$v.log" 2>&1; echo $$? >"$$logdir/python-$$v.status") & \
 	done; wait; \
 	fail=0; for v in $(PYTHONS); do \
 	  code=$$(cat "$$logdir/python-$$v.status" 2>/dev/null); \
@@ -45,8 +72,8 @@ test-matrix: ## Run the suite on every supported Python in parallel (PYTHONS="3.
 	  echo "test-matrix: suite passed on $(PYTHONS) (tree changed mid-run, no proof stamped)"; \
 	elif [ -z "$$(git status --porcelain)" ]; then \
 	  now=$$(date +%s) && \
-	  printf '%s %s %s\n' "$$tree_before" "$(PYTHONS)" "$$now" >"$$cache/korapy-check-stamp" && \
-	  echo "test-matrix: the green matrix passed on $(PYTHONS) (proof in $$cache/korapy-check-stamp)"; \
+	  printf '%s %s %s\n' "$$tree_before" "$(PYTHONS)" "$$now" >"$$cache/korapy-check-stamp-$$tree_before" && \
+	  echo "test-matrix: the green matrix passed on $(PYTHONS) (proof in $$cache/korapy-check-stamp-$$tree_before)"; \
 	else \
 	  echo "test-matrix: suite passed on $(PYTHONS) (tree is dirty, no proof stamped)"; \
 	fi
@@ -63,10 +90,23 @@ typecheck: ## Type-check the project (ty, through uv)
 audit: ## Check the locked dependencies for known vulnerabilities
 	uv audit --locked
 
-check: lint typecheck test-matrix ## Everything CI runs
+check: lint typecheck $(if $(filter 1,$(MATRIX)),test-matrix,test-pinned) ## Check: full matrix with MATRIX=1 (CI), else the pinned proof
 
 pre-pr-check: ## Takeoff ritual: PR_BODY=<file> required, TEST=1 also runs the suite
-	@uv run --script scripts/pre_pr_check.py --body "$(PR_BODY)" --pythons "$(PYTHONS)" $(if $(filter 1,$(TEST)),--test,)
+	@uv run --script scripts/pre_pr_check.py --body "$(PR_BODY)" --pythons "$(PINNED)" $(if $(filter 1,$(TEST)),--test,)
 
 install: ## Install the korapy CLI for your user from this checkout (uv tool)
 	uv tool install --reinstall .
+
+dist: ## Build the wheel and the sdist with uv, writing SHA256SUMS next to them
+	@trap 'rm -f src/korapy/_build_info.py' EXIT; \
+	commit=$$(git rev-parse HEAD 2>/dev/null || true); \
+	if [ -n "$$commit" ]; then printf 'BUILD_COMMIT = "%s"\n' "$$commit"; else printf 'BUILD_COMMIT = None\n'; fi > src/korapy/_build_info.py; \
+	uv build --clear
+	cd dist && sha256sum korapy-*.whl korapy-*.tar.gz > SHA256SUMS
+
+release: ## Cut a release: VERSION=X.Y.Z required, DRY=1 prints without changing
+	uv run --script scripts/release.py $(if $(DRY),--dry-run) $(VERSION)
+
+changelog: ## Regenerate only the Unreleased section of CHANGELOG.md from the history
+	uv run --script scripts/changelog.py update --relative-links

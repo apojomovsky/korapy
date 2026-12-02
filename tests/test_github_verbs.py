@@ -676,6 +676,11 @@ class ReadRateLimitTest(unittest.TestCase):
 
 
 class NoGhProofTest(unittest.TestCase):
+    #: The one `korapy.github` module the verbs may import: the TTL file
+    #: store, which knows key layouts and TTLs but no provider URL and no
+    #: `gh` seam. The adapters stay imported by nobody here.
+    ALLOWED_GITHUB_IMPORTS = {"korapy.github.readcache"}
+
     @classmethod
     def verbs_source(cls):
         import korapy.githubcli as verbs
@@ -689,8 +694,17 @@ class NoGhProofTest(unittest.TestCase):
             if isinstance(node, ast.Import):
                 imports.update(alias.name for alias in node.names)
             elif isinstance(node, ast.ImportFrom):
-                imports.add(node.module or "")
-        bad = sorted(name for name in imports if name.split(".")[:2] == ["korapy", "github"])
+                for alias in node.names:
+                    if node.module:
+                        imports.add(f"{node.module}.{alias.name}")
+                    else:
+                        imports.add(alias.name)
+        bad = sorted(
+            name
+            for name in imports
+            if name.split(".")[:2] == ["korapy", "github"]
+            and name not in self.ALLOWED_GITHUB_IMPORTS
+        )
         self.assertEqual(bad, [])
 
     def test_no_verb_builds_a_provider_url(self):

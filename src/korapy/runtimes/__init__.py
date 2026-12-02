@@ -61,6 +61,11 @@ class Runtime(Protocol):
     """What the rest of korapy asks of a runtime adapter."""
 
     name: str
+    #: Exact process names that run on this adapter (`comm`, an `argv[0]`
+    #: basename, or the head of a rewritten process title). `coord`
+    #: reads these to name the holder's runtime, so the mapping lives
+    #: with the adapter it names, never a second table.
+    process_names: tuple[str, ...]
 
     def argv(
         self,
@@ -116,7 +121,7 @@ def get(name: str) -> Runtime:
 def record(session_dir: str, name: str) -> None:
     """Write `name` as the runtime of the session in `session_dir`."""
     get(name)
-    os.makedirs(session_dir, exist_ok=True)
+    paths.ensure_dir(session_dir)
     paths.atomic_write_text(os.path.join(session_dir, RUNTIME_FILE), name + "\n")
 
 

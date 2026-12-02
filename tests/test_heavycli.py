@@ -639,6 +639,30 @@ class RunCase(HeavyCliCase):
         )
         self.assertEqual(code, 1)
 
+    def test_run_replays_a_public_inner_exit_outside_the_manifest_row(self):
+        """`heavy run` returns the queued command's mapped exit code.
+
+        The manifest row lists [0, 1, 3, 4, 75] and carries
+        `replays_inner`: an inner exit of 2 (a public code the row
+        does not list) passes through as 2, and a replayed 75 is
+        indistinguishable from a lane-wait 75.
+        """
+        from korapy import heavycli, verbs
+
+        self._project()
+        row = next(entry for entry in verbs.VERBS if entry["name"] == "heavy run")
+        self.assertTrue(row["replays_inner"])
+        self.assertNotIn(2, row["exit_codes"])
+        for inner in (2, 75):
+            with self.subTest(inner=inner):
+                code, _, _ = self._read_stdout(
+                    heavycli.cmd_run,
+                    _run_args(["make", "check"]),
+                    root=self.tmp,
+                    run_lane=lambda *a, **k: _lane_run(exit_code=inner),
+                )
+                self.assertEqual(code, inner)
+
     def test_run_lane_timeout_is_75_without_running(self):
         from korapy import heavycli
 

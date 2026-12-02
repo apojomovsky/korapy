@@ -15,12 +15,16 @@ import tempfile
 import unittest
 from unittest import mock
 
-from korapy import admission, drive, drivestate, snapshot
+from korapy import admission, drive, drivestate, registry, snapshot
 from korapy import projects as projects_mod
 from tests.test_drive import policy_source, stored
 from tests.test_drive_claims import FakeLauncher, drive_pass
+from tests.test_drive_stuck import FakeStop
+from tests.test_tracker import FakeTracker, reading
 
 NOW = 20000.0
+WORKER = "drive-host-1-16000-acme--app-7"
+FINISHED = registry.FINISHED
 
 
 def safety_paths(tmp):
@@ -290,11 +294,24 @@ class DayCapTest(unittest.TestCase):
     def test_capped_pass_starts_nothing_when_nothing_remains(self):
         store = stored(self.db, [("app", 7, "open")])
         self.addCleanup(store.close)
-        code, _, _, launcher = self.passing(
-            store, found=[("blue", [("app", 7, "start")])], max_starts=0
+        drive.write_day_count(
+            self.paths["day_path"], drive._day_string(NOW), self.paths["max_starts"]
         )
+        code, _, _, launcher = self.passing(store, found=[("blue", [("app", 7, "start")])])
         self.assertEqual(code, 1)
         self.assertEqual(launcher.calls, [])
+
+    def test_zero_disables_the_cap_and_writes_no_counter(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        code, out, err, launcher = self.passing(
+            store, found=[("blue", [("app", 7, "start")])], max_starts=0
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(len(launcher.calls), 1)
+        self.assertNotIn("cap", out)
+        self.assertNotIn("cap", err)
+        self.assertFalse(os.path.exists(self.paths["day_path"]))
 
     def test_plan_consumes_no_day_starts(self):
         store = stored(self.db, [("app", 7, "open")])
@@ -344,6 +361,248 @@ class DayCapTest(unittest.TestCase):
         )
         self.assertEqual(code, 4)
         self.assertEqual(launcher.calls, [])
+
+
+class CrashTest(unittest.TestCase):
+    """A crash mid-pass keeps the start journal and the day count. Fakes only.
+
+    The store is a temporary board store; the stuck sweep is replaced
+    with a raising double to cut the pass right after the launches, so
+    the test proves the starts and the day count are already durable
+    when the pass dies, and that the pass still closes with `pass_end`.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-drive-crash-")
+        self.addCleanup(self.tmp.cleanup)
+        self.db = os.path.join(self.tmp.name, "board.sqlite")
+        self.lock = os.path.join(self.tmp.name, "drive.lock")
+        self.policies = os.path.join(self.tmp.name, "policies")
+        os.makedirs(self.policies)
+        self.paths = safety_paths(self.tmp.name)
+
+    def passing(self, store, launcher, **fields):
+        crash = fields.pop("crash_after_launch", False)
+        mirror_crash = fields.pop("crash_in_mirror", False)
+        out, err = io.StringIO(), io.StringIO()
+        params = dict(self.paths)
+        params.update(fields)
+
+        def call():
+            return drive_pass(
+                store,
+                self.lock,
+                out,
+                err,
+                plan=False,
+                policy_dir=self.policies,
+                launcher=launcher,
+                **params,
+            )
+
+        if crash:
+            with mock.patch.object(drive, "handle_stuck", side_effect=RuntimeError("boom")):
+                code = call()
+        elif mirror_crash:
+            with mock.patch.object(drive.mirror, "push_repos", side_effect=RuntimeError("boom")):
+                code = call()
+        else:
+            code = call()
+        return code, out.getvalue(), err.getvalue()
+
+    def test_crash_after_launches_keeps_starts_day_count_and_ends_pass(self):
+        store = stored(self.db, [("app", 7, "open"), ("app", 8, "open")])
+        self.addCleanup(store.close)
+        launcher = FakeLauncher()
+        code, _, err = self.passing(
+            store,
+            launcher,
+            found=[("blue", [("app", 7, "start"), ("app", 8, "start")])],
+            now=NOW,
+            agent_states={},
+            crash_after_launch=True,
+        )
+        self.assertEqual(code, 4)
+        self.assertIn("boom", err)
+        entries = journal_lines(self.paths["journal_path"])
+        self.assertEqual(entries[0]["event"], "pass_start")
+        starts = [entry for entry in entries if entry["event"] == "start"]
+        self.assertEqual([entry["ticket"] for entry in starts], ["app#7", "app#8"])
+        end = entries[-1]
+        self.assertEqual(end["event"], "pass_end")
+        self.assertEqual(end["exit"], 4)
+        with open(self.paths["day_path"], encoding="utf-8") as handle:
+            counted = json.load(handle)
+        self.assertEqual(counted["date"], drivestate._day_string(NOW))
+        self.assertEqual(counted["starts"], 2)
+
+    def test_failed_launch_returns_its_day_count_unit(self):
+        store = stored(self.db, [("app", 7, "open"), ("app", 8, "open")])
+        self.addCleanup(store.close)
+        launcher = FakeLauncher()
+        launcher.errors[("app", 7)] = RuntimeError("no unit today")
+        code, _, _ = self.passing(
+            store,
+            launcher,
+            found=[("blue", [("app", 7, "start"), ("app", 8, "start")])],
+            now=NOW,
+        )
+        self.assertEqual(code, 0)
+        with open(self.paths["day_path"], encoding="utf-8") as handle:
+            counted = json.load(handle)
+        self.assertEqual(counted["starts"], 1)
+        entries = journal_lines(self.paths["journal_path"])
+        starts = [entry for entry in entries if entry["event"] == "start"]
+        self.assertEqual([entry["ticket"] for entry in starts], ["app#8"])
+        skips = [entry for entry in entries if entry["event"] == "skip"]
+        self.assertEqual(len(skips), 1)
+        self.assertEqual(skips[0]["ticket"], "app#7")
+        self.assertEqual(skips[0]["code"], "launch")
+
+    def test_crash_after_failed_launch_counts_only_the_success(self):
+        store = stored(self.db, [("app", 7, "open"), ("app", 8, "open")])
+        self.addCleanup(store.close)
+        launcher = FakeLauncher()
+        launcher.errors[("app", 7)] = RuntimeError("no unit today")
+        code, _, _ = self.passing(
+            store,
+            launcher,
+            found=[("blue", [("app", 7, "start"), ("app", 8, "start")])],
+            now=NOW,
+            agent_states={},
+            crash_after_launch=True,
+        )
+        self.assertEqual(code, 4)
+        entries = journal_lines(self.paths["journal_path"])
+        starts = [entry for entry in entries if entry["event"] == "start"]
+        self.assertEqual([entry["ticket"] for entry in starts], ["app#8"])
+        end = entries[-1]
+        self.assertEqual(end["event"], "pass_end")
+        self.assertEqual(end["exit"], 4)
+        with open(self.paths["day_path"], encoding="utf-8") as handle:
+            counted = json.load(handle)
+        self.assertEqual(counted["starts"], 1)
+
+    def test_crash_after_restart_counts_only_the_fresh_start_and_ends_pass(self):
+        store = stored(self.db, [("app", 7, "open"), ("app", 8, "open")])
+        self.addCleanup(store.close)
+        store.claim("app", 7, "drive-old-holder-7", "host-1", now=NOW - 5000.0)
+        launcher, stop = FakeLauncher(), FakeStop()
+        code, _, err = self.passing(
+            store,
+            launcher,
+            found=[("blue", [("app", 7, "start"), ("app", 8, "start")])],
+            now=NOW,
+            agent_states={},
+            stop_unit=stop,
+            stuck_project=lambda repo, number: "blue",
+            fake_tracker=FakeTracker(
+                [
+                    reading(repo="app", number=7, updated_at=19000.0),
+                    reading(repo="app", number=8, updated_at=19000.0),
+                ]
+            ),
+            crash_in_mirror=True,
+        )
+        self.assertEqual(code, 4)
+        self.assertIn("boom", err)
+        self.assertEqual(stop.calls, [("app", 7)])
+        entries = journal_lines(self.paths["journal_path"])
+        kinds = [(entry["event"], entry.get("ticket")) for entry in entries]
+        self.assertEqual(kinds[0], ("pass_start", None))
+        self.assertIn(("start", "app#8"), kinds)
+        self.assertIn(("restart", "app#7"), kinds)
+        end = entries[-1]
+        self.assertEqual(end["event"], "pass_end")
+        self.assertEqual(end["exit"], 4)
+        self.assertEqual(end["started"], 2)
+        with open(self.paths["day_path"], encoding="utf-8") as handle:
+            counted = json.load(handle)
+        self.assertEqual(counted["starts"], 1)
+
+    def test_crash_path_pass_end_counts_orphan_releases_only(self):
+        store = stored(self.db, [("app", 7, "open"), ("app", 8, "open")])
+        self.addCleanup(store.close)
+        store.claim("app", 7, "drive-host-1-1000-acme--app-7", "host-1", now=NOW - 8000.0)
+        store.claim("app", 8, WORKER, "host-1", now=NOW - 100.0)
+        launcher = FakeLauncher()
+        code, _, err = self.passing(
+            store,
+            launcher,
+            found=[("blue", [("app", 7, "start"), ("app", 8, "start")])],
+            now=NOW,
+            agent_states={WORKER: (FINISHED, NOW)},
+            finished_for={("app", 8): (WORKER, "reviewer", "ok")},
+            crash_after_launch=True,
+        )
+        self.assertEqual(code, 4)
+        self.assertIn("boom", err)
+        entries = journal_lines(self.paths["journal_path"])
+        releases = [entry for entry in entries if entry.get("event") == "release"]
+        self.assertEqual(len(releases), 2)
+        self.assertEqual(sorted(entry["cause"] for entry in releases), ["orphan", "reviewed"])
+        end = entries[-1]
+        self.assertEqual(end["event"], "pass_end")
+        self.assertEqual(end["exit"], 4)
+        self.assertEqual(end["released"], 1)
+
+    def test_pass_after_a_crash_reruns_without_relaunching(self):
+        store = stored(self.db, [("app", 7, "open"), ("app", 8, "open")])
+        self.addCleanup(store.close)
+        launcher = FakeLauncher()
+        first, _, _ = self.passing(
+            store,
+            launcher,
+            found=[("blue", [("app", 7, "start"), ("app", 8, "start")])],
+            now=NOW,
+            agent_states={},
+            crash_after_launch=True,
+        )
+        self.assertEqual(first, 4)
+        self.assertEqual(len(launcher.calls), 2)
+        second, _, _ = self.passing(
+            store,
+            launcher,
+            found=[("blue", [("app", 7, "start"), ("app", 8, "start")])],
+            now=NOW,
+            agent_states={},
+        )
+        self.assertEqual(second, 0)
+        self.assertEqual(len(launcher.calls), 2)
+        entries = journal_lines(self.paths["journal_path"])
+        starts = [index for index, entry in enumerate(entries) if entry["event"] == "pass_start"]
+        self.assertEqual(len(starts), 2)
+        tail = entries[starts[1] + 1 :]
+        self.assertEqual([entry["event"] for entry in tail][-1], "pass_end")
+        self.assertEqual([entry for entry in tail if entry["event"] in ("start", "restart")], [])
+        with open(self.paths["day_path"], encoding="utf-8") as handle:
+            counted = json.load(handle)
+        self.assertEqual(counted["starts"], 2)
+
+
+class OrphanReleaseCountTest(unittest.TestCase):
+    def test_mixed_release_causes_count_orphans_only(self):
+        events = [
+            {"event": "release", "cause": "orphan", "ticket": "app#7"},
+            {"event": "release", "cause": "reviewed", "ticket": "app#8"},
+            {"event": "release", "cause": "takeover", "ticket": "app#9"},
+            {"event": "release", "cause": "stuck", "ticket": "app#10"},
+            {"event": "release", "cause": "research", "ticket": "app#11"},
+        ]
+        self.assertEqual(drive._orphan_release_count(events), 1)
+
+    def test_non_release_events_and_untagged_releases_count_nothing(self):
+        events = [
+            {"event": "start", "ticket": "app#7"},
+            {"event": "skip", "ticket": "app#8"},
+            {"event": "restart", "ticket": "app#9"},
+            {"event": "give_up", "ticket": "app#10"},
+            {"event": "release", "ticket": "app#11"},
+        ]
+        self.assertEqual(drive._orphan_release_count(events), 0)
+
+    def test_no_events_counts_zero(self):
+        self.assertEqual(drive._orphan_release_count([]), 0)
 
 
 class RotationTest(unittest.TestCase):
@@ -580,6 +839,47 @@ class DriveStatusTest(unittest.TestCase):
             fcntl.flock(holder.fileno(), fcntl.LOCK_EX)
             self.assertTrue(self.status()["lock_held"])
         self.assertFalse(self.status()["lock_held"])
+
+    def test_status_counts_only_orphan_releases(self):
+        os.makedirs(os.path.dirname(self.paths["journal_path"]), exist_ok=True)
+        with open(self.paths["journal_path"], "w", encoding="utf-8") as handle:
+            handle.write('{"event": "pass_start", "at": 1}\n')
+            handle.write(
+                '{"event": "release", "at": 2, "ticket": "app#7",'
+                ' "agent": "drive-host-1-1-a", "cause": "orphan"}\n'
+            )
+            handle.write(
+                '{"event": "release", "at": 3, "ticket": "app#8",'
+                ' "agent": "drive-host-1-2-b", "cause": "takeover"}\n'
+            )
+            handle.write(
+                '{"event": "release", "at": 4, "ticket": "app#9",'
+                ' "agent": "drive-host-1-3-c", "cause": "reviewed"}\n'
+            )
+            handle.write(
+                '{"event": "release", "at": 5, "ticket": "app#10",'
+                ' "agent": "drive-host-1-4-d", "cause": "stuck"}\n'
+            )
+            handle.write(
+                '{"event": "release", "at": 6, "ticket": "app#11",'
+                ' "agent": "drive-host-1-5-e", "cause": "research"}\n'
+            )
+            handle.write(
+                '{"event": "pass_end", "at": 7, "exit": 0, "started": 0,'
+                ' "skipped_by_reason": {}, "released": 1, "gave_up": 0}\n'
+            )
+        self.assertEqual(self.status()["released"], 1)
+
+    def test_status_ignores_untagged_releases(self):
+        os.makedirs(os.path.dirname(self.paths["journal_path"]), exist_ok=True)
+        with open(self.paths["journal_path"], "w", encoding="utf-8") as handle:
+            handle.write('{"event": "pass_start", "at": 1}\n')
+            handle.write('{"event": "release", "at": 2, "ticket": "app#7"}\n')
+            handle.write(
+                '{"event": "pass_end", "at": 3, "exit": 0, "started": 0,'
+                ' "skipped_by_reason": {}, "released": 0, "gave_up": 0}\n'
+            )
+        self.assertEqual(self.status()["released"], 0)
 
 
 class CheckLockTest(unittest.TestCase):

@@ -360,17 +360,20 @@ def _parse_changed_file(item, number):
 class GithubForge:
     """``korapy.forge.Forge`` over ``gh api`` REST calls."""
 
-    def __init__(self, run, pacer=None, graphql_run=None):
+    def __init__(self, run, pacer=None, graphql_run=None, caller="drive"):
         """``run(args)`` returns stdout and raises when ``gh`` fails.
 
         ``pacer`` meters the one GraphQL read (the review threads);
         None reads the machine-wide bucket. ``graphql_run`` runs that
         read (``gh.run`` by default, so the host shim paces it by its
         arguments); tests inject a fake alongside the pacer.
+        ``caller`` names the call-log tag the review-threads read
+        logs, so ``gh-calls`` attributes the verb that spent it.
         """
         self._run = run
         self._pacer = pacer
         self._graphql_run = gh.run if graphql_run is None else graphql_run
+        self._caller = caller
 
     def current_user(self) -> str:
         try:
@@ -498,17 +501,18 @@ class GithubForge:
 
         One GraphQL read (resolved state is GraphQL-only), taken only
         when a merge is evaluated. The shared GraphQL bucket meters
-        it; rate-limit text maps like any other read.
+        it; a rate limit waits out the reported reset through the
+        reset-wait retry, like every other GraphQL read.
         """
         if not _REPO.fullmatch(repo or ""):
             raise forge.ForgeError(f"unusable forge repo {repo!r}")
         owner, name = repo.split("/", 1)
-        # Outside the reset-wait retry: this one GraphQL read stays paced only (tracked by #739).
         try:
-            data = gh.graphql(
+            data = gh.graphql_with_reset_wait(
                 _THREADS_QUERY,
                 run=self._graphql_run,
                 pacer=self._pacer,
+                caller=self._caller,
                 owner=owner,
                 name=name,
                 number=number,
@@ -663,6 +667,24 @@ class GithubForge:
             if len(payload) < PER_PAGE:
                 return index
             page += 1
+
+    def linked_issues(self, body: str) -> list[int]:
+        """Ticket numbers a PR body links: closes first, then refs. Pure.
+
+        The single reader every gate uses: the close-keyword and
+        `Refs` syntax stays in ``korapy.github.gh``, this method only
+        carries it onto the forge interface.
+        """
+        return gh.body_linked_issue_numbers(body or "")
+
+    def has_review_section(self, body: str) -> bool:
+        """Whether a PR body carries a non-empty review-gate record. Pure.
+
+        The single reader every gate uses: the review-section syntax
+        stays in ``korapy.github.gh``, this method only carries it
+        onto the forge interface.
+        """
+        return gh.has_review_record(body or "")
 
 
 def repo_from_remote_url(url):

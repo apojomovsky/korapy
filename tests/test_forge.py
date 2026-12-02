@@ -12,6 +12,7 @@ from unittest import mock
 
 from korapy import forge, paths
 from korapy.github import forge as ghforge
+from korapy.github import gh
 
 BASE_SHA = "a" * 40
 HEAD_SHA = "b" * 40
@@ -134,6 +135,18 @@ class FakeForge:
         if (repo, number) not in self.pulls:
             raise forge.ForgeError(f"no such PR: {repo}#{number}")
         return self.files.get((repo, number), ())
+
+    def linked_issues(self, body):
+        """Ticket numbers a body links, through the shared syntax.
+
+        The fake reads the same ``gh`` helpers as the adapter, so
+        gate tests prove the gates, never a second parsing.
+        """
+        return gh.body_linked_issue_numbers(body or "")
+
+    def has_review_section(self, body):
+        """Whether a body carries a review record, through the shared syntax."""
+        return gh.has_review_record(body or "")
 
     def merge(self, repo, number, *, head_sha, method):
         """Merge a canned PR, refusing like the adapter does.
@@ -1513,11 +1526,131 @@ class ReviewThreadsTest(unittest.TestCase):
         with self.assertRaises(forge.ForgeError):
             adapter.review_threads("acme/lib", 7)
 
+    def test_rate_limit_retries_after_the_reported_reset(self):
+        from korapy.github import gh
+        from tests.test_board_fields import FakePacer
+
+        data = threads_data(decision="APPROVED")
+        calls = []
+
+        def fake_run(args, **kwargs):
+            calls.append(list(args))
+            if list(args) == ["api", "rate_limit"]:
+                return json.dumps({"resources": {"core": {"reset": 0}, "graphql": {"reset": 1000}}})
+            if len([c for c in calls if c != ["api", "rate_limit"]]) == 1:
+                raise gh.GhError("unavailable", "GraphQL: API rate limit exceeded")
+            return json.dumps({"data": data})
+
+        pacer = FakePacer()
+        adapter = ghforge.GithubForge(fake_run, pacer=pacer, graphql_run=fake_run)
+        threads = adapter.review_threads("acme/lib", 7)
+        # The GraphQL reset already passed, so the retry ran at once.
+        self.assertFalse(threads.change_requested)
+        self.assertEqual(len([c for c in calls if c != ["api", "rate_limit"]]), 2)
+        self.assertIn(["api", "rate_limit"], calls)
+        self.assertEqual(pacer.cooldowns, [])
+
+    def test_unreadable_reset_gives_up_as_forge_error(self):
+        from korapy.github import gh
+        from tests.test_board_fields import FakePacer
+
+        def fake_run(args, **kwargs):
+            if list(args) == ["api", "rate_limit"]:
+                raise RuntimeError("no route for rate_limit")
+            raise gh.GhError("unavailable", "GraphQL: API rate limit exceeded")
+
+        adapter = ghforge.GithubForge(fake_run, pacer=FakePacer(), graphql_run=fake_run)
+        with self.assertRaises(forge.ForgeError) as caught:
+            adapter.review_threads("acme/lib", 7)
+        self.assertIn("giving up after", str(caught.exception))
+
     def test_bad_repo_never_calls_the_runner(self):
         adapter, run = self.adapter(threads_data(decision="APPROVED"))
         with self.assertRaises(forge.ForgeError):
             adapter.review_threads("not-a-repo", 7)
         self.assertEqual(run.calls, [])
+
+    def test_review_threads_tags_the_forge_caller(self):
+        from tests.test_board_fields import FakePacer
+
+        seen = {}
+
+        def fake_graphql(query, **kwargs):
+            seen.update(kwargs)
+            return threads_data(decision="APPROVED")
+
+        run = GraphqlRun(threads_data(decision="APPROVED"))
+        adapter = ghforge.GithubForge(run, pacer=FakePacer(), graphql_run=run, caller="merge")
+        with mock.patch.object(gh, "graphql_with_reset_wait", side_effect=fake_graphql):
+            threads = adapter.review_threads("acme/lib", 7)
+        self.assertFalse(threads.change_requested)
+        self.assertEqual(seen.get("caller"), "merge")
+
+    def test_review_threads_defaults_to_the_drive_caller(self):
+        from tests.test_board_fields import FakePacer
+
+        seen = {}
+
+        def fake_graphql(query, **kwargs):
+            seen.update(kwargs)
+            return threads_data(decision="APPROVED")
+
+        run = GraphqlRun(threads_data(decision="APPROVED"))
+        adapter = ghforge.GithubForge(run, pacer=FakePacer(), graphql_run=run)
+        with mock.patch.object(gh, "graphql_with_reset_wait", side_effect=fake_graphql):
+            adapter.review_threads("acme/lib", 7)
+        self.assertEqual(seen.get("caller"), "drive")
+
+
+class VerbForgeCallerTagTest(unittest.TestCase):
+    """Every verb's production forge tags its review-threads read.
+
+    The merge gate's GraphQL read must land on the verb's own call-log
+    tag (not the drive default), so `gh-calls` attributes each verb's
+    evaluation apart from loop reads.
+    """
+
+    def threads_caller(self, forge_adapter):
+        seen = {}
+
+        def fake_graphql(query, **kwargs):
+            seen.update(kwargs)
+            return threads_data(decision="APPROVED")
+
+        with mock.patch.object(gh, "graphql_with_reset_wait", side_effect=fake_graphql):
+            threads = forge_adapter.review_threads("acme/lib", 7)
+        self.assertFalse(threads.change_requested)
+        return seen.get("caller")
+
+    def test_merge_forge_tags_merge(self):
+        from korapy import mergecli
+
+        self.assertEqual(self.threads_caller(mergecli._production_forge()), "merge")
+
+    def test_gc_forge_tags_gc(self):
+        from korapy import gccli
+
+        self.assertEqual(self.threads_caller(gccli._production_forge()), "gc")
+
+    def test_review_forge_tags_review(self):
+        from korapy import reviewcli
+
+        self.assertEqual(self.threads_caller(reviewcli._production_forge()), "review")
+
+    def test_new_forge_tags_new(self):
+        from korapy import new
+
+        self.assertEqual(self.threads_caller(new._production_forge()), "new")
+
+    def test_github_forge_tags_github(self):
+        from korapy import trackers
+
+        self.assertEqual(self.threads_caller(trackers.production_forge()), "github")
+
+    def test_drive_forge_tags_drive_merge(self):
+        from korapy import drivehub
+
+        self.assertEqual(self.threads_caller(drivehub.in_pass_forge()), "drive-merge")
 
 
 class FakeForgeReadsTest(unittest.TestCase):

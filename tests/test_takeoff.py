@@ -5,6 +5,7 @@ and the remote read (`ls_remote`) and the check commands (`run_cmd`)
 are injected fakes. No `gh`, no network, no real state dirs.
 """
 
+import inspect
 import io
 import json
 import os
@@ -16,8 +17,9 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
-from korapy import heavy, leakcli, reviewrecord, settings, takeoff
+from korapy import heavy, leakcli, mergeup, reviewrecord, settings, takeoff
 from korapy.gitenv import clean_env
+from tests.test_forge import FakeForge
 from tests.test_reviewrecord import prove_reviewer
 
 REPO = "myrepo"
@@ -204,6 +206,7 @@ class TakeoffCase(unittest.TestCase):
             "ls_remote": self.ls_remote,
             "run_cmd": self.run_cmd,
             "heavy_run": self.heavy_run,
+            "forge": FakeForge(),
         }
         params.update(kwargs)
         return takeoff.run_takeoff(self.work, **params)
@@ -280,6 +283,7 @@ class TakeoffCase(unittest.TestCase):
             ls_remote=self.ls_remote,
             run_cmd=self.run_cmd,
             heavy_run=self.heavy_run,
+            forge=FakeForge(),
         )
         self.assertEqual(result.exit_code, 1)
         self.assertEqual(self.status(result, "worktree"), "fail")
@@ -627,6 +631,34 @@ class TakeoffCase(unittest.TestCase):
         result = self.gate()
         found = [c for c in result.checks if c.name == "review"][0]
         self.assertEqual(found.status, "ok")
+
+    def test_review_check_resolves_head_through_resolve_commit(self):
+        seen = []
+        real = mergeup.resolve_commit
+
+        def spying(commit, cwd):
+            seen.append((commit, cwd))
+            return real(commit, cwd)
+
+        with mock.patch.object(mergeup, "resolve_commit", side_effect=spying):
+            result = self.gate()
+        self.assertEqual(self.status(result, "review"), "ok")
+        self.assertEqual(seen, [("HEAD", self.work)])
+
+    def test_unresolvable_head_fails_the_review_check(self):
+        real = mergeup.resolve_commit
+
+        def failing(commit, cwd):
+            if commit == "HEAD":
+                return None
+            return real(commit, cwd)
+
+        with mock.patch.object(mergeup, "resolve_commit", side_effect=failing):
+            result = self.gate()
+        found = [c for c in result.checks if c.name == "review"][0]
+        self.assertEqual(found.status, "fail")
+        self.assertIn("HEAD", found.detail)
+        self.assertEqual(result.exit_code, 1)
 
     def test_body_with_a_literal_newline_fails(self):
         self.write_body(f"Closes #{NUMBER} with a literal \\n escape\n\n## Review\nok\n")
@@ -1276,12 +1308,20 @@ class TakeoffCase(unittest.TestCase):
                 ls_remote=self.ls_remote,
                 run_cmd=self.run_cmd,
                 heavy_run=self.heavy_run,
+                forge=FakeForge(),
             )
 
     def test_seams_have_no_default(self):
         run = getattr(takeoff, "run_takeoff")
         with self.assertRaises(TypeError):
             run(self.work)
+
+    def test_body_reads_the_link_and_record_through_the_forge(self):
+        source = inspect.getsource(takeoff)
+        self.assertIn("forge.linked_issues", source)
+        self.assertIn("forge.has_review_section", source)
+        self.assertNotIn("gh.body_linked_issue_numbers", source)
+        self.assertNotIn("gh.has_review_record", source)
 
     def test_settings_are_registered(self):
         self.assertEqual(settings.REGISTRY["checks.takeoff"].default, [])
@@ -1840,6 +1880,53 @@ class NoEmDashInCodeCase(unittest.TestCase):
 class TakeoffDocstringCase(unittest.TestCase):
     def test_exit_zero_line_names_planned_rows(self):
         self.assertIn("0 every check ok, skipped or planned", takeoff.__doc__ or "")
+
+
+class TakeoffCliCallerTagTest(unittest.TestCase):
+    """The takeoff forge tags its calls `takeoff`.
+
+    The ritual's reads ride the shared production forge with the
+    takeoff caller tag instead of the `korapy github` verbs' `github`,
+    so `gh-calls` attributes the ritual apart from both loop and verb
+    traffic.
+    """
+
+    def test_cmd_takeoff_builds_the_forge_with_the_takeoff_caller(self):
+        from types import SimpleNamespace
+
+        from korapy import takeoffcli, trackers
+
+        seen = {}
+        captured = {}
+
+        def fake_forge(*args, **kwargs):
+            seen.update(kwargs)
+            return FakeForge()
+
+        def fake_run_takeoff(*args, **kwargs):
+            captured.update(kwargs)
+            return SimpleNamespace(exit_code=0, checks=[])
+
+        args = SimpleNamespace(
+            path="work",
+            body="body.md",
+            test=False,
+            ops="ops",
+            skip=[],
+            plan=False,
+            json=False,
+        )
+        with mock.patch.object(trackers, "production_forge", side_effect=fake_forge):
+            with mock.patch.object(takeoff, "run_takeoff", side_effect=fake_run_takeoff):
+                code = takeoffcli.cmd_takeoff(
+                    args,
+                    ls_remote=lambda *a: None,
+                    run_cmd=lambda *a: None,
+                    heavy_run=lambda *a: None,
+                )
+        self.assertEqual(code, 0)
+        self.assertEqual(seen.get("caller"), "takeoff")
+        self.assertIsInstance(captured.get("forge"), FakeForge)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,813 @@
+"""T11 (#853): the Limits view with so-what sentences (host mode).
+
+Builder tests: `korapy.limits.build_section` over canned sections pins
+every so-what sentence and verdict chip the view draws; the browser
+formats and places text but holds no decision. Contract tests: every
+snapshot field the view reads, served at the production seam over the
+fixture, asserted present with the right types and nullability. Source
+tests: the shipped `next/app.js` renders the six cards with SVG meters
+and never decides. Offline: a real HTTP server on a loopback ephemeral
+port, canned views, the packaged files. No `gh`, no network beyond
+loopback, no real state dirs.
+"""
+
+import copy
+import http.client
+import json
+import re
+import sys
+import unittest
+from importlib import resources
+from pathlib import Path
+
+from korapy import limits, quota, resources as R, snapshot
+from korapy.github import budget as github_budget
+from tests.test_serve import DRIVE, ServeCase
+from tests.test_snapshot import (
+    HOST,
+    T0,
+    config,
+    doc_limits,
+    doc_pressure,
+    entry,
+    quota_view,
+    usage,
+    view,
+)
+
+FIXTURE = Path(__file__).resolve().parent.parent / "docs" / "assets" / "dashboard-fixture.json"
+
+TICK = "The tick marks the 90% line where a provider reads low."
+RESERVED = "The tick is the share the loop reserved for its agents."
+UNKNOWN = (
+    "No provider allowance is usable; the gate treats it as unknown."
+    " Run `korapy quota refresh`. " + TICK
+)
+
+
+def github_section(
+    rest=(1240, 5000, T0 + 3600),
+    graphql=(4990, 5000, T0 + 3600),
+    read_at=T0,
+    limited=False,
+):
+    """A `github` section with two recorded buckets, pacing calm by default."""
+
+    def bucket(values):
+        if values is None:
+            return None
+        remaining, limit, resets_at = values
+        return {"remaining": remaining, "limit": limit, "resets_at": resets_at}
+
+    return {
+        "buckets": {"rest": bucket(rest), "graphql": bucket(graphql)},
+        "read_at": read_at,
+        "pacing": {"cooldown_remaining_s": 60.0 if limited else 0.0, "limited": limited},
+    }
+
+
+def drive_with(waits=(), starts_remaining=46, starts_today=4, max_starts=50) -> dict:
+    """A `drive` section with the pass facts the slots card reads."""
+    doc: dict = copy.deepcopy(DRIVE)
+    doc["starts_today"] = starts_today
+    doc["starts_remaining"] = starts_remaining
+    doc["max_starts_per_day"] = max_starts
+    doc["waits"] = list(waits)
+    return doc
+
+
+def wait(ticket, reason):
+    return {"ticket": ticket, "code": "cap", "reason": reason}
+
+
+def pressure_with(saturated=False):
+    """Host pressure with the facts the slots card divides by."""
+    return R.Pressure(
+        load_per_cpu=0.4,
+        mem_available_pct=55.0,
+        saturated=saturated,
+        cpu_some_avg10=None,
+        memory_some_avg10=None,
+        ncpu=4,
+        load_1min=1.6,
+        mem_total_mb=7812.5,
+        mem_available_mb=4296.9,
+    )
+
+
+def resources_with(saturated=False, charged=None, host=None, pressure=None):
+    """A `resources` section with the pressure facts the slots card reads."""
+    made = snapshot.resources_section(
+        view((entry("a1"), "live")),
+        HOST,
+        doc_limits(),
+        pressure_with(saturated) if pressure is None else pressure,
+        [],
+        lambda *args: None,
+        live_by_owner={"proj-a": ["a1"]},
+        project_names={"proj-a"},
+    )
+    if pressure is None:
+        made["pressure"]["saturated"] = saturated
+    if charged is not None:
+        made["charged"] = charged
+    if host is not None:
+        made["host_budget"] = host
+    return made
+
+
+def holds_with(tickets=(), paused=False, frozen=False, reason=None, locks=()):
+    """A `holds` section with the loop, held tickets and area locks."""
+    return {
+        "loop": {"paused": paused, "frozen": frozen, "reason": reason, "since": None},
+        "tickets": [
+            {"ref": ref, "project": None, "by": None, "since": None, "reason": why}
+            for ref, why in tickets
+        ],
+        "area_locks": [{"area": area, "holder": holder} for area, holder in locks],
+    }
+
+
+def stale_quota():
+    """Providers covering the old-data shapes the provider card reads."""
+    found = quota_view()
+    found["providers"]["provider-b"] = {
+        "state": "low",
+        "windows": {"daily": {"used_pct": 88.0, "resets_at": T0 + 3600}},
+        "read_at": T0 - 22 * 86400,
+        "stale": True,
+        "stale_reason": "too old",
+        "mark": None,
+        "reader": "fake:provider-b",
+        "error": None,
+    }
+    return found
+
+
+def _healthy_params():
+    return {
+        "quota": quota_view(),
+        "capacity": {
+            "total_cap": 6,
+            "repo_cap": 3,
+            "live": 3,
+            "by_project": {"proj-a": 2, "proj-b": 1},
+            "pending": [],
+        },
+        "resources": resources_with(),
+        "drive": drive_with(),
+        "disk": {
+            "paths": [
+                {"path": "/state", "total": 100, "used": 45, "free": 55},
+                {"path": "/cache", "total": 100, "used": 9, "free": 91},
+            ]
+        },
+        "github": github_section(),
+        "holds": holds_with(),
+    }
+
+
+def section(**overrides):
+    """A `limits` build over healthy sections, with overrides per card."""
+    params = _healthy_params()
+    params.update(overrides)
+    return limits.build_section(**params)
+
+
+def texts(doc):
+    """Every user-facing string in a built `limits` section."""
+    found = []
+    for chip in doc["verdict"]:
+        found.append(chip["text"])
+    for card in ("provider", "github", "slots", "disk"):
+        text = doc[card]["so_what"]
+        if text is not None:
+            found.append(text)
+    return found
+
+
+class ProviderSentence(unittest.TestCase):
+    def test_fresh_pool_names_its_providers(self):
+        doc = section()
+        self.assertEqual(doc["provider"]["so_what"], "New starts use provider-a. " + TICK)
+        self.assertEqual(doc["provider"]["low_pct"], 90)
+
+    def test_several_providers_join_with_and(self):
+        found = stale_quota()
+        found["providers"]["provider-c"] = {
+            "state": "ok",
+            "windows": {"weekly": {"used_pct": 5.0, "resets_at": T0 + 3600}},
+            "read_at": T0,
+            "stale": False,
+            "stale_reason": None,
+            "mark": None,
+            "reader": "fake:provider-c",
+            "error": None,
+        }
+        doc = section(quota=found)
+        self.assertEqual(
+            doc["provider"]["so_what"],
+            "New starts use provider-a and provider-c. " + TICK,
+        )
+
+    def test_exhausted_allowance_says_so_without_a_wait_claim(self):
+        found = quota_view()
+        found["providers"]["provider-a"] = {
+            "state": "exhausted",
+            "windows": {"weekly": {"used_pct": 100.0, "resets_at": T0 + 3600}},
+            "read_at": T0,
+            "stale": False,
+            "stale_reason": None,
+            "mark": None,
+            "reader": "",
+            "error": None,
+        }
+        doc = section(quota=found)
+        self.assertEqual(
+            doc["provider"]["so_what"],
+            "Every fresh allowance is exhausted. " + TICK,
+        )
+
+    def test_no_fresh_reading_reads_unknown(self):
+        found = stale_quota()
+        found["providers"]["provider-a"]["stale"] = True
+        doc = section(quota=found)
+        self.assertEqual(doc["provider"]["so_what"], UNKNOWN)
+
+    def test_unknown_names_the_gate_and_the_refresh(self):
+        found = stale_quota()
+        found["providers"]["provider-a"]["stale"] = True
+        sentence = section(quota=found)["provider"]["so_what"]
+        self.assertIn("the gate treats it as unknown", sentence)
+        self.assertIn("korapy quota refresh", sentence)
+
+    def test_broken_quota_section_reads_no_sentence(self):
+        for quota_in in ({"error": "reader failed"}, None, {"providers": None}, []):
+            doc = section(quota=quota_in)
+            self.assertIsNone(doc["provider"]["so_what"], quota_in)
+
+    def test_unreadable_windows_never_break_the_provider(self):
+        found = quota_view()
+        found["providers"]["provider-a"]["windows"] = {"weekly": None, "daily": "x"}
+        doc = section(quota=found)
+        self.assertEqual(doc["provider"]["so_what"], UNKNOWN)
+
+    def test_effective_low_pct_travels_with_the_section(self):
+        doc = limits.build_section(
+            **{**_healthy_params(), "low_pct": 85},
+        )
+        self.assertEqual(doc["provider"]["low_pct"], 85)
+        self.assertIn("85%", doc["provider"]["so_what"])
+
+    def test_garbage_low_pct_falls_back_to_the_default(self):
+        for low in (None, "90", True, float("nan")):
+            doc = limits.build_section(**{**_healthy_params(), "low_pct": low})
+            self.assertEqual(doc["provider"]["low_pct"], quota.DEFAULT_LOW_PCT, low)
+
+
+class GithubSentence(unittest.TestCase):
+    def test_calm_budget_reads_normal(self):
+        self.assertEqual(section()["github"]["so_what"], "Pacing is normal.")
+
+    def test_no_reading_names_the_first_call(self):
+        doc = section(github=github_budget.section(None, 0.0))
+        self.assertEqual(
+            doc["github"]["so_what"],
+            "No reading yet; the first GitHub call records the budget.",
+        )
+
+    def test_cooldown_reads_slowing(self):
+        doc = section(github=github_section(limited=True))
+        self.assertEqual(doc["github"]["so_what"], "The pacer is slowing calls until the reset.")
+
+    def test_empty_bucket_names_itself(self):
+        doc = section(github=github_section(rest=(0, 5000, T0 + 3600)))
+        self.assertEqual(
+            doc["github"]["so_what"], "The REST budget is out; calls wait for the reset."
+        )
+
+    def test_broken_github_section_reads_no_sentence(self):
+        for github_in in ({"error": "unreadable"}, None, {"buckets": None}, []):
+            doc = section(github=github_in)
+            self.assertIsNone(doc["github"]["so_what"], github_in)
+
+
+class SlotsSentence(unittest.TestCase):
+    def test_room_names_the_tighter_cap(self):
+        self.assertEqual(section()["slots"]["so_what"], "Room for 3 more agents. " + RESERVED)
+
+    def test_single_agent_reads_singular(self):
+        doc = section(
+            capacity={
+                "total_cap": 1,
+                "repo_cap": 1,
+                "live": 0,
+                "by_project": {},
+                "pending": [],
+            },
+            drive=drive_with(starts_remaining=46),
+        )
+        self.assertEqual(doc["slots"]["so_what"], "Room for 1 more agent. " + RESERVED)
+
+    def test_day_cap_binds_before_slots(self):
+        doc = section(drive=drive_with(starts_remaining=1))
+        self.assertEqual(doc["slots"]["so_what"], "Room for 1 more agent. " + RESERVED)
+
+    def test_saturated_host_refuses_everything(self):
+        doc = section(resources=resources_with(saturated=True))
+        self.assertEqual(
+            doc["slots"]["so_what"],
+            "The host is saturated; new starts wait for the load to drop.",
+        )
+
+    def test_spent_day_cap_says_so(self):
+        doc = section(drive=drive_with(starts_remaining=0, starts_today=50))
+        self.assertEqual(doc["slots"]["so_what"], "No starts left today; the day cap is reached.")
+
+    def test_full_slots_say_so(self):
+        doc = section(
+            capacity={
+                "total_cap": 3,
+                "repo_cap": 3,
+                "live": 3,
+                "by_project": {"proj-a": 3},
+                "pending": [],
+            }
+        )
+        self.assertEqual(
+            doc["slots"]["so_what"],
+            "Every agent slot is full; new starts wait for a finish.",
+        )
+
+    def test_missing_charges_drop_the_tick_sentence(self):
+        made = resources_with()
+        made["charged"] = None
+        made["host_budget"] = None
+        doc = section(resources=made)
+        self.assertEqual(doc["slots"]["so_what"], "Room for 3 more agents.")
+
+    def test_negative_charges_drop_the_tick_sentence(self):
+        for charged in ({"cpu_m": -5}, {"memory_mb": -5}):
+            made = resources_with()
+            made["charged"] = charged
+            made["host_budget"] = None
+            doc = section(resources=made)
+            self.assertEqual(doc["slots"]["so_what"], "Room for 3 more agents.", charged)
+
+    def test_fractional_room_reads_no_room(self):
+        doc = section(
+            capacity={
+                "total_cap": 6,
+                "repo_cap": 3,
+                "live": 5.5,
+                "by_project": {},
+                "pending": [],
+            }
+        )
+        self.assertEqual(
+            doc["slots"]["so_what"],
+            "Every agent slot is full; new starts wait for a finish.",
+        )
+        doc = section(drive=drive_with(starts_remaining=0.5))
+        self.assertEqual(
+            doc["slots"]["so_what"],
+            "No starts left today; the day cap is reached.",
+        )
+
+    def test_broken_inputs_read_no_sentence(self):
+        for params in (
+            {"capacity": {"error": "unreadable"}},
+            {"capacity": None},
+            {"drive": {"error": "unreadable"}},
+            {"drive": None},
+            {"resources": {"error": "unreadable"}},
+            {"resources": None},
+        ):
+            doc = section(**params)
+            self.assertIsNone(doc["slots"]["so_what"], params)
+
+
+class DiskSentence(unittest.TestCase):
+    def test_tightest_disk_is_named(self):
+        self.assertEqual(section()["disk"]["so_what"], "The /state disk is 45% full.")
+
+    def test_full_disk_is_named(self):
+        doc = section(disk={"paths": [{"path": "/cache", "total": 100, "used": 100, "free": 0}]})
+        self.assertEqual(doc["disk"]["so_what"], "The /cache disk is full.")
+
+    def test_fullest_disk_is_named(self):
+        doc = section(
+            disk={
+                "paths": [
+                    {"path": "/state", "total": 100, "used": 10, "free": 0},
+                    {"path": "/cache", "total": 100, "used": 100, "free": 0},
+                ]
+            }
+        )
+        self.assertEqual(doc["disk"]["so_what"], "The /cache disk is full.")
+
+    def test_broken_disk_reads_no_sentence(self):
+        for disk_in in (
+            {"error": "unreadable"},
+            None,
+            {"paths": None},
+            {"paths": []},
+            {"paths": [{"path": "/state", "error": "unreadable"}]},
+            {"paths": [{"path": "/state", "total": 0, "used": 0, "free": 0}]},
+            [],
+        ):
+            doc = section(disk=disk_in)
+            self.assertIsNone(doc["disk"]["so_what"], disk_in)
+
+
+class VerdictChips(unittest.TestCase):
+    def test_healthy_host_waits_on_nothing(self):
+        self.assertEqual(section()["verdict"], [{"tone": "ok", "text": "Nothing waits on a limit"}])
+
+    def test_waiting_tickets_name_their_count(self):
+        doc = section(
+            drive=drive_with(
+                waits=(
+                    wait("repo-a#41", "repo-a#41: day cap reached (4 of 50 today), not started"),
+                )
+            )
+        )
+        self.assertIn({"tone": "warn", "text": "1 ticket waits on a limit"}, doc["verdict"])
+        doc = section(
+            drive=drive_with(
+                waits=(
+                    wait("repo-a#41", "repo-a#41: day cap reached, not started"),
+                    wait("repo-a#43", "repo-a#43: day cap reached, not started"),
+                )
+            )
+        )
+        self.assertIn({"tone": "warn", "text": "2 tickets wait on a limit"}, doc["verdict"])
+
+    def test_stale_readings_name_their_count(self):
+        doc = section(quota=stale_quota())
+        self.assertIn({"tone": "warn", "text": "1 reading too old to trust"}, doc["verdict"])
+
+    def test_held_tickets_and_loop_name_themselves(self):
+        doc = section(
+            holds=holds_with(
+                tickets=(("repo-a#50", "wait for the hub design"),),
+                locks=(("web/", "repo-a#42"),),
+            )
+        )
+        self.assertIn({"tone": "held", "text": "1 ticket held"}, doc["verdict"])
+        doc = section(holds=holds_with(paused=True, reason="deploy freeze"))
+        self.assertIn({"tone": "held", "text": "Loop paused"}, doc["verdict"])
+        doc = section(holds=holds_with(frozen=True))
+        self.assertIn({"tone": "held", "text": "Loop frozen"}, doc["verdict"])
+
+    def test_broken_inputs_read_no_chips(self):
+        doc = section(
+            drive={"error": "unreadable"},
+            quota={"error": "unreadable"},
+            holds={"loop": "unknown", "tickets": "unknown", "area_locks": "unknown"},
+        )
+        self.assertEqual(doc["verdict"], [])
+
+    def test_chip_tones_stay_in_the_card_vocabulary(self):
+        doc = section(
+            quota=stale_quota(),
+            drive=drive_with(waits=(wait("repo-a#41", "day cap reached"),)),
+            holds=holds_with(tickets=(("repo-a#50", None),)),
+        )
+        self.assertTrue(doc["verdict"])
+        for chip in doc["verdict"]:
+            self.assertIn(chip["tone"], limits.TONES, chip)
+            self.assertIsInstance(chip["text"], str)
+
+    def test_no_sentence_or_chip_calls_a_reading_stale(self):
+        doc = section(
+            quota=stale_quota(),
+            drive=drive_with(waits=(wait("repo-a#41", "day cap reached"),)),
+            holds=holds_with(tickets=(("repo-a#50", None),)),
+        )
+        for text in texts(doc):
+            self.assertIsNone(re.search(r"stale", text, re.IGNORECASE), text)
+
+    def test_garbage_inputs_never_raise(self):
+        doc = limits.build_section(
+            quota=[],
+            capacity=[],
+            resources=[],
+            drive=[],
+            disk=[],
+            github=[],
+            holds=[],
+            low_pct=[],
+        )
+        self.assertEqual(doc["verdict"], [])
+        for card in ("provider", "github", "slots", "disk"):
+            self.assertIsNone(doc[card]["so_what"])
+
+
+def build_doc(**overrides):
+    """A snapshot document through `snapshot.build`, like the server builds it."""
+    rows = view((entry("a1"), "live"))
+    resources = snapshot.resources_section(
+        rows,
+        HOST,
+        doc_limits(),
+        doc_pressure(),
+        [],
+        lambda *args: None,
+        live_by_owner={"proj-a": ["a1"]},
+        project_names={"proj-a"},
+    )
+    params = {
+        "now": T0,
+        "host": HOST,
+        "registry_view": rows,
+        "quota_view": quota_view(),
+        "settings": config(),
+        "usage_fn": usage,
+        "drive_view": copy.deepcopy(DRIVE),
+        "resources_view": resources,
+        "tickets_view": [],
+        "quota_low_pct": quota.DEFAULT_LOW_PCT,
+    }
+    params.update(overrides)
+    return snapshot.build(**params)
+
+
+class LimitsContract(ServeCase):
+    def snapshot_body(self, doc):
+        server, _ = self.start_server(lambda: copy.deepcopy(doc))
+        port = server.server_address[1]
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        try:
+            conn.request("GET", "/v1/snapshot")
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, 200)
+            return json.loads(resp.read())
+        finally:
+            conn.close()
+
+    def test_schema_version_matches_the_snapshot_module(self):
+        self.assertEqual(self.snapshot_body(build_doc())["schema_version"], snapshot.SCHEMA_VERSION)
+
+    def test_limits_section_shape(self):
+        doc = self.snapshot_body(build_doc())["limits"]
+        self.assertEqual(set(doc), {"verdict", "provider", "github", "slots", "disk"})
+        self.assertIsInstance(doc["verdict"], list)
+        for chip in doc["verdict"]:
+            self.assertEqual(set(chip), {"tone", "text"})
+            self.assertIn(chip["tone"], {"ok", "warn", "held"})
+            self.assertIsInstance(chip["text"], str)
+        self.assertEqual(set(doc["provider"]), {"so_what", "low_pct"})
+        self.assertTrue(
+            doc["provider"]["so_what"] is None or isinstance(doc["provider"]["so_what"], str)
+        )
+        self.assertIsInstance(doc["provider"]["low_pct"], (int, float))
+        for card in ("github", "slots", "disk"):
+            self.assertEqual(set(doc[card]), {"so_what"}, card)
+            self.assertTrue(
+                doc[card]["so_what"] is None or isinstance(doc[card]["so_what"], str), card
+            )
+
+    def test_quota_windows_may_be_null_at_every_level(self):
+        found = quota_view()
+        found["providers"]["provider-b"] = {
+            "state": "unknown",
+            "windows": None,
+            "read_at": None,
+            "stale": True,
+            "stale_reason": "never ran",
+            "mark": None,
+            "reader": "",
+            "error": None,
+        }
+        served = self.snapshot_body(build_doc(quota_view=found))
+        providers = served["quota"]["providers"]
+        self.assertEqual(set(providers), {"provider-a", "provider-b"})
+        for name, info in providers.items():
+            self.assertIsInstance(info["state"], str, name)
+            self.assertIsInstance(info["stale"], bool, name)
+            self.assertTrue(
+                info["read_at"] is None or isinstance(info["read_at"], (int, float)),
+                name,
+            )
+            self.assertTrue(info["error"] is None or isinstance(info["error"], str), name)
+            windows = info["windows"]
+            self.assertTrue(windows is None or isinstance(windows, dict), name)
+            for window_id, window in (windows or {}).items():
+                self.assertTrue(window is None or isinstance(window, dict), (name, window_id))
+                if window is not None:
+                    used = window["used_pct"]
+                    self.assertTrue(
+                        used is None or isinstance(used, (int, float)), (name, window_id)
+                    )
+                    resets = window["resets_at"]
+                    self.assertTrue(
+                        resets is None or isinstance(resets, (int, float)),
+                        (name, window_id),
+                    )
+
+    def test_slots_inputs_shape(self):
+        served = self.snapshot_body(build_doc())
+        capacity = served["capacity"]
+        self.assertIsInstance(capacity["total_cap"], int)
+        self.assertIsInstance(capacity["live"], int)
+        self.assertIsInstance(capacity["by_project"], dict)
+        drive = served["drive"]
+        self.assertIsInstance(drive["starts_today"], int)
+        self.assertIsInstance(drive["max_starts_per_day"], int)
+        self.assertIsInstance(drive["starts_remaining"], int)
+        self.assertTrue(
+            drive["last_pass_at"] is None or isinstance(drive["last_pass_at"], (int, float))
+        )
+        self.assertTrue(drive["last_exit"] is None or isinstance(drive["last_exit"], int))
+        self.assertIsInstance(drive.get("waits", []), list)
+        for row in drive.get("waits", []):
+            self.assertIsInstance(row["ticket"], str)
+            self.assertIsInstance(row["reason"], str)
+        pressure = served["resources"]["pressure"]
+        self.assertIsInstance(pressure["saturated"], bool)
+        for field in ("load_per_cpu", "mem_available_pct", "ncpu"):
+            self.assertTrue(
+                pressure[field] is None or isinstance(pressure[field], (int, float)),
+                field,
+            )
+
+    def test_github_inputs_shape(self):
+        served = self.snapshot_body(build_doc())["github"]
+        self.assertTrue(served["read_at"] is None or isinstance(served["read_at"], (int, float)))
+        for name in ("rest", "graphql"):
+            bucket = served["buckets"][name]
+            self.assertTrue(bucket is None or isinstance(bucket, dict), name)
+            if bucket is not None:
+                for field in ("remaining", "limit", "resets_at"):
+                    self.assertTrue(
+                        bucket[field] is None or isinstance(bucket[field], (int, float)),
+                        (name, field),
+                    )
+        pacing = served["pacing"]
+        self.assertIsInstance(pacing["limited"], bool)
+        self.assertIsInstance(pacing["cooldown_remaining_s"], (int, float))
+
+    def test_holds_inputs_shape(self):
+        served = self.snapshot_body(build_doc())["holds"]
+        loop = served["loop"]
+        for field in ("paused", "frozen"):
+            self.assertTrue(
+                loop[field] is None or isinstance(loop[field], bool) or loop[field] == "unknown",
+                (field, loop[field]),
+            )
+        self.assertTrue(loop["reason"] is None or isinstance(loop["reason"], str), loop)
+        for key in ("tickets", "area_locks"):
+            rows = served[key]
+            self.assertTrue(rows == "unknown" or isinstance(rows, list), key)
+            for row in rows if isinstance(rows, list) else ():
+                self.assertIsInstance(row, dict)
+        for row in served["tickets"] if isinstance(served["tickets"], list) else ():
+            self.assertIsInstance(row["ref"], str)
+
+    def test_failed_sections_read_as_error_bodies(self):
+        served = self.snapshot_body(build_doc(drive_view=ValueError("drive unreadable")))
+        self.assertTrue(snapshot.is_error_section(served["drive"]))
+        self.assertEqual(served["limits"]["slots"]["so_what"], None)
+        self.assertEqual(
+            [chip for chip in served["limits"]["verdict"] if "wait" in chip["text"]], []
+        )
+
+
+class LimitsFallback(unittest.TestCase):
+    """The panel never breaks the document, not even when `limits` is gone."""
+
+    def test_unimportable_limits_reads_an_empty_section(self):
+        import korapy
+        from unittest import mock
+
+        saved_attr = getattr(korapy, "limits")
+        delattr(korapy, "limits")
+        try:
+            with mock.patch.dict(sys.modules, {"korapy.limits": None}):
+                doc = build_doc()["limits"]
+        finally:
+            setattr(korapy, "limits", saved_attr)
+        self.assertEqual(doc["verdict"], [])
+        self.assertEqual(doc["provider"], {"so_what": None, "low_pct": quota.DEFAULT_LOW_PCT})
+        for card in ("github", "slots", "disk"):
+            self.assertEqual(doc[card], {"so_what": None}, card)
+
+
+class FixtureLimits(unittest.TestCase):
+    """`dashboard-fixture.json` carries the section, and it cannot rot."""
+
+    def fixture_doc(self):
+        with open(FIXTURE, encoding="utf-8") as handle:
+            return json.load(handle)
+
+    def test_fixture_carries_a_limits_section(self):
+        doc = self.fixture_doc()["limits"]
+        self.assertEqual(set(doc), {"verdict", "provider", "github", "slots", "disk"})
+
+    def test_fixture_limits_matches_a_rebuild(self):
+        """The fixture section is what the builder says over its siblings."""
+        doc = self.fixture_doc()
+        rebuilt = limits.build_section(
+            quota=doc["quota"],
+            capacity=doc["capacity"],
+            resources=doc["resources"],
+            drive=doc["drive"],
+            disk=doc["disk"],
+            github=doc["github"],
+            holds=doc["holds"],
+            low_pct=quota.DEFAULT_LOW_PCT,
+        )
+        self.assertEqual(doc["limits"], rebuilt)
+
+    def test_fixture_renders_the_day_cap_wait(self):
+        chips = self.fixture_doc()["limits"]["verdict"]
+        self.assertIn({"tone": "warn", "text": "2 tickets wait on a limit"}, chips)
+        self.assertIn({"tone": "warn", "text": "1 reading too old to trust"}, chips)
+        self.assertIn({"tone": "held", "text": "1 ticket held"}, chips)
+
+    def test_fixture_stale_provider_is_old_data_not_a_bar(self):
+        providers = self.fixture_doc()["quota"]["providers"]
+        self.assertTrue(providers["provider-b"]["stale"])
+        sentence = self.fixture_doc()["limits"]["provider"]["so_what"]
+        self.assertIn("provider-a", sentence)
+        self.assertNotIn("provider-b", sentence)
+
+
+def next_text(name):
+    return resources.files("korapy").joinpath(f"web/next/{name}").read_text(encoding="utf-8")
+
+
+class LimitsViewSource(unittest.TestCase):
+    """The shipped view draws the six cards and decides nothing."""
+
+    def test_six_cards_with_numbers_meters_and_sentences(self):
+        app = next_text("app.js")
+        for title in (
+            "Agent provider allowance",
+            "GitHub request budget",
+            "Slots and host",
+            "Disk",
+            "Held and paused",
+            "Waiting on a limit",
+        ):
+            self.assertIn(title, app, title)
+        for marker in ("limit-grid", "limit-card", "verdict__chips", "sowhat", "big-num"):
+            self.assertIn(marker, app, marker)
+
+    def test_limits_placeholder_is_gone(self):
+        app = next_text("app.js")
+        self.assertNotIn("The limits view lands in a later ticket.", app)
+
+    def test_meters_are_svg_attributes_never_style_writes(self):
+        app = next_text("app.js")
+        self.assertIn("createElementNS", app)
+        self.assertIn("meter__fill", app)
+        self.assertIn("meter__tick", app)
+        self.assertIn("setAttribute(key, value)", app)
+
+    def test_view_reads_numbers_through_the_shared_formatters(self):
+        app = next_text("app.js")
+        imports = re.findall(r'import\s*\{([^}]*)\}\s*from\s*"\.\./fmt\.js"', app)
+        self.assertTrue(imports, "app.js imports from ../fmt.js")
+        names = " ".join(imports)
+        for helper in ("formatBytes", "formatAge", "formatCountdown", "formatClock"):
+            self.assertIn(helper, names, helper)
+
+    def test_poll_rerender_never_steals_focus(self):
+        app = next_text("app.js")
+        self.assertIn("activeElement", app)
+
+    def test_old_data_words_not_the_retired_ones(self):
+        app = next_text("app.js")
+        self.assertIn("too old", app)
+        self.assertIn("korapy quota refresh", app)
+        self.assertIn("busy", app)
+        self.assertIn("used", app)
+
+    def test_statuses_come_from_data_not_colour_alone(self):
+        app = next_text("app.js")
+        self.assertIn("data-status", app)
+        self.assertIn("too old", app)
+
+    def test_held_card_notes_an_unreadable_drive(self):
+        from tests.test_web_next import function_body
+
+        body = function_body(next_text("app.js"), "renderHeldCard")
+        self.assertIn('sectionNote(card, "drive", drive)', body)
+
+    def test_held_card_notes_an_unreadable_holds(self):
+        from tests.test_web_next import function_body
+
+        body = function_body(next_text("app.js"), "renderHeldCard")
+        self.assertIn('sectionNote(card, "holds", holds)', body)
+
+    def test_budget_big_number_tolerates_a_missing_limit(self):
+        from tests.test_web_next import function_body
+
+        body = function_body(next_text("app.js"), "renderGithubCard")
+        self.assertIn("limit not reported", body)
+
+
+if __name__ == "__main__":
+    unittest.main()

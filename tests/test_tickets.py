@@ -604,7 +604,7 @@ class SnapshotContract(unittest.TestCase):
             resources_view={},
             tickets_view=rows,
         )
-        self.assertEqual(doc["schema_version"], 6)
+        self.assertEqual(doc["schema_version"], 10)
         self.assertEqual(doc["tickets"], rows)
 
     def test_missing_tickets_view_errors_the_section(self):
@@ -771,6 +771,36 @@ class GatherWiring(unittest.TestCase):
         found = tickets.gather(now=T0, drive_view={})
         self.assertEqual(found, {"issues": []})
         self.assertEqual(tickets.build_section(now=T0, **found), [])
+
+    def test_gather_closes_the_store_it_opens_itself(self):
+        import sqlite3
+        from unittest import mock
+
+        from korapy import board, tickets
+
+        self.write_host()
+        self.write_project("proj-a", "repo-a")
+        self.seed_store()
+        seen = []
+        real_open = board.open_store
+
+        def capture(*args, **kwargs):
+            store = real_open(*args, **kwargs)
+            seen.append(store)
+            return store
+
+        with mock.patch.object(board, "open_store", side_effect=capture):
+            found = tickets.gather(
+                now=T0,
+                drive_view={},
+                project_by_repo={},
+                record_lists={},
+                live_workers=set(),
+            )
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(len(found["issues"]), 1)
+        with self.assertRaises(sqlite3.ProgrammingError):
+            seen[0].poll_snapshot()
 
     def seed_claim_without_a_pull(self):
         from korapy import board

@@ -1,12 +1,13 @@
 """`korapy snapshot`: one read-only view of the host.
 
-Composes what already exists and adds no new state: the agent registry,
-the quota pool and ledger, the admission caps, the resource charges, the
-host disks, the drive status and the ticket pipeline stages. Every
-section is read independently, so one unreadable section errors while the
-rest still print. Exits 0 when the document printed (even with section
-errors), 3 when nothing at all could be read, 4 on a usage or settings
-error. No GitHub, no network, no service control in this module.
+Composes what already exists and adds no new state, except the
+lightweight tree-CPU watermark the snapshot stamps on the registry
+entries it already loaded (see `registry.record_tree_cpu`): the next
+sample judges advancing CPU from it. Every section is read
+independently, so one unreadable section errors while the rest still
+print. Exits 0 when the document printed (even with section errors),
+3 when nothing at all could be read, 4 on a usage or settings error.
+No GitHub, no network, no service control in this module.
 """
 
 import argparse
@@ -38,18 +39,49 @@ OK, UNREACHABLE, USAGE = 0, 3, 4
 #: Version 6 adds the `tickets` section: one pipeline stage per open
 #: ticket (plus tickets closed today) from the board store and local
 #: records only.
-SCHEMA_VERSION = 6
+#: Version 6 adds the `github` request-budget section: the last
+#: recorded rate-limit reading per bucket plus the pacer cooldown.
+#: Version 7 adds the `needs_you` section: what needs the human across
+#: every registered project, plus the one-sentence verdict.
+#: Version 7 adds the `held_attention` rows to `attention`: the open
+#: held tickets carrying priority `high` and the tickets idle past
+#: `board.hold_max_age_s`, from the store's labels.
+#: Version 8 adds the `limits` section: the Limits view's verdict
+#: chips and one "so what" sentence per metered card, derived from
+#: the snapshot's own sections by `korapy.limits`.
+#: Version 9 adds the `projects` section: per-project tracker mode
+#: for the Tickets swim lanes.
+#: Version 10 adds the agent `command` and `command_age_s` row fields:
+#: the command a live, busy unit is blocked on and its age in seconds,
+#: null when the unit is idle, dead or unread. A busy row reads its
+#: command as `doing` instead of `stalled`, so a long suite shows what
+#: it runs and for how long.
+SCHEMA_VERSION = 10
 
 #: Sections whose `{"error"}` body marks the server degraded.
 #: The one owner of the section names; `serve` reads through this.
-ERROR_SECTIONS = ("agents", "quota", "capacity", "resources", "disk", "drive", "tickets")
+ERROR_SECTIONS = (
+    "agents",
+    "quota",
+    "capacity",
+    "resources",
+    "disk",
+    "drive",
+    "tickets",
+    "projects",
+    "needs_you",
+)
 
 #: Panel sections that never degrade the server: they read their own
 #: `{"state"}` (`ready`, `unknown` or `error`) instead of the section
 #: `{"error"}` body, so a missing source reads `unknown`, never a
-#: failed section. The one owner of the panel names; the docs gate
-#: reads through this with `ERROR_SECTIONS`.
-PANEL_SECTIONS = ("attention", "plan", "holds")
+#: failed section. `github` likewise never errors: with no reading
+#: recorded both buckets read as None ("no reading yet"). `limits`
+#: likewise never errors: an unreadable source reads as no sentence
+#: and no chip, while each card renders its own data-problem note.
+#: The one owner of the panel names; the docs gate reads through
+#: this with `ERROR_SECTIONS`.
+PANEL_SECTIONS = ("attention", "plan", "github", "holds", "limits")
 
 
 def _err(text):
@@ -96,7 +128,39 @@ def _row_title(entry, board_titles, repo_maps):
     return title if isinstance(title, str) else None
 
 
-def _agent_row(entry, state, now=None, *, board_titles=None, repo_maps=None):
+def _live_command(entry, state, trees, host, now):
+    """The `registry.busy_command` fact for one agent row, or None (pure).
+
+    Only a live row from a same-host entry with a live unit reading
+    counts: without a tree the row reads heartbeat-only, exactly as
+    before, and a finished or stale row never carries a command even
+    when its unit still has a busy child. Any unreadable stamp reads no
+    command, never a guess.
+    """
+    from korapy import registry
+
+    if state != "live":
+        return None
+    if not isinstance(trees, dict) or host is None:
+        return None
+    if not isinstance(entry, dict) or entry.get("host") != host:
+        return None
+    tree = trees.get(entry.get("id"))
+    if not isinstance(tree, dict) or not tree.get("alive"):
+        return None
+    last = entry.get("last_seen")
+    if isinstance(last, bool) or not isinstance(last, (int, float)):
+        last = entry.get("started_at")
+    if isinstance(last, bool) or not isinstance(last, (int, float)):
+        return None
+    if isinstance(now, bool) or not isinstance(now, (int, float)):
+        return None
+    return registry.busy_command(
+        tree.get("procs"), now - last, registry.prev_cpu_sample(entry), now
+    )
+
+
+def _agent_row(entry, state, now=None, *, board_titles=None, repo_maps=None, trees=None, host=None):
     """One agent row from a registry entry and its status (pure).
 
     Fields missing on the entry read as null, never absent, except the
@@ -104,7 +168,11 @@ def _agent_row(entry, state, now=None, *, board_titles=None, repo_maps=None):
     The panel facts (`derived`, `idle_s`, `doing`) come from the one
     reader `dashboard.agent_state`, timed against `now`; without `now`
     the row is timed against its own `last_seen`, so only callers that
-    own no clock pass nothing. `title` is the ticket's board title
+    own no clock pass nothing. `command`/`command_age_s` name the
+    command a live, busy unit is blocked on and its age in seconds
+    (through `trees` and `host`, null when idle, dead or unread); the
+    row's `doing` then reads the command instead of the stale note.
+    `title` is the ticket's board title
     through `_row_title` (null when the ticket is unknown); `project` is
     the ticket's project, so an agent on a known ticket is never grouped
     under "no project".
@@ -120,8 +188,12 @@ def _agent_row(entry, state, now=None, *, board_titles=None, repo_maps=None):
         moment = entry.get("last_seen")
         if isinstance(moment, bool) or not isinstance(moment, (int, float)):
             moment = entry.get("started_at")
+    command = _live_command(entry, state, trees, host, moment)
     try:
-        panel = dashboard.agent_state(entry, state, moment)
+        if command is None:
+            panel = dashboard.agent_state(entry, state, moment)
+        else:
+            panel = dashboard.agent_state(entry, state, moment, command=command)
     except Exception:  # noqa: BLE001 - a broken note never breaks the row
         panel = {"derived": "unknown", "idle_s": "unknown", "doing": "unknown"}
     return {
@@ -138,6 +210,8 @@ def _agent_row(entry, state, now=None, *, board_titles=None, repo_maps=None):
         "derived": panel.get("derived"),
         "idle_s": panel.get("idle_s"),
         "doing": panel.get("doing"),
+        "command": command.get("name") if isinstance(command, dict) else None,
+        "command_age_s": command.get("age_s") if isinstance(command, dict) else None,
         "started_at": entry.get("started_at"),
         "last_seen": entry.get("last_seen"),
         "note": entry.get("note"),
@@ -181,10 +255,46 @@ def default_repo_maps(registered):
     return repomaps.production_repo_maps(registered)
 
 
-def _agents_and_header(registry_view, now=None, board_titles=None, repo_maps=None):
+def default_unit_trees(entries, prefixes, host):
+    """`{unit: tree_table reading}` for the same-host unit ids in `entries`.
+
+    The thin seam `collect_kwargs` reads through (tests inject fakes at
+    this name): entries are the registry entries as `registry.load_all`
+    returns. An entry without a recorded host is never queried: the
+    judge (`registry.status`) treats a hostless entry as foreign, so
+    querying it would only spend a manager read on a table the judge
+    ignores. None when the manager cannot be asked, so the caller reads
+    heartbeat-only liveness, never worse; {} when no entry names a
+    unit, without touching the manager at all.
+    """
+    from korapy import units
+
+    try:
+        ids = [
+            entry.get("id")
+            for entry in entries or ()
+            if isinstance(entry, dict) and entry.get("host") and entry.get("host") == host
+        ]
+        wanted = units.agent_units(ids, prefixes or ())
+        return units.tree_table(sorted(wanted))
+    except Exception:  # noqa: BLE001 - an unreadable table reads as no table
+        return None
+
+
+def _agents_and_header(
+    registry_view, now=None, board_titles=None, repo_maps=None, trees=None, host=None
+):
     """`(fleet_header, agents)`: both error when the registry cannot be read."""
     rows = [
-        _agent_row(entry, state, now, board_titles=board_titles, repo_maps=repo_maps)
+        _agent_row(
+            entry,
+            state,
+            now,
+            board_titles=board_titles,
+            repo_maps=repo_maps,
+            trees=trees,
+            host=host,
+        )
         for entry, state in registry_view
     ]
     rows.sort(key=_sort_key)
@@ -198,13 +308,17 @@ def _agents_and_header(registry_view, now=None, board_titles=None, repo_maps=Non
     return header, rows
 
 
-def _capacity(registry_view, settings, host):
-    """`{total_cap, repo_cap, live, by_project, pending}` (pure).
+def _capacity(registry_view, settings, host, project_shares=None):
+    """`{total_cap, repo_cap, live, by_project, pending[, shares]}` (pure).
 
     `live` counts counted tickets, not entries: one ticket holds one slot
     no matter how many entries name it, exactly like
     `registry.counted_tickets`; like it, only this host's entries count.
-    `pending` is not tracked yet and always reads `[]`.
+    `pending` is not tracked yet and always reads `[]`. `shares` rides
+    the fleet shares the registry reports (one row per registered
+    project with its configured and effective share); without
+    registrations the key stays absent, so older collectors keep
+    their shape.
     """
     from korapy import registry
 
@@ -225,13 +339,16 @@ def _capacity(registry_view, settings, host):
     for held in sorted(tickets, key=lambda held: (tickets[held], held[0], held[1])):
         by_project.setdefault(tickets[held], 0)
         by_project[tickets[held]] += 1
-    return {
+    section = {
         "total_cap": total_cap,
         "repo_cap": repo_cap,
         "live": len(tickets),
         "by_project": by_project,
         "pending": [],
     }
+    if project_shares is not None:
+        section["shares"] = project_shares
+    return section
 
 
 def _disk(usage_fn):
@@ -309,8 +426,10 @@ def resources_section(
     project whose listing owns it, never an empty name. A registry
     entry whose unit is gone holds no share and reads zero, as does
     every entry of another state; only listed units charge. A missing
-    role reads as the default role, and an unpriced role reads as
-    zero. `live_by_owner` maps an owning project to its live unit
+    role reads as the default role, and a launchable role with no price
+    charges its built-in default through `resources.role_charge`, so
+    the snapshot matches what the gate priced. `live_by_owner` maps an
+    owning project to its live unit
     names as `resources.live_units_by_owner` builds it; `project_names`
     holds the registered project names, passed explicitly rather than
     derived from the listing keys. `host` scopes nothing in the sum,
@@ -426,7 +545,15 @@ def build(
     doctor_view=None,
     board_titles=None,
     repo_maps=None,
+    project_shares=None,
+    github_view=None,
+    github_pacing=0.0,
     holds_view=None,
+    needsyou_view=None,
+    stale_s=None,
+    projects_view=None,
+    quota_low_pct=None,
+    unit_trees=None,
 ):
     """The snapshot document from plain data (pure, except disk paths).
 
@@ -454,15 +581,36 @@ def build(
     titles (or the exception reading them raised); None reads every row
     title as null, the way the dashboard read before titles existed.
     `repo_maps` is the per-project short-to-tracker maps the title join
-    resolves through; None joins on the ticket spelling as-is.
-    `holds_view` is the collected holds inputs (`collect_holds_view`),
-    or the exception collecting them raised; None reads the loop as
-    unknown and the lists as unknown, since the panel is additive and
-    must not degrade the server. Sections fail
-    independently: a broken one reads `{"error": ...}` while the rest
-    still print.
+    and the needs-you joins resolve through; None joins on the ticket
+    spelling as-is.
+    `project_shares` rides the fleet share rows into the capacity
+    section; None leaves the key absent.
+    `github_view` is the budget `github.budget.load` returns, or None
+    when nothing was recorded yet: both buckets then read as None
+    ("no reading yet"), never an error, and only budget numbers reach
+    the section. `github_pacing` is the pacer's remaining cooldown in
+    seconds. `holds_view` is the collected holds inputs
+    (`collect_holds_view`), or the exception collecting them raised;
+    None reads the loop as unknown and the lists as unknown, since the
+    panel is additive and must not degrade the server. `needsyou_view`
+    is the collected needs-you inputs (`needsyou.gather`), or the
+    exception collecting them raised; None reads no decisions, never
+    an error, since decisions only exist after a sync writes them.
+    `stale_s` is the registry's quiet bound in seconds, stamped on the
+    fleet header for clients that derive quiet agents; None leaves the
+    key absent, like `project_shares`. `unit_trees` maps unit names to
+    their `units.tree_table` readings for the rows' command facts; None
+    reads every row heartbeat-only, exactly as before.
+    `projects_view` is the list `collect_kwargs` builds from
+    `projects.project_modes`, or the exception collecting it raised;
+    None reads the section as not collected. `quota_low_pct` is the
+    effective `quota.low_pct` setting the collector threads through
+    for the allowance tick; None reads the registered default, so
+    older callers keep their shape. Sections fail independently: a
+    broken one reads `{"error": ...}` while the rest still print.
     """
     from korapy import dashboard
+    from korapy.github import budget as github_budget
 
     if usage_fn is None:
         usage_fn = shutil.disk_usage
@@ -471,7 +619,12 @@ def build(
     else:
         try:
             header, agents = _agents_and_header(
-                registry_view, now, board_titles=board_titles, repo_maps=repo_maps
+                registry_view,
+                now,
+                board_titles=board_titles,
+                repo_maps=repo_maps,
+                trees=unit_trees,
+                host=host,
             )
         except Exception as exc:  # noqa: BLE001 - one broken section must not break the rest
             header = agents = _section_error(exc)
@@ -486,6 +639,8 @@ def build(
                 header["now_iso"] = dashboard.now_iso(now)
             except Exception:  # noqa: BLE001 - a broken clock never breaks the header
                 header["now_iso"] = "unknown"
+            if stale_s is not None:
+                header["stale_s"] = stale_s
     if isinstance(quota_view, Exception):
         quota = _section_error(quota_view)
     else:
@@ -497,7 +652,7 @@ def build(
         capacity = _section_error(settings if isinstance(settings, Exception) else registry_view)
     else:
         try:
-            capacity = _capacity(registry_view, settings, host)
+            capacity = _capacity(registry_view, settings, host, project_shares=project_shares)
         except Exception as exc:  # noqa: BLE001 - one broken section must not break the rest
             capacity = _section_error(exc)
     if isinstance(registry_view, Exception):
@@ -528,8 +683,20 @@ def build(
         tickets = tickets_view
     else:
         tickets = _section_error(ValueError(f"tickets section is {type(tickets_view).__name__}"))
+    if projects_view is None:
+        projects = _section_error(ValueError("projects section not collected"))
+    elif isinstance(projects_view, Exception):
+        projects = _section_error(projects_view)
+    elif isinstance(projects_view, list):
+        projects = projects_view
+    else:
+        projects = _section_error(ValueError(f"projects section is {type(projects_view).__name__}"))
     try:
-        attention = dashboard.attention(events_view, doctor_view)
+        held = dashboard.held_attention(holds_view, now=now)
+    except Exception:  # noqa: BLE001 - the panel never breaks the document
+        held = "unknown"
+    try:
+        attention = dashboard.attention(events_view, doctor_view, held)
     except Exception as exc:  # noqa: BLE001 - the panel never breaks the document
         attention = {"state": "error", "error": error_text(exc)}
     try:
@@ -537,12 +704,55 @@ def build(
     except Exception as exc:  # noqa: BLE001 - the panel never breaks the document
         plan = {"state": "error", "error": error_text(exc)}
     try:
+        github = github_budget.section(github_view, github_pacing)
+    except Exception:  # noqa: BLE001 - the budget section never breaks the document
+        github = github_budget.section(None, 0.0)
+    try:
         holds = dashboard.holds(drive_view, holds_view)
     except Exception:  # noqa: BLE001 - the panel never breaks the document
         holds = {
             "loop": dict(dashboard.UNKNOWN_LOOP),
             "tickets": "unknown",
             "area_locks": "unknown",
+        }
+    try:
+        from korapy import needsyou
+
+        needs_you = needsyou.build_section(
+            now=now,
+            agents=agents,
+            tickets=tickets,
+            drive_view=drive if isinstance(drive, dict) else drive_view,
+            doctor_view=doctor_view,
+            holds=holds,
+            collected=needsyou_view,
+            repo_maps=repo_maps,
+        )
+    except Exception as exc:  # noqa: BLE001 - a broken section errors while the rest still print
+        needs_you = _section_error(exc)
+    try:
+        from korapy import limits
+
+        limits_section = limits.build_section(
+            quota=quota,
+            capacity=capacity,
+            resources=resources,
+            drive=drive,
+            disk=disk,
+            github=github,
+            holds=holds,
+            low_pct=quota_low_pct,
+        )
+    except Exception:  # noqa: BLE001 - the panel never breaks the document
+        line = quota_low_pct
+        if isinstance(line, bool) or not isinstance(line, (int, float)) or not math.isfinite(line):
+            line = 90  # quota.DEFAULT_LOW_PCT owns this; unreachable when limits is
+        limits_section = {
+            "verdict": [],
+            "provider": {"so_what": None, "low_pct": line},
+            "github": {"so_what": None},
+            "slots": {"so_what": None},
+            "disk": {"so_what": None},
         }
     return {
         "schema_version": SCHEMA_VERSION,
@@ -554,9 +764,13 @@ def build(
         "disk": disk,
         "drive": drive,
         "tickets": tickets,
+        "projects": projects,
+        "needs_you": needs_you,
         "attention": attention,
         "plan": plan,
+        "github": github,
         "holds": holds,
+        "limits": limits_section,
     }
 
 
@@ -701,9 +915,16 @@ def _show(doc):
             f" started {drive.get('started', 0)} skipped {skipped_total}"
             f" released {drive.get('released', 0)} gave up {drive.get('gave_up', 0)}"
         )
+        cap = drive.get("max_starts_per_day")
+        if cap is None:
+            cap_words = f"  {drive.get('starts_today', 0)} starts today (no daily cap)"
+        else:
+            cap_words = (
+                f"  {drive.get('starts_today', 0)}/{cap} starts today"
+                f" ({drive.get('starts_remaining', 0)} remaining)"
+            )
         print(
-            f"  {drive.get('starts_today', 0)}/{drive.get('max_starts_per_day', 0)} starts today"
-            f" ({drive.get('starts_remaining', 0)} remaining)"
+            cap_words
             + ("  paused: " + str(drive.get("pause_reason")) if drive.get("paused") else "")
             + ("  lock held" if drive.get("lock_held") else "")
         )
@@ -712,6 +933,26 @@ def _show(doc):
     else:
         _err(
             f"drive: {drive.get('error', 'unreadable') if isinstance(drive, dict) else 'unreadable'}"
+        )
+    github = doc.get("github")
+    if isinstance(github, dict) and isinstance(github.get("buckets"), dict):
+        bits = []
+        for name in ("rest", "graphql"):
+            bucket = github["buckets"].get(name) or {}
+            if bucket.get("remaining") is None:
+                bits.append(f"{name}: no reading yet")
+            else:
+                limit = bucket.get("limit")
+                bits.append(
+                    f"{name} {bucket.get('remaining')}/{limit if limit is not None else '?'}"
+                )
+        pacing = github.get("pacing") or {}
+        if pacing.get("limited"):
+            bits.append(f"cooldown {pacing.get('cooldown_remaining_s')}s")
+        print(f"github: {', '.join(bits)}")
+    else:
+        _err(
+            f"github: {github.get('error', 'unreadable') if isinstance(github, dict) else 'unreadable'}"
         )
     holds = doc.get("holds")
     if isinstance(holds, dict) and "loop" in holds:
@@ -817,6 +1058,11 @@ def collect_holds_view(resolved, repo_maps):
     if not isinstance(label, str):
         label = hold.HOLD_LABEL
     try:
+        max_age_s = resolved["board.hold_max_age_s"]
+    except Exception:  # noqa: BLE001 - an unregistered key reads the default window
+        max_age_s = hold.DEFAULT_HOLD_MAX_AGE_S
+    max_age_s = hold.window_or_default(max_age_s)
+    try:
         record = freeze.read_freeze(freeze.freeze_path())
     except Exception:  # noqa: BLE001 - the drive section already reports the broken freeze
         record = None
@@ -859,6 +1105,9 @@ def collect_holds_view(resolved, repo_maps):
                     "labels": list(item.labels or []),
                     "agent": item.agent or "",
                     "external": bool(item.external),
+                    "priority": item.priority if isinstance(item.priority, str) else "",
+                    "extra": dict(item.extra) if isinstance(item.extra, dict) else {},
+                    "tracker_updated_at": item.tracker_updated_at,
                 }
                 for item in found
             ]
@@ -868,6 +1117,7 @@ def collect_holds_view(resolved, repo_maps):
         "freeze_created": freeze_created,
         "pause_since": pause_since,
         "hold_label": label,
+        "hold_max_age_s": max_age_s,
         "rows": rows,
         "repo_maps": repo_maps if isinstance(repo_maps, dict) else None,
         "project_prefix": prefixes,
@@ -892,6 +1142,7 @@ def collect_kwargs() -> dict:
         doctorrecord,
         drivestate,
         freeze,
+        needsyou,
         projects,
         quota_ledger,
         quotacli,
@@ -917,9 +1168,39 @@ def collect_kwargs() -> dict:
     now = time.time()
     host = socket.gethostname()
     try:
-        registry_view = registry.visible(now, cfg=cfg)
+        registered = projects.load_all()
+    except Exception as exc:  # noqa: BLE001 - without names nothing is attributable
+        registered = exc
+    try:
+        if isinstance(registered, Exception):
+            prefixes = {resolved["agents.unit_prefix"]}
+        else:
+            prefixes = {entry.unit_prefix for entry in registered}
+            prefixes.add(resolved["agents.unit_prefix"])
+        # The registry dir is read twice per snapshot: once here for the
+        # unit table and once inside `registry.visible`. An agent that
+        # registers between the two reads has no tree, so its row reads
+        # heartbeat-only for one snapshot (fail-closed, never worse)
+        # and self-heals on the next.
+        loaded_entries = registry.load_all()
+        unit_trees = default_unit_trees(loaded_entries, prefixes, host)
+    except Exception:  # noqa: BLE001 - without a table liveness reads heartbeat-only
+        loaded_entries = []
+        unit_trees = None
+    try:
+        registry_view = registry.visible(now, cfg=cfg, trees=unit_trees)
     except Exception as exc:  # noqa: BLE001 - one broken reader must not break the rest
         registry_view = exc
+    try:
+        # Stamp the current tree CPU totals for the next sample: this
+        # snapshot judges advancing from the previous watermark, the
+        # next judges from this one. Best-effort only, never fatal, and
+        # only for entries this snapshot already loaded (a mid-collect
+        # registration keeps heartbeat-only until the next pass).
+        if isinstance(unit_trees, dict):
+            registry.record_tree_cpu(loaded_entries, unit_trees, now)
+    except Exception:  # noqa: BLE001 - an unstamped table still reads, never worse
+        pass
     try:
         quota_view = quotacli.snapshot(
             accounts.providers(), quota_ledger.load(), now, low_pct=low_pct
@@ -951,14 +1232,29 @@ def collect_kwargs() -> dict:
         board_titles = default_board_titles()
     except Exception:  # noqa: BLE001 - titles degrade to null, like the old UI
         board_titles = None
+    try:
+        from korapy.github import budget as github_budget_mod
+
+        github_view = github_budget_mod.load()
+        github_pacing = github_budget_mod.cooldown_remaining()
+    except Exception:  # noqa: BLE001 - a bad cache reads as no reading, never fatal
+        github_view = None
+        github_pacing = 0.0
     pressure, pressure_notes = resources.read_pressure()
     notes = list(pressure_notes)
     repo_maps = None
-    try:
-        registered = projects.load_all()
-    except Exception as exc:  # noqa: BLE001 - without names nothing is attributable
-        resources_view = exc
+    project_shares = None
+    if isinstance(registered, Exception):
+        resources_view = registered
     else:
+        try:
+            project_shares = (
+                projects.share_rows(registered, total_cap=resolved["admission.total_cap"])
+                if registered
+                else None
+            )
+        except Exception:  # noqa: BLE001 - unreadable shares hide the key, never the card
+            project_shares = None
         try:
             repo_maps = default_repo_maps(registered)
         except Exception:  # noqa: BLE001 - the title join degrades to same-spelled rows
@@ -1003,6 +1299,17 @@ def collect_kwargs() -> dict:
         )
     except Exception as exc:  # noqa: BLE001 - one broken reader must not break the rest
         tickets_view = exc
+    try:
+        projects_view = [
+            {"name": name, "mode": mode}
+            for name, mode in sorted(projects.project_modes(projects.load_all()).items())
+        ]
+    except Exception as exc:  # noqa: BLE001 - without names the lanes show counts only
+        projects_view = exc
+    try:
+        needsyou_view = needsyou.gather()
+    except Exception as exc:  # noqa: BLE001 - one broken reader must not break the rest
+        needsyou_view = exc
     return {
         "now": now,
         "host": host,
@@ -1013,11 +1320,19 @@ def collect_kwargs() -> dict:
         "drive_view": drive_view,
         "resources_view": resources_view,
         "tickets_view": tickets_view,
+        "projects_view": projects_view,
         "events_view": events_view,
         "doctor_view": doctor_view,
         "board_titles": board_titles,
         "repo_maps": repo_maps,
+        "project_shares": project_shares,
+        "github_view": github_view,
+        "github_pacing": github_pacing,
         "holds_view": holds_view,
+        "needsyou_view": needsyou_view,
+        "stale_s": cfg["stale_s"],
+        "quota_low_pct": low_pct,
+        "unit_trees": unit_trees,
     }
 
 
@@ -1045,7 +1360,7 @@ def add_parser(sub) -> None:
     """Register `snapshot` on the top-level subparsers."""
     p = sub.add_parser(
         "snapshot",
-        help="one read-only view of the host: agents, quota, capacity, resources, disks, drive, tickets, attention, plan and holds",
+        help="one read-only view of the host: agents, quota, capacity, resources, disks, drive, github, tickets, projects, needs_you, attention, plan, holds and limits",
     )
     p.add_argument("--json", action="store_true", help="print the stable machine-readable document")
     p.set_defaults(func=cmd_snapshot)

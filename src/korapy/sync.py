@@ -12,9 +12,11 @@ a validation rejection is refused, not unreachable: it is reported in
 ``refused`` toward exit 1, and the repo keeps its cursor.
 """
 
+import sqlite3
 from typing import Iterator, NamedTuple
 
 from korapy import board, boardsweep, boardstatus, settings, tracker as iface
+from korapy.github.board import BoardSchema, FieldDef
 
 settings.register(
     "tracker.repo", str, "", "tracker repository as owner/name (default: the clone's origin)"
@@ -74,6 +76,141 @@ RESERVED_AGENT_PREFIXES = ("drive-",)
 #: repeated here and a test pins the copies).
 DEFAULT_PULLS_MAX_CALLS = 20
 
+#: Default rows the rolling audit re-reads per repo per pass, after a
+#: clean feed step. The store enumerates oldest-verified first, so every
+#: pass heals the rows the feed skipped longest ago; a failed feed step
+#: skips the audit, so an unreachable tracker costs no extra calls. The
+#: `sync.audit_per_pass` host setting owns this budget: 0 or less
+#: disables the rolling audit.
+AUDIT_PER_PASS = 5
+
+settings.register(
+    "sync.audit_per_pass",
+    int,
+    AUDIT_PER_PASS,
+    "rolling audit rows re-read per repo per pass (default: 5; 0 or less disables the rolling audit)",
+)
+
+
+def rolling_audit_limit(root=None) -> int:
+    """One pass's rolling-audit cap: the `sync.audit_per_pass` setting.
+
+    `root` adds the ops root's project file to the host setting;
+    without one only the host setting resolves. A broken setting
+    raises `settings.SettingsError`, so callers fail the pass as a
+    configuration error instead of silently changing the budget.
+    """
+    return settings.load(root=root)["sync.audit_per_pass"]
+
+
+def schema_max_age_limit(root=None) -> int:
+    """How long a cached board schema stays fresh: `board.schema_max_age_s`.
+
+    `root` adds the ops root's project file to the host setting;
+    without one only the host setting resolves. A broken setting
+    raises `settings.SettingsError`, so callers fail the pass as a
+    configuration error instead of silently refreshing every pass.
+    """
+    return settings.load(root=root)["board.schema_max_age_s"]
+
+
+def schema_payload(schema: BoardSchema) -> dict:
+    """A board schema as a JSON-able dict for the store cache. Pure."""
+    return {
+        "project_id": schema.project_id,
+        "fields": {
+            concept: {
+                "id": field.id,
+                "kind": field.kind,
+                "options": dict(field.options),
+            }
+            for concept, field in schema.fields.items()
+        },
+    }
+
+
+def schema_from_payload(payload) -> BoardSchema:
+    """A cached payload dict back as a board schema, else `ValueError`. Pure.
+
+    A corrupt cache entry reads as a miss through `cached_board_schema`,
+    so the next refresh heals it, instead of failing the pass on a
+    cache the live read would overwrite.
+    """
+    if not isinstance(payload, dict):
+        raise ValueError(f"unusable board schema payload: {payload!r}")
+    project_id = payload.get("project_id")
+    if not isinstance(project_id, str) or not project_id:
+        raise ValueError(f"unusable board schema payload: {payload!r}")
+    raw_fields = payload.get("fields")
+    if not isinstance(raw_fields, dict):
+        raise ValueError(f"unusable board schema payload: {payload!r}")
+    fields = {}
+    for concept, raw in raw_fields.items():
+        if not isinstance(raw, dict):
+            raise ValueError(f"unusable board schema payload: {payload!r}")
+        fid = raw.get("id")
+        kind = raw.get("kind")
+        options = raw.get("options", {})
+        if not isinstance(fid, str) or not fid:
+            raise ValueError(f"unusable board schema payload: {payload!r}")
+        if kind not in ("text", "single_select"):
+            raise ValueError(f"unusable board schema payload: {payload!r}")
+        if not isinstance(options, dict) or not all(
+            isinstance(key, str) and isinstance(value, str) for key, value in options.items()
+        ):
+            raise ValueError(f"unusable board schema payload: {payload!r}")
+        fields[concept] = FieldDef(id=fid, kind=kind, options=dict(options))
+    return BoardSchema(project_id=project_id, fields=fields)
+
+
+def cached_board_schema(store, tracker, repo, *, now, max_age=None, root=None) -> BoardSchema:
+    """The board schema for `repo`, reused from the store cache when fresh.
+
+    A cached entry no older than `max_age` (None reads the
+    `board.schema_max_age_s` setting: the host setting, plus the ops
+    root's project file when `root` is given) costs no tracker call; a
+    missing, corrupt or stale entry refreshes live and is stored for
+    the next pass. A corrupt entry reads as a miss, so the refresh
+    heals it. A live failure past the bound raises to the caller,
+    which degrades exactly as it does today; a broken setting raises
+    `settings.SettingsError`. A cache write that fails is dropped:
+    the pass keeps its live schema and refreshes again next pass.
+    """
+    if max_age is None:
+        max_age = schema_max_age_limit(root)
+    try:
+        hit = store.board_schema_get(repo)
+    except board.StoreError:
+        hit = None
+    if hit is not None:
+        payload, fetched_at = hit
+        try:
+            found = schema_from_payload(payload)
+        except ValueError:
+            found = None
+        else:
+            if _schema_fresh(fetched_at, now, max_age):
+                return found
+    schema = tracker.board_schema()
+    try:
+        store.board_schema_put(repo, schema_payload(schema), now)
+    except (board.StoreError, sqlite3.Error, ValueError, TypeError):
+        pass
+    return schema
+
+
+def _schema_fresh(fetched_at, now, max_age) -> bool:
+    """Whether a cached entry stamped `fetched_at` still proves this pass fresh.
+
+    Pure: only a real number no older than `max_age` reuses the entry,
+    the way `Store.item` gates its rows on `max_age`. Anything else
+    refreshes live.
+    """
+    if isinstance(fetched_at, bool) or not isinstance(fetched_at, (int, float)):
+        return False
+    return now - fetched_at <= max_age
+
+
 #: The cursor name this module keeps in the store's cursor table.
 CURSOR_NAME = "tracker"
 
@@ -99,6 +236,7 @@ class SyncResult(NamedTuple):
     refused: tuple[
         str, ...
     ] = ()  # validation-rejection lines: the tracker answered (exit 1, not 3)
+    read_refused: bool = False  # the feed/board read itself was refused: no row verified
     adopt_errors: tuple[
         str, ...
     ] = ()  # failed board adds, retried next pass, never counted toward an exit
@@ -165,13 +303,14 @@ def sync_repo(
     row, an unusable reading) is reported as one store error line
     naming the item and the pass moves on to the next item; the cursor
     still advances past the consumed feed, and only applied items count
-    as seen.
+    as seen. A refused read verifies nothing: the result carries
+    ``read_refused`` so the caller treats the kept rows as unverified.
     """
     _seed_forks(store, tracker, repo)
     try:
         found, nxt = tracker.changes(repo, cursor)
     except iface.TrackerRejected as err:
-        return SyncResult(0, cursor, (), refused=(f"{repo}: {err}",))
+        return SyncResult(0, cursor, (), refused=(f"{repo}: {err}",), read_refused=True)
     except iface.TrackerError as err:
         return SyncResult(0, cursor, (f"{repo}: {err}",))
     seen = 0
@@ -538,12 +677,17 @@ def _stored_rows(store: board.Store):
 
 
 def _seed_forks(store: board.Store, tracker, repo: str | None = None) -> None:
-    """Prime the tracker's fork cache from the stored pull-request rows.
+    """Prime the tracker's fork cache from the stored non-fork rows.
 
-    A fork origin never changes, so a known pull request costs no
-    ``pulls/{n}`` read even on a cold tracker. With ``repo`` only that
-    repository's rows seed the cache (the feed's own repo); with None
-    every repository's rows seed it (the board poll walks
+    Only a stored non-fork flag seeds the cache: a failed lookup
+    once stored a guessed fork flag, so a stored fork flag may
+    predate any verified read and is re-read live when the item is
+    delivered, with the successful read overriding the stored value
+    through the upsert. A stored non-fork flag always came from a
+    successful read, so a known same-repo pull request still costs
+    no ``pulls/{n}`` read even on a cold tracker. With ``repo`` only
+    that repository's rows seed the cache (the feed's own repo);
+    with None every repository's rows seed it (the board poll walks
     cross-repository cards, and the reader's fork cache is shared).
     A reader without the seam keeps today's behavior, and an
     unreadable store seeds nothing: the read then goes live and the
@@ -558,9 +702,11 @@ def _seed_forks(store: board.Store, tracker, repo: str | None = None) -> None:
         return
     seed(
         {
-            (row.repo, row.number): bool(row.from_fork)
+            (row.repo, row.number): False
             for row in rows
-            if (repo is None or row.repo == repo) and getattr(row, "kind", "issue") == "pr"
+            if (repo is None or row.repo == repo)
+            and getattr(row, "kind", "issue") == "pr"
+            and not row.from_fork
         }
     )
 
@@ -591,7 +737,9 @@ def sync_board_repo(
     token under ``BOARD_PAGE_NAME`` and the next pass resumes from it; a
     poll that completes clears the token. A failed poll keeps the old
     cursor and the old token and reports the error; an empty poll changes
-    nothing. An item whose upsert fails (a corrupt stored row, an
+    nothing. A refused poll verifies nothing: the result carries
+    ``read_refused`` so the caller treats the kept rows as unverified.
+    An item whose upsert fails (a corrupt stored row, an
     unusable reading) is reported as one store error line naming the
     item and the pass moves on; the page token and cursor still advance
     past the consumed poll, and only applied items count as seen.
@@ -636,7 +784,7 @@ def sync_board_repo(
             schema, after=page_after, max_pages=max_pages, stored=_stored_rows(store)
         )
     except iface.TrackerRejected as err:
-        return SyncResult(0, old, (), refused=(f"{repo}: {err}",))
+        return SyncResult(0, old, (), refused=(f"{repo}: {err}",), read_refused=True)
     except iface.TrackerError as err:
         return SyncResult(0, old, (f"{repo}: {err}",))
     seen = 0

@@ -1,6 +1,6 @@
 # 06: `korapy new`, for a project that does not exist yet
 
-Status: design. Refines [`01-onboarding.md`](01-onboarding.md), section 5, which
+Status: built (tickets 1 to 5 in section 8 ship as `new.py`). Refines [`01-onboarding.md`](01-onboarding.md), section 5, which
 sketches `new` in six lines. This doc decides the contract: what `new` creates,
 how templates work, how the remote side stays safe, how labels are bootstrapped,
 how re-runs converge, how `new` interacts with `init`, `uninit`, `takeoff` and
@@ -228,7 +228,9 @@ invent its own set: it bootstraps exactly the labels the rest of korapy reads:
 
 - `ready` (the dispatch label new projects opt into through `board.ready`);
 - `needs-triage`, `needs-decision` (the triage and decision flow);
-- `hold` (blocks `resume` until a human removes it);
+- `hold` (blocks `resume` until a human removes it; a project that sets
+  `board.hold_label` bootstraps that label instead, under the same
+  description and color);
 - `priority:urgent`, `priority:high`, `priority:normal`, `priority:low`,
   `priority:backlog` (the ranking `github/tracker.py` already parses; unknown
   `priority:*` suffixes are ignored, so this closed set is the whole

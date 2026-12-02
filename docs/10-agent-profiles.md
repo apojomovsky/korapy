@@ -1,8 +1,6 @@
 # 10: agent profiles (runtime, models and options)
 
-Status: design, awaiting maintainer approval. No code ships with this doc.
-
-Decided by the maintainer (do not reopen):
+Status: built (tickets 1 to 8 in section 10 ship as `profiles.py` and `profilecli.py`; decided by the maintainer, do not reopen):
 
 1. korapy lets the operator change not only the model backend (provider
    and model) but also the program that runs the agent: muse or omp.
@@ -125,7 +123,11 @@ Relation to the existing pieces:
   a resume with `--profile` or `--runtime` rebuilds the session config
   from the new profile the same way, re-applying the recorded
   `--runtime-config` under the chains (still winning over the new
-  profile's options); any other resume keeps the recorded setup. The
+  profile's options); any other resume keeps the recorded setup. A
+  resume onto another runtime re-validates the recorded extras against
+  the new adapter's schema first, so one runtime's keys never land in
+  another's config either: an unknown key is a configuration error
+  (exit 4) naming the key and the runtime. The
   new adapter's resume handle is checked before anything is rewritten,
   so a refused flagged resume leaves the session untouched.
 - `korapy launch --model`: kept, narrowed in meaning. It overrides the

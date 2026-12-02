@@ -1,7 +1,6 @@
 # 12: the web dashboard (browser UI over `korapy serve` and the hub)
 
-Status: design, awaiting maintainer approval. No code ships with this
-doc. It designs a read-only browser UI served by the two processes
+Status: partly built (host-mode views ship as `webui.py` and `web/`; the rollout tickets in section 10 track the rest). It designs a read-only browser UI served by the two processes
 that already serve JSON: `korapy serve` for one host
 (`05-dashboard-api.md`, built as `src/korapy/serve.py`) and
 `korapy hub serve` for the merged multi-host view
@@ -153,6 +152,11 @@ values only, and inventing client-side history retention to draw
 a line is scope the data does not support (section 11).
 
 ## 2. Users, screens and navigation
+
+**Superseded by `27-web-ui-redesign.md`.** The switch ticket replaced
+this screen design with doc 27's four views (Home, Tickets, Limits,
+Log) and the agent pane. What stands: the operator user class, the
+read-only rule, and every control either navigating or filtering.
 
 One user class: the operator glancing at the fleet, usually to
 answer "is anything stuck, starving or broken, and what is that
@@ -1064,6 +1068,12 @@ checklist on the maintainer's own devices, which is the only
 place they can be settled truthfully.
 
 ## 9. Accessibility and look
+
+**Superseded by `27-web-ui-redesign.md` section 4.** The visual system
+(tokens, components, themes, status glyphs) and the accessibility
+rules (landmarks, focus rings, tap targets, reduced motion) now live
+in doc 27. What stands: platform-led styling with no downloads, WCAG
+AA contrast, and status never carried by color alone.
 
 Modest, platform-led: the system font stack (no downloads),
 `rem` sizing so device text scaling works, a viewport meta for

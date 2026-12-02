@@ -234,7 +234,7 @@ def prune(ledger: dict, now: float) -> tuple:
 @contextlib.contextmanager
 def _locked(target: str):
     directory = os.path.dirname(target) or "."
-    os.makedirs(directory, exist_ok=True)
+    paths.ensure_dir(directory)
     with open(target + LOCK_SUFFIX, "a+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
@@ -245,7 +245,7 @@ def _locked(target: str):
 
 def _write(target: str, ledger: dict) -> dict:
     checked = _check_ledger(ledger)
-    os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
+    paths.ensure_dir(os.path.dirname(target) or ".")
     paths.atomic_write_text(target, json.dumps(checked, sort_keys=True))
     return checked
 

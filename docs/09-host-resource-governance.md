@@ -1,7 +1,6 @@
 # 09: host resource governance across projects on one host
 
-Status: approved 2026-11-01, re-scoped after review round 1 to one
-korapy per machine. Implemented by the tickets in section 9.
+Status: partly built (the budget core, settings and ledger ship as `resources.py` and `host_ledger.py`; the rollout tickets in section 9 remain). Approved 2026-11-01, re-scoped after review round 1 to one korapy per machine.
 
 Admission today counts agents (`admission.admit`, `registry.counted_tickets`).
 It knows nothing about CPU or memory. Test suites and builds run by agents
@@ -56,8 +55,8 @@ place):
    ceiling, mirroring the count floors and ceilings in `admission.py` so the
    two compose without a second mental model.
 3. **Per-agent charge.** Each launch is charged by role (worker, reviewer,
-   triage, research): a fixed CPU and memory cost, like a price tag, decided before
-   anything is measured.
+   triage, research, coordinator): a fixed CPU and memory cost, like a price tag,
+   decided before anything is measured.
 
 Enforcement maps to nested slices under the user manager:
 
@@ -206,6 +205,21 @@ remainder of the host budget splits by weight; a ceiling caps even an idle
 project's neighbor from taking more. A project below its floor is admitted
 past a full pool, exactly like the count floor in `admission.admit`.
 
+Setting the shares: `korapy projects share` shows each project's
+configured share (its weight as a percentage of all weights), its
+effective share (the same fraction after zeroing the projects that
+can start no agent), its live agents and its ceiling; `korapy projects share NAME=PERCENT ...` sets the weights, which must be
+nonnegative, naming every registered project, and are normalised to sum
+to 100. Saying "80% project-a, 20% project-b" means: after every floor,
+80% of the remaining CPU and memory contends for project-a and 20% for
+project-b.
+The share binds when the host is busy and not when it is idle: an
+idle neighbor's unused remainder stays usable, and a project's agent
+count follows from its share divided by its roles' charges. Idle
+means no startable candidate in the pass: a project with something to
+start never lends, so borrowing cannot take a slot under a floor. A
+ceiling still caps a project even when its share would allow more.
+
 Priorities: project weights plus role costs only. No per-ticket priority in
 version one: it would need a second ordering over tickets that projects own
 (the board's), and the count layer has no such concept to mirror.
@@ -281,17 +295,23 @@ cpu_m = 500
 memory_mb = 1024
 ```
 
-Every role that launches on the host needs its own
+Every role that launches on the host should have its own
 `[resources.role.<name>]` table: while a host budget is set, a launch
-in an unpriced role is refused with exit 4, so a host that runs
-research tickets prices the `research` role above, or those tickets
-never start.
+in an unpriced role runs at a built-in default (worker 1000 cpu_m,
+2048 MB, 100 pids; reviewer, research, triage and coordinator
+500 cpu_m, 1024 MB, 50 pids), named in the verdict reason and warned
+in the doctor rows.
+A host that runs research tickets prices the `research` role above
+from the measured usage report, or those tickets keep running at the
+default.
 
 There is no `[resources.instance]` table and no instance weight: with one
 korapy per machine the host budget divides directly between projects.
 
 Defaults: no host budget configured means no enforcement. The budget gate
-passes everything and the doctor warns that host limits are unset. This is
+passes everything and the doctor warns that host limits are unset while
+more than one project is registered (a single project with no contention
+stays ok). This is
 the one place the design does not fail closed, deliberately: every existing
 single-instance host runs today with no budget configured, and inventing a
 cap from machine totals would either throttle working hosts or pretend to

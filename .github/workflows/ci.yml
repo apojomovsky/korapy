@@ -13,4 +13,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
-      - run: make check
+      # The driver test in tests/test_mergesetup.py skips without the
+      # program; install it so the positive half runs in CI. The
+      # command mirrors the system_deps.toml entry, pin included, and
+      # tests/test_mergesetup.py asserts the two agree. The toolchain
+      # step makes the cargo the install needs explicit instead of
+      # assuming the runner preinstall, and the cache keeps the pinned
+      # sources across runs (a miss just compiles as before).
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cargo/registry
+          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('src/korapy/system_deps.toml') }}
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo install mergiraf --version 0.20.0
+      - run: make check MATRIX=1

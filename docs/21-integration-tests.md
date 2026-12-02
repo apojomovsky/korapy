@@ -1,7 +1,6 @@
 # 21: integration and end-to-end scenario tests
 
-Status: design, awaiting maintainer approval. No code ships with
-this doc. It decides a fast scenario tier that chains the real
+Status: design, awaiting maintainer approval (no product code ships with this doc). It decides a fast scenario tier that chains the real
 pieces (CLI verb, settings, store, tracker, drive pass, launcher,
 dashboard API) through whole user journeys with only the external
 seams faked, so CI catches cross-module failures the unit suite

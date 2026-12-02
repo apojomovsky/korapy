@@ -15,7 +15,18 @@ import tempfile
 import unittest
 from unittest import mock
 
-from korapy import accounts, admission, board, drive, eligibility, policies, projects, registry
+from korapy import (
+    accounts,
+    admission,
+    board,
+    drive,
+    eligibility,
+    ordering,
+    policies,
+    projects,
+    registry,
+)
+from korapy import tracker as iface
 from korapy.eligibility import LinkedPull, StartRequest, TicketRow
 from korapy.github import tracker as ghtracker
 from tests.test_drive import driven_for, policy_source, stored
@@ -94,15 +105,26 @@ class ManagedAgentTest(unittest.TestCase):
 
 
 class PriorityRankTest(unittest.TestCase):
+    """The priority rank lives in one place: `tracker.priority_rank`.
+
+    The dispatch sort and the policy weights both read it, so the two
+    can never disagree; `drive` keeps no second formula.
+    """
+
     def test_higher_first_following_the_tracker_order(self):
-        ranks = [drive.priority_rank(name) for name in ("urgent", "high", "normal", "low")]
+        ranks = [iface.priority_rank(name) for name in ("urgent", "high", "normal", "low")]
         self.assertEqual(ranks, sorted(ranks, reverse=True))
         self.assertEqual(len(set(ranks)), 4)
 
     def test_unknown_priorities_sort_last(self):
-        self.assertEqual(drive.priority_rank(""), 0)
-        self.assertEqual(drive.priority_rank("someday"), 0)
-        self.assertGreater(drive.priority_rank("low"), 0)
+        self.assertEqual(iface.priority_rank(""), 0)
+        self.assertEqual(iface.priority_rank("someday"), 0)
+        self.assertGreater(iface.priority_rank("low"), 0)
+
+    def test_drive_keeps_no_second_formula(self):
+        self.assertFalse(hasattr(drive, "priority_rank"))
+        self.assertFalse(hasattr(ordering, "priority_rank"))
+        self.assertIn("tracker.priority_rank", inspect.getsource(ordering._section3_key))
 
 
 class RouteKindTest(unittest.TestCase):
@@ -447,6 +469,42 @@ class ClaimRoutingTest(unittest.TestCase):
         self.assertNotIn("takes over", gated.reason)
 
 
+class HeldWorktreeGateTest(unittest.TestCase):
+    def test_an_unclaimed_start_on_a_held_worktree_skips_as_foreign_held(self):
+        gated = gate(entry(), held_worktrees={("app", 7): "other-launcher-app-7"})
+        self.assertEqual((gated.verdict, gated.code), ("skip", "claim"))
+        self.assertIn("other-launcher-app-7", gated.reason)
+        self.assertIn("foreign", gated.reason)
+
+    def test_a_held_worktree_skips_for_every_unclaimed_kind(self):
+        for kind in ("start", "research", "resume", "fix", "review"):
+            with self.subTest(kind=kind):
+                gated = gate(entry(kind=kind), held_worktrees={("app", 7): "other-launcher-app-7"})
+                self.assertEqual((gated.verdict, gated.code), ("skip", "claim"))
+                self.assertIn("other-launcher-app-7", gated.reason)
+
+    def test_a_foreign_claim_still_wins_over_the_held_worktree(self):
+        gated = gate(
+            entry(kind="fix", row_=row(agent="operator-hand")),
+            held_worktrees={("app", 7): "other-launcher-app-7"},
+        )
+        self.assertEqual((gated.verdict, gated.code), ("skip", "claim"))
+        self.assertIn("foreign claim", gated.reason)
+
+    def test_a_different_repo_or_number_is_not_held(self):
+        maps = ({("app", 8): "other-launcher-app-8"}, {("lib", 7): "other-launcher-lib-7"})
+        for held in maps:
+            with self.subTest(held=held):
+                gated = gate(entry(), held_worktrees=held)
+                self.assertEqual((gated.verdict, gated.kind), ("start", "start"))
+                self.assertIn("fresh start", gated.reason)
+
+    def test_no_held_map_starts_as_before(self):
+        gated = gate(entry())
+        self.assertEqual((gated.verdict, gated.kind), ("start", "start"))
+        self.assertIn("fresh start", gated.reason)
+
+
 class HoldGateTest(unittest.TestCase):
     def test_a_hold_label_on_the_ticket_skips(self):
         gated = gate(
@@ -544,6 +602,64 @@ class AdmissionGateTest(unittest.TestCase):
         self.assertIn("floor", gated.reason)
 
 
+class LoadGateTest(unittest.TestCase):
+    """No fresh agent starts while the host load sits above the factor.
+
+    The load skip reports like any other refusal, so `drive --plan`
+    and the pass summary name it; resumes and fixes are never gated by
+    it, and unknown load never blocks.
+    """
+
+    def test_a_quiet_host_starts(self):
+        gated = gate(entry(), load_per_cpu=0.4, max_load_factor=1.2)
+        self.assertEqual((gated.verdict, gated.code), ("start", ""))
+
+    def test_a_hot_host_skips_a_fresh_start(self):
+        gated = gate(entry(), load_per_cpu=2.5, max_load_factor=1.2)
+        self.assertEqual((gated.verdict, gated.code), ("skip", "load"))
+        self.assertIn("host load 2.5 per cpu above max 1.2", gated.reason)
+        self.assertIn("app#7", gated.reason)
+
+    def test_a_hot_host_skips_research_too(self):
+        gated = gate(entry(kind="research"), load_per_cpu=2.5, max_load_factor=1.2)
+        self.assertEqual((gated.verdict, gated.code), ("skip", "load"))
+
+    def test_a_hot_host_still_resumes_and_fixes(self):
+        # A resume or fix with a holder keeps its kind; a holderless one
+        # routes to a fresh start (and waits like one).
+        held = row(agent="drive-host-1-x")
+        for kind in ("resume", "fix"):
+            with self.subTest(kind=kind):
+                gated = gate(
+                    entry(kind=kind, row_=held),
+                    load_per_cpu=2.5,
+                    max_load_factor=1.2,
+                    live=frozenset({("blue", "app", 7)}),
+                )
+                self.assertNotEqual(gated.code, "load")
+        for kind in ("review", "restart"):
+            with self.subTest(kind=kind):
+                gated = gate(
+                    entry(kind=kind),
+                    load_per_cpu=2.5,
+                    max_load_factor=1.2,
+                    live=frozenset({("blue", "app", 7)}),
+                )
+                self.assertNotEqual(gated.code, "load")
+
+    def test_a_holderless_resume_routes_to_a_fresh_start_and_waits(self):
+        gated = gate(entry(kind="resume"), load_per_cpu=2.5, max_load_factor=1.2)
+        self.assertEqual((gated.verdict, gated.code), ("skip", "load"))
+
+    def test_unknown_load_never_blocks(self):
+        gated = gate(entry(), load_per_cpu=None, max_load_factor=1.2)
+        self.assertEqual((gated.verdict, gated.code), ("start", ""))
+
+    def test_an_unusable_factor_is_a_configuration_error(self):
+        with self.assertRaises(admission.LimitsError):
+            gate(entry(), load_per_cpu=0.1, max_load_factor=0)
+
+
 def exhausted_ledger(provider, now):
     return {
         "readings": {provider: {"windows": {"hour": {"used_pct": 100}}, "read_at": now}},
@@ -609,15 +725,39 @@ class StoreLabelsTest(unittest.TestCase):
         store = stored(self.db, [("app", 7, "open")])
         self.addCleanup(store.close)
         with self.assertRaises(board.StoreError):
-            drive._store_labels(store, 2000.0)("pr", "app", 12)
+            drive.store_labels(store, 2000.0)("pr", "app", 12)
 
     def test_a_row_with_a_linked_pull_skips_as_unreadable(self):
         store = stored(self.db, [("app", 7, "open")])
         self.addCleanup(store.close)
         candidate = entry(row_=drive_row_with_pulls(row(), (("app", 12),)))
-        gated = gate(candidate, read_labels=drive._store_labels(store, 2000.0))
+        gated = gate(candidate, read_labels=drive.store_labels(store, 2000.0))
         self.assertEqual((gated.verdict, gated.code), ("skip", "hold"))
         self.assertIn("unreadable", gated.reason)
+
+    def test_the_live_reader_checks_pull_holds_and_leaves_issue_reads_cached(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        live = mock.Mock()
+        read = drive.store_labels(store, 2000.0, pull_labels=live)
+        self.assertEqual(read("issue", "app", 7), [])
+        live.assert_not_called()
+        candidate = entry(row_=drive_row_with_pulls(row(), (("app", 12), ("app", 13))))
+        for second, reason in (
+            ([], None),
+            (["hold"], "carries hold on app#13"),
+            (ValueError("unavailable"), "unreadable"),
+        ):
+            with self.subTest(second=second):
+                live.reset_mock()
+                live.side_effect = [[], second]
+                gated = gate(candidate, read_labels=read)
+                self.assertEqual(live.call_args_list, [mock.call("app", 12), mock.call("app", 13)])
+                if reason is None:
+                    self.assertNotEqual(gated.code, "hold")
+                else:
+                    self.assertEqual((gated.verdict, gated.code), ("skip", "hold"))
+                    self.assertIn(reason, gated.reason)
 
 
 class PassWiringTest(unittest.TestCase):

@@ -1200,12 +1200,55 @@ class LabelBootstrap(unittest.TestCase):
             path=self.parent, git=git, forge=forge, tracker=tracker, create_remote=True
         )
         self.assertEqual((code, err), (0, ""))
-        self.assertIn(("ensure_labels", f"operator/{FIXTURE}"), tracker.calls)
+        self.assertIn(("ensure_labels", f"operator/{FIXTURE}", "hold"), tracker.calls)
         self.assertIn(f"created label ready on operator/{FIXTURE}\n", out)
         self.assertIn(f"created label priority:backlog on operator/{FIXTURE}\n", out)
         self.assertLess(out.index("created remote"), out.index("created label ready"))
         self.assertLess(out.index("set origin to"), out.index("created label ready"))
         self.assertIn("next: korapy doctor", out)
+
+    def test_bootstrap_labels_reads_the_configured_hold_label(self):
+        with open(os.path.join(self.parent, "korapy.toml"), "w", encoding="utf-8") as handle:
+            handle.write(
+                '[[repo]]\nname = "demo"\ntracker.repo = "acme/demo"\n'
+                '\n[repo.board]\nhold_label = "paused"\n'
+            )
+        self.assertEqual(new._resolved_hold_label(self.parent, "demo"), "paused")
+        tracker = FakeTracker()
+        with redirect_stdout(io.StringIO()) as out:
+            changed, refused = new._bootstrap_labels(
+                "acme/demo", tracker, hold_label=new._resolved_hold_label(self.parent, "demo")
+            )
+        self.assertTrue(changed)
+        self.assertFalse(refused)
+        self.assertIn(("ensure_labels", "acme/demo", "paused"), tracker.calls)
+        self.assertIn("created label paused on acme/demo\n", out.getvalue())
+        self.assertNotIn("created label hold on acme/demo\n", out.getvalue())
+
+    def test_bootstrap_labels_without_a_setting_reads_the_default_hold(self):
+        self.assertIsNone(new._resolved_hold_label(self.parent, "missing"))
+        tracker = FakeTracker()
+        with redirect_stdout(io.StringIO()):
+            new._bootstrap_labels("acme/demo", tracker, hold_label=None)
+        self.assertIn(("ensure_labels", "acme/demo", None), tracker.calls)
+
+    def test_a_colliding_hold_label_is_a_usage_error(self):
+        tracker = FakeTracker()
+        with redirect_stdout(io.StringIO()):
+            with self.assertRaises(new.NewError) as ctx:
+                new._bootstrap_labels("acme/demo", tracker, hold_label="ready")
+        self.assertIn("collides", str(ctx.exception))
+
+    def test_a_colliding_hold_label_exits_4(self):
+        git = FakeGit(root=self.parent, status="?? README.md\n")
+        forge = FakeForge(user="operator")
+        tracker = FakeTracker(ensure_error=ValueError("board.hold_label collides"))
+        code, out, err = run_new(
+            path=self.parent, git=git, forge=forge, tracker=tracker, create_remote=True
+        )
+        self.assertEqual(code, 4)
+        self.assertIn("collides", err)
+        self.assertEqual(len(forge.created), 1)
 
     def test_refused_labels_are_exit_1_with_fix_lines(self):
         git = FakeGit(root=self.parent, status="?? README.md\n")
@@ -1278,7 +1321,7 @@ class LabelBootstrap(unittest.TestCase):
             resume=True,
         )
         self.assertEqual((code, err), (0, ""))
-        self.assertIn(("ensure_labels", f"operator/{FIXTURE}"), tracker.calls)
+        self.assertIn(("ensure_labels", f"operator/{FIXTURE}", "hold"), tracker.calls)
         self.assertIn(f"created label ready on operator/{FIXTURE}\n", out)
 
     def test_conflicting_origin_never_reaches_the_labels(self):
@@ -1836,6 +1879,47 @@ class TemplateDir(unittest.TestCase):
         self.assertEqual((code, err.getvalue()), (0, ""))
         with open(os.path.join(self.target(), "README.md"), encoding="utf-8") as handle:
             self.assertIn("# demo", handle.read())
+
+
+class ProductionCallerTagTest(unittest.TestCase):
+    """The setup forge and tracker tag their calls `new`.
+
+    The `korapy new` verbs' traffic must read apart from the drive
+    loop's own reads in `gh-calls`, so both production runners thread
+    the setup caller tag through the reset-wait retry.
+    """
+
+    def test_production_forge_tags_new(self):
+        from korapy.github import gh
+
+        seen = {}
+
+        def recording(args, **kwargs):
+            seen.update(kwargs)
+            return "{}"
+
+        with mock.patch.object(gh, "paced_run_with_reset_wait", side_effect=recording):
+            with mock.patch.object(gh, "_default_budget_s", return_value=0):
+                self.assertTrue(new._production_forge().repo_exists("acme/app"))
+        self.assertEqual(seen.get("caller"), "new")
+
+    def test_production_tracker_tags_new(self):
+        import json
+
+        from korapy.github import gh
+        from tests.test_tracker import item_payload
+
+        seen = {}
+
+        def recording(args, **kwargs):
+            seen.update(kwargs)
+            return json.dumps(item_payload(7))
+
+        with mock.patch.object(gh, "paced_run_with_reset_wait", side_effect=recording):
+            with mock.patch.object(gh, "_default_budget_s", return_value=0):
+                item = new._production_tracker().item("acme/app", 7)
+        self.assertEqual(sorted(item.labels), ["priority:high", "ready"])
+        self.assertEqual(seen.get("caller"), "new")
 
 
 if __name__ == "__main__":

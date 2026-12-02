@@ -47,7 +47,9 @@ AGENT_ID_VAR = "KORAPY_AGENT_ID"
 #: The unit's environment entry naming its own session leaf, read by
 #: `korapy review record` as the default `--session`: the gate binds
 #: a record to the session that wrote it, so the reviewer passes its
-#: own leaf without spelling a host path.
+#: own leaf without spelling a host path. The gh shim reads the same
+#: entry for the session's role file (`github.ghshim.SESSION_ENV`);
+#: the copies agree by test.
 SESSION_VAR = "KORAPY_SESSION"
 
 #: The session file holding the prompt role the launch ran with, so a
@@ -152,11 +154,15 @@ class Budget:
     recomputes them. When no host budget is configured `host` and
     `share` are None while `project` still names the key: the gate
     passes everything and the launch sets no slice or limit properties.
+    `note` names the built-in default price when the launched role has
+    no configured charge, else empty: the pass appends it to the start
+    row so an allowed launch names its default like a refusal does.
     """
 
     host: resources.Usage | None
     share: resources.Usage | None
     project: str
+    note: str = ""
 
 
 @dataclass(frozen=True)
@@ -212,7 +218,7 @@ def target(root, repo, env=None, flags=None):
 def _leaves(tgt, number):
     """Every leaf session of the ticket, through the one session resolver."""
     try:
-        return paths.ticket_sessions(tgt.repo, number)
+        return prompts.ticket_sessions(tgt.repo, number)
     except paths.PathError as err:
         raise LaunchError(str(err)) from None
 
@@ -220,7 +226,7 @@ def _leaves(tgt, number):
 def _newest(tgt, number, role):
     """The ticket's newest session dir of `role`, or None."""
     try:
-        return paths.newest_session(tgt.repo, number, role)
+        return prompts.newest_session(tgt.repo, number, role)
     except paths.PathError as err:
         raise LaunchError(str(err)) from None
 
@@ -352,7 +358,8 @@ def _slice_props(decided, roles, role, controllers_read):
     if decided.host is None:
         return {}
     available = units.delegated_controllers(read=controllers_read)
-    charge = roles.get(prompts.DEFAULT_ROLE if role is None else role) or resources.Usage()
+    name = prompts.DEFAULT_ROLE if role is None else role
+    charge, _defaulted = resources.role_charge(roles, name)
     return {
         "slice": units.project_slice(decided.project),
         "memory_max": charge.memory_mb,
@@ -387,29 +394,6 @@ def _ensure_slices(decided, run):
     )
 
 
-def _require_role_price(tgt, role, where):
-    """Refuse an unpriced role while a host budget is set (exit 4).
-
-    With a host budget every launch is charged by role: a role with no
-    ``[resources.role.<name>]`` table would run free and set no per-agent
-    limits, so the launch refuses instead, naming the role, the missing
-    table and the host config file. With no host budget the gate passes
-    everything and unpriced roles launch untouched. Unknown roles are
-    not priced either, but they stay a ``LimitsError`` from the budget
-    gate: no table could exist for them.
-    """
-    name = prompts.DEFAULT_ROLE if role is None else role
-    if name not in prompts.ROLES:
-        return
-    tables = tgt.resolved.resources
-    if tables is None or name not in tables.roles:
-        raise LaunchError(
-            f"role {name!r} has no [resources.role.{name}] price in {where}: "
-            "the host budget is set, so every launch is charged; "
-            "add the table to price this role"
-        )
-
-
 def admit(
     tgt,
     number,
@@ -421,6 +405,7 @@ def admit(
     now_fn=None,
     pressure_fn=None,
     controllers_read=None,
+    idle=None,
 ):
     """Refuse a ticket that is already live, a pressured host, or a host with no free slot.
 
@@ -441,11 +426,17 @@ def admit(
     the CLI passes the production reader. With no host budget the gate
     passes everything and the pressure seam is never called. `role` is
     the prompt role being launched, None reading as worker: the budget
-    prices its charge. `controllers_read(path)` reads the delegated
+    prices its charge, an unpriced role at its built-in default (named
+    in the refusal reason and in the returned note). `idle` names the
+    other projects with no
+    startable candidate in the pass: their unused share joins this
+    launch's cap. `controllers_read(path)` reads the delegated
     controllers, None reading the real file: with a host budget a
     missing required controller refuses here (exit 4), before the
     launch makes any worktree or session. With no host budget the
-    delegation is never read. Returns the decided `Budget`.
+    delegation is never read. Returns the decided `Budget`, its `note`
+    naming the built-in default price when the launched role has no
+    configured charge.
     """
     registered = projects.load_all()
     cfg = registry.config(tgt.resolved)
@@ -469,7 +460,6 @@ def admit(
         shares = projects.budget_shares(registered, total_cap=tgt.resolved["admission.total_cap"])
         limits = resources.join(base, shares, ledger.get("foreign", []), where=where)
         now = (now_fn or time.time)()
-        _require_role_price(tgt, role, where)
         units.delegated_controllers(read=controllers_read)
     refusal = disk.refusal_text(tgt.resolved, usage=usage)
     if refusal is not None:
@@ -504,16 +494,25 @@ def admit(
     if limits is None or now is None:
         return Budget(host=None, share=None, project=key)
     charged = _charged_usage(key, own_prefix, registered, list_fn, limits.roles, cfg, now)
+    role_name = prompts.DEFAULT_ROLE if role is None else role
     budget = resources.admit(
-        resources.Request(project=key, role=prompts.DEFAULT_ROLE if role is None else role),
+        resources.Request(project=key, role=role_name),
         charged,
         limits,
         now,
         pressure=(pressure_fn() if pressure_fn is not None else None),
+        idle=idle,
     )
     if not budget.allowed:
         raise CapFull(budget.reason)
-    return Budget(host=limits.host, share=resources.share_cap(limits, key, now), project=key)
+    _, defaulted = resources.role_charge(limits.roles, role_name)
+    note = resources.default_note(role_name, budget.cost) if defaulted else ""
+    return Budget(
+        host=limits.host,
+        share=resources.share_cap(limits, key, now, used=charged.by_project, idle=idle),
+        project=key,
+        note=note,
+    )
 
 
 def _ticket_root(tgt, number):
@@ -555,6 +554,41 @@ def unproven(tgt, number, *, list_fn):
             if name not in logged and name not in seen:
                 seen.append(name)
     return seen
+
+
+def _logged_units(tgt, number):
+    """Every unit the ticket's session logs prove this ticket started.
+
+    The proof-of-ownership set: the holder gate fires only on live
+    holders outside it, so resuming the session a still-running unit
+    of our own runs never trips on itself.
+    """
+    logged = set()
+    for session in _leaves(tgt, number):
+        logged.update(units.started_units(session.path))
+    return logged
+
+
+def _foreign_holder(tgt, number, workdir, *, run):
+    """The live unit holding `workdir` that this ticket did not start, else None.
+
+    The holder comes from the one worktree-ownership resolver
+    (`units.live_holder`), which sees every launcher's units, not
+    only the registry. A holder the ticket's own logs prove ours
+    reads as ours: admission already refuses a live unit of our own,
+    so the gate stays silent for it and the start proceeds.
+    """
+    holder = units.live_holder(os.path.realpath(workdir), run=run)
+    if holder is None or holder in _logged_units(tgt, number):
+        return None
+    return holder
+
+
+def _held_refusal(tgt, number, holder, workdir):
+    """The UnitExists (exit 2) refusal for a worktree a live unit holds."""
+    return units.UnitExists(
+        f"#{number} of {tgt.repo} worktree {workdir} is held by live unit {holder}"
+    )
 
 
 def _env(adapter, session, unit, extra=None):
@@ -874,8 +908,9 @@ def launch(
     pressure_fn=None,
     ssh_probe=None,
     gh_login=None,
+    idle=None,
 ):
-    """Start a new agent for ticket `number`. Returns `(unit, workdir)`.
+    """Start a new agent for ticket `number`. Returns `(unit, workdir, note)`.
 
     Admission runs under the spawn lock, once before the worktree is made
     and once right before the unit starts, so two launches never race on
@@ -907,7 +942,9 @@ def launch(
     worktree, no unit on a bad profile); with no `[profiles.*]`
     declaration and no flag, the missing default fails fast (exit 4)
     naming the fix. Every launch records the resolved profile next to
-    the runtime record, so a resume without flags reruns it.
+    the runtime record, so a resume without flags reruns it. `note`
+    names the built-in default price when the launched role has no
+    configured charge, else empty.
     """
     factory = prompt if callable(prompt) else None
     if factory is None:
@@ -957,6 +994,7 @@ def launch(
                 now_fn=now_fn,
                 pressure_fn=pressure_fn,
                 controllers_read=controllers_read,
+                idle=idle,
             )
         raise
     adapter = _adapter(selection.runtime)
@@ -978,6 +1016,7 @@ def launch(
             now_fn=now_fn,
             pressure_fn=pressure_fn,
             controllers_read=controllers_read,
+            idle=idle,
         )
         chains = selection.chains
         workdir, branch = worktrees.ensure_worktree(
@@ -1004,7 +1043,11 @@ def launch(
             now_fn=now_fn,
             pressure_fn=pressure_fn,
             controllers_read=controllers_read,
+            idle=idle,
         )
+        held_by = _foreign_holder(tgt, number, workdir, run=run)
+        if held_by is not None:
+            raise _held_refusal(tgt, number, held_by, workdir)
         prompt = prompts.with_heartbeat(prompt)
         leaves = _leaves(tgt, number)
         try:
@@ -1094,7 +1137,7 @@ def launch(
                 _drop_session_id(session)
             _close_never_started(unit)
             raise
-    return unit, workdir
+    return unit, workdir, decided.note
 
 
 def _drop_session_id(session):
@@ -1176,6 +1219,32 @@ def _recorded_runtime_config(session):
     return raw
 
 
+def _check_kept_runtime(profile_name, runtime, kept, session):
+    """Refuse a flagged resume that would carry recorded extras onto another runtime.
+
+    `runtime` is the resumed run's effective runtime and `kept` the launch's
+    recorded `--runtime-config`. A resume that stays on the session's recorded
+    runtime re-applies the extras verbatim, free-form keys included; a resume
+    onto another runtime re-validates them against the new adapter's schema,
+    so one runtime's keys never land in another's config. Unknown keys fail
+    exit 4 naming the key and the runtime, instead of silently running
+    without them. Refusing rewrites nothing: validation runs before the
+    session config and the profile record are touched.
+    """
+    if not kept:
+        return
+    if runtime == runtimes.recorded(session):
+        return
+    try:
+        profiles.validate_options(profile_name, runtime, kept)
+    except profiles.ProfileError as err:
+        raise LaunchError(
+            f"cannot resume onto runtime {runtime!r} with the launch's "
+            f"recorded runtime config: {err}; "
+            f"resume without --profile/--runtime or start a fresh launch"
+        ) from None
+
+
 def _session_config(adapter, options, runtime_config, chains):
     """The per-launch config: profile options under `--runtime-config`, chains on top.
 
@@ -1206,7 +1275,7 @@ def _write_session(
     id and the run's id cannot differ.
     """
     try:
-        os.makedirs(session, exist_ok=True)
+        paths.ensure_dir(session)
         paths.atomic_write_text(os.path.join(session, "prompt.md"), prompt)
         runtimes.record(session, runtime)
         if role is not None:
@@ -1253,10 +1322,13 @@ def resume(
     controllers_read=None,
     ssh_probe=None,
     gh_login=None,
+    idle=None,
 ):
     """Resume ticket `number`'s newest session of `role` in a new unit.
 
-    Returns `(unit, workdir)`. `role` None resumes the worker session.
+    Returns `(unit, workdir, note)`. `role` None resumes the worker
+    session. `note` names the built-in default price when the resumed
+    role has no configured charge, else empty.
     Without flags the run reuses the profile the session recorded at
     launch (runtime and model head), so a session started under an
     override keeps its setup after the override expires; a session from
@@ -1267,9 +1339,13 @@ def resume(
     or `--runtime` also rebuilds the session config from the new
     profile's options, the launch's recorded `--runtime-config` (still
     winning over the new options) and chains through `_session_config`;
-    any other resume keeps the recorded setup. The new adapter's resume
-    handle is checked before anything is rewritten, so a refused flagged
-    resume leaves the session untouched. A lone `--runtime` still needs a
+    any other resume keeps the recorded setup. When the resumed run
+    switches runtimes, the recorded extras are re-validated against the
+    new runtime's schema first: unknown keys refuse the resume (exit 4)
+    naming the key and the runtime, so one runtime's keys never land in
+    another's config. The new adapter's resume handle is checked before
+    anything is rewritten, so a refused flagged resume leaves the session
+    untouched. A lone `--runtime` still needs a
     selected profile to refine: with no declared or selected profile the
     missing default fails fast (exit 4) the same way a launch does.
     The reviewer mode is the one the launch ran with: a resumed reviewer
@@ -1344,6 +1420,7 @@ def resume(
             now_fn=now_fn,
             pressure_fn=pressure_fn,
             controllers_read=controllers_read,
+            idle=idle,
         )
         workdir, _branch = worktrees.ensure_worktree(
             tgt.clone,
@@ -1365,7 +1442,11 @@ def resume(
             now_fn=now_fn,
             pressure_fn=pressure_fn,
             controllers_read=controllers_read,
+            idle=idle,
         )
+        held_by = _foreign_holder(tgt, number, workdir, run=run)
+        if held_by is not None:
+            raise _held_refusal(tgt, number, held_by, workdir)
         # A concurrent launch of this ticket may have added a newer
         # generation between the pre-lock read and this lock: resolve
         # the newest session again here, so the mode started is the
@@ -1387,6 +1468,7 @@ def resume(
             if profile is not None or runtime is not None:
                 try:
                     kept = _recorded_runtime_config(session)
+                    _check_kept_runtime(selection.profile.name, selection.runtime, kept, session)
                     adapter.write_config(
                         session,
                         _session_config(adapter, selection.profile.options, kept, selection.chains),
@@ -1473,7 +1555,7 @@ def resume(
         except Exception:
             _close_never_started(unit)
             raise
-    return unit, workdir
+    return unit, workdir, decided.note
 
 
 def stop(tgt, number, *, list_fn, stop_fn):

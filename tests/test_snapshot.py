@@ -13,7 +13,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
-from korapy import cli, registry, resources as R, settings, snapshot
+from korapy import cli, projects, registry, resources as R, settings, snapshot
 
 T0 = 1_800_000_000.0
 HOST = "host-1"
@@ -53,6 +53,8 @@ def entry(
         "ended_at": None if state != "finished" else T0 - 5,
         "outcome": None if state != "finished" else "ok",
         "pr": None,
+        "unit_cpu_s": None,
+        "unit_cpu_at": None,
     }
     return data
 
@@ -205,7 +207,7 @@ class FullDocument(unittest.TestCase):
         self.assertEqual(
             doc,
             {
-                "schema_version": 6,
+                "schema_version": 10,
                 "fleet_header": {
                     "host": HOST,
                     "now": T0,
@@ -228,6 +230,8 @@ class FullDocument(unittest.TestCase):
                         "derived": "stalled",
                         "idle_s": 700,
                         "doing": "working",
+                        "command": None,
+                        "command_age_s": None,
                         "started_at": T0 - 100,
                         "last_seen": T0 - 700,
                         "note": "working",
@@ -246,6 +250,8 @@ class FullDocument(unittest.TestCase):
                         "derived": "working",
                         "idle_s": 10,
                         "doing": "working",
+                        "command": None,
+                        "command_age_s": None,
                         "started_at": T0 - 100,
                         "last_seen": T0 - 10,
                         "note": "working",
@@ -264,6 +270,8 @@ class FullDocument(unittest.TestCase):
                         "derived": "finished",
                         "idle_s": 10,
                         "doing": "working",
+                        "command": None,
+                        "command_age_s": None,
                         "started_at": T0 - 100,
                         "last_seen": T0 - 10,
                         "note": "working",
@@ -307,6 +315,28 @@ class FullDocument(unittest.TestCase):
                 },
                 "drive": {"error": "drive section not collected"},
                 "tickets": [],
+                "projects": {"error": "projects section not collected"},
+                "needs_you": {
+                    "items": [
+                        {
+                            "kind": "agent-lost",
+                            "project": "proj-a",
+                            "ref": "repo-b#2",
+                            "title": "working",
+                            "why": "The process is gone and no exit was recorded.",
+                            "do": "Resume it, or release the claim.",
+                            "since": T0 - 700,
+                            "link": "#/a/a2",
+                        }
+                    ],
+                    "verdict": {
+                        "needs_you": 1,
+                        "running": 1,
+                        "waiting": 0,
+                        "held": 0,
+                        "sentence": "1 thing needs you (1 running, 0 waiting, 0 held).",
+                    },
+                },
                 "attention": {
                     "state": "unknown",
                     "needs_decision": "unknown",
@@ -314,6 +344,7 @@ class FullDocument(unittest.TestCase):
                     "research": "unknown",
                     "coordinator_handled": "unknown",
                     "doctor_failing": "unknown",
+                    "held_attention": "unknown",
                     "items": "unknown",
                 },
                 "plan": {
@@ -322,6 +353,11 @@ class FullDocument(unittest.TestCase):
                     "waits": "unknown",
                     "next_pass_in_s": "unknown",
                     "starts_remaining": "unknown",
+                },
+                "github": {
+                    "buckets": {"rest": None, "graphql": None},
+                    "read_at": None,
+                    "pacing": {"cooldown_remaining_s": 0.0, "limited": False},
                 },
                 "holds": {
                     "loop": {
@@ -332,6 +368,18 @@ class FullDocument(unittest.TestCase):
                     },
                     "tickets": "unknown",
                     "area_locks": "unknown",
+                },
+                "limits": {
+                    "verdict": [],
+                    "provider": {
+                        "so_what": "New starts use provider-a. The tick marks the 90% line where a provider reads low.",
+                        "low_pct": 90,
+                    },
+                    "github": {
+                        "so_what": "No reading yet; the first GitHub call records the budget."
+                    },
+                    "slots": {"so_what": None},
+                    "disk": {"so_what": "The " + state + " disk is 40% full."},
                 },
                 "resources": {
                     "schema_version": 1,
@@ -394,9 +442,13 @@ class FullDocument(unittest.TestCase):
                 "disk",
                 "drive",
                 "tickets",
+                "projects",
+                "needs_you",
                 "attention",
                 "plan",
+                "github",
                 "holds",
+                "limits",
             ],
         )
 
@@ -419,6 +471,8 @@ class FullDocument(unittest.TestCase):
                     "derived": "working",
                     "idle_s": 10,
                     "doing": "working",
+                    "command": None,
+                    "command_age_s": None,
                     "started_at": T0 - 100,
                     "last_seen": T0 - 10,
                     "note": "working",
@@ -452,7 +506,7 @@ class FullDocument(unittest.TestCase):
             resources_view=made,
             drive_view={"last_exit": 0},
         )
-        self.assertEqual(doc["schema_version"], 6)
+        self.assertEqual(doc["schema_version"], 10)
         self.assertEqual(
             doc["resources"]["pressure"],
             {
@@ -511,6 +565,8 @@ class FullDocument(unittest.TestCase):
                 "derived": "idle",
                 "idle_s": "unknown",
                 "doing": "unknown",
+                "command": None,
+                "command_age_s": None,
                 "started_at": None,
                 "last_seen": None,
                 "note": None,
@@ -580,6 +636,88 @@ class SectionErrors(unittest.TestCase):
         doc = doc_of(registry_view=rows, settings=config(count=False))
         self.assertEqual(doc["capacity"]["live"], 0)
         self.assertEqual(doc["capacity"]["by_project"], {})
+
+    def test_quiet_bound_rides_the_header_when_given(self):
+        doc = doc_of(stale_s=900)
+        self.assertEqual(doc["fleet_header"]["stale_s"], 900)
+
+    def test_quiet_bound_key_is_absent_by_default(self):
+        doc = doc_of()
+        self.assertNotIn("stale_s", doc["fleet_header"])
+
+
+class ProjectsSection(unittest.TestCase):
+    def test_projects_section_lists_modes(self):
+        rows = [
+            {"name": "proj-a", "mode": "labels"},
+            {"name": "proj-b", "mode": "board"},
+            {"name": "proj-c", "mode": None},
+        ]
+        self.assertEqual(doc_of(projects_view=rows)["projects"], rows)
+
+    def test_projects_section_error_body_on_failure(self):
+        doc = doc_of(projects_view=ValueError("registry gone"))
+        self.assertEqual(doc["projects"], {"error": "registry gone"})
+        self.assertIsInstance(doc["agents"], list)
+
+
+class CapacityShares(unittest.TestCase):
+    """Ticket 793: the capacity section carries the fleet shares.
+
+    `project_shares` rides the snapshot from the registry so the
+    dashboard names each project's configured and effective share
+    beside its live agents. Without registrations the key stays
+    absent, so older collectors keep their shape.
+    """
+
+    def shares(self):
+        return [
+            {
+                "name": "project-a",
+                "weight": 80,
+                "configured": 80.0,
+                "effective": 100.0,
+                "ceiling": 3,
+            },
+            {
+                "name": "project-b",
+                "weight": 20,
+                "configured": 20.0,
+                "effective": 0.0,
+                "ceiling": 0,
+            },
+        ]
+
+    def test_shares_ride_the_capacity_section(self):
+        doc = doc_of(project_shares=self.shares())
+        self.assertEqual(doc["capacity"]["shares"], self.shares())
+        self.assertIn("by_project", doc["capacity"])
+
+    def test_no_shares_means_no_key(self):
+        doc = doc_of()
+        self.assertNotIn("shares", doc["capacity"])
+
+    def test_an_empty_registry_collects_no_shares(self):
+        with (
+            mock.patch("korapy.snapshot._settings_root", return_value=None),
+            mock.patch("korapy.settings.load", return_value=resolved_settings()),
+            mock.patch("korapy.projects.load_all", return_value=[]),
+            mock.patch("korapy.units.list_units", return_value=[]),
+            mock.patch("korapy.registry.config", return_value=registry.default_config()),
+            mock.patch("korapy.registry.visible", return_value=default_rows()),
+            mock.patch("korapy.accounts.providers", return_value=[]),
+            mock.patch("korapy.quota_ledger.load", return_value={}),
+            mock.patch("korapy.quotacli.snapshot", return_value=quota_view()),
+            mock.patch("korapy.drivestate.drive_status", return_value={}),
+            mock.patch("korapy.coordevents.unresolved", return_value=[]),
+            mock.patch("korapy.doctorrecord.load_last_checks", return_value=None),
+            mock.patch("korapy.resources.read_pressure", return_value=(doc_pressure(), [])),
+            mock.patch("korapy.snapshot.default_measured", return_value=None),
+            mock.patch("korapy.snapshot.default_board_titles", return_value={}),
+            mock.patch("korapy.snapshot.default_repo_maps", return_value={}),
+        ):
+            kwargs = snapshot.collect_kwargs()
+        self.assertIsNone(kwargs["project_shares"])
 
 
 class AgentTitleTest(unittest.TestCase):
@@ -1159,7 +1297,7 @@ class MappingLimitsBranch(unittest.TestCase):
                     )
         self.assertEqual(R.LimitsError.exit_code, 4)
 
-    def test_missing_or_null_roles_charge_zero(self):
+    def test_missing_or_null_roles_charge_the_default(self):
         rows = view((entry("a1", role="worker"), "live"))
         host = {"cpu_m": 8000, "memory_mb": 16000, "pids": 4096}
         for limits in ({"host": dict(host)}, {"host": dict(host), "roles": None}):
@@ -1174,7 +1312,9 @@ class MappingLimitsBranch(unittest.TestCase):
                     live_by_owner={"proj-a": ["a1"]},
                     project_names={"proj-a"},
                 )
-                self.assertEqual(section["charged"], {"cpu_m": 0, "memory_mb": 0, "pids": 0})
+                self.assertEqual(
+                    section["charged"], {"cpu_m": 1000, "memory_mb": 2048, "pids": 100}
+                )
 
     def test_non_limits_and_a_non_mapping_listing_raise(self):
         rows = view((entry("a1", role="worker"), "live"))
@@ -1342,12 +1482,16 @@ class CliExits(unittest.TestCase):
                 "disk",
                 "drive",
                 "tickets",
+                "projects",
+                "needs_you",
                 "attention",
                 "plan",
+                "github",
                 "holds",
+                "limits",
             ],
         )
-        self.assertEqual(doc["schema_version"], 6)
+        self.assertEqual(doc["schema_version"], 10)
         self.assertEqual(len(doc["agents"]), 1)
         self.assertEqual(doc["drive"], {"last_exit": 0})
         self.assertEqual(doc["resources"]["schema_version"], 1)
@@ -1394,7 +1538,10 @@ class CliExits(unittest.TestCase):
             mock.patch("korapy.registry.visible", side_effect=OSError("gone")),
             mock.patch("korapy.accounts.providers", side_effect=OSError("gone")),
             mock.patch("korapy.settings.load", return_value=resolved_settings()),
-            mock.patch("korapy.projects.load_all", return_value=[]),
+            mock.patch(
+                "korapy.projects.load_all",
+                side_effect=projects.ProjectsError("gone"),
+            ),
             mock.patch("korapy.units.list_units", return_value=[]),
             mock.patch("korapy.paths.state_dir", side_effect=OSError("gone")),
             mock.patch(
@@ -1428,6 +1575,171 @@ class CliExits(unittest.TestCase):
         ):
             self.assertEqual(cli.main(["snapshot", "--json"]), 0)
         self.assertEqual(json.loads(out.getvalue())["drive"], {"last_exit": 0})
+
+
+class BusyCommandRows(unittest.TestCase):
+    """Ticket 1089: a live, busy unit reads its command, never stalled."""
+
+    UNIT = "korapy-agent-lib-5"
+
+    def rows(self):
+        return view(
+            (entry(self.UNIT, age=900, note=""), "live"),
+            (entry("idle-1", age=900, note=""), "stale"),
+        )
+
+    def trees(self, alive=True, procs=()):
+        return {self.UNIT: {"alive": alive, "procs": list(procs)}}
+
+    def by_id(self, doc):
+        return {row["id"]: row for row in doc["agents"]}
+
+    def test_busy_row_names_the_command_and_its_age(self):
+        procs = [{"pid": 101, "age_s": 840.0, "cpu_s": 300.0, "argv": ["make", "check"]}]
+        rows = self.by_id(doc_of(registry_view=self.rows(), unit_trees=self.trees(procs=procs)))
+        busy, idle = rows[self.UNIT], rows["idle-1"]
+        self.assertEqual(busy["state"], "live")
+        self.assertEqual(busy["derived"], "working")
+        self.assertEqual(busy["doing"], "make check, 14 min")
+        self.assertEqual(busy["command"], "make check")
+        self.assertEqual(busy["command_age_s"], 840.0)
+        self.assertEqual(idle["derived"], "stalled")
+        self.assertIsNone(idle["command"])
+        self.assertIsNone(idle["command_age_s"])
+
+    def test_non_live_rows_carry_no_command(self):
+        procs = [{"pid": 101, "age_s": 840.0, "cpu_s": 300.0, "argv": ["make", "check"]}]
+        rows = view(
+            (entry(self.UNIT, state="stale", age=900, note=""), "stale"),
+            (entry("done-1", state="finished", age=900, note=""), "finished"),
+        )
+        got = self.by_id(doc_of(registry_view=rows, unit_trees=self.trees(procs=procs)))
+        for row in got.values():
+            self.assertIsNone(row["command"])
+            self.assertIsNone(row["command_age_s"])
+        self.assertEqual(got[self.UNIT]["derived"], "stalled")
+
+    def test_dead_unit_reads_no_command(self):
+        rows = self.by_id(doc_of(registry_view=self.rows(), unit_trees=self.trees(alive=False)))
+        self.assertIsNone(rows[self.UNIT]["command"])
+        self.assertIsNone(rows[self.UNIT]["command_age_s"])
+
+    def test_unknown_procs_row_carries_no_command(self):
+        trees = {self.UNIT: {"alive": True, "procs": None}}
+        rows = self.by_id(doc_of(registry_view=self.rows(), unit_trees=trees))
+        self.assertIsNone(rows[self.UNIT]["command"])
+        self.assertIsNone(rows[self.UNIT]["command_age_s"])
+
+    def test_old_hot_child_without_advance_carries_no_command(self):
+        procs = [{"pid": 101, "age_s": 2000.0, "cpu_s": 300.0, "argv": ["make", "check"]}]
+        rows = self.by_id(doc_of(registry_view=self.rows(), unit_trees=self.trees(procs=procs)))
+        self.assertIsNone(rows[self.UNIT]["command"])
+        self.assertIsNone(rows[self.UNIT]["command_age_s"])
+        self.assertEqual(rows[self.UNIT]["doing"], "unknown")
+
+    def test_old_child_with_advancing_cpu_names_the_command(self):
+        procs = [{"pid": 101, "age_s": 2000.0, "cpu_s": 300.0, "argv": ["make", "check"]}]
+        rows = view(
+            (
+                dict(entry(self.UNIT, age=900, note=""), unit_cpu_s=100.0, unit_cpu_at=T0 - 300),
+                "live",
+            ),
+            (entry("idle-1", age=900, note=""), "stale"),
+        )
+        got = self.by_id(doc_of(registry_view=rows, unit_trees=self.trees(procs=procs)))
+        self.assertEqual(got[self.UNIT]["command"], "make check")
+        self.assertEqual(got[self.UNIT]["command_age_s"], 2000.0)
+
+    def test_without_trees_rows_read_as_before(self):
+        rows = self.by_id(doc_of(registry_view=self.rows()))
+        self.assertIsNone(rows[self.UNIT]["command"])
+        self.assertEqual(rows[self.UNIT]["doing"], "unknown")
+
+    def test_other_host_trees_are_ignored(self):
+        procs = [{"pid": 101, "age_s": 840.0, "cpu_s": 300.0, "argv": ["make", "check"]}]
+        rows = view((entry(self.UNIT, age=900, note=""), "live"))
+        rows[0][0]["host"] = "host-2"
+        doc = doc_of(registry_view=rows, unit_trees=self.trees(procs=procs))
+        (row,) = doc["agents"]
+        self.assertIsNone(row["command"])
+
+    def test_mid_collect_registration_reads_heartbeat_only(self):
+        rows = view((entry(self.UNIT, age=900, note=""), "stale"))
+        got = self.by_id(doc_of(registry_view=rows, unit_trees={}))
+        self.assertEqual(got[self.UNIT]["derived"], "stalled")
+        self.assertIsNone(got[self.UNIT]["command"])
+        self.assertIsNone(got[self.UNIT]["command_age_s"])
+
+
+class DefaultUnitTrees(unittest.TestCase):
+    """Ticket 1089: the collector resolves unit ids and reads one table."""
+
+    UNIT = "korapy-agent-lib-5"
+
+    def test_unit_ids_under_known_prefixes_are_read(self):
+        from korapy import snapshot as snap
+
+        entries = [{"id": self.UNIT, "host": HOST}]
+        with mock.patch("korapy.units.tree_table", return_value="TABLE") as table:
+            self.assertEqual(snap.default_unit_trees(entries, ["korapy-agent-"], HOST), "TABLE")
+        table.assert_called_once_with([self.UNIT])
+
+    def test_foreign_and_other_host_ids_are_never_read(self):
+        from korapy import snapshot as snap
+
+        entries = [
+            {"id": "codex-abc", "host": HOST},
+            {"id": self.UNIT, "host": "host-2"},
+        ]
+        with mock.patch("korapy.units.tree_table", return_value={}) as table:
+            self.assertEqual(snap.default_unit_trees(entries, ["korapy-agent-"], HOST), {})
+        table.assert_called_once_with([])
+
+    def test_hostless_ids_are_never_read(self):
+        from korapy import snapshot as snap
+
+        entries = [{"id": self.UNIT}]
+        with mock.patch("korapy.units.tree_table", return_value={}) as table:
+            self.assertEqual(snap.default_unit_trees(entries, ["korapy-agent-"], HOST), {})
+        table.assert_called_once_with([])
+
+    def test_an_unreadable_table_reads_as_no_table(self):
+        from korapy import snapshot as snap
+
+        entries = [{"id": self.UNIT, "host": HOST}]
+        with mock.patch("korapy.units.tree_table", side_effect=OSError("no bus")):
+            self.assertIsNone(snap.default_unit_trees(entries, ["korapy-agent-"], HOST))
+
+    def test_collect_kwargs_forwards_the_table_to_visible(self):
+        seen = {}
+        view_rows = view((entry("a1", age=900, note=""), "stale"))
+
+        def fake_visible(now, cfg=None, **kw):
+            seen.update(kw)
+            return view_rows
+
+        with (
+            mock.patch("korapy.snapshot._settings_root", return_value=None),
+            mock.patch("korapy.settings.load", return_value=resolved_settings()),
+            mock.patch("korapy.projects.load_all", return_value=[]),
+            mock.patch("korapy.registry.load_all", return_value=[]),
+            mock.patch("korapy.units.tree_table", return_value="TABLE"),
+            mock.patch("korapy.units.list_units", return_value=[]),
+            mock.patch("korapy.registry.visible", side_effect=fake_visible),
+            mock.patch("korapy.accounts.providers", return_value=[]),
+            mock.patch("korapy.quota_ledger.load", return_value={}),
+            mock.patch("korapy.quotacli.snapshot", return_value=quota_view()),
+            mock.patch("korapy.drivestate.drive_status", return_value={}),
+            mock.patch("korapy.coordevents.unresolved", return_value=[]),
+            mock.patch("korapy.doctorrecord.load_last_checks", return_value=None),
+            mock.patch("korapy.resources.read_pressure", return_value=(doc_pressure(), [])),
+            mock.patch("korapy.snapshot.default_measured", return_value=None),
+            mock.patch("korapy.snapshot.default_board_titles", return_value={}),
+            mock.patch("korapy.snapshot.default_repo_maps", return_value={}),
+        ):
+            kwargs = snapshot.collect_kwargs()
+        self.assertEqual(kwargs["unit_trees"], "TABLE")
+        self.assertEqual(seen.get("trees"), "TABLE")
 
 
 if __name__ == "__main__":

@@ -86,19 +86,22 @@ def _tracker_for(entry, tracker_factory):
     return entry_tracker, None
 
 
-def _plan_repo(entry, entry_tracker, *, store, now, pulls_max_calls):
+def _plan_repo(entry, entry_tracker, *, store, now, pulls_max_calls, root=None):
     """List the repo's drift moves without writing.
 
     Returns ``(moves, notes, blocked, kind)``: ``blocked`` is the
-    outage or rejection line when the sweep cannot run for this repo
-    at all (``moves`` and ``notes`` are empty then), and ``kind`` is
-    ``"outage"``, ``"refused"`` or ``""``.
+    outage, rejection or usage line when the sweep cannot run for this
+    repo at all (``moves`` and ``notes`` are empty then), and ``kind``
+    is ``"outage"``, ``"refused"``, ``"usage"`` or ``""``. ``root``
+    adds the ops root's project file to the schema-age setting.
     """
     repo = entry.tracker_repo
     try:
-        schema = entry_tracker.board_schema()
+        schema = sync.cached_board_schema(store, entry_tracker, repo, now=now, root=root)
     except iface.TrackerRejected as err:
         return (), (), f"{repo}: {err}", "refused"
+    except settings.SettingsError as err:
+        return (), (), f"{repo}: {err}", "usage"
     except (iface.TrackerError, ValueError) as err:
         return (), (), f"{repo}: {err}", "outage"
     cards = []
@@ -157,7 +160,16 @@ def _plan_repo(entry, entry_tracker, *, store, now, pulls_max_calls):
 
 
 def _apply_repo(
-    entry, entry_tracker, *, store, out, err, now, pulls_max_calls, max_rounds=MAX_APPLY_ROUNDS
+    entry,
+    entry_tracker,
+    *,
+    store,
+    out,
+    err,
+    now,
+    pulls_max_calls,
+    max_rounds=MAX_APPLY_ROUNDS,
+    root=None,
 ):
     """Sweep one repo to completion. Returns ``(applied, problem)``.
 
@@ -165,18 +177,23 @@ def _apply_repo(
     recorded drift flags reconcile every round, so the last round
     proves the repo clean. ``applied`` counts the cards fixed;
     ``problem`` is ``"outage"``, ``"refused"``, ``"failed"`` (only
-    per-card failures, retried next pass) or ``""`` after the printed
-    lines. At most ``max_rounds`` rounds run: a tracker whose adds
-    never appear in the next poll makes every round look like
-    progress, so the cap stops the sweep and the leftover moves are
-    reported as lines instead of hammering the tracker.
+    per-card failures, retried next pass), ``"usage"`` (a broken
+    setting) or ``""`` after the printed lines. At most ``max_rounds``
+    rounds run: a tracker whose adds never appear in the next poll
+    makes every round look like progress, so the cap stops the sweep
+    and the leftover moves are reported as lines instead of hammering
+    the tracker. ``root`` adds the ops root's project file to the
+    schema-age setting.
     """
     repo = entry.tracker_repo
     try:
-        schema = entry_tracker.board_schema()
+        schema = sync.cached_board_schema(store, entry_tracker, repo, now=now, root=root)
     except iface.TrackerRejected as problem:
         _err(f"{repo}: {problem}", err)
         return 0, "refused"
+    except settings.SettingsError as problem:
+        _err(f"{repo}: {problem}", err)
+        return 0, "usage"
     except (iface.TrackerError, ValueError) as problem:
         _err(f"{repo}: {problem}", err)
         return 0, "outage"
@@ -223,7 +240,12 @@ def _apply_repo(
             break
     else:
         leftover, notes, blocked, _ = _plan_repo(
-            entry, entry_tracker, store=store, now=now, pulls_max_calls=pulls_max_calls
+            entry,
+            entry_tracker,
+            store=store,
+            now=now,
+            pulls_max_calls=pulls_max_calls,
+            root=root,
         )
         if blocked:
             _err(blocked, err)
@@ -365,11 +387,14 @@ def _sweep_body(
                         store=store,
                         now=now,
                         pulls_max_calls=pulls_max_calls,
+                        root=root,
                     )
                     if blocked:
                         _err(blocked, err)
                         if kind == "refused":
                             refused = True
+                        elif kind == "usage":
+                            usage = True
                         else:
                             outage = True
                         continue
@@ -388,12 +413,15 @@ def _sweep_body(
                         err=err,
                         now=now,
                         pulls_max_calls=pulls_max_calls,
+                        root=root,
                     )
                     applied_total += applied
                     if problem == "outage":
                         outage = True
                     elif problem == "refused":
                         refused = True
+                    elif problem == "usage":
+                        usage = True
                     elif problem == "failed":
                         failed = True
             except (board.StoreError, sqlite3.Error) as exc:
@@ -420,7 +448,7 @@ def cmd_sweep(args: argparse.Namespace) -> int:
         root,
         args.repo,
         entry_factory=functools.partial(trackers.setup_entry, root, git=syncli._git),
-        tracker_factory=trackers.setup_tracker,
+        tracker_factory=functools.partial(trackers.setup_tracker, caller="board"),
         open_store=board.open_store,
         out=sys.stdout,
         err=sys.stderr,

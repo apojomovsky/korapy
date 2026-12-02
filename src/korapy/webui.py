@@ -15,8 +15,22 @@ from dataclasses import dataclass
 from importlib import resources
 
 #: The files that ship the dashboard, and the only names the UI routes
-#: ever serve. `index.html` answers `/`; the rest answer `/ui/<name>`.
-WEB_FILES = ("index.html", "app.css", "app.js", "api.js", "fmt.js", "views.js")
+#: ever serve. The shell document is `next/index.html`: it answers
+#: both `/` and `/next` (the one-release alias); the rest of `next/`
+#: answer `/ui/next/<name>` (assets). The shared modules `api.js` and
+#: `fmt.js` answer `/ui/<name>`; the new views import them.
+WEB_FILES = (
+    "api.js",
+    "fmt.js",
+    "next/index.html",
+    "next/agent.js",
+    "next/app.js",
+    "next/home.js",
+    "next/words.js",
+    "next/tokens.css",
+    "next/components.css",
+    "next/theme.js",
+)
 
 #: The generated backend-identity route. One constant, read by the
 #: asset table check and the host handler alike, so the path cannot
@@ -26,12 +40,16 @@ CONFIG_PATH = "/ui/config.json"
 #: Exact content type per shipped file. JS rides as `text/javascript`,
 #: the one type every browser module script accepts.
 CONTENT_TYPES = {
-    "index.html": "text/html; charset=utf-8",
-    "app.css": "text/css; charset=utf-8",
-    "app.js": "text/javascript; charset=utf-8",
     "api.js": "text/javascript; charset=utf-8",
     "fmt.js": "text/javascript; charset=utf-8",
-    "views.js": "text/javascript; charset=utf-8",
+    "next/index.html": "text/html; charset=utf-8",
+    "next/agent.js": "text/javascript; charset=utf-8",
+    "next/app.js": "text/javascript; charset=utf-8",
+    "next/home.js": "text/javascript; charset=utf-8",
+    "next/words.js": "text/javascript; charset=utf-8",
+    "next/tokens.css": "text/css; charset=utf-8",
+    "next/components.css": "text/css; charset=utf-8",
+    "next/theme.js": "text/javascript; charset=utf-8",
     "config.json": "application/json",
 }
 
@@ -75,16 +93,26 @@ def etag_for(data: bytes) -> str:
 def build_assets(files: dict[str, bytes]) -> dict[str, Asset]:
     """The servable table for raw `files` keyed by bare file name.
 
-    `index.html` maps to `/`; every other known name maps to
-    `/ui/<name>`. Unknown names never enter the table, and lookup is
-    by exact key, so traversal shapes can never resolve.
+    `next/index.html` maps to both `/` and `/next` (the one-release
+    alias serves the same files); every other known name maps to
+    `/ui/<name>`, so a `next/` file answers `/ui/next/<name>`.
+    Unknown names never enter the table, and lookup is by exact key,
+    so traversal shapes can never resolve.
     """
     table = {}
     for name, data in files.items():
         if name not in CONTENT_TYPES or name in ("config.json",):
             continue
-        key = "/" if name == "index.html" else f"/ui/{name}"
-        table[key] = Asset(data=data, content_type=CONTENT_TYPES[name], etag=etag_for(data))
+        if name == "next/index.html":
+            asset = Asset(data=data, content_type=CONTENT_TYPES[name], etag=etag_for(data))
+            table["/"] = asset
+            table["/next"] = asset
+        elif name.startswith("next/"):
+            key = "/ui/" + name
+            table[key] = Asset(data=data, content_type=CONTENT_TYPES[name], etag=etag_for(data))
+        else:
+            key = f"/ui/{name}"
+            table[key] = Asset(data=data, content_type=CONTENT_TYPES[name], etag=etag_for(data))
     return table
 
 
@@ -140,4 +168,4 @@ def config_headers() -> tuple:
 
 def is_ui_path(path: str) -> bool:
     """Whether `path` (already split from any query) is a UI route."""
-    return path == "/" or path == CONFIG_PATH or path.startswith("/ui/")
+    return path in ("/", "/next", CONFIG_PATH) or path.startswith("/ui/")

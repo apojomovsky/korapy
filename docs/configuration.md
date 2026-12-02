@@ -40,7 +40,10 @@ registers with one file per host in
 `~/.config/korapy/projects.d/<name>.toml`, naming its `unit_prefix`,
 its ops `root`, its guaranteed `floor` of slots and its `ceiling` of
 slots; the `[resources]` share beside them is described under Host
-budget below. The full onboarding flow is in [`guide.md`](guide.md)
+budget below. Change the shares with `korapy projects share` rather
+than editing weights by hand: the set rewrites each named registration
+file, keeping every setting but dropping hand-written comments. The full
+onboarding flow is in [`guide.md`](guide.md)
 and [`01-onboarding.md`](01-onboarding.md).
 
 ## The accounts file
@@ -97,16 +100,34 @@ appends there.
 
 With no `[resources.host]` table nothing is enforced: launches set no
 slice or limit properties, and `doctor` warns that host limits are
-unset. Once the table is set, every launch is charged by its role and
+unset while more than one project is registered (a single project
+with no contention stays ok). Once the table is set, every launch is charged by its role and
 the kernel enforces the limits through nested slices (`korapy.slice`,
 then `korapy-<project>.slice`) with the agent unit under them. The
 host table needs all three dimensions; a missing dimension in a role
-table reads as zero, and a role with no charge table is refused at
-launch. A weight of zero keeps only the floors; floors summing above
+table reads as zero. A role with no charge table runs at a built-in
+default (worker 1000 cpu_m, 2048 MB, 100 pids; reviewer, research,
+triage and coordinator 500 cpu_m, 1024 MB, 50 pids) so the launch still starts, and
+the verdict reason and `korapy doctor` both name the default: price
+the role for real from the measured usage below. A weight of zero
+keeps only the floors; floors summing above
 the host budget, a missing required cgroup controller, and a corrupt
 host ledger are all configuration errors. Changed limits reconcile on
 the next launch of that project. Clearing the budget applies nothing:
 stale limits stay until the operator stops the slice by hand.
+
+A project's share is a guarantee, not a ceiling. When the other
+registered projects have no startable candidate in the pass, the
+project may use their unused share, up to its own ceiling and the
+host budget; the floors stay protected because a borrowed slot is
+never taken from a project with a startable candidate. No hand tuning
+is needed to fill the fleet: the pass lends idle share on its own
+while each project's weight still splits the remainder the same way.
+
+`korapy doctor` carries a `resources-usage` row showing each role's
+configured price against the observed average and peak per agent unit
+over the last day, read from the units' accounting with no new
+daemon, so prices are set from data.
 `[resources.pressure]` sets the saturation line for load korapy does
 not control: past it, new launches refuse with exit 75 even with
 shares free, while running agents are never paused or killed. An
@@ -115,6 +136,22 @@ outside fleet declares its own load with one JSON file per claim
 directory beside the host ledger; claims subtract from the pool and
 expire after the `resources.gone_s` interval below. Details:
 [`09-host-resource-governance.md`](09-host-resource-governance.md).
+
+## Test lane and load
+
+Suites run through one shared test lane instead of on top of each
+other: `korapy lane run --name tests -- CMD` takes one of
+`lanes.tests` slots (default 3, lock files under `<state>/lanes/`,
+released on exit) and runs the command, waiting in a queue otherwise;
+a wait past `lanes.wait_s` exits 75. `make check` and `make
+pre-pr-check` run their test phases through the lane, and one green
+proof per tree (the pinned interpreter locally, the matrix with
+`MATRIX=1` in CI) is written once and reused by the takeoff, the gate
+and the ship. No fresh agent starts while the one-minute load per cpu
+sits above `admission.max_load_factor` (default 1.2); the `load` skip
+reads like any other refusal in `drive --plan` and the pass summary.
+`korapy doctor` carries a `test-lane` row saying whether the host can
+carry a higher agent count.
 
 ## Private terms
 
@@ -164,6 +201,7 @@ what it means. Do not edit this table by hand.
 <!-- settings-table:start -->
 | Setting | Default | Meaning |
 | --- | --- | --- |
+| `admission.max_load_factor` | `1.2` | one-minute load per cpu above this refuses fresh starts |
 | `admission.repo_cap` | `0` | live plus pending agents per repo (0 means none) |
 | `admission.total_cap` | `4` | live plus pending agents the host admits in total |
 | `agents.cap` | `1` | this project's ceiling of live agents on the host |
@@ -173,6 +211,7 @@ what it means. Do not edit this table by hand.
 | `board.add_per_pass` | `20` | missing board issues added per repo per pass (default: 20; 0 or less adopts nothing) |
 | `board.drift_max_age_s` | `600` | seconds a card may stay out of step with its issue before the doctor fails the repo |
 | `board.hold_label` | `'hold'` | label that holds a ticket for a human |
+| `board.hold_max_age_s` | `1209600` | seconds a held ticket may sit unchanged before the attention rows name it |
 | `board.item_max_age_s` | `300` | seconds before a freshness-gated read re-reads a board row live |
 | `board.poll_pages` | `5` | board poll page cap per pass (default: small) |
 | `board.ready` | `''` | issue label dispatch requires when non-empty (empty means every issue is eligible) |
@@ -192,9 +231,10 @@ what it means. Do not edit this table by hand.
 | `drive.area_hold_until_merged` | `True` | area lock holds through the merge window: an open linked pull on another ticket keeps overlapping areas locked |
 | `drive.area_prefix` | `''` | label prefix naming ticket areas for the area lock (empty means off; for example "area:") |
 | `drive.fix_round_threshold` | `'normal'` | lowest review finding severity that still opens a fix round (high, normal or low): an approving review below it is merge-ready |
-| `drive.max_starts_per_day` | `50` | real starts one dispatch pass may launch per calendar day (plans never count) |
+| `drive.max_starts_per_day` | `50` | fresh starts one dispatch pass may launch per calendar day (0 means no cap; only start and research launches count, never a resume, fix, review or restart; plans never count; the quota gate and the host budget are the real brakes) |
 | `drive.period` | `'5min'` | systemd timespan the installed timer waits after one pass ends before it starts the next |
 | `drive.pulls_max_calls` | `20` | max GitHub calls one pass spends listing open pulls plus recently updated closed pulls (tickets past the cap fail closed) |
+| `drive.rest_max_calls` | `300` | max REST calls one pass spends through its trackers (loop reads and writes; agent and forge-action calls draw the reserved share instead; the rest carries to the next pass) |
 | `eligibility.milestone_first` | `False` | order one project's start requests by milestone first (earliest due date, then version title, unmilestoned and closed-milestone last) instead of by priority alone |
 | `freeze.max_age_s` | `86400` | age in seconds after which a standing freeze warns in doctor instead of silently blocking starts |
 | `git.branch` | `'{type}/{issue}-{slug}'` | branch name template |
@@ -207,9 +247,12 @@ what it means. Do not edit this table by hand.
 | `hub.lease_ttl_s` | `1260` | seconds a hub claim grant stays valid |
 | `hub.stale_after_s` | `90` | seconds after the last heartbeat a host reads stale on the merged dashboard |
 | `hub.url` | `''` | address of the hub, for example http://host-1:8000 (empty means single-host) |
+| `lanes.tests` | `3` | test-lane slots: commands queued per lane lock under the state dir |
+| `lanes.wait_s` | `1800.0` | seconds a lane wait holds before the waiter exits 75 |
 | `merge.auto` | `False` | the drive pass merges a pull request that meets every readiness criterion; false only reports readiness, never merges (opt in per project by setting merge.auto = true) |
 | `merge.method` | `'squash'` | how korapy merge lands a PR: a squash, or a merge commit |
 | `pause.max_age_s` | `86400` | age in seconds after which a standing pause warns in doctor instead of silently blocking dispatch |
+| `prompts.coordinator` | `''` | override file for the coordinator prompt (relative to the ops root) |
 | `prompts.research` | `''` | override file for the research prompt (relative to the ops root) |
 | `prompts.reviewer` | `''` | override file for the reviewer prompt (relative to the ops root) |
 | `prompts.triage` | `''` | override file for the triage prompt (relative to the ops root) |
@@ -219,7 +262,7 @@ what it means. Do not edit this table by hand.
 | `quota.unknown_blocks` | `False` | an unknown provider blocks its roles instead of passing them |
 | `registry.count_toward_cap` | `True` | live registered ticket workers take cap slots |
 | `registry.gone_s` | `3600` | seconds without a heartbeat before an agent is dropped |
-| `registry.stale_s` | `600` | seconds without a heartbeat before an agent reads stale |
+| `registry.stale_s` | `600` | seconds without a heartbeat before an idle agent reads stale (a live unit busy with a command reads live) |
 | `resources.gone_s` | `600` | seconds a foreign claim counts against the pool |
 | `review.budget.base_minutes` | `15` | reviewer minutes before the diff size matters (loading, build, fast gates) |
 | `review.budget.ceiling_minutes` | `120` | agent runtime ceiling in minutes for one dispatched reviewer |
@@ -233,6 +276,9 @@ what it means. Do not edit this table by hand.
 | `serve.port` | `8420` | port to bind (default 8420, a fixed unprivileged port with no common clash; 0 picks a free port for a second or throwaway instance) |
 | `serve.snapshot_ttl_s` | `2` | seconds one built snapshot is shared between requests |
 | `serve.tail_max` | `200` | maximum activity lines one tail read returns |
+| `starvation.passes` | `3` | consecutive pressuring passes before the watchdog calls the fleet starved (a pass pressures while startable work waits and the live count stays below the smaller of the cap and the waiting count) |
+| `starvation.renotify` | `7200` | seconds between starvation notifications while one episode stays active |
+| `sync.audit_per_pass` | `5` | rolling audit rows re-read per repo per pass (default: 5; 0 or less disables the rolling audit) |
 | `tracker.operators` | `[]` | tracker logins treated as operators (default: the repository owner only) |
 | `tracker.repo` | `''` | tracker repository as owner/name (default: the clone's origin) |
 | `tracker.variant` | `'labels'` | tracker source: labels or board (default: labels) |
