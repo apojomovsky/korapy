@@ -323,16 +323,18 @@ def _ternary_offenders(tree, name):
 
     `resolved["tracker.repo"] if cond else fallback` reads the key with
     a fallback outside the helper, the same second resolver an `or`
-    fallback would be. Either branch counts, so a read in the `else`
-    branch (`fallback if cond else resolved["tracker.repo"]`) is flagged
-    too; reads nested inside either branch count the way `or` operands
-    already search the whole subtree.
+    fallback would be. Any of the three parts counts, so a read in the
+    `else` branch (`fallback if cond else resolved["tracker.repo"]`) or
+    in the condition (`x if resolved.get("tracker.repo") else fallback`)
+    is flagged too; reads nested inside any part count the way `or`
+    operands already search the whole subtree.
     """
     offenders = []
     for node in ast.walk(tree):
         if not isinstance(node, ast.IfExp):
             continue
-        if _operand_reads_tracker_repo(node.body) or _operand_reads_tracker_repo(node.orelse):
+        parts = (node.body, node.test, node.orelse)
+        if any(_operand_reads_tracker_repo(part) for part in parts):
             offenders.append(f"{name}:{node.lineno}")
     return offenders
 
@@ -444,6 +446,18 @@ class ResolverGuard(unittest.TestCase):
     def test_ternary_with_read_in_else_branch_is_flagged(self):
         tree = ast.parse('repo = fallback if cond else resolved["tracker.repo"]\n')
         self.assertEqual(_ternary_offenders(tree, "snippet"), ["snippet:1"])
+
+    def test_ternary_with_read_in_condition_is_flagged(self):
+        tree = ast.parse('repo = x if resolved.get("tracker.repo") else fallback\n')
+        self.assertEqual(_ternary_offenders(tree, "snippet"), ["snippet:1"])
+        self.assertEqual(_or_offenders(tree, "snippet"), [])
+        self.assertEqual(_default_offenders(tree, "snippet"), [])
+
+    def test_ternary_with_unrelated_call_in_condition_passes(self):
+        tree = ast.parse('repo = x if label(mode="tracker.repo") else fallback\n')
+        self.assertEqual(_ternary_offenders(tree, "snippet"), [])
+        self.assertEqual(_or_offenders(tree, "snippet"), [])
+        self.assertEqual(_default_offenders(tree, "snippet"), [])
 
     def test_ternary_without_a_read_passes(self):
         tree = ast.parse("repo = one if cond else other\n")
