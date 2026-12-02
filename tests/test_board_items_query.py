@@ -74,8 +74,8 @@ def top_level_bindings(tree):
                 bind(node.id, node.lineno)
             return
         if isinstance(node, ast.NamedExpr):
-            if isinstance(node.target, ast.Name):
-                bind(node.target.id, node.lineno)
+            # The grammar only admits a `Name` target, so no check here.
+            bind(node.target.id, node.lineno)
             visit(node.value, in_comprehension)
             return
         if isinstance(node, ast.ExceptHandler):

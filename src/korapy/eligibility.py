@@ -94,8 +94,10 @@ class TicketRow:
 
     repo: str
     number: int
-    title: str = ""
-    labels: tuple = ()
+    # Odd tracker data reads as empty (tested in `OddDataTest`): readers
+    # normalize both with an `isinstance` check, never a guess.
+    title: str | None = ""
+    labels: tuple | None = ()
     priority: str = ""
     state: str = "open"
     agent: str = ""

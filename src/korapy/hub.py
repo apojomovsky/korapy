@@ -297,7 +297,7 @@ def add_host(conn: sqlite3.Connection, host_id: str) -> str:
 
 def verify_token(conn: sqlite3.Connection, presented: str | None) -> str | None:
     """The host id for a presented token, or None. Constant-time compare."""
-    if not presented or not isinstance(presented, str):
+    if not presented:
         return None
     rows = conn.execute("SELECT host_id, token_salt, token_hash FROM hosts").fetchall()
     for host_id, salt, digest in rows:
@@ -842,8 +842,8 @@ def register_host(
     an implicit mint. Returns the current membership epoch so the
     host learns it on every contact. One transaction.
     """
-    name = _check_address(host_id) if isinstance(host_id, str) else host_id
-    if not isinstance(name, str) or not name:
+    name = _check_address(host_id)
+    if not name:
         raise HubError(f"hub host_id {host_id!r} must be a non-empty string")
     updates = ["last_seen=?"]
     values: list[Any] = [now]
@@ -1786,7 +1786,8 @@ class HubClient:
             raise HubUnreachable(f"hub at {self.url} answered 500: store unavailable")
         decoded = self._decode(payload)
         if status == 409:
-            holder = decoded.get("holder") if isinstance(decoded, dict) else None
+            # `_decode` raises on a non-object answer, so this is a dict.
+            holder = decoded.get("holder")
             if (
                 not isinstance(holder, dict)
                 or not isinstance(holder.get("agent"), str)

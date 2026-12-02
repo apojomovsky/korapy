@@ -623,7 +623,8 @@ def _spec_error(text: str) -> ValueError:
 
 def _split_spec_repo(repo: str) -> tuple[str, str]:
     """``(owner, name)`` for a tracker repo, else ``ValueError``."""
-    parts = repo.split("/") if isinstance(repo, str) else []
+    # The one caller passes the validated `repo: str`, so no shape check here.
+    parts = repo.split("/")
     if len(parts) != 2 or not all(parts):
         raise _spec_error(f"bad board repo {repo!r}: want 'owner/name'")
     return parts[0], parts[1]

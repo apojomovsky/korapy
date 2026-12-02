@@ -14,7 +14,6 @@ import signal
 import subprocess
 import threading
 import time
-from typing import cast
 
 from korapy import settings
 
@@ -1251,18 +1250,21 @@ def graphql_with_reset_wait(
         return graphql(query, run=raw, pacer=inner_pacer, caller=caller, **variables)
 
     # The reset read answers `str` for the helper; the GraphQL attempt
-    # answers the `data` dict, which is what the caller gets back.
-    return cast(
-        dict,
-        run_with_reset_wait(
-            attempt,
-            args,
-            budget_s=_default_budget_s() if budget_s is None else budget_s,
-            now=time.time if now is None else now,
-            sleep=time.sleep if sleep is None else sleep,
-            stop=stop,
-        ),
+    # answers the `data` dict, which is what the caller gets back. The
+    # helper's declared return is the reset read's `str`, so the answer
+    # is narrowed at runtime instead of cast (a `str` to `dict` cast is
+    # disjoint): only the attempt's answer ever reaches the caller.
+    out = run_with_reset_wait(
+        attempt,
+        args,
+        budget_s=_default_budget_s() if budget_s is None else budget_s,
+        now=time.time if now is None else now,
+        sleep=time.sleep if sleep is None else sleep,
+        stop=stop,
     )
+    if not isinstance(out, dict):
+        raise GhError("other", f"unusable graphql answer: {out!r}")
+    return out
 
 
 def pacer_cooldown_remaining() -> float:
@@ -1327,9 +1329,13 @@ def split_outside_fences(body: str) -> list[tuple[str, bool]]:
     for line in body.split("\n"):
         stripped = line.strip()
         if fence is None:
-            m = _re.match(r"(`{3,}|~{3,})", line.lstrip())
+            lstripped = line.lstrip()
+            m = _re.match(r"(`{3,}|~{3,})", lstripped)
             if m:
-                fence = (m.group(1)[0], len(m.group(1)))
+                # The opener's first character, not `group(1)[0]`
+                # (`Match.group` types as `str | Any`): the match
+                # anchors at the start, so it is `lstripped[0]`.
+                fence = (lstripped[0], len(m.group(1)))
                 rows.append((line, False))
                 continue
         else:

@@ -88,10 +88,13 @@ lint: ## Fail when the code is not formatted or ruff check fails
 typecheck: ## Type-check the project (ty, through uv)
 	uv check --locked --preview-features check-command
 
+lockcheck: ## Fail when the locked dependencies are stale
+	uv lock --check
+
 audit: ## Check the locked dependencies for known vulnerabilities
 	uv audit --locked
 
-check: lint typecheck $(if $(filter 1,$(MATRIX)),test-matrix,test-pinned) ## Check: full matrix with MATRIX=1 (CI), else the pinned proof
+check: lint lockcheck typecheck $(if $(filter 1,$(MATRIX)),test-matrix,test-pinned) ## Check: full matrix with MATRIX=1 (CI), else the pinned proof
 
 pre-pr-check: ## Takeoff ritual: PR_BODY=<file> required, TEST=1 also runs the suite
 	@uv run --script scripts/pre_pr_check.py --body "$(PR_BODY)" --pythons "$(PINNED)" $(if $(filter 1,$(TEST)),--test,)
