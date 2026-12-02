@@ -482,9 +482,24 @@ class BusyCommandTest(unittest.TestCase):
     def test_child_older_than_grace_is_idle(self):
         self.assertIsNone(reg.busy_command([self.proc(900 + reg.SPAWN_GRACE_S + 1)], 900))
 
-    def test_hot_cpu_counts_even_when_old(self):
-        got = reg.busy_command([self.proc(2000, cpu_s=reg.BUSY_CPU_S)], 900)
-        self.assertIsNotNone(got)
+    def test_lifetime_cpu_high_with_no_advance_reads_idle(self):
+        procs = [self.proc(2000, cpu_s=300.0)]
+        self.assertIsNone(reg.busy_command(procs, 900, prev=(300.0, T0 - 300), now=T0))
+        self.assertIsNone(reg.busy_command(procs, 900, prev=None, now=T0))
+        self.assertIsNone(reg.busy_command(procs, 900))
+
+    def test_cpu_advancing_reads_busy(self):
+        procs = [self.proc(2000, cpu_s=300.0)]
+        got = reg.busy_command(procs, 900, prev=(100.0, T0 - 300), now=T0)
+        self.assertEqual(got, {"name": "make check", "age_s": 2000, "pid": 101})
+
+    def test_cpu_advance_needs_an_ordered_sample(self):
+        procs = [self.proc(2000, cpu_s=300.0)]
+        self.assertIsNone(reg.busy_command(procs, 900, prev=(100.0, T0), now=T0))
+        self.assertIsNone(reg.busy_command(procs, 900, prev=(100.0, T0 + 10), now=T0))
+        self.assertIsNone(reg.busy_command(procs, 900, prev=(299.5, T0 - 300), now=T0))
+        self.assertIsNone(reg.busy_command(procs, 900, prev=("hot", T0 - 300), now=T0))
+        self.assertIsNone(reg.busy_command(procs, 900, prev=(100.0, T0 - 300), now=None))
 
     def test_cold_old_child_is_idle(self):
         self.assertIsNone(reg.busy_command([self.proc(2000, cpu_s=1)], 900))
@@ -492,6 +507,14 @@ class BusyCommandTest(unittest.TestCase):
     def test_youngest_busy_child_wins(self):
         procs = [self.proc(800, pid=101), self.proc(100, pid=102, argv=("pytest",))]
         got = reg.busy_command(procs, 900)
+        self.assertEqual(got["pid"], 102)
+
+    def test_advancing_tree_names_the_youngest_child(self):
+        procs = [
+            self.proc(2000, cpu_s=200.0, pid=101),
+            self.proc(1500, cpu_s=100.0, pid=102, argv=("pytest",)),
+        ]
+        got = reg.busy_command(procs, 900, prev=(100.0, T0 - 300), now=T0)
         self.assertEqual(got["pid"], 102)
 
     def test_empty_or_unreadable_inputs_are_idle(self):
@@ -529,6 +552,67 @@ class UnitLivenessTest(RegistryCase):
         self.register_unit()
         trees = {self.UNIT: self.tree(procs=[self.busy()])}
         self.assertEqual(self.states(T0 + 900, trees=trees), {self.UNIT: reg.LIVE})
+
+    def test_old_hot_child_with_no_advance_stays_stale(self):
+        self.register_unit()
+        old = {"pid": 101, "age_s": 2000.0, "cpu_s": 300.0, "argv": ["make", "check"]}
+        trees = {self.UNIT: self.tree(procs=[old])}
+        self.assertEqual(self.states(T0 + 900, trees=trees), {self.UNIT: reg.STALE})
+
+    def test_old_child_with_advancing_cpu_stays_live(self):
+        self.register_unit()
+        stamped = reg.record_tree_cpu(
+            reg.load_all(self.path),
+            {
+                self.UNIT: self.tree(
+                    procs=[{"pid": 101, "age_s": 1700.0, "cpu_s": 100.0, "argv": ["make", "check"]}]
+                )
+            },
+            T0 + 600,
+            path=self.path,
+        )
+        self.assertEqual(stamped, 1)
+        old = {"pid": 101, "age_s": 2000.0, "cpu_s": 300.0, "argv": ["make", "check"]}
+        trees = {self.UNIT: self.tree(procs=[old])}
+        self.assertEqual(self.states(T0 + 900, trees=trees), {self.UNIT: reg.LIVE})
+
+    def test_recorded_watermark_survives_reregister_but_not_a_fresh_run(self):
+        self.register_unit()
+        reg.record_tree_cpu(
+            reg.load_all(self.path),
+            {self.UNIT: self.tree(procs=[self.busy()])},
+            T0 + 100,
+            path=self.path,
+        )
+        self.assertIsNotNone(reg.prev_cpu_sample(self.entry(self.UNIT)))
+        self.register_unit(now=T0 + 200)
+        self.assertIsNotNone(reg.prev_cpu_sample(self.entry(self.UNIT)))
+        reg.done(self.UNIT, now=T0 + 300, path=self.path)
+        self.register_unit(now=T0 + 400)
+        self.assertIsNone(reg.prev_cpu_sample(self.entry(self.UNIT)))
+
+    def test_record_ignores_dead_and_unreadable_trees(self):
+        self.register_unit()
+        self.register("codex-abc", now=T0)
+        stamped = reg.record_tree_cpu(
+            reg.load_all(self.path),
+            {
+                self.UNIT: self.tree(alive=False),
+                "codex-abc": {"alive": True, "procs": None},
+                "missing": self.tree(procs=[self.busy()]),
+            },
+            T0 + 100,
+            path=self.path,
+        )
+        self.assertEqual(stamped, 0)
+        self.assertIsNone(reg.prev_cpu_sample(self.entry(self.UNIT)))
+        self.assertIsNone(reg.prev_cpu_sample(self.entry("codex-abc")))
+
+    def test_prev_sample_needs_both_fields(self):
+        self.assertIsNone(reg.prev_cpu_sample({}))
+        self.assertIsNone(reg.prev_cpu_sample({"unit_cpu_s": 10.0}))
+        self.assertIsNone(reg.prev_cpu_sample({"unit_cpu_s": True, "unit_cpu_at": T0}))
+        self.assertEqual(reg.prev_cpu_sample({"unit_cpu_s": 10.0, "unit_cpu_at": T0}), (10.0, T0))
 
     def test_idle_unit_with_a_stale_heartbeat_stays_stale(self):
         self.register_unit()

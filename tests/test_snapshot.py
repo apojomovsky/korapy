@@ -53,6 +53,8 @@ def entry(
         "ended_at": None if state != "finished" else T0 - 5,
         "outcome": None if state != "finished" else "ok",
         "pr": None,
+        "unit_cpu_s": None,
+        "unit_cpu_at": None,
     }
     return data
 
@@ -1627,6 +1629,26 @@ class BusyCommandRows(unittest.TestCase):
         rows = self.by_id(doc_of(registry_view=self.rows(), unit_trees=trees))
         self.assertIsNone(rows[self.UNIT]["command"])
         self.assertIsNone(rows[self.UNIT]["command_age_s"])
+
+    def test_old_hot_child_without_advance_carries_no_command(self):
+        procs = [{"pid": 101, "age_s": 2000.0, "cpu_s": 300.0, "argv": ["make", "check"]}]
+        rows = self.by_id(doc_of(registry_view=self.rows(), unit_trees=self.trees(procs=procs)))
+        self.assertIsNone(rows[self.UNIT]["command"])
+        self.assertIsNone(rows[self.UNIT]["command_age_s"])
+        self.assertEqual(rows[self.UNIT]["doing"], "unknown")
+
+    def test_old_child_with_advancing_cpu_names_the_command(self):
+        procs = [{"pid": 101, "age_s": 2000.0, "cpu_s": 300.0, "argv": ["make", "check"]}]
+        rows = view(
+            (
+                dict(entry(self.UNIT, age=900, note=""), unit_cpu_s=100.0, unit_cpu_at=T0 - 300),
+                "live",
+            ),
+            (entry("idle-1", age=900, note=""), "stale"),
+        )
+        got = self.by_id(doc_of(registry_view=rows, unit_trees=self.trees(procs=procs)))
+        self.assertEqual(got[self.UNIT]["command"], "make check")
+        self.assertEqual(got[self.UNIT]["command_age_s"], 2000.0)
 
     def test_without_trees_rows_read_as_before(self):
         rows = self.by_id(doc_of(registry_view=self.rows()))

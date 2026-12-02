@@ -15,7 +15,10 @@ write). A ``done`` entry is ``finished`` for ``RETAIN_S``. A stale
 heartbeat from a live unit that is busy running a command reads
 ``live``: ``status`` judges the unit's process tree (``tree``, as
 ``units.tree_table`` reads it) alongside the heartbeat, so an agent
-blocked in a long suite never reads stalled for working.
+blocked in a long suite never reads stalled for working. Busy means a
+child younger than the heartbeat, or tree CPU time advanced since the
+previous sample (the ``unit_cpu_s``/``unit_cpu_at`` watermark the
+snapshot stamps after each read): lifetime CPU alone never counts.
 
 A ticket is plain data (``project``, ``repo``, ``number``), never a
 tracker's reference syntax. Cap accounting: a live agent on this host
@@ -54,10 +57,12 @@ LIVE, STALE, FINISHED, GONE = "live", "stale", "finished", "gone"
 #: heartbeats, then spawns the command before its next beat.
 SPAWN_GRACE_S = 120
 
-#: CPU seconds after which a descendant counts as a running command
-#: even when it started before the grace window: a process that has
-#: burned this much CPU is doing real work, not idling.
-BUSY_CPU_S = 60
+#: CPU seconds a unit's process tree must have advanced since the
+#: previous sample to count as running a command: the previous total
+#: is read from the entry's own stored fields (see `prev_cpu_sample`),
+#: the current total from the tree. An idle sleeper advances ~0, so a
+#: wedged agent naming an old hot child no longer reads live for it.
+CPU_ADVANCE_S = 1.0
 
 #: Where an entry's ticket came from. ``explicit`` (``register``, the
 #: dispatch preamble) is authoritative; ``inferred`` (a hook guessing it
@@ -217,20 +222,89 @@ def pid_alive(pid):
     return True
 
 
-def busy_command(procs, idle_s):
+def tree_cpu_total(procs):
+    """The summed ``cpu_s`` over a tree's ``procs``, or None (pure).
+
+    None when ``procs`` is unreadable (not a list): aliveness stands,
+    but busyness reads unknown. A non-numeric ``cpu_s`` counts as 0,
+    like before: one broken counter never hides the rest.
+    """
+    if not isinstance(procs, (list, tuple)):
+        return None
+    total = 0.0
+    for proc in procs:
+        if not isinstance(proc, dict):
+            continue
+        cpu = proc.get("cpu_s")
+        if isinstance(cpu, bool) or not isinstance(cpu, (int, float)):
+            continue
+        total += float(cpu)
+    return total
+
+
+def prev_cpu_sample(entry):
+    """The previous ``(cpu_s, sampled_at)`` watermark from an entry, or None (pure).
+
+    The one reader of the stored sample: ``status`` and the snapshot
+    row both resolve the fact through this, never a second inline
+    ``entry.get``. Anything unreadable reads as no sample (fail-closed,
+    never busy): busyness needs proof.
+    """
+    if not isinstance(entry, dict):
+        return None
+    cpu = entry.get("unit_cpu_s")
+    at = entry.get("unit_cpu_at")
+    if isinstance(cpu, bool) or not isinstance(cpu, (int, float)):
+        return None
+    if isinstance(at, bool) or not isinstance(at, (int, float)):
+        return None
+    return (float(cpu), float(at))
+
+
+def _cpu_advanced(total, prev, now):
+    """Whether ``total`` advanced ``CPU_ADVANCE_S`` past ``prev`` (pure).
+
+    ``prev`` is a ``(cpu_s, sampled_at)`` pair as `prev_cpu_sample`
+    returns; ``now`` is epoch seconds. The samples must be ordered
+    (``now`` past the previous stamp): same-stamp or future-stamp reads
+    read as no advance, never busy.
+    """
+    if total is None or prev is None:
+        return False
+    if isinstance(now, bool) or not isinstance(now, (int, float)):
+        return False
+    try:
+        prev_cpu, prev_at = prev
+    except (TypeError, ValueError):
+        return False
+    if isinstance(prev_cpu, bool) or not isinstance(prev_cpu, (int, float)):
+        return False
+    if isinstance(prev_at, bool) or not isinstance(prev_at, (int, float)):
+        return False
+    if now <= prev_at:
+        return False
+    return total - prev_cpu >= CPU_ADVANCE_S
+
+
+def busy_command(procs, idle_s, prev=None, now=None):
     """``{"name", "age_s", "pid"}`` of the command the unit is blocked on, or None (pure).
 
     One resolver over the unit's process tree: a descendant counts when
     it started after the last heartbeat (its age fits in the heartbeat
-    age plus ``SPAWN_GRACE_S`` for the heartbeat-then-spawn race) or
-    when it has burned ``BUSY_CPU_S`` of CPU. The youngest busy
-    descendant wins; its name is the full command line. Anything
-    unreadable reads idle (None), never busy: busyness needs proof.
+    age plus ``SPAWN_GRACE_S`` for the heartbeat-then-spawn race), or
+    the whole tree counts when its CPU time advanced ``CPU_ADVANCE_S``
+    since ``prev`` (the previous sample as `prev_cpu_sample` returns,
+    taken ``now``). The youngest busy descendant wins; its name is the
+    full command line. Anything unreadable reads idle (None), never
+    busy: busyness needs proof. A high lifetime CPU with no advance
+    reads idle.
     """
     if isinstance(idle_s, bool) or not isinstance(idle_s, (int, float)):
         return None
     if not isinstance(procs, (list, tuple)):
         return None
+    total = tree_cpu_total(procs)
+    advanced = _cpu_advanced(total, prev, now)
     best = None
     for proc in procs:
         if not isinstance(proc, dict):
@@ -244,10 +318,7 @@ def busy_command(procs, idle_s):
         age = proc.get("age_s")
         if isinstance(age, bool) or not isinstance(age, (int, float)):
             continue
-        cpu = proc.get("cpu_s")
-        if isinstance(cpu, bool) or not isinstance(cpu, (int, float)):
-            cpu = 0
-        if age <= idle_s + SPAWN_GRACE_S or cpu >= BUSY_CPU_S:
+        if age <= idle_s + SPAWN_GRACE_S or advanced:
             if best is None or age < best[0]:
                 best = (age, {"name": name, "age_s": float(age), "pid": proc.get("pid")})
     return best[1] if best is not None else None
@@ -284,10 +355,62 @@ def status(entry, now, cfg=None, alive=pid_alive, host=None, tree=None):
     if age >= cfg["gone_s"]:
         return GONE
     if age >= cfg["stale_s"]:
-        if tree is not None and same_host and unit_alive and busy_command(tree.get("procs"), age):
+        if (
+            tree is not None
+            and same_host
+            and unit_alive
+            and busy_command(tree.get("procs"), age, prev_cpu_sample(entry), moment)
+        ):
             return LIVE
         return STALE
     return LIVE
+
+
+def record_tree_cpu(entries, trees, now, path=None):
+    """Store the current tree CPU totals on their entries for the next sample.
+
+    The one writer of the ``unit_cpu_s``/``unit_cpu_at`` watermark that
+    `prev_cpu_sample` reads: ``entries`` are registry entries as
+    `load_all` returns, ``trees`` their ``units.tree_table`` readings,
+    ``now`` epoch seconds. Only entries present in ``entries`` with a
+    live, list-shaped tree are stamped; everything else is left alone.
+    Returns the number stamped. Never raises: one bad file never stops
+    the rest, and a snapshot that cannot stamp still reads (this sample
+    judges from the previous watermark, the next from this one).
+    """
+    if not isinstance(entries, (list, tuple)) or not isinstance(trees, dict):
+        return 0
+    moment = _as_epoch(now) if isinstance(now, (int, float)) else None
+    if moment is None:
+        try:
+            moment = _as_epoch(now.timestamp())
+        except (AttributeError, TypeError, ValueError, OverflowError):
+            return 0
+    stamped = 0
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        agent_id = entry.get("id")
+        if not isinstance(agent_id, str) or not agent_id:
+            continue
+        tree = trees.get(agent_id)
+        if not isinstance(tree, dict) or not tree.get("alive"):
+            continue
+        total = tree_cpu_total(tree.get("procs"))
+        if total is None:
+            continue
+
+        def change(found, _total=total, _moment=moment):
+            found["unit_cpu_s"] = _total
+            found["unit_cpu_at"] = _moment
+
+        try:
+            _update(agent_id, path, change)
+        except (RegistryError, OSError, ValueError):
+            continue
+        else:
+            stamped += 1
+    return stamped
 
 
 def ticket_of(entry):
@@ -418,6 +541,8 @@ def register(
             profile = old.get("profile")
         if max_time_s is None and running:
             max_time_s = old.get("max_time_s")
+        unit_cpu_s = old.get("unit_cpu_s") if running else None
+        unit_cpu_at = old.get("unit_cpu_at") if running else None
         entry = {
             "id": agent_id,
             "runtime": runtime,
@@ -437,6 +562,8 @@ def register(
             "ended_at": None,
             "outcome": None,
             "pr": None,
+            "unit_cpu_s": unit_cpu_s,
+            "unit_cpu_at": unit_cpu_at,
         }
         _write(target, entry)
         _gc(directory, moment, cfg or default_config(), alive)

@@ -1,12 +1,13 @@
 """`korapy snapshot`: one read-only view of the host.
 
-Composes what already exists and adds no new state: the agent registry,
-the quota pool and ledger, the admission caps, the resource charges, the
-host disks, the drive status and the ticket pipeline stages. Every
-section is read independently, so one unreadable section errors while the
-rest still print. Exits 0 when the document printed (even with section
-errors), 3 when nothing at all could be read, 4 on a usage or settings
-error. No GitHub, no network, no service control in this module.
+Composes what already exists and adds no new state, except the
+lightweight tree-CPU watermark the snapshot stamps on the registry
+entries it already loaded (see `registry.record_tree_cpu`): the next
+sample judges advancing CPU from it. Every section is read
+independently, so one unreadable section errors while the rest still
+print. Exits 0 when the document printed (even with section errors),
+3 when nothing at all could be read, 4 on a usage or settings error.
+No GitHub, no network, no service control in this module.
 """
 
 import argparse
@@ -154,7 +155,9 @@ def _live_command(entry, state, trees, host, now):
         return None
     if isinstance(now, bool) or not isinstance(now, (int, float)):
         return None
-    return registry.busy_command(tree.get("procs"), now - last)
+    return registry.busy_command(
+        tree.get("procs"), now - last, registry.prev_cpu_sample(entry), now
+    )
 
 
 def _agent_row(entry, state, now=None, *, board_titles=None, repo_maps=None, trees=None, host=None):
@@ -1176,13 +1179,25 @@ def collect_kwargs() -> dict:
         # registers between the two reads has no tree, so its row reads
         # heartbeat-only for one snapshot (fail-closed, never worse)
         # and self-heals on the next.
-        unit_trees = default_unit_trees(registry.load_all(), prefixes, host)
+        loaded_entries = registry.load_all()
+        unit_trees = default_unit_trees(loaded_entries, prefixes, host)
     except Exception:  # noqa: BLE001 - without a table liveness reads heartbeat-only
+        loaded_entries = []
         unit_trees = None
     try:
         registry_view = registry.visible(now, cfg=cfg, trees=unit_trees)
     except Exception as exc:  # noqa: BLE001 - one broken reader must not break the rest
         registry_view = exc
+    try:
+        # Stamp the current tree CPU totals for the next sample: this
+        # snapshot judges advancing from the previous watermark, the
+        # next judges from this one. Best-effort only, never fatal, and
+        # only for entries this snapshot already loaded (a mid-collect
+        # registration keeps heartbeat-only until the next pass).
+        if isinstance(unit_trees, dict):
+            registry.record_tree_cpu(loaded_entries, unit_trees, now)
+    except Exception:  # noqa: BLE001 - an unstamped table still reads, never worse
+        pass
     try:
         quota_view = quotacli.snapshot(
             accounts.providers(), quota_ledger.load(), now, low_pct=low_pct
