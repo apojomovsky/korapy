@@ -791,19 +791,19 @@ class LimitsViewSource(unittest.TestCase):
         self.assertIn("too old", app)
 
     def test_held_card_notes_an_unreadable_drive(self):
-        from tests.test_web_dashboard_651 import function_body
+        from tests.test_web_next import function_body
 
         body = function_body(next_text("app.js"), "renderHeldCard")
         self.assertIn('sectionNote(card, "drive", drive)', body)
 
     def test_held_card_notes_an_unreadable_holds(self):
-        from tests.test_web_dashboard_651 import function_body
+        from tests.test_web_next import function_body
 
         body = function_body(next_text("app.js"), "renderHeldCard")
         self.assertIn('sectionNote(card, "holds", holds)', body)
 
     def test_budget_big_number_tolerates_a_missing_limit(self):
-        from tests.test_web_dashboard_651 import function_body
+        from tests.test_web_next import function_body
 
         body = function_body(next_text("app.js"), "renderGithubCard")
         self.assertIn("limit not reported", body)

@@ -26,4 +26,4 @@ jobs:
           key: ${{ runner.os }}-cargo-registry-${{ hashFiles('src/korapy/system_deps.toml') }}
       - run: rustup toolchain install stable --profile minimal
       - run: cargo install mergiraf --version 0.20.0
-      - run: make check
+      - run: make check MATRIX=1

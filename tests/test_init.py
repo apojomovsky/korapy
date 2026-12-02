@@ -280,6 +280,7 @@ class ExistingCase(unittest.TestCase):
 TAIL = """# Defaults: uncomment to override.
 #
 # [admission]
+# admission.max_load_factor = 1.2  # one-minute load per cpu above this refuses fresh starts
 # admission.repo_cap = 0  # live plus pending agents per repo (0 means none)
 # admission.total_cap = 4  # live plus pending agents the host admits in total
 #
@@ -342,11 +343,16 @@ TAIL = """# Defaults: uncomment to override.
 # hub.stale_after_s = 90  # seconds after the last heartbeat a host reads stale on the merged dashboard
 # hub.url = ""  # address of the hub, for example http://host-1:8000 (empty means single-host)
 #
+# [lanes]
+# lanes.tests = 3  # test-lane slots: commands queued per lane lock under the state dir
+# lanes.wait_s = 1800.0  # seconds a lane wait holds before the waiter exits 75
+#
 # [merge]
 # merge.auto = false  # the drive pass merges a pull request that meets every readiness criterion; false only reports readiness, never merges (opt in per project by setting merge.auto = true)
 # merge.method = "squash"  # how korapy merge lands a PR: a squash, or a merge commit
 #
 # [prompts]
+# prompts.coordinator = ""  # override file for the coordinator prompt (relative to the ops root)
 # prompts.research = ""  # override file for the research prompt (relative to the ops root)
 # prompts.reviewer = ""  # override file for the reviewer prompt (relative to the ops root)
 # prompts.triage = ""  # override file for the triage prompt (relative to the ops root)
@@ -482,6 +488,7 @@ commits.conventional = false
 # Defaults: uncomment to override.
 #
 # [admission]
+# admission.max_load_factor = 1.2  # one-minute load per cpu above this refuses fresh starts
 # admission.repo_cap = 0  # live plus pending agents per repo (0 means none)
 # admission.total_cap = 4  # live plus pending agents the host admits in total
 #
@@ -542,11 +549,16 @@ commits.conventional = false
 # hub.stale_after_s = 90  # seconds after the last heartbeat a host reads stale on the merged dashboard
 # hub.url = ""  # address of the hub, for example http://host-1:8000 (empty means single-host)
 #
+# [lanes]
+# lanes.tests = 3  # test-lane slots: commands queued per lane lock under the state dir
+# lanes.wait_s = 1800.0  # seconds a lane wait holds before the waiter exits 75
+#
 # [merge]
 # merge.auto = false  # the drive pass merges a pull request that meets every readiness criterion; false only reports readiness, never merges (opt in per project by setting merge.auto = true)
 # merge.method = "squash"  # how korapy merge lands a PR: a squash, or a merge commit
 #
 # [prompts]
+# prompts.coordinator = ""  # override file for the coordinator prompt (relative to the ops root)
 # prompts.research = ""  # override file for the research prompt (relative to the ops root)
 # prompts.reviewer = ""  # override file for the reviewer prompt (relative to the ops root)
 # prompts.triage = ""  # override file for the triage prompt (relative to the ops root)

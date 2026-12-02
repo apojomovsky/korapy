@@ -389,10 +389,16 @@ class HttpTransport:
     a fake or point at loopback). `spent` counts fresh reads and
     `revalidated` counts 304s, so the pass's savings are counted
     separately from the requests it still spends; the pass owner reads
-    the split off its one shared instance.
+    the split off its one shared instance. `pacer` is the bucket the
+    pass meters (tests inject a fake): paced answers note their
+    reported rate-limit headers on it, the way `paced_run` notes the
+    subprocess path's `-i` headers on its own pacer. None keeps the
+    shared bucket, so callers that meter that bucket thread nothing.
     """
 
-    def __init__(self, *, token=None, token_source=None, etags=None, connection_factory=None):
+    def __init__(
+        self, *, token=None, token_source=None, etags=None, connection_factory=None, pacer=None
+    ):
         if token is not None:
             inner = lambda: token
         elif token_source is not None:
@@ -421,6 +427,7 @@ class HttpTransport:
         self._conns = {}
         self.spent = 0
         self.revalidated = 0
+        self._pacer = pacer
 
     def _conn(self, timeout):
         """The shared connection, with the call's timeout applied.
@@ -499,7 +506,7 @@ class HttpTransport:
         resource = "graphql" if path == "graphql" else "core"
         status, response_headers, raw = self._exchange(method, request_path, data, headers, timeout)
         if paced:
-            gh.note_transport_headers(response_headers, resource)
+            gh.note_transport_headers(response_headers, resource, pacer=self._pacer)
         if status == 304:
             self.revalidated += 1
             # Serve the stored body only when the request repeats the
@@ -514,7 +521,7 @@ class HttpTransport:
                 method, request_path, data, headers, timeout, fresh=True
             )
             if paced:
-                gh.note_transport_headers(response_headers, resource)
+                gh.note_transport_headers(response_headers, resource, pacer=self._pacer)
             if status == 304:
                 raise gh.GhError(
                     "other", f"github api {method} {path} answered 304 with no condition"

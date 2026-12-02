@@ -132,7 +132,7 @@ def seams_for(git=None, files=None, stamp=None, now=NOW, run=None):
         read=stored.read,
         write=stored.write,
         now=lambda: now,
-        stamp=(lambda: stamp) if stamp is not None else lambda: "",
+        stamp=(lambda tree: stamp) if stamp is not None else lambda tree: "",
     )
     return seams, git, stored, runner
 
@@ -401,14 +401,18 @@ class Collect(unittest.TestCase):
                 ("tag", "--list", "v*"): (0, "v0.1.0\n"),
             }
         )
+        seen = []
         seams = release.Seams(
             git=git,
             read=lambda path: CHANGELOG,
             write=lambda path, text: None,
             now=lambda: NOW,
-            stamp=lambda: fresh_stamp(),
+            stamp=lambda tree: seen.append(tree) or fresh_stamp(),
         )
         facts = release.collect("/repo", seams)
+        # The ship reads the releasing tree's own proof file, so a
+        # foreign tree's proof never gates this release.
+        self.assertEqual(seen, [TREE])
         self.assertEqual(facts.branch, "master")
         self.assertTrue(facts.clean)
         self.assertTrue(facts.status_ok)
@@ -436,7 +440,7 @@ class Collect(unittest.TestCase):
             read=lambda path: CHANGELOG,
             write=lambda path, text: None,
             now=lambda: NOW,
-            stamp=lambda: fresh_stamp(),
+            stamp=lambda tree: fresh_stamp(),
         )
         facts = release.collect("/repo", seams)
         self.assertFalse(facts.fetch_ok)
@@ -463,7 +467,7 @@ class Collect(unittest.TestCase):
             read=lambda path: CHANGELOG,
             write=lambda path, text: None,
             now=lambda: NOW,
-            stamp=lambda: fresh_stamp(),
+            stamp=lambda tree: fresh_stamp(),
         )
         facts = release.collect("/repo", seams)
         self.assertFalse(facts.status_ok)
@@ -485,7 +489,7 @@ class Collect(unittest.TestCase):
             read=lambda path: CHANGELOG,
             write=lambda path, text: None,
             now=lambda: NOW,
-            stamp=lambda: fresh_stamp(),
+            stamp=lambda tree: fresh_stamp(),
         )
         facts = release.collect("/repo", seams)
         self.assertNotIn(("fetch", "origin"), [call for call, _ in git.calls])
@@ -508,7 +512,7 @@ class Collect(unittest.TestCase):
             read=lambda path: CHANGELOG,
             write=lambda path, text: None,
             now=lambda: NOW,
-            stamp=lambda: fresh_stamp(),
+            stamp=lambda tree: fresh_stamp(),
         )
         facts = release.collect("/repo", seams)
         self.assertNotIn(("fetch", "origin"), [call for call, _ in git.calls])
@@ -530,7 +534,7 @@ class Collect(unittest.TestCase):
             read=lambda path: CHANGELOG,
             write=lambda path, text: None,
             now=lambda: NOW,
-            stamp=lambda: fresh_stamp(),
+            stamp=lambda tree: fresh_stamp(),
         )
         facts = release.collect("/repo", seams)
         self.assertNotIn(("fetch", "origin"), [call for call, _ in git.calls])
@@ -554,7 +558,7 @@ class Collect(unittest.TestCase):
             read=lambda path: CHANGELOG,
             write=lambda path, text: None,
             now=lambda: NOW,
-            stamp=lambda: fresh_stamp(),
+            stamp=lambda tree: fresh_stamp(),
         )
         facts = release.collect("/repo", seams)
         self.assertIsNone(facts.tags)
@@ -581,7 +585,7 @@ class Collect(unittest.TestCase):
             read=lambda path: CHANGELOG,
             write=lambda path, text: None,
             now=lambda: NOW,
-            stamp=lambda: fresh_stamp(),
+            stamp=lambda tree: fresh_stamp(),
         )
         facts = release.collect("/repo", seams)
         self.assertIsNone(facts.ahead)

@@ -48,6 +48,7 @@ from korapy import (
     launch,
     mirror,
     paths,
+    pressure,
     profiles,
     projects,
     prompts,
@@ -511,6 +512,8 @@ def gate(
     quota_source,
     ledger,
     now,
+    load_per_cpu=None,
+    max_load_factor=None,
     finished=None,
     agent_roles=None,
     agent_states=None,
@@ -542,7 +545,8 @@ def gate(
     and fix-round readiness from `finished` ({(repo, number): (agent id,
     role, outcome)} for the newest finished entry per ticket), then the
     review threshold and the linked-pull check, then the hold and
-    decision labels, then admission, then the quota gate. A review
+    decision labels, then the host load (fresh starts only, unknown load
+    never blocks), then admission, then the quota gate. A review
     proceeds only for PR-ready rows: unclaimed with a finished worker
     behind them, whose id the reviewer passes as its author, or claimed
     by that finished worker itself, which the reviewer takes over. Rows
@@ -808,6 +812,16 @@ def gate(
             "hold",
             f"{ref}: carries {iface.NEEDS_DECISION}, waiting on a human, never started",
         )
+
+    if kind in admission.FRESH_KINDS:
+        described = f"{kind} {candidate.project} {row.repo}#{row.number}"
+        refusal = admission.load_refusal(
+            load_per_cpu,
+            admission.DEFAULT_MAX_LOAD_FACTOR if max_load_factor is None else max_load_factor,
+            described=described,
+        )
+        if refusal is not None:
+            return _skip(candidate, kind, admission.LOAD, refusal)
 
     decided = admission.admit(
         admission.Request(project=candidate.project, repo=row.repo, ticket=row.number, kind=kind),
@@ -1165,6 +1179,21 @@ def _default_live(registered, *, mapping=None, git=None):
             registered, units.list_units, registry.config(), ""
         )
     }
+
+
+def production_load_inputs(resolved):
+    """`(load_per_cpu, max_load_factor)` for this pass's gates.
+
+    `resolved` is the host settings the pass already loaded: the factor
+    is checked (an unusable one raises admission.LimitsError naming it,
+    so the pass refuses instead of gating on a made-up number) and the
+    load reads live through `pressure` (unknown reads as None, which
+    never blocks). Only production calls this; tests inject plain data.
+    """
+    return (
+        pressure.production_read().load_per_cpu,
+        admission.check_load_factor(resolved["admission.max_load_factor"]),
+    )
 
 
 def _default_host_inputs(registered):
@@ -2519,6 +2548,8 @@ def _gate_all(
     agent_tickets=None,
     reviews=None,
     fix_threshold=None,
+    load_per_cpu=None,
+    max_load_factor=None,
     index_for=None,
     pulls_max_calls=None,
     claims_by_key=None,
@@ -2867,6 +2898,8 @@ def _gate_all(
             quota_source=quota_for.get(candidate.project, EMPTY_QUOTA),
             ledger=ledger_data,
             now=now,
+            load_per_cpu=load_per_cpu,
+            max_load_factor=max_load_factor,
             finished=finished,
             agent_roles=agent_roles,
             agent_states=agent_states,
@@ -2924,6 +2957,8 @@ def plan_rows(
     forge=None,
     branch_green_cache=None,
     held_worktrees=None,
+    load_per_cpu=None,
+    max_load_factor=None,
 ):
     """The read-only plan's candidate table, without printing it.
 
@@ -3023,6 +3058,8 @@ def plan_rows(
         driven=driven,
         branch_green=branch_green,
         held_worktrees=held_worktrees,
+        load_per_cpu=load_per_cpu,
+        max_load_factor=max_load_factor,
     )
     log_missing_reviews(out, finished, reviews, _released_rows(items, released), driven=driven)
     table = [
@@ -3067,6 +3104,8 @@ def _pass(
     branch_green_cache=None,
     as_json=False,
     held_worktrees=None,
+    load_per_cpu=None,
+    max_load_factor=None,
 ) -> int:
     """One read-only pass: join eligibility to store rows, gate, print.
 
@@ -3128,6 +3167,8 @@ def _pass(
         forge=forge,
         branch_green_cache=branch_green_cache,
         held_worktrees=held_worktrees,
+        load_per_cpu=load_per_cpu,
+        max_load_factor=max_load_factor,
     )
     if fatal is not None:
         return fatal
@@ -6849,6 +6890,8 @@ def _launching_pass(
     forge=None,
     branch_green_cache=None,
     held_worktrees=None,
+    load_per_cpu=None,
+    max_load_factor=None,
     starve_log=None,
     starve_state=None,
     starve_send=None,
@@ -6930,6 +6973,8 @@ def _launching_pass(
             forge=forge,
             branch_green_cache=branch_green_cache,
             held_worktrees=held_worktrees,
+            load_per_cpu=load_per_cpu,
+            max_load_factor=max_load_factor,
             starve_log=starve_log,
             starve_state=starve_state,
             starve_send=starve_send,
@@ -7022,6 +7067,8 @@ def _launching_pass_body(
     forge=None,
     branch_green_cache=None,
     held_worktrees=None,
+    load_per_cpu=None,
+    max_load_factor=None,
     starve_log=None,
     starve_state=None,
     starve_send=None,
@@ -7525,6 +7572,8 @@ def _launching_pass_body(
             area_configs=area_configs,
             branch_green=branch_green,
             held_worktrees=held_worktrees,
+            load_per_cpu=load_per_cpu,
+            max_load_factor=max_load_factor,
         )
     )
     log_missing_reviews(out, finished, reviews, _released_rows(_items, freed), driven=driven)
@@ -7851,6 +7900,8 @@ def run_pass(
     branch_green_cache=None,
     as_json=False,
     held_worktrees=None,
+    load_per_cpu=None,
+    max_load_factor=None,
     starve_log=None,
     starve_state=None,
     starve_send=None,
@@ -8044,6 +8095,8 @@ def run_pass(
             branch_green_cache=branch_green_cache,
             as_json=as_json,
             held_worktrees=held_worktrees,
+            load_per_cpu=load_per_cpu,
+            max_load_factor=max_load_factor,
             **args,
         )
     try:
@@ -8095,6 +8148,8 @@ def run_pass(
                 forge=forge,
                 branch_green_cache=branch_green_cache,
                 held_worktrees=held_worktrees,
+                load_per_cpu=load_per_cpu,
+                max_load_factor=max_load_factor,
                 starve_log=starve_log,
                 starve_state=starve_state,
                 starve_send=starve_send,

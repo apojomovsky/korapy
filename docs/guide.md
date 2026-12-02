@@ -642,32 +642,24 @@ committed example. Board, tail, events and journal still read the
 live host in fixture mode; the peek route answers the fixture's
 `peek` entry.
 
-The page is vanilla JS and CSS, no framework. A sticky strip names
-fleet counts, the loop state, quota freshness, host load per core and
-disk free. Under it a full-width banner lists only items that need a
-human, or "nothing needs you". A starvation episode lists there too,
-with its cause and the one fix line (the same `starvation` doctor row
-the needs-you list carries): idle capacity while work waits, or a
-loop failing pass after pass. It clears when the fleet recovers, so
-fix the cause it names (or wait for the reset it names) rather than
-dismissing the banner. The Overview, Board and Log tabs sit
-in the top bar beside the brand. The agents table leads: what runs
-now with a project picker and a filter box (live rows carry a state
-chip and a thin accent on the left edge, finished runs sit behind a
-toggle for six hours); the ticket links to the row detail and an
-empty table names the loop state instead of showing blank. CPU,
-memory and disk sit in one row of equal gauge cards showing the
-actual host values, with the share the loop reserved drawn as a tick
-inside the CPU and memory bars (the loop reserves no disk, so its
-bar carries no tick); quota and capacity sit in the next row, quota
-as bars per window with a reset countdown and a dated stale badge.
-Backend mode, API and schema versions and the server time read as a
-small footer line. The page polls on an interval with an "updated Ns
-ago" stamp, keeps the last data with its age when a poll fails, and
-renders the last good snapshot from local storage at once on load.
-Keys: `j`/`k` move between agent rows, Enter opens the row, `/`
-focuses the filter, `?` lists the keys; every key action also works
-by click.
+The page is vanilla JS and CSS, no framework. Home answers one
+question first (all fine, what runs, what needs me) with the
+server's verdict sentence, the needs-you list, the running agents,
+the per-project pipeline and the tightest limits. Tickets shows the
+pipeline per project with a detail that answers why a ticket waits.
+Limits names every allowance and cap with a "so what" sentence and
+everything held or waiting. Log merges every project's activity.
+The agent pane opens from any agent row with a live peek. The go-to
+palette (`:`) jumps to a ticket, an agent or a view; deep links
+(`#/tickets`, `#/limits`, `#/log`, `#/t/<n>`, `#/a/<id>`) name every
+view. Backend mode, API and schema versions read as a small footer
+line. The freshness line reads "data as of ..." from the snapshot's
+own clock, never the browser's; a failed poll greys the page instead
+of passing old data for current. Keys: `g h`, `g t`, `g l`, `g o`
+switch views, `j`/`k` move, Enter opens, `p` toggles the peek, `n`
+jumps to the first needs-you item, `/` filters, `:` opens go-to, `?`
+lists the keys; every key action also works by click. A
+light/dark/system toggle sits in the top bar.
 
 `coord events` lists what is open (`--all` includes resolved rows);
 `coord wait` blocks until an unresolved event exists (or the timeout,
@@ -727,6 +719,19 @@ reports the verdict without queueing or running. Everything after
 `--` is the queued command. `heavy status` is the rollup of the lane:
 holders, waiters, learned costs and the last few recent rows. An empty lane is an empty list,
 not a failure.
+
+Suites share one test lane across agents on a host: `korapy lane run
+--name tests -- CMD` takes one of `lanes.tests` slots (default 3) and
+runs the command, waiting in a queue otherwise; a wait past
+`lanes.wait_s` exits 75, and the command's exit passes through
+unchanged. `make check` runs the suite once on the pinned interpreter
+(the full matrix stays in CI with `make check MATRIX=1`), and one green
+proof per tree is written once and reused by the takeoff ritual, the
+push gate and the ship, so a ticket pays for the suite once per tree.
+No fresh agent starts while the one-minute load per cpu sits above
+`admission.max_load_factor` (default 1.2); `korapy doctor` carries a
+`test-lane` row saying whether the host can carry a higher agent
+count.
 
 A renamed tracker repository keeps its issues, so plain reads keep
 working through the forge redirect; but the board store keys every
@@ -822,9 +827,26 @@ stays one line: an embedded newline is a usage error. Record one
 decision at a time: the verb takes no lock. Exit 0 recorded, 4 usage,
 3 tracker unreachable.
 
+### The coordinator role and the verb manifest
+
+A coordinator run starts from the built-in role prompt instead of
+private notes:
+
+```sh
+korapy launch REPO N --role ROLE
+korapy prompts show ROLE
+```
+
+`ROLE` is `coordinator` for this work. The prompt states the sweep
+and its cadence, what the coordinator may decide alone, what always
+needs a maintainer, and how to hand off. `korapy verbs --json`
+lists every verb once with its flags, its read or write access, its
+`--json` schema version and its exit codes, so a shell loop and any
+future surface build on the same listing the reference checks.
+
 The agent-facing version of this section is `skills/coordinator.md`:
-the same verbs, exit codes and gate rules, written for the reviewer
-prompt instead of the operator.
+the same verbs, exit codes and gate rules, written for the coordinator
+instead of the operator.
 
 ## Troubleshooting
 

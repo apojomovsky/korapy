@@ -480,6 +480,11 @@ def cmd_drive(args: argparse.Namespace) -> int:
         except settings.SettingsError as problem:
             print(f"korapy drive: {problem}", file=sys.stderr)
             return drive.USAGE
+        try:
+            load_per_cpu, max_load_factor = drive.production_load_inputs(host_settings)
+        except drive.admission.LimitsError as problem:
+            print(f"korapy drive: {problem}", file=sys.stderr)
+            return drive.USAGE
         hub = None
         if not args.plan and str(hub_url or "").strip():
             try:
@@ -517,6 +522,8 @@ def cmd_drive(args: argparse.Namespace) -> int:
                 as_json=getattr(args, "json", False),
                 forge=in_pass_forge(resolved=host_settings, branch_cache={}),
                 held_worktrees=inputs["held_worktrees"],
+                load_per_cpu=load_per_cpu,
+                max_load_factor=max_load_factor,
             )
         try:
             registered = projects.load_all()
@@ -695,6 +702,8 @@ def cmd_drive(args: argparse.Namespace) -> int:
             comments_for=drive.research_comments_for(tracker_factory),
             record_event=record_research_event,
             rest_budget=rest_budget,
+            load_per_cpu=load_per_cpu,
+            max_load_factor=max_load_factor,
             starve_log=drive.starve_path(),
             starve_state=drive.starve_state_path(),
             starve_passes=host_settings["starvation.passes"],

@@ -41,8 +41,8 @@ COPY_IGNORE = (".venv", ".git", ".worktrees", "dist", ".cache", "__pycache__")
 #: Package data the wheel must carry for the installed tool to work.
 WHEEL_DATA = (
     "korapy/system_deps.toml",
-    "korapy/web/index.html",
-    "korapy/web/app.js",
+    "korapy/web/next/index.html",
+    "korapy/web/api.js",
     "korapy/prompts/worker.md",
     "korapy/templates/blank/Makefile",
     "korapy/templates/python-uv/pyproject.toml",

@@ -162,6 +162,14 @@ class ClassifyRefusalTest(unittest.TestCase):
     def test_total_full_is_host_load(self):
         self.assertEqual(starve.classify_refusal(admission.TOTAL_FULL, "host full"), "load")
 
+    def test_load_factor_refusal_is_host_load(self):
+        reason = admission.load_refusal(2.5, 1.2, described="start blue app#7")
+        self.assertIsNotNone(reason)
+        self.assertEqual(starve.classify_refusal(admission.LOAD, reason), "load")
+
+    def test_load_fix_names_waiting_for_the_load_to_drop(self):
+        self.assertIn("load to drop", starve.fix_for("load"))
+
     def test_a_lost_race_is_not_capacity(self):
         self.assertIsNone(starve.classify_refusal("claim", "app#7: already claimed"))
         # The launch path reports a lost race with its own note: pin the
@@ -280,6 +288,18 @@ class SummarizeTest(unittest.TestCase):
         )
         self.assertEqual(line["startable"], 1)
         self.assertEqual(line["causes"], {"day-cap": 1})
+
+    def test_load_factor_skips_are_startable_with_their_cause(self):
+        reason = admission.load_refusal(2.5, 1.2, described="start blue app#7")
+        line = starve.summarize(
+            [("skip", admission.LOAD, reason)],
+            started=0,
+            live=0,
+            cap=4,
+        )
+        self.assertEqual(line["startable"], 1)
+        self.assertEqual(line["causes"], {"load": 1})
+        self.assertTrue(starve.pressured(line))
 
     def test_a_spent_request_allowance_adds_its_cause(self):
         line = starve.summarize(

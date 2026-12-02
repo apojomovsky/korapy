@@ -427,9 +427,10 @@ def gather(
 ):
     """The `build_section` inputs from the host's local readers.
 
-    `store` is a board store (None opens the host's); a missing store
-    file reads as no tickets, never an error, since tickets only
-    exist after a sync writes them. `project_by_repo` maps tracker
+    `store` is a board store (None opens the host's and closes it
+    before returning); a missing store file reads as no tickets,
+    never an error, since tickets only exist after a sync writes
+    them. `project_by_repo` maps tracker
     repos to project names (None resolves it from the registered
     projects through `repomaps.production_repo_maps`, so the section
     and the dispatch pass never disagree on who drives what).
@@ -452,7 +453,16 @@ def gather(
     if store is None:
         if not os.path.exists(board.db_path()):
             return {"issues": []}
-        store = board.open_store()
+        with board.open_store() as owned:
+            return gather(
+                now=now,
+                drive_view=drive_view,
+                store=owned,
+                project_by_repo=project_by_repo,
+                record_lists=record_lists,
+                sessions_root=sessions_root,
+                live_workers=live_workers,
+            )
     issues = store.items()
     pr_rows = [row for row in store.poll_snapshot() if getattr(row, "kind", "") == "pr"]
     pulls_by_ticket = link_pulls(pr_rows)

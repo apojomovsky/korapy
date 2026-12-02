@@ -21,6 +21,7 @@ from korapy import (
     heavycli,
     hubcli,
     init,
+    lanecli,
     launch,
     launchcli,
     leakcli,
@@ -41,6 +42,7 @@ from korapy import (
     syncli,
     takeoffcli,
     units,
+    verbs,
     why,
 )
 from korapy.github import ghcli
@@ -316,8 +318,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.set_defaults(func=cmd_deps)
     config = sub.add_parser("config", help="resolved settings")
-    verbs = config.add_subparsers(dest="config_verb", required=True)
-    p = verbs.add_parser("show", help="every setting with its resolved value")
+    config_verbs = config.add_subparsers(dest="config_verb", required=True)
+    p = config_verbs.add_parser("show", help="every setting with its resolved value")
     p.add_argument("--origin", action="store_true", help="name the layer each value came from")
     p.add_argument("--repo", default=None, help="resolve for this [[repo]] entry")
     p.add_argument(
@@ -388,6 +390,7 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_parser(sub)
     snapshot.add_parser(sub)
     syncli.add_parser(sub)
+    lanecli.add_parser(sub)
     leakcli.add_parser(sub)
     takeoffcli.add_parser(sub)
     mirrorcli.add_parser(sub)
@@ -395,6 +398,7 @@ def build_parser() -> argparse.ArgumentParser:
     new.add_parser(sub)
     profilecli.add_parser(sub, profilecli.production_seams())
     promptscli.add_parser(sub)
+    verbs.add_parser(sub)
     launchcli.add_parser(sub, launchcli.production_seams())
     doctor.add_parser(sub, doctor.production_env)
     return parser
