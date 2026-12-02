@@ -193,6 +193,18 @@ v5-to-v6 schema migration writes a backup beside the store first.
 `korapy doctor` names the transport in use in its `github-transport`
 row.
 
+The shared bucket refills at `github.refill_per_min` points a minute
+(default `60`): a refill slower than a pass spends reads starves the
+later projects, and a value the hourly budget cannot sustain over an
+hour is a configuration error. Each pass divides its
+`drive.rest_max_calls` read allowance between the registered
+projects by `[resources]` weight, with a per-project floor and idle
+projects lending their share, and syncs projects in
+`drive.sync_order` (lower first, default the registration order,
+starved projects first); `drive --plan` prints the order. A project
+starved of its share on consecutive passes is recorded under the
+drive dir and announced by the `read-starvation` doctor row.
+
 ## Settings
 
 One row per registered setting: the key, its built-in default, and
@@ -235,11 +247,13 @@ what it means. Do not edit this table by hand.
 | `drive.period` | `'5min'` | systemd timespan the installed timer waits after one pass ends before it starts the next |
 | `drive.pulls_max_calls` | `20` | max GitHub calls one pass spends listing open pulls plus recently updated closed pulls (tickets past the cap fail closed) |
 | `drive.rest_max_calls` | `300` | max REST calls one pass spends through its trackers (loop reads and writes; agent and forge-action calls draw the reserved share instead; the rest carries to the next pass) |
+| `drive.sync_order` | `0` | this project's position in the pass's sync order (lower syncs first; ties and the default 0 keep the registration order) |
 | `eligibility.milestone_first` | `False` | order one project's start requests by milestone first (earliest due date, then version title, unmilestoned and closed-milestone last) instead of by priority alone |
 | `freeze.max_age_s` | `86400` | age in seconds after which a standing freeze warns in doctor instead of silently blocking starts |
 | `git.branch` | `'{type}/{issue}-{slug}'` | branch name template |
 | `git.commits.conventional` | `True` | enforce Conventional Commits |
 | `git.worktrees` | `'.worktrees/'` | worktree root, relative to the clone |
+| `github.refill_per_min` | `60` | points a minute the shared GitHub bucket refills (the pass sizes its read allowance from this rate; more than the hourly budget sustains over an hour is a configuration error) |
 | `github.retry_max_wait_s` | `1800` | seconds a GitHub call may wait out a rate limit for its reset before giving up (exit 3) |
 | `github.transport` | `'http'` | GitHub API transport for the loop's read paths: stdlib HTTPS or the gh subprocess |
 | `hub.heartbeat_s` | `30` | seconds between hub heartbeats |

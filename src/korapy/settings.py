@@ -105,6 +105,7 @@ PROVIDERS = (
     "korapy.drive",
     "korapy.drivestate",
     "korapy.freeze",
+    "korapy.github.gh",
     "korapy.github.retry",
     "korapy.github.transport",
     "korapy.hold",

@@ -1,0 +1,585 @@
+"""The pass's per-project read allowance (ticket 1142).
+
+With two projects on one host, the second project in every pass is
+starved of GitHub reads: the first project's sync spends the whole
+pass allowance and every later read fails. The pass now divides its
+read allowance between registered projects by their `[resources]`
+weight (with a floor, borrowing idle projects' shares), processes
+projects in a stated order (starved-first), and records per-project
+read starvation for the doctor row.
+
+Offline: fake trackers spend from `RestBudget` slices, the
+starvation state lives under temp dirs, no network, no real state.
+"""
+
+import io
+import json
+import os
+import sqlite3
+import tempfile
+import unittest
+from unittest import mock
+
+from korapy import board, doctor, drive, needsyou, projects, starve, trackers
+from korapy import settings
+from korapy import tracker as iface
+
+from tests.test_tracker import FakeTracker, reading
+
+from tests.test_drive import driven_for, hermetic_pass, project_named, stored
+
+
+class SpendingTracker(FakeTracker):
+    """A fake tracker whose sync spends REST calls from a `RestBudget`.
+
+    `spend` REST calls run through the slice before the feed answers,
+    so an exhausted slice raises `RestBudgetSpent` mid-sync exactly
+    like a production runner past its share.
+    """
+
+    def __init__(self, items, budget, spend):
+        super().__init__(items)
+        self._budget = budget
+        self._spend = spend
+
+    def changes(self, repo, cursor):
+        run = self._budget.wrap(lambda args: "{}")
+        for _ in range(self._spend):
+            run(["api", f"repos/{repo}/issues"])
+        return super().changes(repo, cursor)
+
+
+def registered(*names, weights=None):
+    """Registered projects with the given `[resources]` weights."""
+    found = []
+    for name in names:
+        table = None
+        if weights is not None and name in weights:
+            table = {"weight": weights[name]}
+        found.append(
+            projects.Project(
+                name=name,
+                unit_prefix=name + "-agent-",
+                root=os.path.join(tempfile.gettempdir(), "korapy-read-shares", name),
+                resources=table,
+            )
+        )
+    return found
+
+
+class ReadAllowanceSharesTest(unittest.TestCase):
+    def test_equal_weights_split_the_total(self):
+        self.assertEqual(
+            drive.read_allowance_shares({"blue": 1, "red": 1}, 300),
+            {"blue": 150, "red": 150},
+        )
+
+    def test_shares_follow_weights(self):
+        self.assertEqual(
+            drive.read_allowance_shares({"blue": 3, "red": 1}, 300),
+            {"blue": 220, "red": 80},
+        )
+
+    def test_floor_holds_for_a_light_project(self):
+        shares = drive.read_allowance_shares({"big": 100, "small": 1}, 300)
+        self.assertGreaterEqual(shares["small"], drive.READ_SHARE_FLOOR)
+        self.assertEqual(sum(shares.values()), 300)
+
+    def test_zero_weight_keeps_only_the_floor(self):
+        shares = drive.read_allowance_shares({"blue": 1, "red": 0}, 100)
+        self.assertEqual(shares["red"], drive.READ_SHARE_FLOOR)
+        self.assertEqual(shares["blue"], 100 - drive.READ_SHARE_FLOOR)
+
+    def test_single_project_takes_the_total(self):
+        self.assertEqual(drive.read_allowance_shares({"blue": 2}, 300), {"blue": 300})
+
+    def test_remainder_breaks_ties_by_name(self):
+        shares = drive.read_allowance_shares({"b": 1, "a": 1, "c": 1}, 100)
+        self.assertEqual(shares, {"a": 34, "b": 33, "c": 33})
+
+    def test_no_active_project_reads_as_no_shares(self):
+        self.assertEqual(drive.read_allowance_shares({}, 300), {})
+
+    def test_oversubscribed_total_still_gives_every_floor(self):
+        shares = drive.read_allowance_shares({"blue": 1, "red": 1}, 5)
+        self.assertEqual(shares["blue"], drive.READ_SHARE_FLOOR)
+        self.assertEqual(shares["red"], drive.READ_SHARE_FLOOR)
+
+    def test_unusable_inputs_raise(self):
+        for total in (0, -3, True, "300", 1.5):
+            with self.subTest(total=total):
+                with self.assertRaises(ValueError):
+                    drive.read_allowance_shares({"blue": 1}, total)
+        for weight in (-1, True, "x", float("nan"), float("inf")):
+            with self.subTest(weight=weight):
+                with self.assertRaises(ValueError):
+                    drive.read_allowance_shares({"blue": weight}, 300)
+
+    def test_shares_use_the_fleet_weight(self):
+        found = registered("blue", "red", weights={"blue": 3, "red": 1})
+        weights = {project.name: projects.weight_of(project) for project in found}
+        self.assertEqual(weights, {"blue": 3, "red": 1})
+        self.assertEqual(drive.read_allowance_shares(weights, 300), {"blue": 220, "red": 80})
+
+
+class ProjectWeightTest(unittest.TestCase):
+    def test_weight_defaults_to_one(self):
+        (project,) = registered("blue")
+        self.assertEqual(projects.weight_of(project), 1)
+
+    def test_weight_reads_the_resources_table(self):
+        (project,) = registered("blue", weights={"blue": 2.5})
+        self.assertEqual(projects.weight_of(project), 2.5)
+
+
+class OrderedProjectsTest(unittest.TestCase):
+    def test_missing_positions_keep_the_given_sequence(self):
+        self.assertEqual(drive.ordered_projects(["red", "blue"]), ["red", "blue"])
+        self.assertEqual(drive.ordered_projects(["red", "blue"], orders={}), ["red", "blue"])
+
+    def test_ties_keep_the_given_sequence(self):
+        self.assertEqual(
+            drive.ordered_projects(["red", "blue"], orders={"red": 0, "blue": 0}),
+            ["red", "blue"],
+        )
+
+    def test_zero_positions_keep_the_registration_order(self):
+        self.assertEqual(
+            drive.ordered_projects(
+                ["blue", "red"],
+                orders={"blue": drive.DEFAULT_SYNC_ORDER, "red": drive.DEFAULT_SYNC_ORDER},
+            ),
+            ["blue", "red"],
+        )
+
+    def test_stated_order_wins_over_names(self):
+        self.assertEqual(
+            drive.ordered_projects(["blue", "red"], orders={"blue": 1, "red": 0}),
+            ["red", "blue"],
+        )
+
+    def test_starved_first_boosts_without_reordering(self):
+        self.assertEqual(
+            drive.ordered_projects(["a", "b", "c"], starved_first=["c"]), ["c", "a", "b"]
+        )
+        self.assertEqual(
+            drive.ordered_projects(["a", "b", "c"], starved_first=["c", "a"]),
+            ["a", "c", "b"],
+        )
+
+    def test_unknown_names_are_ignored(self):
+        self.assertEqual(
+            drive.ordered_projects(["blue", "red"], orders={"zzz": -5}, starved_first=["zzz"]),
+            ["blue", "red"],
+        )
+
+    def test_unusable_orders_raise(self):
+        for orders in ({"blue": True}, {"blue": "x"}, {"blue": float("nan")}):
+            with self.subTest(orders=orders):
+                with self.assertRaises(ValueError):
+                    drive.ordered_projects(["blue"], orders=orders)
+
+    def test_sync_order_for_reads_the_project_setting(self):
+        found = registered("blue", "red")
+
+        def load(root):
+            if root.endswith("blue"):
+                return {"drive.sync_order": 2}
+            raise settings.SettingsError("broken")
+
+        with mock.patch.object(settings, "load", side_effect=load):
+            self.assertEqual(drive.sync_order_for(found), {"blue": 2})
+
+
+class SyncAllProjectsTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-read-shares-")
+        self.addCleanup(self.tmp.cleanup)
+        self.db = os.path.join(self.tmp.name, "board.sqlite")
+
+    def sync(self, items, driven, budgets, order, starved):
+        store = stored(self.db, [(repo, number, "open") for repo, number in items])
+        self.addCleanup(store.close)
+
+        def factory(repo, budgets=budgets):
+            for project, repos in driven.items():
+                if repo in repos:
+                    budget = budgets[project]
+                    spend = 5 if project == "blue" else 1
+                    return SpendingTracker(
+                        [
+                            reading(
+                                repo=repo,
+                                number=number,
+                                updated_at=2000.0,
+                            )
+                            for r, number in items
+                            if r == repo
+                        ],
+                        budget,
+                        spend,
+                    )
+            raise KeyError(repo)
+
+        return drive.sync_all(
+            store,
+            factory,
+            operators=["alice"],
+            now=2000.0,
+            driven=driven,
+            project_order=order,
+            project_budgets=budgets,
+            starved=starved,
+        )
+
+    def test_second_project_gets_its_floor(self):
+        driven = {"blue": frozenset({"acme/app"}), "red": frozenset({"acme/api"})}
+        budgets = {
+            "blue": trackers.RestBudget(4, project="blue"),
+            "red": trackers.RestBudget(4, project="red"),
+        }
+        starved = {}
+        result = self.sync(
+            [("acme/app", 7), ("acme/api", 2)], driven, budgets, ["blue", "red"], starved
+        )
+        seen = result[0]
+        self.assertEqual(seen, 1)
+        self.assertEqual(starved, {"blue": 1})
+        self.assertNotIn("acme/app", result[9])
+
+    def test_fair_slices_sync_both_projects(self):
+        driven = {"blue": frozenset({"acme/app"}), "red": frozenset({"acme/api"})}
+        budgets = {
+            "blue": trackers.RestBudget(5, project="blue"),
+            "red": trackers.RestBudget(5, project="red"),
+        }
+        starved = {}
+        result = self.sync(
+            [("acme/app", 7), ("acme/api", 2)], driven, budgets, ["blue", "red"], starved
+        )
+        self.assertEqual(result[0], 2)
+        self.assertEqual(starved, {})
+        self.assertEqual(result[1], [])
+
+    def test_starved_project_skips_remaining_repos_quietly(self):
+        driven = {
+            "blue": frozenset({"acme/app", "acme/extra"}),
+            "red": frozenset({"acme/api"}),
+        }
+        budgets = {
+            "blue": trackers.RestBudget(1, project="blue"),
+            "red": trackers.RestBudget(10, project="red"),
+        }
+        starved = {}
+        result = self.sync(
+            [("acme/app", 7), ("acme/extra", 8), ("acme/api", 2)],
+            driven,
+            budgets,
+            ["blue", "red"],
+            starved,
+        )
+        seen, errors = result[0], result[1]
+        self.assertEqual(seen, 1)
+        self.assertEqual(errors, [])
+        self.assertEqual(starved, {"blue": 2})
+        self.assertNotIn("acme/app", result[9])
+        self.assertNotIn("acme/extra", result[9])
+
+    def test_genuine_errors_still_fail_without_exhaustion(self):
+        store = stored(self.db, [("acme/app", 7, "open")])
+        self.addCleanup(store.close)
+
+        class Broken(FakeTracker):
+            def changes(self, repo, cursor):
+                raise iface.TrackerError("connection refused")
+
+        budgets = {"blue": trackers.RestBudget(10, project="blue")}
+        starved = {}
+        result = drive.sync_all(
+            store,
+            lambda repo: Broken([]),
+            operators=["alice"],
+            now=2000.0,
+            driven={"blue": frozenset({"acme/app"})},
+            project_order=["blue"],
+            project_budgets=budgets,
+            starved=starved,
+        )
+        self.assertEqual(result[0], 0)
+        self.assertEqual(len(result[1]), 1)
+        self.assertIn("connection refused", result[1][0])
+        self.assertEqual(result[9], ("acme/app",))
+        self.assertEqual(starved, {})
+
+    def test_global_budget_break_still_wins(self):
+        store = stored(self.db, [("acme/app", 7, "open"), ("acme/api", 2, "open")])
+        self.addCleanup(store.close)
+        budget = trackers.RestBudget(1)
+        budget.wrap(lambda args: "{}")(["api", "repos/acme/app/issues"])
+        result = drive.sync_all(
+            store,
+            lambda repo: FakeTracker([reading(repo=repo, number=7, updated_at=2000.0)]),
+            operators=["alice"],
+            now=2000.0,
+            rest_budget=budget,
+            driven={"blue": frozenset({"acme/app"})},
+            project_order=["blue"],
+            project_budgets={"blue": trackers.RestBudget(10, project="blue")},
+            starved={},
+        )
+        self.assertEqual(result[0], 0)
+        self.assertEqual(result[1], [])
+
+
+class PassSummaryTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-read-shares-pass-")
+        self.addCleanup(self.tmp.cleanup)
+        self.db = os.path.join(self.tmp.name, "board.sqlite")
+        self.lock = os.path.join(self.tmp.name, "drive.lock")
+        self.state = os.path.join(self.tmp.name, "read-starvation.json")
+
+    def claiming(self, order, budgets, spends):
+        from tests.test_tracker import reading as make_reading
+
+        store = stored(self.db, [("acme/app", 7, "open"), ("acme/api", 2, "open")])
+        self.addCleanup(store.close)
+
+        def factory(repo):
+            if repo == "acme/app":
+                budget, spend = budgets["blue"], spends["blue"]
+            else:
+                budget, spend = budgets["red"], spends["red"]
+            return SpendingTracker(
+                [make_reading(repo=repo, number=7 if repo == "acme/app" else 2, updated_at=2000.0)],
+                budget,
+                spend,
+            )
+
+        out, err = io.StringIO(), io.StringIO()
+        code = hermetic_pass(
+            store,
+            self.lock,
+            out,
+            err,
+            plan=False,
+            found=(),
+            tracker_factory=factory,
+            now=2000.0,
+            driven={
+                "blue": frozenset({"acme/app"}),
+                "red": frozenset({"acme/api"}),
+            },
+            project_order=order,
+            project_budgets=budgets,
+            read_starvation_path=self.state,
+        )
+        return code, out.getvalue(), err.getvalue()
+
+    def test_starved_project_prints_one_line(self):
+        budgets = {
+            "blue": trackers.RestBudget(1, project="blue"),
+            "red": trackers.RestBudget(10, project="red"),
+        }
+        code, out, err = self.claiming(["blue", "red"], budgets, {"blue": 5, "red": 1})
+        lines = [line for line in err.splitlines() if "starved of GitHub reads" in line]
+        self.assertEqual(len(lines), 1, err)
+        self.assertIn("project blue starved of GitHub reads", lines[0])
+        self.assertNotIn("rest budget spent", err)
+        self.assertNotIn("orphan recovery refused", out)
+        self.assertNotIn("finished holder capture refused", err)
+        self.assertNotIn("stuck handling refused", out)
+        with open(self.state, encoding="utf-8") as handle:
+            recorded = json.load(handle)
+        self.assertEqual(recorded["starved"]["blue"]["consecutive"], 1)
+
+    def test_starvation_counts_consecutive_passes(self):
+        budgets = {
+            "blue": trackers.RestBudget(1, project="blue"),
+            "red": trackers.RestBudget(10, project="red"),
+        }
+        _code, _out, first_err = self.claiming(["red", "blue"], budgets, {"blue": 5, "red": 1})
+        self.assertIn("korapy drive: sync order: red, blue", first_err)
+        budgets = {
+            "blue": trackers.RestBudget(1, project="blue"),
+            "red": trackers.RestBudget(10, project="red"),
+        }
+        _code, _out, err = self.claiming(["red", "blue"], budgets, {"blue": 5, "red": 1})
+        with open(self.state, encoding="utf-8") as handle:
+            recorded = json.load(handle)
+        self.assertEqual(recorded["starved"]["blue"]["consecutive"], 2)
+        self.assertIn("korapy drive: sync order: blue, red", err)
+
+    def test_plan_shows_the_sync_order(self):
+        store = stored(self.db, [("acme/app", 7, "open")])
+        self.addCleanup(store.close)
+        out, err = io.StringIO(), io.StringIO()
+        hermetic_pass(
+            store,
+            self.lock,
+            out,
+            err,
+            plan=True,
+            found=(),
+            now=2000.0,
+            driven={"blue": frozenset({"acme/app"})},
+            project_order=["blue"],
+            read_starvation_path=self.state,
+        )
+        self.assertIn("korapy drive: sync order: blue", err.getvalue())
+
+    def test_plan_hides_the_order_without_an_explicit_order(self):
+        store = stored(self.db, [("acme/app", 7, "open")])
+        self.addCleanup(store.close)
+        out, err = io.StringIO(), io.StringIO()
+        hermetic_pass(
+            store,
+            self.lock,
+            out,
+            err,
+            plan=True,
+            found=(),
+            now=2000.0,
+            driven={"blue": frozenset({"acme/app"})},
+        )
+        self.assertNotIn("sync order", err.getvalue())
+
+    def test_plan_json_carries_no_order_line(self):
+        store = stored(self.db, [("acme/app", 7, "open")])
+        self.addCleanup(store.close)
+        out, err = io.StringIO(), io.StringIO()
+        hermetic_pass(
+            store,
+            self.lock,
+            out,
+            err,
+            plan=True,
+            found=(),
+            now=2000.0,
+            driven={"blue": frozenset({"acme/app"})},
+            project_order=["blue"],
+            as_json=True,
+        )
+        json.loads(out.getvalue())
+        self.assertNotIn("sync order", out.getvalue())
+
+
+class ReadStarvationStateTest(unittest.TestCase):
+    def test_first_starvation_opens_counts_at_one(self):
+        state = starve.update_read_starvation(None, {"blue": 2}, passes=3, at=2000.0)
+        self.assertEqual(state["passes"], 3)
+        self.assertEqual(
+            state["starved"]["blue"],
+            {"consecutive": 1, "repos": 2, "at": 2000.0},
+        )
+
+    def test_repeated_starvation_increments_and_clears_recovery(self):
+        previous = {
+            "passes": 3,
+            "starved": {
+                "blue": {"consecutive": 1, "repos": 2, "at": 1000.0},
+                "red": {"consecutive": 2, "repos": 1, "at": 1000.0},
+            },
+        }
+        state = starve.update_read_starvation(previous, {"blue": 1}, passes=3, at=2000.0)
+        self.assertEqual(state["starved"]["blue"]["consecutive"], 2)
+        self.assertNotIn("red", state["starved"])
+        cleared = starve.update_read_starvation(state, {}, passes=3, at=3000.0)
+        self.assertEqual(cleared["starved"], {})
+
+    def test_unusable_previous_state_starts_over(self):
+        for previous in (None, [], {"starved": []}, {"starved": {"blue": {}}}):
+            with self.subTest(previous=previous):
+                state = starve.update_read_starvation(previous, {"blue": 1}, passes=3, at=2000.0)
+                self.assertEqual(state["starved"]["blue"]["consecutive"], 1)
+
+
+class DoctorReadStarvationTest(unittest.TestCase):
+    def view(self, projects, passes=3):
+        return {"passes": passes, "starved": projects}
+
+    def entry(self, consecutive, repos=1):
+        return {"consecutive": consecutive, "repos": repos, "at": 2000.0}
+
+    def test_quiet_below_threshold(self):
+        self.assertEqual(
+            doctor.check_read_starvation(self.view({"blue": self.entry(2)})),
+            [],
+        )
+
+    def test_names_starved_projects_at_threshold(self):
+        rows = doctor.check_read_starvation(
+            self.view({"red": self.entry(5), "blue": self.entry(3)})
+        )
+        self.assertEqual([row.name for row in rows], ["read-starvation"] * 2)
+        self.assertTrue(all(row.status == "fail" for row in rows))
+        self.assertIn("blue", rows[0].detail)
+        self.assertIn("red", rows[1].detail)
+        self.assertIn("3 consecutive passes", rows[0].detail)
+        self.assertIn("rest_max_calls", rows[0].fix)
+
+    def test_none_view_reads_as_no_row(self):
+        self.assertEqual(doctor.check_read_starvation(None), [])
+
+    def test_malformed_entries_fail_closed(self):
+        for starved in ({"blue": []}, {"blue": {"consecutive": "3"}}, {"blue": {"consecutive": 3}}):
+            with self.subTest(starved=starved):
+                rows = doctor.check_read_starvation({"passes": 3, "starved": starved})
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0].status, "fail")
+                self.assertIn("unknown", rows[0].detail)
+
+    def test_error_view_fails_naming_the_cause(self):
+        rows = doctor.check_read_starvation({"error": "boom"})
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0].status, "fail")
+        self.assertIn("boom", rows[0].detail)
+
+    def test_missing_file_reads_as_no_view(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-read-doctor-") as tmp:
+            self.assertIsNone(
+                doctor.load_read_starvation_view(os.path.join(tmp, "read-starvation.json"))
+            )
+
+    def test_corrupt_file_fails_closed(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-read-doctor-") as tmp:
+            path = os.path.join(tmp, "read-starvation.json")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("{not json")
+            view = doctor.load_read_starvation_view(path)
+            self.assertIsNotNone(view)
+            assert view is not None
+            self.assertIn("error", view)
+            rows = doctor.check_read_starvation(view)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0].status, "fail")
+
+    def test_roundtrip_through_the_state_file(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-read-doctor-") as tmp:
+            path = os.path.join(tmp, "read-starvation.json")
+            state = starve.update_read_starvation(None, {"blue": 2}, passes=3, at=2000.0)
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(state, handle)
+            view = doctor.load_read_starvation_view(path)
+            rows = doctor.check_read_starvation(view)
+            self.assertEqual(rows, [])
+            state = starve.update_read_starvation(state, {"blue": 1}, passes=3, at=3000.0)
+            state = starve.update_read_starvation(state, {"blue": 1}, passes=3, at=4000.0)
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(state, handle)
+            rows = doctor.check_read_starvation(doctor.load_read_starvation_view(path))
+            self.assertEqual(len(rows), 1)
+            self.assertIn("blue", rows[0].detail)
+
+    def test_failing_rows_reach_needs_you(self):
+        rows = doctor.check_read_starvation(self.view({"blue": self.entry(3)}))
+        view = [
+            {"name": row.name, "status": row.status, "detail": row.detail, "fix": row.fix}
+            for row in rows
+        ]
+        failing = needsyou.doctor_failing(view)
+        self.assertEqual(len(failing), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

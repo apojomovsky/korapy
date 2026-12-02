@@ -341,19 +341,28 @@ class RestBudget:
     raises ``RestBudgetSpent`` instead of calling through, so the step
     stops early and the unread rest waits for the next pass. The
     budget is per pass, not per process: the drive builds one and
-    hands it to every entry's runner, then prints ``spent``.
+    hands it to every entry's runner, then prints ``spent``. A pass
+    that divides its allowance names the slice's project, so the
+    sync can attribute an exhausted slice to its project instead of
+    failing the pass.
     """
 
-    def __init__(self, max_calls: int):
+    def __init__(self, max_calls: int, *, project: str | None = None):
         if isinstance(max_calls, bool) or not isinstance(max_calls, int) or max_calls < 1:
             raise ValueError(f"must be a positive integer, not {max_calls!r}")
         self._max_calls = max_calls
+        self._project = project
         self._spent = 0
 
     @property
     def max_calls(self) -> int:
         """The pass's REST call budget."""
         return self._max_calls
+
+    @property
+    def project(self) -> str | None:
+        """The project this slice belongs to, or None for the whole pass."""
+        return self._project
 
     @property
     def spent(self) -> int:
