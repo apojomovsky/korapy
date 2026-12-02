@@ -59,6 +59,20 @@ impl std::fmt::Display for ClientError {
     }
 }
 
+/// The host half of an `addr:port` pair, brackets stripped, so a
+/// bracketed IPv6 loopback (`[::1]:8420`) reads as `::1` instead of
+/// the bare `[` a first-colon split would keep.
+fn host_part(addr: &str) -> &str {
+    let host = addr.rsplit_once(':').map(|(h, _)| h).unwrap_or(addr);
+    host.trim_matches(|c| c == '[' || c == ']')
+}
+
+/// Whether an `addr:port` pair names a loopback server (design
+/// 2.1): `127.0.0.1`, `localhost` or `::1`, with any port.
+fn is_loopback_addr(addr: &str) -> bool {
+    matches!(host_part(addr), "127.0.0.1" | "localhost" | "::1")
+}
+
 /// The loopback client: an address plus timeouts.
 #[derive(Debug, Clone)]
 pub struct Client {
@@ -70,9 +84,7 @@ pub struct Client {
 impl Client {
     /// Bind to a loopback address; refuse anything else at startup.
     pub fn loopback(addr: &str) -> Result<Self, String> {
-        let host = addr.split(':').next().unwrap_or("");
-        let ok = matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]");
-        if !ok {
+        if !is_loopback_addr(addr) {
             return Err(format!("refusing non-loopback --addr {addr:?}"));
         }
         Ok(Client {
@@ -177,7 +189,15 @@ impl Client {
                     etag: Self::etag_of(&headers),
                 })
             }
-            304 => Ok(SnapshotFetch::NotModified),
+            // A 304 with no prior ETag answers nothing: report it
+            // so the loop retries instead of keeping a blank screen.
+            304 => {
+                if etag.is_some() {
+                    Ok(SnapshotFetch::NotModified)
+                } else {
+                    Err(ClientError::UnexpectedNotModified)
+                }
+            }
             401 => Err(ClientError::Unauthorized),
             421 => Err(ClientError::Misdirected),
             _ => Err(ClientError::Down(format!("snapshot answered {status}"))),
@@ -358,5 +378,81 @@ mod tests {
     #[test]
     fn a_non_loopback_addr_is_refused_at_startup() {
         assert!(Client::loopback("192.0.2.1:8420").is_err());
+    }
+
+    #[test]
+    fn every_loopback_spelling_is_accepted() {
+        for addr in [
+            "127.0.0.1:8420",
+            "localhost:8420",
+            "[::1]:8420",
+            "127.0.0.1:1",
+        ] {
+            assert!(
+                Client::loopback(addr).is_ok(),
+                "{addr} names a loopback server"
+            );
+        }
+        assert!(Client::loopback("192.0.2.1:8420").is_err());
+        assert!(Client::loopback("example.com:8420").is_err());
+    }
+
+    #[test]
+    fn a_304_with_no_prior_etag_reports_and_retries() {
+        let (addr, handle) = fake_server(response("304 Not Modified", &[], ""));
+        let client = Client::loopback(&addr).unwrap();
+        assert_eq!(
+            client.snapshot(None).unwrap_err(),
+            ClientError::UnexpectedNotModified
+        );
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_version_mismatch_sets_the_warning_footer() {
+        use crate::app::{check_version, App, VersionCheck};
+        let body = r#"{"api":1,"schema_version":99}"#;
+        let (addr, handle) = fake_server(response(
+            "200 OK",
+            &[("Content-Type", "application/json")],
+            body,
+        ));
+        let client = Client::loopback(&addr).unwrap();
+        let doc = client.version().unwrap();
+        assert!(matches!(
+            check_version(&doc),
+            VersionCheck::SchemaNewer { .. }
+        ));
+        let mut app = App::default();
+        app.note_version(&doc);
+        assert!(matches!(
+            app.footer,
+            Some(crate::app::Footer::SchemaWarning { .. })
+        ));
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn an_api_major_mismatch_sets_the_refusal_footer() {
+        use crate::app::{check_version, App, VersionCheck};
+        let body = r#"{"api":2,"schema_version":10}"#;
+        let (addr, handle) = fake_server(response(
+            "200 OK",
+            &[("Content-Type", "application/json")],
+            body,
+        ));
+        let client = Client::loopback(&addr).unwrap();
+        let doc = client.version().unwrap();
+        assert!(matches!(
+            check_version(&doc),
+            VersionCheck::ApiMismatch { .. }
+        ));
+        let mut app = App::default();
+        app.note_version(&doc);
+        assert!(matches!(
+            app.footer,
+            Some(crate::app::Footer::ApiMismatch { .. })
+        ));
+        handle.join().unwrap();
     }
 }

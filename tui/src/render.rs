@@ -13,6 +13,7 @@ use ratatui::Terminal;
 
 use crate::app::App;
 use crate::theme::Theme;
+use crate::words;
 
 /// The one-line as-of footer proving a real read: the host, then
 /// `data as of HH:MM:SS, N s old` from the snapshot's own `now`,
@@ -21,18 +22,18 @@ pub fn footer_line(app: &App, age_s: u64) -> String {
     match &app.snapshot {
         Some(doc) => match &doc.fleet_header {
             Some(header) => {
-                let host = header.host.as_deref().unwrap_or("unknown host");
+                let host = header.host.as_deref().unwrap_or(words::UNKNOWN_HOST);
                 let when = header
                     .now_iso
                     .as_deref()
                     .and_then(|iso| iso.split('T').nth(1))
                     .and_then(|time| time.split('.').next())
                     .unwrap_or("--");
-                format!("{host}  data as of {when}, {age_s} s old")
+                format!("{host}  {}{when}, {age_s} s old", words::DATA_AS_OF)
             }
-            None => "unknown host  data as of --".to_string(),
+            None => format!("{}  {}--", words::UNKNOWN_HOST, words::DATA_AS_OF),
         },
-        None => "no snapshot yet".to_string(),
+        None => words::NO_SNAPSHOT_YET.to_string(),
     }
 }
 
@@ -43,17 +44,17 @@ pub fn render_header(app: &App, _theme: Theme) -> String {
 
 /// Stub: the Needs-you pane (T2 owns the rows).
 pub fn render_needs_you(_app: &App) -> String {
-    "Needs you".to_string()
+    words::NEEDS_YOU_TITLE.to_string()
 }
 
 /// Stub: the Running-now pane (T2 owns the rows).
 pub fn render_agents(_app: &App) -> String {
-    "Running now".to_string()
+    words::AGENTS_TITLE.to_string()
 }
 
 /// Stub: the peek pane (T3 owns the text).
 pub fn render_peek(_app: &App) -> String {
-    "Peek".to_string()
+    words::PEEK_TITLE.to_string()
 }
 
 /// Stub: the footer (T4 owns the chips and sentences).

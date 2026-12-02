@@ -7,7 +7,10 @@
 //! index, and a worker and a reviewer on one ticket stay two rows.
 
 use crate::client::{ClientError, SnapshotFetch};
-use crate::model::Snapshot;
+use crate::constants::{BUILT_API_VERSION, BUILT_SCHEMA_VERSION};
+use crate::keys::{lookup, Action, Mode};
+use crate::model::{Snapshot, VersionDoc};
+use crate::words;
 
 /// What the screen shows on top of the snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -45,6 +48,11 @@ pub enum Footer {
     },
     /// The server answered 401.
     WrongToken,
+    /// The API major moved under this binary: fleet data refused.
+    ApiMismatch {
+        /// The refusal line.
+        line: String,
+    },
 }
 
 /// The whole app state.
@@ -146,9 +154,59 @@ pub fn update(app: &mut App, event: Event) -> Vec<Effect> {
     }
 }
 
+/// The version verdict: the pure compare of the reported pair
+/// against the built-for pair (design 2.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VersionCheck {
+    /// The pair matches.
+    Current,
+    /// The API major moved: fleet data is refused.
+    ApiMismatch {
+        /// The API the server reports.
+        server_api: u32,
+    },
+    /// The schema is newer than this binary.
+    SchemaNewer {
+        /// The schema the server reports.
+        server_schema: u32,
+    },
+    /// The schema is older than this binary.
+    SchemaOlder {
+        /// The schema the server reports.
+        server_schema: u32,
+    },
+}
+
+/// Compare a version answer against the built-for pair. Pure: no
+/// IO, no clock read.
+pub fn check_version(doc: &VersionDoc) -> VersionCheck {
+    if doc.api != BUILT_API_VERSION {
+        VersionCheck::ApiMismatch {
+            server_api: doc.api,
+        }
+    } else if doc.schema_version > BUILT_SCHEMA_VERSION {
+        VersionCheck::SchemaNewer {
+            server_schema: doc.schema_version,
+        }
+    } else if doc.schema_version < BUILT_SCHEMA_VERSION {
+        VersionCheck::SchemaOlder {
+            server_schema: doc.schema_version,
+        }
+    } else {
+        VersionCheck::Current
+    }
+}
+
 fn update_key(app: &mut App, key: &str) -> Vec<Effect> {
-    match key {
-        "q" => {
+    // One table resolves every key: T2 adds the Agent rows, until
+    // then the Agent screen falls back to the Home rows.
+    let mode = match app.screen {
+        Screen::Home => Mode::Home,
+        Screen::Agent => Mode::Agent,
+    };
+    let action = lookup(mode, key).or_else(|| lookup(Mode::Home, key));
+    match action {
+        Some(Action::BackOrQuit) => {
             if app.screen == Screen::Home {
                 app.quit = true;
                 vec![Effect::Quit(0)]
@@ -157,26 +215,27 @@ fn update_key(app: &mut App, key: &str) -> Vec<Effect> {
                 Vec::new()
             }
         }
-        "Ctrl-C" => {
+        Some(Action::QuitNow) => {
             app.quit = true;
             vec![Effect::Quit(0)]
         }
-        "Esc" => {
+        Some(Action::Close) => {
             app.screen = Screen::Home;
             Vec::new()
         }
-        "Enter" => {
+        Some(Action::Open) => {
             if app.screen == Screen::Home && app.selected.is_some() {
                 app.screen = Screen::Agent;
             }
             Vec::new()
         }
-        "za" => {
+        Some(Action::FoldEnded) => {
             app.fold_ended = !app.fold_ended;
             Vec::new()
         }
-        "r" => vec![Effect::FetchSnapshot],
-        _ => Vec::new(),
+        Some(Action::Refetch) => vec![Effect::FetchSnapshot],
+        // T2 owns the motions, focus, search and peek actions.
+        Some(_) | None => Vec::new(),
     }
 }
 
@@ -192,6 +251,30 @@ impl App {
     /// T3 owns ticket+role parsing; until then no peek is addressed.
     pub fn selected_parts(&self) -> Option<(String, u64, Option<String>)> {
         None
+    }
+
+    /// Fold a version answer into the footer. Pure: the caller
+    /// performs the IO and hands the answer over. A match changes
+    /// nothing; a mismatch sets the warning or refusal footer.
+    pub fn note_version(&mut self, doc: &VersionDoc) {
+        match check_version(doc) {
+            VersionCheck::Current => {}
+            VersionCheck::ApiMismatch { server_api } => {
+                self.footer = Some(Footer::ApiMismatch {
+                    line: words::api_mismatch_line(BUILT_API_VERSION, server_api),
+                });
+            }
+            VersionCheck::SchemaNewer { server_schema } => {
+                self.footer = Some(Footer::SchemaWarning {
+                    line: words::schema_newer_line(BUILT_SCHEMA_VERSION, server_schema),
+                });
+            }
+            VersionCheck::SchemaOlder { server_schema } => {
+                self.footer = Some(Footer::SchemaWarning {
+                    line: words::schema_older_line(BUILT_SCHEMA_VERSION, server_schema),
+                });
+            }
+        }
     }
 
     /// Fold one fetch answer into the app state. Pure: the caller
@@ -287,6 +370,86 @@ mod tests {
         update(&mut app, Event::Tick { age_s: 12 });
         assert!(app.snapshot.is_some());
         assert_eq!(app.footer, Some(Footer::Ok { age_s: 12 }));
+    }
+
+    #[test]
+    fn the_version_compare_names_every_outcome() {
+        use crate::model::VersionDoc;
+        assert_eq!(
+            check_version(&VersionDoc {
+                api: BUILT_API_VERSION,
+                schema_version: BUILT_SCHEMA_VERSION,
+            }),
+            VersionCheck::Current
+        );
+        assert_eq!(
+            check_version(&VersionDoc {
+                api: BUILT_API_VERSION + 1,
+                schema_version: BUILT_SCHEMA_VERSION,
+            }),
+            VersionCheck::ApiMismatch {
+                server_api: BUILT_API_VERSION + 1,
+            }
+        );
+        assert_eq!(
+            check_version(&VersionDoc {
+                api: BUILT_API_VERSION,
+                schema_version: BUILT_SCHEMA_VERSION + 1,
+            }),
+            VersionCheck::SchemaNewer {
+                server_schema: BUILT_SCHEMA_VERSION + 1,
+            }
+        );
+        assert_eq!(
+            check_version(&VersionDoc {
+                api: BUILT_API_VERSION,
+                schema_version: BUILT_SCHEMA_VERSION - 1,
+            }),
+            VersionCheck::SchemaOlder {
+                server_schema: BUILT_SCHEMA_VERSION - 1,
+            }
+        );
+    }
+
+    #[test]
+    fn a_version_mismatch_sets_the_warning_or_refusal_footer() {
+        use crate::model::VersionDoc;
+        let mut current = App::default();
+        current.note_version(&VersionDoc {
+            api: BUILT_API_VERSION,
+            schema_version: BUILT_SCHEMA_VERSION,
+        });
+        assert_eq!(current.footer, None);
+        let mut newer = App::default();
+        newer.note_version(&VersionDoc {
+            api: BUILT_API_VERSION,
+            schema_version: BUILT_SCHEMA_VERSION + 1,
+        });
+        assert!(matches!(newer.footer, Some(Footer::SchemaWarning { .. })));
+        let mut older = App::default();
+        older.note_version(&VersionDoc {
+            api: BUILT_API_VERSION,
+            schema_version: BUILT_SCHEMA_VERSION - 1,
+        });
+        assert!(matches!(older.footer, Some(Footer::SchemaWarning { .. })));
+        let mut refused = App::default();
+        refused.note_version(&VersionDoc {
+            api: BUILT_API_VERSION + 1,
+            schema_version: BUILT_SCHEMA_VERSION,
+        });
+        assert!(matches!(refused.footer, Some(Footer::ApiMismatch { .. })));
+    }
+
+    #[test]
+    fn keys_dispatch_through_the_one_table() {
+        use crate::keys::{lookup, Action, Mode};
+        assert_eq!(lookup(Mode::Home, "q"), Some(Action::BackOrQuit));
+        assert_eq!(lookup(Mode::Home, "Ctrl-C"), Some(Action::QuitNow));
+        assert_eq!(lookup(Mode::Home, "r"), Some(Action::Refetch));
+        let mut app = app_with_snapshot();
+        assert_eq!(update(&mut app, Event::Key { key: "j".into() }), Vec::new());
+        assert!(!app.quit);
+        assert_eq!(app.screen, Screen::Home);
     }
 
     #[test]

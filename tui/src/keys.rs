@@ -282,12 +282,17 @@ pub fn lookup(mode: Mode, key: &str) -> Option<Action> {
         .map(|b| b.action)
 }
 
-/// The hint bar line, generated from the key table: the command
-/// prefix plus one `key words` pair per pinned table row, so the bar
-/// and the help overlay can never disagree.
+/// The `:` command names previewed in the bar. T5 owns the command
+/// line, so these names are not key-table rows and are not generated
+/// from the table: T5 renames here when its commands change.
+const COMMAND_PREVIEW: &str = ":q :theme :ascii :help";
+
+/// The hint bar line, generated from the key table: the T5-owned
+/// command preview plus one `key words` pair per pinned table row,
+/// so the bar and the help overlay can never disagree.
 pub fn hint_bar() -> String {
     format!(
-        ":q :theme :ascii :help  j/k move  r {}  ? {}",
+        "{COMMAND_PREVIEW}  j/k move  r {}  ? {}",
         help_for("r"),
         help_for("?")
     )

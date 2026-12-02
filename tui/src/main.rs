@@ -7,14 +7,16 @@
 //! proving a real read. T2 owns the full Home panes and motions.
 
 use std::io::IsTerminal;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
 use std::time::Duration;
 
-use korapy_tui::app::{App, Effect, Event, Footer};
-use korapy_tui::client::Client;
-use korapy_tui::constants::{self, BUILT_API_VERSION, BUILT_SCHEMA_VERSION, POLL_S_DEFAULT};
+use korapy_tui::app::{self, App, Effect, Event, Footer};
+use korapy_tui::client::{Client, SnapshotFetch};
+use korapy_tui::constants::{self, BUILT_API_VERSION, POLL_BACKOFF_MAX_S, POLL_S_DEFAULT};
 use korapy_tui::render::footer_line;
 use korapy_tui::terminal::{self, TerminalGuard};
+use korapy_tui::words;
 
 /// Startup configuration from the version 1 flags.
 #[derive(Debug, Clone)]
@@ -77,15 +79,108 @@ fn poll_once(client: &Client, app: &mut App, etag: Option<&str>) {
     app.note_fetch(answer);
 }
 
-/// The 1 Hz ticker: freshness ticks on the poll timer's channel.
-fn spawn_ticker(tx: std::sync::mpsc::Sender<Event>) -> std::thread::JoinHandle<()> {
-    std::thread::spawn(move || {
-        for _ in 0..1 {
-            std::thread::sleep(Duration::from_secs(1));
-            if tx.send(Event::Tick { age_s: 1 }).is_err() {
+/// What the startup `GET /v1/version` said (design 2.4).
+enum Startup {
+    /// Versions match, or a schema warning is now in the footer.
+    Go,
+    /// The API major mismatches: the refusal line, also in the footer.
+    Refused(String),
+    /// The server did not answer.
+    Down,
+}
+
+/// Run the startup version check, on both the plain and the
+/// interactive path: read `GET /v1/version` once and compare
+/// against the built-for pair. A match (or a schema warning) folds
+/// into the footer; an API mismatch refuses fleet data; a down
+/// server stays up in the interactive loop and exits 3 in `--plain`.
+fn startup_version(client: &Client, app: &mut App) -> Startup {
+    match client.version() {
+        Ok(doc) => match app::check_version(&doc) {
+            app::VersionCheck::ApiMismatch { server_api } => {
+                let line = words::api_mismatch_line(BUILT_API_VERSION, server_api);
+                app.footer = Some(Footer::ApiMismatch { line: line.clone() });
+                Startup::Refused(line)
+            }
+            _ => {
+                app.note_version(&doc);
+                Startup::Go
+            }
+        },
+        Err(_) => Startup::Down,
+    }
+}
+
+/// The 1 Hz ticker: freshness ticks into the one channel until the
+/// receiver hangs up. T2 computes the true as-of age from the
+/// snapshot's own `now`; the skeleton ticks freshness only.
+fn spawn_ticker(tx: Sender<Event>) -> thread::JoinHandle<()> {
+    thread::spawn(move || loop {
+        thread::sleep(Duration::from_secs(1));
+        if tx.send(Event::Tick { age_s: 0 }).is_err() {
+            return;
+        }
+    })
+}
+
+/// The fetch worker: owns the poll timer and feeds snapshot answers
+/// into the one channel. A failed poll retries with a capped
+/// backoff (the poll interval doubling to at most the design
+/// ceiling, reset on the first success) and never exits the loop.
+fn spawn_fetcher(tx: Sender<Event>, client: Client, poll_s: u64) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        // The worker's working copy of the last ETag; the app keeps
+        // the authoritative copy for the main-loop refetch path.
+        let mut etag: Option<String> = None;
+        let mut wait_s = poll_s;
+        loop {
+            thread::sleep(Duration::from_secs(wait_s));
+            let event = match client.snapshot(etag.as_deref()) {
+                Ok(SnapshotFetch::Fresh {
+                    snapshot,
+                    etag: next,
+                }) => {
+                    etag = next.clone();
+                    wait_s = poll_s;
+                    Event::Snapshot {
+                        snapshot: Some(snapshot),
+                        etag: next,
+                        missed: false,
+                    }
+                }
+                Ok(SnapshotFetch::NotModified) => {
+                    wait_s = poll_s;
+                    Event::Snapshot {
+                        snapshot: None,
+                        etag: None,
+                        missed: false,
+                    }
+                }
+                Err(_) => {
+                    wait_s = wait_s.saturating_mul(2).min(POLL_BACKOFF_MAX_S);
+                    Event::Snapshot {
+                        snapshot: None,
+                        etag: None,
+                        missed: true,
+                    }
+                }
+            };
+            if tx.send(event).is_err() {
                 return;
             }
         }
+    })
+}
+
+/// The input thread: keypresses into the one channel. T2 owns key
+/// decoding; the skeleton parks the thread so the three-thread
+/// shape (input, fetch worker, ticker) exists over one channel.
+fn spawn_input(tx: Sender<Event>) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let _held = tx;
+        // Park until the process exits: T2 replaces this with the
+        // key reader sending Key and Quit events.
+        thread::park();
     })
 }
 
@@ -96,36 +191,16 @@ fn run_plain(client: &Client) -> i32 {
         }),
         ..Default::default()
     };
-    match client.version() {
-        Ok(doc) if doc.api != BUILT_API_VERSION => {
-            println!(
-                "this TUI was built for API {BUILT_API_VERSION}, the server reports API {}",
-                doc.api
-            );
+    match startup_version(client, &mut app) {
+        Startup::Refused(line) => {
+            println!("{line}");
             return 0;
         }
-        Ok(doc) if doc.schema_version > BUILT_SCHEMA_VERSION => {
-            app.footer = Some(Footer::SchemaWarning {
-                line: format!(
-                    "schema newer than this TUI (built for schema {BUILT_SCHEMA_VERSION}, server {})",
-                    doc.schema_version
-                ),
-            });
-        }
-        Ok(doc) if doc.schema_version < BUILT_SCHEMA_VERSION => {
-            app.footer = Some(Footer::SchemaWarning {
-                line: format!(
-                    "server schema older than this TUI (built for schema {BUILT_SCHEMA_VERSION}, server {})",
-                    doc.schema_version
-                ),
-            });
-        }
-        Err(e) => {
-            println!("Cannot reach the server; showing data from never.");
-            let _ = e;
+        Startup::Down => {
+            println!("{}", words::down_line(words::NEVER));
             return 3;
         }
-        _ => {}
+        Startup::Go => {}
     }
     let warning = match &app.footer {
         Some(Footer::SchemaWarning { line }) => Some(line.clone()),
@@ -140,18 +215,9 @@ fn run_plain(client: &Client) -> i32 {
         }
         0
     } else {
-        println!("Cannot reach the server; showing data from never.");
+        println!("{}", words::down_line(words::NEVER));
         3
     }
-}
-
-fn drain_effects(effects: Vec<Effect>) -> bool {
-    for effect in effects {
-        if matches!(effect, Effect::Quit(_)) {
-            return true;
-        }
-    }
-    false
 }
 
 fn main() {
@@ -174,6 +240,7 @@ fn main() {
             std::process::exit(4);
         }
     };
+    // --ascii and --theme are parsed now and honored in T5.
     let _ = config.ascii;
     let _ = config.theme;
     let plain = config.plain || !std::io::stdout().is_terminal();
@@ -182,15 +249,16 @@ fn main() {
     }
 
     terminal::install_panic_hook();
-    let mut _guard = match TerminalGuard::take() {
+    let _guard = match TerminalGuard::take() {
         Ok(guard) => guard,
         Err(e) => {
             eprintln!("korapy-tui: cannot take the terminal: {e}");
-            std::process::exit(4);
+            // The design closes the exit codes at 0, 3 and 4: a
+            // terminal that cannot be taken is an environment
+            // failure, not a usage error, so it reads as 3.
+            std::process::exit(3);
         }
     };
-    let (tx, rx): (std::sync::mpsc::Sender<Event>, Receiver<Event>) = mpsc::channel();
-    let _ticker = spawn_ticker(tx.clone());
 
     let mut app = App {
         footer: Some(Footer::Waiting {
@@ -198,11 +266,30 @@ fn main() {
         }),
         ..Default::default()
     };
+    // The startup version check runs here too (design 2.4): a
+    // refusal or warning lands in the footer, a down server keeps
+    // the waiting state while the loop below retries.
+    let _ = startup_version(&client, &mut app);
     poll_once(&client, &mut app, None);
     println!("{}", footer_line(&app, 0));
 
-    if let Some(event) = rx.into_iter().next() {
-        let effects = korapy_tui::app::update(&mut app, event);
-        let _ = drain_effects(effects);
+    let (tx, rx): (Sender<Event>, Receiver<Event>) = mpsc::channel();
+    let _ticker = spawn_ticker(tx.clone());
+    let _fetcher = spawn_fetcher(tx.clone(), client.clone(), config.poll_s);
+    let _input = spawn_input(tx.clone());
+    for event in rx {
+        let effects = app::update(&mut app, event);
+        for effect in effects {
+            match effect {
+                Effect::FetchSnapshot => {
+                    let etag = app.etag.clone();
+                    poll_once(&client, &mut app, etag.as_deref());
+                }
+                Effect::Quit(code) => std::process::exit(code),
+                // T3 owns peek fetching; the skeleton produces no
+                // peek effect yet.
+                Effect::FetchPeek { .. } => {}
+            }
+        }
     }
 }

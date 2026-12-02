@@ -48,6 +48,38 @@ pub const LOOP_PAUSED: &str = "Loop paused";
 pub const DATA_AS_OF: &str = "data as of ";
 /// The down-state sentence.
 pub const CANNOT_REACH: &str = "Cannot reach the server; showing data from ";
+/// The age word before any read.
+pub const NEVER: &str = "never";
+/// The no-snapshot-yet screen state (design 2.4).
+pub const NO_SNAPSHOT_YET: &str = "no snapshot yet";
+/// The host fallback when the snapshot names none.
+pub const UNKNOWN_HOST: &str = "unknown host";
+/// Pane titles (T2 owns the rows; the skeleton shows titles only).
+pub const NEEDS_YOU_TITLE: &str = "Needs you";
+pub const AGENTS_TITLE: &str = "Running now";
+pub const PEEK_TITLE: &str = "Peek";
+
+/// The down line for an age phrase (`never`, `3 s ago`).
+pub fn down_line(age: &str) -> String {
+    format!("{CANNOT_REACH}{age}.")
+}
+
+/// The API-major refusal line.
+pub fn api_mismatch_line(built_api: u32, server_api: u32) -> String {
+    format!("this TUI was built for API {built_api}, the server reports API {server_api}")
+}
+
+/// The schema-newer warning line.
+pub fn schema_newer_line(built_schema: u32, server_schema: u32) -> String {
+    format!("schema newer than this TUI (built for schema {built_schema}, server {server_schema})")
+}
+
+/// The schema-older warning line.
+pub fn schema_older_line(built_schema: u32, server_schema: u32) -> String {
+    format!(
+        "server schema older than this TUI (built for schema {built_schema}, server {server_schema})"
+    )
+}
 /// The wrong-token sentence, reusing the web's words.
 pub const WRONG_TOKEN: &str = "Wrong token: this server answered 401.";
 /// TUI-only words, used nowhere on the web.
@@ -123,5 +155,46 @@ mod tests {
                 assert!(!word.contains(banned), "{word:?} carries banned {banned:?}");
             }
         }
+    }
+
+    #[test]
+    fn composed_lines_carry_no_banned_word() {
+        let lines = [
+            down_line(NEVER),
+            down_line("3 s ago"),
+            api_mismatch_line(1, 2),
+            schema_newer_line(10, 11),
+            schema_older_line(10, 9),
+            NEEDS_YOU_TITLE.to_string(),
+            AGENTS_TITLE.to_string(),
+            PEEK_TITLE.to_string(),
+            NO_SNAPSHOT_YET.to_string(),
+            UNKNOWN_HOST.to_string(),
+        ];
+        for line in lines {
+            for banned in BANNED {
+                assert!(!line.contains(banned), "{line:?} carries banned {banned:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn composed_lines_read_exactly() {
+        assert_eq!(
+            down_line(NEVER),
+            "Cannot reach the server; showing data from never."
+        );
+        assert_eq!(
+            api_mismatch_line(1, 2),
+            "this TUI was built for API 1, the server reports API 2"
+        );
+        assert_eq!(
+            schema_newer_line(10, 11),
+            "schema newer than this TUI (built for schema 10, server 11)"
+        );
+        assert_eq!(
+            schema_older_line(10, 9),
+            "server schema older than this TUI (built for schema 10, server 9)"
+        );
     }
 }
