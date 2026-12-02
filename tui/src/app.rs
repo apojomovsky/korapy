@@ -6,8 +6,7 @@
 //! the pure transition. Selection is by agent id, never by row
 //! index, and a worker and a reviewer on one ticket stay two rows.
 
-use std::collections::VecDeque;
-
+use crate::client::{ClientError, SnapshotFetch};
 use crate::model::Snapshot;
 
 /// What the screen shows on top of the snapshot.
@@ -190,9 +189,33 @@ impl App {
     }
 
     /// The selected agent id, for the peek request's ticket and role.
+    /// T3 owns ticket+role parsing; until then no peek is addressed.
     pub fn selected_parts(&self) -> Option<(String, u64, Option<String>)> {
-        let _ = VecDeque::<u8>::new();
         None
+    }
+
+    /// Fold one fetch answer into the app state. Pure: the caller
+    /// performs the IO and hands the answer over. A 401 keeps its
+    /// own footer instead of the down state.
+    pub fn note_fetch(&mut self, answer: Result<SnapshotFetch, ClientError>) {
+        match answer {
+            Ok(SnapshotFetch::Fresh { snapshot, etag }) => {
+                self.snapshot = Some(*snapshot);
+                self.etag = etag;
+                self.missed = 0;
+                self.footer = Some(Footer::Ok { age_s: 0 });
+            }
+            Ok(SnapshotFetch::NotModified) => {}
+            Err(ClientError::Unauthorized) => {
+                self.missed += 1;
+                self.footer = Some(Footer::WrongToken);
+            }
+            Err(_) => {
+                self.missed += 1;
+                let age_s = self.footer_age().unwrap_or(0);
+                self.footer = Some(Footer::Down { age_s });
+            }
+        }
     }
 }
 
@@ -264,5 +287,19 @@ mod tests {
         update(&mut app, Event::Tick { age_s: 12 });
         assert!(app.snapshot.is_some());
         assert_eq!(app.footer, Some(Footer::Ok { age_s: 12 }));
+    }
+
+    #[test]
+    fn a_401_keeps_its_own_footer_and_a_304_keeps_the_screen() {
+        use crate::client::ClientError;
+        use crate::client::SnapshotFetch;
+        let mut app = app_with_snapshot();
+        app.note_fetch(Err(ClientError::Unauthorized));
+        assert_eq!(app.footer, Some(Footer::WrongToken));
+        assert!(app.snapshot.is_some());
+        app.note_fetch(Ok(SnapshotFetch::NotModified));
+        assert!(app.snapshot.is_some());
+        app.note_fetch(Err(ClientError::Down("boom".to_string())));
+        assert!(matches!(app.footer, Some(Footer::Down { .. })));
     }
 }

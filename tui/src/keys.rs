@@ -85,7 +85,9 @@ pub struct KeyBinding {
     pub help: &'static str,
 }
 
-/// The whole version 1 set (section 3 of the design).
+/// The version 1 Home rows (section 3 of the design). Other modes
+/// gain their rows with their handlers after T1; the table already
+/// maps (mode, key), so no shape changes when they land.
 pub const KEY_TABLE: &[KeyBinding] = &[
     KeyBinding {
         mode: Mode::Home,
@@ -263,6 +265,15 @@ pub const KEY_TABLE: &[KeyBinding] = &[
     },
 ];
 
+/// The help words for one Home key, straight from the table.
+fn help_for(key: &str) -> &'static str {
+    KEY_TABLE
+        .iter()
+        .find(|b| b.mode == Mode::Home && b.key == key)
+        .map(|b| b.help)
+        .unwrap_or("?")
+}
+
 /// Look up the action for a key in a mode.
 pub fn lookup(mode: Mode, key: &str) -> Option<Action> {
     KEY_TABLE
@@ -271,9 +282,15 @@ pub fn lookup(mode: Mode, key: &str) -> Option<Action> {
         .map(|b| b.action)
 }
 
-/// The hint bar line, generated from the key table.
+/// The hint bar line, generated from the key table: the command
+/// prefix plus one `key words` pair per pinned table row, so the bar
+/// and the help overlay can never disagree.
 pub fn hint_bar() -> String {
-    ":q :theme :ascii :help  j/k move  r refetch".to_string()
+    format!(
+        ":q :theme :ascii :help  j/k move  r {}  ? {}",
+        help_for("r"),
+        help_for("?")
+    )
 }
 
 /// The help text, generated from the same key table.
@@ -332,7 +349,9 @@ mod tests {
         let help = help_text();
         assert!(help.contains("j"));
         assert!(help.contains("refetch"));
-        assert!(!hint_bar().is_empty());
+        let bar = hint_bar();
+        assert!(bar.contains(help_for("r")));
+        assert!(bar.contains(help_for("?")));
         let keys: HashSet<&str> = KEY_TABLE.iter().map(|b| b.key).collect();
         assert!(keys.contains("?"));
     }

@@ -67,14 +67,15 @@ pub const BANNED: [&str; 7] = [
     "claimed",
 ];
 
-/// The title word for a needs-you kind, mirroring the web.
+/// The title word for a needs-you kind, mirroring the web. An
+/// unknown kind prints as its own key, never an invented word.
 pub fn kind_title(kind: &str) -> &str {
     for (key, title) in NEEDS_YOU_KINDS {
         if key == kind {
             return title;
         }
     }
-    "Item"
+    kind
 }
 
 #[cfg(test)]

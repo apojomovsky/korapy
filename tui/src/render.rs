@@ -14,14 +14,21 @@ use ratatui::Terminal;
 use crate::app::App;
 use crate::theme::Theme;
 
-/// The one-line as-of footer proving a real read.
-pub fn footer_line(app: &App) -> String {
+/// The one-line as-of footer proving a real read: the host, then
+/// `data as of HH:MM:SS, N s old` from the snapshot's own `now`,
+/// ticked by the 1 Hz ticker between polls.
+pub fn footer_line(app: &App, age_s: u64) -> String {
     match &app.snapshot {
         Some(doc) => match &doc.fleet_header {
             Some(header) => {
                 let host = header.host.as_deref().unwrap_or("unknown host");
-                let when = header.now_iso.as_deref().unwrap_or("--");
-                format!("{host}  data as of {when}")
+                let when = header
+                    .now_iso
+                    .as_deref()
+                    .and_then(|iso| iso.split('T').nth(1))
+                    .and_then(|time| time.split('.').next())
+                    .unwrap_or("--");
+                format!("{host}  data as of {when}, {age_s} s old")
             }
             None => "unknown host  data as of --".to_string(),
         },
@@ -31,7 +38,7 @@ pub fn footer_line(app: &App) -> String {
 
 /// Stub: the header area renders the host and freshness.
 pub fn render_header(app: &App, _theme: Theme) -> String {
-    footer_line(app)
+    footer_line(app, 0)
 }
 
 /// Stub: the Needs-you pane (T2 owns the rows).
@@ -51,7 +58,7 @@ pub fn render_peek(_app: &App) -> String {
 
 /// Stub: the footer (T4 owns the chips and sentences).
 pub fn render_footer(app: &App) -> String {
-    footer_line(app)
+    footer_line(app, 0)
 }
 
 /// Render the skeleton screen into a test backend: header stub,
@@ -62,7 +69,7 @@ pub fn render_skeleton(
     theme: Theme,
 ) -> std::io::Result<()> {
     let _ = theme;
-    let line = footer_line(app);
+    let line = footer_line(app, 0);
     terminal.draw(|frame| {
         let areas = Layout::default()
             .direction(Direction::Vertical)
@@ -107,10 +114,22 @@ mod tests {
 
     #[test]
     fn the_footer_proves_a_real_read() {
+        use crate::model::FleetHeader;
         let mut app = App::default();
-        app.snapshot = Some(Snapshot::default());
-        let line = footer_line(&app);
-        assert!(line.contains("data as of"), "footer names the as-of read");
+        app.snapshot = Some(Snapshot {
+            fleet_header: Some(FleetHeader {
+                host: Some("host-1".to_string()),
+                now_iso: Some("2026-11-07T19:42:16.649675-03:00".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let line = footer_line(&app, 3);
+        assert!(line.contains("host-1"), "footer names the host");
+        assert!(
+            line.contains("data as of 19:42:16, 3 s old"),
+            "footer names the as-of read and its age, got {line:?}"
+        );
     }
 
     #[test]

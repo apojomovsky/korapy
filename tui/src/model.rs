@@ -468,9 +468,18 @@ pub struct Snapshot {
 
 impl Snapshot {
     /// Whether the named section arrived as `{"error": ...}`.
+    /// Covers every member of `ERROR_SECTIONS`; panel sections
+    /// never error, so any other name reads false.
     pub fn section_is_error(&self, name: &str) -> bool {
         match name {
             "agents" => matches!(self.agents, Some(Section::Error { .. })),
+            "quota" => matches!(self.quota, Some(Section::Error { .. })),
+            "capacity" => matches!(self.capacity, Some(Section::Error { .. })),
+            "resources" => matches!(self.resources, Some(Section::Error { .. })),
+            "disk" => matches!(self.disk, Some(Section::Error { .. })),
+            "drive" => matches!(self.drive, Some(Section::Error { .. })),
+            "tickets" => matches!(self.tickets, Some(Section::Error { .. })),
+            "projects" => matches!(self.projects, Some(Section::Error { .. })),
             "needs_you" => matches!(self.needs_you, Some(Section::Error { .. })),
             _ => false,
         }
@@ -608,12 +617,14 @@ mod tests {
                 serde_json::from_str(&fixture_text()).expect("fixture parses");
             value[section] = serde_json::json!({"error": "boom"});
             let doc: Snapshot = serde_json::from_value(value).expect("error shape parses");
-            match section {
-                "agents" => assert!(matches!(doc.agents, Some(Section::Error { .. }))),
-                "needs_you" => assert!(matches!(doc.needs_you, Some(Section::Error { .. }))),
-                _ => {}
-            }
+            assert!(
+                doc.section_is_error(section),
+                "{section} must read as its error variant"
+            );
         }
+        let plain: Snapshot = serde_json::from_str(&fixture_text()).expect("fixture parses");
+        assert!(!plain.section_is_error("agents"));
+        assert!(!plain.section_is_error("limits"));
     }
 
     #[test]

@@ -113,7 +113,7 @@ changelog: ## Regenerate only the Unreleased section of CHANGELOG.md from the hi
 	uv run --script scripts/changelog.py update --relative-links
 
 tui: ## Build the TUI binary in Docker (docs/20)
-	docker buildx build -f tui/Dockerfile \
+	docker buildx build -f tui/Dockerfile --load \
 		--build-context fixture=docs/assets \
 		--build-context words=src/korapy/web/next \
 		--target build -t korapy-tui:local tui

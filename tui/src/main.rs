@@ -11,7 +11,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
 use korapy_tui::app::{App, Effect, Event, Footer};
-use korapy_tui::client::{Client, SnapshotFetch};
+use korapy_tui::client::Client;
 use korapy_tui::constants::{self, BUILT_API_VERSION, BUILT_SCHEMA_VERSION, POLL_S_DEFAULT};
 use korapy_tui::render::footer_line;
 use korapy_tui::terminal::{self, TerminalGuard};
@@ -71,32 +71,10 @@ fn parse_args(argv: &[String]) -> Result<Config, String> {
     Ok(config)
 }
 
-/// Fetch one snapshot and shape the footer for it.
+/// Fetch one snapshot and fold the answer into the app state.
 fn poll_once(client: &Client, app: &mut App, etag: Option<&str>) {
-    match client.snapshot(etag) {
-        Ok(SnapshotFetch::Fresh { snapshot, etag }) => {
-            let next = etag.clone();
-            korapy_tui::app::update(
-                app,
-                Event::Snapshot {
-                    snapshot: Some(snapshot),
-                    etag: next,
-                    missed: false,
-                },
-            );
-        }
-        Ok(SnapshotFetch::NotModified) => {}
-        Err(_) => {
-            korapy_tui::app::update(
-                app,
-                Event::Snapshot {
-                    snapshot: None,
-                    etag: None,
-                    missed: true,
-                },
-            );
-        }
-    }
+    let answer = client.snapshot(etag);
+    app.note_fetch(answer);
 }
 
 /// The 1 Hz ticker: freshness ticks on the poll timer's channel.
@@ -126,11 +104,21 @@ fn run_plain(client: &Client) -> i32 {
             );
             return 0;
         }
-        Ok(doc) if doc.schema_version != BUILT_SCHEMA_VERSION => {
-            eprintln!(
-                "schema newer than this TUI (built for schema {BUILT_SCHEMA_VERSION}, server {})",
-                doc.schema_version
-            );
+        Ok(doc) if doc.schema_version > BUILT_SCHEMA_VERSION => {
+            app.footer = Some(Footer::SchemaWarning {
+                line: format!(
+                    "schema newer than this TUI (built for schema {BUILT_SCHEMA_VERSION}, server {})",
+                    doc.schema_version
+                ),
+            });
+        }
+        Ok(doc) if doc.schema_version < BUILT_SCHEMA_VERSION => {
+            app.footer = Some(Footer::SchemaWarning {
+                line: format!(
+                    "server schema older than this TUI (built for schema {BUILT_SCHEMA_VERSION}, server {})",
+                    doc.schema_version
+                ),
+            });
         }
         Err(e) => {
             println!("Cannot reach the server; showing data from never.");
@@ -139,9 +127,17 @@ fn run_plain(client: &Client) -> i32 {
         }
         _ => {}
     }
+    let warning = match &app.footer {
+        Some(Footer::SchemaWarning { line }) => Some(line.clone()),
+        _ => None,
+    };
     poll_once(client, &mut app, None);
     if app.snapshot.is_some() {
-        println!("{}", footer_line(&app));
+        println!("{}", footer_line(&app, 0));
+        if let Some(line) = warning {
+            println!("{line}");
+            app.footer = Some(Footer::SchemaWarning { line });
+        }
         0
     } else {
         println!("Cannot reach the server; showing data from never.");
@@ -203,7 +199,7 @@ fn main() {
         ..Default::default()
     };
     poll_once(&client, &mut app, None);
-    println!("{}", footer_line(&app));
+    println!("{}", footer_line(&app, 0));
 
     if let Some(event) = rx.into_iter().next() {
         let effects = korapy_tui::app::update(&mut app, event);

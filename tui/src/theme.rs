@@ -59,24 +59,47 @@ pub fn detect_depth() -> ColorDepth {
     ColorDepth::Truecolor
 }
 
-/// The foreground hex tokens per theme (accent, you, ok, warn, err).
-pub fn tokens(theme: Theme) -> [(&'static str, &'static str); 5] {
+/// The foreground hex tokens per theme, mirrored from the web's
+/// `tokens.css`: the five status hues plus `idle` and the text tiers.
+pub fn tokens(theme: Theme) -> [(&'static str, &'static str); 9] {
     match theme {
         Theme::Dark => [
-            ("accent", "#7aa2f7"),
-            ("you", "#bb9af7"),
-            ("ok", "#9ece6a"),
-            ("warn", "#e0af68"),
-            ("err", "#f7768e"),
+            ("accent", "#8ea6ff"),
+            ("you", "#bba2ff"),
+            ("ok", "#5cc894"),
+            ("warn", "#e6b45a"),
+            ("err", "#ff8b80"),
+            ("idle", "#918e86"),
+            ("text", "#edebe6"),
+            ("text-2", "#b8b5ad"),
+            ("text-3", "#918e86"),
         ],
         Theme::Light => [
-            ("accent", "#3458c4"),
-            ("you", "#6a4fc4"),
-            ("ok", "#3d7a1e"),
-            ("warn", "#8a5a00"),
-            ("err", "#b4232e"),
+            ("accent", "#2f52cc"),
+            ("you", "#6a3bc4"),
+            ("ok", "#17754a"),
+            ("warn", "#8c5900"),
+            ("err", "#bd2f28"),
+            ("idle", "#6e6a62"),
+            ("text", "#1a1916"),
+            ("text-2", "#4d4a43"),
+            ("text-3", "#686459"),
         ],
     }
+}
+
+/// The pure nearest-match from a web hex token to the 256 palette:
+/// each channel to one of six levels, then the 6x6x6 cube at 16.
+/// Returns `None` for a malformed token instead of guessing.
+pub fn nearest_256(hex: &str) -> Option<u8> {
+    let hex = hex.strip_prefix('#')?;
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let channel = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).ok();
+    let level = |c: u8| (u16::from(c) * 5 + 127) / 255;
+    let (r, g, b) = (level(channel(0)?), level(channel(2)?), level(channel(4)?));
+    Some((16 + 36 * r + 6 * g + b) as u8)
 }
 
 #[cfg(test)]
@@ -91,8 +114,17 @@ mod tests {
 
     #[test]
     fn tokens_carry_meaning_per_theme() {
-        assert_eq!(tokens(Theme::Dark).len(), 5);
-        assert_eq!(tokens(Theme::Light).len(), 5);
+        assert_eq!(tokens(Theme::Dark).len(), 9);
+        assert_eq!(tokens(Theme::Light).len(), 9);
         assert_ne!(tokens(Theme::Dark), tokens(Theme::Light));
+    }
+
+    #[test]
+    fn nearest_match_hits_the_cube_corners() {
+        assert_eq!(nearest_256("#000000"), Some(16));
+        assert_eq!(nearest_256("#ffffff"), Some(231));
+        assert_eq!(nearest_256("#ff0000"), Some(196));
+        assert_eq!(nearest_256("nope"), None);
+        assert_eq!(nearest_256("#12345"), None);
     }
 }
