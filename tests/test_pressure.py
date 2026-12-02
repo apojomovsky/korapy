@@ -151,6 +151,44 @@ class LoadAgreement(unittest.TestCase):
         self.assertEqual(launch_hot, snapshot.saturated)
 
 
+class TotalAgreement(unittest.TestCase):
+    """The total-MB fact has one resolver: pressure, resources and heavy
+    divide the same MemTotal with the same rounding."""
+
+    def test_total_mb_agrees_across_pressure_resources_and_heavy(self):
+        from korapy import heavy as H
+
+        meminfos = [
+            MEMINFO,
+            "MemTotal: 8000000 kB\nMemAvailable: 4400000 kB\n",
+            "MemTotal: 8000000.5 kB\nMemAvailable: 4400000 kB\n",
+            "also garbage\n",
+            "MemTotal: nope kB\nMemAvailable: 4400000 kB\n",
+            "MemTotal: -8000000 kB\nMemAvailable: 4400000 kB\n",
+            "MemTotal: 0 kB\nMemAvailable: 4400000 kB\n",
+            "MemTotal: 8000000 kB\n",
+            "MemTotal: nope kB\nMemTotal: 8000000 kB\nMemAvailable: 4400000 kB\n",
+            "MemTotal: 8000000 kB\nMemTotal: nope kB\nMemAvailable: 4400000 kB\n",
+            None,
+        ]
+        for meminfo in meminfos:
+            with self.subTest(meminfo=meminfo):
+                want = P.mem_total_mb(meminfo)
+                self.assertEqual(R.mem_total_mb(meminfo), want)
+                info = H.host_info(
+                    read=lambda path, text=meminfo: text,
+                    cpu_count=4,
+                    python_version="3.11",
+                )
+                self.assertEqual(info["mem_mb"], want)
+
+    def test_snapshot_total_reuses_the_shared_resolver(self):
+        meminfo = "MemTotal: 8000000 kB\nMemAvailable: 4400000 kB\n"
+        snapshot = R.parse_pressure(LOADAVG, meminfo, 4)
+        self.assertEqual(snapshot.mem_total_mb, P.mem_total_mb(meminfo))
+        self.assertEqual(snapshot.mem_total_mb, R.mem_total_mb(meminfo))
+
+
 class Saturate(unittest.TestCase):
     def test_a_quiet_host_is_not_saturated(self):
         saturated, _detail = P.saturated(
