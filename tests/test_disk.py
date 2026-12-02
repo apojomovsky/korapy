@@ -679,5 +679,459 @@ class CliTest(DiskCase):
         self.assertIn("korapy.disk", settings.PROVIDERS)
 
 
+class ManagedSweepTest(DiskCase):
+    def test_a_managed_root_skips_the_big_dir_sweep(self):
+        managed = os.path.join(self.cache, "acme-builds")
+        os.makedirs(managed)
+        sizes = lambda path: 2 * GB if path == managed else 0
+        bare = self.plan(walk=sizes)
+        self.assertTrue(any(c.path == managed and c.kind == "unproven" for c in bare.candidates))
+        covered = self.plan(walk=sizes, managed=(managed,))
+        self.assertFalse(any(c.path == managed for c in covered.candidates))
+
+    def test_unmanaged_big_dirs_still_report(self):
+        managed = os.path.join(self.cache, "acme-builds")
+        other = os.path.join(self.cache, "blobs")
+        os.makedirs(managed)
+        os.makedirs(other)
+        sizes = lambda path: 2 * GB if path in (managed, other) else 0
+        planned = self.plan(walk=sizes, managed=(managed,))
+        self.assertFalse(any(c.path == managed for c in planned.candidates))
+        self.assertTrue(any(c.path == other and c.kind == "unproven" for c in planned.candidates))
+
+    def test_a_managed_session_leaf_is_skipped(self):
+        path = os.path.join(self.sessions, "demo-7")
+        os.makedirs(path)
+        old = T0 - 20 * 24 * 3600
+        os.utime(path, (old, old))
+        entries = [finished_entry("demo", 7)]
+        bare = self.plan(entries=entries, walk=lambda p: 5)
+        self.assertTrue(any(c.path == path and c.kind == "session" for c in bare.candidates))
+        covered = self.plan(entries=entries, walk=lambda p: 5, managed=(path,))
+        self.assertFalse(any(c.path == path for c in covered.candidates))
+
+    def test_a_managed_gc_row_is_skipped(self):
+        wt = os.path.join(self.tmp.name, "wt")
+        os.makedirs(wt)
+        target = os.path.join(wt, "one")
+        os.makedirs(target)
+        rows = [(target, "landed on main", True)]
+        bare = self.plan(roots=self.roots + (wt,), walk=lambda p: 9, gc_rows=rows)
+        self.assertTrue(any(c.path == target and c.kind == "worktree" for c in bare.candidates))
+        covered = self.plan(roots=self.roots + (wt,), walk=lambda p: 9, gc_rows=rows, managed=(wt,))
+        self.assertFalse(any(c.path == target for c in covered.candidates))
+
+
+class HygieneWireTest(DiskCase):
+    def test_to_disk_candidate_preserves_fields(self):
+        from korapy import hygiene
+
+        row = hygiene.Candidate("hygiene-dir", "/x/build-1", 9, "proof", True)
+        found = diskcli.to_disk_candidate(row)
+        self.assertEqual(
+            (found.kind, found.path, found.bytes, found.proof, found.safe),
+            ("hygiene-dir", "/x/build-1", 9, "proof", True),
+        )
+
+    def test_split_candidates_separates_hygiene_kinds(self):
+        from korapy import hygiene
+
+        rows = [
+            disk.Candidate("session", "/s/a", 1, "p", True),
+            disk.Candidate(hygiene.HYGIENE_DIR, "/c/b", 2, "p", True),
+            disk.Candidate(hygiene.HYGIENE_SESSION, "/s/c", 3, "p", False),
+            disk.Candidate(hygiene.HYGIENE_IMAGE, "deadbee", 4, "p", True),
+        ]
+        core, extra = diskcli.split_candidates(rows)
+        self.assertEqual([c.path for c in core], ["/s/a"])
+        self.assertEqual([c.path for c in extra], ["/c/b", "/s/c", "deadbee"])
+
+    def test_production_scan_lists_files_dirs_and_links(self):
+        from korapy import hygiene
+
+        root = os.path.join(self.cache, "scan-root")
+        os.makedirs(os.path.join(root, "sub"))
+        with open(os.path.join(root, "sub", "blob.bin"), "wb") as handle:
+            handle.write(b"x" * 64)
+        with open(os.path.join(root, "top.txt"), "wb") as handle:
+            handle.write(b"y" * 32)
+        os.symlink(os.path.join(root, "top.txt"), os.path.join(root, "link.txt"))
+        found = {entry.path: entry for entry in diskcli.production_scan(root)}
+        self.assertEqual(
+            set(found),
+            {os.path.join(root, name) for name in ("sub", "top.txt", "link.txt")},
+        )
+        self.assertTrue(found[os.path.join(root, "link.txt")].is_symlink)
+        self.assertFalse(found[os.path.join(root, "sub")].is_symlink)
+        self.assertIsNotNone(found[os.path.join(root, "sub")].mtime)
+        self.assertGreaterEqual(found[os.path.join(root, "sub")].size, 64)
+        self.assertIsInstance(found[os.path.join(root, "top.txt")], hygiene.DirEntry)
+
+    def test_production_scan_of_a_missing_root_is_empty(self):
+        self.assertEqual(diskcli.production_scan(os.path.join(self.tmp.name, "gone")), [])
+
+    def fake_run(self, stdout="", returncode=0, error=None):
+        def run(args):
+            if error is not None:
+                raise error
+            self.assertEqual(args[0], "images" if "images" in args else "ps")
+            return SimpleNamespace(returncode=returncode, stdout=stdout, stderr="nope")
+
+        return run
+
+    def test_production_list_images_parses_format_rows(self):
+        from korapy import hygiene
+
+        stdout = (
+            "acme-dev\taa00001\tsha256:abc123\t2026-11-20 10:00:00 +0000 UTC\t2.5GB\n"
+            "acme-dev\taa00002\tabc123\t2026-11-20 10:00:00 +0000 UTC\t500MB\n"
+            "broken line\n"
+        )
+        rows = diskcli.production_list_images("acme-dev", run=self.fake_run(stdout))
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(
+            (rows[0].repository, rows[0].tag, rows[0].id), ("acme-dev", "aa00001", "abc123")
+        )
+        self.assertIsInstance(rows[0], hygiene.ImageEntry)
+        self.assertGreater(rows[0].created, 0)
+        self.assertEqual(rows[0].size, 2_500_000_000)
+        self.assertEqual(rows[1].size, 500_000_000)
+
+    def test_production_list_images_reads_failures_as_none(self):
+        self.assertIsNone(
+            diskcli.production_list_images("acme-dev", run=self.fake_run("", returncode=1))
+        )
+        self.assertIsNone(
+            diskcli.production_list_images(
+                "acme-dev", run=self.fake_run(error=OSError("no docker"))
+            )
+        )
+
+    def test_production_list_containers_parses_format_rows(self):
+        stdout = "c1\tsha256:abc123\tdev-box\nbroken\nc2\tacme-dev:aa00002\t\n"
+        rows = diskcli.production_list_containers(run=self.fake_run(stdout))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0].image, rows[0].name), ("sha256:abc123", "dev-box"))
+
+    def test_production_list_containers_reads_failures_as_none(self):
+        self.assertIsNone(diskcli.production_list_containers(run=self.fake_run("", returncode=1)))
+        self.assertIsNone(
+            diskcli.production_list_containers(run=self.fake_run(error=OSError("down")))
+        )
+
+    def test_production_remove_image_names_the_id(self):
+        seen = []
+
+        def run(args):
+            seen.append(args)
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        diskcli.production_remove_image("abc123", run=run)
+        self.assertEqual(seen, [["rmi", "abc123"]])
+
+    def test_production_live_tags_runs_the_script_once_per_checkout(self):
+        seen = []
+
+        def run(args):
+            seen.append(args)
+            tag = {"/main": "acme-dev:main", "/wt/1": "acme-dev:aa00001"}[args[1]]
+            return SimpleNamespace(returncode=0, stdout=tag + "\nextra\n", stderr="")
+
+        tags = diskcli.production_live_tags("/ops/bin/acme-tags", ["/main", "/wt/1"], run=run)
+        self.assertEqual(tags, {"acme-dev:main", "acme-dev:aa00001"})
+        self.assertEqual(seen, [["/ops/bin/acme-tags", "/main"], ["/ops/bin/acme-tags", "/wt/1"]])
+
+    def test_production_live_tags_reads_failures_as_none(self):
+        self.assertIsNone(
+            diskcli.production_live_tags(
+                "/s",
+                ["/main"],
+                run=lambda args: SimpleNamespace(returncode=1, stdout="", stderr=""),
+            )
+        )
+        self.assertIsNone(
+            diskcli.production_live_tags(
+                "/s", ["/main"], run=lambda args: (_ for _ in ()).throw(OSError("gone"))
+            )
+        )
+        self.assertIsNone(
+            diskcli.production_live_tags(
+                "/s",
+                ["/main"],
+                run=lambda args: SimpleNamespace(returncode=0, stdout="\n", stderr=""),
+            )
+        )
+
+    def test_production_live_tags_of_no_checkouts_is_empty(self):
+        def fail(args):
+            raise AssertionError("no script may run without checkouts")
+
+        self.assertEqual(diskcli.production_live_tags("/s", [], run=fail), set())
+
+    def test_image_live_tags_resolves_each_rule_script(self):
+        from korapy import hygiene
+
+        rules = hygiene.check_table(
+            {
+                "dev": {
+                    "repo": "acme",
+                    "kind": "image",
+                    "prefix": "acme-dev",
+                    "selector": "unreferenced",
+                    "tag_script": "bin/acme-tags",
+                }
+            },
+            "korapy.toml",
+        )
+        listing = diskcli.WorktreeListing(
+            pairs=(("/wt/1", "acme"),), mains=("/main",), notes=(), failed=False
+        )
+        seen = []
+        tags = diskcli.image_live_tags(
+            "/ops",
+            rules,
+            listing,
+            resolve=lambda script, checkouts: (
+                seen.append((script, checkouts)) or {"acme-dev:aa00001"}
+            ),
+        )
+        self.assertEqual(tags, {"acme-dev:aa00001"})
+        ((script, checkouts),) = seen
+        self.assertEqual(script, "/ops/bin/acme-tags")
+        self.assertEqual(sorted(checkouts), ["/main", "/wt/1"])
+
+    def test_image_live_tags_of_a_failed_listing_is_unknown(self):
+        from korapy import hygiene
+
+        rules = hygiene.check_table(
+            {
+                "dev": {
+                    "repo": "acme",
+                    "kind": "image",
+                    "prefix": "acme-dev",
+                    "selector": "unreferenced",
+                    "tag_script": "bin/acme-tags",
+                }
+            },
+            "korapy.toml",
+        )
+        listing = diskcli.WorktreeListing(pairs=(), mains=(), notes=("down",), failed=True)
+
+        def fail(script, checkouts):
+            raise AssertionError("no script may run without checkouts")
+
+        self.assertIsNone(diskcli.image_live_tags("/ops", rules, listing, resolve=fail))
+
+    def test_production_remove_image_raises_on_failure(self):
+        def run(args):
+            return SimpleNamespace(returncode=1, stdout="", stderr="is in use")
+
+        with self.assertRaisesRegex(gc.GcError, "is in use"):
+            diskcli.production_remove_image("abc123", run=run)
+
+    def write_ops(self, text):
+        ops = os.path.join(self.tmp.name, "ops")
+        os.makedirs(ops, exist_ok=True)
+        with open(os.path.join(ops, "korapy.toml"), "w", encoding="utf-8") as handle:
+            handle.write(text)
+        return ops
+
+    def test_ticket_worktrees_lists_pairs_and_mains(self):
+        ops = self.write_ops('[[repo]]\nname = "acme"\nclone.path = "main"\n')
+        porcelain = "worktree /wt/acme/.worktrees/1102-slug\nbranch refs/heads/feat/1102-slug\n"
+
+        def run(args, cwd):
+            self.assertEqual(args[:2], ["worktree", "list"])
+            return SimpleNamespace(returncode=0, stdout=porcelain, stderr="")
+
+        listing = diskcli.ticket_worktrees(ops, ".worktrees/", run=run)
+        self.assertFalse(listing.failed)
+        self.assertEqual(listing.notes, ())
+        self.assertIn(("/wt/acme/.worktrees/1102-slug", "acme"), listing.pairs)
+        self.assertEqual(listing.mains, (os.path.realpath(os.path.join(ops, "main")),))
+
+    def test_ticket_worktrees_reports_a_failed_listing(self):
+        ops = self.write_ops('[[repo]]\nname = "acme"\nclone.path = "main"\n')
+
+        def run(args, cwd):
+            raise OSError("git is gone")
+
+        listing = diskcli.ticket_worktrees(ops, ".worktrees/", run=run)
+        self.assertTrue(listing.failed)
+        self.assertEqual(listing.pairs, ())
+        self.assertTrue(any("acme" in note for note in listing.notes))
+
+
+OPS_TOML = (
+    '[[repo]]\nname = "acme"\nclone.path = "main"\n'
+    "[hygiene.acme-builds]\n"
+    'repo = "acme"\nkind = "dir"\nbase = "cache"\n'
+    'path = "acme/builds"\nselector = "worktree"\n'
+    'owner = "worktree"\ntemplate = "build-{worktree}"\n'
+)
+
+
+class HygieneDiskCliTest(DiskCase):
+    def write_ops(self):
+        ops = os.path.join(self.tmp.name, "ops")
+        os.makedirs(ops, exist_ok=True)
+        with open(os.path.join(ops, "korapy.toml"), "w", encoding="utf-8") as handle:
+            handle.write(OPS_TOML)
+        return ops
+
+    def old_build_dir(self):
+        target = os.path.join(self.cache, "acme", "builds", "build-1102-slug")
+        os.makedirs(target)
+        with open(os.path.join(target, "out.bin"), "wb") as handle:
+            handle.write(b"z" * 128)
+        old = T0 - 9 * 3600
+        for root, dirs, files in os.walk(os.path.join(self.cache, "acme")):
+            for name in dirs + files:
+                os.utime(os.path.join(root, name), (old, old))
+            os.utime(root, (old, old))
+        return target
+
+    def run_disk(self, ops, args):
+        with mock.patch.dict(
+            os.environ,
+            {
+                "KORAPY_STATE": self.state,
+                "KORAPY_CACHE": self.cache,
+                "KORAPY_SESSIONS": self.sessions,
+                "KORAPY_CONFIG": os.path.join(self.tmp.name, "config"),
+            },
+        ):
+            with mock.patch.object(diskcli.settings, "find_root", return_value=ops):
+                with mock.patch.object(diskcli, "production_live", return_value=set()):
+                    with mock.patch.object(diskcli, "production_gc_rows", return_value=([], [])):
+                        with mock.patch.object(
+                            gc,
+                            "git",
+                            return_value=SimpleNamespace(returncode=0, stdout="", stderr=""),
+                        ):
+                            with mock.patch.object(
+                                diskcli,
+                                "production_remove",
+                                _REAL_PRODUCTION_REMOVE,
+                            ):
+                                out, err = io.StringIO(), io.StringIO()
+                                with redirect_stdout(out), redirect_stderr(err):
+                                    code = diskcli.cmd_disk(args)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_disk_plans_hygiene_rows(self):
+        target = self.old_build_dir()
+        code, out, _ = self.run_disk(self.write_ops(), argparse.Namespace(json=True, apply=False))
+        self.assertEqual(code, 0)
+        doc = json.loads(out)
+        rows = [c for c in doc["candidates"] if c["path"] == target]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["kind"], "hygiene-dir")
+        self.assertTrue(rows[0]["safe"])
+        self.assertIn("gone", rows[0]["proof"])
+
+    def test_disk_apply_removes_a_still_safe_hygiene_row(self):
+        target = self.old_build_dir()
+        code, out, err = self.run_disk(self.write_ops(), argparse.Namespace(json=True, apply=True))
+        self.assertEqual(code, 0)
+        doc = json.loads(out)
+        self.assertIn(target, doc["apply"]["removed"])
+        self.assertFalse(os.path.exists(target))
+        self.assertIn("applied: removed", err)
+
+    IMAGE_OPS_TOML = (
+        OPS_TOML + "[hygiene.acme-dev]\n"
+        'repo = "acme"\nkind = "image"\n'
+        'prefix = "acme-dev"\nselector = "unreferenced"\nolder_than_days = 3\n'
+        'tag_script = "bin/acme-tags"\n'
+    )
+    IMAGE_ID = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+
+    def fake_images(self):
+        from korapy import hygiene
+
+        return [
+            hygiene.ImageEntry(
+                repository="acme-dev",
+                tag="aa00001",
+                id=self.IMAGE_ID,
+                created=T0 - 8 * 24 * 3600,
+                size=2_000_000_000,
+            )
+        ]
+
+    def run_disk_images(self, ops, args):
+        with mock.patch.object(diskcli, "production_list_images", return_value=self.fake_images()):
+            with mock.patch.object(diskcli, "production_list_containers", return_value=[]):
+                with mock.patch.object(diskcli, "production_live_tags", return_value=set()):
+                    return self.run_disk(ops, args)
+
+    def write_image_ops(self):
+        ops = os.path.join(self.tmp.name, "ops")
+        os.makedirs(ops, exist_ok=True)
+        with open(os.path.join(ops, "korapy.toml"), "w", encoding="utf-8") as handle:
+            handle.write(self.IMAGE_OPS_TOML)
+        return ops
+
+    def test_disk_plans_image_rows_beside_dir_rows(self):
+        target = self.old_build_dir()
+        code, out, _ = self.run_disk_images(
+            self.write_image_ops(), argparse.Namespace(json=True, apply=False)
+        )
+        self.assertEqual(code, 0)
+        doc = json.loads(out)
+        rows = [c for c in doc["candidates"] if c["path"] == target]
+        self.assertEqual(len(rows), 1)
+        self.assertTrue(rows[0]["safe"])
+        image_rows = [c for c in doc["candidates"] if c["kind"] == "hygiene-image"]
+        self.assertEqual(len(image_rows), 1)
+        self.assertEqual(image_rows[0]["path"], self.IMAGE_ID)
+        self.assertTrue(image_rows[0]["safe"])
+        self.assertIn("no container uses it", image_rows[0]["proof"])
+        self.assertFalse(any("not planned yet" in note for note in doc["notes"]))
+
+    def test_disk_apply_removes_a_safe_image_through_remove_image(self):
+        removed = []
+        target = self.old_build_dir()
+        with mock.patch.object(diskcli, "production_remove_image", removed.append):
+            code, out, err = self.run_disk_images(
+                self.write_image_ops(), argparse.Namespace(json=True, apply=True)
+            )
+        self.assertEqual(code, 0)
+        doc = json.loads(out)
+        self.assertIn(self.IMAGE_ID, doc["apply"]["removed"])
+        self.assertEqual(removed, [self.IMAGE_ID])
+        self.assertIn(target, doc["apply"]["removed"])
+        self.assertFalse(os.path.exists(target))
+
+    def test_disk_keeps_an_image_referenced_at_apply(self):
+        from korapy import hygiene
+
+        removed = []
+        ops = self.write_image_ops()
+        rows = self.fake_images()
+        late_container = [hygiene.ContainerEntry(image=f"sha256:{self.IMAGE_ID}", name="dev-box")]
+        with mock.patch.object(diskcli, "production_list_images", return_value=rows):
+            with mock.patch.object(
+                diskcli, "production_list_containers", side_effect=[[], late_container]
+            ):
+                with mock.patch.object(diskcli, "production_live_tags", return_value=set()):
+                    with mock.patch.object(diskcli, "production_remove_image", removed.append):
+                        code, out, _ = self.run_disk(ops, argparse.Namespace(json=True, apply=True))
+        self.assertEqual(code, 0)
+        doc = json.loads(out)
+        plans = [c for c in doc["candidates"] if c["path"] == self.IMAGE_ID]
+        self.assertEqual(len(plans), 1)
+        self.assertTrue(plans[0]["safe"])
+        self.assertNotIn(self.IMAGE_ID, doc["apply"]["removed"])
+        self.assertEqual(removed, [])
+        self.assertTrue(
+            any(
+                row["path"] == self.IMAGE_ID and "dev-box" in row["reason"]
+                for row in doc["apply"]["kept"]
+            )
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

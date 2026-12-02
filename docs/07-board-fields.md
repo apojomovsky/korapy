@@ -231,17 +231,21 @@ the node's issue time reuses the stored title, body, labels, assignees and
 milestone triple, overlaid with the live board concepts, and advances the
 row to the max of the board and issue times, so a board-only edit still
 moves the row forward. Only what the snapshot cannot prove current reads
-live, exactly once each: a missing row (first sync), a stale row (the issue
-changed, or changed in the race between the feed and this poll), a
-pull-request node (the store keeps no pull-request rows, so the snapshot
-never covers one), a node whose issue time is unreadable, and a row whose
-milestone triple is partial. An absent triple reuses as unmilestoned on
+live, exactly once each: a missing row (first sync), a stale row (the card
+changed, or changed in the race between the feed and this poll), a node
+whose kind the stored row does not match, and a row whose milestone triple
+is partial. Pull-request cards reuse their stored rows the same way, fork
+flag included. A node whose issue time is unreadable fails closed with a
+`TrackerError` (the board step errors with zero items) when a stored row
+covers it; with no covering row the gate is skipped and the node reads live
+like any other first sighting. An absent triple reuses as unmilestoned on
 purpose: both writers always emit all three keys and the merge drops the
 cleared encoding, so absence is the steady state of an unmilestoned issue,
 and a milestoned issue always leaves at least its title behind. A store
 that cannot be listed reads as no snapshot at all: the poll falls back to
 live reads, and the per-item upserts report the corruption exactly as they
-do today. The skip keys on whole seconds, the provider's timestamp
+do today. That covers a corrupt row and a failing read below it alike: the
+snapshot is a best-effort optimization. The skip keys on whole seconds, the provider's timestamp
 precision: an edit landing in the same second as the stored time reuses
 the stored facts until the feed, which lists inclusively, heals the row on
 the next pass.
@@ -426,7 +430,7 @@ fails if either real one is touched:
 | An unchanged issue costs no per-item REST call: a quiet 400-item issue-board pass costs 6 bulk calls, and one raced change is re-read exactly once | fake `run` call counts plus temp store, first stocked through the bulk listings |
 | First sync reuses the feed-stocked rows instead of reading every item again; a board-only edit skips REST and still moves the row forward | fake `run` with no per-item routes, temp store |
 | A same-second edit serves the stale stored facts with no per-item call, and the inclusive feed heals the row in the same pass | fake `run` call counts plus temp store |
-| A node with an unreadable issue time, a stale or partial-triple snapshot row, a pull-request node, and a corrupt store all read live, and the corruption is still reported; an absent triple reuses as unmilestoned | fake `run` payloads plus temp store with a corrupt row |
+| A stale, kind-mismatched or partial-triple snapshot row reads live, an unreadable issue time with a covering row is `TrackerError` (live only with no covering row), a fresh pull-request row is reused, and a corrupt or unreadable store reads live while the corruption is still reported; an absent triple reuses as unmilestoned | fake `run` payloads plus temp store with a corrupt row |
 | Cursor pair advances independently; failed board step keeps old cursor | fake `run` raising once |
 | `enqueue` refuses people-owned concepts; adapter has no write path for them | temp store |
 | Korapy-owned write round-trips through one text field per concept; repeat write leaves one label-free mutation | fake `run` recording mutations |
