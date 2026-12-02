@@ -83,9 +83,18 @@ pub struct Client {
 
 impl Client {
     /// Bind to a loopback address; refuse anything else at startup.
+    /// A bare host with no port is a usage error too: every poll
+    /// would fail to resolve it, so it fails fast here instead of
+    /// degrading to `Down`.
     pub fn loopback(addr: &str) -> Result<Self, String> {
         if !is_loopback_addr(addr) {
             return Err(format!("refusing non-loopback --addr {addr:?}"));
+        }
+        let port_ok = addr
+            .rsplit_once(':')
+            .is_some_and(|(_, port)| port.parse::<u16>().is_ok());
+        if !port_ok {
+            return Err(format!("--addr must be host:port, got {addr:?}"));
         }
         Ok(Client {
             addr: addr.to_string(),
@@ -439,6 +448,18 @@ mod tests {
     #[test]
     fn a_non_loopback_addr_is_refused_at_startup() {
         assert!(Client::loopback("192.0.2.1:8420").is_err());
+    }
+
+    #[test]
+    fn a_bare_host_with_no_port_is_a_usage_error() {
+        // A bare loopback host resolves nowhere, so it fails fast at
+        // startup instead of degrading every poll to `Down`.
+        for addr in ["localhost", "127.0.0.1", "::1", "127.0.0.1:"] {
+            assert!(
+                Client::loopback(addr).is_err(),
+                "{addr:?} names no port and must be refused"
+            );
+        }
     }
 
     #[test]

@@ -240,6 +240,23 @@ fn spawn_input(tx: Sender<Event>) -> thread::JoinHandle<()> {
     })
 }
 
+/// The one snapshot poll behind `--plain`, sharing the interactive
+/// path's wiring exactly: a snapshot carrying a schema different
+/// from the last one seen re-reads `GET /v1/version` before anything
+/// renders, so the two paths never disagree (design 2.4 step 1). A
+/// mid-poll API-major change refuses the panes just like the
+/// interactive sticky guard does.
+fn run_plain_poll(client: &Client, app: &mut App) {
+    for effect in poll_once(client, app, None) {
+        if matches!(effect, Effect::FetchVersion) {
+            let slot = Arc::new(Mutex::new(app.etag.clone()));
+            let refused = Arc::new(AtomicBool::new(false));
+            recheck_version(client, app, &slot, &refused);
+            break;
+        }
+    }
+}
+
 fn run_plain(client: &Client) -> i32 {
     let mut app = App {
         footer: Some(Footer::Waiting {
@@ -258,17 +275,16 @@ fn run_plain(client: &Client) -> i32 {
         }
         Startup::Go => {}
     }
-    let warning = match &app.footer {
-        Some(Footer::SchemaWarning { line, age_s }) => Some((line.clone(), *age_s)),
-        _ => None,
-    };
-    poll_once(client, &mut app, None);
+    // The startup warning survives this poll at the same schema
+    // (`note_fetch` keeps it); a schema that moved between the two
+    // reads re-checks the version route now, like the loop does.
+    run_plain_poll(client, &mut app);
+    if matches!(app.footer, Some(Footer::ApiMismatch { .. })) {
+        println!("{}", footer_line(&app));
+        return 0;
+    }
     if app.snapshot.is_some() {
         println!("{}", footer_line(&app));
-        if let Some((line, age_s)) = warning {
-            println!("{line}");
-            app.footer = Some(Footer::SchemaWarning { line, age_s });
-        }
         0
     } else {
         println!("{}", words::down_line(words::NEVER));
@@ -418,4 +434,137 @@ fn main() {
 /// version-only mode follows this, mirrored from the sticky footer.
 fn is_refused(app: &App) -> bool {
     matches!(app.footer, Some(Footer::ApiMismatch { .. }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    fn response(status: &str, body: &str) -> Vec<u8> {
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    }
+
+    /// A fake server routing by path: the version route reports
+    /// `first_schema` on its first call and `later_schema` after,
+    /// while the snapshot route always carries `snapshot_schema`.
+    fn fake_version_then_snapshot(
+        first_schema: u32,
+        later_schema: u32,
+        snapshot_schema: u32,
+        calls: usize,
+    ) -> (String, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap().to_string();
+        let handle = thread::spawn(move || {
+            let mut version_calls = 0;
+            for _ in 0..calls {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                if reader.read_line(&mut first).unwrap_or(0) == 0 {
+                    return;
+                }
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    if line.trim_end().is_empty() {
+                        break;
+                    }
+                }
+                let answer = if first.starts_with("GET /v1/version ") {
+                    version_calls += 1;
+                    let schema = if version_calls == 1 {
+                        first_schema
+                    } else {
+                        later_schema
+                    };
+                    response(
+                        "200 OK",
+                        &format!("{{\"api\":1,\"schema_version\":{schema}}}"),
+                    )
+                } else {
+                    response(
+                        "200 OK",
+                        &format!("{{\"schema_version\":{snapshot_schema}}}"),
+                    )
+                };
+                stream.write_all(&answer).unwrap();
+            }
+        });
+        (addr, handle)
+    }
+
+    /// The `--plain` wiring short of printing: startup check, then
+    /// the one poll with its version re-check folded in.
+    fn plain_app(client: &Client) -> App {
+        let mut app = App {
+            footer: Some(Footer::Waiting {
+                addr: client.addr().to_string(),
+            }),
+            ..Default::default()
+        };
+        assert!(matches!(startup_version(client, &mut app), Startup::Go));
+        run_plain_poll(client, &mut app);
+        app
+    }
+
+    #[test]
+    fn plain_rechecks_the_version_when_the_snapshot_moves_schema() {
+        // Version reads schema 10 at startup, the snapshot carries
+        // 11, the re-check confirms 11: the plain path must warn,
+        // exactly like the interactive loop, instead of absorbing the
+        // move into an `Ok` footer.
+        let (addr, handle) = fake_version_then_snapshot(10, 11, 11, 3);
+        let client = Client::loopback(&addr).unwrap();
+        let app = plain_app(&client);
+        assert!(
+            matches!(app.footer, Some(Footer::SchemaWarning { .. })),
+            "a moved schema warns, got {:?}",
+            app.footer
+        );
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn plain_keeps_the_startup_warning_when_nothing_moves() {
+        // Startup already warned at schema 11 and the snapshot
+        // carries the same schema: no re-check, and the warning line
+        // names the schema the startup read, never a stale one.
+        let (addr, handle) = fake_version_then_snapshot(11, 11, 11, 2);
+        let client = Client::loopback(&addr).unwrap();
+        let app = plain_app(&client);
+        match &app.footer {
+            Some(Footer::SchemaWarning { line, .. }) => assert!(
+                line.contains("server 11"),
+                "the warned-about schema stays on screen, got {line:?}"
+            ),
+            other => panic!("the startup warning stands, got {other:?}"),
+        }
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn plain_stays_ok_when_both_reads_match_the_build() {
+        let (addr, handle) = fake_version_then_snapshot(10, 10, 10, 2);
+        let client = Client::loopback(&addr).unwrap();
+        let app = plain_app(&client);
+        assert!(
+            matches!(app.footer, Some(Footer::Ok { .. })),
+            "matching reads stay ok, got {:?}",
+            app.footer
+        );
+        handle.join().unwrap();
+    }
 }
