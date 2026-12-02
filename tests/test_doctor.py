@@ -1792,18 +1792,19 @@ class HygieneCheck(unittest.TestCase):
 
 class HygieneViewTest(unittest.TestCase):
     def test_settings_error_reads_as_no_reading(self):
-        self.assertEqual(doctor.load_hygiene_view("boom"), (None, None))
+        self.assertEqual(doctor.load_hygiene_view("boom"), (None, None, None))
 
     def test_missing_root_reads_as_no_reading(self):
-        self.assertEqual(doctor.load_hygiene_view(None, root=None), (None, None))
+        self.assertEqual(doctor.load_hygiene_view(None, root=None), (None, None, None))
 
     def test_broken_rules_are_an_error(self):
         with tempfile.TemporaryDirectory(prefix="korapy-hygiene-") as ops:
             with open(os.path.join(ops, "korapy.toml"), "w", encoding="utf-8") as handle:
                 handle.write('[hygiene.x]\nrepo = "acme"\nkind = "dir"\n')
-            error, uncovered = doctor.load_hygiene_view(None, root=ops)
+            error, uncovered, shadowed = doctor.load_hygiene_view(None, root=ops)
             self.assertIsNotNone(error)
             self.assertIsNone(uncovered)
+            self.assertIsNone(shadowed)
 
     def test_empty_base_reads_as_covered(self):
         with tempfile.TemporaryDirectory(prefix="korapy-hygiene-") as tmp:
@@ -1816,11 +1817,12 @@ class HygieneViewTest(unittest.TestCase):
             os.makedirs(cache)
             os.makedirs(state)
             env_map = {"KORAPY_CACHE": cache, "KORAPY_STATE": state}
-            error, uncovered = doctor.load_hygiene_view(
+            error, uncovered, shadowed = doctor.load_hygiene_view(
                 None, root=ops, env=env_map, run=lambda args, cwd: proc()
             )
             self.assertIsNone(error)
             self.assertEqual(uncovered, [])
+            self.assertEqual(shadowed, [])
 
     def write_ops(self, tmp, text):
         ops = os.path.join(tmp, "ops")
@@ -1846,7 +1848,7 @@ class HygieneViewTest(unittest.TestCase):
 
             self.assertEqual(
                 doctor.load_hygiene_view(None, root=ops, env=env_map, run=down),
-                (None, None),
+                (None, None, None),
             )
 
     def test_nested_artifact_with_a_live_worktree_is_uncovered(self):
@@ -1856,7 +1858,7 @@ class HygieneViewTest(unittest.TestCase):
             nested = os.path.join(cache, "acme", "build-1102-slug")
             os.makedirs(nested)
             porcelain = "worktree /wt/acme/.worktrees/1102-slug\nbranch refs/heads/feat/1102-slug\n"
-            error, uncovered = doctor.load_hygiene_view(
+            error, uncovered, shadowed = doctor.load_hygiene_view(
                 None,
                 root=ops,
                 env=env_map,
@@ -1864,17 +1866,19 @@ class HygieneViewTest(unittest.TestCase):
             )
             self.assertIsNone(error)
             self.assertEqual(uncovered, [nested])
+            self.assertEqual(shadowed, [])
 
     def test_generic_main_token_does_not_hit_other_words(self):
         with tempfile.TemporaryDirectory(prefix="korapy-hygiene-") as tmp:
             ops = self.write_ops(tmp, '[[repo]]\nname = "acme"\nclone.path = "main"\n')
             cache, _state, env_map = self.base_env(tmp)
             os.makedirs(os.path.join(cache, "domain"))
-            error, uncovered = doctor.load_hygiene_view(
+            error, uncovered, shadowed = doctor.load_hygiene_view(
                 None, root=ops, env=env_map, run=lambda args, cwd: proc()
             )
             self.assertIsNone(error)
             self.assertEqual(uncovered, [])
+            self.assertEqual(shadowed, [])
 
     def test_artifact_below_a_declared_root_is_covered(self):
         with tempfile.TemporaryDirectory(prefix="korapy-hygiene-") as tmp:
@@ -1889,7 +1893,7 @@ class HygieneViewTest(unittest.TestCase):
             cache, _state, env_map = self.base_env(tmp)
             os.makedirs(os.path.join(cache, "acme", "builds", "build-1102-slug"))
             porcelain = "worktree /wt/acme/.worktrees/1102-slug\nbranch refs/heads/feat/1102-slug\n"
-            error, uncovered = doctor.load_hygiene_view(
+            error, uncovered, shadowed = doctor.load_hygiene_view(
                 None,
                 root=ops,
                 env=env_map,
@@ -1897,6 +1901,103 @@ class HygieneViewTest(unittest.TestCase):
             )
             self.assertIsNone(error)
             self.assertEqual(uncovered, [])
+            self.assertEqual(shadowed, [])
+
+    def test_unshaped_token_dir_outside_roots_does_not_warn(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-hygiene-") as tmp:
+            ops = self.write_ops(
+                tmp,
+                '[[repo]]\nname = "acme"\nclone.path = "acme"\n'
+                "[hygiene.acme-builds]\n"
+                'repo = "acme"\nkind = "dir"\nbase = "cache"\n'
+                'path = "acme/builds"\nselector = "worktree"\n'
+                'owner = "worktree"\ntemplate = "build-{worktree}"\n',
+            )
+            cache, _state, env_map = self.base_env(tmp)
+            os.makedirs(os.path.join(cache, "acme"))
+            porcelain = "worktree /wt/acme/.worktrees/1102-slug\nbranch refs/heads/feat/1102-slug\n"
+            error, uncovered, shadowed = doctor.load_hygiene_view(
+                None,
+                root=ops,
+                env=env_map,
+                run=lambda args, cwd: proc(porcelain),
+            )
+            self.assertIsNone(error)
+            self.assertEqual(uncovered, [])
+            self.assertEqual(shadowed, [])
+
+    def test_shared_cache_under_a_ticket_root_is_shadowed(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-hygiene-") as tmp:
+            ops = self.write_ops(
+                tmp,
+                '[[repo]]\nname = "acme"\nclone.path = "main"\n'
+                "[hygiene.acme-builds]\n"
+                'repo = "acme"\nkind = "dir"\nbase = "cache"\n'
+                'path = "builds"\nselector = "worktree"\n'
+                'owner = "worktree"\ntemplate = "build-{worktree}"\n',
+            )
+            cache, _state, env_map = self.base_env(tmp)
+            shared = os.path.join(cache, "builds", "1102-slug-cache")
+            os.makedirs(shared)
+            stray = os.path.join(cache, "stray", "build-1102-slug")
+            os.makedirs(stray)
+            porcelain = "worktree /wt/acme/.worktrees/1102-slug\nbranch refs/heads/feat/1102-slug\n"
+            error, uncovered, shadowed = doctor.load_hygiene_view(
+                None,
+                root=ops,
+                env=env_map,
+                run=lambda args, cwd: proc(porcelain),
+            )
+            self.assertIsNone(error)
+            self.assertEqual(uncovered, [stray])
+            self.assertEqual(shadowed, [shared])
+
+    def test_token_dir_warns_when_no_ticket_rule_exists(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-hygiene-") as tmp:
+            ops = self.write_ops(
+                tmp,
+                '[[repo]]\nname = "acme"\nclone.path = "main"\n'
+                "[hygiene.acme-scratch]\n"
+                'repo = "acme"\nkind = "dir"\nbase = "cache"\n'
+                'path = "acme/scratch"\nselector = "age"\ndays = 7\n',
+            )
+            cache, _state, env_map = self.base_env(tmp)
+            nested = os.path.join(cache, "acme", "build-1102-slug")
+            os.makedirs(nested)
+            porcelain = "worktree /wt/acme/.worktrees/1102-slug\nbranch refs/heads/feat/1102-slug\n"
+            error, uncovered, shadowed = doctor.load_hygiene_view(
+                None,
+                root=ops,
+                env=env_map,
+                run=lambda args, cwd: proc(porcelain),
+            )
+            self.assertIsNone(error)
+            self.assertEqual(uncovered, [nested])
+            self.assertEqual(shadowed, [])
+
+
+class HygieneShadowedCheck(unittest.TestCase):
+    def test_ok_row_names_shadowed_entries_separately(self):
+        (row,) = doctor.check_hygiene(None, [], ("/cache/builds/1102-slug-cache",))
+        self.assertEqual((row.name, row.status), ("hygiene", "ok"))
+        self.assertIn("cover", row.detail)
+        self.assertIn("1102-slug-cache", row.detail)
+        self.assertIn("never candidates", row.detail)
+
+    def test_warn_row_names_shadowed_entries_separately(self):
+        (row,) = doctor.check_hygiene(
+            None, ("/cache/stray/build-1102-slug",), ("/cache/builds/1102-slug-cache",)
+        )
+        self.assertEqual((row.name, row.status), ("hygiene", "warn"))
+        self.assertIn("build-1102-slug", row.detail)
+        self.assertIn("1102-slug-cache", row.detail)
+
+    def test_ok_row_without_shadowed_is_unchanged(self):
+        (row,) = doctor.check_hygiene(None, [], ())
+        self.assertEqual(
+            (row.name, row.status, row.detail),
+            ("hygiene", "ok", "hygiene rules cover the per-ticket artifacts"),
+        )
 
 
 if __name__ == "__main__":

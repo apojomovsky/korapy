@@ -10,8 +10,10 @@ No tracker, no network, no subprocess, no real state dir.
 import argparse
 import errno
 import fcntl
+import inspect
 import io
 import os
+import shutil
 import sqlite3
 import tempfile
 import unittest
@@ -1644,6 +1646,326 @@ class RestBudgetPassTest(unittest.TestCase):
         )
         self.assertEqual(code, 3)
         self.assertIn("rest budget spent", err.getvalue())
+
+
+OPS_TOML = (
+    '[[repo]]\nname = "acme"\nclone.path = "main"\n'
+    "[hygiene.acme-builds]\n"
+    'repo = "acme"\nkind = "dir"\nbase = "cache"\n'
+    'path = "builds"\nselector = "worktree"\n'
+    'owner = "worktree"\ntemplate = "build-{worktree}"\n'
+)
+
+NOW = 1_700_000_000.0
+HOUR = 3600
+
+
+def finished_entry(repo, number, ended_ago=100):
+    return {
+        "id": f"agent-{repo}-{number}",
+        "started_at": NOW - 2000,
+        "last_seen": NOW - 2000,
+        "ended_at": NOW - ended_ago,
+        "ticket": {"repo": repo, "number": number},
+    }
+
+
+def dir_entry(path, *, mtime, size=100):
+    return argparse.Namespace(path=path, mtime=mtime, size=size, is_symlink=False, realpath=path)
+
+
+def empty_listing():
+    return argparse.Namespace(pairs=(), mains=(), notes=(), failed=False)
+
+
+class ReclaimSweepTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-reclaim-")
+        self.addCleanup(self.tmp.cleanup)
+        self.cache = os.path.join(self.tmp.name, "cache")
+        self.state = os.path.join(self.tmp.name, "state")
+        os.makedirs(self.cache)
+        os.makedirs(self.state)
+        self.env = {"KORAPY_CACHE": self.cache, "KORAPY_STATE": self.state}
+
+    def write_ops(self, text=OPS_TOML):
+        ops = os.path.join(self.tmp.name, "ops")
+        os.makedirs(ops, exist_ok=True)
+        with open(os.path.join(ops, "korapy.toml"), "w", encoding="utf-8") as handle:
+            handle.write(text)
+        return ops
+
+    def old_build_dir(self, name="build-1102-slug", size=128):
+        target = os.path.join(self.cache, "builds", name)
+        os.makedirs(target)
+        with open(os.path.join(target, "out.bin"), "wb") as handle:
+            handle.write(b"z" * size)
+        old = NOW - 9 * HOUR
+        for root, dirs, files in os.walk(target):
+            for entry in dirs + files:
+                os.utime(os.path.join(root, entry), (old, old))
+            os.utime(root, (old, old))
+        return target
+
+    def sweep(self, ops, **overrides):
+        removed = []
+        seen_roots = []
+
+        def make_remove(roots):
+            seen_roots.append(list(roots))
+
+            def remove(path):
+                removed.append(path)
+                if os.path.isdir(path) and not os.path.islink(path):
+                    shutil.rmtree(path)
+                else:
+                    os.remove(path)
+
+            return remove
+
+        values = {
+            "now": NOW,
+            "max_paths": 25,
+            "make_remove": make_remove,
+            "scan": lambda root: [],
+            "entries": [],
+            "live": set(),
+            "list_worktrees": lambda root, setting: empty_listing(),
+            "worktrees_setting": ".worktrees/",
+            "env": self.env,
+        }
+        values.update(overrides)
+        outcome = drive.reclaim_sweep([ops], **values)
+        return outcome, removed, seen_roots
+
+    def test_due_triggers(self):
+        self.assertTrue(drive.reclaim_due(now=NOW, finished=True, last_sweep=NOW, every_s=1))
+        self.assertTrue(drive.reclaim_due(now=NOW, finished=False, last_sweep=None, every_s=1))
+        self.assertTrue(drive.reclaim_due(now=NOW, finished=False, last_sweep=NOW - 10, every_s=10))
+        self.assertFalse(drive.reclaim_due(now=NOW, finished=False, last_sweep=NOW - 9, every_s=10))
+        self.assertTrue(drive.reclaim_due(now=NOW, finished=False, last_sweep=NOW, every_s=0))
+
+    def test_stamp_round_trip(self):
+        path = os.path.join(self.state, "reclaim.json")
+        self.assertIsNone(drive.load_reclaim_stamp(path))
+        drive.save_reclaim_stamp(path, now=NOW)
+        self.assertEqual(drive.load_reclaim_stamp(path), NOW)
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("not json")
+        self.assertIsNone(drive.load_reclaim_stamp(path))
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write('{"last_sweep": true}')
+        self.assertIsNone(drive.load_reclaim_stamp(path))
+
+    def test_done_ticket_build_dir_is_removed(self):
+        target = self.old_build_dir()
+        outcome, removed, seen = self.sweep(
+            self.write_ops(),
+            scan=lambda root: [dir_entry(target, mtime=NOW - 9 * HOUR)],
+            entries=[finished_entry("acme", 1102)],
+        )
+        self.assertTrue(outcome.swept)
+        self.assertEqual(removed, [target])
+        self.assertFalse(os.path.exists(target))
+        self.assertEqual(len(seen), 1)
+
+    def test_bound_applies_largest_first(self):
+        big = self.old_build_dir("build-1102-big", size=512)
+        small = self.old_build_dir("build-1103-small", size=64)
+        outcome, removed, _seen = self.sweep(
+            self.write_ops(),
+            max_paths=1,
+            scan=lambda root: [
+                dir_entry(big, mtime=NOW - 9 * HOUR, size=512),
+                dir_entry(small, mtime=NOW - 9 * HOUR, size=64),
+            ],
+            entries=[finished_entry("acme", 1102), finished_entry("acme", 1103)],
+        )
+        self.assertTrue(outcome.swept)
+        self.assertEqual(removed, [big])
+        self.assertTrue(os.path.exists(small))
+
+    def test_open_ticket_is_kept(self):
+        target = self.old_build_dir()
+        outcome, removed, _seen = self.sweep(
+            self.write_ops(),
+            scan=lambda root: [dir_entry(target, mtime=NOW - 9 * HOUR)],
+            entries=[
+                {
+                    "id": "agent-acme-1102",
+                    "started_at": NOW - 10,
+                    "last_seen": NOW,
+                    "ticket": {"repo": "acme", "number": 1102},
+                }
+            ],
+        )
+        self.assertTrue(outcome.swept)
+        self.assertEqual(removed, [])
+        self.assertTrue(os.path.exists(target))
+
+    def test_shared_cache_is_never_matched(self):
+        target = self.old_build_dir("shared-cache")
+        outcome, removed, _seen = self.sweep(
+            self.write_ops(),
+            scan=lambda root: [dir_entry(target, mtime=NOW - 9 * HOUR)],
+            entries=[finished_entry("acme", 1102)],
+        )
+        self.assertTrue(outcome.swept)
+        self.assertEqual(removed, [])
+        self.assertTrue(os.path.exists(target))
+
+    def test_bad_root_is_skipped_with_a_note_while_good_roots_sweep(self):
+        good = self.old_build_dir()
+        bad = self.write_ops('[hygiene.x]\nrepo = "acme"\nkind = "dir"\n')
+        outcome, removed, _seen = self.sweep(
+            bad,
+            scan=lambda root: [],
+            entries=[],
+        )
+        self.assertTrue(outcome.swept)
+        self.assertEqual(removed, [])
+        self.assertTrue(any("reclaim skipped" in note for note in outcome.notes))
+        outcome, removed, _seen = self.sweep(
+            self.write_ops(),
+            scan=lambda root: [dir_entry(good, mtime=NOW - 9 * HOUR)],
+            entries=[finished_entry("acme", 1102)],
+        )
+        self.assertEqual(removed, [good])
+
+    def test_zero_max_paths_disables_without_sweeping(self):
+        target = self.old_build_dir()
+        outcome, removed, _seen = self.sweep(
+            self.write_ops(),
+            max_paths=0,
+            scan=lambda root: [dir_entry(target, mtime=NOW - 9 * HOUR)],
+            entries=[finished_entry("acme", 1102)],
+        )
+        self.assertFalse(outcome.swept)
+        self.assertEqual(removed, [])
+        self.assertTrue(os.path.exists(target))
+
+    def test_missing_entries_skips_fail_closed(self):
+        target = self.old_build_dir()
+        outcome, removed, _seen = self.sweep(
+            self.write_ops(),
+            scan=lambda root: [dir_entry(target, mtime=NOW - 9 * HOUR)],
+            entries=None,
+        )
+        self.assertFalse(outcome.swept)
+        self.assertEqual(removed, [])
+
+    def test_remove_seam_is_required(self):
+        params = inspect.signature(drive.reclaim_sweep).parameters
+        self.assertIn("make_remove", params)
+        self.assertIs(params["make_remove"].default, inspect.Parameter.empty)
+
+
+class ReclaimPassTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-reclaim-pass-")
+        self.addCleanup(self.tmp.cleanup)
+        self.db = os.path.join(self.tmp.name, "board.sqlite")
+        self.lock = os.path.join(self.tmp.name, "drive.lock")
+        self.cache = os.path.join(self.tmp.name, "cache")
+        self.state = os.path.join(self.tmp.name, "state")
+        os.makedirs(self.cache)
+        os.makedirs(self.state)
+        self.env = {"KORAPY_CACHE": self.cache, "KORAPY_STATE": self.state}
+        self.ops = os.path.join(self.tmp.name, "ops")
+        os.makedirs(self.ops)
+        with open(os.path.join(self.ops, "korapy.toml"), "w", encoding="utf-8") as handle:
+            handle.write(OPS_TOML)
+
+    def old_build_dir(self):
+        target = os.path.join(self.cache, "builds", "build-1102-slug")
+        os.makedirs(target)
+        with open(os.path.join(target, "out.bin"), "wb") as handle:
+            handle.write(b"z" * 128)
+        old = NOW - 9 * HOUR
+        for root, dirs, files in os.walk(target):
+            for entry in dirs + files:
+                os.utime(os.path.join(root, entry), (old, old))
+            os.utime(root, (old, old))
+        return target
+
+    def run_pass(self, store, found, **fields):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, self.env):
+            code = hermetic_pass(store, self.lock, out, err, plan=False, found=found, **fields)
+        return code, out.getvalue(), err.getvalue()
+
+    def seams(self, target, entries):
+        removed = []
+
+        def make_remove(roots):
+            def remove(path):
+                removed.append(path)
+                if os.path.isdir(path) and not os.path.islink(path):
+                    shutil.rmtree(path)
+                else:
+                    os.remove(path)
+
+            return remove
+
+        return {
+            "reclaim_make_remove": make_remove,
+            "reclaim_scan": lambda root: [dir_entry(target, mtime=NOW - 9 * HOUR)],
+            "reclaim_entries_fn": lambda: entries,
+            "reclaim_live_fn": lambda: set(),
+            "reclaim_list_worktrees": lambda root, setting: empty_listing(),
+            "reclaim_worktrees_setting": ".worktrees/",
+            "reclaim_state_path": os.path.join(self.state, "reclaim.json"),
+            "reclaim_every_s": 3600,
+            "reclaim_max_paths": 25,
+            "removed": removed,
+        }
+
+    def test_periodic_sweep_reclaims_through_the_pass(self):
+        target = self.old_build_dir()
+        store = stored(self.db, [])
+        self.addCleanup(store.close)
+        project = project_named("proj", root=self.ops)
+        fields = self.seams(target, [finished_entry("acme", 1102)])
+        removed = fields.pop("removed")
+        journal_path = os.path.join(self.state, "journal.jsonl")
+        code, _out, err = self.run_pass(
+            store, [project], journal_path=journal_path, now=NOW, **fields
+        )
+        self.assertEqual(removed, [target])
+        self.assertFalse(os.path.exists(target))
+        self.assertIn("reclaimed", err)
+        self.assertIn(target, err)
+        with open(journal_path, encoding="utf-8") as handle:
+            body = handle.read()
+        self.assertIn('"event": "reclaim"', body)
+        self.assertIn(target, body)
+
+    def test_fresh_stamp_skips_the_sweep(self):
+        target = self.old_build_dir()
+        store = stored(self.db, [])
+        self.addCleanup(store.close)
+        project = project_named("proj", root=self.ops)
+        fields = self.seams(target, [finished_entry("acme", 1102)])
+        removed = fields.pop("removed")
+        drive.save_reclaim_stamp(fields["reclaim_state_path"], now=NOW)
+        calls = []
+        fields["reclaim_entries_fn"] = lambda: calls.append("entries") or []
+        fields["reclaim_live_fn"] = lambda: calls.append("live") or set()
+        code, _out, err = self.run_pass(store, [project], now=NOW, **fields)
+        self.assertEqual(removed, [])
+        self.assertTrue(os.path.exists(target))
+        self.assertNotIn("reclaimed", err)
+        self.assertEqual(calls, [])
+
+    def test_unwired_pass_sweeps_nothing(self):
+        target = self.old_build_dir()
+        store = stored(self.db, [])
+        self.addCleanup(store.close)
+        project = project_named("proj", root=self.ops)
+        drive.save_reclaim_stamp(os.path.join(self.state, "reclaim.json"), now=0.0)
+        code, _out, err = self.run_pass(store, [project], now=NOW)
+        self.assertTrue(os.path.exists(target))
+        self.assertNotIn("reclaimed", err)
 
 
 if __name__ == "__main__":

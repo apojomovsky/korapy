@@ -1,6 +1,6 @@
 # 15: project-declared hygiene rules for gc and disk
 
-Status: partly built (tickets 1, 2 and 4 shipped planning for dir age, count and size selectors and session rules; ticket 5 shipped the `disk` plan and `--apply` wiring for dir and session rules plus the ticket-keyed `worktree` dir selector and the `hygiene` doctor row. Image planning (ticket 3), the loop automation and the builder-cache decision remain; a declared image rule refuses loudly until image planning ships). This doc decides how a project declares its own host
+Status: partly built (tickets 1, 2 and 4 shipped planning for dir age, count and size selectors and session rules; ticket 5 shipped the `disk` plan and `--apply` wiring for dir and session rules plus the ticket-keyed `worktree` dir selector and the `hygiene` doctor row, with the `gc` plan skipping hygiene-managed roots so the two plans agree. Image planning (ticket 3) and the builder-cache decision remain (the loop automation shipped: the pass reclaims after a ticket ends plus a bounded periodic sweep behind the required remove seam); a declared image rule joins the `disk` plan as an unplanned note and fails the `hygiene` doctor row loudly until image planning ships). This doc decides how a project declares its own host
 hygiene rules for things korapy does not know about, so `korapy
 gc` and `korapy disk` can clean them safely. The remaining work
 follows the tickets in section 9.
@@ -163,6 +163,10 @@ reason. Refused roots:
 - a root that is, or contains, the heavy-lane ledger dir
   (`heavy.ledger_path`), the host ledger file
   (`host_ledger.ledger_path`), or any `reviews/` record dir;
+- a dir-rule root that overlaps another dir-rule root (equal,
+  or one below the other): two rules must never race `apply`
+  over one tree, since ticket identity is only the leading
+  number parsed from the entry name;
 - an image `prefix` that is empty, that does not start
   with the rule's `repo` followed by `-` or `/` (repo
   scoping, so `acme-dev` is fine for repo `acme` but
@@ -299,7 +303,11 @@ now"), the `disk.ApplyResult.kept` precedent.
   and every branch category keep their meaning. `korapy gc`
   stays clone-scoped and never lists hygiene rows; hygiene
   never deletes a branch or a worktree. Worktree reclaim
-  stays with `gc --apply`, the `disk.py` precedent.
+  stays with `gc --apply`, the `disk.py` precedent. Registered
+  and dangling paths at or below a hygiene-managed root are
+  kept with a hygiene reason instead of planned, so the `gc`
+  plan never disagrees with `korapy disk` about what is
+  reclaimable.
 - `disk` pressure is untouched: `read`, `pressure` and the
   `min_free_pct` / `min_free_gb` thresholds keep their
   meaning, and hygiene inputs never change a reading. Hygiene
@@ -492,8 +500,10 @@ real filesystem in tests.
    README `--apply` sentence and the `diskcli.py` help
    text once hygiene rows become apply-eligible. Shipped for
    dir and session rules (including the ticket-keyed
-   `worktree` dir selector); image rows still refuse loudly
-   until ticket 3 ships.
+   `worktree` dir selector), plus the `gc` managed-root
+   exclusion; image rules join the plan as unplanned notes
+   until ticket 3 ships (the `hygiene` doctor row still fails
+   loudly on them).
 6. Probe follow-ups: settle section 8 on a scratch host and
    file the builder-cache decision (adopt or refuse) with
    evidence.

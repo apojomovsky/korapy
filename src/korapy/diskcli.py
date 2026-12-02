@@ -4,8 +4,8 @@ Plan-only by default. `--apply` removes only the safe `pr-body`,
 `session` and hygiene candidates after re-verifying each proof;
 worktree reclaim stays with `korapy gc --apply`. Declared
 `[hygiene.*]` rules join the plan through `hygiene.plan`; a bad rule
-or an image rule (not planned yet) refuses the command with exit 4,
-never silently doing nothing.
+refuses the command with exit 4, never silently doing nothing, while
+an image rule (not planned yet) joins as an unplanned note.
 """
 
 import argparse
@@ -317,13 +317,6 @@ def cmd_disk(args):
         )
     except settings.SettingsError as err:
         _err(str(err))
-        return USAGE
-    unwired = sorted(name for name, rule in hrules.items() if rule.kind == "image")
-    if unwired:
-        _err(
-            f"hygiene rule(s) {', '.join(unwired)}: image rules are declared "
-            "but image planning is not built; refusing"
-        )
         return USAGE
     roots = production_roots(root, worktrees_setting) + list(hroots.values())
     gc_rows, gc_notes = production_gc_rows(root, worktrees_setting)

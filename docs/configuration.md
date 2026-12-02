@@ -164,13 +164,15 @@ longer exists, or its ticket is done with no live unit, and nothing
 wrote to it within the grace; open tickets and the main clone's entry
 are never candidates, and entries matching no template are skipped.
 Tables are strict: an unknown key, a bad selector, a prefix that does
-not start with the rule's repo, and overlapping image prefixes are all
-configuration errors (exit 4) that refuse the whole load. Roots must
-sit strictly below their base and never touch protected ground
+not start with the rule's repo, overlapping image prefixes, and
+overlapping dir-rule roots are all configuration errors (exit 4) that
+refuse the whole load. Roots must sit strictly below their base and
+never touch protected ground
 (home, clones, worktree roots, state, sessions, cache, ledgers).
 `korapy disk` plans every rule and `--apply` removes the safe rows
-after re-verifying each proof; a declared image rule refuses with exit
-4 until image planning ships, never silently doing nothing.
+after re-verifying each proof; a declared image rule joins the plan as
+an unplanned note until image planning ships, never silently doing
+nothing (the `hygiene` doctor row still fails loudly on it).
 Details: [`15-project-hygiene.md`](15-project-hygiene.md).
 
 ## GitHub transport
@@ -249,6 +251,8 @@ what it means. Do not edit this table by hand.
 | `quota.low_pct` | `90` | usage percent at which a provider reads low |
 | `quota.refresh_after_s` | `900` | explicit refresh age for quota readings; when unset the pass refreshes at half the strictest stale bound |
 | `quota.unknown_blocks` | `False` | an unknown provider blocks its roles instead of passing them |
+| `reclaim.every_s` | `21600` | seconds between automatic hygiene reclaim sweeps (0 sweeps every pass; a pass still reclaims right after a ticket ends) |
+| `reclaim.max_paths` | `25` | hygiene paths one pass reclaims at most (0 disables the sweep) |
 | `registry.count_toward_cap` | `True` | live registered ticket workers take cap slots |
 | `registry.gone_s` | `3600` | seconds without a heartbeat before an agent is dropped |
 | `registry.stale_s` | `600` | seconds without a heartbeat before an agent reads stale |

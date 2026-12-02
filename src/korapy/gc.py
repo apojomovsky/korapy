@@ -261,6 +261,17 @@ def _stash_empty(path, run):
     return not proc.stdout.strip()
 
 
+def _managed(real, managed):
+    """Whether `real` sits at or below a hygiene-managed root (realpaths).
+
+    The `disk` plan hides the same roots from its own rows through
+    `disk._inside`; this reads the public `worktrees.inside` primitive
+    instead of a second string-prefix copy, so the two spellings agree
+    on normalized absolute paths.
+    """
+    return any(real == root or worktrees.inside(real, root) for root in managed)
+
+
 def _scan_root(root_real, known):
     """`(dangling, refused)` under the worktree root.
 
@@ -371,13 +382,16 @@ def _dangling_row(repo, base, path, run):
     return DanglingRow(path, False, "unverified content: git cannot account for it")
 
 
-def plan(repo, *, pr_index, root, base=None, run=git, forge_note=None):
+def plan(repo, *, pr_index, root, base=None, run=git, forge_note=None, managed=()):
     """The full audit for one clone. Reads only; never deletes.
 
     `pr_index` (the forge seam) and `root` (the `git.worktrees`
     setting value, resolved to a real path through `korapy.worktrees`)
     are required. `base` defaults to `diffscope.default_base()`: no
-    second base resolver lives here.
+    second base resolver lives here. `managed` holds hygiene-managed
+    realpaths: rows at or below one are kept with a hygiene reason
+    (the `disk` plan hides the same roots), so the two plans never
+    disagree about what is reclaimable.
     """
     base = base or diffscope.default_base()
     main_proc = run(["rev-parse", "--show-toplevel"], cwd=repo)
@@ -385,23 +399,42 @@ def plan(repo, *, pr_index, root, base=None, run=git, forge_note=None):
         raise GcError(f"not a git clone: {repo}")
     main = os.path.realpath(main_proc.stdout.strip())
     real_root = worktrees.root(main, root)
+    managed_roots = tuple(managed)
     audits = audit_branches(main, base, pr_index=pr_index, run=run)
     categories = {a.branch.name: a.category for a in audits}
     known = {os.path.realpath(path) for path, _ in registered_worktrees(main, run=run)}
     rows = []
     for path, branch in registered_worktrees(main, run=run):
-        if os.path.realpath(path) == main:
+        real = os.path.realpath(path)
+        if real == main:
             rows.append(RegisteredRow(path, branch, None, False, "main checkout"))
             continue
-        if not worktrees.inside(os.path.realpath(path), real_root):
+        if not worktrees.inside(real, real_root):
             rows.append(
                 RegisteredRow(
                     path, branch, categories.get(branch), False, "outside the worktree root"
                 )
             )
             continue
+        if _managed(real, managed_roots):
+            rows.append(
+                RegisteredRow(
+                    path,
+                    branch,
+                    categories.get(branch),
+                    False,
+                    "hygiene-managed: see korapy disk",
+                )
+            )
+            continue
         rows.append(_registered_row(main, base, path, branch, categories, run))
     dangling_paths, refused = _scan_root(real_root, known)
+    dangling = []
+    for path in dangling_paths:
+        if _managed(os.path.realpath(path), managed_roots):
+            dangling.append(DanglingRow(path, False, "hygiene-managed: see korapy disk"))
+        else:
+            dangling.append(_dangling_row(main, base, path, run))
     return Plan(
         repo=main,
         base=base,
@@ -409,7 +442,7 @@ def plan(repo, *, pr_index, root, base=None, run=git, forge_note=None):
         root=real_root,
         audits=audits,
         registered=rows,
-        dangling=[_dangling_row(main, base, path, run) for path in dangling_paths],
+        dangling=dangling,
         refused=refused,
         prune=prune_needed(main, run=run),
         forge_note=forge_note,
@@ -517,17 +550,26 @@ def plan_dict(plan):
     }
 
 
-def apply(repo, *, pr_index, root, remove, base=None, run=git, forge_note=None):
+def apply(repo, *, pr_index, root, remove, base=None, run=git, forge_note=None, managed=()):
     """Plan, then perform only the safe bookkeeping: prune and removals.
 
     `remove(path)` is the required destruction seam (no default): it
     deletes one planned path and raises on failure. Every candidate is
     re-verified just before removal: inside the declared root
-    (symlinks resolved, escapes refused), clean tree, no commits
-    outside the base, and for a registered worktree a `landed` or
-    `merged-pr` branch. Returns `(plan, result)`.
+    (symlinks resolved, escapes refused), outside every hygiene-managed
+    root, clean tree, no commits outside the base, and for a registered
+    worktree a `landed` or `merged-pr` branch. Returns `(plan, result)`.
     """
-    checked = plan(repo, pr_index=pr_index, root=root, base=base, run=run, forge_note=forge_note)
+    managed_roots = tuple(managed)
+    checked = plan(
+        repo,
+        pr_index=pr_index,
+        root=root,
+        base=base,
+        run=run,
+        forge_note=forge_note,
+        managed=managed_roots,
+    )
     result = ApplyResult()
     if checked.prune:
         proc = run(["worktree", "prune"], cwd=checked.repo)
@@ -540,6 +582,9 @@ def apply(repo, *, pr_index, root, remove, base=None, run=git, forge_note=None):
             continue
         if not worktrees.inside(os.path.realpath(row.path), checked.root):
             result.kept.append((row.path, "escapes the worktree root"))
+            continue
+        if _managed(os.path.realpath(row.path), managed_roots):
+            result.kept.append((row.path, "hygiene-managed: see korapy disk"))
             continue
         fresh = _registered_row(
             checked.repo,
@@ -563,6 +608,9 @@ def apply(repo, *, pr_index, root, remove, base=None, run=git, forge_note=None):
             continue
         if not worktrees.inside(os.path.realpath(row.path), checked.root):
             result.kept.append((row.path, "escapes the worktree root"))
+            continue
+        if _managed(os.path.realpath(row.path), managed_roots):
+            result.kept.append((row.path, "hygiene-managed: see korapy disk"))
             continue
         fresh = _dangling_row(checked.repo, checked.base, row.path, run)
         if not fresh.planned:

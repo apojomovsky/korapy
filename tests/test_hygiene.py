@@ -761,10 +761,10 @@ class DirPlanSizeCase(unittest.TestCase):
 
 
 class DirPlanScopeCase(unittest.TestCase):
-    def test_image_rules_are_skipped(self):
+    def test_image_rules_are_noted_not_planned(self):
         candidates, notes = plan_rules({"acme-images": image_rule()})
         self.assertEqual(candidates, ())
-        self.assertEqual(notes, ())
+        self.assertEqual(notes, ("rule acme-images: image rules are not planned yet",))
 
     def test_empty_scan_plans_nothing(self):
         candidates, notes = plan_rules({"acme-scratch": dir_rule()})
@@ -1123,10 +1123,10 @@ class SessionPlanScopeCase(unittest.TestCase):
         self.assertEqual(len(notes), 1)
         self.assertIn("is a symlink", notes[0])
 
-    def test_image_rules_are_still_skipped(self):
+    def test_image_rules_are_still_noted(self):
         candidates, notes = session_plan({"acme-images": image_rule()}, {})
         self.assertEqual(candidates, ())
-        self.assertEqual(notes, ())
+        self.assertEqual(notes, ("rule acme-images: image rules are not planned yet",))
 
     def test_missing_root_is_refused_naming_the_rule(self):
         rules = hygiene.check_table({"acme-old": session_rule()}, "korapy.toml")
@@ -1776,6 +1776,83 @@ class WorktreeApplyCase(unittest.TestCase):
         )
         self.assertEqual(result.removed, [leaf_path])
         self.assertEqual(removed, [leaf_path])
+
+
+class DirRootOverlapCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-hygiene-")
+        self.addCleanup(self.tmp.cleanup)
+        self.env = tmp_env(self.tmp.name)
+        self.ops = os.path.join(self.tmp.name, "ops")
+        os.makedirs(self.ops)
+
+    def roots(self, raw, **kw):
+        rules = hygiene.check_table(raw, "korapy.toml")
+        return hygiene.declared_roots(rules, root=self.ops, env=self.env, **kw)
+
+    def test_equal_dir_roots_are_refused_naming_both_rules(self):
+        raw = {
+            "a-builds": wt_rule(path="acme/builds"),
+            "b-builds": wt_rule(path="acme/builds", repo="other"),
+        }
+        with self.assertRaisesRegex(settings.SettingsError, r"a-builds.*b-builds"):
+            self.roots(raw)
+
+    def test_nested_dir_roots_are_refused(self):
+        raw = {
+            "outer": dir_rule(path="acme"),
+            "inner": dir_rule(path="acme/builds", selector="size", max_bytes=10, days=None),
+        }
+        with self.assertRaisesRegex(settings.SettingsError, "overlap"):
+            self.roots(raw)
+
+    def test_disjoint_dir_roots_are_allowed(self):
+        roots = self.roots(
+            {
+                "a": dir_rule(path="acme/a"),
+                "b": dir_rule(path="acme/b"),
+            }
+        )
+        self.assertEqual(set(roots), {"a", "b"})
+
+    def test_image_rules_do_not_overlap(self):
+        roots = self.roots(
+            {
+                "a": dir_rule(path="acme/a"),
+                "imgs": image_rule(),
+            }
+        )
+        self.assertEqual(set(roots), {"a"})
+
+
+class ImageNoteCase(unittest.TestCase):
+    def test_image_rule_joins_the_plan_as_an_unplanned_note(self):
+        raw = {"acme-builds": wt_rule(), "acme-dev": image_rule()}
+        candidates, notes = wt_plan(
+            raw,
+            {"/cache/builds": [entry("/cache/builds/build-1102-slug", mtime=NOW - 9 * HOUR)]},
+            entries=[finished_entry("acme", 1102)],
+            live=set(),
+        )
+        self.assertEqual(len(candidates), 1)
+        self.assertTrue(candidates[0].safe)
+        self.assertTrue(any("acme-dev" in note and "not planned yet" in note for note in notes))
+
+    def test_image_only_plan_carries_no_candidates(self):
+        candidates, notes = wt_plan({"acme-dev": image_rule()}, {})
+        self.assertEqual(candidates, ())
+        self.assertEqual(len(notes), 1)
+        self.assertIn("acme-dev", notes[0])
+
+    def test_matches_ticket_template(self):
+        rules = hygiene.check_table({"acme-builds": wt_rule()}, "korapy.toml")
+        self.assertTrue(hygiene.matches_ticket_template(rules, "build-1102-slug"))
+        self.assertFalse(hygiene.matches_ticket_template(rules, "shared-cache"))
+        self.assertFalse(hygiene.matches_ticket_template(rules, "acme"))
+
+    def test_matches_ticket_template_with_no_worktree_rule(self):
+        rules = hygiene.check_table({"acme-scratch": dir_rule()}, "korapy.toml")
+        self.assertFalse(hygiene.matches_ticket_template(rules, "build-1102-slug"))
 
 
 if __name__ == "__main__":

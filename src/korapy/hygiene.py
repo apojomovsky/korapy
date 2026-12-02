@@ -478,8 +478,10 @@ def declared_roots(rules, *, root, env=None, worktrees_setting=None, home=None):
     equal to it, never escaping it, symlinks resolved), must not name
     a `reviews` record dir, and must neither be nor contain protected
     ground (home, clones, worktree roots, state, sessions, cache,
-    ledger). Any refusal is exit 4, naming the rule. Image rules
-    carry no directory root and are skipped.
+    ledger). Overlapping dir-rule roots are refused the same way, so
+    two rules never race `apply` over one tree. Any refusal is exit
+    4, naming the rule. Image rules carry no directory root and are
+    skipped.
     """
     if root is None:
         offenders = sorted(name for name, rule in rules.items() if rule.kind != "image")
@@ -513,7 +515,28 @@ def declared_roots(rules, *, root, env=None, worktrees_setting=None, home=None):
                     f"[hygiene.{name}] root {real} contains {label} {real_grounds}"
                 )
         found[name] = real
+    _check_root_overlap(found, rules)
     return found
+
+
+def _check_root_overlap(found, rules):
+    """Refuse dir rules whose roots overlap, naming both rules.
+
+    Two rules racing `apply` over the same tree must fail here,
+    never at apply time: ticket identity is only `(repo, number)`
+    parsed from the entry name, so overlapping roots across repos
+    could delete one repo's open ticket build dir as another
+    repo's done one. The `_check_prefix_overlap` precedent for
+    image prefixes.
+    """
+    names = sorted(name for name, rule in rules.items() if rule.kind == "dir" and name in found)
+    for pos, first in enumerate(names):
+        for second in names[pos + 1 :]:
+            one, other = found[first], found[second]
+            if one == other or _below_any(one, (other,)) or _below_any(other, (one,)):
+                raise settings.SettingsError(
+                    f"[hygiene.{first}] root {one} overlaps [hygiene.{second}] root {other}"
+                )
 
 
 def _resolved(entry):
@@ -762,6 +785,22 @@ def _template_pattern(template):
     """The entry-name match for one ticket template (the one compilation)."""
     head, _, tail = template.partition("{worktree}")
     return re.compile(re.escape(head) + "(.+)" + re.escape(tail) + r"\Z")
+
+
+def matches_ticket_template(rules, name):
+    """Whether `name` has the entry shape of a ticket-keyed dir rule.
+
+    The one shape check for scans outside planning: `disk` planning
+    drops non-matching names with a note through `_template_pattern`
+    (the one compilation), so any other scan must read through here,
+    never a second pattern.
+    """
+    for rule in rules.values():
+        if rule.kind == "dir" and rule.selector == "worktree":
+            assert rule.template is not None
+            if _template_pattern(rule.template).match(name) is not None:
+                return True
+    return False
 
 
 def _render(rule, token):
@@ -1048,15 +1087,17 @@ def plan(rules, roots, *, now, scan, entries=(), live=None, worktrees=(), mains=
     (every session leaf is then kept). `worktrees` is the live
     `(worktree path, repo)` pairs, None when that listing itself
     failed (every ticket entry is then kept), and `mains` is the
-    main-clone paths (never candidates). Image rules are skipped:
-    ticket 3 plans them. Nothing is deleted and nothing joins a base
-    and a path here; `declared_roots` stays the one join.
+    main-clone paths (never candidates). Image rules are carried as
+    unplanned notes, never rows: ticket 3 plans them. Nothing is
+    deleted and nothing joins a base and a path here;
+    `declared_roots` stays the one join.
     """
     candidates: list[Candidate] = []
     notes: list[str] = []
     grounds = tuple(roots.values())
     for name, rule in rules.items():
         if rule.kind == "image":
+            notes.append(f"rule {name}: image rules are not planned yet")
             continue
         root = roots.get(name)
         if root is None:

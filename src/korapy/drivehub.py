@@ -15,12 +15,12 @@ import sqlite3
 import sys
 import time
 
-from korapy import accounts, board, drive
+from korapy import accounts, board, diskcli, drive, gc
 from korapy import forge as forgeiface
 from korapy import freeze
 from korapy import hub as hubmod
 from korapy import merge
-from korapy import paths, projects, quota, settings, syncli, trackers
+from korapy import paths, projects, quota, registry, settings, syncli, trackers
 from korapy.github import forge as ghforge
 from korapy.github import gh
 from korapy.github.gh import paced_run_with_reset_wait
@@ -681,6 +681,17 @@ def cmd_drive(args: argparse.Namespace) -> int:
             comments_for=drive.research_comments_for(tracker_factory),
             record_event=record_research_event,
             rest_budget=rest_budget,
+            reclaim_make_remove=diskcli.production_remove,
+            reclaim_scan=diskcli.production_scan,
+            reclaim_entries_fn=registry.load_all,
+            reclaim_live_fn=diskcli.production_live,
+            reclaim_list_worktrees=lambda root, setting: diskcli.ticket_worktrees(
+                root, setting, run=gc.git
+            ),
+            reclaim_worktrees_setting=host_settings["git.worktrees"],
+            reclaim_max_paths=host_settings["reclaim.max_paths"],
+            reclaim_every_s=host_settings["reclaim.every_s"],
+            reclaim_state_path=drive.reclaim_stamp_path(),
         )
         if pass_transport is not None:
             # The pass owned its keep-alive set; drop it now rather

@@ -45,6 +45,7 @@ from korapy import (
     freeze,
     hold,
     host_ledger,
+    hygiene,
     launch,
     mirror,
     paths,
@@ -197,6 +198,48 @@ settings.register(
     False,
     "area lock reads claim-held areas only during a pulls outage: "
     "unreadable linked pulls stop holding other tickets",
+)
+
+
+def _nonnegative_int(value):
+    """One configured reclaim bound for the settings layer.
+
+    Takes the parsed value; anything but an integer of zero or more
+    raises ValueError, so the settings layer reports the failure naming
+    the file and key. Zero is a valid setting, not a configuration
+    error: it disables the sweep for `max_paths` and sweeps every pass
+    for `every_s`.
+    """
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"must be an integer of zero or more, not {value!r}")
+    return value
+
+
+#: Seconds between automatic hygiene reclaim sweeps: about four sweeps
+#: a day mop up what the after-ticket trigger misses (tickets finished
+#: outside the loop, or released while the sweep was skipped).
+DEFAULT_RECLAIM_EVERY_S = 6 * 3600
+
+settings.register(
+    "reclaim.every_s",
+    int,
+    DEFAULT_RECLAIM_EVERY_S,
+    "seconds between automatic hygiene reclaim sweeps (0 sweeps every "
+    "pass; a pass still reclaims right after a ticket ends)",
+    check=_nonnegative_int,
+)
+
+#: Hygiene paths one pass reclaims at most: removals beyond the bound
+#: wait for the next due sweep, so one pass never spends itself
+#: deleting. Zero disables the sweep.
+DEFAULT_RECLAIM_MAX_PATHS = 25
+
+settings.register(
+    "reclaim.max_paths",
+    int,
+    DEFAULT_RECLAIM_MAX_PATHS,
+    "hygiene paths one pass reclaims at most (0 disables the sweep)",
+    check=_nonnegative_int,
 )
 
 settings.register(
@@ -3683,6 +3726,17 @@ def restarts_path():
     return os.path.join(paths.state_dir(), RESTARTS_NAME)
 
 
+RECLAIM_STAMP_NAME = "drive-reclaim.json"
+
+
+def reclaim_stamp_path():
+    """The reclaim-sweep stamp file: inside the state dir.
+
+    The only path join for it (AGENTS.md, "One fact, one place").
+    """
+    return os.path.join(paths.state_dir(), RECLAIM_STAMP_NAME)
+
+
 def prune_restarts(stamps, *, now):
     """The stamps still inside the sliding window. Pure."""
     return [stamp for stamp in stamps if now - stamp < RESTART_WINDOW_S]
@@ -6468,6 +6522,235 @@ def _pass_end_entry(events, *, at, code, started, skipped, released, start_wall)
     }
 
 
+@dataclass
+class ReclaimOutcome:
+    """What one reclaim sweep did: removed and kept paths plus notes."""
+
+    removed: list[str]
+    kept: list[tuple[str, str]]
+    notes: tuple[str, ...]
+    swept: bool
+
+
+def reclaim_due(*, now, finished, last_sweep, every_s) -> bool:
+    """Whether the reclaim sweep runs this pass. Pure.
+
+    A finished ticket always triggers a sweep (its artifacts may be
+    reclaimable now); otherwise the sweep runs on the first pass with
+    no stamp, and then once the period has elapsed since the last one.
+    """
+    if finished:
+        return True
+    if last_sweep is None:
+        return True
+    return now - last_sweep >= every_s
+
+
+def load_reclaim_stamp(path):
+    """The last reclaim sweep time, tolerant of a missing file.
+
+    A missing or corrupt stamp reads as None (sweep due): the stamp
+    self-heals on the next completed sweep.
+    """
+    try:
+        with open(path, encoding="utf-8") as handle:
+            raw = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    stamp = raw.get("last_sweep") if isinstance(raw, dict) else None
+    if isinstance(stamp, bool) or not isinstance(stamp, (int, float)):
+        return None
+    return float(stamp)
+
+
+def save_reclaim_stamp(path, *, now):
+    """Persist the sweep time, atomically. Raises OSError."""
+    parent = os.path.dirname(path)
+    if parent:
+        paths.ensure_dir(parent)
+    paths.atomic_write_text(path, json.dumps({"last_sweep": now}, sort_keys=True))
+
+
+def reclaim_sweep(
+    ops_roots,
+    *,
+    now,
+    max_paths,
+    make_remove,
+    scan,
+    entries,
+    live,
+    list_worktrees,
+    worktrees_setting,
+    env=None,
+):
+    """Plan and bounded-apply the safe hygiene rows for every ops root.
+
+    `ops_roots` holds the distinct ops roots to sweep. The safe rows
+    plan largest-first and only the first `max_paths` are applied, so
+    one pass never spends itself deleting (zero applies nothing and
+    does not count as swept). `make_remove` builds the contained
+    remover over the swept roots and is required with no default: a
+    caller that passes nothing fails closed instead of falling back
+    to a real deletion. `scan`, `entries`, `live`,
+    `list_worktrees` and `worktrees_setting` are the `hygiene.plan`
+    seams (`entries=None` skips the sweep: an unreadable registry
+    proves nothing, while a failed worktree listing only keeps that
+    root's rows, like the `disk` plan). A root whose rules are
+    unusable is skipped with a note; other roots still sweep.
+    """
+    if max_paths <= 0:
+        return ReclaimOutcome([], [], (), False)
+    if not ops_roots or entries is None:
+        return ReclaimOutcome([], [], (), False)
+    planned = []
+    notes: list[str] = []
+    for root in dict.fromkeys(ops_roots):
+        try:
+            rules = hygiene.rules(root)
+        except settings.SettingsError as err:
+            notes.append(f"reclaim skipped {root}: {err}")
+            continue
+        if not rules:
+            continue
+        try:
+            hroots = hygiene.declared_roots(
+                rules, root=root, env=env, worktrees_setting=worktrees_setting
+            )
+        except settings.SettingsError as err:
+            notes.append(f"reclaim skipped {root}: {err}")
+            continue
+        if not hroots:
+            continue
+        listing = list_worktrees(root, worktrees_setting)
+        rows, plan_notes = hygiene.plan(
+            rules,
+            hroots,
+            now=now,
+            scan=scan,
+            entries=entries,
+            live=live,
+            worktrees=None if listing.failed else list(listing.pairs),
+            mains=list(listing.mains),
+        )
+        notes.extend(plan_notes)
+        notes.extend(listing.notes)
+        planned.append((rules, hroots, rows, listing))
+    safe = sorted(
+        (row for _rules, _hroots, rows, _listing in planned for row in rows if row.safe),
+        key=lambda row: row.bytes,
+        reverse=True,
+    )[:max_paths]
+    if not safe:
+        return ReclaimOutcome([], [], tuple(notes), True)
+    wanted = set(safe)
+    remove = make_remove(
+        [hroot for _rules, hroots, _rows, _listing in planned for hroot in hroots.values()]
+    )
+    removed: list[str] = []
+    kept: list[tuple[str, str]] = []
+    for rules, hroots, rows, listing in planned:
+        due = [row for row in rows if row in wanted]
+        if not due:
+            continue
+        result = hygiene.apply(
+            due,
+            rules=rules,
+            roots=hroots,
+            now=now,
+            scan=scan,
+            entries=entries,
+            live=live,
+            worktrees=None if listing.failed else list(listing.pairs),
+            mains=list(listing.mains),
+            remove=remove,
+        )
+        removed.extend(result.removed)
+        kept.extend(result.kept)
+    return ReclaimOutcome(removed, kept, tuple(notes), True)
+
+
+def _maybe_reclaim(
+    registered,
+    *,
+    now,
+    finished,
+    err,
+    journal,
+    make_remove,
+    scan,
+    entries_fn,
+    live_fn,
+    list_worktrees,
+    worktrees_setting,
+    max_paths,
+    every_s,
+    state_path,
+    env=None,
+):
+    """Run the reclaim sweep when wired and due; never fail the pass.
+
+    The step is wired only when every seam is set (a missing seam or a
+    zero `max_paths` skips quietly: nothing is proven, nothing is
+    deleted). The registry entries and live set are read lazily
+    through `entries_fn` and `live_fn`, only once the sweep is due, so
+    a skipped pass costs no host reads; an unreadable registry (None)
+    skips the sweep, since nothing is proven. A finished ticket sweeps
+    at once; otherwise the stamp in `state_path` gates the period,
+    defaulting to `reclaim.every_s` (without a stamp only the
+    finished-ticket trigger sweeps, since the period cannot be
+    proven). Each removal prints one line and journals a `reclaim`
+    event. A skipped root or a failed sweep never changes the exit
+    code: hygiene must never break dispatch (bad rules stay loud
+    through the `hygiene` doctor row and `korapy disk`).
+    """
+    limit = DEFAULT_RECLAIM_MAX_PATHS if max_paths is None else max_paths
+    if (
+        make_remove is None
+        or scan is None
+        or entries_fn is None
+        or live_fn is None
+        or list_worktrees is None
+        or worktrees_setting is None
+        or limit <= 0
+    ):
+        return
+    period = DEFAULT_RECLAIM_EVERY_S if every_s is None else every_s
+    try:
+        last = load_reclaim_stamp(state_path) if state_path is not None else None
+        if state_path is None and not finished:
+            return
+        if not reclaim_due(now=now, finished=finished, last_sweep=last, every_s=period):
+            return
+        entries = entries_fn()
+        if entries is None:
+            return
+        outcome = reclaim_sweep(
+            [project.root for project in registered],
+            now=now,
+            max_paths=limit,
+            make_remove=make_remove,
+            scan=scan,
+            entries=entries,
+            live=live_fn(),
+            list_worktrees=list_worktrees,
+            worktrees_setting=worktrees_setting,
+            env=env,
+        )
+    except (settings.SettingsError, OSError) as problem:
+        print(f"korapy drive: reclaim skipped ({problem})", file=err)
+        return
+    if outcome.swept and state_path is not None:
+        try:
+            save_reclaim_stamp(state_path, now=now)
+        except OSError as problem:
+            print(f"korapy drive: cannot write the reclaim stamp: {problem}", file=err)
+    for path in outcome.removed:
+        print(f"korapy drive: reclaimed {path}", file=err)
+        if journal is not None:
+            journal.append({"event": "reclaim", "at": now, "path": path})
+
+
 def _launching_pass(
     store,
     out,
@@ -6522,6 +6805,15 @@ def _launching_pass(
     record_event=None,
     clock=None,
     held_worktrees=None,
+    reclaim_make_remove=None,
+    reclaim_scan=None,
+    reclaim_entries_fn=None,
+    reclaim_live_fn=None,
+    reclaim_list_worktrees=None,
+    reclaim_worktrees_setting=None,
+    reclaim_max_paths=None,
+    reclaim_every_s=None,
+    reclaim_state_path=None,
 ) -> int:
     """One claiming pass: sync, release, gate, claim, launch, merge, mirror, print.
 
@@ -6595,6 +6887,15 @@ def _launching_pass(
             comments_for=comments_for,
             record_event=record_event,
             held_worktrees=held_worktrees,
+            reclaim_make_remove=reclaim_make_remove,
+            reclaim_scan=reclaim_scan,
+            reclaim_entries_fn=reclaim_entries_fn,
+            reclaim_live_fn=reclaim_live_fn,
+            reclaim_list_worktrees=reclaim_list_worktrees,
+            reclaim_worktrees_setting=reclaim_worktrees_setting,
+            reclaim_max_paths=reclaim_max_paths,
+            reclaim_every_s=reclaim_every_s,
+            reclaim_state_path=reclaim_state_path,
         )
     except Exception as problem:
         print(f"korapy drive: pass failed: {problem}", file=err)
@@ -6679,6 +6980,15 @@ def _launching_pass_body(
     comments_for=None,
     record_event=None,
     held_worktrees=None,
+    reclaim_make_remove=None,
+    reclaim_scan=None,
+    reclaim_entries_fn=None,
+    reclaim_live_fn=None,
+    reclaim_list_worktrees=None,
+    reclaim_worktrees_setting=None,
+    reclaim_max_paths=None,
+    reclaim_every_s=None,
+    reclaim_state_path=None,
 ) -> int:
     """One claiming pass: sync, release, gate, claim, launch, merge, mirror, print.
 
@@ -6712,9 +7022,9 @@ def _launching_pass_body(
     row eligibility before restarting (a held, closed, externally owned,
     needs-decision or withdrawn row is released, never restarted).
     When `journal` is set, the
-    pass appends its start, every start, skip, release, restart and
-    give-up, and its end with verdict counts, each hitting the file as
-    it happens; a journal write failure
+    pass appends its start, every start, skip, release, restart,
+    give-up and reclaim, and its end with verdict counts, each hitting
+    the file as it happens; a journal write failure
     warns and the pass continues. `wall` (never None: the wrapper
     resolves `clock`) stamps `pass_end` and measures its `duration_s`
     off the same clock; every other journal stamp stays on `now`, the
@@ -6780,6 +7090,17 @@ def _launching_pass_body(
     finding as `(project, repo, number, findings)` for the dashboard
     attention; with none the finding still lands as a comment and a
     label, only the event is missing.
+    After orphan recovery the pass runs the hygiene reclaim sweep when
+    it is wired (every `reclaim_*` seam set) and due: a pass that freed
+    or released a ticket reclaims at once, otherwise the sweep runs
+    once the stamp in `reclaim_state_path` is older than
+    `reclaim_every_s` (None reads `reclaim.every_s`; the first pass
+    with no stamp sweeps). The sweep plans every driven ops root's
+    hygiene rules and applies at most `reclaim_max_paths` safe rows
+    (None reads `reclaim.max_paths`; zero disables the sweep),
+    reusing the `disk` plan proof with re-verification at removal;
+    removals print one line each and journal a `reclaim` event. A
+    skipped or failed sweep never changes the exit code.
     """
     # `journal` is None or the live list: every append hits the file at
     # once, so a crash keeps whatever the pass journaled so far.
@@ -7052,6 +7373,22 @@ def _launching_pass_body(
         except sqlite3.Error as problem:
             print(f"korapy drive: cannot read the store: {problem}", file=err)
             return finish(USAGE)
+    _maybe_reclaim(
+        registered,
+        now=now,
+        finished=bool(freed) or released > 0,
+        err=err,
+        journal=journal,
+        make_remove=reclaim_make_remove,
+        scan=reclaim_scan,
+        entries_fn=reclaim_entries_fn,
+        live_fn=reclaim_live_fn,
+        list_worktrees=reclaim_list_worktrees,
+        worktrees_setting=reclaim_worktrees_setting,
+        max_paths=reclaim_max_paths,
+        every_s=reclaim_every_s,
+        state_path=reclaim_state_path,
+    )
     if agent_states is not None and comments_for is not None and tracker_factory is not None:
         comment_errors: dict = {}
         units_now = set(live_units or ())
@@ -7443,6 +7780,15 @@ def run_pass(
     clock=None,
     as_json=False,
     held_worktrees=None,
+    reclaim_make_remove=None,
+    reclaim_scan=None,
+    reclaim_entries_fn=None,
+    reclaim_live_fn=None,
+    reclaim_list_worktrees=None,
+    reclaim_worktrees_setting=None,
+    reclaim_max_paths=None,
+    reclaim_every_s=None,
+    reclaim_state_path=None,
 ) -> int:
     """One pass: gate and print, or sync, claim, launch, merge, mirror and print.
 
@@ -7557,7 +7903,21 @@ def run_pass(
     candidate selection, the claim path and the stuck sweep on each
     project's own repositories; production always passes it.
     `as_json` prints the plan as the `render_json` document instead of
-    the table (plan only; the claiming pass ignores it). Returns
+    the table (plan only; the claiming pass ignores it).
+    `reclaim_make_remove` builds the contained remover the hygiene
+    reclaim sweep deletes through (required with no default; with none
+    the sweep never runs), `reclaim_scan`, `reclaim_entries_fn`,
+    `reclaim_live_fn`, `reclaim_list_worktrees` and
+    `reclaim_worktrees_setting` are its planning seams (with none the
+    sweep never runs; the entries and live readers run only once the
+    sweep is due, and unreadable entries skip even a due sweep, since
+    an unreadable registry proves nothing),
+    `reclaim_max_paths` bounds the pass (None reads
+    `reclaim.max_paths`; zero disables the sweep),
+    `reclaim_every_s` gates the periodic sweep (None reads
+    `reclaim.every_s`) and `reclaim_state_path` persists its stamp
+    (None keeps no stamp, so only finished tickets trigger a sweep).
+    `--plan` never reclaims. Returns
     the exit code.
     """
     moment = time.time() if now is None else now
@@ -7656,6 +8016,15 @@ def run_pass(
                 record_event=record_event,
                 clock=clock,
                 held_worktrees=held_worktrees,
+                reclaim_make_remove=reclaim_make_remove,
+                reclaim_scan=reclaim_scan,
+                reclaim_entries_fn=reclaim_entries_fn,
+                reclaim_live_fn=reclaim_live_fn,
+                reclaim_list_worktrees=reclaim_list_worktrees,
+                reclaim_worktrees_setting=reclaim_worktrees_setting,
+                reclaim_max_paths=reclaim_max_paths,
+                reclaim_every_s=reclaim_every_s,
+                reclaim_state_path=reclaim_state_path,
                 **args,
             )
     except LockHeld as held:

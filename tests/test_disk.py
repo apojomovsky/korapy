@@ -879,6 +879,26 @@ class HygieneDiskCliTest(DiskCase):
         self.assertFalse(os.path.exists(target))
         self.assertIn("applied: removed", err)
 
+    def test_disk_plans_dir_rows_with_an_image_rule_noted_not_refused(self):
+        ops = os.path.join(self.tmp.name, "ops")
+        os.makedirs(ops, exist_ok=True)
+        with open(os.path.join(ops, "korapy.toml"), "w", encoding="utf-8") as handle:
+            handle.write(
+                OPS_TOML + "[hygiene.acme-dev]\n"
+                'repo = "acme"\nkind = "image"\n'
+                'prefix = "acme-dev"\nselector = "unreferenced"\n'
+            )
+        target = self.old_build_dir()
+        code, out, _ = self.run_disk(ops, argparse.Namespace(json=True, apply=False))
+        self.assertEqual(code, 0)
+        doc = json.loads(out)
+        rows = [c for c in doc["candidates"] if c["path"] == target]
+        self.assertEqual(len(rows), 1)
+        self.assertTrue(rows[0]["safe"])
+        self.assertTrue(
+            any("acme-dev" in note and "not planned yet" in note for note in doc["notes"])
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
