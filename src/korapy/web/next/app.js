@@ -308,15 +308,20 @@ function stageAge(nowS, stamp) {
   return formatSpan(Math.max(0, Math.floor(nowS - stamp)));
 }
 
-function freshnessText() {
-  if (state.snapshotNowS === null) {
-    return "data as of --";
-  }
-  return "data as of " + formatTime(state.snapshotNowS) + ", " + formatSpan(state.ageS) + " old";
-}
-
 function renderFreshness() {
-  document.getElementById("freshness").textContent = freshnessText();
+  // The clock time is bold, as the mockups draw it (`.freshness b`):
+  // text nodes only, so the shipped content-security-policy holds.
+  const node = document.getElementById("freshness");
+  node.replaceChildren();
+  if (state.snapshotNowS === null) {
+    node.textContent = "data as of --";
+    return;
+  }
+  node.appendChild(document.createTextNode("data as of "));
+  const time = document.createElement("b");
+  time.textContent = formatTime(state.snapshotNowS);
+  node.appendChild(time);
+  node.appendChild(document.createTextNode(", " + formatSpan(state.ageS) + " old"));
 }
 
 function renderOffline() {
