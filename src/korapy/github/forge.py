@@ -159,7 +159,9 @@ def _check_runs_green(payload, label):
     A run still running (``status`` anything but ``completed``) reads
     as not green, and a completed run reads as green only when its
     ``conclusion`` is in ``_GREEN_CONCLUSIONS``. An empty run list
-    reads as green: a branch with no checks has nothing failing it.
+    reads as green for the page: the caller (``_branch_runs_green``)
+    maps zero runs across all pages to unknown (None), never green,
+    so a branch with no checks at all never pauses the gate.
     Anything but a list of objects with a string ``status`` (and, when
     completed, a string ``conclusion``) is an unusable answer
     (``ForgeError``), never a guess.
