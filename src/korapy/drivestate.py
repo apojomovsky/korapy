@@ -67,6 +67,7 @@ HARD_PAUSE_NAME = "drive.pause.hard"
 DAY_NAME = "drive.starts.json"
 STARVE_NAME = "starve.jsonl"
 STARVE_STATE_NAME = "starve-state.json"
+READ_STARVATION_NAME = "read-starvation.json"
 
 
 class JournalError(Exception):
@@ -109,6 +110,11 @@ def starve_path(base=None):
 def starve_state_path(base=None):
     """The starvation episode and notify state, under `base` or the drive dir."""
     return os.path.join(base if base is not None else drive_dir(), STARVE_STATE_NAME)
+
+
+def read_starvation_path(base=None):
+    """The per-project read-starvation record, under `base` or the drive dir."""
+    return os.path.join(base if base is not None else drive_dir(), READ_STARVATION_NAME)
 
 
 def _day_string(now):

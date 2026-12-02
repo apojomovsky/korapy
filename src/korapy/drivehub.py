@@ -576,6 +576,11 @@ def cmd_drive(args: argparse.Namespace) -> int:
                 held_worktrees=inputs["held_worktrees"],
                 load_per_cpu=load_per_cpu,
                 max_load_factor=max_load_factor,
+                project_order=drive.ordered_projects(
+                    [project.name for project in registered],
+                    orders=drive.sync_order_for(registered),
+                ),
+                read_starvation_path=drive.read_starvation_path(),
             )
         try:
             registered = projects.load_all()
@@ -615,11 +620,28 @@ def cmd_drive(args: argparse.Namespace) -> int:
             if ghtransport.http_selected(host_settings)
             else None
         )
-        # One REST budget for the whole pass: every entry's runner
-        # spends it, so loop reads stop early once the pass spent
-        # `drive.rest_max_calls` calls. The pass's own forge stays
-        # outside it: merges are forge actions on the reserved share.
-        rest_budget = trackers.RestBudget(host_settings["drive.rest_max_calls"])
+        # The pass's REST allowance, divided between the registered
+        # projects by [resources] weight: each project's entries spend
+        # their own slice, so the first project can no longer starve
+        # the second. Idle projects (no driven repos) lend their share
+        # to the active ones. The pass's own forge stays outside it:
+        # merges are forge actions on the reserved share.
+        driven = {
+            project.name: drive.driven_repos(project, resolved=resolved) for project in registered
+        }
+        by_name = {project.name: project for project in registered}
+        active = {name for name, repos in driven.items() if repos}
+        shares = drive.read_allowance_shares(
+            {name: projects.weight_of(by_name[name]) for name in active if name in by_name},
+            host_settings["drive.rest_max_calls"],
+        )
+        project_budgets = {
+            name: trackers.RestBudget(share, project=name) for name, share in shares.items()
+        }
+        project_order = drive.ordered_projects(
+            [project.name for project in registered],
+            orders=drive.sync_order_for(registered),
+        )
         by_repo: dict = {}
         for project in registered:
             root_entries = resolved[project.root]
@@ -630,7 +652,7 @@ def cmd_drive(args: argparse.Namespace) -> int:
                 entries=root_entries,
                 etags=store,
                 carried=pass_transport,
-                rest_budget=rest_budget,
+                rest_budget=project_budgets.get(project.name),
             )
             if problem is not None:
                 print(f"korapy drive: {problem}", file=sys.stderr)
@@ -641,9 +663,6 @@ def cmd_drive(args: argparse.Namespace) -> int:
         def tracker_factory(repo, _by_repo=by_repo):
             return _by_repo[repo]
 
-        driven = {
-            project.name: drive.driven_repos(project, resolved=resolved) for project in registered
-        }
         moment = time.time()
         try:
             repo_map = drive.production_repo_maps(registered, resolved=resolved)
@@ -670,18 +689,24 @@ def cmd_drive(args: argparse.Namespace) -> int:
         )
         forge = in_pass_forge(resolved=host_settings, carried=pass_transport)
         hold_labels, hold_disagreements = drive.hold_labels_for(registered)
+
         # Board-backed item reads target issues. PR labels always live on the repository.
-        # The pull runner spends the pass's REST budget like every
+        # Each pull runner spends its own project's slice like every
         # entry runner, so linked-pull reads count toward
-        # `drive.rest_max_calls` and stop early once it is spent.
-        pull_tracker = trackers.production_tracker(
-            run=rest_budget.wrap(
-                lambda args: in_pass_gh_run(args, run=pass_transport, caller="drive")
-            )
-        )
+        # `drive.rest_max_calls` and stop early once the slice is spent.
+        def pull_run(args, run=pass_transport):
+            return in_pass_gh_run(args, run=run, caller="drive")
+
+        pull_trackers = {
+            name: trackers.production_tracker(run=budget.wrap(pull_run))
+            for name, budget in project_budgets.items()
+        }
+        pull_fallback = trackers.production_tracker(run=pull_run)
 
         def pull_labels(repo, number):
-            return list(pull_tracker.item(repo, number).labels)
+            name = drive.driving_project(driven, repo)
+            tracker = pull_trackers.get(name, pull_fallback)
+            return list(tracker.item(repo, number).labels)
 
         def record_research_event(project, repo, number, findings_body):
             from korapy import coordevents
@@ -753,7 +778,9 @@ def cmd_drive(args: argparse.Namespace) -> int:
             ),
             comments_for=drive.research_comments_for(tracker_factory),
             record_event=record_research_event,
-            rest_budget=rest_budget,
+            project_order=project_order,
+            project_budgets=project_budgets,
+            read_starvation_path=drive.read_starvation_path(),
             reclaim_make_remove=diskcli.production_remove,
             reclaim_remove_image=diskcli.production_remove_image,
             reclaim_scan=diskcli.production_scan,
