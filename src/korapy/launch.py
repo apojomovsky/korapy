@@ -47,7 +47,9 @@ AGENT_ID_VAR = "KORAPY_AGENT_ID"
 #: The unit's environment entry naming its own session leaf, read by
 #: `korapy review record` as the default `--session`: the gate binds
 #: a record to the session that wrote it, so the reviewer passes its
-#: own leaf without spelling a host path.
+#: own leaf without spelling a host path. The gh shim reads the same
+#: entry for the session's role file (`github.ghshim.SESSION_ENV`);
+#: the copies agree by test.
 SESSION_VAR = "KORAPY_SESSION"
 
 #: The session file holding the prompt role the launch ran with, so a
