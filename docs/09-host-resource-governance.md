@@ -55,8 +55,8 @@ place):
    ceiling, mirroring the count floors and ceilings in `admission.py` so the
    two compose without a second mental model.
 3. **Per-agent charge.** Each launch is charged by role (worker, reviewer,
-   triage, research): a fixed CPU and memory cost, like a price tag, decided before
-   anything is measured.
+   triage, research, coordinator): a fixed CPU and memory cost, like a price tag,
+   decided before anything is measured.
 
 Enforcement maps to nested slices under the user manager:
 
@@ -298,8 +298,9 @@ memory_mb = 1024
 Every role that launches on the host should have its own
 `[resources.role.<name>]` table: while a host budget is set, a launch
 in an unpriced role runs at a built-in default (worker 1000 cpu_m,
-2048 MB, 100 pids; reviewer, research and triage 500 cpu_m, 1024 MB,
-50 pids), named in the verdict reason and warned in the doctor rows.
+2048 MB, 100 pids; reviewer, research, triage and coordinator
+500 cpu_m, 1024 MB, 50 pids), named in the verdict reason and warned
+in the doctor rows.
 A host that runs research tickets prices the `research` role above
 from the measured usage report, or those tickets keep running at the
 default.

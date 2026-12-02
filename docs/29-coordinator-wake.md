@@ -2,6 +2,13 @@
 
 Status: design, awaiting maintainer approval (no product code ships with this doc).
 
+Update (ticket 1101): the coordinator role prompt ships with the
+code now (`korapy launch --role coordinator`, printable with
+`korapy prompts show coordinator`), and `korapy verbs --json` lists
+the read surface this role drives with the exit codes it branches
+on. The wake starts this role; ticket 1101 defines what it reads.
+The wake verb itself (sections 1 to 8) stays PROPOSED.
+
 A coordinator (an agent that watches the fleet, handles escalations,
 files tickets, approves what it may and tells the maintainer what it
 may not) cannot wake itself. Today the only thing that keeps going
