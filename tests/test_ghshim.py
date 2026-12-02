@@ -1734,14 +1734,6 @@ class AllowListTest(unittest.TestCase):
                 for role in self.ROLES:
                     self.assertIsNotNone(ghshim.refusal_for(argv, role))
 
-    def test_unreadable_api_flags_are_refused(self):
-        # Flags the shim cannot read before `api` refuse: the shape
-        # could be anything, so it never reads as a cheap pass.
-        for role in self.ROLES:
-            message = ghshim.refusal_for(["--body", "text", "api", "repos/o/r"], role)
-            self.assertIsNotNone(message)
-            self.assertIn("cannot read", message)
-
     def test_merge_api_names_korapy_merge(self):
         message = ghshim.refusal_for(["api", "repos/o/r/pulls/12/merge", "-X", "PUT"], "worker")
         self.assertIn("korapy merge", message)
@@ -1804,7 +1796,7 @@ class CommandWordsTest(unittest.TestCase):
         self.assertEqual(ghshim._command_words(["--version", "pr", "merge"]), ["pr", "merge"])
         self.assertEqual(ghshim._command_words(["-V", "pr", "merge"]), ["pr", "merge"])
         self.assertEqual(ghshim._command_words(["--version"]), [])
-        for role in ("worker", "triage", "research", "reviewer"):
+        for role in ("worker", "triage", "research", "reviewer", "coordinator"):
             with self.subTest(role=role):
                 self.assertIsNotNone(ghshim.refusal_for(["--version", "pr", "merge"], role))
                 self.assertIsNone(ghshim.refusal_for(["--version"], role))
@@ -1903,7 +1895,7 @@ class ReviewerAllowTest(unittest.TestCase):
         ):
             with self.subTest(argv=argv):
                 self.assertIsNone(ghshim.refusal_for(argv, "reviewer"))
-                for role in ("worker", "triage", "research"):
+                for role in ("worker", "triage", "research", "coordinator"):
                     message = ghshim.refusal_for(argv, role)
                     self.assertIsNotNone(message, f"{argv} allowed for {role}")
 

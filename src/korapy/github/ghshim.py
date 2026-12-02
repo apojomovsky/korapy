@@ -110,9 +110,7 @@ SESSION_ENV = "KORAPY_SESSION"
 #: The session file holding the launch's prompt role. `launch.ROLE_FILE`
 #: is the writer; this module only reads. The copies agree by test.
 ROLE_FILE = "role"
-#: Every prompt role the shim knows (`prompts.ROLES` by test). The
-#: coordinator runs under the shared tables like a worker; only the
-#: reviewer role gets the extra review write below.
+#: Every prompt role the shim knows (`prompts.ROLES` by test).
 AGENT_ROLES = ("worker", "reviewer", "triage", "research", "coordinator")
 #: The role limited to commenting and reviewing (`prompts.ROLES` by test).
 REVIEWER_ROLE = "reviewer"
@@ -179,8 +177,9 @@ _AGENT_WRITES = frozenset(
 
 #: Write shapes only the reviewer role may run, on top of the shared
 #: tables: posting (never approving or dismissing) reviews, the way the
-#: project review flow needs. Every other role posts comments only;
-#: approvals are recorded with `korapy review record`, never with gh.
+#: project review flow needs. Workers, triage, research and coordinators
+#: post comments only; approvals are recorded with `korapy review record`,
+#: never with gh.
 _REVIEWER_WRITES = frozenset(
     {
         ("pr", "review"),
@@ -429,7 +428,8 @@ def real_gh_path(env=None):
     Skips the shim install dir (`SHIM_DIR_ENV` when set, else `shim_dir()`)
     and any korapy wrapper anywhere, so the runner execs the real binary
     instead of re-entering the shim. None when only wrappers resolve;
-    the caller falls back to `gh` on PATH. (872)
+    the caller raises instead of falling back to `gh` on PATH, which
+    could be the shim itself. (872)
     """
     env = os.environ if env is None else env
     skip = env.get(SHIM_DIR_ENV) or shim_dir()

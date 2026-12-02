@@ -47,12 +47,15 @@ export function findAgent(doc, id) {
   return null;
 }
 
-// One agent's status word from the registry state, the outcome guess
-// and the silence since its last output. The single classifier for
-// every view: the Home running list, the shell's tickets cards and
-// this pane all import it, so stale reads lost everywhere (the
-// section-2 table) and a new state can never split the views. The
-// shown words read through AGENT_STATUSES, the one table of words.
+// One agent's status word from the registry state, the outcome guess,
+// the silence since its last output and the command it runs. The
+// single classifier for every view: the Home running list, the
+// shell's tickets cards and this pane all import it, so stale reads
+// lost everywhere (the section-2 table) and a new state can never
+// split the views. A live row carrying the snapshot's command reads
+// running past the quiet bound: the agent is silent because the
+// command holds it, not because it went quiet. The shown words read
+// through AGENT_STATUSES, the one table of words.
 export function agentStatus(row, quietAfterS = QUIET_AFTER_S) {
   let word = "unknown";
   if (row !== null && typeof row === "object") {
@@ -64,6 +67,12 @@ export function agentStatus(row, quietAfterS = QUIET_AFTER_S) {
       }
     } else if (row.state === "stale") {
       word = "lost";
+    } else if (
+      row.state === "live" &&
+      typeof row.command === "string" &&
+      row.command !== ""
+    ) {
+      word = "running";
     } else if (
       typeof row.idle_s === "number" &&
       Number.isFinite(row.idle_s) &&
