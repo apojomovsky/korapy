@@ -1,0 +1,57 @@
+# Ticketing
+
+Short rules for filing tickets, each grown from an incident: when an
+incident exposes a gap, the fix ships its rule and its check together.
+Lint a draft file or an open issue with `korapy ticket lint
+[--repo R] [--json] FILE|N` (exit 0 clean, 1 findings, 4 usage error;
+a number needs `--repo owner/name`). The same checks run as the
+advisory `ticket-lint` doctor row over R2, R3 and R5.
+
+The supported dependency syntax is one line containing `Depends on`
+naming the ticket refs, for example `Depends on: example/demo#12`.
+Only that line creates a dependency; every other wording is prose,
+even when it names a ticket.
+
+Filing gate: every verb or prompt that files an issue runs the lint
+first and refuses on R1 (exit 4) while only warning on the rest.
+
+## R1 privacy
+
+Incident: a ticket body carrying real quota percentages was refused,
+because the repository is public and forbids deployment-tied numbers.
+Rule: no email addresses, home paths, IP addresses, host names,
+account handles naming anyone but the repository owner, or quota or
+usage percentages tied to a deployment. Check: the R1 lint finding;
+filing refuses on it.
+
+## R2 refs
+
+Incident: a pull-request number written as a bare issue reference was
+taken for an issue dependency, so the ticket read as blocked by
+something that was never an issue. Rule: a bare `#N` must name an
+issue; a pull request reads `PR N`. Check: the R2 lint finding, which
+resolves every bare ref through the tracker and flags pulls and
+missing numbers.
+
+## R3 dependencies
+
+Incident: a sentence read like a dependency the tool never created, so
+nobody could tell what blocked the ticket. Rule: dependency wording
+(`depends on`, `blocked by`, `blocks`, `after`, `requires` followed by
+`#N`) is listed so the author confirms each one is real; only the
+`Depends on` line above creates a dependency. Check: the R3 lint
+finding, read through the same `depends_on` resolver the gate uses.
+
+## R4 acceptance
+
+Incident: a ticket with no acceptance criteria and open TODOs started
+work nobody could verify as done. Rule: the body carries acceptance
+criteria and no unfinished-work markers. Check: the R4 lint finding.
+
+## R5 pickup
+
+Incident: a well-formed ticket without labels or a milestone sat
+unpicked with no message to the author, because the loop silently
+ignores it. Rule: the type (`bug` or `enhancement` label), a
+`priority:*` label and a milestone are all present. Check: the R5 lint
+finding, which names each missing piece.

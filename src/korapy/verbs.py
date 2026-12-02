@@ -997,6 +997,18 @@ VERBS: tuple[Verb, ...] = (
         "exit_codes": [0, 1, 4],
     },
     {
+        "name": "ticket lint",
+        "summary": ("lint a ticket draft or issue against the ticketing rules"),
+        "args": ["target"],
+        "flags": ["--json", "--repo"],
+        "access": "read",
+        "supports_json": True,
+        "json_schema": 1,
+        "no_json_reason": None,
+        "replays_inner": False,
+        "exit_codes": [0, 1, 4],
+    },
+    {
         "name": "takeoff",
         "summary": (
             "the project-level gate before a PR: worktree, commits, body, leak, review, checks"

@@ -1,0 +1,407 @@
+"""The ticket lint (`korapy ticket lint`) and its `doctor` row, over fakes.
+
+Every rule traces to an incident in `docs/ticketing.md` (R1 a refused
+quota body, R2 a PR number written as a bare issue ref, R3 a sentence
+taken for a dependency, R4 a ticket with no acceptance, R5 a ticket
+the loop silently ignored). The fake tracker holds an issue (1), a
+pull request (2) and a missing number (3); the doctor row reads a fake
+open-ticket list from a temp board store. No network, no real state.
+"""
+
+import argparse
+import io
+import json
+import os
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+
+from korapy import doctor, ticketlint
+from korapy import tracker as iface
+from tests.test_doctor import env
+
+TICKETING = Path(__file__).resolve().parent.parent / "docs" / "ticketing.md"
+
+REPO = "example/demo"
+
+#: Fixture private values, concatenated so the tree carries no literal
+#: email, IP or home path outside the lint's own character classes
+#: (the pre-commit scan refuses those literals everywhere).
+PRIVATE_EMAIL = "jdoe@" + "contractor-mail.net"
+PRIVATE_IP = "10.20.30." + "40"
+PRIVATE_HOME = "/" + "home/someone" + "/src"
+
+CLEAN_BODY = (
+    "Add a retry to the sync pass so a refused read no longer drops the row.\n"
+    "\n"
+    "## Acceptance\n"
+    "\n"
+    "- [ ] a refused read retries once, then queues the row\n"
+)
+
+
+def issue_item(number, body=CLEAN_BODY, labels=("bug",), priority="high", milestone="v3"):
+    """A tracker issue for the fake tracker, with lint-visible metadata."""
+    return iface.TrackerItem(
+        repo=REPO,
+        number=number,
+        kind="issue",
+        title="a ticket",
+        body=body,
+        state="open",
+        author="example",
+        labels=tuple(labels),
+        priority=priority,
+        assignees=(),
+        url=f"https://example.com/{REPO}/issues/{number}",
+        updated_at=1.0,
+        from_fork=False,
+        extra={"milestone": milestone},
+    )
+
+
+def pr_item(number):
+    """A tracker pull request for the fake tracker."""
+    return iface.TrackerItem(
+        repo=REPO,
+        number=number,
+        kind="pr",
+        title="a pull request",
+        body="Closes #1, see also #3.\n",
+        state="open",
+        author="example",
+        labels=(),
+        priority="",
+        assignees=(),
+        url=f"https://example.com/{REPO}/pull/{number}",
+        updated_at=1.0,
+        from_fork=False,
+        extra={},
+    )
+
+
+class FakeTracker:
+    """An issue (1), a pull request (2) and a missing number (3)."""
+
+    def item(self, repo, number):
+        if repo == REPO and number == 1:
+            return issue_item(1)
+        if repo == REPO and number == 2:
+            return pr_item(2)
+        raise iface.TrackerError(f"missing {repo}#{number}")
+
+
+def findings_for(body, **kwargs):
+    """Lint findings by rule for one body, through the fake tracker."""
+    kwargs.setdefault("tracker", FakeTracker())
+    kwargs.setdefault("repo", REPO)
+    return {finding.rule: finding for finding in ticketlint.lint(body, **kwargs)}
+
+
+class RuleIds(unittest.TestCase):
+    def test_rules_are_r1_through_r5_in_order(self):
+        self.assertEqual(ticketlint.RULES, ("R1", "R2", "R3", "R4", "R5"))
+
+    def test_every_rule_has_a_docs_entry_and_the_reverse(self):
+        headings = []
+        for line in TICKETING.read_text(encoding="utf-8").splitlines():
+            if line.startswith("## R"):
+                headings.append(line.split()[1])
+        self.assertEqual(sorted(headings), sorted(ticketlint.RULES))
+
+
+class R1Privacy(unittest.TestCase):
+    BODY = (
+        f"Contact {PRIVATE_EMAIL} about quota at 87% on db.internal ({PRIVATE_IP}).\n"
+        f"Home is {PRIVATE_HOME}. cc @someone-else.\n"
+        "\n"
+        "## Acceptance\n"
+        "\n"
+        "- [ ] the sync pass retries once\n"
+    )
+
+    def test_private_data_fires_r1_naming_each_kind(self):
+        found = findings_for(self.BODY)
+        self.assertIn("R1", found)
+        detail = found["R1"].detail
+        for kind in (
+            "email address",
+            "home path",
+            "IP address",
+            "host name",
+            "account handle",
+            "quota",
+        ):
+            with self.subTest(kind=kind):
+                self.assertIn(kind, detail)
+
+    def test_generic_standins_and_the_owner_pass_clean(self):
+        body = (
+            "Reach suite@korapy.invalid or user@example.com; "
+            "config lives under ~/.config/korapy/. cc @example.\n"
+            "\n"
+            "## Acceptance\n"
+            "\n"
+            "- [ ] the sync pass retries once\n"
+        )
+        found = findings_for(body)
+        self.assertNotIn("R1", found)
+
+    def test_r1_refuses_while_other_rules_only_warn(self):
+        self.assertTrue(ticketlint.refuses([ticketlint.Finding("R1", "d", "f")]))
+        self.assertFalse(ticketlint.refuses([ticketlint.Finding("R2", "d", "f")]))
+
+
+class R2BareRefs(unittest.TestCase):
+    def test_a_pr_number_must_be_rewritten_and_a_missing_number_flagged(self):
+        found = findings_for("Fix the regression from #2, see also #1 and #3.\n")
+        self.assertIn("R2", found)
+        self.assertIn("PR 2", found["R2"].detail)
+        self.assertIn("#3", found["R2"].detail)
+
+    def test_an_issue_ref_passes_clean(self):
+        self.assertNotIn("R2", findings_for("See #1 for context.\n"))
+
+    def test_qualified_refs_are_not_bare(self):
+        self.assertNotIn("R2", findings_for("See example/demo#3 for context.\n"))
+
+    def test_without_a_lookup_r2_is_skipped(self):
+        found = findings_for("See #2 and #3.\n", tracker=None)
+        self.assertNotIn("R2", found)
+
+
+class R3DependencyWording(unittest.TestCase):
+    def test_wording_is_listed_and_non_depends_wording_creates_nothing(self):
+        found = findings_for("Blocked by #1; merge after #1 lands.\n")
+        self.assertIn("R3", found)
+        self.assertIn("Blocked by", found["R3"].detail)
+        self.assertIn("after", found["R3"].detail)
+        self.assertIn("creates none", found["R3"].detail)
+
+    def test_a_depends_on_line_declares_a_dependency(self):
+        found = findings_for("Depends on: example/demo#1\n")
+        self.assertIn("R3", found)
+        self.assertIn("declares a dependency", found["R3"].detail)
+
+    def test_plain_prose_passes_clean(self):
+        self.assertNotIn("R3", findings_for("The sync pass retries once.\n"))
+
+
+class R4Acceptance(unittest.TestCase):
+    def test_a_missing_acceptance_section_fires(self):
+        found = findings_for("Add a retry to the sync pass.\n")
+        self.assertIn("R4", found)
+        self.assertIn("acceptance", found["R4"].detail.lower())
+
+    def test_unfinished_work_markers_fire(self):
+        found = findings_for(CLEAN_BODY + "TODO: wire the flag through.\n")
+        self.assertIn("R4", found)
+        self.assertIn("TODO", found["R4"].detail)
+
+    def test_acceptance_without_markers_passes_clean(self):
+        self.assertNotIn("R4", findings_for(CLEAN_BODY))
+
+
+class R5Pickup(unittest.TestCase):
+    def test_a_bare_draft_names_each_missing_piece(self):
+        found = ticketlint.lint(CLEAN_BODY, repo=REPO, labels=(), priority="", milestone=None)
+        detail = next(finding.detail for finding in found if finding.rule == "R5")
+        for missing in ("type", "priority", "milestone"):
+            with self.subTest(missing=missing):
+                self.assertIn(missing, detail)
+
+    def test_one_missing_piece_names_only_it(self):
+        found = ticketlint.lint(
+            CLEAN_BODY,
+            repo=REPO,
+            labels=("enhancement",),
+            priority="normal",
+            milestone=None,
+        )
+        details = [finding.detail for finding in found if finding.rule == "R5"]
+        self.assertEqual(len(details), 1)
+        self.assertIn("milestone", details[0])
+        self.assertNotIn("type", details[0])
+
+    def test_a_fully_labeled_ticket_passes_clean(self):
+        found = ticketlint.lint(
+            CLEAN_BODY, repo=REPO, labels=("bug",), priority="high", milestone="v3"
+        )
+        self.assertEqual([finding.rule for finding in found if finding.rule == "R5"], [])
+
+
+class CleanTicket(unittest.TestCase):
+    def test_a_clean_ticket_has_no_findings(self):
+        self.assertEqual(
+            ticketlint.lint(
+                CLEAN_BODY,
+                repo=REPO,
+                labels=("bug",),
+                priority="high",
+                milestone="v3",
+                tracker=FakeTracker(),
+            ),
+            [],
+        )
+
+
+def lint_args(target, repo=None, json_mode=False):
+    """A `ticket lint` namespace, as the parser builds it."""
+    return argparse.Namespace(target=target, repo=repo, json=json_mode)
+
+
+def run_lint(args, tracker):
+    out = io.StringIO()
+    with redirect_stdout(out):
+        code = ticketlint.cmd_lint(args, tracker=tracker)
+    return code, out.getvalue()
+
+
+class LintVerb(unittest.TestCase):
+    def test_a_clean_file_exits_zero_silently(self):
+        with tempfile.NamedTemporaryFile(
+            "w", suffix=".md", delete=False, encoding="utf-8"
+        ) as handle:
+            handle.write(CLEAN_BODY)
+            path = handle.name
+        try:
+            code, out = run_lint(lint_args(path), FakeTracker())
+        finally:
+            os.unlink(path)
+        self.assertEqual(code, 0)
+        self.assertEqual(out, "")
+
+    def test_a_dirty_file_exits_one_naming_the_rule(self):
+        with tempfile.NamedTemporaryFile(
+            "w", suffix=".md", delete=False, encoding="utf-8"
+        ) as handle:
+            handle.write(f"Contact {PRIVATE_EMAIL}.\n\n## Acceptance\n")
+            path = handle.name
+        try:
+            code, out = run_lint(lint_args(path, repo=REPO), FakeTracker())
+        finally:
+            os.unlink(path)
+        self.assertEqual(code, 1)
+        self.assertIn("R1", out)
+
+    def test_a_missing_file_is_a_usage_error(self):
+        code, _ = run_lint(lint_args("/nonexistent/draft.md"), FakeTracker())
+        self.assertEqual(code, 4)
+
+    def test_a_number_needs_a_repo(self):
+        code, _ = run_lint(lint_args("7"), FakeTracker())
+        self.assertEqual(code, 4)
+
+    def test_a_number_lints_the_issue(self):
+        code, out = run_lint(lint_args("2", repo=REPO), FakeTracker())
+        self.assertEqual(code, 1)
+        self.assertIn("R2", out)
+
+    def test_a_missing_issue_is_a_usage_error(self):
+        code, _ = run_lint(lint_args("3", repo=REPO), FakeTracker())
+        self.assertEqual(code, 4)
+
+    def test_json_mode_prints_the_schema_and_findings(self):
+        with tempfile.NamedTemporaryFile(
+            "w", suffix=".md", delete=False, encoding="utf-8"
+        ) as handle:
+            handle.write(f"Contact {PRIVATE_EMAIL}.\n\n## Acceptance\n")
+            path = handle.name
+        try:
+            code, out = run_lint(lint_args(path, repo=REPO, json_mode=True), FakeTracker())
+        finally:
+            os.unlink(path)
+        self.assertEqual(code, 1)
+        document = json.loads(out)
+        self.assertEqual(document["schema_version"], 1)
+        self.assertEqual(document["findings"][0]["rule"], "R1")
+
+
+def open_temp_store(directory):
+    from korapy import board as store
+
+    return store.open_store(os.path.join(directory, "board.sqlite"))
+
+
+def store_with(directory, *specs):
+    """A temp store holding open issues: (number, body, labels, priority, milestone)."""
+    from korapy import board as store
+
+    handle = open_temp_store(directory)
+    try:
+        for number, body, labels, priority, milestone in specs:
+            handle.upsert_item(
+                store.Item(
+                    repo="app",
+                    number=number,
+                    title="a ticket",
+                    body=body,
+                    author="op",
+                    state="open",
+                    labels=list(labels),
+                    priority=priority,
+                    tracker_updated_at=1.0,
+                    extra={"milestone": milestone},
+                ),
+                operators=["op"],
+                now=1.0,
+            )
+    finally:
+        handle.close()
+
+
+class DoctorRow(unittest.TestCase):
+    def test_no_reading_means_no_row(self):
+        checks = doctor.run_checks(env())
+        self.assertNotIn("ticket-lint", [check.name for check in checks])
+
+    def test_open_tickets_failing_r2_r3_or_r5_warn(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-ticket-lint-") as directory:
+            store_with(
+                directory,
+                (7, "Blocked by #1.\n", ("bug",), "high", "v3"),
+                (8, CLEAN_BODY, ("bug",), "high", "v3"),
+            )
+            fields = {"board_open_store": lambda: open_temp_store(directory)}
+            checks = doctor.run_checks(env(**fields))
+        row = next(check for check in checks if check.name == "ticket-lint")
+        self.assertEqual(row.status, "warn")
+        self.assertIn("1 open ticket", row.detail)
+        self.assertIn("app#7", row.detail)
+        self.assertNotIn("app#8", row.detail)
+        self.assertIn("korapy ticket lint --repo", row.fix)
+        self.assertEqual(doctor.exit_code(checks), 0)
+
+    def test_r1_findings_stay_out_of_the_doctor_row(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-ticket-lint-") as directory:
+            store_with(
+                directory,
+                (7, CLEAN_BODY + f"Contact {PRIVATE_EMAIL}.\n", ("bug",), "high", "v3"),
+            )
+            fields = {"board_open_store": lambda: open_temp_store(directory)}
+            checks = doctor.run_checks(env(**fields))
+        row = next(check for check in checks if check.name == "ticket-lint")
+        self.assertEqual(row.status, "ok")
+
+    def test_a_clean_store_reads_ok(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-ticket-lint-") as directory:
+            store_with(directory, (8, CLEAN_BODY, ("bug",), "high", "v3"))
+            fields = {"board_open_store": lambda: open_temp_store(directory)}
+            checks = doctor.run_checks(env(**fields))
+        row = next(check for check in checks if check.name == "ticket-lint")
+        self.assertEqual(row.status, "ok")
+        self.assertEqual(doctor.exit_code(checks), 0)
+
+    def test_an_unreadable_store_warns_never_fails(self):
+        def broken():
+            raise OSError("no store")
+
+        fields = {"board_open_store": broken}
+        checks = doctor.run_checks(env(**fields))
+        row = next(check for check in checks if check.name == "ticket-lint")
+        self.assertEqual(row.status, "warn")
+
+
+if __name__ == "__main__":
+    unittest.main()
