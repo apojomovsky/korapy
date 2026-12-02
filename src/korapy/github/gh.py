@@ -1311,13 +1311,14 @@ def contains_literal_escapes(body: str) -> bool:
     return "\\n" in stripped or "\\r" in stripped
 
 
-def _split_outside_fences(body: str) -> list[tuple[str, bool]]:
+def split_outside_fences(body: str) -> list[tuple[str, bool]]:
     """Split body into (line, outside_fence) pairs, tracking fenced blocks.
 
     A fence opens on a line whose leading run is three or more backticks or
     tildes. It closes only on a bare run of the same character at least as
     long as the opener, so a ``~~~`` block is not ended by a ```` ``` ````
     line and vice versa. Fence lines are returned with outside=False.
+    The public reader for fence-aware scans (one fact, one place).
     """
     import re as _re
 
@@ -1356,7 +1357,7 @@ def extract_review_section(body: str) -> str | None:
 
     if not body:
         return None
-    rows = _split_outside_fences(body)
+    rows = split_outside_fences(body)
     start = None
     for i, (line, outside) in enumerate(rows):
         if outside and _re.match(r"#{1,6}\s+review\s*$", line, _re.IGNORECASE):
@@ -1397,7 +1398,7 @@ def has_readme_na_note(body: str) -> bool:
 
     if not body:
         return False
-    text = "\n".join(line for line, outside in _split_outside_fences(body) if outside)
+    text = "\n".join(line for line, outside in split_outside_fences(body) if outside)
     return _re.search(r"readme\s*:\s*n/?a\b", text, _re.IGNORECASE) is not None
 
 
@@ -1442,7 +1443,7 @@ def body_text_outside_code(body: str) -> str:
     import re as _re
 
     return "\n".join(
-        _re.sub(r"(`+).*?\1", "", line) for line, outside in _split_outside_fences(body) if outside
+        _re.sub(r"(`+).*?\1", "", line) for line, outside in split_outside_fences(body) if outside
     )
 
 
@@ -1550,7 +1551,7 @@ def closes_issue_numbers_from_body(body: str) -> list[int]:
     if not body:
         return []
     text = "\n".join(
-        _re.sub(r"(`+).*?\1", "", line) for line, outside in _split_outside_fences(body) if outside
+        _re.sub(r"(`+).*?\1", "", line) for line, outside in split_outside_fences(body) if outside
     )
     numbers: list[int] = []
     keyword = _re.compile(

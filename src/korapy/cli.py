@@ -42,6 +42,7 @@ from korapy import (
     snapshot,
     syncli,
     takeoffcli,
+    ticketlint,
     units,
     verbs,
     why,
@@ -394,6 +395,7 @@ def build_parser() -> argparse.ArgumentParser:
     syncli.add_parser(sub)
     lanecli.add_parser(sub)
     leakcli.add_parser(sub)
+    ticketlint.add_parser(sub)
     takeoffcli.add_parser(sub)
     mirrorcli.add_parser(sub)
     why.add_parser(sub, why.production_seams())
