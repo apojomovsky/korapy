@@ -16,14 +16,51 @@ def _popen(returncode=0, stdout="", stderr=""):
 
 
 class RunTest(unittest.TestCase):
-    def test_paced_marker_only_on_opt_in(self):
-        with mock.patch("subprocess.Popen", return_value=_popen(stdout="x")) as spawn:
-            gh.run(["issue", "list"])
-        env = spawn.call_args[1].get("env")
-        self.assertTrue(env is None or env.get(gh.PACED_MARKER) != "1")
-        with mock.patch("subprocess.Popen", return_value=_popen(stdout="x")) as spawn:
+    def test_paced_run_execs_the_resolved_real_gh(self):
+        # Korapy's own paced calls never enter the agent-unit shim: the
+        # runner resolves the real gh past every wrapper and execs it
+        # directly, so no exported variable can exempt a call. (872)
+        with (
+            mock.patch("subprocess.Popen", return_value=_popen(stdout="x")) as spawn,
+            mock.patch("korapy.github.ghshim.real_gh_path", return_value="/real/gh"),
+        ):
             gh.run(["issue", "list"], paced=True)
-        self.assertEqual(spawn.call_args[1]["env"][gh.PACED_MARKER], "1")
+        self.assertEqual(spawn.call_args[0][0], ["/real/gh", "issue", "list"])
+        self.assertIsNone(spawn.call_args[1].get("env"))
+
+    def test_paced_run_without_a_real_gh_is_unavailable(self):
+        # Falling back to `gh` by name could re-enter the shim itself,
+        # so a miss surfaces instead of running.
+        with (
+            mock.patch("subprocess.Popen", return_value=_popen(stdout="x")) as spawn,
+            mock.patch("korapy.github.ghshim.real_gh_path", return_value=None),
+        ):
+            with self.assertRaises(gh.GhError) as caught:
+                gh.run(["issue", "list"], paced=True)
+        self.assertEqual(caught.exception.kind, "unavailable")
+        spawn.assert_not_called()
+
+    def test_paced_run_with_a_broken_lookup_is_unavailable(self):
+        with (
+            mock.patch("subprocess.Popen", return_value=_popen(stdout="x")) as spawn,
+            mock.patch("korapy.github.ghshim.real_gh_path", side_effect=OSError("broken PATH")),
+        ):
+            with self.assertRaises(gh.GhError) as caught:
+                gh.run(["issue", "list"], paced=True)
+        self.assertEqual(caught.exception.kind, "unavailable")
+        spawn.assert_not_called()
+
+    def test_unpaced_run_uses_path_gh_with_no_env(self):
+        with (
+            mock.patch("subprocess.Popen", return_value=_popen(stdout="x")) as spawn,
+            mock.patch(
+                "korapy.github.ghshim.real_gh_path",
+                side_effect=AssertionError("unpaced runs resolve nothing"),
+            ),
+        ):
+            gh.run(["issue", "list"])
+        self.assertEqual(spawn.call_args[0][0], ["gh", "issue", "list"])
+        self.assertIsNone(spawn.call_args[1].get("env"))
 
     def test_returns_stdout_on_success(self):
         with mock.patch("subprocess.Popen", return_value=_popen(stdout="hello")):
@@ -91,6 +128,52 @@ class RunTest(unittest.TestCase):
             with self.assertRaises(gh.GhError) as caught:
                 gh.run(["api", "x"])
         self.assertEqual(caught.exception.kind, "unavailable")
+
+
+class RunPastShimTest(unittest.TestCase):
+    def test_auth_token_runs_the_resolved_real_gh(self):
+        # `auth token` is refused for every shim role, so korapy's own
+        # token fetch must run past the shim; the paced runner's `-i`
+        # headers would corrupt this non-`api` answer. (872)
+        with (
+            mock.patch("subprocess.Popen", return_value=_popen(stdout="tok\n")) as spawn,
+            mock.patch("korapy.github.ghshim.real_gh_path", return_value="/real/gh"),
+            mock.patch.object(
+                gh, "run", side_effect=AssertionError("token fetch resolves nothing by name")
+            ),
+        ):
+            self.assertEqual(gh.run_past_shim(["auth", "token"]), "tok\n")
+        self.assertEqual(spawn.call_args[0][0], ["/real/gh", "auth", "token"])
+        self.assertIsNone(spawn.call_args[1].get("env"))
+
+    def test_without_a_real_gh_is_unavailable(self):
+        with (
+            mock.patch("subprocess.Popen", return_value=_popen(stdout="x")) as spawn,
+            mock.patch("korapy.github.ghshim.real_gh_path", return_value=None),
+        ):
+            with self.assertRaises(gh.GhError) as caught:
+                gh.run_past_shim(["auth", "token"])
+        self.assertEqual(caught.exception.kind, "unavailable")
+        spawn.assert_not_called()
+
+    def test_with_a_broken_lookup_is_unavailable(self):
+        with (
+            mock.patch("subprocess.Popen", return_value=_popen(stdout="x")) as spawn,
+            mock.patch("korapy.github.ghshim.real_gh_path", side_effect=OSError("broken PATH")),
+        ):
+            with self.assertRaises(gh.GhError) as caught:
+                gh.run_past_shim(["auth", "token"])
+        self.assertEqual(caught.exception.kind, "unavailable")
+        spawn.assert_not_called()
+
+    def test_failed_fetch_is_classified(self):
+        with (
+            mock.patch("subprocess.Popen", return_value=_popen(1, stderr="boom")),
+            mock.patch("korapy.github.ghshim.real_gh_path", return_value="/real/gh"),
+        ):
+            with self.assertRaises(gh.GhError) as caught:
+                gh.run_past_shim(["auth", "token"])
+        self.assertEqual(caught.exception.kind, "other")
 
 
 class RateLimitKindTest(unittest.TestCase):
@@ -810,10 +893,11 @@ class HeaderCaptureTest(unittest.TestCase):
                 "subprocess.Popen", return_value=_popen(stdout=self.HEADERS + '{"ok": true}')
             ) as spawn,
             mock.patch.object(gh, "_pacer", return_value=Pacer()),
+            mock.patch("korapy.github.ghshim.real_gh_path", return_value="/real/gh"),
         ):
             out = gh.run(["api", "repos/acme/lib"], paced=True)
         self.assertEqual(out, '{"ok": true}')
-        self.assertEqual(spawn.call_args[0][0], ["gh", "api", "-i", "repos/acme/lib"])
+        self.assertEqual(spawn.call_args[0][0], ["/real/gh", "api", "-i", "repos/acme/lib"])
         self.assertEqual(notes, [("core", 2500, 2000.0)])
         # An unpaced call asks for no headers and notes nothing.
         with mock.patch("subprocess.Popen", return_value=_popen(stdout="plain")) as spawn:
@@ -888,6 +972,7 @@ class HeaderCaptureTest(unittest.TestCase):
         with (
             mock.patch("subprocess.Popen", return_value=_popen(stdout=headers + '{"ok": true}')),
             mock.patch.object(gh, "_pacer", return_value=Pacer()),
+            mock.patch("korapy.github.ghshim.real_gh_path", return_value="/real/gh"),
         ):
             self.assertEqual(gh.run(["api", "repos/acme/lib"], paced=True), '{"ok": true}')
         # One parser serves every paced caller, so the report lands on

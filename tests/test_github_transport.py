@@ -631,14 +631,24 @@ class TokenTest(unittest.TestCase):
         self.assertNotIn("super-secret-value", caught.exception.output)
 
     def test_default_source_runs_gh_auth_token_once(self):
-        with mock.patch.object(gh, "run", return_value="tok\n") as fake:
+        # The default source runs past the shim: `auth token` is refused
+        # for every shim role, so resolving `gh` by name would fail
+        # wherever the shim sits on PATH with a session. (872)
+        with (
+            mock.patch.object(gh, "run_past_shim", return_value="tok\n") as fake,
+            mock.patch.object(
+                gh, "run", side_effect=AssertionError("token fetch runs past the shim")
+            ),
+        ):
             source = transport.gh_auth_token_source()
             self.assertEqual(source(), "tok")
             self.assertEqual(source(), "tok")
             self.assertEqual(fake.call_args_list, [mock.call(["auth", "token"])])
 
     def test_unusable_login_fails_closed(self):
-        with mock.patch.object(gh, "run", side_effect=gh.GhError("other", "no such command")):
+        with mock.patch.object(
+            gh, "run_past_shim", side_effect=gh.GhError("other", "no such command")
+        ):
             with self.assertRaises(gh.GhError):
                 transport.gh_auth_token_source()()
 
