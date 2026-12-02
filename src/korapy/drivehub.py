@@ -15,9 +15,9 @@ import sqlite3
 import sys
 import time
 
-from korapy import accounts, board, diskcli, drive, gc
+from korapy import accounts, board, diskcli, drive, drivestate, gc
 from korapy import forge as forgeiface
-from korapy import freeze
+from korapy import freeze, pause
 from korapy import hub as hubmod
 from korapy import merge
 from korapy import paths, projects, quota, settings, syncli, trackers
@@ -507,6 +507,17 @@ def cmd_drive(args: argparse.Namespace) -> int:
             return drive.USAGE
         return drive.cmd_note_failure(args)
     try:
+        held = pause.hard_holds(drivestate.hard_pause_path())
+    except paths.PathError as problem:
+        print(f"korapy drive: {problem}", file=sys.stderr)
+        return drive.USAGE
+    except OSError as problem:
+        print(f"korapy drive: cannot read the hard pause file: {problem}", file=sys.stderr)
+        return drive.USAGE
+    if held is not None:
+        print(f"korapy drive: hard paused: {held}", file=sys.stderr)
+        return drive.OK
+    try:
         store = board.open_store()
     except board.StoreError as problem:
         print(f"korapy drive: {problem}", file=sys.stderr)
@@ -550,6 +561,7 @@ def cmd_drive(args: argparse.Namespace) -> int:
                 err=sys.stderr,
                 hold_label=hold_label,
                 pause_path=drive.pause_path(),
+                hard_pause_path=drive.hard_pause_path(),
                 freeze_path=freeze.freeze_path(),
                 projects_fn=lambda: registered,
                 agent_states=inputs["agent_states"],
@@ -744,6 +756,7 @@ def cmd_drive(args: argparse.Namespace) -> int:
             finished_for=finished_for,
             journal_path=drive.journal_path(),
             pause_path=drive.pause_path(),
+            hard_pause_path=drive.hard_pause_path(),
             freeze_path=freeze.freeze_path(),
             day_path=drive.day_path(),
             max_starts=max_starts,

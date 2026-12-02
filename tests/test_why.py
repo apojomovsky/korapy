@@ -609,6 +609,26 @@ class ProductionSessionTest(unittest.TestCase):
         self.assertIsNone(why._production_session(setup, "", 0))
 
 
+class ProductionSetupPauseTest(unittest.TestCase):
+    def test_hard_pause_file_feeds_the_setup_reading(self):
+        store = mock.Mock()
+        inputs = {"registered": [], "repo_map": {}}
+        seen = {}
+
+        def fake_reason(pause_path, freeze_path=None, hard_path=None):
+            seen["hard_path"] = hard_path
+            return "protect the budget"
+
+        with (
+            mock.patch.object(board, "open_store", return_value=store),
+            mock.patch.object(drive, "production_plan_inputs", return_value=(inputs, None, None)),
+            mock.patch.object(drive, "pause_reason", side_effect=fake_reason),
+        ):
+            setup = why._production_setup()
+        self.assertEqual(setup.paused, "protect the budget")
+        self.assertEqual(seen["hard_path"], drive.hard_pause_path())
+
+
 class DriveJsonAloneTest(unittest.TestCase):
     def test_json_without_plan_is_usage(self):
         code = drivehub.cmd_drive(argparse.Namespace(plan=False, json=True, drive_verb=None))

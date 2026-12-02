@@ -29,6 +29,7 @@ from korapy import (
     mirrorcli,
     new,
     paths,
+    pausecli,
     profilecli,
     projects,
     promptscli,
@@ -382,6 +383,7 @@ def build_parser() -> argparse.ArgumentParser:
     reviewcli.add_parser(sub)
     mergecli.add_parser(sub)
     agentcli.add_parser(sub)
+    pausecli.add_parser(sub)
     boardcli.add_parser(sub)
     ghcli.add_parser(sub)
     githubcli.add_parser(sub)

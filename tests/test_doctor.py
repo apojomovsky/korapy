@@ -1058,6 +1058,28 @@ class DriveRows(unittest.TestCase):
             self.assertEqual(handle.read(), "imported\n")
 
 
+class DayCapHardPauseWiring(unittest.TestCase):
+    """The day-cap reading resolves the hard pause file like the snapshot does."""
+
+    def test_day_cap_status_reads_the_hard_pause_path(self):
+        from korapy import drivestate
+
+        seen = {}
+
+        def fake_status(**kwargs):
+            seen.update(kwargs)
+            return {"skipped_by_reason": {}}
+
+        with (
+            mock.patch.object(drivestate, "drive_status", side_effect=fake_status),
+            mock.patch.object(drivestate, "read_day_count", return_value=0),
+        ):
+            got = doctor.load_day_cap_view({"drive.max_starts_per_day": 50})
+        self.assertEqual(got, {"used": 0, "cap": 50, "held": 0})
+        self.assertIn("hard_pause_path", seen)
+        self.assertEqual(seen["hard_pause_path"], drivestate.hard_pause_path())
+
+
 HUB_URL = "http://host-1:8080"
 
 

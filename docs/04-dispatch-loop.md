@@ -804,12 +804,28 @@ never takes the drive lock.
 
 ## 7. Safety: kill switch, start caps, never-start rules, no deletion
 
-- Kill switch: a pause file, `<state>/drive.pause`. When present the
-  loop does nothing except report paused (exit 1, "nothing to do"),
-  with the file's first line as the reason. `snapshot` shows it. No
-  setting roundtrip: an operator creates or deletes one file. A
-  `drive.enabled` setting is deliberately not added: two switches would
-  disagree, and one fact lives in one place.
+- Kill switch: two pause files in the state dir, `<state>/drive.pause`
+  (soft) and `<state>/drive.pause.hard` (hard). `korapy pause` writes
+  one of them (the other is replaced, so a mode switch never stacks)
+  and `korapy resume` clears either, never a pause the freeze still
+  owns. A soft pause holds dispatch only: the pass still syncs, polls
+  and runs its other steps, then reports paused (exit 1, "nothing to
+  do") with the file's first line as the reason. A hard pause stops
+  the pass before it touches GitHub or agent state: no sync, no
+  freshness re-read, no mirror, no freeze release, no claim, no
+  launch, no lock, exit 0 with one line naming the reason.
+  `korapy pause --status` names which pause stands (hard wins over
+  soft, an operator pause wins over a freeze), since when, and why;
+  `snapshot` and the dashboard show the standing pause the same way.
+  A pause past `pause.max_age_s` (default in [`configuration.md`](configuration.md))
+  warns in `korapy doctor`, so a forgotten pause never blocks dispatch
+  silently. A corrupt freeze file fails closed: `pause --status` may
+  still name the operator pause while `korapy resume` refuses.
+  Recover by hand then: inspect the freeze file, and when no sweep is
+  actually running, remove or repair it and run resume again. No setting
+  roundtrip: an operator holds or clears the loop with the verbs
+  above. A `drive.enabled` setting is deliberately not added: two
+  switches would disagree, and one fact lives in one place.
 - Per-day start cap: `drive.max_starts_per_day` (default in [`configuration.md`](configuration.md)) with a
   date-keyed counter in the state dir, incremented only by real starts
   (`--plan` excluded, restarts included). At the cap the pass ends
@@ -875,7 +891,7 @@ is tested through the seam its production code already injects:
 | Decision comment and `needs-decision` label through the new seam; a failed write keeps the claim | fake `Tracker` recording `comment`/`add_label` calls, scripted `TrackerError` |
 | Reviewer start carries the pre-takeover worker id as `--author` | temp `Store`, fake registry with a `done` entry, author==reviewer refusal case |
 | Finished reviewer (outcome `ok`) with no record on an unheld row: no start, no fix round, `review-missing` skip and one `reviewer finished without a review record` line per pass for the unheld row; a held row skips as `claim` and logs nothing | temp `Store`, finished reviewer triple with outcome `ok`, review reader returning no record, recording launcher |
-| Day cap stops starts, not resumes; pause file stops all | temp state dir with counter and pause files |
+| Day cap stops starts, not resumes; soft pause file exits 1 with its reason and starts nothing, hard pause file exits 0 with one line before touching the tracker, the freeze, the lock or any agent state | temp state dir with counter and pause files |
 | `--plan` writes nothing | read-only assertion: store and outbox hashes unchanged |
 | Snapshot `drive` section on missing or corrupt journal | temp state dir, section-error shape |
 
