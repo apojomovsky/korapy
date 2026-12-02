@@ -469,7 +469,12 @@ pinned the old calendar value (`drive.period='*:0/5'`), rewrite it as
 a timespan (for example `5min`) and reinstall: calendar shapes are
 rejected now. The shipped service kills a pass hung past 900 seconds
 (`TimeoutStartSec`), whatever the gap, and `korapy doctor` warns on a
-pass start that old with no pass end. Passes
+pass start that old with no pass end. The shipped service also starts
+the failure reporter through `OnFailure=`, so a loop that keeps
+failing records a failed-pass episode even when the loop cannot
+report itself. Units installed before that reporter existed still
+start passes but never report their failures: `korapy doctor` warns
+on the `drive-timer` row, and a reinstall fixes it. Passes
 never install the timer themselves; installing is an explicit operator
 step. There is no dry run: `install-timer` refuses `--plan`.
 
