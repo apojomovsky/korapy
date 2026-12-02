@@ -1171,6 +1171,11 @@ def collect_kwargs() -> dict:
         else:
             prefixes = {entry.unit_prefix for entry in registered}
             prefixes.add(resolved["agents.unit_prefix"])
+        # The registry dir is read twice per snapshot: once here for the
+        # unit table and once inside `registry.visible`. An agent that
+        # registers between the two reads has no tree, so its row reads
+        # heartbeat-only for one snapshot (fail-closed, never worse)
+        # and self-heals on the next.
         unit_trees = default_unit_trees(registry.load_all(), prefixes, host)
     except Exception:  # noqa: BLE001 - without a table liveness reads heartbeat-only
         unit_trees = None

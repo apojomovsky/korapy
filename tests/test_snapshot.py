@@ -1641,6 +1641,13 @@ class BusyCommandRows(unittest.TestCase):
         (row,) = doc["agents"]
         self.assertIsNone(row["command"])
 
+    def test_mid_collect_registration_reads_heartbeat_only(self):
+        rows = view((entry(self.UNIT, age=900, note=""), "stale"))
+        got = self.by_id(doc_of(registry_view=rows, unit_trees={}))
+        self.assertEqual(got[self.UNIT]["derived"], "stalled")
+        self.assertIsNone(got[self.UNIT]["command"])
+        self.assertIsNone(got[self.UNIT]["command_age_s"])
+
 
 class DefaultUnitTrees(unittest.TestCase):
     """Ticket 1089: the collector resolves unit ids and reads one table."""
