@@ -154,6 +154,27 @@ class PaletteCase(unittest.TestCase):
             self.assertNotIn("innerHTML", js_body(app, name), name)
 
 
+class PaletteOverflowCase(unittest.TestCase):
+    def test_capped_lists_name_their_overflow(self):
+        app = next_text("app.js")
+        body = js_body(app, "function paletteCandidates(")
+        self.assertIn("moreNote", body)
+        self.assertIn("more:", body)
+        more = js_body(app, "function moreNote(")
+        self.assertIn("more match", more)
+
+    def test_overflow_note_is_text_never_an_option(self):
+        app = next_text("app.js")
+        body = js_body(app, "function renderPaletteResults(")
+        self.assertIn("group.more", body)
+        self.assertIn('textEl("p", group.more)', body)
+        # The note is a plain paragraph: it never becomes an option,
+        # so arrow keys and Enter skip it.
+        at = body.find('textEl("p", group.more)')
+        window = body[max(0, at - 400) : at]
+        self.assertNotIn('role", "option"', window)
+
+
 class SlashFilterCase(unittest.TestCase):
     def test_slash_scopes_the_palette_to_the_current_view(self):
         app = next_text("app.js")
@@ -205,6 +226,15 @@ class TopbarChromeCase(unittest.TestCase):
 
     def test_brand_word_has_its_own_element(self):
         self.assertIn('class="brand__word"', next_text("index.html"))
+
+    def test_go_to_stays_reachable_on_phones(self):
+        shell = next_text("index.html")
+        match = re.search(r'<button[^>]*id="go-to"[^>]*>', shell)
+        self.assertIsNotNone(match, "the shell holds a go-to button")
+        assert match is not None
+        # Phones have no keyboard for ":": the button must not hide.
+        self.assertNotIn("hide-phone", match.group(0))
+        self.assertIn("go-to__text", shell)
 
 
 class PhonePolishCase(unittest.TestCase):
@@ -258,6 +288,13 @@ class PhonePolishCase(unittest.TestCase):
         self.assertIsNotNone(match, "the phone block hides .brand__word")
         assert match is not None
         self.assertIn("display: none", match.group(1))
+
+    def test_phone_block_collapses_go_to_to_its_icon(self):
+        block = self._phone_block(next_text("components.css"))
+        self.assertIn("#go-to", block)
+        self.assertIn(".go-to__text", block)
+        # Icon-only keeps the full tap target, not a shrunken button.
+        self.assertIn("width: var(--tap)", block)
 
 
 if __name__ == "__main__":

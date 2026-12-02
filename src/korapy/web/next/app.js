@@ -2834,6 +2834,17 @@ function paletteItem(label, sub, hash, status, meta) {
   return { label, sub: sub || "", hash, status: status || null, meta: meta || "" };
 }
 
+// A capped list says how many matches it hid: without the note a
+// ninth repo carrying the same number vanishes without a trace. The
+// note is text, never a selectable row.
+function moreNote(hidden, hint) {
+  if (hidden <= 0) {
+    return "";
+  }
+  const matches = hidden === 1 ? "1 more match" : hidden + " more matches";
+  return matches + " - " + hint;
+}
+
 // A scope narrows the palette to one group: "/" passes the current
 // view's scope so it filters that list, while ":" passes none and
 // goes anywhere. Views only join the unscoped palette.
@@ -2859,12 +2870,12 @@ function paletteCandidates(query, scope) {
   if (numbered !== null && wantTickets) {
     const repo = numbered[1] === undefined ? null : numbered[1].toLowerCase();
     const number = numbered[2];
-    const candidates = rows
-      .filter(
-        (row) =>
-          String(row.number) === number &&
-          (repo === null || String(row.repo).toLowerCase() === repo),
-      )
+    const matched = rows.filter(
+      (row) =>
+        String(row.number) === number &&
+        (repo === null || String(row.repo).toLowerCase() === repo),
+    );
+    const candidates = matched
       .slice(0, 8)
       .map((row) =>
         paletteItem(
@@ -2880,16 +2891,17 @@ function paletteCandidates(query, scope) {
         title: candidates.length > 1 ? "Tickets matching " + number : "Tickets",
         items: candidates,
         candidates: true,
+        more: moreNote(matched.length - candidates.length, "refine with repo#n"),
       });
     }
   } else if (wantTickets && (lowered !== "" || scope === "tickets")) {
-    const ticketItems = rows
-      .filter(
-        (row) =>
-          lowered === "" ||
-          (row.repo + "#" + row.number).toLowerCase().indexOf(lowered) !== -1 ||
-          (typeof row.title === "string" && row.title.toLowerCase().indexOf(lowered) !== -1),
-      )
+    const ticketMatched = rows.filter(
+      (row) =>
+        lowered === "" ||
+        (row.repo + "#" + row.number).toLowerCase().indexOf(lowered) !== -1 ||
+        (typeof row.title === "string" && row.title.toLowerCase().indexOf(lowered) !== -1),
+    );
+    const ticketItems = ticketMatched
       .slice(0, 8)
       .map((row) =>
         paletteItem(
@@ -2901,18 +2913,22 @@ function paletteCandidates(query, scope) {
         ),
       );
     if (ticketItems.length > 0) {
-      groups.push({ title: "Tickets", items: ticketItems });
+      groups.push({
+        title: "Tickets",
+        items: ticketItems,
+        more: moreNote(ticketMatched.length - ticketItems.length, "refine with repo#n"),
+      });
     }
   }
   if (wantAgents && (lowered !== "" || scope === "agents")) {
     const bound = quietBound(state.doc);
-    const agentItems = agentsOf(state.doc)
-      .filter(
-        (row) =>
-          typeof row.id === "string" &&
-          row.id !== "" &&
-          (lowered === "" || row.id.toLowerCase().indexOf(lowered) !== -1),
-      )
+    const agentMatched = agentsOf(state.doc).filter(
+      (row) =>
+        typeof row.id === "string" &&
+        row.id !== "" &&
+        (lowered === "" || row.id.toLowerCase().indexOf(lowered) !== -1),
+    );
+    const agentItems = agentMatched
       .slice(0, 8)
       .map((row) =>
         paletteItem(
@@ -2924,7 +2940,11 @@ function paletteCandidates(query, scope) {
         ),
       );
     if (agentItems.length > 0) {
-      groups.push({ title: "Agents", items: agentItems });
+      groups.push({
+        title: "Agents",
+        items: agentItems,
+        more: moreNote(agentMatched.length - agentItems.length, "keep typing to narrow it down"),
+      });
     }
   }
   return groups;
@@ -2989,6 +3009,13 @@ function renderPaletteResults() {
       list.appendChild(row);
     }
     paletteRefs.list.appendChild(list);
+    // A capped group names its overflow after the list: a plain
+    // paragraph, never an option, so arrow keys and Enter skip it.
+    if (typeof group.more === "string" && group.more !== "") {
+      const overflow = textEl("p", group.more);
+      overflow.className = "palette__group t3";
+      paletteRefs.list.appendChild(overflow);
+    }
   }
   if (empty) {
     const note = textEl("p", "No matches. Try a ticket number, repo#n, agent id or view name.");

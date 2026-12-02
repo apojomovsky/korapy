@@ -1805,6 +1805,11 @@ a.tcard:hover { border-color: var(--border-strong); color: var(--text); text-dec
   .brand__word { display: none; }
   .topbar .nav,
   .hide-phone { display: none; }
+  /* The palette stays reachable without a keyboard: Go to collapses
+     to its icon, keeping the full tap target for the phone bar. */
+  #go-to .go-to__text,
+  #go-to kbd { display: none; }
+  #go-to { width: var(--tap); padding: 0; }
   .view-head { flex-direction: column; align-items: flex-start; gap: var(--sp-3); }
   .freshness { font-size: var(--fs-xs); }
 
