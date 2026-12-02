@@ -308,6 +308,7 @@ class PacedRunIntegrationTest(unittest.TestCase):
         clock = Clock()
         run = ScriptedRun(clock, [limited(), rate_limit_payload(clock, core_in=3600.0)])
         self.addCleanup(gh.reset_default_budget_s)
+        gh.reset_default_budget_s()
         with mock.patch.object(retry, "retry_max_wait_s", return_value=50):
             with self.assertRaises(gh.GhError) as caught:
                 gh.paced_run_with_reset_wait(
@@ -599,6 +600,7 @@ class GraphqlWithResetWaitTest(unittest.TestCase):
         clock = Clock()
         run = GraphqlRun(clock, [limited(), rate_limit_payload(clock, graphql_in=3600.0)])
         self.addCleanup(gh.reset_default_budget_s)
+        gh.reset_default_budget_s()
         with mock.patch.object(retry, "retry_max_wait_s", return_value=50):
             with self.assertRaises(gh.GhError) as caught:
                 gh.graphql_with_reset_wait(

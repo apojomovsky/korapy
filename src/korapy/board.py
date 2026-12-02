@@ -408,14 +408,13 @@ def merge_extra(stored, reading):
     keeps the stored value, while the cleared encoding removes the key
     whatever the stored type (None or an empty list both clear, whether
     the stored value is a scalar or a list). One exception: the
-    milestone keys are one fact, so a reading that clears the title
-    (or carries a blank one) clears the whole milestone, due date and
-    closed flag included, even when it carries neither (or carries a
-    stale flag beside the cleared title), and a reading that names a
-    different milestone drops a stored due date or flag it does not
-    carry, because those keys describe the titled milestone and a
-    ticket that loses or changes its milestone must not keep the old
-    one's facts. A reading that is not a dict carries nothing. Pure."""
+    milestone keys are one fact, so a merged row with no title (or a
+    blank one) keeps no due date or closed flag, whatever the reading
+    carried or omitted, and a reading that names a different milestone
+    drops a stored due date or flag it does not carry, because those
+    keys describe the titled milestone and a ticket that loses or
+    changes its milestone must not keep the old one's facts.
+    A reading that is not a dict carries nothing. Pure."""
     merged = dict(stored)
     if not isinstance(reading, dict):
         return merged
@@ -424,15 +423,14 @@ def merge_extra(stored, reading):
             merged.pop(key, None)
         else:
             merged[key] = value
-    if "milestone" in reading:
-        title = reading["milestone"]
-        if _cleared(title) or (isinstance(title, str) and not title.strip()):
-            for key in _MILESTONE_KEYS:
+    title = merged.get("milestone")
+    if _cleared(title) or (isinstance(title, str) and not title.strip()):
+        for key in _MILESTONE_KEYS:
+            merged.pop(key, None)
+    elif "milestone" in reading and title != stored.get("milestone"):
+        for key in _MILESTONE_KEYS[1:]:
+            if key not in reading:
                 merged.pop(key, None)
-        elif title != stored.get("milestone"):
-            for key in _MILESTONE_KEYS[1:]:
-                if key not in reading:
-                    merged.pop(key, None)
     return merged
 
 
