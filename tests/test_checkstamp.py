@@ -171,6 +171,28 @@ def pinned_section():
     return "\n".join(lines[start:end])
 
 
+class MatrixFailureReport(unittest.TestCase):
+    """A failed matrix leg prints its log, so the job names the test.
+
+    Each leg runs in the background with stdout captured per Python; the
+    recipe used to print only the log path on failure, which names no
+    test on a CI runner where that path means nothing.
+    """
+
+    def test_a_failed_leg_prints_its_log(self):
+        self.assertIn('cat "$$logdir/python-$$v.log"', matrix_section())
+
+    def test_the_failure_branch_keeps_naming_which_python_failed(self):
+        self.assertIn("Python $$v failed", matrix_section())
+
+
+class PinnedFailureReport(unittest.TestCase):
+    """The pinned run has the same duty: a failure prints the log."""
+
+    def test_a_failed_pinned_run_prints_its_log(self):
+        self.assertIn('cat "$$logdir/python-pinned.log"', pinned_section())
+
+
 class PinnedIsolation(unittest.TestCase):
     """The pinned proof run is isolated the same way the matrix run is."""
 
