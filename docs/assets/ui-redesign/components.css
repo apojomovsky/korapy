@@ -2030,3 +2030,40 @@ a.tcard:hover { border-color: var(--border-strong); color: var(--text); text-dec
   .pane--wide { max-height: none; position: static; }
   .pane--wide .facts { grid-template-columns: 7.5rem minmax(0, 1fr); }
 }
+
+/* ================================================================== */
+/* Additions: the API token panel (beside the banner, above the view) */
+/* ================================================================== */
+.token {
+  border: 1px solid var(--border);
+  border-radius: var(--r-lg);
+  background: var(--surface);
+  box-shadow: var(--shadow-card);
+  padding: var(--sp-4);
+  margin-bottom: var(--sp-4);
+}
+
+.token h2 { font-size: var(--fs-base); margin-bottom: var(--sp-2); }
+.token p { color: var(--text-2); font-size: var(--fs-sm); margin-bottom: var(--sp-3); }
+.token p:last-child { margin-bottom: 0; }
+
+.token__row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  margin-bottom: var(--sp-3);
+}
+
+.token__row label { font-weight: var(--fw-medium); }
+
+.token__input {
+  flex: 1;
+  min-width: 0;
+  min-height: var(--tap);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-sm);
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+  padding: 0 var(--sp-3);
+}

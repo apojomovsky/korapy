@@ -15,16 +15,13 @@ from dataclasses import dataclass
 from importlib import resources
 
 #: The files that ship the dashboard, and the only names the UI routes
-#: ever serve. `index.html` answers `/`; the rest answer `/ui/<name>`.
-#: The redesign shell lives under `next/`: `next/index.html` answers
-#: `/next` (the document); the rest answer `/ui/next/<name>` (assets).
+#: ever serve. The shell document is `next/index.html`: it answers
+#: both `/` and `/next` (the one-release alias); the rest of `next/`
+#: answer `/ui/next/<name>` (assets). The shared modules `api.js` and
+#: `fmt.js` answer `/ui/<name>`; the new views import them.
 WEB_FILES = (
-    "index.html",
-    "app.css",
-    "app.js",
     "api.js",
     "fmt.js",
-    "views.js",
     "next/index.html",
     "next/agent.js",
     "next/app.js",
@@ -43,12 +40,8 @@ CONFIG_PATH = "/ui/config.json"
 #: Exact content type per shipped file. JS rides as `text/javascript`,
 #: the one type every browser module script accepts.
 CONTENT_TYPES = {
-    "index.html": "text/html; charset=utf-8",
-    "app.css": "text/css; charset=utf-8",
-    "app.js": "text/javascript; charset=utf-8",
     "api.js": "text/javascript; charset=utf-8",
     "fmt.js": "text/javascript; charset=utf-8",
-    "views.js": "text/javascript; charset=utf-8",
     "next/index.html": "text/html; charset=utf-8",
     "next/agent.js": "text/javascript; charset=utf-8",
     "next/app.js": "text/javascript; charset=utf-8",
@@ -100,24 +93,26 @@ def etag_for(data: bytes) -> str:
 def build_assets(files: dict[str, bytes]) -> dict[str, Asset]:
     """The servable table for raw `files` keyed by bare file name.
 
-    `index.html` maps to `/`; `next/index.html` maps to `/next`;
-    every other known name maps to `/ui/<name>`, so a `next/` file
-    answers `/ui/next/<name>`. Unknown names never enter the table,
-    and lookup is by exact key, so traversal shapes can never resolve.
+    `next/index.html` maps to both `/` and `/next` (the one-release
+    alias serves the same files); every other known name maps to
+    `/ui/<name>`, so a `next/` file answers `/ui/next/<name>`.
+    Unknown names never enter the table, and lookup is by exact key,
+    so traversal shapes can never resolve.
     """
     table = {}
     for name, data in files.items():
         if name not in CONTENT_TYPES or name in ("config.json",):
             continue
-        if name == "index.html":
-            key = "/"
-        elif name == "next/index.html":
-            key = "/next"
+        if name == "next/index.html":
+            asset = Asset(data=data, content_type=CONTENT_TYPES[name], etag=etag_for(data))
+            table["/"] = asset
+            table["/next"] = asset
         elif name.startswith("next/"):
             key = "/ui/" + name
+            table[key] = Asset(data=data, content_type=CONTENT_TYPES[name], etag=etag_for(data))
         else:
             key = f"/ui/{name}"
-        table[key] = Asset(data=data, content_type=CONTENT_TYPES[name], etag=etag_for(data))
+            table[key] = Asset(data=data, content_type=CONTENT_TYPES[name], etag=etag_for(data))
     return table
 
 

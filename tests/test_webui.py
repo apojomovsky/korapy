@@ -1,4 +1,9 @@
-"""W1: static serving and the shell (host mode).
+"""W1: static serving and the shell, now the new UI (ticket 856).
+
+`/` serves `web/next/`; `/next` stays one release as an alias serving
+the same files; `/ui/api.js` and `/ui/fmt.js` are the shared modules
+the new views import. The old shell (`index.html`, `app.css`, `app.js`,
+`views.js`) is gone, and the asset table lists only the new files.
 
 Offline: a real HTTP server on a loopback ephemeral port, spoken to
 with `http.client`, plus source-discipline reads over the packaged
@@ -6,6 +11,7 @@ with `http.client`, plus source-discipline reads over the packaged
 state dirs.
 """
 
+import contextlib
 import hashlib
 import http.client
 import io
@@ -13,7 +19,6 @@ import json
 import re
 import threading
 import unittest
-from contextlib import redirect_stderr
 from importlib import resources
 
 from korapy import serve
@@ -25,8 +30,11 @@ CSP = (
     "frame-ancestors 'none'"
 )
 
-WEB_FILES = ("index.html", "app.css", "app.js", "api.js", "fmt.js", "views.js")
+#: The shared modules at `/ui/<name>`: the only old paths that survive
+#: the switch, because the new views import them.
+SHARED_FILES = ("api.js", "fmt.js")
 
+#: The new shell: the document plus its assets under `/ui/next/<name>`.
 NEXT_FILES = (
     "index.html",
     "agent.js",
@@ -39,17 +47,25 @@ NEXT_FILES = (
 )
 
 CONTENT_TYPES = {
-    "index.html": "text/html; charset=utf-8",
-    "app.css": "text/css; charset=utf-8",
-    "app.js": "text/javascript; charset=utf-8",
     "api.js": "text/javascript; charset=utf-8",
     "fmt.js": "text/javascript; charset=utf-8",
-    "views.js": "text/javascript; charset=utf-8",
+    "index.html": "text/html; charset=utf-8",
+    "agent.js": "text/javascript; charset=utf-8",
+    "app.js": "text/javascript; charset=utf-8",
+    "home.js": "text/javascript; charset=utf-8",
+    "words.js": "text/javascript; charset=utf-8",
+    "tokens.css": "text/css; charset=utf-8",
+    "components.css": "text/css; charset=utf-8",
+    "theme.js": "text/javascript; charset=utf-8",
 }
 
 
 def web_bytes(name):
     return resources.files("korapy").joinpath(f"web/{name}").read_bytes()
+
+
+def next_bytes(name):
+    return resources.files("korapy").joinpath(f"web/next/{name}").read_bytes()
 
 
 def trivial_doc():
@@ -85,15 +101,16 @@ class WebCase(unittest.TestCase):
 
 
 class AssetTable(unittest.TestCase):
-    def test_every_expected_file_loads_non_empty_utf8(self):
+    def test_table_lists_only_the_new_files(self):
         from korapy import webui
 
         assets = webui.load_assets()
-        # T1 serves the redesign shell from the same table: `/next`
-        # plus its assets, alongside the old UI which keeps `/`.
+        # The switch: `/` serves the new shell, `/next` aliases it for
+        # one release, the shared modules ride at `/ui/<name>`, and no
+        # file of the old UI remains in the table.
         want = (
             ["/", "/next"]
-            + [f"/ui/{name}" for name in WEB_FILES if name != "index.html"]
+            + [f"/ui/{name}" for name in SHARED_FILES]
             + [f"/ui/next/{name}" for name in NEXT_FILES if name != "index.html"]
         )
         self.assertEqual(sorted(assets), sorted(want))
@@ -101,13 +118,22 @@ class AssetTable(unittest.TestCase):
             self.assertTrue(asset.data, path)
             asset.data.decode("utf-8")
 
+    def test_root_and_next_serve_the_same_document(self):
+        from korapy import webui
+
+        assets = webui.load_assets()
+        self.assertEqual(assets["/"].data, assets["/next"].data)
+        self.assertEqual(assets["/"].data, next_bytes("index.html"))
+
     def test_content_types_are_exact(self):
         from korapy import webui
 
         assets = webui.load_assets()
-        for name, want in CONTENT_TYPES.items():
-            key = "/" if name == "index.html" else f"/ui/{name}"
-            self.assertEqual(assets[key].content_type, want, key)
+        for name in SHARED_FILES:
+            self.assertEqual(assets[f"/ui/{name}"].content_type, CONTENT_TYPES[name], name)
+        for name in NEXT_FILES:
+            key = "/next" if name == "index.html" else f"/ui/next/{name}"
+            self.assertEqual(assets[key].content_type, CONTENT_TYPES[name], key)
 
     def test_etag_is_the_truncated_content_hash(self):
         from korapy import webui
@@ -139,11 +165,11 @@ class AssetTable(unittest.TestCase):
 
 
 class DocumentServing(WebCase):
-    def test_root_returns_index_bytes_with_security_headers(self):
+    def test_root_returns_the_new_shell_with_security_headers(self):
         server = self.start_server(trivial_doc)
         status, headers, body = self.fetch(server, "GET", "/")
         self.assertEqual(status, 200)
-        self.assertEqual(body, web_bytes("index.html"))
+        self.assertEqual(body, next_bytes("index.html"))
         self.assertEqual(headers.get("Content-Type"), "text/html; charset=utf-8")
         self.assertEqual(headers.get("Content-Security-Policy"), CSP)
         self.assertEqual(headers.get("X-Content-Type-Options"), "nosniff")
@@ -152,12 +178,34 @@ class DocumentServing(WebCase):
         self.assertEqual(headers.get("Cache-Control"), "no-cache")
         self.assertIn("ETag", headers)
 
+    def test_next_alias_serves_the_same_shell(self):
+        server = self.start_server(trivial_doc)
+        status, headers, body = self.fetch(server, "GET", "/next")
+        self.assertEqual(status, 200)
+        self.assertEqual(body, next_bytes("index.html"))
+        self.assertEqual(headers.get("Content-Security-Policy"), CSP)
+        self.assertIn("ETag", headers)
+        _, root_headers, root_body = self.fetch(server, "GET", "/")
+        self.assertEqual(body, root_body)
+        self.assertEqual(headers["ETag"], root_headers["ETag"])
+
     def test_each_asset_returns_table_bytes_with_security_headers(self):
         server = self.start_server(trivial_doc)
-        for name in ("app.css", "app.js", "api.js", "fmt.js", "views.js"):
+        for name in SHARED_FILES:
             status, headers, body = self.fetch(server, "GET", f"/ui/{name}")
             self.assertEqual(status, 200, name)
             self.assertEqual(body, web_bytes(name), name)
+            self.assertEqual(headers.get("Content-Type"), CONTENT_TYPES[name], name)
+            self.assertEqual(headers.get("Content-Security-Policy"), CSP, name)
+            self.assertEqual(headers.get("X-Content-Type-Options"), "nosniff", name)
+            self.assertEqual(headers.get("Cache-Control"), "no-cache", name)
+            self.assertIn("ETag", headers, name)
+        for name in NEXT_FILES:
+            if name == "index.html":
+                continue
+            status, headers, body = self.fetch(server, "GET", f"/ui/next/{name}")
+            self.assertEqual(status, 200, name)
+            self.assertEqual(body, next_bytes(name), name)
             self.assertEqual(headers.get("Content-Type"), CONTENT_TYPES[name], name)
             self.assertEqual(headers.get("Content-Security-Policy"), CSP, name)
             self.assertEqual(headers.get("X-Content-Type-Options"), "nosniff", name)
@@ -172,10 +220,25 @@ class DocumentServing(WebCase):
         self.assertEqual(status, 304)
         self.assertEqual(body, b"")
         status, _, body = self.fetch(
-            server, "GET", "/ui/app.js", headers={"If-None-Match": '"no-such-etag"'}
+            server, "GET", "/ui/next/app.js", headers={"If-None-Match": '"no-such-etag"'}
         )
         self.assertEqual(status, 200)
         self.assertTrue(body)
+
+    def test_old_ui_paths_are_gone(self):
+        server = self.start_server(trivial_doc)
+        for target in (
+            "/ui/app.js",
+            "/ui/app.css",
+            "/ui/views.js",
+            "/ui/index.html",
+            "/ui/api.js/",
+            "/ui/next/index.html",
+            "/next/",
+        ):
+            status, _, body = self.fetch(server, "GET", target)
+            self.assertEqual(status, 404, target)
+            self.assertEqual(json.loads(body), {"error": "not found"})
 
     def test_unknown_and_traversal_paths_under_ui_are_404(self):
         server = self.start_server(trivial_doc)
@@ -183,9 +246,11 @@ class DocumentServing(WebCase):
             "/ui/nope.js",
             "/ui/../serve.py",
             "/ui/%2e%2e/serve.py",
-            "/ui//app.js",
-            "/ui\\.app.js",
-            "/ui/app.js/",
+            "/ui//api.js",
+            "/ui\\.api.js",
+            "/ui/next/../api.js",
+            "/ui/next//app.js",
+            "/ui/next/app.js/",
         ):
             status, _, body = self.fetch(server, "GET", target)
             self.assertEqual(status, 404, target)
@@ -219,14 +284,16 @@ class MethodPrecedence(WebCase):
                 self.assertEqual(status, 405, (method, token))
                 if method != "HEAD":  # HEAD answers carry no body by HTTP rule
                     self.assertIn("error", json.loads(body))
-            status, _, _ = self.fetch(server, "POST", "/ui/app.js", headers=headers)
+            status, _, _ = self.fetch(server, "POST", "/next", headers=headers)
+            self.assertEqual(status, 405)
+            status, _, _ = self.fetch(server, "POST", "/ui/next/app.js", headers=headers)
             self.assertEqual(status, 405)
 
     def test_options_on_ui_paths_is_405_even_as_a_preflight(self):
         origin = "https://dash.example.com"
         server = self.start_server(trivial_doc, allowed_origins=(origin,))
         headers = {"Origin": origin, "Access-Control-Request-Method": "GET"}
-        for target in ("/", "/ui/app.js", "/ui/config.json"):
+        for target in ("/", "/next", "/ui/api.js", "/ui/next/app.js", "/ui/config.json"):
             status, resp_headers, body = self.fetch(server, "OPTIONS", target, headers=headers)
             self.assertEqual(status, 405, target)
             self.assertNotIn("Access-Control-Allow-Methods", resp_headers)
@@ -240,7 +307,7 @@ class ShellExemption(WebCase):
             token_required=True,
             token_reader=lambda: "tok-1",
         )
-        for target in ("/", "/ui/app.js", "/ui/config.json"):
+        for target in ("/", "/next", "/ui/api.js", "/ui/next/app.js", "/ui/config.json"):
             status, _, _ = self.fetch(server, "GET", target)
             self.assertEqual(status, 200, target)
         status, _, body = self.fetch(server, "GET", "/v1/snapshot")
@@ -265,8 +332,8 @@ class DegradedUi(WebCase):
     def test_empty_asset_table_is_500_on_ui_routes_only(self):
         server = self.start_server(trivial_doc, web_files={})
         err = io.StringIO()
-        with redirect_stderr(err):
-            for target in ("/", "/ui/app.js", "/ui/config.json"):
+        with contextlib.redirect_stderr(err):
+            for target in ("/", "/next", "/ui/api.js", "/ui/next/app.js", "/ui/config.json"):
                 status, _, body = self.fetch(server, "GET", target)
                 self.assertEqual(status, 500, target)
                 self.assertEqual(json.loads(body), {"error": serve.UI_UNAVAILABLE})
@@ -290,47 +357,63 @@ class VersionContract(WebCase):
 
 class SourceDiscipline(unittest.TestCase):
     def test_no_dangerous_sinks_or_external_references_in_js(self):
-        for name in ("app.js", "api.js", "fmt.js", "views.js"):
+        for name in ("api.js", "fmt.js"):
             text = web_bytes(name).decode("utf-8")
             self.assertNotIn("innerHTML", text, name)
             self.assertNotIn("eval(", text, name)
             self.assertNotIn("document.write", text, name)
-            if name == "views.js":
-                # The one allowed URL-shaped literal: the SVG element
-                # namespace for the quota bars, an identifier that is
-                # never fetched. Exactly one site may name it.
-                self.assertEqual(text.count('"http://www.w3.org/2000/svg"'), 1)
-                text = text.replace('"http://www.w3.org/2000/svg"', "")
+            self.assertNotIn("http://", text, name)
+            self.assertNotIn("https://", text, name)
+        for name in ("agent.js", "app.js", "home.js", "words.js", "theme.js"):
+            text = next_bytes(name).decode("utf-8")
+            self.assertNotIn("innerHTML", text, name)
+            self.assertNotIn("eval(", text, name)
+            self.assertNotIn("document.write", text, name)
+            # The SVG namespace names the XML dialect for element
+            # creation only; no request ever uses it.
+            text = text.replace("http://www.w3.org/2000/svg", "")
             self.assertNotIn("http://", text, name)
             self.assertNotIn("https://", text, name)
 
     def test_no_inline_style_vector_in_js(self):
-        for name in ("app.js", "api.js", "fmt.js", "views.js"):
+        for name in ("api.js", "fmt.js"):
             text = web_bytes(name).decode("utf-8")
+            self.assertNotIn(".style", text, name)
+            self.assertNotIn("style=", text, name)
+        for name in ("agent.js", "app.js", "home.js", "words.js", "theme.js", "index.html"):
+            text = next_bytes(name).decode("utf-8")
             self.assertNotIn(".style", text, name)
             self.assertNotIn("style=", text, name)
 
     def test_no_external_references_in_html_or_css(self):
-        for name in ("index.html", "app.css"):
-            text = web_bytes(name).decode("utf-8")
+        for name in ("index.html", "tokens.css", "components.css"):
+            text = next_bytes(name).decode("utf-8")
             self.assertNotIn("http://", text, name)
             self.assertNotIn("https://", text, name)
 
     def test_shell_has_no_inline_code_or_handlers(self):
-        text = web_bytes("index.html").decode("utf-8")
+        text = next_bytes("index.html").decode("utf-8")
         scripts = re.findall(r"<script\b[^>]*>", text)
-        self.assertEqual(len(scripts), 1)
-        self.assertIn('src="/ui/app.js"', scripts[0])
-        self.assertIn('type="module"', scripts[0])
+        self.assertEqual(len(scripts), 2)
+        theme, app = scripts
+        self.assertIn('src="/ui/next/theme.js"', theme)
+        self.assertNotIn("type=", theme)
+        self.assertIn('src="/ui/next/app.js"', app)
+        self.assertIn('type="module"', app)
         self.assertNotIn("<style", text)
         self.assertIsNone(re.search(r"\son\w+\s*=", text))
 
-    def test_only_the_token_and_snapshot_cache_touch_storage(self):
+    def test_only_the_token_and_theme_touch_storage(self):
         found = set()
-        for name in ("app.js", "api.js", "fmt.js", "views.js"):
-            text = web_bytes(name).decode("utf-8")
+        for text in (
+            web_bytes("api.js").decode("utf-8"),
+            web_bytes("fmt.js").decode("utf-8"),
+            next_bytes("index.html").decode("utf-8"),
+        ):
             found.update(re.findall(r"korapy\.[A-Za-z_]+", text))
-        self.assertEqual(found, {"korapy.token", "korapy.snapshot"})
+        for name in ("agent.js", "app.js", "home.js", "words.js", "theme.js"):
+            found.update(re.findall(r"korapy\.[A-Za-z_]+", next_bytes(name).decode("utf-8")))
+        self.assertEqual(found, {"korapy.token", "korapy.theme"})
 
     def test_volatile_keys_match_the_server(self):
         text = web_bytes("fmt.js").decode("utf-8")
@@ -342,205 +425,47 @@ class SourceDiscipline(unittest.TestCase):
         names = set(re.findall(r'"([^"]+)"', found.group(1)))
         self.assertEqual(names, set(serve.VOLATILE_KEYS))
 
+    def test_poll_cadence_is_pinned(self):
+        api = web_bytes("api.js").decode("utf-8")
+        self.assertIn("export const POLL_MS = 5000;", api)
+        self.assertIn("export const PEEK_POLL_MS = 3000;", api)
+
     def test_bundle_stays_small(self):
-        # Ticket 642 grew the page (strip, attention, gauges, filter,
-        # keyboard, toasts, cache) and the caps with it: 75 KB a file,
-        # 150 KB total. Ticket 659 split the gauge figures (short
-        # figure plus small detail line, and durations for
-        # running-for) and the total with it: 160 KB, still no
-        # framework, no build step, no images. Ticket 651 adds the
-        # data panels (derived states, plan band, honest quota,
-        # sort menu, placeholders) and the caps with it:
-        # 82 KB a file, 170 KB total. Ticket 669 adds the doctor row
-        # and the peek pane and the caps with it:
-        # 84 KB a file, 172 KB total. Ticket 793 adds the project
-        # shares to the capacity card and the caps with it:
-        # 85 KB a file, 174 KB total.
+        # Ticket 856 deleted the old shell: the document, its assets
+        # and the shared modules are all that ships. Caps pin the
+        # trimmed total so growth needs a decision, not an accident.
         total = 0
-        for name in WEB_FILES:
+        for name in SHARED_FILES:
             size = len(web_bytes(name))
-            self.assertLessEqual(size, 85 * 1024, name)
+            self.assertLessEqual(size, 32 * 1024, name)
             total += size
-        self.assertLessEqual(total, 174 * 1024)
-
-    def test_poll_backoff_table_is_pinned(self):
-        text = web_bytes("api.js").decode("utf-8")
-        self.assertIn("export const POLL_MS = 5000;", text)
-        self.assertIn("export const BACKOFF_MS = [5000, 15000, 30000, 60000];", text)
-        self.assertIn("export function nextDelay(failures) {", text)
-        self.assertIn("Math.min(failures - 1, BACKOFF_MS.length - 1)", text)
-
-    def test_every_poll_await_sits_inside_a_try(self):
-        text = web_bytes("app.js").decode("utf-8")
-        for name in ("loadSnapshot", "loadConfig", "loadVersion", "loadPeek"):
-            sites = list(re.finditer(r"await\s+" + name + r"\s*\(", text))
-            self.assertTrue(sites, name)
-            for site in sites:
-                start = site.start()
-                self.assertGreater(
-                    text.rfind("try {", 0, start), text.rfind("catch", 0, start), name
-                )
-
-    def test_schedule_uses_the_shared_next_delay(self):
-        app = web_bytes("app.js").decode("utf-8")
-        self.assertIn("nextDelay(failures)", app)
-        # Word boundaries: the peek cadence PEEK_POLL_MS is an api.js
-        # import, not a number restated in app.js.
-        self.assertIsNone(re.search(r"\bPOLL_MS\b", app))
-        self.assertIsNone(re.search(r"\bBACKOFF_MS\b", app))
-
-    def test_schedule_runs_only_from_a_finally(self):
-        # The poll loop is structurally unable to die: the single
-        # reschedule sits in tick's finally, so any throw above it
-        # still rearms the loop.
-        app = web_bytes("app.js").decode("utf-8")
-        sites = list(re.finditer(r"schedule\(config, token\);", app))
-        self.assertEqual(len(sites), 1)
-        start = sites[0].start()
-        self.assertGreater(app.rfind("finally {", 0, start), app.rfind("catch", 0, start))
-
-    def test_draw_failure_is_visible_and_counts_a_failure(self):
-        # A render throw (a new server shape) must read as a failure
-        # with a visible notice, never as a live page over stale data.
-        app = web_bytes("app.js").decode("utf-8")
-        at = app.find("Could not draw this update")
-        self.assertGreater(at, -1)
-        window = app[max(0, at - 400) : at]
-        self.assertIn("failures += 1", window)
-        self.assertIn("renderConnection({ live: false, seenMs })", window)
-
-    def test_stopped_state_drops_the_compare_cache(self):
-        # Entering the stopped gate must clear the fingerprint, or the
-        # compare-and-skip path redraws nothing when the version
-        # matches again and an empty page claims to be live.
-        app = web_bytes("app.js").decode("utf-8")
-        self.assertEqual(app.count("renderStopped("), 1)
-        at = app.find("renderStopped(")
-        start = app.rfind("function enterStopped", 0, at)
-        self.assertGreater(start, -1)
-        block = app[start:at]
-        self.assertIn("lastFingerprint = null", block)
-        self.assertIn("lastDoc = null", block)
-
-    def test_gauge_cards_tolerate_missing_readings(self):
-        # A missing host reading on a new server shape must read as
-        # unknown, not throw inside the poll loop.
-        text = web_bytes("views.js").decode("utf-8")
-        for name in ("function cpuCard(", "function memoryCard("):
-            start = text.find(name)
-            self.assertGreater(start, -1, name)
-            body = text[start : text.find("\n}\n", start)]
-            self.assertIn("not reported", body)
-
-    def test_pressure_degrades_to_verbatim(self):
-        # A non-numeric pressure reading must read as its raw value,
-        # the timestamp formatters' rule, not NaN.
-        text = web_bytes("views.js").decode("utf-8")
-        start = text.find("function pressureValue(")
-        self.assertGreater(start, -1)
-        body = text[start : text.find("\n}\n", start)]
-        self.assertIn("Number.isFinite", body)
-        self.assertIn("String(value)", body)
-        view = web_bytes("views.js").decode("utf-8")
-        at = view.find("function pressureText(")
-        self.assertGreater(at, -1)
-        section = view[at : view.find("\n}\n", at)]
-        self.assertIn("pressureValue(info.load_per_cpu, 2)", section)
-        self.assertIn("pressureValue(info.mem_available_pct, 1)", section)
+        for name in NEXT_FILES:
+            size = len(next_bytes(name))
+            self.assertLessEqual(size, 120 * 1024, name)
+            total += size
+        self.assertLessEqual(total, 260 * 1024)
 
     def test_fetch_maps_network_failure_to_the_failure_branch(self):
         text = web_bytes("api.js").decode("utf-8")
         self.assertIn("return { status: 0, data: null };", text)
 
-    def test_token_writes_are_guarded(self):
-        text = web_bytes("api.js").decode("utf-8")
-        for call in (
-            "localStorage.getItem",
-            "localStorage.setItem",
-            "localStorage.removeItem",
-        ):
-            at = text.find(call)
-            self.assertGreater(at, -1, call)
-            self.assertGreater(text.rfind("try {", 0, at), text.rfind("catch", 0, at), call)
-
-    def test_unstorable_token_is_said_on_screen(self):
-        app = web_bytes("app.js").decode("utf-8")
-        self.assertIn("cannot keep this token", app)
-
-    def test_forget_failure_keeps_the_token_instead_of_reloading(self):
-        app = web_bytes("app.js").decode("utf-8")
-        self.assertIsNotNone(re.search(r"if\s*\(\s*forgetToken\(\)", app))
-        self.assertIn("cannot forget this token", app)
-
-    def test_el_warns_about_unchecked_hrefs(self):
-        text = web_bytes("views.js").decode("utf-8")
-        self.assertIn("W6", text)
-        self.assertIn("scheme", text)
-
-    def test_overview_entry_points_exist(self):
+    def test_token_key_has_a_single_resolver(self):
         api = web_bytes("api.js").decode("utf-8")
-        for name in (
-            "export function loadSnapshot(",
-            "export function snapshotProjects(",
-            "export function isErrorSection(",
-            "export function isSupportedDocument(",
-            "export function isSupportedApi(",
-            "export const VERSION_CHECK_MS = 60000;",
-        ):
-            self.assertIn(name, api)
-        views = web_bytes("views.js").decode("utf-8")
-        for name in (
-            "export function renderOverview(",
-            "export function renderChips(",
-            "export function renderStopped(",
-        ):
-            self.assertIn(name, views)
-        fmt = web_bytes("fmt.js").decode("utf-8")
-        self.assertIn("export function canonicalJson(", fmt)
-        self.assertIn("export function formatClock(", fmt)
+        self.assertIn('export const TOKEN_KEY = "korapy.token";', api)
+        for name in NEXT_FILES:
+            if not name.endswith(".js"):
+                continue
+            text = next_bytes(name).decode("utf-8")
+            self.assertNotIn('"korapy.token"', text, name)
 
-    def test_compare_and_skip_has_one_stable_path(self):
-        app = web_bytes("app.js").decode("utf-8")
-        self.assertIn("canonicalJson(stripVolatile(reply.data))", app)
-        # Three render sites: the poll compare path, the hashchange
-        # filter re-render over the last good payload, and the boot
-        # saved-copy render before the first poll, never a fourth.
-        self.assertEqual(app.count("renderOverview("), 3)
-
-    def test_shell_schema_expectation_matches_the_server(self):
-        from korapy import snapshot
-
-        app = web_bytes("app.js").decode("utf-8")
-        found = re.search(r"const EXPECTED_SCHEMA_VERSION = (\d+);", app)
-        self.assertIsNotNone(found)
-        assert found is not None
-        self.assertEqual(int(found.group(1)), snapshot.SCHEMA_VERSION)
-
-    def test_version_gate_says_out_of_date(self):
+    def test_token_helpers_live_in_the_shared_module(self):
         api = web_bytes("api.js").decode("utf-8")
-        self.assertIn("export const VERSION_CHECK_MS = 60000;", api)
-        app = web_bytes("app.js").decode("utf-8")
-        self.assertIn("VERSION_CHECK_MS", app)
-        self.assertIn("out of date for this server", app)
-        self.assertIn("Unsupported document schema", app)
-
-    def test_error_sections_render_as_error_cards(self):
-        views = web_bytes("views.js").decode("utf-8")
-        self.assertIn("isErrorSection", views)
-        self.assertIn('"card error"', views)
-
-    def test_chips_are_encoded_hash_links(self):
-        views = web_bytes("views.js").decode("utf-8")
-        self.assertIn('"All"', views)
-        self.assertIn('"#/?project=" + encodeURIComponent(name)', views)
-        html = web_bytes("index.html").decode("utf-8")
-        for anchor in ('id="chips"', 'id="notice"', 'id="cards"', 'id="agents"'):
-            self.assertIn(anchor, html)
-
-    def test_quota_bars_are_svg_attributes(self):
-        views = web_bytes("views.js").decode("utf-8")
-        self.assertIn("createElementNS", views)
-        self.assertIn('setAttribute("width"', views)
+        self.assertIn("export function loadVersion(token)", api)
+        self.assertIn('"/v1/version"', api)
+        self.assertIn("export function saveToken(value)", api)
+        self.assertIn("setItem(TOKEN_KEY", api)
+        self.assertIn("export function forgetToken()", api)
+        self.assertIn("removeItem(TOKEN_KEY", api)
 
 
 if __name__ == "__main__":

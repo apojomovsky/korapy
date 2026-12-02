@@ -778,6 +778,29 @@ class GatherWiring(unittest.TestCase):
         found = needsyou.gather()
         self.assertEqual(found["decisions"], [])
 
+    def test_gather_closes_the_store_it_opens_itself(self):
+        import sqlite3
+        from unittest import mock
+
+        from korapy import board, needsyou
+
+        self.write_host()
+        self.seed_store()
+        seen = []
+        real_open = board.open_store
+
+        def capture(*args, **kwargs):
+            store = real_open(*args, **kwargs)
+            seen.append(store)
+            return store
+
+        with mock.patch.object(board, "open_store", side_effect=capture):
+            found = needsyou.gather(project_by_repo={})
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(len(found["decisions"]), 2)
+        with self.assertRaises(sqlite3.ProgrammingError):
+            seen[0].poll_snapshot()
+
     def test_a_claim_error_fails_the_collection(self):
         from korapy import board, needsyou
 
