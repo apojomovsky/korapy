@@ -4,11 +4,13 @@
 # Pinned by digest, recorded after a real pull on 2026-12-02:
 # rust 1.97-slim. Re-pin deliberately, never floating.
 FROM rust@sha256:8e8cf8f7fd54a2d23d5a743b3a03f56e26b6c774276c33fa0595111704ebb15c AS build
-WORKDIR /build
 
-# The build context is tui/; the fixture and the web words table
-# arrive as named build contexts (see the `tui` Makefile target),
-# so the contract tests read the same files as on the host.
+# The build context is tui/; the crate lives at /repo/tui so the
+# repo-relative test paths (fixture, web words table) resolve as on
+# the host. Those two files arrive as named build contexts (see the
+# `tui` Makefile target), so the contract tests read the same files
+# as on the host.
+WORKDIR /repo/tui
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 COPY tests ./tests
@@ -17,6 +19,7 @@ COPY --from=words words.js /repo/src/korapy/web/next/words.js
 
 ENV CARGO_BUILD_JOBS=2
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/build/target \
-    cargo test --locked --offline=false && \
-    cargo build --locked --release
+    --mount=type=cache,target=/repo/tui/target \
+    cargo fetch --locked && \
+    cargo test --locked --offline && \
+    cargo build --locked --offline --release
