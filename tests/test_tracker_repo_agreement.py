@@ -344,6 +344,13 @@ def _scan_offenders(root):
 
     Every file under `root` (including subpackages), so a fallback
     hiding in `github/` or `web/` cannot pass the gate by nesting.
+
+    Will-not-cover: a statement-level `if` re-reading the key with a
+    fallback in the other branch (as in `if resolved.get("tracker.repo")`
+    selecting one assignment in the body and another in the `else`) is
+    not flagged. Tracking branch-to-assignment flow is a new design, so
+    only expression-level fallbacks (`or`, `.get` defaults, ternaries)
+    are covered.
     """
     root = pathlib.Path(root)
     offenders = []
