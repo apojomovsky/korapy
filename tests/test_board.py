@@ -283,6 +283,36 @@ class UpsertTest(TempStoreTest):
         )
         self.assertEqual(merged, {"milestone": "M2"})
 
+    def test_orphan_due_and_flag_cannot_land_without_a_title(self):
+        # A reading that omits the milestone key entirely must not
+        # store a due date or a closed flag: those keys describe the
+        # titled milestone, never the ticket on their own.
+        for reading in (
+            {"milestone_due": "2026-12-31T00:00:00Z"},
+            {"milestone_closed": True},
+            {"milestone_due": "2026-12-31T00:00:00Z", "milestone_closed": True},
+        ):
+            with self.subTest(reading=reading):
+                self.assertEqual(board.merge_extra({}, reading), {})
+
+    def test_merge_heals_a_stored_orphan_due_and_flag(self):
+        # Stored residue from before the invariant held (due and flag
+        # with a missing or blank title) does not survive any merge,
+        # even one that names no milestone key at all.
+        for stored in (
+            {"milestone_due": "2026-11-30T00:00:00Z", "milestone_closed": True},
+            {
+                "milestone": "  ",
+                "milestone_due": "2026-11-30T00:00:00Z",
+                "milestone_closed": True,
+            },
+        ):
+            with self.subTest(stored=stored):
+                self.assertEqual(
+                    board.merge_extra(stored, {"pool": "dispatch"}),
+                    {"pool": "dispatch"},
+                )
+
     def test_items_filters(self):
         store = self.open()
         store.upsert_item(
