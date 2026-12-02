@@ -12,12 +12,11 @@
 
 import { PROJECT_MODES, STAGES, STUCK_AFTER_S } from "./words.js";
 import {
-  agentStatus,
   buildAgentPane,
   findAgent,
   formatSpan,
-  quietBound,
   renderUnknownPane,
+  rowStatus,
   stopPeek,
   ticketRefOf,
   updateAgentPane,
@@ -584,10 +583,10 @@ function agentFor(doc, repo, number) {
   );
 }
 
-// The status word for a snapshot agent row comes from the shared
-// classifier in the agent pane module, so cards, Home and detail
-// never disagree. A needs-you item (lost, failed) outranks the row:
-// the caller checks it first.
+// The status word for a snapshot agent row comes from the server,
+// read through the shared reader in the agent pane module, so cards,
+// Home and detail never disagree. A needs-you item (lost, failed)
+// outranks the row: the caller checks it first.
 
 function ticketProjects(doc) {
   const names = new Set();
@@ -643,10 +642,10 @@ function blockerStage(rowsByKey, repo, ref) {
   return row ? row.stage : null;
 }
 
-// A stale row reads lost straight from the shared classifier (the
-// section-2 table), so a working ticket whose agent is gone renders
-// the error tone even before its needs-you item arrives.
-function cardTone(row, agent, needs, quietAfterS) {
+// A stale row reads lost straight from the server word, so a working
+// ticket whose agent is gone renders the error tone even before its
+// needs-you item arrives.
+function cardTone(row, agent, needs) {
   if (row.stage === "merged") {
     return "ok";
   }
@@ -656,11 +655,7 @@ function cardTone(row, agent, needs, quietAfterS) {
   if (needs.length > 0) {
     return "you";
   }
-  if (
-    agent &&
-    (agentStatus(agent, quietAfterS) === "lost" ||
-      agentStatus(agent, quietAfterS) === "failed")
-  ) {
+  if (agent && (rowStatus(agent) === "lost" || rowStatus(agent) === "failed")) {
     return "err";
   }
   return null;
@@ -670,7 +665,7 @@ function ticketHash(repo, number) {
   return "#/t/" + repo + "/" + String(number);
 }
 
-function cardMeta(doc, rowsByKey, held, row, nowS, quietAfterS) {
+function cardMeta(doc, rowsByKey, held, row, nowS) {
   const meta = textEl("span", "");
   meta.className = "tcard__meta";
   const agent = agentFor(doc, row.repo, row.number);
@@ -686,7 +681,7 @@ function cardMeta(doc, rowsByKey, held, row, nowS, quietAfterS) {
     status = "failed";
     words = "failed" + (stageAge(nowS, failed.since) ? " " + stageAge(nowS, failed.since) : "");
   } else if (agent && row.stage === "working") {
-    status = agentStatus(agent, quietAfterS);
+    status = rowStatus(agent);
     const age = stageAge(nowS, agent.started_at) || stageAge(nowS, agent.last_seen);
     words = status + (age ? " " + age : "");
   }
@@ -746,15 +741,12 @@ function cardMeta(doc, rowsByKey, held, row, nowS, quietAfterS) {
 }
 
 function ticketCards(doc, rowsByKey, held, holder, rows, nowS, selected) {
-  // One header read per render: every card on the lane shares the
-  // bound the snapshot stamps, like the Home view does.
-  const quietAfterS = quietBound(doc);
   for (const row of rows) {
     const card = document.createElement("a");
     card.className = "tcard";
     card.setAttribute("href", ticketHash(row.repo, row.number));
     const agent = agentFor(doc, row.repo, row.number);
-    const tone = cardTone(row, agent, needsFor(doc, row.repo + "#" + row.number), quietAfterS);
+    const tone = cardTone(row, agent, needsFor(doc, row.repo + "#" + row.number));
     if (tone) {
       card.setAttribute("data-tone", tone);
     }
@@ -767,7 +759,7 @@ function ticketCards(doc, rowsByKey, held, holder, rows, nowS, selected) {
     title.className = "tcard__title";
     card.appendChild(ref);
     card.appendChild(title);
-    card.appendChild(cardMeta(doc, rowsByKey, held, row, nowS, quietAfterS));
+    card.appendChild(cardMeta(doc, rowsByKey, held, row, nowS));
     holder.appendChild(card);
   }
 }
@@ -2914,8 +2906,9 @@ function closeKeysHelp() {
 }
 
 // One status dot for a palette ticket: a needs-you item outranks the
-// row, like the ticket cards do. Agents read the shared classifier;
-// views carry no status, so no dot is drawn for them.
+// row, like the ticket cards do. Agent dots read the server word
+// through the shared reader; views carry no status, so no dot is
+// drawn for them.
 function paletteStatus(row) {
   const needs = needsFor(state.doc, row.repo + "#" + row.number);
   if (needs.length > 0) {
@@ -3015,7 +3008,6 @@ function paletteCandidates(query, scope) {
     }
   }
   if (wantAgents && (lowered !== "" || scope === "agents")) {
-    const bound = quietBound(state.doc);
     const agentMatched = agentsOf(state.doc).filter(
       (row) =>
         typeof row.id === "string" &&
@@ -3029,7 +3021,7 @@ function paletteCandidates(query, scope) {
           row.id,
           ticketRefOf(row.repo, row.number) || "",
           "#/a/" + encodeURIComponent(row.id),
-          { word: agentStatus(row, bound), status: agentStatus(row, bound) },
+          { word: rowStatus(row), status: rowStatus(row) },
           typeof row.doing === "string" ? row.doing : "",
         ),
       );

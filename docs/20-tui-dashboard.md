@@ -29,8 +29,8 @@ generic stand-ins (`host-1`, `repo-a`, `provider-a`) come from the
 committed fixture.
 
 Built-for pair, one statement: `serve.API_VERSION` is 1 and
-`snapshot.SCHEMA_VERSION` is 10 in the tree (the fixture carries
-`schema_version` 10). Ticket T0, the first implementation ticket,
+`snapshot.SCHEMA_VERSION` is 11 in the tree (the fixture carries
+`schema_version` 11). Ticket T0, the first implementation ticket,
 adds one status word per agent row on the server and bumps the
 schema to 11; the TUI is built for API 1, schema 11, and every
 reference below to the per-agent status word assumes T0 has landed.
@@ -273,7 +273,7 @@ The never-derive rule, enforced there:
   as null or absent and render as the no-reading wording in
   section 1.1, and no field is renamed on the way to the screen.
 - The fixture is the contract test: `docs/assets/dashboard-fixture.json`
-  (schema version 10 in the tree) must deserialize into the model
+  (schema version 11 in the tree) must deserialize into the model
   with no error and no field silently dropped that a pane shows
   (section 7).
 
