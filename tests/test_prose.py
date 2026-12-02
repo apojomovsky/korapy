@@ -325,6 +325,7 @@ class IsTestPathTest(unittest.TestCase):
         self.assertTrue(prose.is_test_path("test/a.c"))
         self.assertTrue(prose.is_test_path("examples/a.c"))
         self.assertTrue(prose.is_test_path("lib/examples/a.c"))
+        self.assertTrue(prose.is_test_path("lib/example/a.c"))
 
     def test_recognises_test_prefixed_basenames(self):
         self.assertTrue(prose.is_test_path("scripts/test_scenario_8_stamp_judge.py"))

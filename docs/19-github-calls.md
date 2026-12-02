@@ -129,9 +129,14 @@ dispatched command past any flags (`gh pr --repo o/r merge` reads as
 `pr merge`, refused; `gh pr --repo o/r view` reads as `pr view`,
 allowed), exit 4 naming the role, the command and the allow-list
 module. Bare alias names read as unknown groups and are refused, and
-direct `api` writes stay closed; korapy's own verbs
-stay exempt by parentage (a forged paced marker never exempts) and
-operator shells without a session keep today's behaviour.
+direct `api` writes stay closed; korapy's own paced calls and
+its token fetch never enter the shim (both exec the real `gh`
+past every wrapper, so no exported variable can exempt a call),
+while any other unpaced `gh` call still goes through PATH and
+meets the allow list below (only allowlisted shapes such as
+`auth status` survive it), and a shell without a session reads
+as the worker role, so unsetting variables never escapes the
+list (operators keep the shim off their PATH).
 
 ## 2. Verbs for what the scripts do
 
