@@ -1530,6 +1530,21 @@ class WorktreePlanCase(unittest.TestCase):
         self.assertFalse(found.safe)
         self.assertIn("another repo", found.proof)
 
+    def test_live_worktrees_of_both_repos_sharing_a_name_are_kept(self):
+        candidates, _notes = wt_plan(
+            {"acme-builds": wt_rule()},
+            {self.ROOT: [entry(f"{self.ROOT}/build-1102-slug", mtime=NOW - 9 * HOUR)]},
+            entries=[finished_entry("acme", 1102)],
+            live=set(),
+            worktrees=[
+                ("/wt/acme/.worktrees/1102-slug", "acme"),
+                ("/wt/other/.worktrees/1102-slug", "other"),
+            ],
+        )
+        (found,) = candidates
+        self.assertFalse(found.safe)
+        self.assertIn("another repo", found.proof)
+
     def test_entry_without_a_ticket_number_is_kept(self):
         candidates, _notes = wt_plan(
             {"acme-builds": wt_rule()},

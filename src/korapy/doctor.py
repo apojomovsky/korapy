@@ -30,6 +30,7 @@ from korapy import (
     admission,
     boarddoctor,
     deps,
+    disk,
     diskcli,
     drivestate,
     freeze,
@@ -2308,18 +2309,14 @@ def _uncovered_under(base, tokens, grounds, ticket_grounds, rules):
     uncovered: list[str] = []
     shadowed: list[str] = []
 
-    def covered(real):
-        return any(real == ground or real.startswith(ground + os.sep) for ground in grounds)
-
-    def ticket_covered(real):
-        return any(real == ground or real.startswith(ground + os.sep) for ground in ticket_grounds)
-
     def consider(entry_name, full):
         if not _token_hit(entry_name, tokens):
             return
         real = os.path.realpath(full)
-        if covered(real):
-            if ticket_covered(real) and not hygiene.matches_ticket_template(rules, entry_name):
+        if disk._inside(real, grounds):
+            if disk._inside(real, ticket_grounds) and not hygiene.matches_ticket_template(
+                rules, entry_name
+            ):
                 shadowed.append(full)
             return
         if ticket_grounds and not hygiene.matches_ticket_template(rules, entry_name):

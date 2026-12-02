@@ -893,7 +893,7 @@ def _plan_worktree(rule, idle, *, now, entries, live, ticket_worktrees, mains, n
                 noted_live = True
             continue
         owners = expected.get(name, [])
-        if owners and not any(repo == rule.repo for _, repo in owners):
+        if owners and any(repo != rule.repo for _, repo in owners):
             rows.append(
                 Candidate(
                     HYGIENE_DIR,
