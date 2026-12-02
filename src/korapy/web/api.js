@@ -2,6 +2,27 @@
 
 export const TOKEN_KEY = "korapy.token";
 
+// The browser's copy of the API token. False when this browser
+// refuses the write (private mode): the caller keeps the token for
+// the current page and says so on screen.
+export function saveToken(value) {
+  try {
+    window.localStorage.setItem(TOKEN_KEY, value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function forgetToken() {
+  try {
+    window.localStorage.removeItem(TOKEN_KEY);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 // The snapshot poll cadence, in milliseconds. Named here (not in the
 // shell) so the suite can pin the number without a JS runner.
 export const POLL_MS = 5000;
@@ -54,6 +75,12 @@ export function loadPeek(token, repo, number, role) {
     path += "&role=" + encodeURIComponent(String(role));
   }
   return fetchJson(path, token);
+}
+
+// Proof a token works. It answers the version route: a wrong token
+// reads 401 there without leaking anything.
+export function loadVersion(token) {
+  return fetchJson("/v1/version", token);
 }
 
 // Whether a snapshot section is the server's bare failure body,

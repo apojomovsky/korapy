@@ -458,6 +458,15 @@ class SourceDiscipline(unittest.TestCase):
             text = next_bytes(name).decode("utf-8")
             self.assertNotIn('"korapy.token"', text, name)
 
+    def test_token_helpers_live_in_the_shared_module(self):
+        api = web_bytes("api.js").decode("utf-8")
+        self.assertIn("export function loadVersion(token)", api)
+        self.assertIn('"/v1/version"', api)
+        self.assertIn("export function saveToken(value)", api)
+        self.assertIn("setItem(TOKEN_KEY", api)
+        self.assertIn("export function forgetToken()", api)
+        self.assertIn("removeItem(TOKEN_KEY", api)
+
 
 if __name__ == "__main__":
     unittest.main()

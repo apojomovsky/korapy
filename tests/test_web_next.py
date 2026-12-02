@@ -271,6 +271,24 @@ class NextSourceDiscipline(unittest.TestCase):
             text = next_bytes(name).decode("utf-8")
             self.assertNotIn('"korapy.token"', text, name)
 
+    def test_token_prompt_verifies_before_saving(self):
+        html = next_bytes("index.html").decode("utf-8")
+        for token_id in ("token-btn", "token", "token-input", "token-save", "token-forget"):
+            self.assertIn('id="' + token_id + '"', html)
+        app = next_bytes("app.js").decode("utf-8")
+        imports = re.findall(r'import\s*\{([^}]*)\}\s*from\s*"\.\./api\.js"', app)
+        self.assertTrue(imports, "app.js imports from ../api.js")
+        for name in ("saveToken", "forgetToken", "loadVersion"):
+            self.assertIn(name, " ".join(imports))
+        self.assertIn('getElementById("token-btn")', app)
+        self.assertIn("Wrong token: this server answered 401.", app)
+        self.assertLess(
+            app.index("loadVersion("),
+            app.index("saveToken("),
+            "the save path verifies before persisting",
+        )
+        self.assertIn("showToken(", app)
+
     def test_poll_cadence_has_a_single_resolver(self):
         app = next_bytes("app.js").decode("utf-8")
         imports = re.findall(r'import\s*\{([^}]*)\}\s*from\s*"\.\./api\.js"', app)
