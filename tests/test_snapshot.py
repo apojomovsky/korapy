@@ -205,7 +205,7 @@ class FullDocument(unittest.TestCase):
         self.assertEqual(
             doc,
             {
-                "schema_version": 9,
+                "schema_version": 10,
                 "fleet_header": {
                     "host": HOST,
                     "now": T0,
@@ -228,6 +228,8 @@ class FullDocument(unittest.TestCase):
                         "derived": "stalled",
                         "idle_s": 700,
                         "doing": "working",
+                        "command": None,
+                        "command_age_s": None,
                         "started_at": T0 - 100,
                         "last_seen": T0 - 700,
                         "note": "working",
@@ -246,6 +248,8 @@ class FullDocument(unittest.TestCase):
                         "derived": "working",
                         "idle_s": 10,
                         "doing": "working",
+                        "command": None,
+                        "command_age_s": None,
                         "started_at": T0 - 100,
                         "last_seen": T0 - 10,
                         "note": "working",
@@ -264,6 +268,8 @@ class FullDocument(unittest.TestCase):
                         "derived": "finished",
                         "idle_s": 10,
                         "doing": "working",
+                        "command": None,
+                        "command_age_s": None,
                         "started_at": T0 - 100,
                         "last_seen": T0 - 10,
                         "note": "working",
@@ -463,6 +469,8 @@ class FullDocument(unittest.TestCase):
                     "derived": "working",
                     "idle_s": 10,
                     "doing": "working",
+                    "command": None,
+                    "command_age_s": None,
                     "started_at": T0 - 100,
                     "last_seen": T0 - 10,
                     "note": "working",
@@ -496,7 +504,7 @@ class FullDocument(unittest.TestCase):
             resources_view=made,
             drive_view={"last_exit": 0},
         )
-        self.assertEqual(doc["schema_version"], 9)
+        self.assertEqual(doc["schema_version"], 10)
         self.assertEqual(
             doc["resources"]["pressure"],
             {
@@ -555,6 +563,8 @@ class FullDocument(unittest.TestCase):
                 "derived": "idle",
                 "idle_s": "unknown",
                 "doing": "unknown",
+                "command": None,
+                "command_age_s": None,
                 "started_at": None,
                 "last_seen": None,
                 "note": None,
@@ -1479,7 +1489,7 @@ class CliExits(unittest.TestCase):
                 "limits",
             ],
         )
-        self.assertEqual(doc["schema_version"], 9)
+        self.assertEqual(doc["schema_version"], 10)
         self.assertEqual(len(doc["agents"]), 1)
         self.assertEqual(doc["drive"], {"last_exit": 0})
         self.assertEqual(doc["resources"]["schema_version"], 1)
@@ -1563,6 +1573,118 @@ class CliExits(unittest.TestCase):
         ):
             self.assertEqual(cli.main(["snapshot", "--json"]), 0)
         self.assertEqual(json.loads(out.getvalue())["drive"], {"last_exit": 0})
+
+
+class BusyCommandRows(unittest.TestCase):
+    """Ticket 1089: a live, busy unit reads its command, never stalled."""
+
+    UNIT = "korapy-agent-lib-5"
+
+    def rows(self):
+        return view(
+            (entry(self.UNIT, age=900, note=""), "live"),
+            (entry("idle-1", age=900, note=""), "stale"),
+        )
+
+    def trees(self, alive=True, procs=()):
+        return {self.UNIT: {"alive": alive, "procs": list(procs)}}
+
+    def by_id(self, doc):
+        return {row["id"]: row for row in doc["agents"]}
+
+    def test_busy_row_names_the_command_and_its_age(self):
+        procs = [{"pid": 101, "age_s": 840.0, "cpu_s": 300.0, "argv": ["make", "check"]}]
+        rows = self.by_id(doc_of(registry_view=self.rows(), unit_trees=self.trees(procs=procs)))
+        busy, idle = rows[self.UNIT], rows["idle-1"]
+        self.assertEqual(busy["state"], "live")
+        self.assertEqual(busy["derived"], "working")
+        self.assertEqual(busy["doing"], "make check, 14 min")
+        self.assertEqual(busy["command"], "make check")
+        self.assertEqual(busy["command_age_s"], 840.0)
+        self.assertEqual(idle["derived"], "stalled")
+        self.assertIsNone(idle["command"])
+        self.assertIsNone(idle["command_age_s"])
+
+    def test_dead_unit_reads_no_command(self):
+        rows = self.by_id(doc_of(registry_view=self.rows(), unit_trees=self.trees(alive=False)))
+        self.assertIsNone(rows[self.UNIT]["command"])
+        self.assertIsNone(rows[self.UNIT]["command_age_s"])
+
+    def test_without_trees_rows_read_as_before(self):
+        rows = self.by_id(doc_of(registry_view=self.rows()))
+        self.assertIsNone(rows[self.UNIT]["command"])
+        self.assertEqual(rows[self.UNIT]["doing"], "unknown")
+
+    def test_other_host_trees_are_ignored(self):
+        procs = [{"pid": 101, "age_s": 840.0, "cpu_s": 300.0, "argv": ["make", "check"]}]
+        rows = view((entry(self.UNIT, age=900, note=""), "live"))
+        rows[0][0]["host"] = "host-2"
+        doc = doc_of(registry_view=rows, unit_trees=self.trees(procs=procs))
+        (row,) = doc["agents"]
+        self.assertIsNone(row["command"])
+
+
+class DefaultUnitTrees(unittest.TestCase):
+    """Ticket 1089: the collector resolves unit ids and reads one table."""
+
+    UNIT = "korapy-agent-lib-5"
+
+    def test_unit_ids_under_known_prefixes_are_read(self):
+        from korapy import snapshot as snap
+
+        entries = [{"id": self.UNIT, "host": HOST}]
+        with mock.patch("korapy.units.tree_table", return_value="TABLE") as table:
+            self.assertEqual(snap.default_unit_trees(entries, ["korapy-agent-"], HOST), "TABLE")
+        table.assert_called_once_with([self.UNIT])
+
+    def test_foreign_and_other_host_ids_are_never_read(self):
+        from korapy import snapshot as snap
+
+        entries = [
+            {"id": "codex-abc", "host": HOST},
+            {"id": self.UNIT, "host": "host-2"},
+        ]
+        with mock.patch("korapy.units.tree_table", return_value={}) as table:
+            self.assertEqual(snap.default_unit_trees(entries, ["korapy-agent-"], HOST), {})
+        table.assert_called_once_with([])
+
+    def test_an_unreadable_table_reads_as_no_table(self):
+        from korapy import snapshot as snap
+
+        entries = [{"id": self.UNIT, "host": HOST}]
+        with mock.patch("korapy.units.tree_table", side_effect=OSError("no bus")):
+            self.assertIsNone(snap.default_unit_trees(entries, ["korapy-agent-"], HOST))
+
+    def test_collect_kwargs_forwards_the_table_to_visible(self):
+        seen = {}
+        view_rows = view((entry("a1", age=900, note=""), "stale"))
+
+        def fake_visible(now, cfg=None, **kw):
+            seen.update(kw)
+            return view_rows
+
+        with (
+            mock.patch("korapy.snapshot._settings_root", return_value=None),
+            mock.patch("korapy.settings.load", return_value=resolved_settings()),
+            mock.patch("korapy.projects.load_all", return_value=[]),
+            mock.patch("korapy.registry.load_all", return_value=[]),
+            mock.patch("korapy.units.tree_table", return_value="TABLE"),
+            mock.patch("korapy.units.list_units", return_value=[]),
+            mock.patch("korapy.registry.visible", side_effect=fake_visible),
+            mock.patch("korapy.accounts.providers", return_value=[]),
+            mock.patch("korapy.quota_ledger.load", return_value={}),
+            mock.patch("korapy.quotacli.snapshot", return_value=quota_view()),
+            mock.patch("korapy.drivestate.drive_status", return_value={}),
+            mock.patch("korapy.coordevents.unresolved", return_value=[]),
+            mock.patch("korapy.doctorrecord.load_last_checks", return_value=None),
+            mock.patch("korapy.resources.read_pressure", return_value=(doc_pressure(), [])),
+            mock.patch("korapy.snapshot.default_measured", return_value=None),
+            mock.patch("korapy.snapshot.default_board_titles", return_value={}),
+            mock.patch("korapy.snapshot.default_repo_maps", return_value={}),
+        ):
+            kwargs = snapshot.collect_kwargs()
+        self.assertEqual(kwargs["unit_trees"], "TABLE")
+        self.assertEqual(seen.get("trees"), "TABLE")
 
 
 if __name__ == "__main__":

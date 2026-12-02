@@ -165,6 +165,12 @@ class NextAgentSourceDiscipline(unittest.TestCase):
         self.assertTrue(imports, "agent.js imports from ./words.js")
         self.assertIn("AGENT_STATUSES", " ".join(imports))
 
+    def test_live_row_with_a_command_reads_running_past_the_quiet_bound(self):
+        agent = next_text("agent.js")
+        body = js_body(agent, "export function agentStatus(")
+        self.assertIn("row.command", body)
+        self.assertIn('"running"', body)
+
     def test_pane_status_reads_the_shared_quiet_bound(self):
         agent = next_text("agent.js")
         # The classifier and the bound live once, in this module; the

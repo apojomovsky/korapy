@@ -464,6 +464,113 @@ class CliTest(unittest.TestCase):
     def test_an_empty_registry_lists_nothing(self):
         self.assertEqual(self.run_cli("list")[:2], (0, "no registered agents\n"))
 
+
+class BusyCommandTest(unittest.TestCase):
+    """Ticket 1089: the busy-command predicate over a unit's process tree."""
+
+    def proc(self, age_s, cpu_s=0.0, argv=("make", "check"), pid=101):
+        return {"pid": pid, "age_s": age_s, "cpu_s": cpu_s, "argv": list(argv)}
+
+    def test_child_younger_than_the_heartbeat_is_busy(self):
+        got = reg.busy_command([self.proc(840)], 900)
+        self.assertEqual(got, {"name": "make check", "age_s": 840, "pid": 101})
+
+    def test_child_just_after_the_heartbeat_counts_within_grace(self):
+        got = reg.busy_command([self.proc(900 + reg.SPAWN_GRACE_S)], 900)
+        self.assertIsNotNone(got)
+
+    def test_child_older_than_grace_is_idle(self):
+        self.assertIsNone(reg.busy_command([self.proc(900 + reg.SPAWN_GRACE_S + 1)], 900))
+
+    def test_hot_cpu_counts_even_when_old(self):
+        got = reg.busy_command([self.proc(2000, cpu_s=reg.BUSY_CPU_S)], 900)
+        self.assertIsNotNone(got)
+
+    def test_cold_old_child_is_idle(self):
+        self.assertIsNone(reg.busy_command([self.proc(2000, cpu_s=1)], 900))
+
+    def test_youngest_busy_child_wins(self):
+        procs = [self.proc(800, pid=101), self.proc(100, pid=102, argv=("pytest",))]
+        got = reg.busy_command(procs, 900)
+        self.assertEqual(got["pid"], 102)
+
+    def test_empty_or_unreadable_inputs_are_idle(self):
+        self.assertIsNone(reg.busy_command([], 900))
+        self.assertIsNone(reg.busy_command(None, 900))
+        self.assertIsNone(reg.busy_command([self.proc(10)], "soon"))
+        self.assertIsNone(reg.busy_command([self.proc(10)], True))
+        self.assertIsNone(reg.busy_command([{"pid": 1}], 900))
+
+
+class UnitLivenessTest(RegistryCase):
+    """Ticket 1089: liveness judges the unit, not the heartbeat alone."""
+
+    UNIT = "korapy-agent-lib-5"
+    PREFIX = "korapy-agent-"
+
+    def register_unit(self, **kw):
+        kw.setdefault("now", T0)
+        kw.setdefault("host", HOST)
+        kw.setdefault("cfg", CFG)
+        return reg.register(self.UNIT, "omp", path=self.path, **kw)
+
+    def tree(self, alive=True, procs=()):
+        return {"alive": alive, "procs": list(procs)}
+
+    def busy(self, age_s=840, cpu_s=5.0):
+        return {"pid": 101, "age_s": age_s, "cpu_s": cpu_s, "argv": ["make", "check"]}
+
+    def states(self, now, trees=None, **kw):
+        kw.setdefault("alive", alive)
+        kw.setdefault("host", HOST)
+        return {e["id"]: s for e, s in reg.visible(now, CFG, path=self.path, trees=trees, **kw)}
+
+    def test_busy_unit_with_a_stale_heartbeat_stays_live(self):
+        self.register_unit()
+        trees = {self.UNIT: self.tree(procs=[self.busy()])}
+        self.assertEqual(self.states(T0 + 900, trees=trees), {self.UNIT: reg.LIVE})
+
+    def test_idle_unit_with_a_stale_heartbeat_stays_stale(self):
+        self.register_unit()
+        trees = {self.UNIT: self.tree()}
+        self.assertEqual(self.states(T0 + 900, trees=trees), {self.UNIT: reg.STALE})
+
+    def test_without_a_unit_table_nothing_changes(self):
+        self.register_unit()
+        self.assertEqual(self.states(T0 + 900), {self.UNIT: reg.STALE})
+        self.assertEqual(self.states(T0 + 900, trees={}), {self.UNIT: reg.STALE})
+        self.assertEqual(
+            self.states(T0 + 10, trees={self.UNIT: self.tree()}), {self.UNIT: reg.LIVE}
+        )
+
+    def test_dead_unit_is_gone(self):
+        self.register_unit()
+        trees = {self.UNIT: self.tree(alive=False)}
+        self.assertEqual(self.states(T0 + 10, trees=trees), {})
+
+    def test_a_dead_unit_never_outruns_a_finished_entry(self):
+        self.register_unit()
+        reg.done(self.UNIT, now=T0 + 5, path=self.path)
+        trees = {self.UNIT: self.tree(alive=False)}
+        self.assertEqual(self.states(T0 + 6, trees=trees), {self.UNIT: reg.FINISHED})
+
+    def test_gone_heartbeat_stays_gone_even_when_busy(self):
+        self.register_unit()
+        trees = {self.UNIT: self.tree(procs=[self.busy()])}
+        self.assertEqual(self.states(T0 + 3600, trees=trees), {})
+
+    def test_unit_reading_of_another_host_is_ignored(self):
+        self.register_unit(host="host-2")
+        trees = {self.UNIT: self.tree(alive=False)}
+        self.assertEqual(self.states(T0 + 10, trees=trees, alive=alive), {self.UNIT: reg.LIVE})
+
+    def test_table_entries_for_other_units_change_nothing(self):
+        self.register("codex-abc")
+        trees = {self.UNIT: self.tree(alive=False)}
+        self.assertEqual(self.states(T0 + 10, trees=trees), {"codex-abc": reg.LIVE})
+
+
+class CliUsageTest(CliTest):
     def test_usage_errors_exit_4(self):
         self.assertEqual(self.run_cli("heartbeat", "nobody")[0], 4)
         self.assertEqual(self.run_cli("register", "w1", "--runtime", "omp", "--repo", "lib")[0], 4)

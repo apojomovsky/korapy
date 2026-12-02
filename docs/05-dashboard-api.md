@@ -35,13 +35,19 @@ touched by a read (section 6).
 ## 1. What the API serves, and what it does not
 
 The single source of truth is the `korapy snapshot --json` document
-(schema version 9 today): `schema_version`, `fleet_header` (host, now,
+(schema version 10 today): `schema_version`, `fleet_header` (host, now,
 `tz_offset_s` and `now_iso` carrying the machine's local offset, `stale_s`
 carrying the registry's quiet bound in seconds,
 live/stale/finished counts), `agents` rows (id, project, repo, number,
 runtime, role, profile, model, title, state, the panel facts `derived`,
-`idle_s` and `doing`, started_at, last_seen, note: `title` is the
-ticket's board title, null when the ticket is unknown), `tickets` rows
+`idle_s` and `doing`, the busy-command facts `command` and
+`command_age_s`, started_at, last_seen, note: `title` is the
+ticket's board title, null when the ticket is unknown; `command`
+names the command a live, busy unit is blocked on and `command_age_s`
+its age in seconds, both null when the unit is idle, dead or unread;
+a busy row reads `working` with the command and its age as `doing`,
+while a silent, idle row past `registry.stale_s` reads `stalled`, so
+a long suite shows what it runs, never stalled), `tickets` rows
 (repo, number, title, project, pipeline `stage`, `round`, open
 `blocked_by` refs, linked `pull`, `since`, the drive's latest `wait`,
 board `board_status` with `board_matches`),

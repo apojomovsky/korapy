@@ -241,7 +241,7 @@ what it means. Do not edit this table by hand.
 | `quota.unknown_blocks` | `False` | an unknown provider blocks its roles instead of passing them |
 | `registry.count_toward_cap` | `True` | live registered ticket workers take cap slots |
 | `registry.gone_s` | `3600` | seconds without a heartbeat before an agent is dropped |
-| `registry.stale_s` | `600` | seconds without a heartbeat before an agent reads stale |
+| `registry.stale_s` | `600` | seconds without a heartbeat before an idle agent reads stale (a live unit busy with a command reads live) |
 | `resources.gone_s` | `600` | seconds a foreign claim counts against the pool |
 | `review.budget.base_minutes` | `15` | reviewer minutes before the diff size matters (loading, build, fast gates) |
 | `review.budget.ceiling_minutes` | `120` | agent runtime ceiling in minutes for one dispatched reviewer |

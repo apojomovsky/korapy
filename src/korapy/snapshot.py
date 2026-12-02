@@ -50,7 +50,12 @@ OK, UNREACHABLE, USAGE = 0, 3, 4
 #: the snapshot's own sections by `korapy.limits`.
 #: Version 9 adds the `projects` section: per-project tracker mode
 #: for the Tickets swim lanes.
-SCHEMA_VERSION = 9
+#: Version 10 adds the agent `command` and `command_age_s` row fields:
+#: the command a live, busy unit is blocked on and its age in seconds,
+#: null when the unit is idle, dead or unread. A busy row reads its
+#: command as `doing` instead of `stalled`, so a long suite shows what
+#: it runs and for how long.
+SCHEMA_VERSION = 10
 
 #: Sections whose `{"error"}` body marks the server degraded.
 #: The one owner of the section names; `serve` reads through this.
@@ -122,7 +127,33 @@ def _row_title(entry, board_titles, repo_maps):
     return title if isinstance(title, str) else None
 
 
-def _agent_row(entry, state, now=None, *, board_titles=None, repo_maps=None):
+def _live_command(entry, trees, host, now):
+    """The `registry.busy_command` fact for one agent row, or None (pure).
+
+    Only a same-host entry with a live unit reading counts: without a
+    tree the row reads heartbeat-only, exactly as before. Any unreadable
+    stamp reads no command, never a guess.
+    """
+    from korapy import registry
+
+    if not isinstance(trees, dict) or host is None:
+        return None
+    if not isinstance(entry, dict) or entry.get("host") != host:
+        return None
+    tree = trees.get(entry.get("id"))
+    if not isinstance(tree, dict) or not tree.get("alive"):
+        return None
+    last = entry.get("last_seen")
+    if isinstance(last, bool) or not isinstance(last, (int, float)):
+        last = entry.get("started_at")
+    if isinstance(last, bool) or not isinstance(last, (int, float)):
+        return None
+    if isinstance(now, bool) or not isinstance(now, (int, float)):
+        return None
+    return registry.busy_command(tree.get("procs"), now - last)
+
+
+def _agent_row(entry, state, now=None, *, board_titles=None, repo_maps=None, trees=None, host=None):
     """One agent row from a registry entry and its status (pure).
 
     Fields missing on the entry read as null, never absent, except the
@@ -130,7 +161,11 @@ def _agent_row(entry, state, now=None, *, board_titles=None, repo_maps=None):
     The panel facts (`derived`, `idle_s`, `doing`) come from the one
     reader `dashboard.agent_state`, timed against `now`; without `now`
     the row is timed against its own `last_seen`, so only callers that
-    own no clock pass nothing. `title` is the ticket's board title
+    own no clock pass nothing. `command`/`command_age_s` name the
+    command a live, busy unit is blocked on and its age in seconds
+    (through `trees` and `host`, null when idle, dead or unread); the
+    row's `doing` then reads the command instead of the stale note.
+    `title` is the ticket's board title
     through `_row_title` (null when the ticket is unknown); `project` is
     the ticket's project, so an agent on a known ticket is never grouped
     under "no project".
@@ -146,8 +181,12 @@ def _agent_row(entry, state, now=None, *, board_titles=None, repo_maps=None):
         moment = entry.get("last_seen")
         if isinstance(moment, bool) or not isinstance(moment, (int, float)):
             moment = entry.get("started_at")
+    command = _live_command(entry, trees, host, moment)
     try:
-        panel = dashboard.agent_state(entry, state, moment)
+        if command is None:
+            panel = dashboard.agent_state(entry, state, moment)
+        else:
+            panel = dashboard.agent_state(entry, state, moment, command=command)
     except Exception:  # noqa: BLE001 - a broken note never breaks the row
         panel = {"derived": "unknown", "idle_s": "unknown", "doing": "unknown"}
     return {
@@ -164,6 +203,8 @@ def _agent_row(entry, state, now=None, *, board_titles=None, repo_maps=None):
         "derived": panel.get("derived"),
         "idle_s": panel.get("idle_s"),
         "doing": panel.get("doing"),
+        "command": command.get("name") if isinstance(command, dict) else None,
+        "command_age_s": command.get("age_s") if isinstance(command, dict) else None,
         "started_at": entry.get("started_at"),
         "last_seen": entry.get("last_seen"),
         "note": entry.get("note"),
@@ -207,10 +248,43 @@ def default_repo_maps(registered):
     return repomaps.production_repo_maps(registered)
 
 
-def _agents_and_header(registry_view, now=None, board_titles=None, repo_maps=None):
+def default_unit_trees(entries, prefixes, host):
+    """`{unit: tree_table reading}` for the same-host unit ids in `entries`.
+
+    The thin seam `collect_kwargs` reads through (tests inject fakes at
+    this name): entries are the registry entries as `registry.load_all`
+    returns. None when the manager cannot be asked, so the caller reads
+    heartbeat-only liveness, never worse; {} when no entry names a
+    unit, without touching the manager at all.
+    """
+    from korapy import units
+
+    try:
+        ids = [
+            entry.get("id")
+            for entry in entries or ()
+            if isinstance(entry, dict) and entry.get("host", host) == host
+        ]
+        wanted = units.agent_units(ids, prefixes or ())
+        return units.tree_table(sorted(wanted))
+    except Exception:  # noqa: BLE001 - an unreadable table reads as no table
+        return None
+
+
+def _agents_and_header(
+    registry_view, now=None, board_titles=None, repo_maps=None, trees=None, host=None
+):
     """`(fleet_header, agents)`: both error when the registry cannot be read."""
     rows = [
-        _agent_row(entry, state, now, board_titles=board_titles, repo_maps=repo_maps)
+        _agent_row(
+            entry,
+            state,
+            now,
+            board_titles=board_titles,
+            repo_maps=repo_maps,
+            trees=trees,
+            host=host,
+        )
         for entry, state in registry_view
     ]
     rows.sort(key=_sort_key)
@@ -469,6 +543,7 @@ def build(
     stale_s=None,
     projects_view=None,
     quota_low_pct=None,
+    unit_trees=None,
 ):
     """The snapshot document from plain data (pure, except disk paths).
 
@@ -513,7 +588,9 @@ def build(
     an error, since decisions only exist after a sync writes them.
     `stale_s` is the registry's quiet bound in seconds, stamped on the
     fleet header for clients that derive quiet agents; None leaves the
-    key absent, like `project_shares`.
+    key absent, like `project_shares`. `unit_trees` maps unit names to
+    their `units.tree_table` readings for the rows' command facts; None
+    reads every row heartbeat-only, exactly as before.
     `projects_view` is the list `collect_kwargs` builds from
     `projects.project_modes`, or the exception collecting it raised;
     None reads the section as not collected. `quota_low_pct` is the
@@ -532,7 +609,12 @@ def build(
     else:
         try:
             header, agents = _agents_and_header(
-                registry_view, now, board_titles=board_titles, repo_maps=repo_maps
+                registry_view,
+                now,
+                board_titles=board_titles,
+                repo_maps=repo_maps,
+                trees=unit_trees,
+                host=host,
             )
         except Exception as exc:  # noqa: BLE001 - one broken section must not break the rest
             header = agents = _section_error(exc)
@@ -1073,7 +1155,20 @@ def collect_kwargs() -> dict:
     now = time.time()
     host = socket.gethostname()
     try:
-        registry_view = registry.visible(now, cfg=cfg)
+        registered = projects.load_all()
+    except Exception as exc:  # noqa: BLE001 - without names nothing is attributable
+        registered = exc
+    try:
+        if isinstance(registered, Exception):
+            prefixes = {resolved["agents.unit_prefix"]}
+        else:
+            prefixes = {entry.unit_prefix for entry in registered}
+            prefixes.add(resolved["agents.unit_prefix"])
+        unit_trees = default_unit_trees(registry.load_all(), prefixes, host)
+    except Exception:  # noqa: BLE001 - without a table liveness reads heartbeat-only
+        unit_trees = None
+    try:
+        registry_view = registry.visible(now, cfg=cfg, trees=unit_trees)
     except Exception as exc:  # noqa: BLE001 - one broken reader must not break the rest
         registry_view = exc
     try:
@@ -1118,10 +1213,8 @@ def collect_kwargs() -> dict:
     notes = list(pressure_notes)
     repo_maps = None
     project_shares = None
-    try:
-        registered = projects.load_all()
-    except Exception as exc:  # noqa: BLE001 - without names nothing is attributable
-        resources_view = exc
+    if isinstance(registered, Exception):
+        resources_view = registered
     else:
         try:
             project_shares = (
@@ -1208,6 +1301,7 @@ def collect_kwargs() -> dict:
         "needsyou_view": needsyou_view,
         "stale_s": cfg["stale_s"],
         "quota_low_pct": low_pct,
+        "unit_trees": unit_trees,
     }
 
 

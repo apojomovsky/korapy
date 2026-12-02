@@ -42,6 +42,8 @@ AGENT_KEYS = {
     "derived",
     "idle_s",
     "doing",
+    "command",
+    "command_age_s",
     "started_at",
     "last_seen",
     "note",

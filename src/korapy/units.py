@@ -22,6 +22,7 @@ import fcntl
 import os
 import re
 import subprocess
+import time
 from collections.abc import Mapping
 
 from korapy import paths, settings
@@ -253,6 +254,221 @@ def unit_workdirs(names, run=default_run):
         if name and entry.get("WorkingDirectory"):
             found[name] = entry["WorkingDirectory"]
     return found
+
+
+def agent_units(ids, prefixes):
+    """`{id: unit}` for the ids that parse as a unit under one of `prefixes` (pure).
+
+    korapy launches register under their unit name, so a korapy agent's
+    registry id IS its unit; foreign ids never parse. Only the returned
+    ids may be asked of `tree_table`: a unit reading never judges an id
+    that is not shaped like a unit under a known prefix.
+    """
+    found = {}
+    for ident in ids or ():
+        if not isinstance(ident, str):
+            continue
+        for prefix in prefixes or ():
+            if parse_unit(prefix, ident) is not None:
+                found[ident] = ident
+                break
+    return found
+
+
+def _show_tree(names, run):
+    """`{unit: (load state, active state, main pid)}` for the named units.
+
+    One batched `systemctl show` for every name. None when the manager
+    cannot be asked (never "every unit dead"): the caller falls back to
+    heartbeat-only liveness. A unit the manager does not know is absent;
+    the caller reads an absent unit as dead.
+    """
+    argv = [
+        "systemctl",
+        "--user",
+        "show",
+        "--property=Id,LoadState,ActiveState,MainPID",
+        "--",
+        *names,
+    ]
+    try:
+        proc = run(argv, timeout=LIST_TIMEOUT_S)
+    except OSError:
+        return None
+    if proc.returncode != 0:
+        return None
+    found = {}
+    for block in (proc.stdout or "").split("\n\n"):
+        entry = {}
+        for line in block.splitlines():
+            key, sep, value = line.partition("=")
+            if sep:
+                entry[key.strip()] = value.strip()
+        name = entry.get("Id", "").removesuffix(".service")
+        if not name:
+            continue
+        try:
+            main = int(entry.get("MainPID") or 0)
+        except ValueError:
+            main = 0
+        found[name] = (entry.get("LoadState"), entry.get("ActiveState"), main)
+    return found
+
+
+def _boot_time(read):
+    """The boot epoch from `/proc/stat`, or None when unreadable."""
+    try:
+        text = read("/proc/stat")
+    except OSError:
+        return None
+    if not isinstance(text, str):
+        return None
+    for line in text.splitlines():
+        key, _, value = line.partition(" ")
+        if key.strip() == "btime":
+            try:
+                return int(value.strip())
+            except ValueError:
+                return None
+    return None
+
+
+def _stat_times(text):
+    """`(utime, stime, starttime)` ticks from a `/proc/<pid>/stat` line, else None.
+
+    The command name may hold spaces or parens, so the fields are read
+    past the LAST close paren, never split from the front.
+    """
+    try:
+        fields = text.rpartition(")")[2].split()
+        return int(fields[11]), int(fields[12]), int(fields[19])
+    except (IndexError, ValueError, AttributeError):
+        return None
+
+
+def _cmdline_argv(text):
+    """The argv from a `/proc/<pid>/cmdline` read, or None when empty."""
+    if not isinstance(text, str) or not text:
+        return None
+    argv = [part for part in text.split("\0") if part]
+    return argv or None
+
+
+def _descendants(main, read, listdir):
+    """The pids under `main` through the per-task children files.
+
+    Per-pid races (a process that exits mid-read) skip that branch, never
+    fail the walk: fewer children read as fewer children, never as an
+    error. Threads pool their children: every task dir is read.
+    """
+    seen = {main}
+    found = []
+    stack = [main]
+    while stack:
+        pid = stack.pop()
+        try:
+            tids = listdir(f"/proc/{pid}/task")
+        except OSError:
+            continue
+        for tid in tids or ():
+            try:
+                text = read(f"/proc/{pid}/task/{tid}/children")
+            except OSError:
+                continue
+            if not isinstance(text, str):
+                continue
+            for token in text.split():
+                try:
+                    child = int(token)
+                except ValueError:
+                    continue
+                if child not in seen:
+                    seen.add(child)
+                    found.append(child)
+                    stack.append(child)
+    return found
+
+
+def tree_table(names, *, now=None, run=default_run, read=None, listdir=None, clock_tick=None):
+    """`{unit: {"alive", "procs"}}` for the named units' process trees.
+
+    The one unit-tree read behind unit-aware liveness: `registry.status`
+    judges a stale heartbeat against it, and the dashboard names the
+    command it finds. `procs` holds one `{"pid", "age_s", "cpu_s",
+    "argv"}` per descendant with a readable command line (zombies carry
+    none and never name a command); only descendants list, never the
+    agent itself. `procs` is None when ages are uncomputable (an
+    unreadable boot time or clock tick): aliveness still stands, but
+    busyness reads unknown. A unit the manager does not know, or one no
+    longer loaded, reads `{"alive": False, "procs": []}`: dead is data,
+    not an error. None reads when the manager cannot be asked at all:
+    every caller falls back to heartbeat-only liveness, never worse.
+
+    `names` are unit names (the registry ids of korapy agents). No names
+    means no read at all, not even a clock. `run` is the subprocess seam
+    (one batched manager `show` over every name, built by `_show_tree`);
+    `read`/`listdir` are the `/proc` seams, defaulting to the real
+    files. `clock_tick` defaults to the host's tick; tests pin it for
+    deterministic ages.
+    """
+    wanted = list(names or ())
+    if not wanted:
+        return {}
+    moment = time.time() if now is None else now
+    shown = _show_tree(wanted, run)
+    if shown is None:
+        return None
+    if read is None:
+
+        def read(path):
+            with open(path, encoding="utf-8") as handle:
+                return handle.read()
+
+    if listdir is None:
+        listdir = os.listdir
+    if clock_tick is None:
+        try:
+            clock_tick = os.sysconf("SC_CLK_TCK")
+        except (OSError, ValueError):
+            clock_tick = None
+    tick = clock_tick if isinstance(clock_tick, int) and clock_tick > 0 else None
+    states = {}
+    for name in wanted:
+        loaded, active, main = shown.get(name, (None, None, 0))
+        states[name] = (loaded == "loaded" and active in LIVE_STATES, main)
+    boot = None
+    if tick is not None and any(alive and main > 0 for alive, main in states.values()):
+        boot = _boot_time(read)
+    table = {}
+    for name in wanted:
+        alive, main = states[name]
+        if not alive:
+            table[name] = {"alive": False, "procs": []}
+        elif main <= 0 or boot is None or tick is None:
+            table[name] = {"alive": True, "procs": [] if main <= 0 else None}
+        else:
+            procs = []
+            for child in _descendants(main, read, listdir):
+                try:
+                    stat = read(f"/proc/{child}/stat")
+                    cmdline = read(f"/proc/{child}/cmdline")
+                except OSError:
+                    continue
+                times = _stat_times(stat)
+                argv = _cmdline_argv(cmdline)
+                if times is None or argv is None:
+                    continue
+                utime, stime, starttime = times
+                procs.append(
+                    {
+                        "pid": child,
+                        "age_s": max(0.0, moment - (boot + starttime / tick)),
+                        "cpu_s": (utime + stime) / tick,
+                        "argv": argv,
+                    }
+                )
+            table[name] = {"alive": True, "procs": procs}
+    return table
 
 
 def holder_of(workdir, rows):
