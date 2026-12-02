@@ -76,16 +76,39 @@ def _idle_s(entry, now):
         return "unknown"
 
 
-def agent_state(entry, state, now):
+def _command_doing(command):
+    """The busy command as doing text (`"make check, 14 min"`), or None.
+
+    `command` is `registry.busy_command`'s fact; anything else shaped
+    reads as no command, never a guess.
+    """
+    from korapy import needsyou
+
+    if not isinstance(command, dict):
+        return None
+    name = command.get("name")
+    age = command.get("age_s")
+    if not isinstance(name, str) or not name.strip():
+        return None
+    if isinstance(age, bool) or not isinstance(age, (int, float)):
+        return None
+    return f"{name}, {needsyou.format_span(age)}"
+
+
+def agent_state(entry, state, now, command=None):
     """One agent's derived panel fact: `{derived, idle_s, doing}` (pure).
 
     `state` is the registry status (`live`, `stale`, `finished`).
     Finished rows read their outcome (`failed` stays `failed`,
     `timed-out` stays `timed-out`, anything else reads `finished`).
-    Stale rows read `stalled`. Live rows read
+    Stale rows read `stalled`: only a live unit is ever busy, so a
+    command fact never overrides it. Live rows read
     their note's first signal word (blocked, asking, testing, building,
     review), else `working` while recently seen and `idle` when the
-    note is empty and the row is old. `doing` is the note's first line,
+    note is empty and the row is old; a live row with a `command` fact
+    (`registry.busy_command`, threaded by the snapshot) reads its
+    command and its age as `doing`, and `working` when the note would
+    otherwise read `idle`. `doing` is the note's first line,
     trimmed, or `"unknown"` when there is none. `idle_s` is seconds
     since `last_seen`, or `"unknown"` when unreadable.
     """
@@ -121,6 +144,12 @@ def agent_state(entry, state, now):
         derived = "working"
     first = text.strip().splitlines()[0].strip() if text.strip() else ""
     doing = first[:160] if first else "unknown"
+    if state == "live":
+        command_doing = _command_doing(command)
+        if command_doing is not None:
+            doing = command_doing
+            if derived == "idle":
+                derived = "working"
     return {"derived": derived, "idle_s": idle, "doing": doing}
 
 
