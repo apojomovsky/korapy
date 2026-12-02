@@ -63,6 +63,44 @@ const PLACEHOLDERS = {
   ticket: "The ticket detail lands in a later ticket.",
 };
 
+// Every shortcut the shell handles, in one table. The help overlay
+// text and the keydown handler below both read this list: a key that
+// is handled is always documented, and a documented key is always
+// handled. Combos name the key value the handler matches on, except
+// "Esc", which matches the "Escape" key value. Entries with `go`
+// navigate; the rest dispatch by combo in the handler.
+export const KEYS = [
+  { combo: "g h", help: "Home", go: "#/" },
+  { combo: "g t", help: "Tickets", go: "#/tickets" },
+  { combo: "g l", help: "Limits", go: "#/limits" },
+  { combo: "g o", help: "Log", go: "#/log" },
+  { combo: "j", help: "Move the selection to the next row" },
+  { combo: "k", help: "Move the selection to the previous row" },
+  { combo: "Enter", help: "Open the selection" },
+  { combo: "p", help: "Open or close the peek of the selected agent" },
+  { combo: "n", help: "Jump to the first Needs you item" },
+  { combo: "/", help: "Filter the current view's list by text" },
+  { combo: ":", help: "Go to a ticket, agent or view" },
+  { combo: "Esc", help: "Close the pane, palette or help" },
+  { combo: "?", help: "This help" },
+];
+
+function keyEntry(combo) {
+  return KEYS.find((entry) => entry.combo === combo) || null;
+}
+
+// The key value as a combo: "Escape" reads "Esc" like the table,
+// a pending "g" prefixes its follower, everything else is itself.
+function shortcutFor(event, pendingG) {
+  if (event.key === "Escape") {
+    return "Esc";
+  }
+  if (pendingG && event.key.length === 1) {
+    return "g " + event.key;
+  }
+  return event.key;
+}
+
 const STAGE_LABELS = {
   queued: "Queued",
   blocked: "Blocked",
@@ -2621,6 +2659,11 @@ async function poll() {
   }
   renderFreshness();
   renderOffline();
+  // A snapshot refresh re-matches the open palette, so its groups
+  // never name tickets or agents the poll just dropped.
+  if (paletteRefs !== null) {
+    renderPaletteResults();
+  }
   const route = parseRoute(window.location.hash);
   if (route.view === "agent") {
     renderAgentRoute(route);
@@ -2672,6 +2715,7 @@ function focusAgentRow() {
 
 function render() {
   const route = parseRoute(window.location.hash);
+  pendingG = false;
   renderNav(route);
   renderNotice(route);
   if (route.view === "agent") {
@@ -2680,6 +2724,7 @@ function render() {
     leaveAgentPane();
     renderView(route, state.snapshotNowS);
     focusAgentRow();
+    focusPendingNeed();
   }
   renderFreshness();
   renderOffline();
@@ -2704,17 +2749,575 @@ document.addEventListener("focusout", (event) => {
   }
 });
 
+// The go-to palette: one dialog over the snapshot, grouping views,
+// tickets and agents. A bare number lists every repo carrying it
+// (the ambiguous case links each candidate, never a guess); a
+// `repo#n` ref, an agent id or a view name narrows to its target.
+// Data reaches the DOM as text nodes only, like every other view.
+let paletteRefs = null;
+let paletteOpener = null;
+
+// The help overlay beside the palette: the KEYS table as a dialog,
+// built from the same list the handler matches on.
+let helpRefs = null;
+let helpOpener = null;
+
+// A pending "g" waits for its follower without a clock: any other
+// key consumes it, and navigation clears it, so a stray "g" never
+// fires pages later.
+let pendingG = false;
+// A "n" press off Home navigates first and focuses after the fresh
+// view exists, beside the agent-pane handoff above.
+let pendingNeedFocus = false;
+
+// Dialog focus returns by id or href, never by node: the poll may
+// have rebuilt the view behind the dialog, so a stored node is
+// always detached. The key re-queries the opener the way the
+// agent-pane handoff does; a missing opener is a silent no-op.
+function openerKey(node) {
+  if (!(node instanceof HTMLElement)) {
+    return null;
+  }
+  if (node.id !== "") {
+    return { id: node.id };
+  }
+  const href =
+    typeof node.getAttribute === "function" ? node.getAttribute("href") : null;
+  if (typeof href === "string" && href !== "") {
+    return { href };
+  }
+  return null;
+}
+
+function focusOpener(key) {
+  if (key === null) {
+    return;
+  }
+  let node = null;
+  if (key.id !== undefined) {
+    node = document.getElementById(key.id);
+  } else {
+    node = document.querySelector('[href="' + CSS.escape(key.href) + '"]');
+  }
+  if (node instanceof HTMLElement) {
+    node.focus();
+  }
+}
+
+function closePalette() {
+  if (paletteRefs === null) {
+    return;
+  }
+  paletteRefs.scrim.remove();
+  paletteRefs = null;
+  focusOpener(paletteOpener);
+  paletteOpener = null;
+}
+
+function closeKeysHelp() {
+  if (helpRefs === null) {
+    return;
+  }
+  helpRefs.scrim.remove();
+  helpRefs = null;
+  focusOpener(helpOpener);
+  helpOpener = null;
+}
+
+// One status dot for a palette ticket: a needs-you item outranks the
+// row, like the ticket cards do. Agents read the shared classifier;
+// views carry no status, so no dot is drawn for them.
+function paletteStatus(row) {
+  const needs = needsFor(state.doc, row.repo + "#" + row.number);
+  if (needs.length > 0) {
+    return { word: "needs you", status: "you" };
+  }
+  return null;
+}
+
+function paletteItem(label, sub, hash, status, meta) {
+  return { label, sub: sub || "", hash, status: status || null, meta: meta || "" };
+}
+
+// A capped list says how many matches it hid: without the note a
+// ninth repo carrying the same number vanishes without a trace. The
+// note is text, never a selectable row.
+function moreNote(hidden, hint) {
+  if (hidden <= 0) {
+    return "";
+  }
+  const matches = hidden === 1 ? "1 more match" : hidden + " more matches";
+  return matches + " - " + hint;
+}
+
+// A scope narrows the palette to one group: "/" passes the current
+// view's scope so it filters that list, while ":" passes none and
+// goes anywhere. Views only join the unscoped palette.
+function paletteCandidates(query, scope) {
+  const text = query.trim();
+  const lowered = text.toLowerCase();
+  const wantTickets = scope === null || scope === undefined || scope === "tickets";
+  const wantAgents = scope === null || scope === undefined || scope === "agents";
+  const groups = [];
+  if (wantTickets && wantAgents) {
+    const viewItems = VIEWS.filter(
+      (view) =>
+        lowered === "" ||
+        view.title.toLowerCase().indexOf(lowered) !== -1 ||
+        view.id.indexOf(lowered) !== -1,
+    ).map((view) => paletteItem(view.title, "View", view.hash, null, ""));
+    if (viewItems.length > 0) {
+      groups.push({ title: "Views", items: viewItems });
+    }
+  }
+  const rows = ticketsOf(state.doc);
+  const numbered = text.match(/^(?:([^#\s]+)#)?(\d+)$/);
+  if (numbered !== null && wantTickets) {
+    const repo = numbered[1] === undefined ? null : numbered[1].toLowerCase();
+    const number = numbered[2];
+    const matched = rows.filter(
+      (row) =>
+        String(row.number) === number &&
+        (repo === null || String(row.repo).toLowerCase() === repo),
+    );
+    const candidates = matched
+      .slice(0, 8)
+      .map((row) =>
+        paletteItem(
+          row.repo + "#" + row.number,
+          row.title || "",
+          ticketHash(row.repo, row.number),
+          paletteStatus(row),
+          row.stage || "",
+        ),
+      );
+    if (candidates.length > 0) {
+      groups.push({
+        title: candidates.length > 1 ? "Tickets matching " + number : "Tickets",
+        items: candidates,
+        candidates: true,
+        more: moreNote(matched.length - candidates.length, "refine with repo#n"),
+      });
+    }
+  } else if (wantTickets && (lowered !== "" || scope === "tickets")) {
+    const ticketMatched = rows.filter(
+      (row) =>
+        lowered === "" ||
+        (row.repo + "#" + row.number).toLowerCase().indexOf(lowered) !== -1 ||
+        (typeof row.title === "string" && row.title.toLowerCase().indexOf(lowered) !== -1),
+    );
+    const ticketItems = ticketMatched
+      .slice(0, 8)
+      .map((row) =>
+        paletteItem(
+          row.repo + "#" + row.number,
+          row.title || "",
+          ticketHash(row.repo, row.number),
+          paletteStatus(row),
+          row.stage || "",
+        ),
+      );
+    if (ticketItems.length > 0) {
+      groups.push({
+        title: "Tickets",
+        items: ticketItems,
+        more: moreNote(ticketMatched.length - ticketItems.length, "refine with repo#n"),
+      });
+    }
+  }
+  if (wantAgents && (lowered !== "" || scope === "agents")) {
+    const bound = quietBound(state.doc);
+    const agentMatched = agentsOf(state.doc).filter(
+      (row) =>
+        typeof row.id === "string" &&
+        row.id !== "" &&
+        (lowered === "" || row.id.toLowerCase().indexOf(lowered) !== -1),
+    );
+    const agentItems = agentMatched
+      .slice(0, 8)
+      .map((row) =>
+        paletteItem(
+          row.id,
+          ticketRefOf(row.repo, row.number) || "",
+          "#/a/" + encodeURIComponent(row.id),
+          { word: agentStatus(row, bound), status: agentStatus(row, bound) },
+          typeof row.doing === "string" ? row.doing : "",
+        ),
+      );
+    if (agentItems.length > 0) {
+      groups.push({
+        title: "Agents",
+        items: agentItems,
+        more: moreNote(agentMatched.length - agentItems.length, "keep typing to narrow it down"),
+      });
+    }
+  }
+  return groups;
+}
+
+function renderPaletteResults() {
+  if (paletteRefs === null) {
+    return;
+  }
+  // A poll re-match keeps the arrowed-to choice: rows carry their
+  // hash, so the same target stays selected when it is still listed.
+  const current = paletteRefs.list.querySelector('[role="option"][aria-selected="true"]');
+  const keep = current ? current.getAttribute("data-hash") : null;
+  const groups = paletteCandidates(paletteRefs.input.value, paletteRefs.scope);
+  paletteRefs.list.replaceChildren();
+  // The combobox input controls every listed group: their ids keep
+  // aria-controls in step across re-matches, so the wiring never
+  // names a list the poll just rebuilt away.
+  const controlled = [];
+  let empty = true;
+  groups.forEach((group, gi) => {
+    const head = textEl("p", group.title);
+    head.className = "palette__group eyebrow";
+    paletteRefs.list.appendChild(head);
+    const list = document.createElement("ul");
+    list.className = "palette__list";
+    list.setAttribute("role", "listbox");
+    list.setAttribute("aria-label", group.title);
+    list.id = "palette-list-" + gi;
+    controlled.push(list.id);
+    group.items.forEach((item, ii) => {
+      const row = document.createElement("li");
+      row.className = "palette__item";
+      row.setAttribute("role", "option");
+      row.id = "palette-opt-" + gi + "-" + ii;
+      row.setAttribute("data-hash", item.hash);
+      // Without a kept choice the first row takes the selection; a kept
+      // hash that fell out of the list selects nothing new.
+      const isSelected = keep === null ? empty : item.hash === keep;
+      empty = false;
+      row.setAttribute("aria-selected", isSelected ? "true" : "false");
+      if (item.status === null) {
+        row.appendChild(document.createElement("span"));
+      } else {
+        row.appendChild(statusEl(item.status.word, item.status.status));
+      }
+      const middle = document.createElement("span");
+      const ref = textEl("span", item.label);
+      ref.className = "ref";
+      middle.appendChild(ref);
+      if (item.sub !== "") {
+        middle.appendChild(textEl("span", " " + item.sub));
+        middle.lastChild.className = "t2";
+      }
+      row.appendChild(middle);
+      const meta = textEl("span", item.meta);
+      meta.className = "t3";
+      row.appendChild(meta);
+      row.addEventListener("click", () => {
+        const hash = item.hash;
+        closePalette();
+        window.location.hash = hash;
+      });
+      row.addEventListener("mousemove", () => {
+        markPaletteSelection(row);
+      });
+      list.appendChild(row);
+    });
+    paletteRefs.list.appendChild(list);
+    // A capped group names its overflow after the list: a plain
+    // paragraph, never an option, so arrow keys and Enter skip it.
+    if (typeof group.more === "string" && group.more !== "") {
+      const overflow = textEl("p", group.more);
+      overflow.className = "palette__group t3";
+      paletteRefs.list.appendChild(overflow);
+    }
+  });
+  if (controlled.length === 0) {
+    paletteRefs.input.removeAttribute("aria-controls");
+  } else {
+    paletteRefs.input.setAttribute("aria-controls", controlled.join(" "));
+  }
+  // The rebuild names the kept or first selection on the input, so
+  // the combobox and the list agree after every keystroke and poll.
+  markPaletteSelection(paletteRefs.list.querySelector('[role="option"][aria-selected="true"]'));
+  if (empty) {
+    const note = textEl("p", "No matches. Try a ticket number, repo#n, agent id or view name.");
+    note.className = "palette__group t3";
+    paletteRefs.list.appendChild(note);
+  }
+}
+
+// Every palette selection change goes through here, never a bare
+// attribute write: the row takes aria-selected and the combobox input
+// names it through aria-activedescendant, so a screen reader follows
+// the arrow keys. A null row clears both.
+function markPaletteSelection(row) {
+  if (paletteRefs === null) {
+    return;
+  }
+  let active = null;
+  for (const other of paletteRefs.list.querySelectorAll('[role="option"]')) {
+    const on = other === row;
+    other.setAttribute("aria-selected", on ? "true" : "false");
+    if (on) {
+      active = other;
+    }
+  }
+  if (active === null || active.id === "") {
+    paletteRefs.input.removeAttribute("aria-activedescendant");
+  } else {
+    paletteRefs.input.setAttribute("aria-activedescendant", active.id);
+  }
+}
+
+function selectedPaletteOption(step) {
+  if (paletteRefs === null) {
+    return null;
+  }
+  const options = [...paletteRefs.list.querySelectorAll('[role="option"]')];
+  if (options.length === 0) {
+    return null;
+  }
+  let at = options.findIndex((row) => row.getAttribute("aria-selected") === "true");
+  if (step !== 0) {
+    at = at === -1 ? 0 : (at + step + options.length) % options.length;
+    markPaletteSelection(options[at]);
+    const current = options[at];
+    if (current instanceof HTMLElement && typeof current.scrollIntoView === "function") {
+      current.scrollIntoView({ block: "nearest" });
+    }
+    return null;
+  }
+  if (at === -1) {
+    return null;
+  }
+  return options[at];
+}
+
+// The view's palette scope: "/" filters the list in front of the
+// user (agents on Home, tickets on Tickets), while ":" goes
+// anywhere. Limits and Log keep the full palette.
+function scopeForView(view) {
+  if (view === "home" || view === "agent") {
+    return "agents";
+  }
+  if (view === "tickets" || view === "ticket") {
+    return "tickets";
+  }
+  return null;
+}
+
+function openPalette(scope) {
+  if (paletteRefs !== null) {
+    paletteRefs.input.focus();
+    return;
+  }
+  closeKeysHelp();
+  paletteOpener = openerKey(document.activeElement);
+  const scrim = document.createElement("div");
+  scrim.className = "scrim";
+  const dialog = document.createElement("div");
+  dialog.className = "palette";
+  dialog.setAttribute("role", "dialog");
+  dialog.setAttribute("aria-label", "Go to");
+  const field = document.createElement("div");
+  field.className = "palette__field";
+  const icon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  icon.setAttribute("class", "icon");
+  icon.setAttribute("aria-hidden", "true");
+  const use = document.createElementNS("http://www.w3.org/2000/svg", "use");
+  use.setAttribute("href", "#i-search");
+  icon.appendChild(use);
+  field.appendChild(icon);
+  const input = document.createElement("input");
+  input.className = "palette__input";
+  input.setAttribute("type", "text");
+  // The input is the combobox for the listbox rows below: expanded
+  // while the palette is open, with the controlled lists and the
+  // active option named as the selection moves.
+  input.setAttribute("role", "combobox");
+  input.setAttribute("aria-expanded", "true");
+  input.setAttribute("aria-autocomplete", "list");
+  input.setAttribute("aria-label", "Go to");
+  input.setAttribute("placeholder", "Ticket number, repo#n, agent id or view");
+  input.setAttribute("autocomplete", "off");
+  input.setAttribute("autocapitalize", "off");
+  input.setAttribute("spellcheck", "false");
+  field.appendChild(input);
+  const hint = document.createElement("kbd");
+  hint.textContent = "Esc";
+  field.appendChild(hint);
+  dialog.appendChild(field);
+  const list = document.createElement("div");
+  dialog.appendChild(list);
+  const foot = document.createElement("div");
+  foot.className = "palette__foot";
+  foot.appendChild(textEl("span", "Up and Down move"));
+  foot.appendChild(textEl("span", "Enter opens"));
+  foot.appendChild(textEl("span", "Esc closes"));
+  dialog.appendChild(foot);
+  scrim.appendChild(dialog);
+  scrim.addEventListener("click", (event) => {
+    if (event.target === scrim) {
+      closePalette();
+    }
+  });
+  document.body.appendChild(scrim);
+  paletteRefs = { scrim, input, list, scope: scope === undefined ? null : scope };
+  input.addEventListener("input", renderPaletteResults);
+  renderPaletteResults();
+  input.focus();
+}
+
+function buildKeysHelp() {
+  const dialog = document.createElement("div");
+  dialog.className = "palette";
+  dialog.setAttribute("role", "dialog");
+  dialog.setAttribute("aria-label", "Keyboard shortcuts");
+  const field = document.createElement("div");
+  field.className = "palette__field";
+  field.appendChild(textEl("span", "Keyboard shortcuts"));
+  const hint = document.createElement("kbd");
+  hint.textContent = "Esc";
+  field.appendChild(hint);
+  dialog.appendChild(field);
+  const list = document.createElement("div");
+  list.className = "palette__list";
+  const table = document.createElement("dl");
+  table.className = "keys";
+  for (const entry of KEYS) {
+    const keys = document.createElement("dt");
+    for (const token of entry.combo.split(" ")) {
+      const key = document.createElement("kbd");
+      key.textContent = token;
+      keys.appendChild(key);
+    }
+    table.appendChild(keys);
+    const help = document.createElement("dd");
+    help.textContent = entry.help;
+    table.appendChild(help);
+  }
+  list.appendChild(table);
+  dialog.appendChild(list);
+  const foot = document.createElement("div");
+  foot.className = "palette__foot";
+  foot.appendChild(textEl("span", "Esc closes"));
+  dialog.appendChild(foot);
+  return dialog;
+}
+
+function openKeysHelp() {
+  if (helpRefs !== null) {
+    return;
+  }
+  closePalette();
+  helpOpener = openerKey(document.activeElement);
+  const scrim = document.createElement("div");
+  scrim.className = "scrim";
+  scrim.appendChild(buildKeysHelp());
+  scrim.addEventListener("click", (event) => {
+    if (event.target === scrim) {
+      closeKeysHelp();
+    }
+  });
+  document.body.appendChild(scrim);
+  helpRefs = { scrim };
+}
+
+// The rows the selection keys walk: ticket cards, agent rows, the
+// Needs-you actions and the verdict chips, in page order. Focus is
+// the selection, so the visible focus ring always shows where `j`,
+// `k` and `Enter` act.
+function selectableLinks() {
+  const holder = document.getElementById("view");
+  return [...holder.querySelectorAll("a.tcard, a.agent[href], .need__side a, .verdict__chips a")].filter(
+    (node) => node.getAttribute("href") !== null,
+  );
+}
+
+function moveSelection(step) {
+  const links = selectableLinks();
+  if (links.length === 0) {
+    return;
+  }
+  const at = links.indexOf(document.activeElement);
+  const next = at === -1 ? (step > 0 ? 0 : links.length - 1) : (at + step + links.length) % links.length;
+  links[next].focus();
+}
+
+function activateSelection(event) {
+  const holder = document.getElementById("view");
+  const active = document.activeElement;
+  if (active instanceof HTMLAnchorElement && holder.contains(active)) {
+    event.preventDefault();
+    active.click();
+  }
+}
+
+// The peek toggle: on an agent route `p` closes the pane like `Esc`;
+// elsewhere it opens the pane of the focused agent row, or of the
+// first agent row when nothing is focused.
+function togglePeek(event) {
+  const route = parseRoute(window.location.hash);
+  if (route.view === "agent") {
+    event.preventDefault();
+    pendingAgentFocus = agentOpenerId;
+    agentOpenerId = null;
+    window.location.hash = "#/";
+    return;
+  }
+  const active = document.activeElement;
+  const focused =
+    active instanceof HTMLElement ? active.closest("a.agent[href]") : null;
+  const first = document.querySelector("#view a.agent[href]");
+  const target = focused || first;
+  if (target instanceof HTMLAnchorElement) {
+    event.preventDefault();
+    target.click();
+  }
+}
+
+// `n` focuses the first Needs-you action on Home, navigating there
+// first when another view is open; the flag below focuses after the
+// fresh view exists. With no needs-you items anywhere there is
+// nothing to jump to, so the key is a silent no-op.
+function focusFirstNeed(event) {
+  const section =
+    state.doc !== null && typeof state.doc === "object" ? state.doc.needs_you : null;
+  const items =
+    section !== null && typeof section === "object" && Array.isArray(section.items)
+      ? section.items
+      : [];
+  if (items.length === 0) {
+    return;
+  }
+  const route = parseRoute(window.location.hash);
+  const first = document.querySelector("#view .need a");
+  if (route.view === "home" && first instanceof HTMLElement) {
+    event.preventDefault();
+    first.focus();
+    return;
+  }
+  event.preventDefault();
+  pendingNeedFocus = true;
+  if (route.view !== "home") {
+    window.location.hash = "#/";
+  } else {
+    render();
+  }
+}
+
+function focusPendingNeed() {
+  if (!pendingNeedFocus) {
+    return;
+  }
+  pendingNeedFocus = false;
+  const first = document.querySelector("#view .need a");
+  if (first instanceof HTMLElement) {
+    first.focus();
+  }
+}
+
 // Escape closes the agent pane and returns focus to the row that
 // opened it. The press only records the pane's id and navigates
 // home; the home render moves focus, after the fresh view exists.
 // Polling never moves focus; only this hand press does.
-window.addEventListener("keydown", (event) => {
-  if (event.key !== "Escape") {
-    return;
-  }
-  if (event.target instanceof HTMLElement && (event.target.tagName === "INPUT" || event.target.tagName === "TEXTAREA")) {
-    return;
-  }
+function closeAgentPane(event) {
   if (parseRoute(window.location.hash).view !== "agent") {
     return;
   }
@@ -2722,9 +3325,103 @@ window.addEventListener("keydown", (event) => {
   pendingAgentFocus = agentOpenerId;
   agentOpenerId = null;
   window.location.hash = "#/";
+}
+
+// One keydown listener for every shortcut in KEYS. The palette and
+// the help overlay own their keys while open; every other key is
+// ignored while an input has focus.
+window.addEventListener("keydown", (event) => {
+  if (paletteRefs !== null) {
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      selectedPaletteOption(1);
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      selectedPaletteOption(-1);
+    } else if (event.key === "Enter") {
+      const current = selectedPaletteOption(0);
+      if (current instanceof HTMLElement) {
+        event.preventDefault();
+        current.click();
+      }
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      closePalette();
+    }
+    return;
+  }
+  if (helpRefs !== null) {
+    if (event.key === "Escape" || event.key === "?") {
+      event.preventDefault();
+      closeKeysHelp();
+    }
+    return;
+  }
+  if (
+    event.target instanceof HTMLElement &&
+    (event.target.tagName === "INPUT" ||
+      event.target.tagName === "TEXTAREA" ||
+      event.target.tagName === "SELECT" ||
+      event.target.isContentEditable)
+  ) {
+    return;
+  }
+  if (event.ctrlKey || event.metaKey || event.altKey) {
+    pendingG = false;
+    return;
+  }
+  const combo = shortcutFor(event, pendingG);
+  pendingG = false;
+  if (event.key === "g" && !event.shiftKey) {
+    pendingG = true;
+    return;
+  }
+  const entry = keyEntry(combo);
+  if (entry === null) {
+    return;
+  }
+  if (entry.go !== undefined && entry.go !== null) {
+    window.location.hash = entry.go;
+    return;
+  }
+  if (combo === "j") {
+    moveSelection(1);
+  } else if (combo === "k") {
+    moveSelection(-1);
+  } else if (combo === "Enter") {
+    activateSelection(event);
+  } else if (combo === "p") {
+    togglePeek(event);
+  } else if (combo === "n") {
+    focusFirstNeed(event);
+  } else if (combo === "/") {
+    event.preventDefault();
+    openPalette(scopeForView(parseRoute(window.location.hash).view));
+  } else if (combo === ":") {
+    event.preventDefault();
+    openPalette(null);
+  } else if (combo === "?") {
+    event.preventDefault();
+    openKeysHelp();
+  } else if (combo === "Esc") {
+    closeAgentPane(event);
+  }
 });
 
-window.addEventListener("hashchange", render);
+window.addEventListener("hashchange", () => {
+  closePalette();
+  closeKeysHelp();
+  render();
+});
+
+const goToButton = document.getElementById("go-to");
+if (goToButton instanceof HTMLButtonElement) {
+  goToButton.addEventListener("click", () => openPalette(null));
+}
+const keysButton = document.getElementById("keys-help");
+if (keysButton instanceof HTMLButtonElement) {
+  keysButton.addEventListener("click", openKeysHelp);
+}
 if (typeof window.matchMedia === "function") {
   window.matchMedia("(max-width: 760px)").addEventListener("change", () => {
     if (state.doc !== null && !state.focusInside) {
