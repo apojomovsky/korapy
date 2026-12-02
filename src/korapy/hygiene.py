@@ -30,9 +30,9 @@ container uses its ID, no live worktree or the default branch
 resolves to one of its tags through the rule's `tag_resolver`, and,
 when the rule sets `older_than_days`, its creation time is past the
 floor; the row lists every tag sharing the ID so multi-tag images
-never plan twice. `apply_images` re-lists both sides just before
-removing, and removes by ID through the required `remove_image`
-seam, never by tag.
+never plan twice. `apply_images` re-lists both sides before
+each removal, and removes by ID through the required
+`remove_image` seam, never by tag.
 """
 
 import os
@@ -862,15 +862,20 @@ def resolve_keep_tags(rule, *, worktree_paths, default_branch, resolve_tag):
 
 
 def _check_keep_keys(rules, keep_tags):
-    """Refuse keep-tags naming no image rule, naming the key (exit 4).
+    """Refuse stale or missing keep-tags, naming the key (exit 4).
 
     A stale entry (a renamed rule) would silently drop the needs the
-    resolver reported, so doubt here refuses the plan instead.
+    resolver reported, and a missing entry (an image rule the
+    resolver never ran for) would silently read as no worktree
+    needing anything on a destructive path. Both refuse instead.
     """
     for key in keep_tags:
         rule = rules.get(key)
         if rule is None or rule.kind != "image":
             raise settings.SettingsError(f"[hygiene.{key}] has keep-tags but no image rule")
+    for name, rule in rules.items():
+        if rule.kind == "image" and name not in keep_tags:
+            raise settings.SettingsError(f"[hygiene.{name}] has no keep-tags for its image rule")
 
 
 def _plan_image(rule, groups, containers, *, now, keep, notes):
@@ -884,9 +889,9 @@ def _plan_image(rule, groups, containers, *, now, keep, notes):
     any checkout is unresolved names the failed checkouts instead. A
     referenced ID is kept naming every using container; an
     unreferenced ID past the `older_than_days` floor (when set) is
-    safe. `apply_images` re-lists both sides before `docker rmi
-    <id>`: a tag can move and a container can start between plan and
-    apply.
+    safe. `apply_images` re-lists both sides before each
+    `docker rmi <id>`: a tag can move and a container can start
+    between plan and apply, including mid-apply.
     """
     assert rule.prefix is not None
     used = {}
@@ -1030,11 +1035,11 @@ def plan(
     `DirEntry` rows. `images` is the injected `list_images` output
     across rules (each rule plans the groups with a tag under its
     prefix) and `containers` is the injected `list_containers`
-    output. `keep_tags` maps an image rule name to its `KeepTags` as
-    `resolve_keep_tags` returned (an image rule with no entry plans
-    with no worktree needs; the disk wiring resolves every image
-    rule before planning, and a key naming no image rule refuses,
-    naming the key). `entries` is `registry.load_all()` output and
+    output. `keep_tags` maps every image rule name to its `KeepTags` as
+    `resolve_keep_tags` returned; a missing entry for an image rule,
+    or a key naming no image rule, refuses with exit 4 (the disk
+    wiring resolves every image rule before planning). `entries` is
+    `registry.load_all()` output and
     `live` is the `(repo, number)` ticket set, None when the listing
     itself failed (every session leaf is then kept). Nothing is
     deleted and nothing joins a base and a path here;
@@ -1054,7 +1059,7 @@ def plan(
                     groups,
                     containers,
                     now=now,
-                    keep=resolved.get(name, KeepTags()),
+                    keep=resolved[name],
                     notes=notes,
                 )
             )
@@ -1104,17 +1109,19 @@ def apply_images(candidates, *, rules, list_images, list_containers, keep_tags, 
     """Remove safe `hygiene-image` candidates, re-verified just before removing.
 
     `list_images()` and `list_containers()` are the read seams, called
-    once when apply starts so no plan-time listing is trusted: a tag
-    can move and a container can start between plan and apply.
-    `keep_tags` maps an image rule name to its freshly resolved
-    `KeepTags` (a stale key naming no image rule refuses, naming the
-    key); resolve them immediately before calling, never reuse the
-    plan-time set. `remove_image(image_id)` is the required
-    destruction seam (no default): it runs `docker rmi <id>`,
-    naming the ID, never a tag. Anything else is kept with its
-    reason: a non-image or unsafe row, an unreadable listing, an ID
-    no longer listed, an ID whose fresh tags no single rule covers,
-    an ID carrying a needed tag, an unresolved checkout, a fresh
+    fresh before each candidate so no plan-time listing is trusted: a
+    tag can move and a container can start between plan and apply,
+    including mid-apply. `keep_tags` maps every image rule name to
+    its freshly resolved `KeepTags`; a missing entry, or a stale key
+    naming no image rule, refuses naming the key. Resolve them
+    immediately before calling, never reuse the plan-time set.
+    `remove_image(image_id)` is the required destruction seam (no
+    default): it runs non-force `docker rmi <id>`, naming the ID,
+    never a tag, so the daemon refuses an image a container started
+    using as a second guard. Anything else is kept with its reason:
+    a non-image or unsafe row, an unreadable listing, an ID no
+    longer listed, an ID whose fresh tags no single rule covers, an
+    ID carrying a needed tag, an unresolved checkout, a fresh
     container reference, an unreadable creation time under a floor,
     or an ID younger than the floor. Returns a `disk.ApplyResult`.
     """
@@ -1122,35 +1129,31 @@ def apply_images(candidates, *, rules, list_images, list_containers, keep_tags, 
     image_rules = [rule for rule in rules.values() if rule.kind == "image"]
     resolved = keep_tags or {}
     _check_keep_keys(rules, resolved)
-    try:
-        images = list(list_images())
-    except Exception as err:  # noqa: BLE001 - an unreadable listing keeps everything
-        images = None
-        images_error = str(err) or "image listing failed"
-    else:
-        images_error = ""
-    try:
-        containers = list(list_containers())
-    except Exception as err:  # noqa: BLE001 - an unreadable listing keeps everything
-        containers = None
-        containers_error = str(err) or "container listing failed"
-    else:
-        containers_error = ""
-    groups = _group_images(images) if images is not None else {}
-    used: dict[str, list[str]] = {}
-    if containers is not None:
-        for found in containers:
-            used.setdefault(_canon_image_id(found.image_id), []).append(found.name)
     for candidate in candidates:
         if candidate.kind != HYGIENE_IMAGE or not candidate.safe:
             result.kept.append((candidate.path, "not eligible for --apply"))
             continue
-        if images is None:
-            result.kept.append((candidate.path, f"image listing failed: {images_error}"))
+        try:
+            images = list(list_images())
+        except Exception as err:  # noqa: BLE001 - an unreadable listing keeps everything
+            result.kept.append(
+                (candidate.path, f"image listing failed: {str(err) or 'image listing failed'}")
+            )
             continue
-        if containers is None:
-            result.kept.append((candidate.path, f"container listing failed: {containers_error}"))
+        try:
+            containers = list(list_containers())
+        except Exception as err:  # noqa: BLE001 - an unreadable listing keeps everything
+            result.kept.append(
+                (
+                    candidate.path,
+                    f"container listing failed: {str(err) or 'container listing failed'}",
+                )
+            )
             continue
+        groups = _group_images(images)
+        used: dict[str, list[str]] = {}
+        for found in containers:
+            used.setdefault(_canon_image_id(found.image_id), []).append(found.name)
         group = groups.get(_canon_image_id(candidate.path))
         if group is None:
             result.kept.append((candidate.path, "no longer listed"))
@@ -1160,7 +1163,7 @@ def apply_images(candidates, *, rules, list_images, list_containers, keep_tags, 
             result.kept.append((candidate.path, "no single image rule covers it now"))
             continue
         assert rule.prefix is not None
-        keep = resolved.get(rule.name, KeepTags())
+        keep = resolved[rule.name]
         cutoff = None if rule.older_than_days is None else now - rule.older_than_days * DAY_S
         if keep.unresolved:
             sources = ", ".join(sorted(set(keep.unresolved)))

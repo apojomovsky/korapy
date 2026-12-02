@@ -236,12 +236,16 @@ plan twice. Kept images say why: "used by container
 (or the default branch), or "built `<n>`d ago, floor is
 `<m>`d".
 
-Apply re-lists both sides just before `docker rmi <id>`,
-re-resolves every rule's tags just as fresh, and keeps
-anything that became referenced, became needed, or cannot be
-resolved anymore. Removal names the ID, never the tag: a tag
-can move to a new image between plan and apply, an ID cannot,
-so a moved tag is never removed.
+Apply re-lists both sides before each non-force
+`docker rmi <id>`, re-resolves every rule's tags just as
+fresh, and keeps anything that became referenced, became
+needed, or cannot be resolved anymore. Removal names the ID,
+never the tag: a tag can move to a new image between plan
+and apply, an ID cannot, so a moved tag is never removed;
+a missing keep-tags entry for an image rule refuses with
+exit 4 instead of reading as no worktree needing anything.
+The non-force removal is a second guard: the daemon refuses
+an image a container started using.
 
 ### 4.3 Session rules
 
@@ -329,9 +333,11 @@ goes through an injectable seam, following the `gc.git`,
   `disk.newest_mtime` walk shape; tests inject canned trees.
 - `list_images()` and `list_containers()` wrap the two
   Docker reads, one listing across rules (production unions
-  the per-prefix `reference=` filters). Production parses
-  the `--format` output; tests inject canned rows. Nothing
-  in core imports Docker or runs a subprocess.
+  the per-prefix `reference=` filters), called fresh before
+  each candidate at apply time so a tag that moves or a
+  container that starts mid-apply is caught. Production
+  parses the `--format` output; tests inject canned rows.
+  Nothing in core imports Docker or runs a subprocess.
 - `resolve_tag(command, subject)` runs the rule's one
   `tag_resolver` command, once per live worktree (subject is
   the path) plus once for the default branch (subject is the
@@ -340,11 +346,13 @@ goes through an injectable seam, following the `gc.git`,
   default, like every seam that answers what is safe.
 - `remove_path(path)` reuses the contained remover shape
   (inside declared roots, never a root itself, never a
-  symlink). `remove_image(image_id)` runs `docker rmi`
-  through the injected `run` seam. Both are required
-  arguments with no default: a caller that passes nothing
-  fails closed instead of falling back to a real deletion,
-  the AGENTS.md destructive-seam rule.
+  symlink). `remove_image(image_id)` runs non-force
+  `docker rmi <id>` through the injected `run` seam, naming
+  the ID never a tag, so the daemon refuses an image a
+  container started using as a second guard. Both are
+  required arguments with no default: a caller that passes
+  nothing fails closed instead of falling back to a real
+  deletion, the AGENTS.md destructive-seam rule.
 - `live()` (the `(repo, number)` tickets) and registry
   entries reuse the `disk.plan` inputs unchanged.
 

@@ -178,7 +178,10 @@ default branch to the `repository:tag` it needs, and an optional
 strict: an unknown key, a bad selector, a missing `tag_resolver`,
 a prefix that does not start
 with the rule's repo, and overlapping image prefixes are all
-configuration errors (exit 4) that refuse the whole load. Roots must
+configuration errors (exit 4) that refuse the whole load. Planning
+and apply refuse the same way when an image rule's tags were never
+resolved for the live worktrees and the default branch, instead of
+reading the gap as no worktree needing anything. Roots must
 sit strictly below their base and never touch protected ground
 (home, clones, worktree roots, state, sessions, cache, ledgers).
 Details: [`15-project-hygiene.md`](15-project-hygiene.md).

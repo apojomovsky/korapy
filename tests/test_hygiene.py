@@ -512,7 +512,7 @@ DAY = 24 * 60 * 60
 NOW = 1_700_000_000.0
 
 
-def plan_rules(raw, roots=None, entries=(), now=NOW):
+def plan_rules(raw, roots=None, entries=(), now=NOW, keep_tags=None):
     """`hygiene.plan` over `raw` tables with a fake `scan` (no filesystem)."""
     rules = hygiene.check_table(raw, "korapy.toml")
     if roots is None:
@@ -522,7 +522,7 @@ def plan_rules(raw, roots=None, entries=(), now=NOW):
     def scan(root):
         return list(by_root.get(root, []))
 
-    return hygiene.plan(rules, roots, now=now, scan=scan)
+    return hygiene.plan(rules, roots, now=now, scan=scan, keep_tags=keep_tags)
 
 
 def entry(path, *, mtime, size=100, symlink=False, realpath=None):
@@ -779,7 +779,10 @@ class DirPlanSizeCase(unittest.TestCase):
 
 class DirPlanScopeCase(unittest.TestCase):
     def test_image_rules_are_skipped(self):
-        candidates, notes = plan_rules({"acme-images": image_rule()})
+        candidates, notes = plan_rules(
+            {"acme-images": image_rule()},
+            keep_tags={"acme-images": hygiene.KeepTags()},
+        )
         self.assertEqual(candidates, ())
         self.assertEqual(notes, ())
 
@@ -830,7 +833,9 @@ def live_entry(repo, number):
     }
 
 
-def session_plan(raw, entries_by_root, *, entries=(), live=frozenset(), now=NOW, roots=None):
+def session_plan(
+    raw, entries_by_root, *, entries=(), live=frozenset(), now=NOW, roots=None, keep_tags=None
+):
     """`hygiene.plan` over `raw` tables with a fake `scan` and registry data."""
     rules = hygiene.check_table(raw, "korapy.toml")
     if roots is None:
@@ -839,7 +844,9 @@ def session_plan(raw, entries_by_root, *, entries=(), live=frozenset(), now=NOW,
     def scan(root):
         return list(entries_by_root.get(root, []))
 
-    return hygiene.plan(rules, roots, now=now, scan=scan, entries=list(entries), live=live)
+    return hygiene.plan(
+        rules, roots, now=now, scan=scan, entries=list(entries), live=live, keep_tags=keep_tags
+    )
 
 
 def leaf(root, name, *, mtime, size=500, symlink=False, realpath=None):
@@ -1141,7 +1148,11 @@ class SessionPlanScopeCase(unittest.TestCase):
         self.assertIn("is a symlink", notes[0])
 
     def test_image_rules_are_still_skipped(self):
-        candidates, notes = session_plan({"acme-images": image_rule()}, {})
+        candidates, notes = session_plan(
+            {"acme-images": image_rule()},
+            {},
+            keep_tags={"acme-images": hygiene.KeepTags()},
+        )
         self.assertEqual(candidates, ())
         self.assertEqual(notes, ())
 
@@ -1236,6 +1247,7 @@ class ImagePlanProofCase(unittest.TestCase):
         candidates, _notes = image_plan(
             {"acme-images": image_rule(older_than_days=3)},
             images=[image_row("acme-dev", "aa00001", image_id="deadbee", created=NOW - 8 * DAY)],
+            keep_tags={"acme-images": hygiene.KeepTags()},
         )
         (found,) = candidates
         self.assertEqual(
@@ -1255,6 +1267,7 @@ class ImagePlanProofCase(unittest.TestCase):
                 image_row("acme-dev", "aa00001", image_id="deadbee", created=NOW - 8 * DAY),
                 image_row("acme-dev", "aa00002", image_id="deadbee", created=NOW - 8 * DAY),
             ],
+            keep_tags={"acme-images": hygiene.KeepTags()},
         )
         (found,) = candidates
         self.assertTrue(found.safe)
@@ -1266,6 +1279,7 @@ class ImagePlanProofCase(unittest.TestCase):
             {"acme-images": image_rule(older_than_days=3)},
             images=[image_row("acme-dev", "aa00001", image_id="deadbee", created=NOW - 8 * DAY)],
             containers=[container("web", "deadbee")],
+            keep_tags={"acme-images": hygiene.KeepTags()},
         )
         (found,) = candidates
         self.assertEqual(found.kind, "hygiene-image")
@@ -1277,6 +1291,7 @@ class ImagePlanProofCase(unittest.TestCase):
         candidates, _notes = image_plan(
             {"acme-images": image_rule(older_than_days=3)},
             images=[image_row("acme-dev", "aa00003", image_id="facefeed", created=NOW - 1 * DAY)],
+            keep_tags={"acme-images": hygiene.KeepTags()},
         )
         (found,) = candidates
         self.assertFalse(found.safe)
@@ -1287,6 +1302,7 @@ class ImagePlanProofCase(unittest.TestCase):
         candidates, _notes = image_plan(
             {"acme-images": image_rule(older_than_days=3)},
             images=[image_row("acme-dev", "aa00003", image_id="facefeed", created=NOW - 3 * DAY)],
+            keep_tags={"acme-images": hygiene.KeepTags()},
         )
         (found,) = candidates
         self.assertFalse(found.safe)
@@ -1295,6 +1311,7 @@ class ImagePlanProofCase(unittest.TestCase):
         candidates, _notes = image_plan(
             {"acme-images": image_rule(older_than_days=3)},
             images=[image_row("acme-dev", "aa00003", image_id="facefeed", created=NOW + DAY)],
+            keep_tags={"acme-images": hygiene.KeepTags()},
         )
         (found,) = candidates
         self.assertFalse(found.safe)
@@ -1304,6 +1321,7 @@ class ImagePlanProofCase(unittest.TestCase):
         candidates, _notes = image_plan(
             {"acme-images": image_rule()},
             images=[image_row("acme-dev", "aa00001", image_id="deadbee", created=NOW - DAY)],
+            keep_tags={"acme-images": hygiene.KeepTags()},
         )
         (found,) = candidates
         self.assertTrue(found.safe)
@@ -1313,6 +1331,7 @@ class ImagePlanProofCase(unittest.TestCase):
         candidates, _notes = image_plan(
             {"acme-images": image_rule(older_than_days=3)},
             images=[image_row("acme-dev", "aa00001", image_id="deadbee", created=None)],
+            keep_tags={"acme-images": hygiene.KeepTags()},
         )
         (found,) = candidates
         self.assertFalse(found.safe)
@@ -1322,6 +1341,7 @@ class ImagePlanProofCase(unittest.TestCase):
         candidates, _notes = image_plan(
             {"acme-images": image_rule()},
             images=[image_row("acme-dev", "aa00001", image_id="deadbee", created=None)],
+            keep_tags={"acme-images": hygiene.KeepTags()},
         )
         (found,) = candidates
         self.assertTrue(found.safe)
@@ -1333,6 +1353,7 @@ class ImagePlanProofCase(unittest.TestCase):
                 image_row("acme-dev", "aa00001", image_id="deadbee", created=NOW - 8 * DAY),
                 image_row("acme-dev", "aa00002", image_id="sha256:deadbee", created=NOW - 8 * DAY),
             ],
+            keep_tags={"acme-images": hygiene.KeepTags()},
         )
         (found,) = candidates
         self.assertTrue(found.safe)
@@ -1344,6 +1365,7 @@ class ImagePlanProofCase(unittest.TestCase):
         candidates, _notes = image_plan(
             {"acme-images": image_rule(older_than_days=0)},
             images=[image_row("acme-dev", "aa00001", image_id="deadbee", created=NOW - DAY)],
+            keep_tags={"acme-images": hygiene.KeepTags()},
         )
         (found,) = candidates
         self.assertTrue(found.safe)
@@ -1354,6 +1376,7 @@ class ImagePlanScopeCase(unittest.TestCase):
         candidates, notes = image_plan(
             {"acme-images": image_rule(older_than_days=3)},
             images=[image_row("other-dev", "bb00001", image_id="cafe", created=NOW - 8 * DAY)],
+            keep_tags={"acme-images": hygiene.KeepTags()},
         )
         self.assertEqual(candidates, ())
         self.assertEqual(notes, ())
@@ -1365,6 +1388,7 @@ class ImagePlanScopeCase(unittest.TestCase):
                 image_row("acme-dev", "aa00001", image_id="deadbee", created=NOW - 8 * DAY),
                 image_row("other-dev", "bb00001", image_id="deadbee", created=NOW - 8 * DAY),
             ],
+            keep_tags={"acme-images": hygiene.KeepTags()},
         )
         self.assertEqual(candidates, ())
         self.assertEqual(len(notes), 1)
@@ -1376,6 +1400,7 @@ class ImagePlanScopeCase(unittest.TestCase):
             {"acme-images": image_rule(older_than_days=3)},
             images=[image_row("acme-dev", "aa00001", image_id="deadbee", created=NOW - 8 * DAY)],
             roots={},
+            keep_tags={"acme-images": hygiene.KeepTags()},
         )
         (found,) = candidates
         self.assertTrue(found.safe)
@@ -1385,6 +1410,7 @@ class ImagePlanScopeCase(unittest.TestCase):
             {"acme-images": image_rule(older_than_days=3)},
             images=[image_row("acme-dev", "aa00001", image_id="deadbee", created=NOW - 8 * DAY)],
             containers=[container("web", "sha256:deadbee")],
+            keep_tags={"acme-images": hygiene.KeepTags()},
         )
         (found,) = candidates
         self.assertFalse(found.safe)
@@ -1395,6 +1421,7 @@ class ImagePlanScopeCase(unittest.TestCase):
             {"acme-images": image_rule(older_than_days=3)},
             images=[image_row("acme-dev", "aa00001", image_id="deadbee", created=NOW - 8 * DAY)],
             containers=[container("web", "deadbee"), container("worker", "deadbee")],
+            keep_tags={"acme-images": hygiene.KeepTags()},
         )
         (found,) = candidates
         self.assertFalse(found.safe)
@@ -1415,6 +1442,7 @@ class ImagePlanScopeCase(unittest.TestCase):
             now=NOW,
             scan=lambda root: [entry("/cache/acme/scratch/run-4", mtime=NOW - 9 * DAY, size=100)],
             images=[image_row("acme-dev", "aa00001", image_id="deadbee", created=NOW - 8 * DAY)],
+            keep_tags={"acme-images": hygiene.KeepTags()},
         )
         by_path = {found.path: found for found in candidates}
         self.assertTrue(by_path["/cache/acme/scratch/run-4"].safe)
@@ -1623,6 +1651,23 @@ class ImageKeepTagsPlanCase(unittest.TestCase):
                 keep_tags={"acme-scratch": hygiene.KeepTags()},
             )
 
+    def test_missing_keep_entry_is_refused(self):
+        rows = [image_row("acme-dev", "abc123", image_id="deadbee", created=NOW - 8 * DAY)]
+        with self.assertRaisesRegex(settings.SettingsError, "has no keep-tags"):
+            image_plan({"acme-images": image_rule()}, images=rows)
+        with self.assertRaisesRegex(settings.SettingsError, "has no keep-tags"):
+            image_plan(
+                {"acme-images": image_rule()},
+                images=rows,
+                keep_tags={},
+            )
+        with self.assertRaisesRegex(settings.SettingsError, "has no keep-tags"):
+            image_plan(
+                {"acme-images": image_rule()},
+                images=rows,
+                keep_tags=None,
+            )
+
 
 class ApplyImagesCase(unittest.TestCase):
     def apply(self, raw, candidates, *, images, containers=(), keep_tags=None):
@@ -1651,7 +1696,12 @@ class ApplyImagesCase(unittest.TestCase):
             image_row("acme-dev", "aa00001", image_id="deadbee", created=NOW - 8 * DAY),
             image_row("acme-dev", "aa00002", image_id="deadbee", created=NOW - 8 * DAY),
         ]
-        result, removed = self.apply(raw, self.planned_safe(raw, images=rows), images=rows)
+        result, removed = self.apply(
+            raw,
+            self.planned_safe(raw, images=rows, keep_tags={"acme-images": hygiene.KeepTags()}),
+            images=rows,
+            keep_tags={"acme-images": hygiene.KeepTags()},
+        )
         self.assertEqual(removed, ["deadbee"])
         self.assertEqual(result.removed, ["deadbee"])
         self.assertEqual(result.kept, [])
@@ -1661,9 +1711,10 @@ class ApplyImagesCase(unittest.TestCase):
         rows = [image_row("acme-dev", "aa00001", image_id="deadbee", created=NOW - 8 * DAY)]
         result, removed = self.apply(
             raw,
-            self.planned_safe(raw, images=rows),
+            self.planned_safe(raw, images=rows, keep_tags={"acme-images": hygiene.KeepTags()}),
             images=rows,
             containers=[container("web", "deadbee")],
+            keep_tags={"acme-images": hygiene.KeepTags()},
         )
         self.assertEqual(removed, [])
         self.assertEqual(result.removed, [])
@@ -1681,7 +1732,7 @@ class ApplyImagesCase(unittest.TestCase):
         ]
         result, removed = self.apply(
             raw,
-            self.planned_safe(raw, images=planned),
+            self.planned_safe(raw, images=planned, keep_tags={"acme-images": hygiene.KeepTags()}),
             images=fresh,
             keep_tags=keep_for(
                 "acme-images",
@@ -1702,7 +1753,12 @@ class ApplyImagesCase(unittest.TestCase):
             image_row("<none>", "<none>", image_id="deadbee", created=NOW - 8 * DAY),
             image_row("acme-dev", "aa00001", image_id="cafe00", created=NOW - 8 * DAY),
         ]
-        result, removed = self.apply(raw, self.planned_safe(raw, images=planned), images=fresh)
+        result, removed = self.apply(
+            raw,
+            self.planned_safe(raw, images=planned, keep_tags={"acme-images": hygiene.KeepTags()}),
+            images=fresh,
+            keep_tags={"acme-images": hygiene.KeepTags()},
+        )
         self.assertEqual(removed, [])
         ((path, _reason),) = result.kept
         self.assertEqual(path, "deadbee")
@@ -1714,7 +1770,12 @@ class ApplyImagesCase(unittest.TestCase):
     def test_missing_id_is_kept(self):
         raw = {"acme-images": image_rule(older_than_days=3)}
         planned = [image_row("acme-dev", "aa00001", image_id="deadbee", created=NOW - 8 * DAY)]
-        result, removed = self.apply(raw, self.planned_safe(raw, images=planned), images=[])
+        result, removed = self.apply(
+            raw,
+            self.planned_safe(raw, images=planned, keep_tags={"acme-images": hygiene.KeepTags()}),
+            images=[],
+            keep_tags={"acme-images": hygiene.KeepTags()},
+        )
         self.assertEqual(removed, [])
         self.assertEqual(result.kept, [("deadbee", "no longer listed")])
 
@@ -1724,7 +1785,12 @@ class ApplyImagesCase(unittest.TestCase):
         fresh = planned + [
             image_row("other-dev", "bb00001", image_id="deadbee", created=NOW - 8 * DAY)
         ]
-        result, removed = self.apply(raw, self.planned_safe(raw, images=planned), images=fresh)
+        result, removed = self.apply(
+            raw,
+            self.planned_safe(raw, images=planned, keep_tags={"acme-images": hygiene.KeepTags()}),
+            images=fresh,
+            keep_tags={"acme-images": hygiene.KeepTags()},
+        )
         self.assertEqual(removed, [])
         ((path, reason),) = result.kept
         self.assertEqual(path, "deadbee")
@@ -1734,7 +1800,12 @@ class ApplyImagesCase(unittest.TestCase):
         raw = {"acme-images": image_rule(older_than_days=3)}
         planned = [image_row("acme-dev", "aa00001", image_id="deadbee", created=NOW - 8 * DAY)]
         fresh = [image_row("acme-dev", "aa00001", image_id="deadbee", created=None)]
-        result, removed = self.apply(raw, self.planned_safe(raw, images=planned), images=fresh)
+        result, removed = self.apply(
+            raw,
+            self.planned_safe(raw, images=planned, keep_tags={"acme-images": hygiene.KeepTags()}),
+            images=fresh,
+            keep_tags={"acme-images": hygiene.KeepTags()},
+        )
         self.assertEqual(removed, [])
         ((path, reason),) = result.kept
         self.assertEqual(path, "deadbee")
@@ -1756,11 +1827,11 @@ class ApplyImagesCase(unittest.TestCase):
             removed.append(image_id)
 
         result = hygiene.apply_images(
-            self.planned_safe(raw, images=rows),
+            self.planned_safe(raw, images=rows, keep_tags={"acme-images": hygiene.KeepTags()}),
             rules=rules,
             list_images=lambda: list(rows),
             list_containers=lambda: [],
-            keep_tags=None,
+            keep_tags={"acme-images": hygiene.KeepTags()},
             remove_image=remove,
             now=NOW,
         )
@@ -1775,7 +1846,11 @@ class ApplyImagesCase(unittest.TestCase):
         kept_row = hygiene.Candidate(hygiene.HYGIENE_IMAGE, "deadbee", 200, "kept: used", False)
         foreign = hygiene.Candidate(hygiene.HYGIENE_DIR, "/cache/x", 10, "safe", True)
         result, removed = self.apply(
-            raw, [kept_row, foreign] + self.planned_safe(raw, images=rows), images=rows
+            raw,
+            [kept_row, foreign]
+            + self.planned_safe(raw, images=rows, keep_tags={"acme-images": hygiene.KeepTags()}),
+            images=rows,
+            keep_tags={"acme-images": hygiene.KeepTags()},
         )
         self.assertEqual(removed, ["deadbee"])
         self.assertEqual(result.removed, ["deadbee"])
@@ -1792,7 +1867,7 @@ class ApplyImagesCase(unittest.TestCase):
         rows = [image_row("acme-dev", "aa00001", image_id="deadbee", created=NOW - 8 * DAY)]
         result, removed = self.apply(
             raw,
-            self.planned_safe(raw, images=rows),
+            self.planned_safe(raw, images=rows, keep_tags={"acme-images": hygiene.KeepTags()}),
             images=rows,
             keep_tags=keep_for(
                 "acme-images",
@@ -1809,7 +1884,9 @@ class ApplyImagesCase(unittest.TestCase):
         raw = {"acme-images": image_rule(older_than_days=3)}
         rows = [image_row("acme-dev", "aa00001", image_id="deadbee", created=NOW - 8 * DAY)]
         rules = hygiene.check_table(raw, "korapy.toml")
-        candidates = self.planned_safe(raw, images=rows)
+        candidates = self.planned_safe(
+            raw, images=rows, keep_tags={"acme-images": hygiene.KeepTags()}
+        )
 
         def failing():
             raise OSError("daemon down")
@@ -1819,7 +1896,7 @@ class ApplyImagesCase(unittest.TestCase):
             rules=rules,
             list_images=failing,
             list_containers=lambda: [],
-            keep_tags=None,
+            keep_tags={"acme-images": hygiene.KeepTags()},
             remove_image=lambda image_id: None,
             now=NOW,
         )
@@ -1831,7 +1908,7 @@ class ApplyImagesCase(unittest.TestCase):
             rules=rules,
             list_images=lambda: list(rows),
             list_containers=failing,
-            keep_tags=None,
+            keep_tags={"acme-images": hygiene.KeepTags()},
             remove_image=lambda image_id: None,
             now=NOW,
         )
@@ -1844,10 +1921,65 @@ class ApplyImagesCase(unittest.TestCase):
         with self.assertRaisesRegex(settings.SettingsError, "no-such-rule"):
             self.apply(
                 raw,
-                self.planned_safe(raw, images=rows),
+                self.planned_safe(raw, images=rows, keep_tags={"acme-images": hygiene.KeepTags()}),
                 images=rows,
                 keep_tags={"no-such-rule": hygiene.KeepTags()},
             )
+
+    def test_missing_keep_entry_is_refused(self):
+        raw = {"acme-images": image_rule(older_than_days=3)}
+        rows = [image_row("acme-dev", "aa00001", image_id="deadbee", created=NOW - 8 * DAY)]
+        candidates = self.planned_safe(
+            raw, images=rows, keep_tags={"acme-images": hygiene.KeepTags()}
+        )
+        rules = hygiene.check_table(raw, "korapy.toml")
+        for missing in (None, {}):
+            with self.subTest(keep_tags=missing):
+                with self.assertRaisesRegex(settings.SettingsError, "has no keep-tags"):
+                    hygiene.apply_images(
+                        candidates,
+                        rules=rules,
+                        list_images=lambda: list(rows),
+                        list_containers=lambda: [],
+                        keep_tags=missing,
+                        remove_image=lambda image_id: None,
+                        now=NOW,
+                    )
+
+    def test_container_starting_mid_apply_keeps_only_the_second_id(self):
+        raw = {"acme-images": image_rule(older_than_days=3)}
+        rows = [
+            image_row("acme-dev", "aa00001", image_id="aaa111", created=NOW - 8 * DAY),
+            image_row("acme-dev", "bb00001", image_id="zzz999", created=NOW - 8 * DAY),
+        ]
+        keep = {"acme-images": hygiene.KeepTags()}
+        candidates = self.planned_safe(raw, images=rows, keep_tags=keep)
+        self.assertEqual([found.path for found in candidates], ["aaa111", "zzz999"])
+        rules = hygiene.check_table(raw, "korapy.toml")
+        removed = []
+        calls = []
+
+        def list_containers():
+            calls.append(1)
+            if len(calls) == 1:
+                return []
+            return [container("web", "zzz999")]
+
+        result = hygiene.apply_images(
+            candidates,
+            rules=rules,
+            list_images=lambda: list(rows),
+            list_containers=list_containers,
+            keep_tags=keep,
+            remove_image=removed.append,
+            now=NOW,
+        )
+        self.assertEqual(removed, ["aaa111"])
+        self.assertEqual(result.removed, ["aaa111"])
+        ((path, reason),) = result.kept
+        self.assertEqual(path, "zzz999")
+        self.assertIn("web", reason)
+        self.assertIn("now", reason)
 
 
 class DestructiveSeamGuardCase(unittest.TestCase):
