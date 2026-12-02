@@ -240,18 +240,18 @@ class ExitCodeAuditTest(unittest.TestCase):
         self.assertEqual(sorted(self.manifest["verbs"]["exit_codes"]), [0, 4])
 
     def test_replays_inner_marks_the_open_code_sets(self):
-        """Only `heavy run` returns a code outside its listed ones.
+        """Only `heavy run` and `lane run` return a code outside listed ones.
 
-        The row replays the queued command's mapped exit code, so its
-        code set is open: a generated adapter must not treat the
-        listed codes as exhaustive there. Every other row is a closed
-        set, checked by the module scan below.
+        Each row replays its inner command's exit code, so its code
+        set is open: a generated adapter must not treat the listed
+        codes as exhaustive there. Every other row is a closed set,
+        checked by the module scan below.
         """
         for name, entry in self.manifest.items():
             with self.subTest(verb=name):
                 self.assertIsInstance(entry["replays_inner"], bool, name)
         marked = sorted(name for name, entry in self.manifest.items() if entry["replays_inner"])
-        self.assertEqual(marked, ["heavy run"])
+        self.assertEqual(marked, ["heavy run", "lane run"])
 
 
 class ModuleExitCodeScanTest(unittest.TestCase):
@@ -266,9 +266,9 @@ class ModuleExitCodeScanTest(unittest.TestCase):
     Dynamic replays (`return code`, `return err.exit_code`,
     `return result.exit_code`) are invisible to this scan; the
     coord per-verb test and the runtime spot checks cover those
-    paths instead. A row with `replays_inner` (`heavy run`) declares
-    its code set open: the spot test pins that the replayed code can
-    sit outside the listed ones.
+    paths instead. A row with `replays_inner` (`heavy run`, `lane
+    run`) declares its code set open: the spot tests pin that the
+    replayed code can sit outside the listed ones.
 
     Coverage is at group-union granularity: where one module serves
     several verbs with different contracts (quota, drive, hub), a verb
@@ -300,6 +300,7 @@ class ModuleExitCodeScanTest(unittest.TestCase):
         "hub": (("hubcli", None), ("hub", None)),
         "init": (("init", None),),
         "uninit": (("init", None),),
+        "lane": (("lanecli", None),),
         "launch": (("launchcli", "cmd_launch"),),
         "resume": (("launchcli", "cmd_resume"),),
         "stop": (("launchcli", "cmd_stop"),),

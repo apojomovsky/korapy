@@ -6,6 +6,7 @@ decided against live state, never a cached count: every start, skip and
 resume is explained by the returned verdict.
 """
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 
@@ -15,6 +16,8 @@ from korapy import settings
 DEFAULT_TOTAL_CAP = 4
 #: Slots admitted per repo; zero means no per-repo cap.
 DEFAULT_REPO_CAP = 0
+#: Load per cpu above this factor times the core count refuses fresh starts.
+DEFAULT_MAX_LOAD_FACTOR = 1.2
 
 settings.register(
     "admission.total_cap",
@@ -25,12 +28,22 @@ settings.register(
 settings.register(
     "admission.repo_cap", int, DEFAULT_REPO_CAP, "live plus pending agents per repo (0 means none)"
 )
+settings.register(
+    "admission.max_load_factor",
+    float,
+    DEFAULT_MAX_LOAD_FACTOR,
+    "one-minute load per cpu above this refuses fresh starts",
+)
 
 #: Verdict codes. Stable strings: callers branch on them.
 OK = "ok"
 PROJECT_CEILING = "project-ceiling"
 REPO_CAP = "repo-cap"
 TOTAL_FULL = "total-full"
+LOAD = "load"
+
+#: Request kinds that start a fresh agent: only these wait for the load.
+FRESH_KINDS = ("start", "research")
 
 
 class LimitsError(Exception):
@@ -106,6 +119,40 @@ def bounds(entry):
     """
     entry = entry or {}
     return entry.get("floor", 0), entry.get("ceiling")
+
+
+def check_load_factor(value):
+    """`value` as a usable load factor, else a LimitsError naming it.
+
+    The one check for `admission.max_load_factor`: the drive and launch
+    gates resolve through it, so a zero, negative, non-finite or
+    non-numeric factor refuses the pass (exit 4) instead of silently
+    passing or blocking everything.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise LimitsError(f"admission.max_load_factor {value!r} must be a number above zero")
+    if not math.isfinite(value) or value <= 0:
+        raise LimitsError(f"admission.max_load_factor {value!r} must be a number above zero")
+    return float(value)
+
+
+def load_refusal(load_per_cpu, max_load_factor, *, described):
+    """The refusal reason when `load_per_cpu` trips the factor, else None.
+
+    Pure: the caller passes the measured load per cpu (None reading as
+    unknown, which never blocks) and the checked factor in, so no
+    reading here can go stale. A hot host refuses with the numbers, so
+    `drive --plan` and the pass summary report it like any other gate.
+    """
+    factor = check_load_factor(max_load_factor)
+    if load_per_cpu is None:
+        return None
+    if load_per_cpu > factor:
+        return (
+            f"{described} refused: host load {load_per_cpu:.1f} per cpu "
+            f"above max {factor:.1f}, new starts wait for the load to drop"
+        )
+    return None
 
 
 def admit(request, state, limits):

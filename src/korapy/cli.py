@@ -21,6 +21,7 @@ from korapy import (
     heavycli,
     hubcli,
     init,
+    lanecli,
     launch,
     launchcli,
     leakcli,
@@ -389,6 +390,7 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_parser(sub)
     snapshot.add_parser(sub)
     syncli.add_parser(sub)
+    lanecli.add_parser(sub)
     leakcli.add_parser(sub)
     takeoffcli.add_parser(sub)
     mirrorcli.add_parser(sub)

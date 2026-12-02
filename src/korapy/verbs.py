@@ -27,11 +27,12 @@ entry's version in the same PR.
 
 The parser, `docs/commands.md`, the help text and `korapy verbs
 --json` are checked against this table (see `tests/test_verbs.py`),
-so a verb added to one and not the other fails. `heavy run` is the
-one row with ``replays_inner``: it returns the queued command's
-mapped exit code (a public code passes through, anything else is 1),
-so it can exit with a code outside its listed ones, and a replayed
-75 is indistinguishable from a lane-wait 75.
+so a verb added to one and not the other fails. `heavy run` and
+`lane run` are the rows with ``replays_inner``: each returns its
+inner command's exit code (`heavy run` maps it to a public code,
+`lane run` passes it through unchanged), so either can exit with a
+code outside its listed ones, and a replayed 75 is
+indistinguishable from a lane-wait 75.
 """
 
 import argparse
@@ -857,6 +858,18 @@ VERBS: tuple[Verb, ...] = (
         "no_json_reason": None,
         "replays_inner": False,
         "exit_codes": [0, 1, 3, 4],
+    },
+    {
+        "name": "lane run",
+        "summary": "take one lane slot and run the command",
+        "args": ["command"],
+        "flags": ["--name", "--wait-s"],
+        "access": "write",
+        "supports_json": False,
+        "json_schema": None,
+        "no_json_reason": None,
+        "replays_inner": True,
+        "exit_codes": [0, 4, 75],
     },
     {
         "name": "quota",
