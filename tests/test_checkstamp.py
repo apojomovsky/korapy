@@ -71,13 +71,14 @@ class Status(unittest.TestCase):
 
 
 class OneProof(unittest.TestCase):
-    """One proof per tree: every later stage reads the same stamp.
+    """One proof per tree: every later stage reads the same stamp file.
 
-    The stamp records the interpreter set that ran; a reader needing a
-    subset reuses a superset's proof, so the pinned local run, the
-    matrix, the takeoff ritual and the push gate all share one file.
-    A subset proof never covers a superset need, and a hook-shaped
-    line is corrupt, never proof.
+    Each tree keeps its own file, so agents on other trees never evict
+    it. The stamp records the interpreter set that ran; a reader
+    needing a subset reuses a superset's proof, so the pinned local
+    run, the matrix, the takeoff ritual and the push gate all read one
+    file per tree. A subset proof never covers a superset need, and a
+    hook-shaped line is corrupt, never proof.
     """
 
     def covers(self, text, *, required=("3.14",)):
@@ -264,11 +265,32 @@ class PinnedPythonAgreement(unittest.TestCase):
 
 
 class StampPath(unittest.TestCase):
-    def test_the_stamp_lives_under_the_cache_dir(self):
+    def test_each_tree_keeps_its_own_stamp_file(self):
         env = {"KORAPY_CACHE": "/tmp/cache-for-a-stamp-test"}
         self.assertEqual(
-            checkstamp.stamp_path(env),
-            os.path.join("/tmp/cache-for-a-stamp-test", checkstamp.STAMP_NAME),
+            checkstamp.stamp_path(TREE, env),
+            os.path.join("/tmp/cache-for-a-stamp-test", f"{checkstamp.STAMP_NAME}-{TREE}"),
+        )
+        self.assertNotEqual(
+            checkstamp.stamp_path(TREE, env), checkstamp.stamp_path(OTHER_TREE, env)
+        )
+
+    def test_a_foreign_tree_proof_never_reads_as_this_tree(self):
+        # Two agents on different trees write side by side: neither
+        # evicts the other, and each tree reads only its own file.
+        seen = {}
+
+        def read(path):
+            if path not in seen:
+                raise OSError("no stamp")
+            return seen[path]
+
+        env = {"KORAPY_CACHE": "/tmp/cache-for-a-stamp-test"}
+        seen[checkstamp.stamp_path(OTHER_TREE, env)] = fresh_text(tree=OTHER_TREE)
+        self.assertEqual(checkstamp.read_stamp(TREE, env, read), "")
+        seen[checkstamp.stamp_path(TREE, env)] = fresh_text()
+        self.assertTrue(
+            checkstamp.stamp_covers(checkstamp.read_stamp(TREE, env, read), TREE, PYTHONS, NOW)
         )
 
     def test_the_makefile_writes_the_same_stamp_name(self):

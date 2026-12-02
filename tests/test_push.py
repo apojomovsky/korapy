@@ -400,7 +400,7 @@ class RecordPassTest(unittest.TestCase):
         env = {"KORAPY_STATE": "/tmp/x", "KORAPY_CACHE": "/tmp/c"}
         self.assertTrue(push.record_pass(tree=self.TREE, env=env, write=write, now=self.NOW))
         ((path, text),) = calls
-        self.assertEqual(path, checkstamp.stamp_path(env))
+        self.assertEqual(path, checkstamp.stamp_path(self.TREE, env))
         self.assertTrue(
             checkstamp.stamp_covers(text, self.TREE, checkstamp.LOCAL_PYTHONS, self.NOW)
         )

@@ -190,10 +190,9 @@ class StampReuse(TicketWorktree):
         return self.run_git(self.tree, "rev-parse", "HEAD^{tree}").stdout.strip()
 
     def write_stamp(self, tree=None, pythons="3.11 3.14", now=None):
-        text = checkstamp.format_stamp(
-            tree or self.tree_hash(), pythons, now if now is not None else time.time()
-        )
-        path = Path(checkstamp.stamp_path())
+        resolved = tree or self.tree_hash()
+        text = checkstamp.format_stamp(resolved, pythons, now if now is not None else time.time())
+        path = Path(checkstamp.stamp_path(resolved))
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
 

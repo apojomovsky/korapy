@@ -3,7 +3,9 @@
 `make check` runs the suite once per supported interpreter (the pinned
 one locally, the matrix with `MATRIX=1`); `make pre-pr-check TEST=1`
 used to run it yet again. After a green run the Makefile writes one
-stamp line under the cache dir: `<tree> <pythons...> <epoch>`. The
+stamp line, `<tree> <pythons...> <epoch>`, to that tree's own file
+under the cache dir (`stamp_path`, one file per tree, so agents on
+other trees never evict it). The
 tree is `HEAD^{tree}` of the checkout, which names every tracked file;
 every gate refuses a dirty tree before the stamp is ever read, so the
 tree alone identifies the tested content. The stamp proves only the
@@ -26,6 +28,8 @@ import os
 
 from korapy import paths
 
+#: The stamp file prefix: the full name appends `-<tree>`, so every
+#: tree keeps its own proof.
 STAMP_NAME = "korapy-check-stamp"
 
 #: A proof older than this is spent: the tree is identical, but the host
@@ -43,10 +47,16 @@ MATRIX_PYTHONS = ("3.11", "3.14")
 LOCAL_PYTHONS = ("3.14",)
 
 
-def stamp_path(env=None):
-    """The stamp file: `STAMP_NAME` under the cache dir, resolved here only."""
+def stamp_path(tree, env=None):
+    """The stamp file for `tree`: `STAMP_NAME-<tree>` under the cache dir.
+
+    One file per tree, resolved here only, so concurrent agents on
+    different trees never evict each other's proofs: a foreign tree's
+    proof is a file this tree never reads, not a line this tree
+    overwrites.
+    """
     env = os.environ if env is None else env
-    return os.path.join(paths.cache_dir(env), STAMP_NAME)
+    return os.path.join(paths.cache_dir(env), f"{STAMP_NAME}-{tree}")
 
 
 def read_text(path):
@@ -54,14 +64,18 @@ def read_text(path):
         return handle.read()
 
 
-def read_stamp(env=None, read=None):
-    """The stamp file text, "" when missing or unreadable.
+def read_stamp(tree, env=None, read=None):
+    """The stamp file text for `tree`, "" when missing or unreadable.
 
-    A miss, not an error: the caller runs the suite again.
+    A miss, not an error: the caller runs the suite again. An
+    unresolvable tree reads as a miss, never as a path outside the
+    cache dir.
     """
     read = read or read_text
+    if not tree:
+        return ""
     try:
-        return read(stamp_path(env)) or ""
+        return read(stamp_path(tree, env)) or ""
     except OSError:
         return ""
 

@@ -113,7 +113,7 @@ def record_pass(cwd=None, run=None, write=None, tree=None, env=None, now=None):
         return False
     try:
         write(
-            checkstamp.stamp_path(env),
+            checkstamp.stamp_path(tree, env),
             checkstamp.format_stamp(tree, checkstamp.LOCAL_PYTHONS, moment),
         )
     except OSError:
@@ -166,9 +166,10 @@ def hook_decision(cwd=None, run=None, matrix_read=None, env=None, now=None):
     cwd = cwd or os.getcwd()
     env = os.environ if env is None else env
     now = time.time() if now is None else now
+    tree = tree_hash(cwd, run, env)
     return proof_decision(
-        checkstamp.read_stamp(env, matrix_read),
-        tree=tree_hash(cwd, run, env),
+        checkstamp.read_stamp(tree, env, matrix_read),
+        tree=tree,
         now=now,
         dirty=working_dirty(cwd, run, env),
     )

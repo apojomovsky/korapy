@@ -165,7 +165,8 @@ def suite_proof_with(text, tree, pythons, now):
 
 def suite_proof(cwd, pythons):
     """`(True, detail)` when a fresh proof for this tree covers `pythons`."""
-    return suite_proof_with(checkstamp.read_stamp(), tree_hash(cwd), pythons, time.time())
+    tree = tree_hash(cwd)
+    return suite_proof_with(checkstamp.read_stamp(tree), tree, pythons, time.time())
 
 
 def main(argv=None):

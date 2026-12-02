@@ -244,7 +244,7 @@ class SharedProof(PrePush):
         if tree is None:
             tree = git(self.repo, "rev-parse", "HEAD^{tree}", env=self.env).stdout.strip()
         text = self.checkstamp.format_stamp(tree, pythons, self.time.time() if now is None else now)
-        (self.cache / self.checkstamp.STAMP_NAME).write_text(text, encoding="utf-8")
+        (self.cache / f"{self.checkstamp.STAMP_NAME}-{tree}").write_text(text, encoding="utf-8")
 
     def push(self, *args):
         return git(self.repo, "push", *args, env=self.proof_env)
@@ -334,7 +334,10 @@ class SharedProof(PrePush):
 
     def test_a_corrupt_proof_runs_the_suite(self):
         self.commit("chore: three", name="h")
-        (self.cache / self.checkstamp.STAMP_NAME).write_text("not-a-stamp\n", encoding="utf-8")
+        tree = git(self.repo, "rev-parse", "HEAD^{tree}", env=self.env).stdout.strip()
+        (self.cache / f"{self.checkstamp.STAMP_NAME}-{tree}").write_text(
+            "not-a-stamp\n", encoding="utf-8"
+        )
         r = self.push("origin", "master")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn("green proof", r.stdout + r.stderr)

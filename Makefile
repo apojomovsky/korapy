@@ -48,8 +48,8 @@ test-pinned: ## Run the suite once on the pinned interpreter, stamping the proof
 	  echo "test-pinned: suite passed on $(PINNED) (tree changed mid-run, no proof stamped)"; \
 	elif [ -z "$$(git status --porcelain)" ]; then \
 	  now=$$(date +%s) && \
-	  printf '%s %s %s\n' "$$tree_before" "$(PINNED)" "$$now" >"$$cache/korapy-check-stamp" && \
-	  echo "test-pinned: the green proof passed on $(PINNED) (proof in $$cache/korapy-check-stamp)"; \
+	  printf '%s %s %s\n' "$$tree_before" "$(PINNED)" "$$now" >"$$cache/korapy-check-stamp-$$tree_before" && \
+	  echo "test-pinned: the green proof passed on $(PINNED) (proof in $$cache/korapy-check-stamp-$$tree_before)"; \
 	else \
 	  echo "test-pinned: suite passed on $(PINNED) (tree is dirty, no proof stamped)"; \
 	fi
@@ -72,8 +72,8 @@ test-matrix: ## Run the suite on every supported Python in parallel (PYTHONS="3.
 	  echo "test-matrix: suite passed on $(PYTHONS) (tree changed mid-run, no proof stamped)"; \
 	elif [ -z "$$(git status --porcelain)" ]; then \
 	  now=$$(date +%s) && \
-	  printf '%s %s %s\n' "$$tree_before" "$(PYTHONS)" "$$now" >"$$cache/korapy-check-stamp" && \
-	  echo "test-matrix: the green matrix passed on $(PYTHONS) (proof in $$cache/korapy-check-stamp)"; \
+	  printf '%s %s %s\n' "$$tree_before" "$(PYTHONS)" "$$now" >"$$cache/korapy-check-stamp-$$tree_before" && \
+	  echo "test-matrix: the green matrix passed on $(PYTHONS) (proof in $$cache/korapy-check-stamp-$$tree_before)"; \
 	else \
 	  echo "test-matrix: suite passed on $(PYTHONS) (tree is dirty, no proof stamped)"; \
 	fi
