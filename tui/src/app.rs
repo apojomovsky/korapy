@@ -8,9 +8,13 @@
 
 use crate::client::{ClientError, SnapshotFetch};
 use crate::constants::{BUILT_API_VERSION, BUILT_SCHEMA_VERSION};
-use crate::keys::{lookup, Action, Mode};
+use crate::home::HomeState;
+use crate::keys::{is_sequence_prefix, lookup, Action, Mode};
+use crate::limits::LimitsState;
 use crate::model::{Snapshot, VersionDoc};
+use crate::peek::PeekState;
 use crate::words;
+use crate::{home, peek};
 
 /// What the screen shows on top of the snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -41,10 +45,13 @@ pub enum Footer {
         /// Seconds since the last good snapshot's `now`.
         age_s: u64,
     },
-    /// The schema moved under this binary.
+    /// The schema moved under this binary, with the as-of age the
+    /// ticker keeps fresh.
     SchemaWarning {
         /// The warning line.
         line: String,
+        /// Seconds since the snapshot's own `now`.
+        age_s: u64,
     },
     /// The server answered 401.
     WrongToken,
@@ -53,6 +60,16 @@ pub enum Footer {
         /// The refusal line.
         line: String,
     },
+}
+
+/// The pending key sequence: a count (`5j`) and a multi-key prefix
+/// (`g` waiting for the second key of `gg`).
+#[derive(Debug, Default)]
+pub struct KeyState {
+    /// The pending count, when digits arrived before the motion.
+    pub count: Option<u32>,
+    /// The pending first key of a two-key sequence.
+    pub prefix: Option<char>,
 }
 
 /// The whole app state.
@@ -73,8 +90,14 @@ pub struct App {
     pub selected: Option<String>,
     /// Consecutive missed polls.
     pub missed: u32,
-    /// Whether ended rows fold into one line (`za`).
-    pub fold_ended: bool,
+    /// The pending key sequence (count and multi-key prefix).
+    pub keys: KeyState,
+    /// The Home slot: T2 owns its rows and motions.
+    pub home: HomeState,
+    /// The peek slot: T3 owns its text and follow pin.
+    pub peek: PeekState,
+    /// The limits slot: a later ticket owns its pane.
+    pub limits: LimitsState,
     /// The footer state.
     pub footer: Option<Footer>,
     /// Whether the program asked to quit.
@@ -89,20 +112,16 @@ pub enum Event {
         /// The key string as the key table names it.
         key: String,
     },
-    /// The 1 Hz ticker: tick freshness and backoff.
+    /// The 1 Hz ticker: the wall-clock second it fired.
     Tick {
-        /// Seconds since the snapshot's own `now`.
-        age_s: u64,
+        /// The current epoch second; `update` derives the as-of age
+        /// from the snapshot's own `now`, so the transition stays pure.
+        now_epoch_s: u64,
     },
-    /// A snapshot fetch answered.
-    Snapshot {
-        /// The decoded body, when the poll succeeded.
-        snapshot: Option<Box<Snapshot>>,
-        /// The new ETag, when the server sent one.
-        etag: Option<String>,
-        /// Whether this poll missed (down, 401, bad body).
-        missed: bool,
-    },
+    /// A snapshot fetch answered: the worker hands the client result
+    /// over untouched and `update` folds it through `note_fetch`, so
+    /// the direct and worker polls share the one path.
+    Fetched(Result<SnapshotFetch, ClientError>),
     /// A version fetch answered: the worker's version-only poll
     /// while an API refusal holds, or a re-check after a schema
     /// change. `None` means the version route did not answer.
@@ -139,53 +158,25 @@ pub enum Effect {
 pub fn update(app: &mut App, event: Event) -> Vec<Effect> {
     match event {
         Event::Key { key } => update_key(app, &key),
-        Event::Tick { age_s } => {
-            // Only the live footer ticks: a miss, a warning or a
-            // refusal stays on screen until a better answer arrives,
-            // so the down state survives the 1 Hz beats between polls.
-            if matches!(app.footer, Some(Footer::Ok { .. })) {
-                app.footer = Some(Footer::Ok { age_s });
+        Event::Tick { now_epoch_s } => {
+            // Only the as-of footers tick: ok, down and the schema
+            // warning derive their age from the snapshot's own `now`,
+            // so the down age keeps counting across the 1 Hz beats
+            // between polls while a warning or a refusal stays on
+            // screen until a better answer arrives.
+            let age_s = app.as_of_age(now_epoch_s);
+            match &mut app.footer {
+                Some(Footer::Ok { age_s: slot })
+                | Some(Footer::Down { age_s: slot })
+                | Some(Footer::SchemaWarning { age_s: slot, .. }) => *slot = age_s,
+                _ => {}
             }
             Vec::new()
         }
-        Event::Snapshot {
-            snapshot,
-            etag,
-            missed,
-        } => {
-            // A refused API major is sticky: later snapshot answers
-            // are dropped instead of overwriting the refusal footer.
-            if matches!(app.footer, Some(Footer::ApiMismatch { .. })) {
-                return Vec::new();
-            }
-            if let Some(doc) = snapshot {
-                // A schema that moved since the last one seen needs a
-                // version re-check before the next render (design 2.4
-                // step 1); the first snapshot only records the schema
-                // the startup check already compared. A snapshot at
-                // the warned-about schema keeps the startup warning
-                // instead of flipping back to ok.
-                let changed = match app.last_schema {
-                    Some(seen) => seen != doc.schema_version,
-                    None => false,
-                };
-                app.last_schema = Some(doc.schema_version);
-                app.snapshot = Some(*doc);
-                app.etag = etag;
-                app.missed = 0;
-                if changed || !matches!(app.footer, Some(Footer::SchemaWarning { .. })) {
-                    app.footer = Some(Footer::Ok { age_s: 0 });
-                }
-                if changed {
-                    return vec![Effect::FetchVersion];
-                }
-            } else if missed {
-                app.missed += 1;
-                let age_s = app.footer_age().unwrap_or(0);
-                app.footer = Some(Footer::Down { age_s });
-            }
-            Vec::new()
-        }
+        // The worker and the direct poll share `note_fetch`: one path
+        // folds every fetch answer, so a worker 401 keeps its
+        // WrongToken exactly like a direct one.
+        Event::Fetched(answer) => app.note_fetch(answer),
         Event::Version { version } => {
             let was_refused = matches!(app.footer, Some(Footer::ApiMismatch { .. }));
             if let Some(doc) = version {
@@ -277,7 +268,46 @@ fn update_key(app: &mut App, key: &str) -> Vec<Effect> {
         Screen::Home => Mode::Home,
         Screen::Agent => Mode::Agent,
     };
-    let action = lookup(mode, key).or_else(|| lookup(Mode::Home, key));
+    // Esc clears a pending count or prefix instead of closing.
+    if key == "Esc" && (app.keys.prefix.is_some() || app.keys.count.is_some()) {
+        app.keys.prefix = None;
+        app.keys.count = None;
+        return Vec::new();
+    }
+    // A pending prefix joins this key: `g` then `g` is `gg`. A miss
+    // drops the prefix and resolves this key alone.
+    if let Some(prefix) = app.keys.prefix.take() {
+        let joined = format!("{prefix}{key}");
+        if let Some(action) = lookup(mode, &joined).or_else(|| lookup(Mode::Home, &joined)) {
+            return dispatch(app, Some(action));
+        }
+        app.keys.count = None;
+    }
+    // A digit extends the pending count: `5j` moves five rows.
+    if key.len() == 1 && key.bytes().all(|b| b.is_ascii_digit()) {
+        let digit = u32::from(key.bytes().next().unwrap_or(b'0') - b'0');
+        let count = app.keys.count.unwrap_or(0);
+        app.keys.count = Some(count.saturating_mul(10).saturating_add(digit));
+        return Vec::new();
+    }
+    // A key starting a longer sequence waits for the next key.
+    if key.chars().count() == 1
+        && lookup(mode, key)
+            .or_else(|| lookup(Mode::Home, key))
+            .is_none()
+        && is_sequence_prefix(mode, key)
+    {
+        app.keys.prefix = key.chars().next();
+        return Vec::new();
+    }
+    dispatch(app, lookup(mode, key).or_else(|| lookup(Mode::Home, key)))
+}
+
+/// Run one resolved action: app-level transitions stay here, and
+/// each pane group dispatches to its slot's stub handler so T2, T3
+/// and later tickets never edit the same match arm.
+fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
+    let count = app.keys.count.take();
     match action {
         Some(Action::BackOrQuit) => {
             if app.screen == Screen::Home {
@@ -302,22 +332,45 @@ fn update_key(app: &mut App, key: &str) -> Vec<Effect> {
             }
             Vec::new()
         }
-        Some(Action::FoldEnded) => {
-            app.fold_ended = !app.fold_ended;
-            Vec::new()
-        }
         Some(Action::Refetch) => vec![Effect::FetchSnapshot],
-        // T2 owns the motions, focus, search and peek actions.
-        Some(_) | None => Vec::new(),
+        Some(action @ (Action::PeekFollow | Action::JumpPeek)) => {
+            peek::on_action(&mut app.peek, action)
+        }
+        // T5 owns the help overlay and the `:` command line: it
+        // replaces this arm with its dispatcher. Unmapped keys stay
+        // quiet.
+        Some(Action::Help) | Some(Action::CommandLine) | None => Vec::new(),
+        Some(home_action) => {
+            // A count turns a step motion into a counted one.
+            let home_action = match (count, home_action) {
+                (Some(_), Action::MoveUp) | (Some(_), Action::MoveDown) => Action::MoveCount,
+                _ => home_action,
+            };
+            home::on_action(&mut app.home, home_action)
+        }
     }
 }
 
 impl App {
-    fn footer_age(&self) -> Option<u64> {
+    /// The as-of age the footer carries, when it carries one.
+    pub fn footer_age(&self) -> Option<u64> {
         match &self.footer {
-            Some(Footer::Ok { age_s }) | Some(Footer::Down { age_s }) => Some(*age_s),
+            Some(Footer::Ok { age_s })
+            | Some(Footer::Down { age_s })
+            | Some(Footer::SchemaWarning { age_s, .. }) => Some(*age_s),
             _ => None,
         }
+    }
+
+    /// Seconds since the snapshot's own `now`: the pure age for one
+    /// tick, falling back to the carried age before the first read.
+    fn as_of_age(&self, now_epoch_s: u64) -> u64 {
+        self.snapshot
+            .as_ref()
+            .and_then(|doc| doc.fleet_header.as_ref())
+            .and_then(|header| header.now)
+            .map(|now| now_epoch_s.saturating_sub(now as u64))
+            .unwrap_or_else(|| self.footer_age().unwrap_or(0))
     }
 
     /// The selected agent id, for the peek request's ticket and role.
@@ -339,13 +392,17 @@ impl App {
                 });
             }
             VersionCheck::SchemaNewer { server_schema } => {
+                let age_s = self.footer_age().unwrap_or(0);
                 self.footer = Some(Footer::SchemaWarning {
                     line: words::schema_newer_line(BUILT_SCHEMA_VERSION, server_schema),
+                    age_s,
                 });
             }
             VersionCheck::SchemaOlder { server_schema } => {
+                let age_s = self.footer_age().unwrap_or(0);
                 self.footer = Some(Footer::SchemaWarning {
                     line: words::schema_older_line(BUILT_SCHEMA_VERSION, server_schema),
+                    age_s,
                 });
             }
         }
@@ -356,7 +413,7 @@ impl App {
     /// own footer instead of the down state. A refused API major is
     /// sticky: the snapshot is refused and the footer is kept, so the
     /// interactive path never renders fleet data after a refusal.
-    /// Like the `Event::Snapshot` arm, a fresh snapshot carrying a
+    /// Like the `Event::Fetched` arm, a fresh snapshot carrying a
     /// schema different from the last one seen emits a version
     /// re-check, and a snapshot at the warned-about schema keeps the
     /// startup warning instead of flipping back to ok.
@@ -388,8 +445,12 @@ impl App {
             }
             Err(_) => {
                 self.missed += 1;
-                let age_s = self.footer_age().unwrap_or(0);
-                self.footer = Some(Footer::Down { age_s });
+                // A wrong token keeps its own sentence: a later failed
+                // poll must not flip it back to the down state.
+                if !matches!(self.footer, Some(Footer::WrongToken)) {
+                    let age_s = self.footer_age().unwrap_or(0);
+                    self.footer = Some(Footer::Down { age_s });
+                }
             }
         }
         Vec::new()
@@ -448,22 +509,44 @@ mod tests {
         assert_eq!(app.screen, Screen::Agent);
         update(
             &mut app,
-            Event::Snapshot {
-                snapshot: None,
-                etag: None,
-                missed: true,
-            },
+            Event::Fetched(Err(crate::client::ClientError::Down("refused".to_string()))),
         );
         assert!(app.snapshot.is_some());
         assert_eq!(app.missed, 1);
     }
 
+    fn app_with_now(now: f64) -> App {
+        use crate::model::FleetHeader;
+        let mut app = app_with_snapshot();
+        app.snapshot.as_mut().unwrap().fleet_header = Some(FleetHeader {
+            now: Some(now),
+            host: Some("host-1".to_string()),
+            ..Default::default()
+        });
+        app
+    }
+
     #[test]
     fn tick_keeps_data_and_never_blanks() {
-        let mut app = app_with_snapshot();
-        update(&mut app, Event::Tick { age_s: 12 });
+        let mut app = app_with_now(1000.0);
+        update(&mut app, Event::Tick { now_epoch_s: 1012 });
         assert!(app.snapshot.is_some());
         assert_eq!(app.footer, Some(Footer::Ok { age_s: 12 }));
+    }
+
+    #[test]
+    fn the_down_footer_keeps_counting_while_data_ages() {
+        // Data 40 s old reads 40 s old, and the down age keeps
+        // counting across ticks: the age always derives from the
+        // snapshot's own `now`, never from the tick itself.
+        let mut app = app_with_now(1000.0);
+        update(&mut app, Event::Tick { now_epoch_s: 1040 });
+        assert_eq!(app.footer, Some(Footer::Ok { age_s: 40 }));
+        app.note_fetch(Err(crate::client::ClientError::Down("refused".to_string())));
+        assert_eq!(app.footer, Some(Footer::Down { age_s: 40 }));
+        update(&mut app, Event::Tick { now_epoch_s: 1050 });
+        assert_eq!(app.footer, Some(Footer::Down { age_s: 50 }));
+        assert!(app.snapshot.is_some(), "a tick never blanks the panes");
     }
 
     #[test]
@@ -546,15 +629,87 @@ mod tests {
         assert_eq!(app.screen, Screen::Home);
     }
 
+    fn press(app: &mut App, key: &str) -> Vec<Effect> {
+        update(
+            app,
+            Event::Key {
+                key: key.to_string(),
+            },
+        )
+    }
+
+    #[test]
+    fn a_count_turns_a_step_motion_into_a_counted_one() {
+        // `5j` parks the count, then resolves through the key table
+        // as a counted motion instead of a single step.
+        let mut app = app_with_snapshot();
+        assert_eq!(press(&mut app, "5"), Vec::new());
+        assert_eq!(app.keys.count, Some(5));
+        assert_eq!(press(&mut app, "j"), Vec::new());
+        assert_eq!(app.keys.count, None, "the count clears once used");
+        assert_eq!(app.keys.prefix, None);
+        assert!(!app.quit);
+    }
+
+    #[test]
+    fn two_key_sequences_resolve_through_the_table() {
+        // `gg` parks the prefix, then resolves as one table row.
+        let mut app = app_with_snapshot();
+        assert_eq!(press(&mut app, "g"), Vec::new());
+        assert_eq!(app.keys.prefix, Some('g'));
+        assert_eq!(press(&mut app, "g"), Vec::new());
+        assert_eq!(app.keys.prefix, None, "the prefix clears once used");
+        assert_eq!(app.screen, Screen::Home);
+    }
+
+    #[test]
+    fn a_broken_sequence_parks_nothing_and_stays_quiet() {
+        // `g` then `x` matches no row: the prefix drops and the key
+        // resolves alone (still unmapped), instead of sticking.
+        let mut app = app_with_snapshot();
+        assert_eq!(press(&mut app, "g"), Vec::new());
+        assert_eq!(app.keys.prefix, Some('g'));
+        assert_eq!(press(&mut app, "x"), Vec::new());
+        assert_eq!(app.keys.prefix, None);
+        assert_eq!(app.keys.count, None);
+        assert!(!app.quit);
+        assert_eq!(app.screen, Screen::Home);
+    }
+
+    #[test]
+    fn za_folds_through_the_home_slot_and_p_pins_peek() {
+        let mut app = app_with_snapshot();
+        assert_eq!(press(&mut app, "z"), Vec::new());
+        assert_eq!(app.keys.prefix, Some('z'));
+        assert_eq!(press(&mut app, "a"), Vec::new());
+        assert!(app.home.fold_ended, "`za` toggles the home fold");
+        assert_eq!(press(&mut app, "p"), Vec::new());
+        assert!(app.peek.following, "`p` pins peek to the selection");
+    }
+
+    #[test]
+    fn esc_clears_a_pending_prefix_instead_of_closing() {
+        let mut app = app_with_snapshot();
+        press(&mut app, "g");
+        press(&mut app, "5");
+        assert_eq!(press(&mut app, "Esc"), Vec::new());
+        assert_eq!(app.keys.prefix, None);
+        assert_eq!(app.keys.count, None);
+        assert_eq!(app.screen, Screen::Home);
+        assert!(!app.quit);
+    }
+
     #[test]
     fn a_tick_leaves_every_sticky_footer_alone() {
         // The 1 Hz beats between polls must not flip a miss, a
-        // warning or a refusal back to ok.
+        // warning or a refusal back to ok. Without a snapshot `now`
+        // the carried age has nothing to derive from, so it stays.
         for footer in [
             Footer::Down { age_s: 7 },
             Footer::WrongToken,
             Footer::SchemaWarning {
                 line: "schema newer than this TUI".to_string(),
+                age_s: 7,
             },
             Footer::ApiMismatch {
                 line: "this TUI was built for API 1".to_string(),
@@ -565,7 +720,7 @@ mod tests {
         ] {
             let mut app = app_with_snapshot();
             app.footer = Some(footer.clone());
-            update(&mut app, Event::Tick { age_s: 12 });
+            update(&mut app, Event::Tick { now_epoch_s: 1012 });
             assert_eq!(app.footer, Some(footer), "a tick keeps the sticky footer");
             assert!(app.snapshot.is_some(), "a tick never blanks the panes");
         }
@@ -589,11 +744,10 @@ mod tests {
         );
         update(
             &mut app,
-            Event::Snapshot {
-                snapshot: Some(Box::new(Snapshot::default())),
+            Event::Fetched(Ok(SnapshotFetch::Fresh {
+                snapshot: Box::new(Snapshot::default()),
                 etag: None,
-                missed: false,
-            },
+            })),
         );
         assert!(app.snapshot.is_none(), "worker answers are refused too");
         assert!(
@@ -614,41 +768,38 @@ mod tests {
         // The first snapshot at the checked schema re-checks nothing.
         let same = update(
             &mut app,
-            Event::Snapshot {
-                snapshot: Some(Box::new(Snapshot {
+            Event::Fetched(Ok(SnapshotFetch::Fresh {
+                snapshot: Box::new(Snapshot {
                     schema_version: BUILT_SCHEMA_VERSION,
                     ..Default::default()
-                })),
+                }),
                 etag: None,
-                missed: false,
-            },
+            })),
         );
         assert_eq!(same, Vec::new());
         // A snapshot carrying a new schema re-reads the version route.
         let recheck = update(
             &mut app,
-            Event::Snapshot {
-                snapshot: Some(Box::new(Snapshot {
+            Event::Fetched(Ok(SnapshotFetch::Fresh {
+                snapshot: Box::new(Snapshot {
                     schema_version: BUILT_SCHEMA_VERSION + 1,
                     ..Default::default()
-                })),
+                }),
                 etag: None,
-                missed: false,
-            },
+            })),
         );
         assert_eq!(recheck, vec![Effect::FetchVersion]);
         assert_eq!(app.last_schema, Some(BUILT_SCHEMA_VERSION + 1));
         // The same schema on the next poll is quiet again.
         let quiet = update(
             &mut app,
-            Event::Snapshot {
-                snapshot: Some(Box::new(Snapshot {
+            Event::Fetched(Ok(SnapshotFetch::Fresh {
+                snapshot: Box::new(Snapshot {
                     schema_version: BUILT_SCHEMA_VERSION + 1,
                     ..Default::default()
-                })),
+                }),
                 etag: None,
-                missed: false,
-            },
+            })),
         );
         assert_eq!(quiet, Vec::new());
     }
@@ -728,8 +879,37 @@ mod tests {
         assert!(app.snapshot.is_some());
         app.note_fetch(Ok(SnapshotFetch::NotModified));
         assert!(app.snapshot.is_some());
-        app.note_fetch(Err(ClientError::Down("boom".to_string())));
-        assert!(matches!(app.footer, Some(Footer::Down { .. })));
+        assert_eq!(app.footer, Some(Footer::WrongToken));
+        let mut plain = app_with_snapshot();
+        plain.note_fetch(Err(ClientError::Down("boom".to_string())));
+        assert!(matches!(plain.footer, Some(Footer::Down { .. })));
+    }
+
+    #[test]
+    fn a_worker_401_keeps_wrong_token_against_later_misses() {
+        use crate::client::ClientError;
+        // The worker hands its client result over untouched, and the
+        // pure transition keeps the wrong-token sentence: a direct
+        // 401 that a later down poll would otherwise overwrite.
+        let mut app = app_with_snapshot();
+        assert_eq!(
+            update(&mut app, Event::Fetched(Err(ClientError::Unauthorized))),
+            Vec::new()
+        );
+        assert_eq!(app.footer, Some(Footer::WrongToken));
+        assert!(app.snapshot.is_some(), "a 401 never blanks the panes");
+        assert_eq!(
+            update(
+                &mut app,
+                Event::Fetched(Err(ClientError::Down("boom".to_string()))),
+            ),
+            Vec::new()
+        );
+        assert_eq!(
+            app.footer,
+            Some(Footer::WrongToken),
+            "a later miss must not overwrite the wrong-token sentence"
+        );
     }
 
     #[test]
@@ -779,14 +959,13 @@ mod tests {
         });
         let effects = update(
             &mut app,
-            Event::Snapshot {
-                snapshot: Some(Box::new(Snapshot {
+            Event::Fetched(Ok(SnapshotFetch::Fresh {
+                snapshot: Box::new(Snapshot {
                     schema_version: BUILT_SCHEMA_VERSION + 1,
                     ..Default::default()
-                })),
+                }),
                 etag: None,
-                missed: false,
-            },
+            })),
         );
         assert_eq!(effects, Vec::new());
         assert!(

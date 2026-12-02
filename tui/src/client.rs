@@ -24,7 +24,7 @@ pub const READ_TIMEOUT: Duration = Duration::from_secs(5);
 pub type RawResponse = (u16, Vec<(String, String)>, Vec<u8>);
 
 /// What a snapshot fetch answered.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum SnapshotFetch {
     /// A fresh document and its new ETag (when the server sent one).
     Fresh {
@@ -247,21 +247,12 @@ impl Client {
 }
 
 /// Strip control and escape bytes so peek text can never move the
-/// cursor or the terminal state.
+/// cursor or the terminal state. One shared function owns the
+/// scrubbing (`render::clean`); this only applies it per line.
 pub fn strip_peek(mut doc: PeekDoc) -> PeekDoc {
     for line in &mut doc.lines {
-        line.text = line
-            .text
-            .chars()
-            .filter(|c| !c.is_control() || *c == '\t')
-            .collect::<String>()
-            .replace('\u{1b}', "");
-        line.at = line
-            .at
-            .chars()
-            .filter(|c| !c.is_control())
-            .collect::<String>()
-            .replace('\u{1b}', "");
+        line.text = crate::render::clean(&line.text);
+        line.at = crate::render::clean(&line.at);
     }
     doc
 }

@@ -52,6 +52,29 @@ pub const CANNOT_REACH: &str = "Cannot reach the server; showing data from ";
 pub const NEVER: &str = "never";
 /// The no-snapshot-yet screen state (design 2.4).
 pub const NO_SNAPSHOT_YET: &str = "no snapshot yet";
+/// The move word for the generated `j/k` hint-bar pair.
+pub const MOVE_WORD: &str = "move";
+
+/// The pre-first-success footer: the sentence plus the address the
+/// TUI is trying (design 2.4).
+pub fn waiting_line(addr: &str) -> String {
+    format!("{NO_SNAPSHOT_YET} (trying {addr})")
+}
+
+/// The under-40x12 screen, with the real size (design section 5).
+pub fn too_small_line(width: u16, height: u16) -> String {
+    format!("{TERMINAL_TOO_SMALL}: needs 40x12, has {width}x{height}")
+}
+
+/// The as-of age phrase (`40 s old`).
+pub fn age_old(age_s: u64) -> String {
+    format!("{age_s} s old")
+}
+
+/// The down age phrase (`40 s ago`, design 2.4).
+pub fn age_ago(age_s: u64) -> String {
+    format!("{age_s} s ago")
+}
 /// The host fallback when the snapshot names none.
 pub const UNKNOWN_HOST: &str = "unknown host";
 /// Pane titles (T2 owns the rows; the skeleton shows titles only).
@@ -149,6 +172,7 @@ mod tests {
             FOLLOWING,
             PEEK_HELD,
             TERMINAL_TOO_SMALL,
+            MOVE_WORD,
         ];
         for word in table {
             for banned in BANNED {
@@ -162,6 +186,10 @@ mod tests {
         let lines = [
             down_line(NEVER),
             down_line("3 s ago"),
+            down_line(&age_ago(40)),
+            waiting_line("127.0.0.1:8420"),
+            too_small_line(39, 12),
+            age_old(40),
             api_mismatch_line(1, 2),
             schema_newer_line(10, 11),
             schema_older_line(10, 9),
@@ -183,6 +211,19 @@ mod tests {
         assert_eq!(
             down_line(NEVER),
             "Cannot reach the server; showing data from never."
+        );
+        assert_eq!(
+            down_line(&age_ago(40)),
+            "Cannot reach the server; showing data from 40 s ago."
+        );
+        assert_eq!(age_old(40), "40 s old");
+        assert_eq!(
+            waiting_line("127.0.0.1:8420"),
+            "no snapshot yet (trying 127.0.0.1:8420)"
+        );
+        assert_eq!(
+            too_small_line(39, 12),
+            "terminal too small: needs 40x12, has 39x12"
         );
         assert_eq!(
             api_mismatch_line(1, 2),

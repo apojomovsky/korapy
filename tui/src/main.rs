@@ -146,13 +146,28 @@ fn startup_version(client: &Client, app: &mut App) -> Startup {
     }
 }
 
-/// The 1 Hz ticker: freshness ticks into the one channel until the
-/// receiver hangs up. T2 computes the true as-of age from the
-/// snapshot's own `now`; the skeleton ticks freshness only.
+/// The current epoch second for the 1 Hz ticker. Time is read
+/// here, at the seam; `update` stays pure and derives the as-of age
+/// from the snapshot's own `now`.
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// The 1 Hz ticker: the wall-clock second ticks into the one channel
+/// until the receiver hangs up, and `update` derives the as-of age
+/// from the snapshot's own `now`.
 fn spawn_ticker(tx: Sender<Event>) -> thread::JoinHandle<()> {
     thread::spawn(move || loop {
         thread::sleep(Duration::from_secs(1));
-        if tx.send(Event::Tick { age_s: 0 }).is_err() {
+        if tx
+            .send(Event::Tick {
+                now_epoch_s: unix_now(),
+            })
+            .is_err()
+        {
             return;
         }
     })
@@ -190,37 +205,23 @@ fn spawn_fetcher(
                 continue;
             }
             let etag = etag_slot.lock().unwrap().clone();
-            let event = match client.snapshot(etag.as_deref()) {
-                Ok(SnapshotFetch::Fresh {
-                    snapshot,
-                    etag: next,
-                }) => {
+            // The worker hands the client result over untouched: the
+            // pure transition folds it, so the worker and direct
+            // polls share the one path.
+            let answer = client.snapshot(etag.as_deref());
+            match &answer {
+                Ok(SnapshotFetch::Fresh { etag: next, .. }) => {
                     *etag_slot.lock().unwrap() = next.clone();
                     wait_s = poll_s;
-                    Event::Snapshot {
-                        snapshot: Some(snapshot),
-                        etag: next,
-                        missed: false,
-                    }
                 }
                 Ok(SnapshotFetch::NotModified) => {
                     wait_s = poll_s;
-                    Event::Snapshot {
-                        snapshot: None,
-                        etag: None,
-                        missed: false,
-                    }
                 }
                 Err(_) => {
                     wait_s = wait_s.saturating_mul(2).min(POLL_BACKOFF_MAX_S);
-                    Event::Snapshot {
-                        snapshot: None,
-                        etag: None,
-                        missed: true,
-                    }
                 }
-            };
-            if tx.send(event).is_err() {
+            }
+            if tx.send(Event::Fetched(answer)).is_err() {
                 return;
             }
         }
@@ -258,15 +259,15 @@ fn run_plain(client: &Client) -> i32 {
         Startup::Go => {}
     }
     let warning = match &app.footer {
-        Some(Footer::SchemaWarning { line }) => Some(line.clone()),
+        Some(Footer::SchemaWarning { line, age_s }) => Some((line.clone(), *age_s)),
         _ => None,
     };
     poll_once(client, &mut app, None);
     if app.snapshot.is_some() {
-        println!("{}", footer_line(&app, 0));
-        if let Some(line) = warning {
+        println!("{}", footer_line(&app));
+        if let Some((line, age_s)) = warning {
             println!("{line}");
-            app.footer = Some(Footer::SchemaWarning { line });
+            app.footer = Some(Footer::SchemaWarning { line, age_s });
         }
         0
     } else {
@@ -354,7 +355,7 @@ fn main() {
             *etag_slot.lock().unwrap() = app.etag.clone();
         }
     }
-    println!("{}", footer_line(&app, 0));
+    println!("{}", footer_line(&app));
 
     let (tx, rx): (Sender<Event>, Receiver<Event>) = mpsc::channel();
     let _ticker = spawn_ticker(tx.clone());

@@ -48,9 +48,14 @@ pub fn detect_theme(flag: &str) -> Theme {
     }
 }
 
-/// Pick the colour depth: `NO_COLOR` wins over everything.
+/// Pick the colour depth: a non-empty `NO_COLOR` wins over
+/// everything (an empty one must not disable colour, per the
+/// convention).
 pub fn detect_depth() -> ColorDepth {
-    if std::env::var_os("NO_COLOR").is_some() {
+    if std::env::var("NO_COLOR")
+        .map(|v| !v.is_empty())
+        .unwrap_or(false)
+    {
         return ColorDepth::None;
     }
     if std::env::var("TERM").map(|t| t == "linux").unwrap_or(false) {
@@ -110,6 +115,19 @@ mod tests {
     fn flags_win_and_unreadable_picks_dark() {
         assert_eq!(detect_theme("dark"), Theme::Dark);
         assert_eq!(detect_theme("light"), Theme::Light);
+    }
+
+    #[test]
+    fn an_empty_no_color_keeps_colour() {
+        let saved = std::env::var("NO_COLOR").ok();
+        std::env::set_var("NO_COLOR", "");
+        assert_ne!(detect_depth(), ColorDepth::None);
+        std::env::set_var("NO_COLOR", "1");
+        assert_eq!(detect_depth(), ColorDepth::None);
+        match saved {
+            Some(value) => std::env::set_var("NO_COLOR", value),
+            None => std::env::remove_var("NO_COLOR"),
+        }
     }
 
     #[test]
