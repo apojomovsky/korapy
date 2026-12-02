@@ -175,6 +175,37 @@ class PaletteOverflowCase(unittest.TestCase):
         self.assertNotIn('role", "option"', window)
 
 
+class PaletteComboboxCase(unittest.TestCase):
+    def test_input_is_the_combobox_for_the_result_lists(self):
+        app = next_text("app.js")
+        body = js_body(app, "function openPalette(")
+        self.assertIn('role", "combobox"', body)
+        self.assertIn('aria-expanded", "true"', body)
+        self.assertIn('aria-autocomplete", "list"', body)
+
+    def test_lists_and_options_carry_ids_for_the_wiring(self):
+        app = next_text("app.js")
+        body = js_body(app, "function renderPaletteResults(")
+        self.assertIn('"palette-list-"', body)
+        self.assertIn('"palette-opt-"', body)
+        self.assertIn("aria-controls", body)
+
+    def test_every_selection_change_names_the_active_option(self):
+        app = next_text("app.js")
+        marker = js_body(app, "function markPaletteSelection(")
+        self.assertIn("aria-activedescendant", marker)
+        for name in (
+            "function renderPaletteResults(",
+            "function selectedPaletteOption(",
+        ):
+            self.assertIn("markPaletteSelection", js_body(app, name), name)
+
+    def test_no_selection_clears_the_active_option(self):
+        app = next_text("app.js")
+        marker = js_body(app, "function markPaletteSelection(")
+        self.assertIn('removeAttribute("aria-activedescendant")', marker)
+
+
 class SlashFilterCase(unittest.TestCase):
     def test_slash_scopes_the_palette_to_the_current_view(self):
         app = next_text("app.js")

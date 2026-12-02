@@ -2960,8 +2960,12 @@ function renderPaletteResults() {
   const keep = current ? current.getAttribute("data-hash") : null;
   const groups = paletteCandidates(paletteRefs.input.value, paletteRefs.scope);
   paletteRefs.list.replaceChildren();
+  // The combobox input controls every listed group: their ids keep
+  // aria-controls in step across re-matches, so the wiring never
+  // names a list the poll just rebuilt away.
+  const controlled = [];
   let empty = true;
-  for (const group of groups) {
+  groups.forEach((group, gi) => {
     const head = textEl("p", group.title);
     head.className = "palette__group eyebrow";
     paletteRefs.list.appendChild(head);
@@ -2969,10 +2973,13 @@ function renderPaletteResults() {
     list.className = "palette__list";
     list.setAttribute("role", "listbox");
     list.setAttribute("aria-label", group.title);
-    for (const item of group.items) {
+    list.id = "palette-list-" + gi;
+    controlled.push(list.id);
+    group.items.forEach((item, ii) => {
       const row = document.createElement("li");
       row.className = "palette__item";
       row.setAttribute("role", "option");
+      row.id = "palette-opt-" + gi + "-" + ii;
       row.setAttribute("data-hash", item.hash);
       // Without a kept choice the first row takes the selection; a kept
       // hash that fell out of the list selects nothing new.
@@ -3002,12 +3009,10 @@ function renderPaletteResults() {
         window.location.hash = hash;
       });
       row.addEventListener("mousemove", () => {
-        for (const other of paletteRefs.list.querySelectorAll('[role="option"]')) {
-          other.setAttribute("aria-selected", other === row ? "true" : "false");
-        }
+        markPaletteSelection(row);
       });
       list.appendChild(row);
-    }
+    });
     paletteRefs.list.appendChild(list);
     // A capped group names its overflow after the list: a plain
     // paragraph, never an option, so arrow keys and Enter skip it.
@@ -3016,11 +3021,42 @@ function renderPaletteResults() {
       overflow.className = "palette__group t3";
       paletteRefs.list.appendChild(overflow);
     }
+  });
+  if (controlled.length === 0) {
+    paletteRefs.input.removeAttribute("aria-controls");
+  } else {
+    paletteRefs.input.setAttribute("aria-controls", controlled.join(" "));
   }
+  // The rebuild names the kept or first selection on the input, so
+  // the combobox and the list agree after every keystroke and poll.
+  markPaletteSelection(paletteRefs.list.querySelector('[role="option"][aria-selected="true"]'));
   if (empty) {
     const note = textEl("p", "No matches. Try a ticket number, repo#n, agent id or view name.");
     note.className = "palette__group t3";
     paletteRefs.list.appendChild(note);
+  }
+}
+
+// Every palette selection change goes through here, never a bare
+// attribute write: the row takes aria-selected and the combobox input
+// names it through aria-activedescendant, so a screen reader follows
+// the arrow keys. A null row clears both.
+function markPaletteSelection(row) {
+  if (paletteRefs === null) {
+    return;
+  }
+  let active = null;
+  for (const other of paletteRefs.list.querySelectorAll('[role="option"]')) {
+    const on = other === row;
+    other.setAttribute("aria-selected", on ? "true" : "false");
+    if (on) {
+      active = other;
+    }
+  }
+  if (active === null || active.id === "") {
+    paletteRefs.input.removeAttribute("aria-activedescendant");
+  } else {
+    paletteRefs.input.setAttribute("aria-activedescendant", active.id);
   }
 }
 
@@ -3035,9 +3071,7 @@ function selectedPaletteOption(step) {
   let at = options.findIndex((row) => row.getAttribute("aria-selected") === "true");
   if (step !== 0) {
     at = at === -1 ? 0 : (at + step + options.length) % options.length;
-    options.forEach((row, index) => {
-      row.setAttribute("aria-selected", index === at ? "true" : "false");
-    });
+    markPaletteSelection(options[at]);
     const current = options[at];
     if (current instanceof HTMLElement && typeof current.scrollIntoView === "function") {
       current.scrollIntoView({ block: "nearest" });
@@ -3088,6 +3122,12 @@ function openPalette(scope) {
   const input = document.createElement("input");
   input.className = "palette__input";
   input.setAttribute("type", "text");
+  // The input is the combobox for the listbox rows below: expanded
+  // while the palette is open, with the controlled lists and the
+  // active option named as the selection moves.
+  input.setAttribute("role", "combobox");
+  input.setAttribute("aria-expanded", "true");
+  input.setAttribute("aria-autocomplete", "list");
   input.setAttribute("aria-label", "Go to");
   input.setAttribute("placeholder", "Ticket number, repo#n, agent id or view");
   input.setAttribute("autocomplete", "off");
