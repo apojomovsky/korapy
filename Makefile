@@ -1,4 +1,4 @@
-.PHONY: help bootstrap deps sync setup-hooks test test-matrix test-pinned format lint typecheck audit check pre-pr-check install dist release changelog
+.PHONY: help bootstrap deps sync setup-hooks test test-matrix test-pinned format lint typecheck audit check pre-pr-check install dist release changelog tui tui-check
 
 PYTHONS ?= 3.11 3.14
 PINNED := $(shell cat .python-version 2>/dev/null)
@@ -111,3 +111,12 @@ release: ## Cut a release: VERSION=X.Y.Z required, DRY=1 prints without changing
 
 changelog: ## Regenerate only the Unreleased section of CHANGELOG.md from the history
 	uv run --script scripts/changelog.py update --relative-links
+
+tui: ## Build the TUI binary in Docker (docs/20)
+	docker buildx build -f tui/Dockerfile \
+		--build-context fixture=docs/assets \
+		--build-context words=src/korapy/web/next \
+		--target build -t korapy-tui:local tui
+
+tui-check: ## The Rust gate: fmt, clippy as errors, tests
+	cd tui && cargo fmt --check && cargo clippy --locked -- -D warnings && cargo test --locked

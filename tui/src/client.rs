@@ -1,0 +1,362 @@
+//! The loopback HTTP client: two fixed GET shapes, no runtime.
+//!
+//! A small HTTP/1.1 client over `TcpStream` for loopback only, plus
+//! `serde_json` for the version, snapshot and peek documents. No
+//! async runtime and no HTTP crate: the requests are fixed shapes,
+//! the replies are JSON or the peek document, and there is no stream
+//! to hold open. Connect and read timeouts bound every call and the
+//! body is capped, since a failed poll must degrade, never hang.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::time::Duration;
+
+use crate::model::{PeekDoc, PeekResponse, Snapshot, VersionDoc};
+
+/// The body cap: the largest reply the client will read.
+pub const BODY_CAP: usize = 512 * 1024;
+/// Connect timeout for every call.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+/// Read timeout for every call.
+pub const READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The raw answer to one GET: status, headers, capped body.
+pub type RawResponse = (u16, Vec<(String, String)>, Vec<u8>);
+
+/// What a snapshot fetch answered.
+#[derive(Debug)]
+pub enum SnapshotFetch {
+    /// A fresh document and its new ETag (when the server sent one).
+    Fresh {
+        snapshot: Box<Snapshot>,
+        etag: Option<String>,
+    },
+    /// 304: the server says our copy is still current.
+    NotModified,
+}
+
+/// What the client reports instead of panicking.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ClientError {
+    /// Connection refused, timeout, reset, or a 5xx / bad body.
+    Down(String),
+    /// The server answered 401 (a non-loopback setup or a stray token).
+    Unauthorized,
+    /// The server answered 421 (non-loopback Host).
+    Misdirected,
+    /// The server answered 304 with no prior copy; retry without ETag.
+    UnexpectedNotModified,
+}
+
+impl std::fmt::Display for ClientError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ClientError::Down(msg) => write!(f, "cannot reach the server: {msg}"),
+            ClientError::Unauthorized => write!(f, "Wrong token: this server answered 401."),
+            ClientError::Misdirected => write!(f, "server refused a non-loopback host (421)"),
+            ClientError::UnexpectedNotModified => write!(f, "unexpected 304 with no ETag"),
+        }
+    }
+}
+
+/// The loopback client: an address plus timeouts.
+#[derive(Debug, Clone)]
+pub struct Client {
+    addr: String,
+    connect_timeout: Duration,
+    read_timeout: Duration,
+}
+
+impl Client {
+    /// Bind to a loopback address; refuse anything else at startup.
+    pub fn loopback(addr: &str) -> Result<Self, String> {
+        let host = addr.split(':').next().unwrap_or("");
+        let ok = matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]");
+        if !ok {
+            return Err(format!("refusing non-loopback --addr {addr:?}"));
+        }
+        Ok(Client {
+            addr: addr.to_string(),
+            connect_timeout: CONNECT_TIMEOUT,
+            read_timeout: READ_TIMEOUT,
+        })
+    }
+
+    /// The address this client talks to.
+    pub fn addr(&self) -> &str {
+        &self.addr
+    }
+
+    fn get(&self, path: &str, etag: Option<&str>) -> Result<RawResponse, ClientError> {
+        let mut addrs = self
+            .addr
+            .to_socket_addrs()
+            .map_err(|e| ClientError::Down(e.to_string()))?;
+        let sock = addrs
+            .next()
+            .ok_or_else(|| ClientError::Down("no address".to_string()))?;
+        let mut stream = TcpStream::connect_timeout(&sock, self.connect_timeout)
+            .map_err(|e| ClientError::Down(e.to_string()))?;
+        stream
+            .set_read_timeout(Some(self.read_timeout))
+            .map_err(|e| ClientError::Down(e.to_string()))?;
+        let host_header = self.addr.clone();
+        let mut request = format!(
+            "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\nAccept: application/json\r\n"
+        );
+        if let Some(tag) = etag {
+            request.push_str(&format!("If-None-Match: {tag}\r\n"));
+        }
+        request.push_str("\r\n");
+        stream
+            .write_all(request.as_bytes())
+            .map_err(|e| ClientError::Down(e.to_string()))?;
+        let mut reader = BufReader::new(stream);
+        let mut status_line = String::new();
+        reader
+            .read_line(&mut status_line)
+            .map_err(|e| ClientError::Down(e.to_string()))?;
+        let status: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| ClientError::Down("bad status line".to_string()))?;
+        let mut headers = Vec::new();
+        loop {
+            let mut line = String::new();
+            reader
+                .read_line(&mut line)
+                .map_err(|e| ClientError::Down(e.to_string()))?;
+            let trimmed = line.trim_end().to_string();
+            if trimmed.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = trimmed.split_once(':') {
+                headers.push((k.trim().to_lowercase(), v.trim().to_string()));
+            }
+        }
+        let mut body = Vec::new();
+        reader
+            .take((BODY_CAP + 1) as u64)
+            .read_to_end(&mut body)
+            .map_err(|e| ClientError::Down(e.to_string()))?;
+        if body.len() > BODY_CAP {
+            return Err(ClientError::Down("body over the cap".to_string()));
+        }
+        Ok((status, headers, body))
+    }
+
+    fn etag_of(headers: &[(String, String)]) -> Option<String> {
+        headers
+            .iter()
+            .find(|(k, _)| k == "etag")
+            .map(|(_, v)| v.clone())
+    }
+
+    /// `GET /v1/version`: the pair the server reports.
+    pub fn version(&self) -> Result<VersionDoc, ClientError> {
+        let (status, _, body) = self.get("/v1/version", None)?;
+        match status {
+            200 => serde_json::from_slice::<VersionDoc>(&body)
+                .map_err(|e| ClientError::Down(e.to_string())),
+            401 => Err(ClientError::Unauthorized),
+            421 => Err(ClientError::Misdirected),
+            _ => Err(ClientError::Down(format!("version answered {status}"))),
+        }
+    }
+
+    /// `GET /v1/snapshot`, ETag aware: 304 keeps the current screen.
+    pub fn snapshot(&self, etag: Option<&str>) -> Result<SnapshotFetch, ClientError> {
+        let (status, headers, body) = self.get("/v1/snapshot", etag)?;
+        match status {
+            200 => {
+                let snapshot: Snapshot =
+                    serde_json::from_slice(&body).map_err(|e| ClientError::Down(e.to_string()))?;
+                Ok(SnapshotFetch::Fresh {
+                    snapshot: Box::new(snapshot),
+                    etag: Self::etag_of(&headers),
+                })
+            }
+            304 => Ok(SnapshotFetch::NotModified),
+            401 => Err(ClientError::Unauthorized),
+            421 => Err(ClientError::Misdirected),
+            _ => Err(ClientError::Down(format!("snapshot answered {status}"))),
+        }
+    }
+
+    /// `GET /v1/peek` for one ticket and role; plain text stays text.
+    /// `last` at most the server cap (50); larger values clamp on the
+    /// server, and the request still sends what it was given.
+    pub fn peek(
+        &self,
+        repo: &str,
+        number: u64,
+        role: Option<&str>,
+    ) -> Result<PeekDoc, ClientError> {
+        let mut path = format!("/v1/peek?repo={repo}&number={number}");
+        if let Some(role) = role {
+            path.push_str(&format!("&role={role}"));
+        }
+        let (status, _, body) = self.get(&path, None)?;
+        match status {
+            200 => {
+                let doc: PeekResponse =
+                    serde_json::from_slice(&body).map_err(|e| ClientError::Down(e.to_string()))?;
+                Ok(strip_peek(doc.peek))
+            }
+            401 => Err(ClientError::Unauthorized),
+            421 => Err(ClientError::Misdirected),
+            _ => Err(ClientError::Down(format!("peek answered {status}"))),
+        }
+    }
+}
+
+/// Strip control and escape bytes so peek text can never move the
+/// cursor or the terminal state.
+pub fn strip_peek(mut doc: PeekDoc) -> PeekDoc {
+    for line in &mut doc.lines {
+        line.text = line
+            .text
+            .chars()
+            .filter(|c| !c.is_control() || *c == '\t')
+            .collect::<String>()
+            .replace('\u{1b}', "");
+        line.at = line
+            .at
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect::<String>()
+            .replace('\u{1b}', "");
+    }
+    doc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::thread;
+
+    fn fake_server(answer: Vec<u8>) -> (String, thread::JoinHandle<()>) {
+        fake_server_times(answer, 1)
+    }
+
+    fn fake_server_times(answer: Vec<u8>, times: usize) -> (String, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap().to_string();
+        let handle = thread::spawn(move || {
+            for _ in 0..times {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    if line.trim_end().is_empty() {
+                        break;
+                    }
+                }
+                stream.write_all(&answer).unwrap();
+            }
+        });
+        (addr, handle)
+    }
+
+    fn response(status: &str, headers: &[(&str, &str)], body: &str) -> Vec<u8> {
+        let mut out = format!("HTTP/1.1 {status}\r\n");
+        for (k, v) in headers {
+            out.push_str(&format!("{k}: {v}\r\n"));
+        }
+        out.push_str(&format!(
+            "Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        ));
+        out.into_bytes()
+    }
+
+    #[test]
+    fn version_reads_the_pair() {
+        let body = r#"{"api":1,"schema_version":10}"#;
+        let (addr, handle) = fake_server(response(
+            "200 OK",
+            &[("Content-Type", "application/json")],
+            body,
+        ));
+        let client = Client::loopback(&addr).unwrap();
+        let doc = client.version().unwrap();
+        assert_eq!(doc.api, 1);
+        assert_eq!(doc.schema_version, 10);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn snapshot_keeps_its_screen_on_304() {
+        let (addr, handle) = fake_server(response("304 Not Modified", &[], ""));
+        let client = Client::loopback(&addr).unwrap();
+        let fetch = client.snapshot(Some("\"abc\"")).unwrap();
+        assert!(matches!(fetch, SnapshotFetch::NotModified));
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn snapshot_parses_a_ready_body() {
+        let body = r#"{"schema_version":10,"needs_you":{"items":[],"verdict":{"sentence":"Nothing needs you (0 running, 0 waiting, 0 held)."}}}"#;
+        let (addr, handle) = fake_server(response(
+            "200 OK",
+            &[("Content-Type", "application/json"), ("ETag", "\"abc\"")],
+            body,
+        ));
+        let client = Client::loopback(&addr).unwrap();
+        match client.snapshot(None).unwrap() {
+            SnapshotFetch::Fresh { snapshot, etag } => {
+                assert_eq!(snapshot.schema_version, 10);
+                assert_eq!(etag.as_deref(), Some("\"abc\""));
+            }
+            SnapshotFetch::NotModified => panic!("expected a fresh body"),
+        }
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_401_reads_as_the_wrong_token_wording() {
+        let (addr, handle) = fake_server(response("401 Unauthorized", &[], "{}"));
+        let client = Client::loopback(&addr).unwrap();
+        assert_eq!(client.version().unwrap_err(), ClientError::Unauthorized);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_refused_server_reads_as_down() {
+        let client = Client::loopback("127.0.0.1:1").unwrap();
+        assert!(matches!(
+            client.version().unwrap_err(),
+            ClientError::Down(_)
+        ));
+    }
+
+    #[test]
+    fn peek_strips_control_bytes() {
+        let body = "{\"peek\":{\"state\":\"ready\",\"lines\":[{\"at\":\"t\\u0007\",\"text\":\"a\\u001bb\\u0000c\"}],\"truncated\":false}}";
+        let (addr, handle) = fake_server(response(
+            "200 OK",
+            &[("Content-Type", "application/json")],
+            body,
+        ));
+        let client = Client::loopback(&addr).unwrap();
+        let doc = client.peek("repo-a", 41, Some("worker")).unwrap();
+        assert_eq!(doc.lines[0].text, "abc");
+        assert!(!doc.lines[0].at.contains('\u{7}'));
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_non_loopback_addr_is_refused_at_startup() {
+        assert!(Client::loopback("192.0.2.1:8420").is_err());
+    }
+}

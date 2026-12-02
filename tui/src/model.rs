@@ -1,0 +1,687 @@
+//! The snapshot types: the single place the wire shape is named.
+//!
+//! One struct per document section, deserialized with serde. Every
+//! pane takes the typed model, never raw JSON. Degraded shapes are
+//! part of the contract: each section in `ERROR_SECTIONS` may arrive
+//! as exactly `{"error": ...}` and deserializes as that variant,
+//! never as a parse failure. Panel sections (`attention`, `plan`,
+//! `github`, `holds`, `limits`) never error: they read their own
+//! state instead. Unknown fields are ignored; missing fields read
+//! as absent and render as the no-reading wording.
+
+use serde::Deserialize;
+
+/// A section that may arrive as the server's bare failure body.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Section<T> {
+    /// The ready shape.
+    Data(T),
+    /// Exactly `{"error": ...}`.
+    Error { error: String },
+}
+
+impl<'de, T> Deserialize<'de> for Section<T>
+where
+    T: Deserialize<'de>,
+{
+    fn deserialize<D>(de: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = serde_json::Value::deserialize(de)?;
+        if let Some(obj) = value.as_object() {
+            if obj.len() == 1 {
+                if let Some(text) = obj.get("error").and_then(|v| v.as_str()) {
+                    return Ok(Section::Error {
+                        error: text.to_string(),
+                    });
+                }
+            }
+        }
+        T::deserialize(value)
+            .map(Section::Data)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// An integer-or-`unknown` age (`dashboard.agent_state` sends both).
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(untagged)]
+pub enum IdleS {
+    /// Seconds since the last output.
+    Seconds(f64),
+    /// The server sent the string `unknown`.
+    Unknown(String),
+}
+
+/// A list that may read as the string `unknown` when its panel state
+/// is unknown (the `attention` and `plan` unknown shapes).
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(untagged)]
+pub enum ListOrUnknown<T> {
+    /// The ready list.
+    Items(Vec<T>),
+    /// The panel has no reading: the string `unknown`.
+    Unknown(String),
+}
+
+fn default_list_or_unknown<T>() -> Option<ListOrUnknown<T>> {
+    None
+}
+
+/// A number that may read as the string `unknown` (or null) in
+/// degraded panels: the pane shows the no-reading wording instead.
+fn de_opt_f64<'de, D>(de: D) -> Result<Option<f64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::{self, Visitor};
+    struct V;
+    impl<'de> Visitor<'de> for V {
+        type Value = Option<f64>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a number, null, or the string unknown")
+        }
+        fn visit_none<E: de::Error>(self) -> Result<Option<f64>, E> {
+            Ok(None)
+        }
+        fn visit_unit<E: de::Error>(self) -> Result<Option<f64>, E> {
+            Ok(None)
+        }
+        fn visit_some<D2>(self, de: D2) -> Result<Option<f64>, D2::Error>
+        where
+            D2: serde::Deserializer<'de>,
+        {
+            de.deserialize_any(V)
+        }
+        fn visit_bool<E: de::Error>(self, _v: bool) -> Result<Option<f64>, E> {
+            Ok(None)
+        }
+        fn visit_i64<E: de::Error>(self, v: i64) -> Result<Option<f64>, E> {
+            Ok(Some(v as f64))
+        }
+        fn visit_u64<E: de::Error>(self, v: u64) -> Result<Option<f64>, E> {
+            Ok(Some(v as f64))
+        }
+        fn visit_f64<E: de::Error>(self, v: f64) -> Result<Option<f64>, E> {
+            Ok(Some(v))
+        }
+        fn visit_str<E: de::Error>(self, _v: &str) -> Result<Option<f64>, E> {
+            Ok(None)
+        }
+        fn visit_string<E: de::Error>(self, _v: String) -> Result<Option<f64>, E> {
+            Ok(None)
+        }
+    }
+    de.deserialize_any(V)
+}
+
+/// An integer that may read as the string `unknown` (or null).
+fn de_opt_i64<'de, D>(de: D) -> Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::{self, Visitor};
+    struct V;
+    impl<'de> Visitor<'de> for V {
+        type Value = Option<i64>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("an integer, null, or the string unknown")
+        }
+        fn visit_none<E: de::Error>(self) -> Result<Option<i64>, E> {
+            Ok(None)
+        }
+        fn visit_unit<E: de::Error>(self) -> Result<Option<i64>, E> {
+            Ok(None)
+        }
+        fn visit_some<D2>(self, de: D2) -> Result<Option<i64>, D2::Error>
+        where
+            D2: serde::Deserializer<'de>,
+        {
+            de.deserialize_any(V)
+        }
+        fn visit_bool<E: de::Error>(self, _v: bool) -> Result<Option<i64>, E> {
+            Ok(None)
+        }
+        fn visit_i64<E: de::Error>(self, v: i64) -> Result<Option<i64>, E> {
+            Ok(Some(v))
+        }
+        fn visit_u64<E: de::Error>(self, v: u64) -> Result<Option<i64>, E> {
+            Ok(i64::try_from(v).ok())
+        }
+        fn visit_f64<E: de::Error>(self, v: f64) -> Result<Option<i64>, E> {
+            Ok(Some(v as i64))
+        }
+        fn visit_str<E: de::Error>(self, _v: &str) -> Result<Option<i64>, E> {
+            Ok(None)
+        }
+        fn visit_string<E: de::Error>(self, _v: String) -> Result<Option<i64>, E> {
+            Ok(None)
+        }
+    }
+    de.deserialize_any(V)
+}
+
+/// A bool that may read as the string `unknown` in degraded panels.
+fn de_bool_or_unknown<'de, D>(de: D) -> Result<Option<bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::{self, Visitor};
+    struct V;
+    impl<'de> Visitor<'de> for V {
+        type Value = Option<bool>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a bool or the string unknown")
+        }
+        fn visit_bool<E: de::Error>(self, v: bool) -> Result<Option<bool>, E> {
+            Ok(Some(v))
+        }
+        fn visit_str<E: de::Error>(self, _v: &str) -> Result<Option<bool>, E> {
+            Ok(None)
+        }
+        fn visit_string<E: de::Error>(self, _v: String) -> Result<Option<bool>, E> {
+            Ok(None)
+        }
+        fn visit_none<E: de::Error>(self) -> Result<Option<bool>, E> {
+            Ok(None)
+        }
+        fn visit_unit<E: de::Error>(self) -> Result<Option<bool>, E> {
+            Ok(None)
+        }
+        fn visit_some<D2>(self, _de: D2) -> Result<Option<bool>, D2::Error>
+        where
+            D2: serde::Deserializer<'de>,
+        {
+            Ok(None)
+        }
+    }
+    de.deserialize_any(V)
+}
+
+/// The fleet header: host, the snapshot's own `now`, and counts.
+#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+pub struct FleetHeader {
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub now: Option<f64>,
+    #[serde(default)]
+    pub agents_live: Option<u32>,
+    #[serde(default)]
+    pub agents_stale: Option<u32>,
+    #[serde(default)]
+    pub agents_finished: Option<u32>,
+    #[serde(default, deserialize_with = "de_opt_i64")]
+    pub tz_offset_s: Option<i64>,
+    #[serde(default)]
+    pub now_iso: Option<String>,
+    #[serde(default)]
+    pub stale_s: Option<f64>,
+}
+
+/// One agent row in snapshot order.
+#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+pub struct AgentRow {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub repo: Option<String>,
+    #[serde(default)]
+    pub number: Option<u64>,
+    #[serde(default)]
+    pub runtime: Option<String>,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub derived: Option<String>,
+    #[serde(default)]
+    pub idle_s: Option<IdleS>,
+    #[serde(default)]
+    pub doing: Option<String>,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_f64")]
+    pub command_age_s: Option<f64>,
+    #[serde(default, deserialize_with = "de_opt_f64")]
+    pub started_at: Option<f64>,
+    #[serde(default, deserialize_with = "de_opt_f64")]
+    pub last_seen: Option<f64>,
+    #[serde(default)]
+    pub note: Option<String>,
+    /// The status word the server sends (new in schema 11, T0).
+    /// Absent on schema 10 fixtures; panes show the derived word slot
+    /// as no reading until the server sends it.
+    #[serde(default)]
+    pub status: Option<String>,
+}
+
+/// The needs-you verdict: counts and one plain sentence.
+#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+pub struct Verdict {
+    #[serde(default)]
+    pub sentence: Option<String>,
+    #[serde(default)]
+    pub running: Option<u32>,
+    #[serde(default)]
+    pub waiting: Option<u32>,
+    #[serde(default)]
+    pub held: Option<u32>,
+}
+
+/// One needs-you item in the order sent.
+#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+pub struct NeedsYouItem {
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default, rename = "ref")]
+    pub ref_: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub why: Option<String>,
+    #[serde(default, rename = "do")]
+    pub do_: Option<String>,
+    #[serde(default)]
+    pub since: Option<f64>,
+    #[serde(default)]
+    pub link: Option<String>,
+}
+
+/// The `needs_you` section: items plus the verdict.
+#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+pub struct NeedsYou {
+    #[serde(default)]
+    pub items: Vec<NeedsYouItem>,
+    #[serde(default)]
+    pub verdict: Verdict,
+}
+
+/// One limits verdict chip.
+#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+pub struct VerdictChip {
+    #[serde(default)]
+    pub tone: Option<String>,
+    #[serde(default)]
+    pub text: Option<String>,
+}
+
+/// One metered card: its `so_what` sentence plus card extras.
+#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+pub struct LimitCard {
+    #[serde(default)]
+    pub so_what: Option<String>,
+}
+
+/// The `limits` panel: verdict chips plus one sentence per card.
+#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+pub struct Limits {
+    #[serde(default)]
+    pub verdict: Vec<VerdictChip>,
+    #[serde(default)]
+    pub provider: LimitCard,
+    #[serde(default)]
+    pub github: LimitCard,
+    #[serde(default)]
+    pub slots: LimitCard,
+    #[serde(default)]
+    pub disk: LimitCard,
+}
+
+/// The loop record inside `holds`.
+#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+pub struct LoopState {
+    #[serde(default, deserialize_with = "de_bool_or_unknown")]
+    pub paused: Option<bool>,
+    #[serde(default, deserialize_with = "de_bool_or_unknown")]
+    pub frozen: Option<bool>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_f64")]
+    pub since: Option<f64>,
+    #[serde(default)]
+    pub pause_kind: Option<String>,
+}
+
+/// The `holds` panel.
+#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+pub struct Holds {
+    #[serde(default, rename = "loop")]
+    pub loop_state: LoopState,
+    #[serde(default)]
+    pub tickets: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub area_locks: Vec<serde_json::Value>,
+}
+
+/// One planned start inside `plan.next`.
+#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+pub struct PlanNext {
+    #[serde(default)]
+    pub what: Option<String>,
+    #[serde(default)]
+    pub ticket: Option<String>,
+    #[serde(default)]
+    pub waits: Option<String>,
+    #[serde(default)]
+    pub count: Option<u32>,
+}
+
+/// The `plan` panel: `ready` lists, or `unknown` strings.
+#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+pub struct Plan {
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default, deserialize_with = "de_list_or_unknown")]
+    pub next: Option<ListOrUnknown<PlanNext>>,
+    #[serde(default, deserialize_with = "de_list_or_unknown")]
+    pub waits: Option<ListOrUnknown<String>>,
+    #[serde(default, deserialize_with = "de_opt_f64")]
+    pub next_pass_in_s: Option<f64>,
+    #[serde(default)]
+    pub starts_remaining: Option<u32>,
+}
+
+fn de_list_or_unknown<'de, D, T>(de: D) -> Result<Option<ListOrUnknown<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    let opt: Option<ListOrUnknown<T>> = Option::deserialize(de)?;
+    Ok(opt)
+}
+
+/// The `attention` panel: ready lists, or `unknown` strings.
+#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+pub struct Attention {
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub needs_decision: Option<ListOrUnknown<serde_json::Value>>,
+    #[serde(default)]
+    pub ready_to_merge: Option<ListOrUnknown<serde_json::Value>>,
+    #[serde(default)]
+    pub research: Option<ListOrUnknown<serde_json::Value>>,
+    #[serde(default)]
+    pub coordinator_handled: Option<u32>,
+    #[serde(default)]
+    pub doctor_failing: Option<ListOrUnknown<serde_json::Value>>,
+    #[serde(default)]
+    pub held_attention: Option<ListOrUnknown<serde_json::Value>>,
+    #[serde(default)]
+    pub items: Option<ListOrUnknown<serde_json::Value>>,
+}
+
+/// The whole snapshot: every section Home formats.
+#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+pub struct Snapshot {
+    #[serde(default)]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub fleet_header: Option<FleetHeader>,
+    #[serde(default)]
+    pub agents: Option<Section<Vec<AgentRow>>>,
+    #[serde(default)]
+    pub quota: Option<Section<serde_json::Value>>,
+    #[serde(default)]
+    pub capacity: Option<Section<serde_json::Value>>,
+    #[serde(default)]
+    pub resources: Option<Section<serde_json::Value>>,
+    #[serde(default)]
+    pub disk: Option<Section<serde_json::Value>>,
+    #[serde(default)]
+    pub drive: Option<Section<serde_json::Value>>,
+    #[serde(default)]
+    pub tickets: Option<Section<serde_json::Value>>,
+    #[serde(default)]
+    pub projects: Option<Section<serde_json::Value>>,
+    #[serde(default)]
+    pub needs_you: Option<Section<NeedsYou>>,
+    #[serde(default)]
+    pub attention: Option<Attention>,
+    #[serde(default)]
+    pub plan: Option<Plan>,
+    #[serde(default)]
+    pub github: Option<serde_json::Value>,
+    #[serde(default)]
+    pub holds: Option<Holds>,
+    #[serde(default)]
+    pub limits: Option<Limits>,
+    /// Carried but never shown in version 1.
+    #[serde(default)]
+    pub activity: Option<serde_json::Value>,
+    #[serde(default)]
+    pub peek: Option<serde_json::Value>,
+}
+
+impl Snapshot {
+    /// Whether the named section arrived as `{"error": ...}`.
+    pub fn section_is_error(&self, name: &str) -> bool {
+        match name {
+            "agents" => matches!(self.agents, Some(Section::Error { .. })),
+            "needs_you" => matches!(self.needs_you, Some(Section::Error { .. })),
+            _ => false,
+        }
+    }
+}
+
+/// The version document from `GET /v1/version`.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct VersionDoc {
+    pub api: u32,
+    pub schema_version: u32,
+}
+
+/// One peek line: the local-offset stamp and one capped line.
+#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+pub struct PeekLine {
+    #[serde(default)]
+    pub at: String,
+    #[serde(default)]
+    pub text: String,
+}
+
+/// The peek document from `GET /v1/peek`.
+#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+pub struct PeekDoc {
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub lines: Vec<PeekLine>,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// The peek route wraps the body under `peek`.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct PeekResponse {
+    pub peek: PeekDoc,
+}
+
+#[allow(dead_code)]
+fn _assert_default_list_helper() {
+    let _ = default_list_or_unknown::<String>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn repo_root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .to_path_buf()
+    }
+
+    fn fixture_text() -> String {
+        std::fs::read_to_string(repo_root().join("docs/assets/dashboard-fixture.json"))
+            .expect("fixture reads")
+    }
+
+    #[test]
+    fn the_fixture_deserializes_with_every_pane_fact_intact() {
+        let doc: Snapshot = serde_json::from_str(&fixture_text()).expect("fixture deserializes");
+        assert_eq!(doc.schema_version, 10);
+        let header = doc.fleet_header.as_ref().expect("fleet_header present");
+        assert_eq!(header.host.as_deref(), Some("host-1"));
+        let agents = match doc.agents.as_ref().expect("agents present") {
+            Section::Data(rows) => rows.clone(),
+            Section::Error { .. } => panic!("agents must not error on the fixture"),
+        };
+        assert_eq!(agents.len(), 5);
+        assert_eq!(agents[0].id.as_deref(), Some("agent-a9"));
+        let needs = match doc.needs_you.as_ref().expect("needs_you present") {
+            Section::Data(n) => n.clone(),
+            Section::Error { .. } => panic!("needs_you must not error on the fixture"),
+        };
+        assert_eq!(needs.items.len(), 7);
+        assert!(needs
+            .verdict
+            .sentence
+            .as_deref()
+            .unwrap_or("")
+            .contains("need you"));
+        let limits = doc.limits.as_ref().expect("limits present");
+        assert_eq!(limits.verdict.len(), 3);
+        assert!(limits.provider.so_what.is_some());
+        let holds = doc.holds.as_ref().expect("holds present");
+        assert_eq!(holds.loop_state.paused, Some(false));
+        let plan = doc.plan.as_ref().expect("plan present");
+        assert_eq!(plan.state.as_deref(), Some("ready"));
+        let attention = doc.attention.as_ref().expect("attention present");
+        assert_eq!(attention.state.as_deref(), Some("ready"));
+    }
+
+    #[test]
+    fn unknown_fields_are_ignored() {
+        let mut value: serde_json::Value =
+            serde_json::from_str(&fixture_text()).expect("fixture parses");
+        value["brand_new_section"] = serde_json::json!({"hello": 1});
+        if let Some(agent) = value["agents"].as_array().and_then(|a| a.first()).cloned() {
+            let mut agent = agent;
+            agent["future_word"] = serde_json::json!("from a newer server");
+            value["agents"].as_array_mut().unwrap()[0] = agent;
+        }
+        let doc: Snapshot = serde_json::from_value(value).expect("unknown fields are ignored");
+        assert_eq!(doc.schema_version, 10);
+    }
+
+    #[test]
+    fn a_missing_section_reads_as_no_reading() {
+        let mut value: serde_json::Value =
+            serde_json::from_str(&fixture_text()).expect("fixture parses");
+        value.as_object_mut().unwrap().remove("limits");
+        value.as_object_mut().unwrap().remove("plan");
+        let doc: Snapshot = serde_json::from_value(value).expect("missing reads absent");
+        assert!(doc.limits.is_none());
+        assert!(doc.plan.is_none());
+    }
+
+    #[test]
+    fn an_error_section_deserializes_as_that_variant() {
+        for section in [
+            "agents",
+            "quota",
+            "capacity",
+            "resources",
+            "disk",
+            "drive",
+            "tickets",
+            "projects",
+            "needs_you",
+        ] {
+            let mut value: serde_json::Value =
+                serde_json::from_str(&fixture_text()).expect("fixture parses");
+            value[section] = serde_json::json!({"error": "boom"});
+            let doc: Snapshot = serde_json::from_value(value).expect("error shape parses");
+            match section {
+                "agents" => assert!(matches!(doc.agents, Some(Section::Error { .. }))),
+                "needs_you" => assert!(matches!(doc.needs_you, Some(Section::Error { .. }))),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn attention_and_plan_read_their_unknown_string_shapes() {
+        let attention: Attention = serde_json::from_value(serde_json::json!({
+            "state": "unknown",
+            "needs_decision": "unknown",
+            "ready_to_merge": "unknown",
+            "research": "unknown",
+            "coordinator_handled": 0,
+            "doctor_failing": "unknown",
+            "held_attention": "unknown",
+            "items": "unknown",
+        }))
+        .expect("attention unknown parses");
+        assert!(matches!(
+            attention.needs_decision,
+            Some(ListOrUnknown::Unknown(_))
+        ));
+        let plan: Plan = serde_json::from_value(serde_json::json!({
+            "state": "unknown",
+            "next": "unknown",
+            "waits": "unknown",
+        }))
+        .expect("plan unknown parses");
+        assert!(matches!(plan.next, Some(ListOrUnknown::Unknown(_))));
+    }
+
+    #[test]
+    fn idle_s_reads_an_integer_or_unknown() {
+        let seconds: IdleS = serde_json::from_value(serde_json::json!(1000)).unwrap();
+        assert!(matches!(seconds, IdleS::Seconds(_)));
+        let unknown: IdleS = serde_json::from_value(serde_json::json!("unknown")).unwrap();
+        assert!(matches!(unknown, IdleS::Unknown(_)));
+        let row: AgentRow =
+            serde_json::from_value(serde_json::json!({"id": "a", "idle_s": "unknown"})).unwrap();
+        assert!(matches!(row.idle_s, Some(IdleS::Unknown(_))));
+    }
+
+    #[test]
+    fn degraded_live_shapes_read_as_no_reading() {
+        let doc: Snapshot = serde_json::from_value(serde_json::json!({
+            "schema_version": 10,
+            "fleet_header": {"host": "host-1", "now": 1.0, "tz_offset_s": "unknown"},
+            "holds": {"loop": {
+                "paused": "unknown", "frozen": "unknown", "reason": "unknown",
+                "since": "unknown", "pause_kind": "unknown",
+            }, "tickets": [], "area_locks": []},
+            "plan": {"state": "error", "next": [], "waits": [],
+                     "next_pass_in_s": null, "starts_remaining": 0},
+            "limits": {"verdict": [], "slots": {"so_what": null}},
+        }))
+        .expect("live degraded shapes parse");
+        assert_eq!(doc.holds.unwrap().loop_state.paused, None);
+        assert_eq!(doc.fleet_header.unwrap().tz_offset_s, None);
+    }
+
+    #[test]
+    fn peek_states_parse() {
+        let ready: PeekResponse = serde_json::from_value(serde_json::json!({
+            "peek": {"state": "ready", "lines": [{"at": "t", "text": "x"}], "truncated": false}
+        }))
+        .unwrap();
+        assert_eq!(ready.peek.state, "ready");
+        let missing: PeekResponse = serde_json::from_value(serde_json::json!({
+            "peek": {"state": "not-available", "lines": [], "truncated": false}
+        }))
+        .unwrap();
+        assert_eq!(missing.peek.state, "not-available");
+    }
+}

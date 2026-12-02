@@ -1,0 +1,18 @@
+//! korapy-tui: a read-only terminal dashboard for `korapy serve`.
+//!
+//! Version 1 polls `GET /v1/snapshot` and formats only what the
+//! snapshot sends (docs/20). This crate holds the skeleton T1 owns:
+//! the model, the loopback HTTP client, the pure app core, the key
+//! table, theme/glyphs/words, layout stubs and the terminal guard.
+
+pub mod app;
+pub mod client;
+pub mod constants;
+pub mod glyphs;
+pub mod keys;
+pub mod layout;
+pub mod model;
+pub mod render;
+pub mod terminal;
+pub mod theme;
+pub mod words;
