@@ -1158,6 +1158,223 @@ class SessionPlanScopeCase(unittest.TestCase):
         self.assertEqual(by_path["/sessions/acme-old/acme-7"].kind, "hygiene-session")
 
 
+def image_row(repository, tag, *, image_id, created, size=200):
+    return hygiene.ImageEntry(
+        repository=repository, tag=tag, id=image_id, created=created, size=size
+    )
+
+
+def container(name, image_id):
+    return hygiene.ContainerEntry(name=name, image_id=image_id)
+
+
+def image_plan(raw, *, images=(), containers=(), now=NOW, roots=None):
+    """`hygiene.plan` over `raw` tables with injected image listings (no Docker)."""
+    rules = hygiene.check_table(raw, "korapy.toml")
+    if roots is None:
+        roots = {}
+    return hygiene.plan(
+        rules,
+        roots,
+        now=now,
+        scan=lambda root: [],
+        images=list(images),
+        containers=list(containers),
+    )
+
+
+class ImagePlanProofCase(unittest.TestCase):
+    def test_unreferenced_past_floor_is_safe_naming_rule_tags_and_ages(self):
+        candidates, _notes = image_plan(
+            {"acme-images": image_rule(older_than_days=3)},
+            images=[image_row("acme-dev", "aa00001", image_id="deadbee", created=NOW - 8 * DAY)],
+        )
+        (found,) = candidates
+        self.assertEqual(
+            (found.kind, found.path, found.bytes, found.safe),
+            ("hygiene-image", "deadbee", 200, True),
+        )
+        self.assertIn("acme-images", found.proof)
+        self.assertIn("acme-dev:aa00001", found.proof)
+        self.assertIn("no container uses it", found.proof)
+        self.assertIn("8d", found.proof)
+        self.assertIn("3d", found.proof)
+
+    def test_multi_tag_id_plans_once_listing_all_tags(self):
+        candidates, _notes = image_plan(
+            {"acme-images": image_rule(older_than_days=3)},
+            images=[
+                image_row("acme-dev", "aa00001", image_id="deadbee", created=NOW - 8 * DAY),
+                image_row("acme-dev", "aa00002", image_id="deadbee", created=NOW - 8 * DAY),
+            ],
+        )
+        (found,) = candidates
+        self.assertTrue(found.safe)
+        self.assertIn("acme-dev:aa00001", found.proof)
+        self.assertIn("acme-dev:aa00002", found.proof)
+
+    def test_referenced_image_is_kept_naming_the_container(self):
+        candidates, _notes = image_plan(
+            {"acme-images": image_rule(older_than_days=3)},
+            images=[image_row("acme-dev", "aa00001", image_id="deadbee", created=NOW - 8 * DAY)],
+            containers=[container("web", "deadbee")],
+        )
+        (found,) = candidates
+        self.assertEqual(found.kind, "hygiene-image")
+        self.assertFalse(found.safe)
+        self.assertIn("web", found.proof)
+        self.assertIn("acme-images", found.proof)
+
+    def test_young_image_is_kept_with_floor_reason(self):
+        candidates, _notes = image_plan(
+            {"acme-images": image_rule(older_than_days=3)},
+            images=[image_row("acme-dev", "aa00003", image_id="facefeed", created=NOW - 1 * DAY)],
+        )
+        (found,) = candidates
+        self.assertFalse(found.safe)
+        self.assertIn("1d", found.proof)
+        self.assertIn("3d", found.proof)
+
+    def test_boundary_floor_is_kept(self):
+        candidates, _notes = image_plan(
+            {"acme-images": image_rule(older_than_days=3)},
+            images=[image_row("acme-dev", "aa00003", image_id="facefeed", created=NOW - 3 * DAY)],
+        )
+        (found,) = candidates
+        self.assertFalse(found.safe)
+
+    def test_future_created_is_kept_with_zero_age(self):
+        candidates, _notes = image_plan(
+            {"acme-images": image_rule(older_than_days=3)},
+            images=[image_row("acme-dev", "aa00003", image_id="facefeed", created=NOW + DAY)],
+        )
+        (found,) = candidates
+        self.assertFalse(found.safe)
+        self.assertIn("0d", found.proof)
+
+    def test_no_floor_plans_unreferenced_as_safe(self):
+        candidates, _notes = image_plan(
+            {"acme-images": image_rule()},
+            images=[image_row("acme-dev", "aa00001", image_id="deadbee", created=NOW - DAY)],
+        )
+        (found,) = candidates
+        self.assertTrue(found.safe)
+        self.assertIn("no container uses it", found.proof)
+
+    def test_unreadable_created_with_floor_is_kept(self):
+        candidates, _notes = image_plan(
+            {"acme-images": image_rule(older_than_days=3)},
+            images=[image_row("acme-dev", "aa00001", image_id="deadbee", created=None)],
+        )
+        (found,) = candidates
+        self.assertFalse(found.safe)
+        self.assertIn("creation time is unreadable", found.proof)
+
+    def test_unreadable_created_without_floor_is_safe(self):
+        candidates, _notes = image_plan(
+            {"acme-images": image_rule()},
+            images=[image_row("acme-dev", "aa00001", image_id="deadbee", created=None)],
+        )
+        (found,) = candidates
+        self.assertTrue(found.safe)
+
+    def test_mixed_id_renderings_plan_once(self):
+        candidates, _notes = image_plan(
+            {"acme-images": image_rule(older_than_days=3)},
+            images=[
+                image_row("acme-dev", "aa00001", image_id="deadbee", created=NOW - 8 * DAY),
+                image_row("acme-dev", "aa00002", image_id="sha256:deadbee", created=NOW - 8 * DAY),
+            ],
+        )
+        (found,) = candidates
+        self.assertTrue(found.safe)
+        self.assertEqual(found.path, "deadbee")
+        self.assertIn("acme-dev:aa00001", found.proof)
+        self.assertIn("acme-dev:aa00002", found.proof)
+
+    def test_zero_floor_marks_old_image_safe(self):
+        candidates, _notes = image_plan(
+            {"acme-images": image_rule(older_than_days=0)},
+            images=[image_row("acme-dev", "aa00001", image_id="deadbee", created=NOW - DAY)],
+        )
+        (found,) = candidates
+        self.assertTrue(found.safe)
+
+
+class ImagePlanScopeCase(unittest.TestCase):
+    def test_tag_outside_the_prefix_is_ignored(self):
+        candidates, notes = image_plan(
+            {"acme-images": image_rule(older_than_days=3)},
+            images=[image_row("other-dev", "bb00001", image_id="cafe", created=NOW - 8 * DAY)],
+        )
+        self.assertEqual(candidates, ())
+        self.assertEqual(notes, ())
+
+    def test_group_sharing_a_foreign_tag_is_dropped_with_a_note(self):
+        candidates, notes = image_plan(
+            {"acme-images": image_rule(older_than_days=3)},
+            images=[
+                image_row("acme-dev", "aa00001", image_id="deadbee", created=NOW - 8 * DAY),
+                image_row("other-dev", "bb00001", image_id="deadbee", created=NOW - 8 * DAY),
+            ],
+        )
+        self.assertEqual(candidates, ())
+        self.assertEqual(len(notes), 1)
+        self.assertIn("deadbee", notes[0])
+        self.assertIn("acme-images", notes[0])
+
+    def test_image_rules_need_no_declared_roots(self):
+        candidates, _notes = image_plan(
+            {"acme-images": image_rule(older_than_days=3)},
+            images=[image_row("acme-dev", "aa00001", image_id="deadbee", created=NOW - 8 * DAY)],
+            roots={},
+        )
+        (found,) = candidates
+        self.assertTrue(found.safe)
+
+    def test_scheme_prefixed_container_id_still_matches(self):
+        candidates, _notes = image_plan(
+            {"acme-images": image_rule(older_than_days=3)},
+            images=[image_row("acme-dev", "aa00001", image_id="deadbee", created=NOW - 8 * DAY)],
+            containers=[container("web", "sha256:deadbee")],
+        )
+        (found,) = candidates
+        self.assertFalse(found.safe)
+        self.assertIn("web", found.proof)
+
+    def test_every_using_container_is_named(self):
+        candidates, _notes = image_plan(
+            {"acme-images": image_rule(older_than_days=3)},
+            images=[image_row("acme-dev", "aa00001", image_id="deadbee", created=NOW - 8 * DAY)],
+            containers=[container("web", "deadbee"), container("worker", "deadbee")],
+        )
+        (found,) = candidates
+        self.assertFalse(found.safe)
+        self.assertIn("web", found.proof)
+        self.assertIn("worker", found.proof)
+
+    def test_dir_and_image_rules_plan_together(self):
+        rules = hygiene.check_table(
+            {
+                "acme-scratch": dir_rule(),
+                "acme-images": image_rule(older_than_days=3),
+            },
+            "korapy.toml",
+        )
+        candidates, _notes = hygiene.plan(
+            rules,
+            {"acme-scratch": "/cache/acme/scratch"},
+            now=NOW,
+            scan=lambda root: [entry("/cache/acme/scratch/run-4", mtime=NOW - 9 * DAY, size=100)],
+            images=[image_row("acme-dev", "aa00001", image_id="deadbee", created=NOW - 8 * DAY)],
+        )
+        by_path = {found.path: found for found in candidates}
+        self.assertTrue(by_path["/cache/acme/scratch/run-4"].safe)
+        self.assertEqual(by_path["/cache/acme/scratch/run-4"].kind, "hygiene-dir")
+        self.assertTrue(by_path["deadbee"].safe)
+        self.assertEqual(by_path["deadbee"].kind, "hygiene-image")
+
+
 ROOT = pathlib.Path(__file__).resolve().parents[1] / "src" / "korapy"
 
 #: The one join of a rule's base and path, as (ROOT-relative path, function).

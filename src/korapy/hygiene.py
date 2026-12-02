@@ -20,10 +20,14 @@ worktree-base root are not enumerated here (listing them needs the
 git seam); the worktree root itself is protected ground, and the
 per-ticket planning tickets exclude live leaves at plan time.
 
-Planning (`plan`) is pure over injected scans: `dir` rules plan age,
-count and size selectors, and `session` rules plan the `disk.py`
+Planning (`plan`) is pure over injected listings: `dir` rules plan
+age, count and size selectors, `session` rules plan the `disk.py`
 session proof unchanged (done registry entry, no live unit, older
-than `retention_days`). Image rules are skipped: ticket 3 plans them.
+than `retention_days`), and `image` rules plan one row per image ID
+over the injected `images` and `containers` listings. An image is
+safe when no running container uses its ID and, when the rule sets
+`older_than_days`, its creation time is past the floor; the row
+lists every tag sharing the ID so multi-tag images never plan twice.
 """
 
 import os
@@ -45,6 +49,10 @@ HYGIENE_DIR = "hygiene-dir"
 #: as. Leaves with no registry entry read as `disk.UNPROVEN` keep
 #: rows instead, the `disk.py` precedent.
 HYGIENE_SESSION = "hygiene-session"
+
+#: The candidate kind image rows join the `disk` plan as, one row per
+#: image ID listing every tag sharing it.
+HYGIENE_IMAGE = "hygiene-image"
 
 #: Seconds in a day, for the `age` cutoff.
 DAY_S = 24 * 60 * 60
@@ -73,8 +81,38 @@ class DirEntry:
 
 
 @dataclass(frozen=True)
+class ImageEntry:
+    """One image tag row, as the `list_images` seam reports it.
+
+    One row per `repository:tag`, so several rows can share one `id`.
+    `created` is the image creation time, None when unreadable;
+    `size` is the image bytes. The planner groups rows by `id` and
+    carries one candidate row per image.
+    """
+
+    repository: str
+    tag: str
+    id: str
+    created: float | None
+    size: int = 0
+
+
+@dataclass(frozen=True)
+class ContainerEntry:
+    """One running container, as the `list_containers` seam reports it.
+
+    `image_id` names the image the container runs from, in the same
+    ID form the image rows use (both sides strip a `sha256:` scheme
+    before comparing, so digests and short IDs meet).
+    """
+
+    name: str
+    image_id: str
+
+
+@dataclass(frozen=True)
 class Candidate:
-    """One directory row: what, how big, why, and whether proven safe."""
+    """One reclaim row: what, how big, why, and whether proven safe."""
 
     kind: str
     path: str
@@ -723,23 +761,144 @@ def _plan_size(rule, live, unreadable_bytes):
     return rows
 
 
-def plan(rules, roots, *, now, scan, entries=(), live=None):
-    """`(candidates, notes)` planning `dir` and `session` rules over scans.
+def _canon_image_id(value):
+    """The image ID past the `sha256:` scheme rendering.
+
+    The lister and the container side may render the same image
+    differently (a short ID beside a digest); both sides compare
+    through here so the renderings meet. Nothing here guesses across
+    distinct IDs: truncation is the seam's to normalize, never ours.
+    """
+    return value.removeprefix("sha256:")
+
+
+def _group_images(rows):
+    """`{id: [rows]}` with each group in `(repository, tag)` order.
+
+    Groups key on the canonical ID, so one image reported under two
+    renderings still plans as one row.
+    """
+    groups: dict[str, list[ImageEntry]] = {}
+    for row in rows:
+        groups.setdefault(_canon_image_id(row.id), []).append(row)
+    for group in groups.values():
+        group.sort(key=lambda row: (row.repository, row.tag))
+    return groups
+
+
+def _plan_image(rule, groups, containers, *, now, notes):
+    """Safe and keep rows for one image rule, one row per image ID.
+
+    Only groups with a tag under the rule's prefix belong to the
+    rule; a group sharing a tag outside the prefix is dropped with a
+    note, since removing by ID would reach past what the rule proves
+    safe. A referenced ID is kept naming every using container; an
+    unreferenced ID past the `older_than_days` floor (when set) is
+    safe. Apply must re-list both sides before `docker rmi <id>`: a
+    tag can move and a container can start between plan and apply.
+    """
+    assert rule.prefix is not None
+    used = {}
+    for found in containers:
+        used.setdefault(_canon_image_id(found.image_id), []).append(found.name)
+    cutoff = None if rule.older_than_days is None else now - rule.older_than_days * DAY_S
+    rows = []
+    for image_id in sorted(groups):
+        group = groups[image_id]
+        tags = sorted({f"{row.repository}:{row.tag}" for row in group})
+        if not any(row.repository.startswith(rule.prefix) for row in group):
+            continue
+        foreign = sorted(
+            {
+                f"{row.repository}:{row.tag}"
+                for row in group
+                if not row.repository.startswith(rule.prefix)
+            }
+        )
+        if foreign:
+            notes.append(
+                f"dropped {image_id}: shares tags outside "
+                f"rule {rule.name}'s prefix {rule.prefix!r}: {', '.join(foreign)}"
+            )
+            continue
+        names = sorted(set(used.get(_canon_image_id(image_id), ())))
+        if names:
+            quoted = ", ".join(f"'{name}'" for name in names)
+            noun = "container" if len(names) == 1 else "containers"
+            rows.append(
+                Candidate(
+                    HYGIENE_IMAGE,
+                    image_id,
+                    group[0].size,
+                    f"kept: used by {noun} {quoted} (rule {rule.name})",
+                    False,
+                )
+            )
+            continue
+        created = group[0].created
+        if rule.older_than_days is not None and created is None:
+            rows.append(
+                Candidate(
+                    HYGIENE_IMAGE,
+                    image_id,
+                    group[0].size,
+                    f"kept: creation time is unreadable (rule {rule.name})",
+                    False,
+                )
+            )
+            continue
+        aged = None if created is None else _aged_days(now, created)
+        if cutoff is not None:
+            assert created is not None and aged is not None
+            if not created < cutoff:
+                rows.append(
+                    Candidate(
+                        HYGIENE_IMAGE,
+                        image_id,
+                        group[0].size,
+                        f"kept: built {aged}d ago, floor is {rule.older_than_days}d "
+                        f"(rule {rule.name})",
+                        False,
+                    )
+                )
+                continue
+        built = "" if aged is None else f"; built {aged}d ago"
+        floor = "" if rule.older_than_days is None else f", floor {rule.older_than_days}d"
+        rows.append(
+            Candidate(
+                HYGIENE_IMAGE,
+                image_id,
+                group[0].size,
+                f"rule {rule.name}; tags {', '.join(tags)}; no container uses it{built}{floor}",
+                True,
+            )
+        )
+    return rows
+
+
+def plan(rules, roots, *, now, scan, entries=(), live=None, images=(), containers=()):
+    """`(candidates, notes)` planning every rule kind over injected listings.
 
     `rules` is `{name: Rule}`, `roots` is `{name: realpath}` from
-    `declared_roots` (a missing root for a planned rule refuses, naming
-    the rule), and `scan(root)` lists that root's `DirEntry` rows.
-    `entries` is `registry.load_all()` output and `live` is the
-    `(repo, number)` ticket set, None when the listing itself failed
-    (every session leaf is then kept). Image rules are skipped: ticket
-    3 plans them. Nothing is deleted and nothing joins a base and a
-    path here; `declared_roots` stays the one join.
+    `declared_roots` (a missing root for a planned `dir` or `session`
+    rule refuses, naming the rule; image rules carry no directory
+    root and need none), and `scan(root)` lists that root's
+    `DirEntry` rows. `images` is the injected `list_images` output
+    across rules (each rule plans the groups with a tag under its
+    prefix) and `containers` is the injected `list_containers`
+    output. `entries` is `registry.load_all()` output and `live` is
+    the `(repo, number)` ticket set, None when the listing itself
+    failed (every session leaf is then kept). Nothing is deleted and
+    nothing joins a base and a path here; `declared_roots` stays the
+    one join.
     """
     candidates: list[Candidate] = []
     notes: list[str] = []
     grounds = tuple(roots.values())
+    groups = _group_images(images)
     for name, rule in rules.items():
         if rule.kind == "image":
+            candidates.extend(_plan_image(rule, groups, containers, now=now, notes=notes))
             continue
         root = roots.get(name)
         if root is None:
