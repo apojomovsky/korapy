@@ -664,14 +664,16 @@ def _stored_rows(store: board.Store):
     holds: the poll reuses a row's issue facts when they already cover
     the board node's own issue time, so an unchanged card costs no
     per-item REST call whatever repository it lives in, and pull-request
-    cards hit their stored rows too. A store that cannot be listed (one
-    corrupt row breaks the listing) reads as no snapshot at all: the
-    poll falls back to live reads, and the per-item upserts report the
-    corruption exactly as they do today.
+    cards hit their stored rows too. A store that cannot be listed reads
+    as no snapshot at all: the poll falls back to live reads, and the
+    per-item upserts report the corruption exactly as they do today.
+    That covers both a corrupt row (``StoreError``) and a failing read
+    below it (``sqlite3.Error``): the snapshot is a best-effort
+    optimization, so any store-level read failure means live reads.
     """
     try:
         rows = store.poll_snapshot()
-    except board.StoreError:
+    except (board.StoreError, sqlite3.Error):
         return None
     return {(row.repo, row.number): row for row in rows}
 
@@ -698,7 +700,7 @@ def _seed_forks(store: board.Store, tracker, repo: str | None = None) -> None:
         return
     try:
         rows = store.poll_snapshot()
-    except board.StoreError:
+    except (board.StoreError, sqlite3.Error):
         return
     seed(
         {
