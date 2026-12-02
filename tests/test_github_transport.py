@@ -432,6 +432,40 @@ class ThreadedPacerTest(unittest.TestCase):
         self.assertEqual(pacer.notes, [("core", 4999.0, 1700.0)])
         self.assertEqual(shared.notes, [])
 
+    def test_paced_resync_notes_both_answers_on_the_threaded_pacer(self):
+        since_url = (
+            "repos/o/r/issues?state=all&sort=updated&direction=asc"
+            "&per_page=100&since=2024-01-01T00:00:00Z"
+        )
+        full_url = "repos/o/r/issues?state=all&sort=updated&direction=asc&per_page=100"
+        first_headers = dict(self.HEADERS, **{"ETag": '"e"'})
+        stale_headers = dict(self.HEADERS, **{"X-RateLimit-Remaining": "4995"})
+        fresh_headers = dict(
+            self.HEADERS,
+            **{"ETag": '"e2"', "X-RateLimit-Remaining": "4990", "X-RateLimit-Reset": "1800"},
+        )
+        conn = FakeConnection()
+        conn.queue("GET", "/" + since_url, FakeResponse(200, '["a"]', first_headers))
+        conn.queue("GET", "/" + full_url, FakeResponse(304, "", stale_headers))
+        conn.queue("GET", "/" + full_url, FakeResponse(200, '["a","b"]', fresh_headers))
+        pacer = self.FakePacer()
+        shared = self.FakePacer()
+        runner = make_transport(conn, pacer=pacer)
+        with mock.patch.object(gh, "_pacer", return_value=shared):
+            self.assertEqual(runner(["api", since_url], paced=True), '["a"]')
+            # Same normalized key, different exact URL: the 304 refetches,
+            # and both the stale answer and the fresh one note the pacer.
+            self.assertEqual(runner(["api", full_url], paced=True), '["a","b"]')
+        self.assertEqual(
+            pacer.notes,
+            [
+                ("core", 4999.0, 1700.0),
+                ("core", 4995.0, 1700.0),
+                ("core", 4990.0, 1800.0),
+            ],
+        )
+        self.assertEqual(shared.notes, [])
+
     def test_unpaced_read_notes_nothing_anywhere(self):
         conn = FakeConnection()
         conn.queue("GET", "/repos/o/r/issues/7", FakeResponse(200, "[]", self.HEADERS))
