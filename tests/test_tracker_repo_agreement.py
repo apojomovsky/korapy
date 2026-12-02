@@ -258,12 +258,13 @@ def _node_reads_tracker_repo(node):
 
 
 def _operand_reads_tracker_repo(value):
-    """Whether an `or` operand reads `tracker.repo`, however nested.
+    """Whether an expression reads `tracker.repo`, however nested.
 
     The read may hide inside a call argument, a binary operation, or
     any other wrapping expression (`label(resolved["tracker.repo"])`,
     `resolved.get(key="tracker.repo")` passed through a helper), so the
-    whole operand subtree is searched instead of only its top node.
+    whole subtree is searched instead of only its top node. Used for
+    `or` operands and ternary branches alike.
     """
     return any(_node_reads_tracker_repo(child) for child in ast.walk(value))
 
@@ -317,6 +318,25 @@ def _default_offenders(tree, name):
     ]
 
 
+def _ternary_offenders(tree, name):
+    """`["{name}:{lineno}"]` for every ternary re-reading `tracker.repo`.
+
+    `resolved["tracker.repo"] if cond else fallback` reads the key with
+    a fallback outside the helper, the same second resolver an `or`
+    fallback would be. Either branch counts, so a read in the `else`
+    branch (`fallback if cond else resolved["tracker.repo"]`) is flagged
+    too; reads nested inside either branch count the way `or` operands
+    already search the whole subtree.
+    """
+    offenders = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.IfExp):
+            continue
+        if _operand_reads_tracker_repo(node.body) or _operand_reads_tracker_repo(node.orelse):
+            offenders.append(f"{name}:{node.lineno}")
+    return offenders
+
+
 def _scan_offenders(root):
     """`["{relative path}:{lineno}"]` for every `tracker.repo` fallback.
 
@@ -330,6 +350,7 @@ def _scan_offenders(root):
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         offenders.extend(_or_offenders(tree, name))
         offenders.extend(_default_offenders(tree, name))
+        offenders.extend(_ternary_offenders(tree, name))
     return offenders
 
 
@@ -403,6 +424,43 @@ class ResolverGuard(unittest.TestCase):
     def test_get_with_keyword_key_and_none_default_passes(self):
         tree = ast.parse('repo = resolved.get(key="tracker.repo", default=None)\n')
         self.assertEqual(_default_offenders(tree, "snippet"), [])
+
+    def test_ternary_with_subscript_fallback_is_flagged(self):
+        tree = ast.parse('repo = resolved["tracker.repo"] if cond else fallback\n')
+        self.assertEqual(_ternary_offenders(tree, "snippet"), ["snippet:1"])
+        self.assertEqual(_or_offenders(tree, "snippet"), [])
+        self.assertEqual(_default_offenders(tree, "snippet"), [])
+
+    def test_ternary_with_get_fallback_is_flagged(self):
+        tree = ast.parse('repo = resolved.get("tracker.repo") if cond else fallback\n')
+        self.assertEqual(_ternary_offenders(tree, "snippet"), ["snippet:1"])
+        self.assertEqual(_or_offenders(tree, "snippet"), [])
+        self.assertEqual(_default_offenders(tree, "snippet"), [])
+
+    def test_ternary_with_nested_keyword_get_is_flagged(self):
+        tree = ast.parse('repo = label(resolved.get(key="tracker.repo")) if cond else fallback\n')
+        self.assertEqual(_ternary_offenders(tree, "snippet"), ["snippet:1"])
+
+    def test_ternary_with_read_in_else_branch_is_flagged(self):
+        tree = ast.parse('repo = fallback if cond else resolved["tracker.repo"]\n')
+        self.assertEqual(_ternary_offenders(tree, "snippet"), ["snippet:1"])
+
+    def test_ternary_without_a_read_passes(self):
+        tree = ast.parse("repo = one if cond else other\n")
+        self.assertEqual(_ternary_offenders(tree, "snippet"), [])
+
+    def test_ternary_with_unrelated_keyword_literal_passes(self):
+        tree = ast.parse('repo = label(mode="tracker.repo") if cond else other\n')
+        self.assertEqual(_ternary_offenders(tree, "snippet"), [])
+        self.assertEqual(_or_offenders(tree, "snippet"), [])
+        self.assertEqual(_default_offenders(tree, "snippet"), [])
+
+    def test_scan_flags_ternary_fallback(self):
+        tmp = tempfile.TemporaryDirectory(prefix="korapy-tracker-ternary-")
+        self.addCleanup(tmp.cleanup)
+        with open(os.path.join(tmp.name, "mod.py"), "w", encoding="utf-8") as handle:
+            handle.write('repo = resolved["tracker.repo"] if cond else name\n')
+        self.assertEqual(_scan_offenders(tmp.name), ["mod.py:1"])
 
     def test_or_with_unrelated_keyword_literal_passes(self):
         tree = ast.parse('repo = label(mode="tracker.repo") or name\n')
