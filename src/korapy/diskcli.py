@@ -321,12 +321,14 @@ def production_live_tags(script, checkouts, *, run=None):
 
     The one resolver every image plan reads through: `script` runs
     once per checkout path and its first stdout line is that
-    checkout's live tag. A script that cannot run, fails, or prints
-    no tag for any checkout reads the whole set as None (every image
-    row is then kept): a partial live set could name a live image
-    safe. `run` is the script seam; tests inject a fake, so no test
-    spawns a real script. A checkout list that is empty resolves as
-    empty, never as unknown.
+    checkout's live tag in `repository:tag` form (for example
+    `acme-dev:aa00001`, never the bare tag). A script that cannot
+    run, fails, prints no tag, or prints a line that is not
+    `repository:tag` for any checkout reads the whole set as None
+    (every image row is then kept): a partial live set could name a
+    live image safe. `run` is the script seam; tests inject a fake,
+    so no test spawns a real script. A checkout list that is empty
+    resolves as empty, never as unknown.
     """
     call = _run_tag_script if run is None else run
     tags: set[str] = set()
@@ -337,10 +339,14 @@ def production_live_tags(script, checkouts, *, run=None):
             return None
         if proc.returncode != 0:
             return None
-        tag = (proc.stdout or "").splitlines()
-        if not tag or not tag[0].strip():
+        lines = (proc.stdout or "").splitlines()
+        if not lines or not lines[0].strip():
             return None
-        tags.add(tag[0].strip())
+        tag = lines[0].strip()
+        repo, sep, name = tag.partition(":")
+        if not sep or not repo or not name:
+            return None
+        tags.add(tag)
     return tags
 
 
@@ -348,9 +354,10 @@ def production_remove_image(image_id, *, run=None):
     """The image destruction seam. Only the CLI builds it.
 
     `remove_image(image_id)` runs `docker rmi` naming the ID, never a
-    tag: a tag can move to a new image between plan and apply, an ID
-    cannot. A failed removal raises, and the caller keeps the row
-    with the reason.
+    tag and never `--force`: a tag can move to a new image between
+    plan and apply, an ID cannot, and the daemon still refuses an
+    image a container started using. A failed removal raises, and
+    the caller keeps the row with the reason.
     """
     call = docker_run if run is None else run
     proc = call(["rmi", image_id])

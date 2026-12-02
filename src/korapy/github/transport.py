@@ -140,14 +140,17 @@ def gh_auth_token_source():
     The subprocess runs lazily on the first request, not at build
     time, so building a transport never shells out. The token is
     never written, logged, or placed in an argument list: it only
-    rides the `Authorization` header the transport sets itself.
+    rides the `Authorization` header the transport sets itself. The
+    fetch runs past the agent-`gh` shim (`gh.run_past_shim`): `auth
+    token` is refused for every shim role, so resolving `gh` by name
+    would fail wherever the shim sits on PATH with a session. (872)
     """
     cache = {}
 
     def source():
         if "token" not in cache:
             try:
-                out = gh.run(["auth", "token"])
+                out = gh.run_past_shim(["auth", "token"])
             except gh.GhError as err:
                 raise gh.GhError(
                     "other",

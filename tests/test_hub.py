@@ -350,6 +350,16 @@ class LoopbackHostTest(ServerCase):
                 self.assertEqual(status, 200)
                 self.assertEqual(payload["api"], hub.HUB_API)
 
+    def test_foreign_host_is_421_on_unknown_method(self):
+        status, payload = self.raw_host_call("TRACE", "/v1/version", host="attacker.example:8000")
+        self.assertEqual(status, 421)
+        self.assertEqual(payload, {"error": "misdirected"})
+
+    def test_unknown_method_with_loopback_host_is_405(self):
+        status, payload = self.raw_host_call("TRACE", "/v1/version", host=f"127.0.0.1:{self.port}")
+        self.assertEqual(status, 405)
+        self.assertEqual(payload, {"error": "hub v1 takes GET and POST only"})
+
 
 class ClaimRouteTest(ServerCase):
     def test_grant_returns_the_receipt_with_epoch_one(self):
