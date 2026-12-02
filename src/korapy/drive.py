@@ -358,8 +358,10 @@ class Gated:
 
     `kind` is the effective kind after reclassification; `verdict` is that
     kind when the candidate proceeds and `"skip"` otherwise; `code` names
-    the failing gate (`"row"`, `"claim"`, `"hold"`, an admission code, or
-    `"quota`) and is `""` when the candidate proceeds.
+    the failing gate (`"row"`, `"blocked"`, `"claim"`, `"review-missing"`,
+    `"area"`, `"hold"`, an admission code, or `"quota"`, with later
+    passes adding codes such as `"launch"` and `"cap"`) and is `""`
+    when the candidate proceeds.
     """
 
     project: str

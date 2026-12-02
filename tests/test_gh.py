@@ -1080,6 +1080,15 @@ class DependsOnTest(unittest.TestCase):
         body = "Depends on #3 and example/demo#5\nDepends on other/repo#7 and #3"
         self.assertEqual(gh.depends_on(body), ("#3", "example/demo#5", "other/repo#7"))
 
+    def test_over_qualified_refs_are_emitted_as_written(self):
+        self.assertEqual(gh.depends_on("Depends on a/b/c#5"), ("a/b/c#5",))
+
+    def test_over_qualified_refs_block_as_another_repository(self):
+        self.assertEqual(
+            gh.depends_blocked_by("acme/app", "Depends on a/b/c#5"),
+            ["a/b/c#5"],
+        )
+
     def test_qualified_tail_does_not_double_count_as_a_bare_ref(self):
         self.assertEqual(
             gh.depends_blocked_by("acme/app", "Depends on example/demo#3"),
