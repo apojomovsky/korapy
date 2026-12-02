@@ -210,6 +210,12 @@ class Env(NamedTuple):
     #: "missing", or "unreachable: ..."): None means the caller has no
     #: reading, and then the report carries no `drive-timer` row.
     timer_state: str | None = None
+    #: Why the installed pass units cannot report a dying loop (a
+    #: service file predating the failure reporter, or a missing
+    #: reporter unit), or None when the hook reads complete. None
+    #: means the caller has no reading, and then the timer row carries
+    #: no reinstall warning.
+    drive_unit_stale: str | None = None
     #: The resolved `hub.url`: None or empty means single-host, and then
     #: the report carries no hub rows. Every hub call site branches on
     #: this once, so single-host behavior is the absence of the step.
@@ -389,13 +395,20 @@ def _check_manager(prefix: str, list_fn: Callable[[str], list]) -> Check:
     return Check("user-manager", "ok", f"the user manager answers ({len(found)} units)", "")
 
 
-def _check_drive_timer(state: str | None) -> list[Check]:
-    """The drive timer row: no row without a reading, warn when the pass
-    would never wake on its own, fail when the manager cannot be asked."""
+def _check_drive_timer(state: str | None, unit_stale: str | None = None) -> list[Check]:
+    """The drive timer rows: no row without a reading, warn when the pass
+    would never wake on its own, fail when the manager cannot be asked.
+
+    `unit_stale` is the install step's own verdict on the installed
+    units (None when the hook reads complete): an installed timer
+    whose service predates the failure reporter warns with the
+    reinstall fix, so a dying loop is reported even when the loop
+    cannot report itself.
+    """
     if state is None:
         return []
     if state == "enabled":
-        return [
+        rows = [
             Check(
                 "drive-timer",
                 "ok",
@@ -403,8 +416,8 @@ def _check_drive_timer(state: str | None) -> list[Check]:
                 "",
             )
         ]
-    if state == "disabled":
-        return [
+    elif state == "disabled":
+        rows = [
             Check(
                 "drive-timer",
                 "warn",
@@ -412,8 +425,8 @@ def _check_drive_timer(state: str | None) -> list[Check]:
                 "run `korapy drive install-timer`",
             )
         ]
-    if state == "masked":
-        return [
+    elif state == "masked":
+        rows = [
             Check(
                 "drive-timer",
                 "warn",
@@ -422,16 +435,20 @@ def _check_drive_timer(state: str | None) -> list[Check]:
                 "then `korapy drive install-timer`",
             )
         ]
-    if state.startswith("unreachable:"):
+    elif state.startswith("unreachable:"):
         return [Check("drive-timer", "fail", state, _MANAGER_BUS_FIX)]
-    return [
-        Check(
-            "drive-timer",
-            "warn",
-            f"the user timer {drivestate.TIMER_NAME} is not installed ({state})",
-            "run `korapy drive install-timer`",
-        )
-    ]
+    else:
+        rows = [
+            Check(
+                "drive-timer",
+                "warn",
+                f"the user timer {drivestate.TIMER_NAME} is not installed ({state})",
+                "run `korapy drive install-timer`",
+            )
+        ]
+    if unit_stale and state in ("enabled", "disabled", "masked"):
+        rows.append(Check("drive-timer", "warn", unit_stale, "run `korapy drive install-timer`"))
+    return rows
 
 
 def _check_drive_projects(
@@ -1595,7 +1612,7 @@ def run_checks(env: Env, *, now: float | None = None) -> list[Check]:
         _check_state_dirs(env.state_error),
         _check_linger(env.user, env.run),
         _check_manager(env.unit_prefix, env.list_fn),
-        *_check_drive_timer(env.timer_state),
+        *_check_drive_timer(env.timer_state, env.drive_unit_stale),
         *_check_drive_projects(env.project_problems, env.project_policies),
         *_check_drive_operators(env.operator_problems),
         *_check_drive_hold_labels(env.hold_label_problems),
@@ -2804,6 +2821,19 @@ def load_timer_state() -> str:
         return f"unreachable: {err}"
 
 
+def load_drive_unit_stale():
+    """Why the installed pass units cannot report a dying loop, or None.
+
+    Only the CLI calls this; tests inject the reading. The verdict
+    lives in `drivestate` beside the unit names, never through the
+    module that launches agents.
+    """
+    try:
+        return drivestate.failure_hook_problem()
+    except (OSError, ValueError):
+        return None
+
+
 def read_hub_token() -> str | None:
     """This host's hub token, read at call time. None when it cannot be read.
 
@@ -3104,6 +3134,7 @@ def production_env() -> Env:
         area_sites=area_sites,
         merge_auto_sites=merge_auto_sites,
         timer_state=timer_state,
+        drive_unit_stale=load_drive_unit_stale(),
         pass_view=load_pass_view(),
         day_cap_view=load_day_cap_view(resolved),
         starvation_view=load_starvation_view(),

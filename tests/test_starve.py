@@ -565,6 +565,108 @@ class FailedPassTest(unittest.TestCase):
         self.assertIsNone(cleared)
         self.assertIsNone(notify)
 
+    def test_a_failure_without_a_prior_episode_carries_nothing(self):
+        state, _ = starve.update_on_failure(None, at=3000.0, exit_code=3, renotify_s=7200)
+        assert state is not None
+        self.assertNotIn("starvation", state)
+
+    def test_a_failure_carries_a_live_starvation_episode(self):
+        starved, _ = starve.update_on_pass(
+            None,
+            verdict="starved",
+            cause="day-cap",
+            at=1000.0,
+            startable=2,
+            live=0,
+            cap=4,
+            passes=3,
+            renotify_s=7200,
+        )
+        failed, _ = starve.update_on_failure(starved, at=2000.0, exit_code=3, renotify_s=7200)
+        assert failed is not None
+        self.assertEqual(failed["kind"], "failed-pass")
+        carried = failed.get("starvation")
+        assert isinstance(carried, dict)
+        self.assertEqual(carried["since"], 1000.0)
+        self.assertEqual(carried["notified_at"], 1000.0)
+
+    def test_repeated_failures_keep_the_carried_episode(self):
+        starved, _ = starve.update_on_pass(
+            None,
+            verdict="starved",
+            cause="day-cap",
+            at=1000.0,
+            startable=2,
+            live=0,
+            cap=4,
+            passes=3,
+            renotify_s=7200,
+        )
+        failed, _ = starve.update_on_failure(starved, at=2000.0, exit_code=3, renotify_s=7200)
+        failed2, _ = starve.update_on_failure(failed, at=2100.0, exit_code=4, renotify_s=7200)
+        assert failed2 is not None
+        carried = failed2.get("starvation")
+        assert isinstance(carried, dict)
+        self.assertEqual(carried["since"], 1000.0)
+
+    def test_a_starved_pass_after_a_failure_resumes_without_renotifying(self):
+        starved, first = starve.update_on_pass(
+            None,
+            verdict="starved",
+            cause="day-cap",
+            at=1000.0,
+            startable=2,
+            live=0,
+            cap=4,
+            passes=3,
+            renotify_s=7200,
+        )
+        self.assertIsNotNone(first)
+        failed, _ = starve.update_on_failure(starved, at=2000.0, exit_code=3, renotify_s=7200)
+        resumed, notify = starve.update_on_pass(
+            failed,
+            verdict="starved",
+            cause="day-cap",
+            at=3000.0,
+            startable=2,
+            live=0,
+            cap=4,
+            passes=3,
+            renotify_s=7200,
+        )
+        assert resumed is not None
+        self.assertEqual(resumed["kind"], "starvation")
+        self.assertEqual(resumed["since"], 1000.0)
+        self.assertIsNone(notify)
+
+    def test_a_changed_cause_after_a_failure_starts_a_new_episode(self):
+        starved, _ = starve.update_on_pass(
+            None,
+            verdict="starved",
+            cause="day-cap",
+            at=1000.0,
+            startable=2,
+            live=0,
+            cap=4,
+            passes=3,
+            renotify_s=7200,
+        )
+        failed, _ = starve.update_on_failure(starved, at=2000.0, exit_code=3, renotify_s=7200)
+        resumed, notify = starve.update_on_pass(
+            failed,
+            verdict="starved",
+            cause="quota",
+            at=3000.0,
+            startable=2,
+            live=0,
+            cap=4,
+            passes=3,
+            renotify_s=7200,
+        )
+        assert resumed is not None
+        self.assertEqual(resumed["since"], 3000.0)
+        self.assertIsNotNone(notify)
+
 
 class NotifyTextTest(unittest.TestCase):
     def test_the_notification_names_the_cause_and_the_fix(self):

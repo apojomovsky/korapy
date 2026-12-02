@@ -965,26 +965,14 @@ def timer_text(period=None) -> str:
     )
 
 
-def timer_dir(env=None) -> str:
-    """The systemd user unit dir: `systemd/user` under the XDG config home.
-
-    The base resolves through `paths.config_home`, so the fallback and
-    the relative-value rule agree with every other XDG dir in one
-    place. `env` maps `XDG_CONFIG_HOME`. This is systemd's dir, not one
-    of korapy's, so only this join lives here.
-    """
-    return os.path.normpath(os.path.join(paths.config_home(env), "systemd", "user"))
-
-
-def unit_paths(env=None) -> tuple:
-    """(service path, timer path) the install step writes. Pure."""
-    directory = timer_dir(env)
-    return os.path.join(directory, SERVICE_NAME), os.path.join(directory, TIMER_NAME)
-
-
-def fail_unit_path(env=None) -> str:
-    """The failure-reporter unit path the install step writes. Pure."""
-    return os.path.join(timer_dir(env), FAIL_SERVICE_NAME)
+#: The systemd user unit dir, the unit paths and the failure-hook
+#: verdict: the one resolvers in `korapy.drivestate`, aliased here
+#: like the timer names above, so the install step and the doctor read
+#: the same files the manager acts on.
+timer_dir = drivestate.timer_dir
+unit_paths = drivestate.unit_paths
+fail_unit_path = drivestate.fail_unit_path
+failure_hook_problem = drivestate.failure_hook_problem
 
 
 def _timer_systemctl(args, run):

@@ -461,26 +461,47 @@ def clear_state(path) -> None:
         pass
 
 
+def _carried_starvation(state):
+    """The live starvation episode a failed pass interrupted, or None.
+
+    A failure carries the episode it displaced so the next starved
+    pass resumes it (keeping `since` and the renotify clock) instead
+    of opening a duplicate episode with a fresh notification.
+    """
+    if not isinstance(state, dict):
+        return None
+    if state.get("kind") == "starvation":
+        return state
+    if state.get("kind") == "failed-pass":
+        inner = state.get("starvation")
+        if isinstance(inner, dict) and inner.get("kind") == "starvation":
+            return inner
+    return None
+
+
 def update_on_pass(state, *, verdict, cause, at, startable, live, cap, passes, renotify_s) -> tuple:
     """The `(state, notify)` after one pass line: the episode step. Pure.
 
     A starved verdict sets (or continues) the starvation episode and
     notifies once per episode plus once per renotify window; a changed
-    cause starts a new episode. Any other verdict clears the episode:
-    the loop proved itself alive by gating, so recovery is quiet.
-    `notify` is `(text, key)` or None.
+    cause starts a new episode. A starved pass after a failure resumes
+    the episode the failure carried, when the cause matches. Any other
+    verdict clears the episode: the loop proved itself alive by
+    gating, so recovery is quiet. `notify` is `(text, key)` or None.
     """
     if verdict != "starved":
         return (None, None)
     detail = detail_for(cause, startable=startable, live=live, cap=cap, passes=passes)
     fix = fix_for(cause)
+    prior = _carried_starvation(state)
     continued = (
-        isinstance(state, dict)
-        and state.get("kind") == "starvation"
-        and state.get("cause") == cause
+        isinstance(prior, dict)
+        and prior.get("kind") == "starvation"
+        and prior.get("cause") == cause
     )
     if continued:
-        episode = dict(state)
+        assert isinstance(prior, dict)
+        episode = dict(prior)
         episode.update(
             {"detail": detail, "fix": fix, "startable": startable, "live": live, "cap": cap}
         )
@@ -509,11 +530,14 @@ def update_on_failure(state, *, at, exit_code, renotify_s) -> tuple:
 
     Counts today's failures (UTC, like the day counter) and notifies
     once per episode plus once per renotify window, through the same
-    episode shape the starvation path announces. Re-examining one pass
-    end changes nothing and notifies nothing.
+    episode shape the starvation path announces. A failure displacing
+    a live starvation episode carries it, so the next starved pass
+    resumes the same episode instead of notifying twice. Re-examining
+    one pass end changes nothing and notifies nothing.
     """
     today = _day_string(at)
     failures = []
+    prior = _carried_starvation(state)
     if isinstance(state, dict) and state.get("kind") == "failed-pass":
         for stamp in state.get("failures") or ():
             if isinstance(stamp, (int, float)) and not isinstance(stamp, bool):
@@ -539,6 +563,8 @@ def update_on_failure(state, *, at, exit_code, renotify_s) -> tuple:
         "failures": failures,
         "exit": exit_code,
     }
+    if prior is not None:
+        episode["starvation"] = dict(prior)
     notified_at = episode["notified_at"]
     if isinstance(notified_at, (int, float)) and not isinstance(notified_at, bool):
         if at - notified_at < renotify_s:
