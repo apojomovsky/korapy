@@ -274,18 +274,17 @@ def status(entry, now, cfg=None, alive=pid_alive, host=None, tree=None):
     pid = entry.get("pid")
     if pid and same_host and not alive(pid):
         return GONE
-    if tree is not None and same_host and not tree.get("alive", True):
+    # One default for a malformed tree: a missing "alive" key reads
+    # unasked (None), never gone and never busy, so a hand-built table
+    # degrades to the heartbeat alone, exactly as without a tree.
+    unit_alive = tree.get("alive") if tree is not None else None
+    if same_host and unit_alive is False:
         return GONE
     age = moment - last
     if age >= cfg["gone_s"]:
         return GONE
     if age >= cfg["stale_s"]:
-        if (
-            tree is not None
-            and same_host
-            and tree.get("alive")
-            and busy_command(tree.get("procs"), age)
-        ):
+        if tree is not None and same_host and unit_alive and busy_command(tree.get("procs"), age):
             return LIVE
         return STALE
     return LIVE

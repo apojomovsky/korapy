@@ -127,15 +127,19 @@ def _row_title(entry, board_titles, repo_maps):
     return title if isinstance(title, str) else None
 
 
-def _live_command(entry, trees, host, now):
+def _live_command(entry, state, trees, host, now):
     """The `registry.busy_command` fact for one agent row, or None (pure).
 
-    Only a same-host entry with a live unit reading counts: without a
-    tree the row reads heartbeat-only, exactly as before. Any unreadable
-    stamp reads no command, never a guess.
+    Only a live row from a same-host entry with a live unit reading
+    counts: without a tree the row reads heartbeat-only, exactly as
+    before, and a finished or stale row never carries a command even
+    when its unit still has a busy child. Any unreadable stamp reads no
+    command, never a guess.
     """
     from korapy import registry
 
+    if state != "live":
+        return None
     if not isinstance(trees, dict) or host is None:
         return None
     if not isinstance(entry, dict) or entry.get("host") != host:
@@ -181,7 +185,7 @@ def _agent_row(entry, state, now=None, *, board_titles=None, repo_maps=None, tre
         moment = entry.get("last_seen")
         if isinstance(moment, bool) or not isinstance(moment, (int, float)):
             moment = entry.get("started_at")
-    command = _live_command(entry, trees, host, moment)
+    command = _live_command(entry, state, trees, host, moment)
     try:
         if command is None:
             panel = dashboard.agent_state(entry, state, moment)

@@ -1605,6 +1605,18 @@ class BusyCommandRows(unittest.TestCase):
         self.assertIsNone(idle["command"])
         self.assertIsNone(idle["command_age_s"])
 
+    def test_non_live_rows_carry_no_command(self):
+        procs = [{"pid": 101, "age_s": 840.0, "cpu_s": 300.0, "argv": ["make", "check"]}]
+        rows = view(
+            (entry(self.UNIT, state="stale", age=900, note=""), "stale"),
+            (entry("done-1", state="finished", age=900, note=""), "finished"),
+        )
+        got = self.by_id(doc_of(registry_view=rows, unit_trees=self.trees(procs=procs)))
+        for row in got.values():
+            self.assertIsNone(row["command"])
+            self.assertIsNone(row["command_age_s"])
+        self.assertEqual(got[self.UNIT]["derived"], "stalled")
+
     def test_dead_unit_reads_no_command(self):
         rows = self.by_id(doc_of(registry_view=self.rows(), unit_trees=self.trees(alive=False)))
         self.assertIsNone(rows[self.UNIT]["command"])
