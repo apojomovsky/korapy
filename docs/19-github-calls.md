@@ -360,10 +360,14 @@ lower first, default the registration order), the order shows in
 `drive --plan`, and a project starved of its share in the previous
 pass syncs first in the next. The bucket refill rate is the
 `github.refill_per_min` setting (default 60, unchanged): it must
-not exceed what the hourly budget sustains over an hour. A project
-starved on consecutive passes is recorded under the drive dir and
-announced by the `read-starvation` doctor row and one
-pass-summary line per project instead of one line per repo.
+not exceed what the hourly budget sustains over an hour. A repo the
+shared bucket refuses (the loop-share refusal) collapses like a
+spent slice even with slice calls left, and a board poll's GraphQL
+counts against its project's slice, so no spend stays invisible to
+the shares. A project starved on consecutive passes is recorded
+under the drive dir and announced by the `read-starvation` doctor
+row and one pass-summary line per project instead of one line per
+repo.
 
 ## Options:
 

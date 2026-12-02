@@ -315,7 +315,7 @@ REPORTED_LIMIT = 5000.0
 #: The pacer state key per reported resource ("rest" is the REST word).
 _RESOURCE_KEYS = {"core": "core_tokens", "rest": "core_tokens", "graphql": "graphql_tokens"}
 #: The refill-rate setting: points a minute the shared bucket refills.
-#: The pass sizes its per-project read allowance from this rate, so a
+#: The pass's read allowance spends against this bucket rate, so a
 #: refill slower than a pass spends reads starves the later projects.
 REFILL_SETTING = "github.refill_per_min"
 #: The default refill: unchanged from the hard-coded bucket rate.
@@ -346,9 +346,9 @@ settings.register(
     REFILL_SETTING,
     int,
     DEFAULT_REFILL_PER_MIN,
-    "points a minute the shared GitHub bucket refills (the pass sizes "
-    "its read allowance from this rate; more than the hourly budget "
-    "sustains over an hour is a configuration error)",
+    "points a minute the shared GitHub bucket refills (the bucket rate "
+    "the pass's read allowance spends against; more than the hourly "
+    "budget sustains over an hour is a configuration error)",
     check=_check_refill_per_min,
 )
 

@@ -220,9 +220,13 @@ hour is a configuration error. Each pass divides its
 projects by `[resources]` weight, with a per-project floor and idle
 projects lending their share, and syncs projects in
 `drive.sync_order` (lower first, default the registration order,
-starved projects first); `drive --plan` prints the order. A project
-starved of its share on consecutive passes is recorded under the
-drive dir and announced by the `read-starvation` doctor row.
+starved projects first); `drive --plan` prints the order. A board
+poll's GraphQL counts against its project's slice, and a repo the
+shared bucket refuses collapses like a spent slice even with slice
+calls left, so the bucket can no longer fail one project silently.
+A project starved of its share on consecutive passes is recorded
+under the drive dir and announced by the `read-starvation` doctor
+row.
 
 ## Settings
 
@@ -272,7 +276,7 @@ what it means. Do not edit this table by hand.
 | `git.branch` | `'{type}/{issue}-{slug}'` | branch name template |
 | `git.commits.conventional` | `True` | enforce Conventional Commits |
 | `git.worktrees` | `'.worktrees/'` | worktree root, relative to the clone |
-| `github.refill_per_min` | `60` | points a minute the shared GitHub bucket refills (the pass sizes its read allowance from this rate; more than the hourly budget sustains over an hour is a configuration error) |
+| `github.refill_per_min` | `60` | points a minute the shared GitHub bucket refills (the bucket rate the pass's read allowance spends against; more than the hourly budget sustains over an hour is a configuration error) |
 | `github.retry_max_wait_s` | `1800` | seconds a GitHub call may wait out a rate limit for its reset before giving up (exit 3) |
 | `github.transport` | `'http'` | GitHub API transport for the loop's read paths: stdlib HTTPS or the gh subprocess |
 | `hub.heartbeat_s` | `30` | seconds between hub heartbeats |

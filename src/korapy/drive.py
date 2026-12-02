@@ -2010,6 +2010,12 @@ READ_SHARE_FLOOR = 10
 #: share from a genuine tracker failure.
 SHARE_SPENT_MARKER = "rest budget spent"
 
+#: The marker of the shared bucket's loop-share refusal in a sync
+#: error line: the pacer fails loop-class reads that would dip into
+#: the reserve kept for agent calls, so a line carrying this reads as
+#: share starvation too, even when the project's own slice is intact.
+LOOP_SHARE_MARKER = "loop share exhausted"
+
 
 def _checked_weight(name, weight):
     """`weight` as a usable share weight, else ValueError. Pure."""
@@ -2100,6 +2106,8 @@ def ordered_projects(names, *, orders=None, starved_first=()) -> list:
     if orders:
         checked = {name: _checked_order(name, order) for name, order in orders.items()}
         base = sorted(base, key=lambda name: checked.get(name, DEFAULT_SYNC_ORDER))
+    if isinstance(starved_first, str):
+        raise ValueError(f"starved projects must be names, not {starved_first!r}")
     try:
         starred = set(starved_first or ())
     except TypeError:
@@ -3402,16 +3410,27 @@ def production_plan_inputs(*, now, git=None):
 def _without_share_spent(lines, slice_budget) -> tuple:
     """`(kept, spent)` splitting a spent share from genuine failures. Pure.
 
-    When the project's slice is exhausted, lines carrying the spent
-    marker read as share starvation, not failure: the pass collapses
-    them into its one line per project instead of failing the repo.
-    Anything else (or any line when no slice watches this repo)
-    stays a genuine failure.
+    Lines carrying a share marker read as share starvation, not
+    failure: the pass collapses them into its one line per project
+    instead of failing the repo. The slice marker only counts once
+    the slice is exhausted; the bucket marker counts whenever a
+    slice watches the repo, since the shared bucket can sit at its
+    reserve while the slice still holds calls. Anything else (or any
+    line when no slice watches this repo) stays a genuine failure.
     """
-    if slice_budget is None or not slice_budget.exhausted:
+    if slice_budget is None:
         return list(lines), False
-    kept = [line for line in lines if SHARE_SPENT_MARKER not in line]
-    return kept, len(kept) != len(lines)
+    exhausted = bool(slice_budget.exhausted)
+    kept = []
+    spent = False
+    for line in lines:
+        if LOOP_SHARE_MARKER in line:
+            spent = True
+        elif SHARE_SPENT_MARKER in line and exhausted:
+            spent = True
+        else:
+            kept.append(line)
+    return kept, spent
 
 
 def _note_starved(starved, project, count=1) -> None:
@@ -3486,9 +3505,12 @@ def sync_all(
     projects: a project whose slice is spent skips its remaining
     repos quietly, and a repo that spends the slice mid-sync collapses
     its spent lines instead of failing, so one project's exhaustion
-    never fails the pass or the other projects. ``starved`` (None
-    records nothing) gathers ``{project name: repos carried}`` for
-    the pass summary and the read-starvation record. Returns
+    never fails the pass or the other projects. A repo the shared
+    bucket refuses (the loop-share refusal) collapses the same way
+    even with slice calls left, and both refusals record the project
+    as starved. ``starved`` (None records nothing) gathers
+    ``{project name: repos carried}`` for the pass summary and the
+    read-starvation record. Returns
     (seen, errors, store_errors, refused, adopt_errors, status_errors,
     adopted, written, audit_errors): the rows the feed and board steps
     applied (audit re-reads never count, so an idle pass over a seeded
@@ -7809,7 +7831,8 @@ def _launching_pass_body(
     projects in `project_order` (None reads name order): a project
     whose slice is spent skips its remaining repos quietly, a repo
     that spends the slice mid-sync collapses its spent lines instead
-    of failing, and the pass prints one line per starved project.
+    of failing, a repo the shared bucket refuses collapses the same
+    way, and the pass prints one line per starved project.
     `read_starvation_path` (None records nothing and boosts nothing)
     persists the per-project read-starvation record the next pass
     serves first and the doctor reads.

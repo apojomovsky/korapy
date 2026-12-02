@@ -356,6 +356,29 @@ class RestBudgetTest(unittest.TestCase):
         self.assertEqual(budget.spent, 0)
         self.assertFalse(budget.exhausted)
 
+    def test_board_graphql_counts_when_opted_in(self):
+        budget = trackers.RestBudget(2)
+        calls = []
+
+        def run(args, **kwargs):
+            calls.append(list(args))
+            return "{}"
+
+        wrapped = budget.wrap(run, count_graphql=True)
+        wrapped(["api", "graphql", "-f", "query={ viewer { login } }"])
+        wrapped(["api", "repos/acme/app"])
+        self.assertEqual(budget.spent, 2)
+        self.assertTrue(budget.exhausted)
+        self.assertEqual(len(calls), 2)
+
+    def test_opted_in_graphql_still_caps(self):
+        budget = trackers.RestBudget(1)
+        wrapped = budget.wrap(lambda args: "{}", count_graphql=True)
+        wrapped(["api", "graphql", "-f", "query={ viewer { login } }"])
+        self.assertTrue(budget.exhausted)
+        with self.assertRaises(trackers.RestBudgetSpent):
+            wrapped(["api", "graphql", "-f", "query={ viewer { login } }"])
+
     def test_past_the_cap_the_wrapper_raises_instead_of_spending(self):
         budget = trackers.RestBudget(1)
         calls = []
@@ -382,6 +405,56 @@ class RestBudgetTest(unittest.TestCase):
             with self.subTest(bad=bad):
                 with self.assertRaises(ValueError):
                     trackers.RestBudget(bad)  # ty: ignore[invalid-argument-type]
+
+    def test_selected_run_counts_board_graphql_on_gh_runner(self):
+        from korapy.github import transport as ghtransport
+
+        budget = trackers.RestBudget(3, project="blue")
+        calls = []
+
+        def fake_run(args, **kwargs):
+            calls.append(list(args))
+            return "{}"
+
+        with mock.patch.object(ghtransport, "http_selected", return_value=False):
+            with mock.patch.object(gh, "run", side_effect=fake_run):
+                run = trackers._selected_run("board", object(), rest_budget=budget)
+        run(["api", "graphql", "-f", "query={ viewer { login } }"])
+        self.assertEqual(budget.spent, 1)
+        self.assertEqual(len(calls), 1)
+
+    def test_selected_run_counts_board_graphql_on_transport(self):
+        from korapy.github import transport as ghtransport
+
+        budget = trackers.RestBudget(3, project="blue")
+        calls = []
+
+        def carried(args, *rest, **kwargs):
+            calls.append(list(args))
+            return "{}"
+
+        with mock.patch.object(ghtransport, "http_selected", return_value=True):
+            run = trackers._selected_run("board", object(), carried=carried, rest_budget=budget)
+        run(["api", "graphql", "-f", "query={ viewer { login } }"], paced=True)
+        self.assertEqual(budget.spent, 1)
+        self.assertEqual(len(calls), 1)
+
+    def test_selected_run_leaves_labels_graphql_uncounted(self):
+        from korapy.github import transport as ghtransport
+
+        budget = trackers.RestBudget(3, project="blue")
+        calls = []
+
+        def carried(args, *rest, **kwargs):
+            calls.append(list(args))
+            return "{}"
+
+        with mock.patch.object(ghtransport, "http_selected", return_value=True):
+            run = trackers._selected_run("labels", object(), carried=carried, rest_budget=budget)
+        with mock.patch.object(gh, "_pacer", return_value=FakePacer()):
+            run(["api", "graphql", "-f", "query={ viewer { login } }"])
+        self.assertEqual(budget.spent, 0)
+        self.assertEqual(len(calls), 1)
 
 
 class RecordingPacer:

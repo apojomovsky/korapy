@@ -190,6 +190,53 @@ class OrderedProjectsTest(unittest.TestCase):
         with mock.patch.object(settings, "load", side_effect=load):
             self.assertEqual(drive.sync_order_for(found), {"blue": 2})
 
+    def test_bare_string_starved_first_raises(self):
+        with self.assertRaises(ValueError):
+            drive.ordered_projects(["blue"], starved_first="blue")
+
+
+class LoopShareCollapseTest(unittest.TestCase):
+    """The shared bucket's loop-share refusal reads as share starvation.
+
+    A pass whose bucket sits at the agent reserve fails every later
+    read with the pacer refusal while the project's own slice still
+    holds calls: those lines collapse like a spent slice instead of
+    failing the repo, and record the project as starved.
+    """
+
+    refusal = (
+        "acme/api: tracker unreachable: loop share exhausted (1 points "
+        "would dip into the 30-point reserve kept for agent calls); "
+        "retry next pass"
+    )
+
+    def test_loop_share_collapses_without_slice_exhaustion(self):
+        budget = trackers.RestBudget(150, project="red")
+        kept, spent = drive._without_share_spent([self.refusal], budget)
+        self.assertEqual(kept, [])
+        self.assertTrue(spent)
+        self.assertFalse(budget.exhausted)
+
+    def test_loop_share_collapses_beside_genuine_lines(self):
+        budget = trackers.RestBudget(150, project="red")
+        kept, spent = drive._without_share_spent(
+            [self.refusal, "acme/api: connection refused"], budget
+        )
+        self.assertEqual(kept, ["acme/api: connection refused"])
+        self.assertTrue(spent)
+
+    def test_loop_share_stays_genuine_without_a_slice(self):
+        kept, spent = drive._without_share_spent([self.refusal], None)
+        self.assertEqual(kept, [self.refusal])
+        self.assertFalse(spent)
+
+    def test_slice_marker_still_needs_an_exhausted_slice(self):
+        budget = trackers.RestBudget(150, project="red")
+        line = "acme/api: rest budget spent (cap 150 call(s))"
+        kept, spent = drive._without_share_spent([line], budget)
+        self.assertEqual(kept, [line])
+        self.assertFalse(spent)
+
 
 class SyncAllProjectsTest(unittest.TestCase):
     def setUp(self):
@@ -330,6 +377,46 @@ class SyncAllProjectsTest(unittest.TestCase):
         self.assertEqual(result[0], 0)
         self.assertEqual(result[1], [])
 
+    def test_bucket_refusal_records_the_victim_with_slice_intact(self):
+        store = stored(self.db, [("acme/app", 7, "open"), ("acme/api", 2, "open")])
+        self.addCleanup(store.close)
+        refusal = (
+            "tracker unreachable: loop share exhausted (1 points would dip "
+            "into the 30-point reserve kept for agent calls); retry next pass"
+        )
+
+        class BucketEmpty(FakeTracker):
+            def changes(self, repo, cursor):
+                raise iface.TrackerError(refusal)
+
+        driven = {"blue": frozenset({"acme/app"}), "red": frozenset({"acme/api"})}
+        budgets = {
+            "blue": trackers.RestBudget(150, project="blue"),
+            "red": trackers.RestBudget(150, project="red"),
+        }
+
+        def factory(repo):
+            if repo == "acme/app":
+                return FakeTracker([reading(repo=repo, number=7, updated_at=2000.0)])
+            return BucketEmpty([reading(repo=repo, number=2, updated_at=2000.0)])
+
+        starved = {}
+        result = drive.sync_all(
+            store,
+            factory,
+            operators=["alice"],
+            now=2000.0,
+            driven=driven,
+            project_order=["blue", "red"],
+            project_budgets=budgets,
+            starved=starved,
+        )
+        self.assertEqual(result[0], 1)
+        self.assertEqual(result[1], [])
+        self.assertEqual(result[9], ())
+        self.assertEqual(starved, {"red": 1})
+        self.assertFalse(budgets["red"].exhausted)
+
 
 class PassSummaryTest(unittest.TestCase):
     def setUp(self):
@@ -392,6 +479,57 @@ class PassSummaryTest(unittest.TestCase):
         with open(self.state, encoding="utf-8") as handle:
             recorded = json.load(handle)
         self.assertEqual(recorded["starved"]["blue"]["consecutive"], 1)
+
+    def test_bucket_starved_project_prints_one_line(self):
+        store = stored(self.db, [("acme/app", 7, "open"), ("acme/api", 2, "open")])
+        self.addCleanup(store.close)
+        refusal = (
+            "tracker unreachable: loop share exhausted (1 points would dip "
+            "into the 30-point reserve kept for agent calls); retry next pass"
+        )
+
+        class BucketEmpty(FakeTracker):
+            def changes(self, repo, cursor):
+                raise iface.TrackerError(refusal)
+
+        def factory(repo):
+            if repo == "acme/app":
+                return FakeTracker([reading(repo=repo, number=7, updated_at=2000.0)])
+            return BucketEmpty([reading(repo=repo, number=2, updated_at=2000.0)])
+
+        budgets = {
+            "blue": trackers.RestBudget(150, project="blue"),
+            "red": trackers.RestBudget(150, project="red"),
+        }
+        out, err = io.StringIO(), io.StringIO()
+        hermetic_pass(
+            store,
+            self.lock,
+            out,
+            err,
+            plan=False,
+            found=(),
+            tracker_factory=factory,
+            now=2000.0,
+            driven={
+                "blue": frozenset({"acme/app"}),
+                "red": frozenset({"acme/api"}),
+            },
+            project_order=["blue", "red"],
+            project_budgets=budgets,
+            read_starvation_path=self.state,
+        )
+        text = err.getvalue()
+        self.assertNotIn("loop share exhausted", text)
+        lines = [line for line in text.splitlines() if "starved of GitHub reads" in line]
+        self.assertEqual(len(lines), 1, text)
+        self.assertIn("project red starved of GitHub reads", lines[0])
+        self.assertNotIn("orphan recovery refused", out.getvalue())
+        self.assertNotIn("finished holder capture refused", text)
+        self.assertNotIn("stuck handling refused", out.getvalue())
+        with open(self.state, encoding="utf-8") as handle:
+            recorded = json.load(handle)
+        self.assertEqual(recorded["starved"]["red"]["consecutive"], 1)
 
     def test_starvation_counts_consecutive_passes(self):
         budgets = {

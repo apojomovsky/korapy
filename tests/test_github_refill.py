@@ -1,10 +1,10 @@
 """The shared bucket's refill rate as a setting (ticket 1142).
 
 `github.refill_per_min` (default 60) replaces the hard-coded pacer
-refill: the pass sizes its read allowance from this rate, and a value
-the account's hourly budget cannot sustain over an hour is a
-configuration error. Offline: a temp state dir and a fake clock, no
-network and no GitHub calls.
+refill: the pass's read allowance spends against this bucket rate,
+and a value the account's hourly budget cannot sustain over an hour
+is a configuration error. Offline: a temp state dir and a fake
+clock, no network and no GitHub calls.
 """
 
 import os
