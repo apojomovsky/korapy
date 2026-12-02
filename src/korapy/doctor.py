@@ -54,6 +54,7 @@ from korapy import (
     resourcedoctor,
     resources,
     settings,
+    starve,
     syncli,
     units,
 )
@@ -209,6 +210,12 @@ class Env(NamedTuple):
     #: "missing", or "unreachable: ..."): None means the caller has no
     #: reading, and then the report carries no `drive-timer` row.
     timer_state: str | None = None
+    #: Why the installed pass units cannot report a dying loop (a
+    #: service file predating the failure reporter, or a missing
+    #: reporter unit), or None when the hook reads complete. None
+    #: means the caller has no reading, and then the timer row carries
+    #: no reinstall warning.
+    drive_unit_stale: str | None = None
     #: The resolved `hub.url`: None or empty means single-host, and then
     #: the report carries no hub rows. Every hub call site branches on
     #: this once, so single-host behavior is the absence of the step.
@@ -268,6 +275,12 @@ class Env(NamedTuple):
     #: no reading, or the cap is off, and then the report carries no
     #: `drive-cap` row.
     day_cap_view: Mapping[str, object] | None = None
+    #: The starvation reading: the dict `load_starvation_view`
+    #: returns (with the active `episode`, or None when the fleet is
+    #: quiet), the `{"error": ...}` refusal for an unreadable watchdog
+    #: input, or None. None means the watchdog has no reading yet, and
+    #: then the report carries no `starvation` row.
+    starvation_view: Mapping[str, object] | None = None
     #: The selected GitHub transport (`"http"` or `"gh"`), resolved
     #: once by production. None means the caller has no reading, and
     #: then the report carries no `github-transport` row.
@@ -382,13 +395,20 @@ def _check_manager(prefix: str, list_fn: Callable[[str], list]) -> Check:
     return Check("user-manager", "ok", f"the user manager answers ({len(found)} units)", "")
 
 
-def _check_drive_timer(state: str | None) -> list[Check]:
-    """The drive timer row: no row without a reading, warn when the pass
-    would never wake on its own, fail when the manager cannot be asked."""
+def _check_drive_timer(state: str | None, unit_stale: str | None = None) -> list[Check]:
+    """The drive timer rows: no row without a reading, warn when the pass
+    would never wake on its own, fail when the manager cannot be asked.
+
+    `unit_stale` is the install step's own verdict on the installed
+    units (None when the hook reads complete): an installed timer
+    whose service predates the failure reporter warns with the
+    reinstall fix, so a dying loop is reported even when the loop
+    cannot report itself.
+    """
     if state is None:
         return []
     if state == "enabled":
-        return [
+        rows = [
             Check(
                 "drive-timer",
                 "ok",
@@ -396,8 +416,8 @@ def _check_drive_timer(state: str | None) -> list[Check]:
                 "",
             )
         ]
-    if state == "disabled":
-        return [
+    elif state == "disabled":
+        rows = [
             Check(
                 "drive-timer",
                 "warn",
@@ -405,8 +425,8 @@ def _check_drive_timer(state: str | None) -> list[Check]:
                 "run `korapy drive install-timer`",
             )
         ]
-    if state == "masked":
-        return [
+    elif state == "masked":
+        rows = [
             Check(
                 "drive-timer",
                 "warn",
@@ -415,16 +435,20 @@ def _check_drive_timer(state: str | None) -> list[Check]:
                 "then `korapy drive install-timer`",
             )
         ]
-    if state.startswith("unreachable:"):
+    elif state.startswith("unreachable:"):
         return [Check("drive-timer", "fail", state, _MANAGER_BUS_FIX)]
-    return [
-        Check(
-            "drive-timer",
-            "warn",
-            f"the user timer {drivestate.TIMER_NAME} is not installed ({state})",
-            "run `korapy drive install-timer`",
-        )
-    ]
+    else:
+        rows = [
+            Check(
+                "drive-timer",
+                "warn",
+                f"the user timer {drivestate.TIMER_NAME} is not installed ({state})",
+                "run `korapy drive install-timer`",
+            )
+        ]
+    if unit_stale and state in ("enabled", "disabled", "masked"):
+        rows.append(Check("drive-timer", "warn", unit_stale, "run `korapy drive install-timer`"))
+    return rows
 
 
 def _check_drive_projects(
@@ -1008,6 +1032,43 @@ def check_day_cap(view: Mapping[str, object] | None, *, now=None) -> list[Check]
     return [Check("drive-cap", "fail", attention["detail"], attention["fix"])]
 
 
+#: The fix for an unreadable watchdog input: the operator's state dir.
+_STARVATION_INPUT_FIX = "make the state dir usable, then run `korapy doctor` again"
+
+
+def check_starvation(view: Mapping[str, object] | None) -> list[Check]:
+    """The `starvation` attention row: fail while an episode is active.
+
+    No row without a reading or while the fleet is quiet: a
+    ticket-less fleet is not an incident. An active episode fails
+    naming the cause and the one fix line, so the existing fail-only
+    attention seam (`needsyou.doctor_failing`, read by the dashboard
+    band and the needs-you list) carries it; the exit code follows the
+    documented failing-check rule. An unreadable watchdog input fails
+    with the loader's exact message instead.
+    """
+    if view is None or not isinstance(view, dict):
+        return []
+    if "error" in view:
+        error = view["error"]
+        if not isinstance(error, str) or not error:
+            error = "unknown starvation reading"
+        return [Check("starvation", "fail", error, _STARVATION_INPUT_FIX)]
+    episode = view.get("episode")
+    if episode is None:
+        return []
+    if not isinstance(episode, dict):
+        detail = "unknown starvation reading"
+        return [Check("starvation", "fail", detail, _STARVATION_INPUT_FIX)]
+    detail = episode.get("detail")
+    fix = episode.get("fix")
+    if not isinstance(detail, str) or not detail:
+        detail = "unknown starvation reading"
+    if not isinstance(fix, str) or not fix:
+        fix = _STARVATION_INPUT_FIX
+    return [Check("starvation", "fail", detail, fix)]
+
+
 #: How many flagged tickets one `held-tickets` row names before counting the rest.
 _SHOWN_HELD = 5
 
@@ -1551,7 +1612,7 @@ def run_checks(env: Env, *, now: float | None = None) -> list[Check]:
         _check_state_dirs(env.state_error),
         _check_linger(env.user, env.run),
         _check_manager(env.unit_prefix, env.list_fn),
-        *_check_drive_timer(env.timer_state),
+        *_check_drive_timer(env.timer_state, env.drive_unit_stale),
         *_check_drive_projects(env.project_problems, env.project_policies),
         *_check_drive_operators(env.operator_problems),
         *_check_drive_hold_labels(env.hold_label_problems),
@@ -1561,6 +1622,7 @@ def run_checks(env: Env, *, now: float | None = None) -> list[Check]:
             timeout_s=drivestate.SERVICE_TIMEOUT_START_SEC,
         ),
         *check_day_cap(env.day_cap_view),
+        *check_starvation(env.starvation_view),
         *_check_area_sites(env.area_sites),
         *_check_merge_auto(env.merge_auto_sites),
         *check_freeze(env.freeze_view, env.freeze_max_age_s),
@@ -2565,6 +2627,35 @@ def load_day_cap_view(resolved=None) -> dict | None:
     return {"used": used, "cap": cap, "held": held}
 
 
+def load_starvation_view(log_path=None, state_path=None) -> dict | None:
+    """The starvation reading for the live report, or None.
+
+    `{"episode": ...}` carries the recorded episode (None when the
+    fleet is quiet); `{"error": ...}` carries the exact message when
+    the pass log or the notify state is unreadable or corrupt, so the
+    row fails closed. Missing files read as no reading (a fleet with
+    no passes yet), and an empty state file reads as a cleared
+    episode. Only the CLI calls this with the defaults; tests inject
+    the view directly or pass temporary paths.
+    """
+    log = log_path if log_path is not None else drivestate.starve_path()
+    state_file = state_path if state_path is not None else drivestate.starve_state_path()
+    log_missing = not os.path.exists(log)
+    try:
+        starve.read_pass_lines(log)
+    except OSError:
+        return {"error": f"starvation pass log {log} is unreadable"}
+    except starve.StarveError as problem:
+        return {"error": str(problem)}
+    try:
+        episode = starve.load_state(state_file)
+    except starve.StarveError as problem:
+        return {"error": str(problem)}
+    if log_missing and episode is None:
+        return None
+    return {"episode": episode}
+
+
 def load_project_problems() -> list[str]:
     """The registry problems for the live report: bad files and policy
     entries that do not resolve. A gathering failure is one problem
@@ -2728,6 +2819,19 @@ def load_timer_state() -> str:
         return drivestate.timer_state()
     except units.Unreachable as err:
         return f"unreachable: {err}"
+
+
+def load_drive_unit_stale():
+    """Why the installed pass units cannot report a dying loop, or None.
+
+    Only the CLI calls this; tests inject the reading. The verdict
+    lives in `drivestate` beside the unit names, never through the
+    module that launches agents.
+    """
+    try:
+        return drivestate.failure_hook_problem()
+    except (OSError, ValueError):
+        return None
 
 
 def read_hub_token() -> str | None:
@@ -3030,8 +3134,10 @@ def production_env() -> Env:
         area_sites=area_sites,
         merge_auto_sites=merge_auto_sites,
         timer_state=timer_state,
+        drive_unit_stale=load_drive_unit_stale(),
         pass_view=load_pass_view(),
         day_cap_view=load_day_cap_view(resolved),
+        starvation_view=load_starvation_view(),
         freeze_view=load_freeze_view(resolved),
         freeze_max_age_s=freeze_max_age_s,
         held_label=held_label,
