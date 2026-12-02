@@ -160,6 +160,22 @@ class AgentState(unittest.TestCase):
                 repr(derived),
             )
 
+    def test_agent_status_finished_ignores_command(self):
+        for derived, word in (("failed", "failed"), ("timed-out", "failed"), ("finished", "ended")):
+            self.assertEqual(
+                dashboard.agent_status(
+                    {
+                        "state": "finished",
+                        "derived": derived,
+                        "idle_s": 10_000,
+                        "command": "make check",
+                    },
+                    600,
+                ),
+                word,
+                derived,
+            )
+
     def test_agent_status_stale_is_lost(self):
         self.assertEqual(
             dashboard.agent_status(
