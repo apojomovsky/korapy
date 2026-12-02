@@ -241,21 +241,24 @@ its image digest. Every image rule also declares `tag_script`,
 the project's tag script (the one resolver): the caller runs it
 once per live checkout (the main clones plus the rule repo's
 live worktrees) and the first stdout line is that checkout's
-live tag. An image is safe when no running container uses its
-ID, none of its tags is live, and, when the rule sets
-`older_than_days`, its creation time is older than the floor.
-The plan carries one row per image ID, listing all its tags,
-so several tags sharing one ID never plan twice. Kept images
-say why: "used by container `<name>`", "tag `<repo:tag>` is
-live", or "built `<n>`d ago, floor is `<m>`d". An unreadable
-tag script keeps every image row with a note: an unknown live
-set proves nothing.
+live tag in `repository:tag` form (for example
+`acme-dev:aa00001`, never the bare tag). An image is safe when
+no running container uses its ID, none of its tags is live,
+and, when the rule sets `older_than_days`, its creation time
+is older than the floor. The plan carries one row per image
+ID, listing all its tags, so several tags sharing one ID never
+plan twice. Kept images say why: "used by container
+`<name>`", "tag `<repo:tag>` is live", or "built `<n>`d ago,
+floor is `<m>`d". An unreadable tag script, or a tag line that
+is not `repository:tag`, keeps every image row with a note: an
+unknown live set proves nothing.
 
-Apply re-lists both sides just before `docker rmi <id>` and
-keeps anything that became referenced or cannot be resolved
-to a digest anymore. Removal names the ID, never the tag: a
-tag can move to a new image between plan and apply, an ID
-cannot.
+Apply re-resolves both listings and the live tags once per
+apply run and keeps anything that became referenced or cannot
+be resolved to a digest anymore. Removal names the ID, never
+the tag, and never passes `--force`: a tag can move to a new
+image between plan and apply, an ID cannot, and the daemon
+still refuses an image a container started using.
 
 ### 4.3 Session rules
 

@@ -862,6 +862,13 @@ class HygieneWireTest(DiskCase):
             )
         )
 
+    def test_production_live_tags_reads_a_bare_tag_as_none(self):
+        def run(args):
+            tag = {"/main": "acme-dev:main", "/wt/1": "aa00001"}[args[1]]
+            return SimpleNamespace(returncode=0, stdout=tag + "\n", stderr="")
+
+        self.assertIsNone(diskcli.production_live_tags("/s", ["/main", "/wt/1"], run=run))
+
     def test_production_live_tags_of_no_checkouts_is_empty(self):
         def fail(args):
             raise AssertionError("no script may run without checkouts")

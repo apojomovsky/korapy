@@ -1483,8 +1483,8 @@ def apply(
 
     `remove(path)` and `remove_image(image_id)` are the required
     destruction seams (no defaults): a caller that passes nothing
-    fails closed instead of falling back to a real deletion. Each
-    removal re-plans from a fresh `scan`, live set, worktree listing,
+    fails closed instead of falling back to a real deletion. Apply
+    re-plans once from a fresh `scan`, live set, worktree listing,
     image listings and live-tag set first and deletes only rows safe
     in both runs, so a touched entry, a live unit, a reappeared
     worktree, a container started since the plan, a tag that went
