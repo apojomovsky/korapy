@@ -514,6 +514,11 @@ def entry(path, *, mtime, size=100, symlink=False, realpath=None):
     )
 
 
+def fail_image(image_id):
+    """An image remover that must never run: dir and session rows route to `remove`."""
+    raise AssertionError(f"image remover must never run here: {image_id}")
+
+
 class DirPlanAgeCase(unittest.TestCase):
     def test_old_entry_is_safe_with_proof_naming_rule_and_days(self):
         candidates, _notes = plan_rules(
@@ -761,10 +766,10 @@ class DirPlanSizeCase(unittest.TestCase):
 
 
 class DirPlanScopeCase(unittest.TestCase):
-    def test_image_rules_are_noted_not_planned(self):
-        candidates, notes = plan_rules({"acme-images": image_rule()})
-        self.assertEqual(candidates, ())
-        self.assertEqual(notes, ("rule acme-images: image rules are not planned yet",))
+    def test_image_rule_without_seams_is_refused_naming_the_rule(self):
+        rules = hygiene.check_table({"acme-images": image_rule()}, "korapy.toml")
+        with self.assertRaisesRegex(settings.SettingsError, "acme-images"):
+            hygiene.plan(rules, {}, now=NOW, scan=lambda root: [])
 
     def test_empty_scan_plans_nothing(self):
         candidates, notes = plan_rules({"acme-scratch": dir_rule()})
@@ -1123,10 +1128,19 @@ class SessionPlanScopeCase(unittest.TestCase):
         self.assertEqual(len(notes), 1)
         self.assertIn("is a symlink", notes[0])
 
-    def test_image_rules_are_still_noted(self):
-        candidates, notes = session_plan({"acme-images": image_rule()}, {})
+    def test_image_rule_plans_beside_session_rules(self):
+        raw = {"acme-old": session_rule(), "acme-dev": image_rule()}
+        rules = hygiene.check_table(raw, "korapy.toml")
+        candidates, notes = hygiene.plan(
+            rules,
+            {"acme-old": "/sessions/acme-old", "acme-dev": "/unused"},
+            now=NOW,
+            scan=lambda root: [],
+            list_images=lambda prefix: [],
+            list_containers=lambda: [],
+        )
         self.assertEqual(candidates, ())
-        self.assertEqual(notes, ("rule acme-images: image rules are not planned yet",))
+        self.assertEqual(notes, ())
 
     def test_missing_root_is_refused_naming_the_rule(self):
         rules = hygiene.check_table({"acme-old": session_rule()}, "korapy.toml")
@@ -1290,6 +1304,14 @@ def wt_rule(**over):
 HOUR = 3600
 
 
+class _Unreadable:
+    """Sentinel: leave the container-listing seam unset."""
+
+
+#: Pass nothing to leave the container-listing seam unset.
+_UNREADABLE = _Unreadable()
+
+
 def wt_plan(
     raw,
     entries_by_root,
@@ -1300,6 +1322,8 @@ def wt_plan(
     mains=(),
     now=NOW,
     roots=None,
+    images=None,
+    containers: list | _Unreadable = _UNREADABLE,
 ):
     """`hygiene.plan` over `raw` tables with a fake scan and fake worktrees."""
     rules = hygiene.check_table(raw, "korapy.toml")
@@ -1309,6 +1333,11 @@ def wt_plan(
     def scan(root):
         return list(entries_by_root.get(root, []))
 
+    kwargs = {}
+    if images is not None:
+        kwargs["list_images"] = lambda prefix: list(images.get(prefix, []))
+    if not isinstance(containers, _Unreadable):
+        kwargs["list_containers"] = lambda: list(containers)
     return hygiene.plan(
         rules,
         roots,
@@ -1318,6 +1347,7 @@ def wt_plan(
         live=live,
         worktrees=None if worktrees is None else list(worktrees),
         mains=list(mains),
+        **kwargs,
     )
 
 
@@ -1609,6 +1639,7 @@ class WorktreeApplyCase(unittest.TestCase):
         worktrees=(),
         mains=(),
         remove=None,
+        remove_image=None,
         candidates=None,
         fresh_worktrees="plan",
         fresh_live="plan",
@@ -1632,6 +1663,10 @@ class WorktreeApplyCase(unittest.TestCase):
             )
             candidates = planned
         removed = []
+
+        def fail_image(image_id):
+            raise AssertionError(f"image remover must never run for dir rows: {image_id}")
+
         result = hygiene.apply(
             candidates,
             rules=rules,
@@ -1643,6 +1678,7 @@ class WorktreeApplyCase(unittest.TestCase):
             worktrees=None if fresh_worktrees is None else list(fresh_worktrees),
             mains=list(mains),
             remove=removed.append if remove is None else remove,
+            remove_image=fail_image if remove_image is None else remove_image,
         )
         return result, removed
 
@@ -1759,6 +1795,7 @@ class WorktreeApplyCase(unittest.TestCase):
                 entries=[finished_entry("acme", 1102)],
                 live=set(),
                 remove=removed.append,
+                remove_image=fail_image,
             )
             self.assertEqual(result.removed, [])
             self.assertEqual(removed, [])
@@ -1788,6 +1825,7 @@ class WorktreeApplyCase(unittest.TestCase):
             entries=[finished_entry("acme", 7)],
             live=set(),
             remove=removed.append,
+            remove_image=fail_image,
         )
         self.assertEqual(result.removed, [leaf_path])
         self.assertEqual(removed, [leaf_path])
@@ -1841,23 +1879,25 @@ class DirRootOverlapCase(unittest.TestCase):
 
 
 class ImageNoteCase(unittest.TestCase):
-    def test_image_rule_joins_the_plan_as_an_unplanned_note(self):
+    def test_image_rule_plans_beside_dir_rules(self):
         raw = {"acme-builds": wt_rule(), "acme-dev": image_rule()}
         candidates, notes = wt_plan(
             raw,
             {"/cache/builds": [entry("/cache/builds/build-1102-slug", mtime=NOW - 9 * HOUR)]},
             entries=[finished_entry("acme", 1102)],
             live=set(),
+            images={"acme-dev": []},
+            containers=[],
         )
         self.assertEqual(len(candidates), 1)
         self.assertTrue(candidates[0].safe)
-        self.assertTrue(any("acme-dev" in note and "not planned yet" in note for note in notes))
+        self.assertEqual(candidates[0].kind, hygiene.HYGIENE_DIR)
+        self.assertFalse(any("not planned yet" in note for note in notes))
 
-    def test_image_only_plan_carries_no_candidates(self):
-        candidates, notes = wt_plan({"acme-dev": image_rule()}, {})
-        self.assertEqual(candidates, ())
-        self.assertEqual(len(notes), 1)
-        self.assertIn("acme-dev", notes[0])
+    def test_image_only_plan_carries_no_dir_candidates(self):
+        candidates, notes = wt_plan({"acme-dev": image_rule()}, {}, images={}, containers=[])
+        self.assertEqual([found for found in candidates if found.kind == hygiene.HYGIENE_DIR], [])
+        self.assertEqual(notes, ())
 
     def test_matches_ticket_template(self):
         rules = hygiene.check_table({"acme-builds": wt_rule()}, "korapy.toml")
@@ -1868,6 +1908,244 @@ class ImageNoteCase(unittest.TestCase):
     def test_matches_ticket_template_with_no_worktree_rule(self):
         rules = hygiene.check_table({"acme-scratch": dir_rule()}, "korapy.toml")
         self.assertFalse(hygiene.matches_ticket_template(rules, "build-1102-slug"))
+
+
+def image_row(repository, tag, *, id, days_ago=None, hours_ago=None, size=2_000_000_000):
+    """One fake image-listing row, created `days_ago`/`hours_ago` back (None unreadable)."""
+    if days_ago is None and hours_ago is None:
+        created = None
+    else:
+        created = NOW - (days_ago or 0) * DAY - (hours_ago or 0) * HOUR
+    return hygiene.ImageEntry(repository=repository, tag=tag, id=id, created=created, size=size)
+
+
+def container_row(image, name):
+    """One fake container-listing row: the image it runs, by digest or tag."""
+    return hygiene.ContainerEntry(image=image, name=name)
+
+
+def plan_images(raw, by_prefix, containers, *, now=NOW):
+    """`hygiene.plan` over `raw` tables with fake image and container listings."""
+    rules = hygiene.check_table(raw, "korapy.toml")
+    return hygiene.plan(
+        rules,
+        {},
+        now=now,
+        scan=lambda root: [],
+        list_images=lambda prefix: list(by_prefix.get(prefix, [])),
+        list_containers=lambda: None if containers is None else list(containers),
+    )
+
+
+class ImagePlanCase(unittest.TestCase):
+    ID = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+
+    def test_unreferenced_old_image_is_safe_naming_rule_tags_age_and_floor(self):
+        rows = [
+            image_row("acme-dev", "aa00001", id=self.ID, days_ago=8),
+            image_row("acme-dev", "aa00002", id=self.ID, days_ago=8),
+        ]
+        candidates, notes = plan_images(
+            {"acme-dev": image_rule(older_than_days=3)},
+            {"acme-dev": rows},
+            [],
+        )
+        (found,) = candidates
+        self.assertEqual(
+            (found.kind, found.path, found.bytes, found.safe),
+            (hygiene.HYGIENE_IMAGE, self.ID, 2_000_000_000, True),
+        )
+        self.assertEqual(
+            found.proof,
+            "rule acme-dev; tags acme-dev:aa00001, acme-dev:aa00002; "
+            "no container uses it; built 8d ago, floor 3d",
+        )
+        self.assertEqual(notes, ())
+
+    def test_same_id_groups_into_one_row(self):
+        rows = [
+            image_row("acme-dev", "b", id=self.ID, days_ago=9, size=30),
+            image_row("acme-dev", "a", id=self.ID, days_ago=9, size=20),
+        ]
+        candidates, _notes = plan_images({"acme-dev": image_rule()}, {"acme-dev": rows}, [])
+        (found,) = candidates
+        self.assertTrue(found.safe)
+        self.assertIn("tags acme-dev:a, acme-dev:b", found.proof)
+        self.assertEqual(found.bytes, 30)
+
+    def test_container_digest_match_keeps_naming_the_container(self):
+        rows = [image_row("acme-dev", "aa00001", id=self.ID, days_ago=8)]
+        candidates, _notes = plan_images(
+            {"acme-dev": image_rule(older_than_days=3)},
+            {"acme-dev": rows},
+            [container_row(f"sha256:{self.ID}", "dev-box")],
+        )
+        (found,) = candidates
+        self.assertFalse(found.safe)
+        self.assertEqual(found.proof, "kept: used by container dev-box (rule acme-dev)")
+
+    def test_container_tag_name_match_keeps(self):
+        rows = [image_row("acme-dev", "aa00001", id=self.ID, days_ago=8)]
+        candidates, _notes = plan_images(
+            {"acme-dev": image_rule(older_than_days=3)},
+            {"acme-dev": rows},
+            [container_row("acme-dev:aa00001", "dev-box")],
+        )
+        (found,) = candidates
+        self.assertFalse(found.safe)
+        self.assertIn("used by container dev-box", found.proof)
+
+    def test_young_image_is_kept_with_floor_reason(self):
+        rows = [image_row("acme-dev", "aa00003", id=self.ID, hours_ago=21)]
+        candidates, _notes = plan_images(
+            {"acme-dev": image_rule(older_than_days=3)},
+            {"acme-dev": rows},
+            [],
+        )
+        (found,) = candidates
+        self.assertFalse(found.safe)
+        self.assertEqual(found.proof, "kept: built 21h ago, floor is 3d (rule acme-dev)")
+
+    def test_boundary_age_is_kept(self):
+        rows = [image_row("acme-dev", "aa00003", id=self.ID, days_ago=3)]
+        candidates, _notes = plan_images(
+            {"acme-dev": image_rule(older_than_days=3)},
+            {"acme-dev": rows},
+            [],
+        )
+        (found,) = candidates
+        self.assertFalse(found.safe)
+
+    def test_no_floor_plans_an_unreferenced_image(self):
+        rows = [image_row("acme-dev", "aa00001", id=self.ID, hours_ago=1)]
+        candidates, _notes = plan_images({"acme-dev": image_rule()}, {"acme-dev": rows}, [])
+        (found,) = candidates
+        self.assertTrue(found.safe)
+        self.assertNotIn("floor", found.proof)
+
+    def test_unreadable_created_with_a_floor_is_kept(self):
+        rows = [image_row("acme-dev", "aa00001", id=self.ID)]
+        candidates, _notes = plan_images(
+            {"acme-dev": image_rule(older_than_days=3)},
+            {"acme-dev": rows},
+            [],
+        )
+        (found,) = candidates
+        self.assertFalse(found.safe)
+        self.assertEqual(found.proof, "kept: creation time is unreadable (rule acme-dev)")
+
+    def test_unreadable_created_without_a_floor_is_safe(self):
+        rows = [image_row("acme-dev", "aa00001", id=self.ID)]
+        candidates, _notes = plan_images({"acme-dev": image_rule()}, {"acme-dev": rows}, [])
+        (found,) = candidates
+        self.assertTrue(found.safe)
+
+    def test_foreign_repository_is_dropped_with_a_note(self):
+        rows = [image_row("other-dev", "x", id=self.ID, days_ago=8)]
+        candidates, notes = plan_images({"acme-dev": image_rule()}, {"acme-dev": rows}, [])
+        self.assertEqual(candidates, ())
+        self.assertEqual(len(notes), 1)
+        self.assertIn("outside prefix acme-dev", notes[0])
+
+    def test_unreadable_containers_keep_everything_with_a_note(self):
+        rows = [image_row("acme-dev", "aa00001", id=self.ID, days_ago=8)]
+        candidates, notes = plan_images({"acme-dev": image_rule()}, {"acme-dev": rows}, None)
+        (found,) = candidates
+        self.assertFalse(found.safe)
+        self.assertIn("container listing unreadable", found.proof)
+        self.assertTrue(any("container listing unreadable" in note for note in notes))
+
+
+class ImageApplyCase(unittest.TestCase):
+    ID = ImagePlanCase.ID
+    RULES = {"acme-dev": image_rule(older_than_days=3)}
+
+    def run_apply(self, old, fresh, old_containers, fresh_containers, *, remove_image=None):
+        rules = hygiene.check_table(self.RULES, "korapy.toml")
+        planned, _ = hygiene.plan(
+            rules,
+            {},
+            now=NOW,
+            scan=lambda root: [],
+            list_images=lambda prefix: list(old),
+            list_containers=lambda: list(old_containers),
+        )
+        removed = []
+
+        def fail_remove(path):
+            raise AssertionError(f"path remover must never run for images: {path}")
+
+        result = hygiene.apply(
+            planned,
+            rules=rules,
+            roots={},
+            now=NOW,
+            scan=lambda root: [],
+            list_images=lambda prefix: list(fresh),
+            list_containers=lambda: list(fresh_containers),
+            remove=fail_remove,
+            remove_image=removed.append if remove_image is None else remove_image,
+        )
+        return result, removed
+
+    def old(self):
+        return [image_row("acme-dev", "aa00001", id=self.ID, days_ago=8)]
+
+    def test_apply_removes_the_id_never_the_tag(self):
+        result, removed = self.run_apply(self.old(), self.old(), [], [])
+        self.assertEqual(result.removed, [self.ID])
+        self.assertEqual(removed, [self.ID])
+
+    def test_apply_keeps_an_image_referenced_since_the_plan(self):
+        result, removed = self.run_apply(
+            self.old(), self.old(), [], [container_row(f"sha256:{self.ID}", "dev-box")]
+        )
+        self.assertEqual(result.removed, [])
+        self.assertEqual(removed, [])
+        self.assertIn("used by container dev-box", result.kept[0][1])
+
+    def test_apply_keeps_an_image_gone_from_the_listing(self):
+        result, removed = self.run_apply(self.old(), [], [], [])
+        self.assertEqual(result.removed, [])
+        self.assertEqual(removed, [])
+        self.assertIn("no longer listed", result.kept[0][1])
+
+    def test_apply_still_removes_when_a_tag_moves(self):
+        fresh = [image_row("acme-dev", "aa00002", id=self.ID, days_ago=8)]
+        result, removed = self.run_apply(self.old(), fresh, [], [])
+        self.assertEqual(result.removed, [self.ID])
+        self.assertEqual(removed, [self.ID])
+
+    def test_removal_failures_are_kept_with_their_reason(self):
+        def fail(image_id):
+            raise OSError("rmi refused")
+
+        result, _removed = self.run_apply(self.old(), self.old(), [], [], remove_image=fail)
+        self.assertEqual(result.removed, [])
+        self.assertIn("rmi refused", result.kept[0][1])
+
+    def test_unsafe_image_rows_are_never_eligible(self):
+        rules = hygiene.check_table(self.RULES, "korapy.toml")
+        rows = [hygiene.Candidate(hygiene.HYGIENE_IMAGE, self.ID, 9, "kept: young", False)]
+        result = hygiene.apply(
+            rows,
+            rules=rules,
+            roots={},
+            now=NOW,
+            scan=lambda root: [],
+            list_images=lambda prefix: [],
+            list_containers=lambda: [],
+            remove=lambda path: None,
+            remove_image=lambda image_id: None,
+        )
+        self.assertEqual(result.removed, [])
+        self.assertIn("not eligible", result.kept[0][1])
+
+    def test_remove_image_is_required(self):
+        import inspect
+
+        params = inspect.signature(hygiene.apply).parameters
+        self.assertIs(params["remove_image"].default, inspect.Parameter.empty)
 
 
 if __name__ == "__main__":

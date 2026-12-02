@@ -6615,7 +6615,10 @@ def reclaim_sweep(
     now,
     max_paths,
     make_remove,
+    remove_image,
     scan,
+    list_images=None,
+    list_containers=None,
     entries,
     live,
     list_worktrees,
@@ -6628,14 +6631,16 @@ def reclaim_sweep(
     plan largest-first and only the first `max_paths` are applied, so
     one pass never spends itself deleting (zero applies nothing and
     does not count as swept). `make_remove` builds the contained
-    remover over the swept roots and is required with no default: a
-    caller that passes nothing fails closed instead of falling back
-    to a real deletion. `scan`, `entries`, `live`,
+    remover over the swept roots and `remove_image` removes one image
+    ID; both are required with no default: a caller that passes
+    nothing fails closed instead of falling back to a real deletion.
+    `scan`, `list_images`, `list_containers`, `entries`, `live`,
     `list_worktrees` and `worktrees_setting` are the `hygiene.plan`
     seams (`entries=None` skips the sweep: an unreadable registry
     proves nothing, while a failed worktree listing only keeps that
-    root's rows, like the `disk` plan). A root whose rules are
-    unusable is skipped with a note; other roots still sweep.
+    root's rows, like the `disk` plan). An image rule with no listing
+    seams refuses loudly through `hygiene.plan`. A root whose rules
+    are unusable is skipped with a note; other roots still sweep.
     """
     if max_paths <= 0:
         return ReclaimOutcome([], [], (), False)
@@ -6658,7 +6663,7 @@ def reclaim_sweep(
         except settings.SettingsError as err:
             notes.append(f"reclaim skipped {root}: {err}")
             continue
-        if not hroots:
+        if not hroots and not any(rule.kind == "image" for rule in rules.values()):
             continue
         listing = list_worktrees(root, worktrees_setting)
         rows, plan_notes = hygiene.plan(
@@ -6670,6 +6675,8 @@ def reclaim_sweep(
             live=live,
             worktrees=None if listing.failed else list(listing.pairs),
             mains=list(listing.mains),
+            list_images=list_images,
+            list_containers=list_containers,
         )
         notes.extend(plan_notes)
         notes.extend(listing.notes)
@@ -6702,6 +6709,9 @@ def reclaim_sweep(
             worktrees=None if listing.failed else list(listing.pairs),
             mains=list(listing.mains),
             remove=remove,
+            remove_image=remove_image,
+            list_images=list_images,
+            list_containers=list_containers,
         )
         removed.extend(result.removed)
         kept.extend(result.kept)
@@ -6716,7 +6726,10 @@ def _maybe_reclaim(
     err,
     journal,
     make_remove,
+    remove_image=None,
     scan,
+    list_images=None,
+    list_containers=None,
     entries_fn,
     live_fn,
     list_worktrees,
@@ -6736,8 +6749,11 @@ def _maybe_reclaim(
     skips the sweep, since nothing is proven. A finished ticket sweeps
     at once; otherwise the stamp in `state_path` gates the period,
     defaulting to `reclaim.every_s` (with no stamp the sweep runs
-    once, then the stamp gates the period). Each removal prints one
-    line and journals a `reclaim`
+    once, then the stamp gates the period). The image seams pass
+    through unset: with no image rules they never fire, and an image
+    rule with no listing seams skips the sweep loudly through
+    `hygiene.plan`. Each removal prints one line and journals a
+    `reclaim`
     event. A skipped root or a failed sweep never changes the exit
     code: hygiene must never break dispatch (bad rules stay loud
     through the `hygiene` doctor row and `korapy disk`).
@@ -6768,7 +6784,10 @@ def _maybe_reclaim(
             now=now,
             max_paths=limit,
             make_remove=make_remove,
+            remove_image=remove_image,
             scan=scan,
+            list_images=list_images,
+            list_containers=list_containers,
             entries=entries,
             live=live_fn(),
             list_worktrees=list_worktrees,
@@ -6787,6 +6806,107 @@ def _maybe_reclaim(
         print(f"korapy drive: reclaimed {path}", file=err)
         if journal is not None:
             journal.append({"event": "reclaim", "at": now, "path": path})
+
+
+def manual_reclaim(
+    ops_roots,
+    *,
+    now,
+    out,
+    err,
+    max_paths,
+    make_remove,
+    remove_image,
+    scan,
+    list_images,
+    list_containers,
+    entries,
+    live,
+    list_worktrees,
+    worktrees_setting,
+    state_path,
+    env=None,
+    as_json=False,
+):
+    """Run the loop's bounded sweep on demand; return the exit code.
+
+    The `drive reclaim` verb: the same `reclaim_sweep` the pass runs,
+    but at once (the period never gates a manual run) and with the
+    stamp saved afterwards, so the next automatic sweep still waits
+    its period. `entries` and `live` are values, not readers: a manual
+    run always sweeps, so nothing is lazily gated. Returns `OK` when
+    the sweep ran (even when nothing was reclaimable) and `NO` when
+    it was skipped (disabled, no roots, or an unreadable registry:
+    nothing is proven). When every root was skipped and nothing was
+    removed, the verb refuses with `USAGE`: a manual run against only
+    broken rules must not read as success. A stamp that cannot be
+    written warns and keeps `OK`: the sweep already happened. Human
+    output names each removal, keep and note; `--json` prints the
+    outcome document instead. Nothing is journaled: the journal
+    belongs to a pass. Bad rules refuse with `USAGE` and host
+    failures with `UNREACHABLE`, the `disk` command's precedent.
+    """
+    if max_paths <= 0:
+        print("korapy drive reclaim: sweep disabled (max_paths is 0)", file=out)
+        return NO
+    if not ops_roots:
+        print("korapy drive reclaim: no registered projects", file=out)
+        return NO
+    if entries is None:
+        print("korapy drive reclaim: registry unreadable: nothing is proven", file=out)
+        return NO
+    try:
+        outcome = reclaim_sweep(
+            list(ops_roots),
+            now=now,
+            max_paths=max_paths,
+            make_remove=make_remove,
+            remove_image=remove_image,
+            scan=scan,
+            list_images=list_images,
+            list_containers=list_containers,
+            entries=entries,
+            live=live,
+            list_worktrees=list_worktrees,
+            worktrees_setting=worktrees_setting,
+            env=env,
+        )
+    except settings.SettingsError as problem:
+        print(f"korapy drive reclaim: {problem}", file=err)
+        return USAGE
+    except OSError as problem:
+        print(f"korapy drive reclaim: {problem}", file=err)
+        return UNREACHABLE
+    refused = not outcome.removed and any(
+        note.startswith("reclaim skipped") for note in outcome.notes
+    )
+    if state_path is not None:
+        try:
+            save_reclaim_stamp(state_path, now=now)
+        except OSError as problem:
+            print(f"korapy drive: cannot write the reclaim stamp: {problem}", file=err)
+    if as_json:
+        out.write(
+            json.dumps(
+                {
+                    "swept": outcome.swept,
+                    "removed": list(outcome.removed),
+                    "kept": [{"path": path, "reason": reason} for path, reason in outcome.kept],
+                    "notes": list(outcome.notes),
+                },
+                indent=2,
+                sort_keys=True,
+            )
+            + "\n"
+        )
+        return USAGE if refused else OK
+    for path in outcome.removed:
+        print(f"reclaimed {path}", file=out)
+    for path, reason in outcome.kept:
+        print(f"kept: {path} ({reason})", file=out)
+    for note in outcome.notes:
+        print(f"note: {note}", file=out)
+    return USAGE if refused else OK
 
 
 def _starve_sender(err):
@@ -6985,7 +7105,10 @@ def _launching_pass(
     clock=None,
     held_worktrees=None,
     reclaim_make_remove=None,
+    reclaim_remove_image=None,
     reclaim_scan=None,
+    reclaim_list_images=None,
+    reclaim_list_containers=None,
     reclaim_entries_fn=None,
     reclaim_live_fn=None,
     reclaim_list_worktrees=None,
@@ -7072,7 +7195,10 @@ def _launching_pass(
             record_event=record_event,
             held_worktrees=held_worktrees,
             reclaim_make_remove=reclaim_make_remove,
+            reclaim_remove_image=reclaim_remove_image,
             reclaim_scan=reclaim_scan,
+            reclaim_list_images=reclaim_list_images,
+            reclaim_list_containers=reclaim_list_containers,
             reclaim_entries_fn=reclaim_entries_fn,
             reclaim_live_fn=reclaim_live_fn,
             reclaim_list_worktrees=reclaim_list_worktrees,
@@ -7170,7 +7296,10 @@ def _launching_pass_body(
     record_event=None,
     held_worktrees=None,
     reclaim_make_remove=None,
+    reclaim_remove_image=None,
     reclaim_scan=None,
+    reclaim_list_images=None,
+    reclaim_list_containers=None,
     reclaim_entries_fn=None,
     reclaim_live_fn=None,
     reclaim_list_worktrees=None,
@@ -7574,7 +7703,10 @@ def _launching_pass_body(
         err=err,
         journal=journal,
         make_remove=reclaim_make_remove,
+        remove_image=reclaim_remove_image,
         scan=reclaim_scan,
+        list_images=reclaim_list_images,
+        list_containers=reclaim_list_containers,
         entries_fn=reclaim_entries_fn,
         live_fn=reclaim_live_fn,
         list_worktrees=reclaim_list_worktrees,
@@ -7993,7 +8125,10 @@ def run_pass(
     as_json=False,
     held_worktrees=None,
     reclaim_make_remove=None,
+    reclaim_remove_image=None,
     reclaim_scan=None,
+    reclaim_list_images=None,
+    reclaim_list_containers=None,
     reclaim_entries_fn=None,
     reclaim_live_fn=None,
     reclaim_list_worktrees=None,
@@ -8254,7 +8389,10 @@ def run_pass(
                 clock=clock,
                 held_worktrees=held_worktrees,
                 reclaim_make_remove=reclaim_make_remove,
+                reclaim_remove_image=reclaim_remove_image,
                 reclaim_scan=reclaim_scan,
+                reclaim_list_images=reclaim_list_images,
+                reclaim_list_containers=reclaim_list_containers,
                 reclaim_entries_fn=reclaim_entries_fn,
                 reclaim_live_fn=reclaim_live_fn,
                 reclaim_list_worktrees=reclaim_list_worktrees,

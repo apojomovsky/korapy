@@ -170,9 +170,9 @@ refuse the whole load. Roots must sit strictly below their base and
 never touch protected ground
 (home, clones, worktree roots, state, sessions, cache, ledgers).
 `korapy disk` plans every rule and `--apply` removes the safe rows
-after re-verifying each proof; a declared image rule joins the plan as
-an unplanned note until image planning ships, never silently doing
-nothing (the `hygiene` doctor row still fails loudly on it).
+after re-verifying each proof, never silently doing nothing (a bad
+rule refuses with exit 4, and the `hygiene` doctor row fails loudly
+on it). `drive reclaim` runs the same bounded sweep on demand.
 Details: [`15-project-hygiene.md`](15-project-hygiene.md).
 
 ## GitHub transport

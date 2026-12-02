@@ -1857,6 +1857,21 @@ class HygieneViewTest(unittest.TestCase):
             self.assertEqual(uncovered, [])
             self.assertEqual(shadowed, [])
 
+    def test_image_rule_is_planned_not_an_error(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-hygiene-") as tmp:
+            ops = self.write_ops(
+                tmp,
+                '[hygiene.acme-dev]\nrepo = "acme"\nkind = "image"\n'
+                'prefix = "acme-dev"\nselector = "unreferenced"\nolder_than_days = 3\n',
+            )
+            _cache, _state, env_map = self.base_env(tmp)
+            error, uncovered, shadowed = doctor.load_hygiene_view(
+                None, root=ops, env=env_map, run=lambda args, cwd: proc()
+            )
+            self.assertIsNone(error)
+            self.assertEqual(uncovered, [])
+            self.assertEqual(shadowed, [])
+
     def write_ops(self, tmp, text):
         ops = os.path.join(tmp, "ops")
         os.makedirs(ops, exist_ok=True)

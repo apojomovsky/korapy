@@ -21,15 +21,20 @@ git seam); the worktree root itself is protected ground, and the
 per-ticket planning tickets exclude live leaves at plan time.
 
 Planning (`plan`) is pure over injected scans: `dir` rules plan age,
-count, size and worktree selectors, and `session` rules plan the
-`disk.py` session proof unchanged (done registry entry, no live unit,
-older than `retention_days`). The worktree selector keys per-ticket
-build directories off the live worktrees and the ticket proof: a
-matching entry is a candidate when its worktree is gone, or its
-ticket is done with no live unit, and nothing wrote to it within
+count, size and worktree selectors, `image` rules plan the
+unreferenced proof over injected image and container listings (one
+row per image ID, safe when no container uses it and the creation
+floor passes), and `session` rules plan the `disk.py` session proof
+unchanged (done registry entry, no live unit, older than
+`retention_days`). The worktree selector keys per-ticket build
+directories off the live worktrees and the ticket proof: a matching
+entry is a candidate when its worktree is gone, or its ticket is
+done with no live unit, and nothing wrote to it within
 `grace_hours`. `apply` re-plans from a fresh scan and removes only
-rows safe in both runs, through its required `remove` seam (no
-default). Image rules are skipped: ticket 3 plans them.
+rows safe in both runs, through its required `remove` and
+`remove_image` seams (no defaults). Image removal names the ID,
+never a tag, so a tag that moves between plan and apply is still
+removed.
 """
 
 import os
@@ -47,6 +52,10 @@ DIR_SELECTORS = ("age", "count", "size", "worktree")
 
 #: The candidate kind directory rows join the `disk` plan as.
 HYGIENE_DIR = "hygiene-dir"
+
+#: The candidate kind unreferenced-image rows join the `disk` plan as.
+#: The row path carries the image ID, never a tag.
+HYGIENE_IMAGE = "hygiene-image"
 
 #: The candidate kind proven-shape session rows join the `disk` plan
 #: as. Leaves with no registry entry read as `disk.UNPROVEN` keep
@@ -107,6 +116,34 @@ class Candidate:
     bytes: int
     proof: str
     safe: bool
+
+
+@dataclass(frozen=True)
+class ImageEntry:
+    """One image row, as the `list_images` seam reports it.
+
+    `id` is the full image digest in hex, without a scheme; `created`
+    is epoch seconds, None when the listing cannot parse it; `size`
+    is bytes.
+    """
+
+    repository: str
+    tag: str
+    id: str
+    created: float | None
+    size: int
+
+
+@dataclass(frozen=True)
+class ContainerEntry:
+    """One container row, as the `list_containers` seam reports it.
+
+    `image` is the digest (maybe `sha256:`-prefixed) or the
+    `repository:tag` the container runs; `name` names the container.
+    """
+
+    image: str
+    name: str
 
 
 class Rule(NamedTuple):
@@ -1076,28 +1113,173 @@ def _plan_size(rule, live, unreadable_bytes):
     return rows
 
 
-def plan(rules, roots, *, now, scan, entries=(), live=None, worktrees=(), mains=()):
-    """`(candidates, notes)` planning `dir` and `session` rules over scans.
+def _image_age(now, created):
+    """`created` as `8d` or `21h` ago, never negative."""
+    days = int((now - created) // DAY_S)
+    if days >= 1:
+        return f"{days}d"
+    return f"{max(0, int((now - created) // HOUR_S))}h"
+
+
+def _normalize_digest(text):
+    """An image digest without its scheme, for the unreferenced match."""
+    digest = text.strip()
+    if digest.startswith("sha256:"):
+        digest = digest[len("sha256:") :]
+    return digest
+
+
+def _image_user(image_id, tags, containers):
+    """The container name running the image, by digest or tag, else None."""
+    names = {image_id} | set(tags)
+    for container in containers:
+        if _normalize_digest(container.image) in names:
+            return container.name
+    return None
+
+
+def _plan_image_id(rule, image_id, rows, *, now, containers, unreadable):
+    """The one row for an image ID: safe when unused and past the floor."""
+    tags = sorted(f"{row.repository}:{row.tag}" for row in rows)
+    size = max(row.size for row in rows)
+    known = [row.created for row in rows if row.created is not None]
+    created = max(known) if known else None
+    if unreadable:
+        return Candidate(
+            HYGIENE_IMAGE,
+            image_id,
+            size,
+            f"kept: container listing unreadable (rule {rule.name})",
+            False,
+        )
+    user = _image_user(image_id, tags, containers)
+    if user is not None:
+        return Candidate(
+            HYGIENE_IMAGE,
+            image_id,
+            size,
+            f"kept: used by container {user} (rule {rule.name})",
+            False,
+        )
+    floor = rule.older_than_days
+    if floor is not None:
+        if created is None:
+            return Candidate(
+                HYGIENE_IMAGE,
+                image_id,
+                size,
+                f"kept: creation time is unreadable (rule {rule.name})",
+                False,
+            )
+        if created >= now - floor * DAY_S:
+            return Candidate(
+                HYGIENE_IMAGE,
+                image_id,
+                size,
+                f"kept: built {_image_age(now, created)} ago, floor is {floor}d (rule {rule.name})",
+                False,
+            )
+        return Candidate(
+            HYGIENE_IMAGE,
+            image_id,
+            size,
+            f"rule {rule.name}; tags {', '.join(tags)}; no container uses it; "
+            f"built {_image_age(now, created)} ago, floor {floor}d",
+            True,
+        )
+    tail = f"; built {_image_age(now, created)} ago" if created is not None else ""
+    return Candidate(
+        HYGIENE_IMAGE,
+        image_id,
+        size,
+        f"rule {rule.name}; tags {', '.join(tags)}; no container uses it{tail}",
+        True,
+    )
+
+
+def _plan_image(rule, *, now, list_images, list_containers, notes):
+    """Safe rows for images no container uses past the floor, keeps else.
+
+    One row per image ID listing all its tags, so tags sharing one ID
+    never plan twice. A row whose repository is not the rule prefix is
+    dropped with a note. A `None` container listing (Docker or the
+    daemon is unreachable) keeps every row with its reason, once
+    noted. Missing seams refuse naming the rule: a declared image
+    rule with no wiring fails loudly, never silently doing nothing.
+    """
+    if list_images is None or list_containers is None:
+        raise settings.SettingsError(f"[hygiene.{rule.name}] needs the image listing seams")
+    rows = list_images(rule.prefix)
+    containers = list_containers()
+    if containers is None:
+        notes.append(f"rule {rule.name}: container listing unreadable: image candidates are kept")
+    groups: dict[str, list[ImageEntry]] = {}
+    for row in rows:
+        if row.repository != rule.prefix:
+            notes.append(
+                f"dropped {row.repository}:{row.tag}: repository is outside prefix {rule.prefix}"
+            )
+            continue
+        groups.setdefault(row.id, []).append(row)
+    unreadable = containers is None
+    return [
+        _plan_image_id(
+            rule,
+            image_id,
+            grouped,
+            now=now,
+            containers=() if unreadable else containers,
+            unreadable=unreadable,
+        )
+        for image_id, grouped in sorted(groups.items())
+    ]
+
+
+def plan(
+    rules,
+    roots,
+    *,
+    now,
+    scan,
+    entries=(),
+    live=None,
+    worktrees=(),
+    mains=(),
+    list_images=None,
+    list_containers=None,
+):
+    """`(candidates, notes)` planning every rule kind over injected seams.
 
     `rules` is `{name: Rule}`, `roots` is `{name: realpath}` from
-    `declared_roots` (a missing root for a planned rule refuses, naming
-    the rule), and `scan(root)` lists that root's `DirEntry` rows.
-    `entries` is `registry.load_all()` output and `live` is the
-    `(repo, number)` ticket set, None when the listing itself failed
-    (every session leaf is then kept). `worktrees` is the live
-    `(worktree path, repo)` pairs, None when that listing itself
-    failed (every ticket entry is then kept), and `mains` is the
-    main-clone paths (never candidates). Image rules are carried as
-    unplanned notes, never rows: ticket 3 plans them. Nothing is
-    deleted and nothing joins a base and a path here;
-    `declared_roots` stays the one join.
+    `declared_roots` (a missing root for a planned dir or session rule
+    refuses, naming the rule), and `scan(root)` lists that root's
+    `DirEntry` rows. `entries` is `registry.load_all()` output and
+    `live` is the `(repo, number)` ticket set, None when the listing
+    itself failed (every session leaf is then kept). `worktrees` is
+    the live `(worktree path, repo)` pairs, None when that listing
+    itself failed (every ticket entry is then kept), and `mains` is
+    the main-clone paths (never candidates). `list_images(prefix)`
+    lists `ImageEntry` rows and `list_containers()` lists
+    `ContainerEntry` rows; both are required when an image rule
+    exists, and a declared image rule with no wiring refuses naming
+    the rule instead of planning nothing. Nothing is deleted and
+    nothing joins a base and a path here; `declared_roots` stays the
+    one join.
     """
     candidates: list[Candidate] = []
     notes: list[str] = []
     grounds = tuple(roots.values())
     for name, rule in rules.items():
         if rule.kind == "image":
-            notes.append(f"rule {name}: image rules are not planned yet")
+            candidates.extend(
+                _plan_image(
+                    rule,
+                    now=now,
+                    list_images=list_images,
+                    list_containers=list_containers,
+                    notes=notes,
+                )
+            )
             continue
         root = roots.get(name)
         if root is None:
@@ -1137,20 +1319,62 @@ def plan(rules, roots, *, now, scan, entries=(), live=None, worktrees=(), mains=
     return tuple(candidates), tuple(notes)
 
 
+def _apply_image(candidate, fresh_by_path, *, remove_image, result):
+    """Remove one safe image row still safe on a fresh plan, else keep it.
+
+    Image rows never touch the path containment or symlink checks:
+    the row path is an image ID, and removal names it through
+    `remove_image`, never through the path remover. A row gone from
+    the fresh listing is kept: an image that cannot be resolved
+    proves nothing.
+    """
+    if not candidate.safe:
+        result.kept.append((candidate.path, "not eligible for --apply"))
+        return
+    again = fresh_by_path.get(candidate.path)
+    if again is None or again.kind != HYGIENE_IMAGE:
+        result.kept.append((candidate.path, "no longer listed"))
+        return
+    if not again.safe:
+        result.kept.append((candidate.path, again.proof))
+        return
+    try:
+        remove_image(candidate.path)
+    except Exception as err:  # noqa: BLE001 - one failure must not stop the rest
+        result.kept.append((candidate.path, str(err) or "removal failed"))
+    else:
+        result.removed.append(candidate.path)
+
+
 def apply(
-    candidates, *, rules, roots, now, scan, entries=(), live=None, worktrees=(), mains=(), remove
+    candidates,
+    *,
+    rules,
+    roots,
+    now,
+    scan,
+    entries=(),
+    live=None,
+    worktrees=(),
+    mains=(),
+    remove,
+    remove_image,
+    list_images=None,
+    list_containers=None,
 ):
     """Remove only the safe hygiene rows still safe on a fresh plan.
 
-    `remove(path)` is the required destruction seam (no default): a
-    caller that passes nothing fails closed instead of falling back
-    to a real deletion. Each removal re-plans from a fresh `scan`,
-    live set and worktree listing first and deletes only rows safe in
-    both runs, so a touched entry, a live unit or a reappeared
-    worktree is kept with its fresh reason (the registry entries are
-    the plan's snapshot, as in `disk.apply`). Containment mirrors the
-    plan: inside a declared root, never a root itself, never a
-    symlink. Returns a `disk.ApplyResult`.
+    `remove(path)` and `remove_image(image_id)` are the required
+    destruction seams (no defaults): a caller that passes nothing
+    fails closed instead of falling back to a real deletion. Each
+    removal re-plans from a fresh `scan`, live set, worktree listing
+    and image listings first and deletes only rows safe in both runs,
+    so a touched entry, a live unit, a reappeared worktree, a
+    container started since the plan, or a tag that moved is kept
+    with its fresh reason (the registry entries are the plan's
+    snapshot, as in `disk.apply`). Containment mirrors the plan:
+    inside a declared root, never a root itself, never a symlink.
+    Returns a `disk.ApplyResult`.
     """
     grounds = tuple(roots.values())
     fresh, _ = plan(
@@ -1162,10 +1386,15 @@ def apply(
         live=live,
         worktrees=worktrees,
         mains=mains,
+        list_images=list_images,
+        list_containers=list_containers,
     )
     fresh_by_path = {found.path: found for found in fresh}
     result = disk.ApplyResult()
     for candidate in candidates:
+        if candidate.kind == HYGIENE_IMAGE:
+            _apply_image(candidate, fresh_by_path, remove_image=remove_image, result=result)
+            continue
         if candidate.kind not in (HYGIENE_DIR, HYGIENE_SESSION) or not candidate.safe:
             result.kept.append((candidate.path, "not eligible for --apply"))
             continue

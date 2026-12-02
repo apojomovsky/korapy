@@ -4,18 +4,31 @@ Plan-only by default. `--apply` removes only the safe `pr-body`,
 `session` and hygiene candidates after re-verifying each proof;
 worktree reclaim stays with `korapy gc --apply`. Declared
 `[hygiene.*]` rules join the plan through `hygiene.plan`; a bad rule
-refuses the command with exit 4, never silently doing nothing, while
-an image rule (not planned yet) joins as an unplanned note.
+refuses the command with exit 4, never silently doing nothing.
 """
 
 import argparse
 import json
 import os
+import re
 import shutil
+import subprocess
 import sys
 from typing import NamedTuple
 
-from korapy import disk, gc, gccli, hygiene, paths, projects, registry, settings, units, worktrees
+from korapy import (
+    disk,
+    gc,
+    gccli,
+    gitenv,
+    hygiene,
+    paths,
+    projects,
+    registry,
+    settings,
+    units,
+    worktrees,
+)
 
 OK, NOTHING, UNREACHABLE, USAGE = 0, 1, 3, 4
 
@@ -46,7 +59,7 @@ def production_remove(roots):
 
 
 #: The hygiene candidate kinds, split out of the disk plan for `hygiene.apply`.
-HYGIENE_KINDS = (hygiene.HYGIENE_DIR, hygiene.HYGIENE_SESSION)
+HYGIENE_KINDS = (hygiene.HYGIENE_DIR, hygiene.HYGIENE_SESSION, hygiene.HYGIENE_IMAGE)
 
 
 class WorktreeListing(NamedTuple):
@@ -162,6 +175,141 @@ def ticket_worktrees(root, worktrees_setting, *, run=None):
         for path in worktrees.parse_worktree_list(proc.stdout or ""):
             pairs.append((path, name))
     return WorktreeListing(tuple(pairs), tuple(mains), tuple(notes), failed)
+
+
+def docker_run(args):
+    """The one docker seam: a CompletedProcess, never raised. Tests inject fakes."""
+    return subprocess.run(["docker", *args], capture_output=True, text=True, env=gitenv.clean_env())
+
+
+def _parse_docker_time(text):
+    """Epoch seconds for a `docker images` CreatedAt value, None when unreadable."""
+    import datetime
+
+    try:
+        stamp, _zone = (text or "").strip().rsplit(" ", 1)
+        moment = datetime.datetime.strptime(stamp, "%Y-%m-%d %H:%M:%S %z")
+    except ValueError:
+        return None
+    return moment.timestamp()
+
+
+def _parse_docker_size(text):
+    """Bytes for a `docker images` Size value, 0 when unreadable (ordering only)."""
+    match = re.match(r"^\s*([\d.]+)\s*([a-zA-Z]*)\s*$", text or "")
+    if match is None:
+        return 0
+    try:
+        value = float(match.group(1))
+    except ValueError:
+        return 0
+    unit = match.group(2).lower()
+    if unit in ("", "b"):
+        return int(value)
+    if unit.endswith("ib"):
+        base, prefix = 1024, unit[:-2]
+    elif unit.endswith("b"):
+        base, prefix = 1000, unit[:-1]
+    else:
+        return 0
+    power = {"k": 1, "m": 2, "g": 3, "t": 4, "p": 5}.get(prefix)
+    if power is None:
+        return 0
+    return int(value * base**power)
+
+
+_IMAGE_FORMAT = "{{.Repository}}\t{{.Tag}}\t{{.ID}}\t{{.CreatedAt}}\t{{.Size}}"
+_CONTAINER_FORMAT = "{{.ID}}\t{{.Image}}\t{{.Names}}"
+
+
+def production_list_images(prefix, *, run=None):
+    """The image seam: one `hygiene.ImageEntry` per listed tag, None when unreadable.
+
+    Lists full IDs (`--no-trunc`) so the unreferenced proof matches
+    container digests exactly. A missing daemon or a failed listing
+    reads as None (every image row is then kept); a malformed line is
+    skipped. `run` is the docker seam (`docker_run`); tests inject a
+    fake, so no test spawns docker.
+    """
+    call = docker_run if run is None else run
+    try:
+        proc = call(
+            [
+                "images",
+                "--no-trunc",
+                "--filter",
+                f"reference={prefix}:*",
+                "--format",
+                _IMAGE_FORMAT,
+            ]
+        )
+    except OSError:
+        return None
+    if proc.returncode != 0:
+        return None
+    rows = []
+    for line in (proc.stdout or "").splitlines():
+        parts = line.split("\t")
+        if len(parts) != 5:
+            continue
+        repository, tag, image_id, created_at, size = parts
+        digest = image_id.strip()
+        if digest.startswith("sha256:"):
+            digest = digest[len("sha256:") :]
+        if not digest:
+            continue
+        rows.append(
+            hygiene.ImageEntry(
+                repository=repository.strip(),
+                tag=tag.strip(),
+                id=digest,
+                created=_parse_docker_time(created_at),
+                size=_parse_docker_size(size),
+            )
+        )
+    return rows
+
+
+def production_list_containers(*, run=None):
+    """The container seam: one `hygiene.ContainerEntry` per container, None when unreadable.
+
+    Reports full image digests (`--no-trunc`) so the unreferenced
+    proof matches image IDs exactly. A missing daemon or a failed
+    listing reads as None (every image row is then kept). `run` is
+    the docker seam (`docker_run`); tests inject a fake.
+    """
+    call = docker_run if run is None else run
+    try:
+        proc = call(["ps", "--no-trunc", "--format", _CONTAINER_FORMAT])
+    except OSError:
+        return None
+    if proc.returncode != 0:
+        return None
+    rows = []
+    for line in (proc.stdout or "").splitlines():
+        parts = line.split("\t")
+        if len(parts) != 3:
+            continue
+        _cid, image, name = parts
+        if not image.strip() or not name.strip():
+            continue
+        rows.append(hygiene.ContainerEntry(image=image.strip(), name=name.strip()))
+    return rows
+
+
+def production_remove_image(image_id, *, run=None):
+    """The image destruction seam. Only the CLI builds it.
+
+    `remove_image(image_id)` runs `docker rmi` naming the ID, never a
+    tag: a tag can move to a new image between plan and apply, an ID
+    cannot. A failed removal raises, and the caller keeps the row
+    with the reason.
+    """
+    call = docker_run if run is None else run
+    proc = call(["rmi", image_id])
+    if proc.returncode != 0:
+        detail = (proc.stderr or "").strip() or "docker rmi failed"
+        raise gc.GcError(f"docker rmi {image_id} failed: {detail}")
 
 
 def production_live():
@@ -360,6 +508,8 @@ def cmd_disk(args):
             if listing is not None and listing.failed
             else (listing.pairs if listing is not None else ()),
             mains=listing.mains if listing is not None else (),
+            list_images=production_list_images,
+            list_containers=production_list_containers,
         )
         merged = list(checked.candidates) + [to_disk_candidate(row) for row in hrows]
         merged.sort(key=lambda c: c.bytes, reverse=True)
@@ -408,6 +558,9 @@ def cmd_disk(args):
                 else (relisting.pairs if relisting is not None else ()),
                 mains=relisting.mains if relisting is not None else (),
                 remove=remove,
+                remove_image=production_remove_image,
+                list_images=production_list_images,
+                list_containers=production_list_containers,
             )
             result.removed.extend(hresult.removed)
             result.kept.extend(hresult.kept)

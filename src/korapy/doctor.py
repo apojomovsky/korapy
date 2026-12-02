@@ -920,8 +920,8 @@ def _shadowed_suffix(shadowed) -> str:
 def check_hygiene(error, uncovered, shadowed=()) -> list[Check]:
     """The hygiene row: fail on unusable rules, warn on uncovered artifacts.
 
-    `error` names rules that cannot run (bad shape or a kind with no
-    wiring yet): fail loudly, never silently doing nothing. `uncovered`
+    `error` names rules that cannot run (bad shape): fail loudly,
+    never silently doing nothing. `uncovered`
     lists per-ticket artifact paths under a base no rule covers: warn
     naming them. `shadowed` lists token-carrying paths under a
     ticket-keyed root that match no rule's template: named separately
@@ -2344,9 +2344,8 @@ def _uncovered_under(base, tokens, grounds, ticket_grounds, rules):
 def load_hygiene_view(settings_error, *, root=None, env=None, run=None):
     """`(error, uncovered, shadowed)` for the hygiene row, `(None, None, None)` with no reading.
 
-    `error` names rules that cannot run (a bad rule, or an image rule
-    with no wiring yet): the row fails loudly, never silently doing
-    nothing. `uncovered` lists per-ticket artifact paths under the
+    `error` names rules that cannot run (a bad rule): the row fails
+    loudly, never silently doing nothing. `uncovered` lists per-ticket artifact paths under the
     cache or state base that no declared rule root covers: the row
     warns naming them. `shadowed` lists token-carrying paths under a
     ticket-keyed root that match no rule's template (planning drops
@@ -2370,9 +2369,6 @@ def load_hygiene_view(settings_error, *, root=None, env=None, run=None):
         hrules = hygiene.rules(root)
     except settings.SettingsError as err:
         return (str(err), None, None)
-    for name, rule in hrules.items():
-        if rule.kind == "image":
-            return (f"[hygiene.{name}] image rules are not planned yet", None, None)
     try:
         resolved = settings.load(root=root, env=env)
         wt_setting = resolved["git.worktrees"]

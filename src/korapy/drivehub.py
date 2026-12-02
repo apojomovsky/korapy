@@ -440,8 +440,52 @@ def merge_candidate_run(candidate, forge) -> drive.MergeOutcome:
     return drive.MergeOutcome(merged=False, merge_sha=None, blocked=blocked)
 
 
+def cmd_drive_reclaim(args: argparse.Namespace) -> int:
+    """Run the loop's bounded hygiene sweep on demand (the `drive reclaim` verb)."""
+    try:
+        host_settings = settings.load(root=None)
+    except settings.SettingsError as problem:
+        print(f"korapy drive reclaim: {problem}", file=sys.stderr)
+        return drive.USAGE
+    try:
+        registered = projects.load_all()
+    except projects.ProjectsError as problem:
+        print(f"korapy drive reclaim: {problem}", file=sys.stderr)
+        return drive.USAGE
+    moment = time.time()
+    max_paths = getattr(args, "max_paths", None)
+    if max_paths is None:
+        max_paths = host_settings["reclaim.max_paths"]
+    return drive.manual_reclaim(
+        [project.root for project in registered],
+        now=moment,
+        out=sys.stdout,
+        err=sys.stderr,
+        max_paths=max_paths,
+        make_remove=diskcli.production_remove,
+        remove_image=diskcli.production_remove_image,
+        scan=diskcli.production_scan,
+        list_images=diskcli.production_list_images,
+        list_containers=diskcli.production_list_containers,
+        entries=drive.production_registry_entries(),
+        live=diskcli.production_live(),
+        list_worktrees=lambda root, setting: diskcli.ticket_worktrees(root, setting, run=gc.git),
+        worktrees_setting=host_settings["git.worktrees"],
+        state_path=drive.reclaim_stamp_path(),
+        as_json=bool(getattr(args, "json", False)),
+    )
+
+
 def cmd_drive(args: argparse.Namespace) -> int:
     """Run one dispatch pass over the board store (the `drive` verb)."""
+    if getattr(args, "drive_verb", None) == "reclaim":
+        if getattr(args, "plan", False):
+            print(
+                "korapy drive: --plan changes nothing, reclaim reclaims; pick one",
+                file=sys.stderr,
+            )
+            return drive.USAGE
+        return cmd_drive_reclaim(args)
     if getattr(args, "json", False) and not getattr(args, "plan", False):
         print("korapy drive: --json prints the plan as JSON; use it with --plan", file=sys.stderr)
         return drive.USAGE
@@ -690,7 +734,10 @@ def cmd_drive(args: argparse.Namespace) -> int:
             record_event=record_research_event,
             rest_budget=rest_budget,
             reclaim_make_remove=diskcli.production_remove,
+            reclaim_remove_image=diskcli.production_remove_image,
             reclaim_scan=diskcli.production_scan,
+            reclaim_list_images=diskcli.production_list_images,
+            reclaim_list_containers=diskcli.production_list_containers,
             reclaim_entries_fn=drive.production_registry_entries,
             reclaim_live_fn=diskcli.production_live,
             reclaim_list_worktrees=lambda root, setting: diskcli.ticket_worktrees(
@@ -749,5 +796,28 @@ def add_parser(sub) -> None:
         action="store_true",
         default=argparse.SUPPRESS,
         help="refused: noting a failure changes state, so there is no dry run",
+    )
+    reclaim = verbs.add_parser(
+        "reclaim",
+        help="run the loop's bounded hygiene sweep now (same bound and stamp as the pass)",
+    )
+    # SUPPRESS keeps a verb-last `--plan` intact, like install-timer above.
+    reclaim.add_argument(
+        "--plan",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="refused: reclaiming changes the host, so there is no dry run",
+    )
+    reclaim.add_argument(
+        "--json",
+        action="store_true",
+        help="print the sweep outcome as JSON",
+    )
+    reclaim.add_argument(
+        "--max-paths",
+        type=int,
+        default=None,
+        metavar="N",
+        help="reclaim at most N paths (default: reclaim.max_paths; 0 disables)",
     )
     p.set_defaults(func=cmd_drive)
