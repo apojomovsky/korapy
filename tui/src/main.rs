@@ -8,6 +8,7 @@
 
 use std::io::IsTerminal;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -50,9 +51,9 @@ fn parse_args(argv: &[String]) -> Result<Config, String> {
                 let raw = argv.get(i).ok_or("missing value for --poll-s")?;
                 config.poll_s = raw
                     .parse::<u64>()
-                    .map_err(|_| format!("non-numeric --poll-s {raw:?}"))?;
+                    .map_err(|_| format!("--poll-s must be a positive integer, got {raw:?}"))?;
                 if config.poll_s == 0 {
-                    return Err("non-numeric --poll-s \"0\"".to_string());
+                    return Err("--poll-s must be a positive integer, got \"0\"".to_string());
                 }
             }
             "--plain" => config.plain = true,
@@ -127,20 +128,26 @@ fn spawn_ticker(tx: Sender<Event>) -> thread::JoinHandle<()> {
 /// into the one channel. A failed poll retries with a capped
 /// backoff (the poll interval doubling to at most the design
 /// ceiling, reset on the first success) and never exits the loop.
-fn spawn_fetcher(tx: Sender<Event>, client: Client, poll_s: u64) -> thread::JoinHandle<()> {
+/// The ETag has one owner: the slot the main loop mirrors
+/// `App.etag` into, which the worker re-reads before every poll, so
+/// a manual refetch never leaves the worker sending a stale tag.
+fn spawn_fetcher(
+    tx: Sender<Event>,
+    client: Client,
+    poll_s: u64,
+    etag_slot: Arc<Mutex<Option<String>>>,
+) -> thread::JoinHandle<()> {
     thread::spawn(move || {
-        // The worker's working copy of the last ETag; the app keeps
-        // the authoritative copy for the main-loop refetch path.
-        let mut etag: Option<String> = None;
         let mut wait_s = poll_s;
         loop {
             thread::sleep(Duration::from_secs(wait_s));
+            let etag = etag_slot.lock().unwrap().clone();
             let event = match client.snapshot(etag.as_deref()) {
                 Ok(SnapshotFetch::Fresh {
                     snapshot,
                     etag: next,
                 }) => {
-                    etag = next.clone();
+                    *etag_slot.lock().unwrap() = next.clone();
                     wait_s = poll_s;
                     Event::Snapshot {
                         snapshot: Some(snapshot),
@@ -268,22 +275,45 @@ fn main() {
     };
     // The startup version check runs here too (design 2.4): a
     // refusal or warning lands in the footer, a down server keeps
-    // the waiting state while the loop below retries.
-    let _ = startup_version(&client, &mut app);
-    poll_once(&client, &mut app, None);
+    // the waiting state while the loop below retries. A refusal
+    // skips the snapshot poll exactly like `run_plain` does and
+    // keeps the refusal footer: the sticky guard in `note_fetch`
+    // and `update` drops every later snapshot answer, so refused
+    // fleet data is never rendered.
+    let startup = startup_version(&client, &mut app);
+    // The one ETag owner both poll paths share: the worker re-reads
+    // it before every poll, and the main loop mirrors `App.etag`
+    // into it after every event (see below).
+    let etag_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    match startup {
+        Startup::Refused(_) => {}
+        Startup::Go | Startup::Down => {
+            poll_once(&client, &mut app, None);
+            *etag_slot.lock().unwrap() = app.etag.clone();
+        }
+    }
     println!("{}", footer_line(&app, 0));
 
     let (tx, rx): (Sender<Event>, Receiver<Event>) = mpsc::channel();
     let _ticker = spawn_ticker(tx.clone());
-    let _fetcher = spawn_fetcher(tx.clone(), client.clone(), config.poll_s);
+    let _fetcher = spawn_fetcher(
+        tx.clone(),
+        client.clone(),
+        config.poll_s,
+        Arc::clone(&etag_slot),
+    );
     let _input = spawn_input(tx.clone());
     for event in rx {
         let effects = app::update(&mut app, event);
+        // Mirror the authoritative tag into the worker's slot, so a
+        // manual refetch is visible to the next worker poll.
+        *etag_slot.lock().unwrap() = app.etag.clone();
         for effect in effects {
             match effect {
                 Effect::FetchSnapshot => {
                     let etag = app.etag.clone();
                     poll_once(&client, &mut app, etag.as_deref());
+                    *etag_slot.lock().unwrap() = app.etag.clone();
                 }
                 Effect::Quit(code) => std::process::exit(code),
                 // T3 owns peek fetching; the skeleton produces no

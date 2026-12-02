@@ -125,7 +125,10 @@ pub fn update(app: &mut App, event: Event) -> Vec<Effect> {
     match event {
         Event::Key { key } => update_key(app, &key),
         Event::Tick { age_s } => {
-            if app.snapshot.is_some() {
+            // Only the live footer ticks: a miss, a warning or a
+            // refusal stays on screen until a better answer arrives,
+            // so the down state survives the 1 Hz beats between polls.
+            if matches!(app.footer, Some(Footer::Ok { .. })) {
                 app.footer = Some(Footer::Ok { age_s });
             }
             Vec::new()
@@ -135,6 +138,11 @@ pub fn update(app: &mut App, event: Event) -> Vec<Effect> {
             etag,
             missed,
         } => {
+            // A refused API major is sticky: later snapshot answers
+            // are dropped instead of overwriting the refusal footer.
+            if matches!(app.footer, Some(Footer::ApiMismatch { .. })) {
+                return Vec::new();
+            }
             if let Some(doc) = snapshot {
                 app.snapshot = Some(*doc);
                 app.etag = etag;
@@ -279,8 +287,13 @@ impl App {
 
     /// Fold one fetch answer into the app state. Pure: the caller
     /// performs the IO and hands the answer over. A 401 keeps its
-    /// own footer instead of the down state.
+    /// own footer instead of the down state. A refused API major is
+    /// sticky: the snapshot is refused and the footer is kept, so the
+    /// interactive path never renders fleet data after a refusal.
     pub fn note_fetch(&mut self, answer: Result<SnapshotFetch, ClientError>) {
+        if matches!(self.footer, Some(Footer::ApiMismatch { .. })) {
+            return;
+        }
         match answer {
             Ok(SnapshotFetch::Fresh { snapshot, etag }) => {
                 self.snapshot = Some(*snapshot);
@@ -450,6 +463,62 @@ mod tests {
         assert_eq!(update(&mut app, Event::Key { key: "j".into() }), Vec::new());
         assert!(!app.quit);
         assert_eq!(app.screen, Screen::Home);
+    }
+
+    #[test]
+    fn a_tick_leaves_every_sticky_footer_alone() {
+        // The 1 Hz beats between polls must not flip a miss, a
+        // warning or a refusal back to ok.
+        for footer in [
+            Footer::Down { age_s: 7 },
+            Footer::WrongToken,
+            Footer::SchemaWarning {
+                line: "schema newer than this TUI".to_string(),
+            },
+            Footer::ApiMismatch {
+                line: "this TUI was built for API 1".to_string(),
+            },
+            Footer::Waiting {
+                addr: "127.0.0.1:8420".to_string(),
+            },
+        ] {
+            let mut app = app_with_snapshot();
+            app.footer = Some(footer.clone());
+            update(&mut app, Event::Tick { age_s: 12 });
+            assert_eq!(app.footer, Some(footer), "a tick keeps the sticky footer");
+            assert!(app.snapshot.is_some(), "a tick never blanks the panes");
+        }
+    }
+
+    #[test]
+    fn a_refusal_is_sticky_against_later_snapshots() {
+        use crate::client::SnapshotFetch;
+        let mut app = App::default();
+        app.footer = Some(Footer::ApiMismatch {
+            line: words::api_mismatch_line(BUILT_API_VERSION, BUILT_API_VERSION + 1),
+        });
+        app.note_fetch(Ok(SnapshotFetch::Fresh {
+            snapshot: Box::new(Snapshot::default()),
+            etag: None,
+        }));
+        assert!(app.snapshot.is_none(), "refused fleet data is never stored");
+        assert!(
+            matches!(app.footer, Some(Footer::ApiMismatch { .. })),
+            "the refusal footer survives a later poll"
+        );
+        update(
+            &mut app,
+            Event::Snapshot {
+                snapshot: Some(Box::new(Snapshot::default())),
+                etag: None,
+                missed: false,
+            },
+        );
+        assert!(app.snapshot.is_none(), "worker answers are refused too");
+        assert!(
+            matches!(app.footer, Some(Footer::ApiMismatch { .. })),
+            "the refusal footer survives a worker poll"
+        );
     }
 
     #[test]

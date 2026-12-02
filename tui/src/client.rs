@@ -204,6 +204,21 @@ impl Client {
         }
     }
 
+    /// Percent-encode one query value: unreserved bytes pass
+    /// through and everything else becomes `%XX`, so a repo or role
+    /// name carrying `&`, `?` or a space can never reshape the query.
+    fn encode_query(value: &str) -> String {
+        let mut out = String::new();
+        for byte in value.bytes() {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+                out.push(byte as char);
+            } else {
+                out.push_str(&format!("%{byte:02X}"));
+            }
+        }
+        out
+    }
+
     /// `GET /v1/peek` for one ticket and role; plain text stays text.
     /// `last` at most the server cap (50); larger values clamp on the
     /// server, and the request still sends what it was given.
@@ -213,9 +228,9 @@ impl Client {
         number: u64,
         role: Option<&str>,
     ) -> Result<PeekDoc, ClientError> {
-        let mut path = format!("/v1/peek?repo={repo}&number={number}");
+        let mut path = format!("/v1/peek?repo={}&number={number}", Self::encode_query(repo));
         if let Some(role) = role {
-            path.push_str(&format!("&role={role}"));
+            path.push_str(&format!("&role={}", Self::encode_query(role)));
         }
         let (status, _, body) = self.get(&path, None)?;
         match status {
@@ -260,6 +275,43 @@ mod tests {
 
     fn fake_server(answer: Vec<u8>) -> (String, thread::JoinHandle<()>) {
         fake_server_times(answer, 1)
+    }
+
+    /// A fake server that records the request line, so tests can pin
+    /// the exact query the client sends.
+    fn fake_server_recording(
+        answer: Vec<u8>,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<String>>,
+        thread::JoinHandle<()>,
+    ) {
+        use std::sync::{Arc, Mutex};
+        let seen: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+        let seen_in = Arc::clone(&seen);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap().to_string();
+        let handle = thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) > 0 {
+                *seen_in.lock().unwrap() = line.trim_end().to_string();
+            }
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                if line.trim_end().is_empty() {
+                    break;
+                }
+            }
+            stream.write_all(&answer).unwrap();
+        });
+        (addr, seen, handle)
     }
 
     fn fake_server_times(answer: Vec<u8>, times: usize) -> (String, thread::JoinHandle<()>) {
@@ -372,6 +424,24 @@ mod tests {
         let doc = client.peek("repo-a", 41, Some("worker")).unwrap();
         assert_eq!(doc.lines[0].text, "abc");
         assert!(!doc.lines[0].at.contains('\u{7}'));
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn peek_query_values_are_percent_encoded() {
+        let body = "{\"peek\":{\"state\":\"ready\",\"lines\":[],\"truncated\":false}}";
+        let (addr, seen, handle) = fake_server_recording(response(
+            "200 OK",
+            &[("Content-Type", "application/json")],
+            body,
+        ));
+        let client = Client::loopback(&addr).unwrap();
+        client.peek("a&b", 41, Some("work er?")).unwrap();
+        let line = seen.lock().unwrap().clone();
+        assert!(
+            line.starts_with("GET /v1/peek?repo=a%26b&number=41&role=work%20er%3F "),
+            "a name carrying & or a space never reshapes the query, got {line:?}"
+        );
         handle.join().unwrap();
     }
 

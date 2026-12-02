@@ -3,8 +3,10 @@
 //! T1 owns the layout mapping plus stub renderers for header,
 //! needs-you, agents, peek and footer. The only live screen is the
 //! one-line as-of footer proving a real read; the full Home panes
-//! land in T2. Rendered-buffer snapshot tests pin the footer line
-//! in unicode, ASCII and `NO_COLOR`, with a bless switch.
+//! land in T2. The section 6 snapshot matrix (80x24, 120x40, 60x20
+//! and 40x12, in unicode, ASCII and `NO_COLOR`) lands in T5 with the
+//! full panes; T1 pins only the 80x24 skeleton shape below, with a
+//! bless switch.
 
 use ratatui::backend::TestBackend;
 use ratatui::layout::{Constraint, Direction, Layout};
@@ -133,6 +135,9 @@ mod tests {
         );
     }
 
+    /// T1 pins only this one skeleton shape: the full matrix at
+    /// 80x24, 120x40, 60x20 and 40x12 (unicode, ASCII, `NO_COLOR`)
+    /// is T5's, landing with the panes it snapshots.
     #[test]
     fn skeleton_renders_at_80x24() {
         let mut terminal = backend(80, 24);
