@@ -183,8 +183,9 @@ candidates, and entries matching no template are skipped. An image
 rule also declares the project's tag script (a relative path joins
 the ops root): the caller runs it once per live checkout and always
 keeps the tags it resolves, so the image a live checkout would start
-from is never a candidate; an unreadable script keeps every image
-row. Tables are strict: an unknown key, a bad selector, a missing
+from is never a candidate. Each printed tag is `repository:tag`
+(for example `acme-dev:aa00001`, never the bare tag); an unreadable
+script, or a tag line in any other form, keeps every image row. Tables are strict: an unknown key, a bad selector, a missing
 tag script, a prefix that does not start with the rule's repo,
 overlapping image prefixes, and overlapping dir-rule roots are all
 configuration errors (exit 4) that refuse the whole load. Roots must
