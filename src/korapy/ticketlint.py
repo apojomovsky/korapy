@@ -204,8 +204,11 @@ def check_r1(body, *, owner="") -> Finding | None:
     documentation ranges), private host names, `@handle` mentions
     naming anyone but the repository owner, and quota or usage
     percentages tied to a deployment each fire: the repository is
-    public, so none of these may be filed. Scans the raw body: a leak
-    inside fenced code is still a leak.
+    public, so none of these may be filed. Everything scans the raw
+    body except handles: a leak inside fenced code is still a leak,
+    but a decorator in pasted code (`@app.task`) is not a mention, so
+    handles read the text outside code spans, the way `bare_refs`
+    does, with true line numbers.
     """
     hits = []
     email_spans = []
@@ -245,12 +248,24 @@ def check_r1(body, *, owner="") -> Finding | None:
         if _inside_email(match.span()):
             continue
         hits.append(f"host name (line {_line_no(body, match.start())})")
-    for match in _HANDLE_RE.finditer(body):
-        if _inside_email(match.span()):
+    # Handles read outside fenced blocks and inline code spans (one
+    # line at a time, so the reported line numbers stay true): a
+    # decorator in pasted code is not a mention. `gh` owns the fence
+    # parsing (one fact, one place); each outside line rides through
+    # its public outside-code reader for the inline-span strip.
+    for lineno, (line, outside) in enumerate(gh._split_outside_fences(body), start=1):
+        if not outside:
             continue
-        if owner and match.group(1).lower() == owner.lower():
-            continue
-        hits.append(f"account handle (line {_line_no(body, match.start())})")
+        text = gh.body_text_outside_code(line)
+        email_spans = [
+            match.span() for match in _EMAIL_RE.finditer(text) if not _email_generic(match.group(0))
+        ]
+        for match in _HANDLE_RE.finditer(text):
+            if any(start <= match.start() and match.end() <= end for start, end in email_spans):
+                continue
+            if owner and match.group(1).lower() == owner.lower():
+                continue
+            hits.append(f"account handle (line {lineno})")
     for match in _QUOTA_RE.finditer(body):
         hits.append(f"quota percentage (line {_line_no(body, match.start())})")
     if not hits:

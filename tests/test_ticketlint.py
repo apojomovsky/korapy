@@ -199,6 +199,33 @@ class R1IPv6(unittest.TestCase):
         self.assertNotIn("R1", findings_for(body))
 
 
+class R1HandlesInCode(unittest.TestCase):
+    FENCED_DECORATORS = (
+        "The failing route:\n"
+        "```python\n"
+        '@app.route("/sync")\n'
+        "def sync():\n"
+        "    pass\n"
+        "```\n"
+        "Use `@pytest.mark.skip` to skip it.\n"
+        "\n"
+        "## Acceptance\n"
+        "\n"
+        "- [ ] the sync pass retries once\n"
+    )
+
+    def test_decorators_in_code_spans_pass_clean(self):
+        self.assertNotIn("R1", findings_for(self.FENCED_DECORATORS))
+
+    def test_a_handle_in_prose_still_fires_with_its_true_line(self):
+        # Concatenated so the tree carries no email-looking literal
+        # (the pre-commit scan refuses those literals everywhere).
+        body = "Notes:\n```\n@" + "app.task\n```\nAsk @someone-else to review.\n"
+        found = findings_for(body)
+        self.assertIn("R1", found)
+        self.assertIn("account handle (line 5)", found["R1"].detail)
+
+
 class R2BareRefs(unittest.TestCase):
     def test_a_pr_number_must_be_rewritten_and_a_missing_number_flagged(self):
         found = findings_for("Fix the regression from #2, see also #1 and #3.\n")
@@ -215,6 +242,10 @@ class R2BareRefs(unittest.TestCase):
     def test_without_a_lookup_r2_is_skipped(self):
         found = findings_for("See #2 and #3.\n", tracker=None)
         self.assertNotIn("R2", found)
+
+    def test_refs_inside_code_spans_never_flag(self):
+        body = "Quoting the convention:\n```\nfix #2, see #3\n```\nand `#2` inline.\n"
+        self.assertNotIn("R2", findings_for(body))
 
 
 class R3DependencyWording(unittest.TestCase):

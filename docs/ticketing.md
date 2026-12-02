@@ -25,7 +25,12 @@ Incident: a ticket body carrying real quota percentages was refused,
 because the repository is public and forbids deployment-tied numbers.
 Rule: no email addresses, home paths, IP addresses, host names,
 account handles naming anyone but the repository owner, or quota or
-usage percentages tied to a deployment. Check: the R1 lint finding;
+usage percentages tied to a deployment. Host names count only under
+private suffixes (`local`, `lan`, `home`, `internal`, `intranet`,
+`corp`, tailnet `ts.net` names); any other hostname reads as prose
+the check cannot tell from a word, so keep those out by hand.
+Handles inside fenced code or inline code never count (a decorator in
+pasted code is not a mention). Check: the R1 lint finding;
 never file while it fires.
 
 ## R2 refs
@@ -50,7 +55,8 @@ finding, read through the same `depends_on` resolver the gate uses.
 
 Incident: a ticket with no acceptance criteria and open TODOs started
 work nobody could verify as done. Rule: the body carries acceptance
-criteria and no unfinished-work markers. Check: the R4 lint finding.
+criteria and no unfinished-work markers (`TODO`, `FIXME`, `XXX`,
+`HACK`, `TBD`, `WIP`, any case). Check: the R4 lint finding.
 
 ## R5 pickup
 
