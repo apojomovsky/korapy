@@ -239,6 +239,20 @@ class ExitCodeAuditTest(unittest.TestCase):
         self.assertIn("verbs", self.manifest)
         self.assertEqual(sorted(self.manifest["verbs"]["exit_codes"]), [0, 4])
 
+    def test_replays_inner_marks_the_open_code_sets(self):
+        """Only `heavy run` returns a code outside its listed ones.
+
+        The row replays the queued command's mapped exit code, so its
+        code set is open: a generated adapter must not treat the
+        listed codes as exhaustive there. Every other row is a closed
+        set, checked by the module scan below.
+        """
+        for name, entry in self.manifest.items():
+            with self.subTest(verb=name):
+                self.assertIsInstance(entry["replays_inner"], bool, name)
+        marked = sorted(name for name, entry in self.manifest.items() if entry["replays_inner"])
+        self.assertEqual(marked, ["heavy run"])
+
 
 class ModuleExitCodeScanTest(unittest.TestCase):
     """Every code an implementation returns is in its verbs' manifest rows.
@@ -252,7 +266,9 @@ class ModuleExitCodeScanTest(unittest.TestCase):
     Dynamic replays (`return code`, `return err.exit_code`,
     `return result.exit_code`) are invisible to this scan; the
     coord per-verb test and the runtime spot checks cover those
-    paths instead.
+    paths instead. A row with `replays_inner` (`heavy run`) declares
+    its code set open: the spot test pins that the replayed code can
+    sit outside the listed ones.
 
     Coverage is at group-union granularity: where one module serves
     several verbs with different contracts (quota, drive, hub), a verb
@@ -401,12 +417,18 @@ class JsonAuditTest(unittest.TestCase):
         for name, entry in self.manifest.items():
             with self.subTest(verb=name):
                 reason = entry["no_json_reason"]
-                if entry["access"] != "read" or entry["supports_json"]:
+                if entry["supports_json"]:
                     self.assertIsNone(reason, name)
-                else:
+                elif entry["access"] == "read":
                     self.assertIsInstance(reason, str, name)
                     if isinstance(reason, str):
                         self.assertTrue(reason.strip(), name)
+                elif reason is not None:
+                    # A write verb without `--json` (`board sweep`,
+                    # whose plan prints as text): the reason is
+                    # optional, but never blank.
+                    self.assertIsInstance(reason, str, name)
+                    self.assertTrue(reason.strip(), name)
 
     def test_stamped_shapes_match_their_code_version(self):
         """Where the document stamps `schema_version`, the manifest agrees."""

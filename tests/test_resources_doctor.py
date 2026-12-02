@@ -287,6 +287,8 @@ class UnpricedRoles(unittest.TestCase):
         self.assertIn("'bogus'", rows["resources"].detail)
         self.assertIn("no charge", rows["resources"].detail)
         self.assertIn("--role", rows["resources"].fix)
+        for role in ("worker", "reviewer", "research", "triage", "coordinator"):
+            self.assertIn(role, rows["resources"].fix)
 
 
 class LedgerHealth(unittest.TestCase):

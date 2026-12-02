@@ -2,13 +2,23 @@
 
 Each entry names one runnable verb path (``name``) with the summary
 its parser help prints, its positional ``args`` and option ``flags``,
-whether the default invocation only reads (``access`` ``read``) or
-may change something (``write``), whether it supports ``--json``,
-that JSON shape's ``json_schema`` version, why a read verb without
-``--json`` has none (``no_json_reason``, else None), and the
-``exit_codes`` it can return. Exit code meanings stay in one place, `AGENTS.md`
+whether every invocation only reads (``access`` ``read``) or some
+invocation may change something (``write``), whether it supports
+``--json``, that JSON shape's ``json_schema`` version, why a read
+verb without ``--json`` has none (``no_json_reason``, else None),
+whether the verb replays an inner command's exit code on top of the
+listed ones (``replays_inner``, else False), and the ``exit_codes``
+it can return. Exit code meanings stay in one place, `AGENTS.md`
 (0 success, 1 nothing to do or a gate said no, 2 race lost, 3
 unreachable, 4 usage, 75 no free slot).
+
+``access`` is labeled by the writing invocation, not the default
+one: ``projects share`` only reads bare but sets weights with
+assignments, and ``disk``, ``gc`` and ``board sweep`` only read by
+default but change things under ``--apply``, so all four are
+``write``, matching the ``drive``/``takeoff``/``merge`` precedent
+where the plan-capable verb is still labeled by its writing
+invocation. A generated adapter may auto-run ``read`` verbs only.
 
 ``json_schema`` is the version stamped in the document where the
 verb stamps one (snapshot 9, the rest 1); everywhere else it is 1,
@@ -17,9 +27,11 @@ entry's version in the same PR.
 
 The parser, `docs/commands.md`, the help text and `korapy verbs
 --json` are checked against this table (see `tests/test_verbs.py`),
-so a verb added to one and not the other fails. `heavy run`
-replays the queued command's own exit code on top of the listed
-ones.
+so a verb added to one and not the other fails. `heavy run` is the
+one row with ``replays_inner``: it returns the queued command's
+mapped exit code (a public code passes through, anything else is 1),
+so it can exit with a code outside its listed ones, and a replayed
+75 is indistinguishable from a lane-wait 75.
 """
 
 import argparse
@@ -28,8 +40,8 @@ import sys
 from typing import TypedDict
 
 #: The version of the `verbs --json` document itself. Bumped to 2 when
-#: each verb row gained `no_json_reason`.
-SCHEMA_VERSION = 2
+#: each verb row gained `no_json_reason`, to 3 for `replays_inner`.
+SCHEMA_VERSION = 3
 
 
 class Verb(TypedDict):
@@ -43,6 +55,7 @@ class Verb(TypedDict):
     supports_json: bool
     json_schema: int | None
     no_json_reason: str | None
+    replays_inner: bool
     exit_codes: list[int]
 
 
@@ -59,6 +72,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": False,
         "json_schema": None,
         "no_json_reason": "install instructions are human prose; readiness is the exit code",
+        "replays_inner": False,
         "exit_codes": [0, 1, 4],
     },
     {
@@ -70,6 +84,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": False,
         "json_schema": None,
         "no_json_reason": "renders the resolved settings as a text table",
+        "replays_inner": False,
         "exit_codes": [0, 4],
     },
     {
@@ -81,6 +96,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": False,
         "json_schema": None,
         "no_json_reason": "plain path lines for shell capture",
+        "replays_inner": False,
         "exit_codes": [0, 4],
     },
     {
@@ -95,6 +111,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": True,
         "json_schema": 1,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 4],
     },
     {
@@ -102,10 +119,11 @@ VERBS: tuple[Verb, ...] = (
         "summary": ("show or set the fleet shares between projects (weight percentages)"),
         "args": ["assignments"],
         "flags": ["--json"],
-        "access": "read",
+        "access": "write",
         "supports_json": True,
         "json_schema": 1,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 4],
     },
     {
@@ -117,6 +135,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": False,
         "json_schema": None,
         "no_json_reason": "renders the added comment blocks as text",
+        "replays_inner": False,
         "exit_codes": [0, 1, 4],
     },
     {
@@ -128,6 +147,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": False,
         "json_schema": None,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 1, 3, 4],
     },
     {
@@ -139,6 +159,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": False,
         "json_schema": None,
         "no_json_reason": "renders the dispatch budget block as text",
+        "replays_inner": False,
         "exit_codes": [0, 4],
     },
     {
@@ -161,6 +182,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": False,
         "json_schema": None,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 1, 4],
     },
     {
@@ -172,6 +194,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": False,
         "json_schema": None,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 1, 4],
     },
     {
@@ -183,6 +206,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": False,
         "json_schema": None,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 2, 4],
     },
     {
@@ -194,6 +218,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": True,
         "json_schema": 1,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 4],
     },
     {
@@ -205,6 +230,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": False,
         "json_schema": None,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 2, 4],
     },
     {
@@ -216,6 +242,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": False,
         "json_schema": None,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 2, 4],
     },
     {
@@ -227,6 +254,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": False,
         "json_schema": None,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 4],
     },
     {
@@ -238,6 +266,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": False,
         "json_schema": None,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 2, 4],
     },
     {
@@ -249,6 +278,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": False,
         "json_schema": None,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 2, 4],
     },
     {
@@ -260,6 +290,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": False,
         "json_schema": None,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 2, 4],
     },
     {
@@ -271,6 +302,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": False,
         "json_schema": None,
         "no_json_reason": "short lines for the operator; coord brief carries the machine copy",
+        "replays_inner": False,
         "exit_codes": [0, 4],
     },
     {
@@ -282,6 +314,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": False,
         "json_schema": None,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 2, 4],
     },
     {
@@ -293,6 +326,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": True,
         "json_schema": 1,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 4],
     },
     {
@@ -304,6 +338,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": True,
         "json_schema": 1,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 1, 4],
     },
     {
@@ -315,6 +350,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": True,
         "json_schema": 1,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 4],
     },
     {
@@ -326,6 +362,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": False,
         "json_schema": None,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 1, 4],
     },
     {
@@ -347,6 +384,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": False,
         "json_schema": None,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 3, 4],
     },
     {
@@ -356,10 +394,11 @@ VERBS: tuple[Verb, ...] = (
         ),
         "args": [],
         "flags": ["--apply", "--json"],
-        "access": "read",
+        "access": "write",
         "supports_json": True,
         "json_schema": 1,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 1, 3, 4],
     },
     {
@@ -371,6 +410,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": True,
         "json_schema": 1,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 1, 2, 3, 4],
     },
     {
@@ -382,6 +422,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": False,
         "json_schema": None,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 3, 4],
     },
     {
@@ -393,6 +434,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": False,
         "json_schema": None,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 1, 4],
     },
     {
@@ -404,6 +446,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": False,
         "json_schema": None,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 1, 2, 3, 4],
     },
     {
@@ -415,6 +458,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": False,
         "json_schema": None,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 1, 2, 3, 4],
     },
     {
@@ -426,6 +470,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": False,
         "json_schema": None,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 2, 3, 4],
     },
     {
@@ -437,6 +482,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": False,
         "json_schema": None,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 2, 3, 4],
     },
     {
@@ -448,6 +494,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": False,
         "json_schema": None,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 2, 3, 4],
     },
     {
@@ -459,6 +506,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": False,
         "json_schema": None,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 2, 3, 4],
     },
     {
@@ -472,6 +520,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": False,
         "json_schema": None,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 2, 3, 4],
     },
     {
@@ -485,6 +534,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": False,
         "json_schema": None,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 2, 3, 4],
     },
     {
@@ -496,6 +546,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": False,
         "json_schema": None,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 2, 3, 4],
     },
     {
@@ -509,6 +560,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": False,
         "json_schema": None,
         "no_json_reason": "already prints the JSON document; --file writes it to a file instead",
+        "replays_inner": False,
         "exit_codes": [0, 2, 3, 4],
     },
     {
@@ -520,6 +572,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": False,
         "json_schema": None,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 2, 3, 4],
     },
     {
@@ -531,6 +584,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": False,
         "json_schema": None,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 2, 3, 4],
     },
     {
@@ -540,10 +594,11 @@ VERBS: tuple[Verb, ...] = (
         ),
         "args": [],
         "flags": ["--apply", "--json", "--repo"],
-        "access": "read",
+        "access": "write",
         "supports_json": True,
         "json_schema": 1,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 1, 3, 4],
     },
     {
@@ -563,6 +618,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": False,
         "json_schema": None,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 1, 3, 4],
     },
     {
@@ -574,6 +630,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": True,
         "json_schema": 1,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 1, 3, 4],
     },
     {
@@ -595,6 +652,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": True,
         "json_schema": 1,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 1, 2, 3, 4],
     },
     {
@@ -616,6 +674,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": False,
         "json_schema": None,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 4],
     },
     {
@@ -627,6 +686,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": False,
         "json_schema": None,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 4],
     },
     {
@@ -638,6 +698,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": False,
         "json_schema": None,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 4],
     },
     {
@@ -649,6 +710,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": True,
         "json_schema": 1,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 4],
     },
     {
@@ -656,10 +718,11 @@ VERBS: tuple[Verb, ...] = (
         "summary": "bring every card back in step with its issue, to completion",
         "args": ["repo"],
         "flags": ["--apply", "--plan"],
-        "access": "read",
+        "access": "write",
         "supports_json": False,
         "json_schema": None,
         "no_json_reason": "renders the card-by-card plan as text",
+        "replays_inner": False,
         "exit_codes": [0, 1, 2, 3, 4],
     },
     {
@@ -673,6 +736,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": True,
         "json_schema": 1,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 4],
     },
     {
@@ -695,6 +759,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": False,
         "json_schema": None,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 1, 2, 3, 4],
     },
     {
@@ -706,6 +771,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": True,
         "json_schema": 1,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 1, 2, 3, 4],
     },
     {
@@ -717,6 +783,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": False,
         "json_schema": None,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 1, 2, 3, 4],
     },
     {
@@ -728,6 +795,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": False,
         "json_schema": None,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 1, 2, 3, 4],
     },
     {
@@ -739,6 +807,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": False,
         "json_schema": None,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 1, 2, 3, 4],
     },
     {
@@ -750,6 +819,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": True,
         "json_schema": 1,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 1, 2, 3, 4],
     },
     {
@@ -761,6 +831,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": True,
         "json_schema": 1,
         "no_json_reason": None,
+        "replays_inner": True,
         "exit_codes": [0, 1, 3, 4, 75],
     },
     {
@@ -772,6 +843,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": True,
         "json_schema": 1,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 1, 3, 4],
     },
     {
@@ -783,6 +855,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": False,
         "json_schema": None,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 1, 3, 4],
     },
     {
@@ -794,6 +867,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": True,
         "json_schema": 1,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 1, 3, 4],
     },
     {
@@ -805,6 +879,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": True,
         "json_schema": 1,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 1, 3, 4],
     },
     {
@@ -816,6 +891,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": False,
         "json_schema": None,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 1, 4],
     },
     {
@@ -827,6 +903,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": False,
         "json_schema": None,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 1, 4],
     },
     {
@@ -838,6 +915,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": False,
         "json_schema": None,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 1, 2, 3, 4],
     },
     {
@@ -859,6 +937,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": False,
         "json_schema": None,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 2, 3, 4],
     },
     {
@@ -874,6 +953,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": True,
         "json_schema": 9,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 3, 4],
     },
     {
@@ -885,6 +965,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": True,
         "json_schema": 1,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 1, 2, 3, 4],
     },
     {
@@ -896,6 +977,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": True,
         "json_schema": 1,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 1, 4],
     },
     {
@@ -909,6 +991,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": True,
         "json_schema": 1,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 1, 3, 4],
     },
     {
@@ -920,6 +1003,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": True,
         "json_schema": 1,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 1, 2, 3, 4],
     },
     {
@@ -931,6 +1015,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": True,
         "json_schema": 1,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 1, 4],
     },
     {
@@ -959,6 +1044,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": False,
         "json_schema": None,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 1, 2, 3, 4],
     },
     {
@@ -970,6 +1056,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": True,
         "json_schema": 1,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 1, 3, 4],
     },
     {
@@ -981,6 +1068,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": True,
         "json_schema": 1,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 1, 3, 4],
     },
     {
@@ -1000,6 +1088,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": False,
         "json_schema": None,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 1, 3, 4],
     },
     {
@@ -1011,6 +1100,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": False,
         "json_schema": None,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 1, 3, 4],
     },
     {
@@ -1022,6 +1112,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": False,
         "json_schema": None,
         "no_json_reason": "the payload is the template text itself",
+        "replays_inner": False,
         "exit_codes": [0, 4],
     },
     {
@@ -1033,6 +1124,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": False,
         "json_schema": None,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 4],
     },
     {
@@ -1044,6 +1136,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": False,
         "json_schema": None,
         "no_json_reason": "short status lines; staleness is the exit code",
+        "replays_inner": False,
         "exit_codes": [0, 1, 4],
     },
     {
@@ -1064,6 +1157,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": False,
         "json_schema": None,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 1, 2, 4, 75],
     },
     {
@@ -1082,6 +1176,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": False,
         "json_schema": None,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 1, 2, 4, 75],
     },
     {
@@ -1093,6 +1188,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": False,
         "json_schema": None,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 1, 2, 4],
     },
     {
@@ -1104,6 +1200,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": False,
         "json_schema": None,
         "no_json_reason": "replays the session transcript as text",
+        "replays_inner": False,
         "exit_codes": [0, 4],
     },
     {
@@ -1117,6 +1214,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": True,
         "json_schema": 1,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 1, 3, 4],
     },
     {
@@ -1128,6 +1226,7 @@ VERBS: tuple[Verb, ...] = (
         "supports_json": True,
         "json_schema": 1,
         "no_json_reason": None,
+        "replays_inner": False,
         "exit_codes": [0, 4],
     },
 )
