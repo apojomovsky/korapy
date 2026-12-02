@@ -36,7 +36,7 @@ def production_repo_maps(registered, *, git=None, resolved=None):
     origin-lookup seam; None is the real runner. A builder given no
     map builds its own, which is the seam tests fake.
     """
-    git = syncli._git if git is None else git
+    git = syncli.git if git is None else git
     maps = {}
     for project in registered:
         if resolved is None:
