@@ -263,6 +263,73 @@ class HoldGateTest(unittest.TestCase):
         self.assertEqual(len(problems), 1)
         self.assertIn("korapy.toml", problems[0])
 
+    def test_broken_settings_with_preseeded_quota_selects_nothing(self):
+        # The main loop mirrors the pre-pass skip: a project absent
+        # from the ready map (its settings fail to load) is skipped
+        # fail-closed instead of reading as opted out, even when its
+        # quota was pre-seeded and the quota read is skipped. The
+        # failure is reported once, naming the file.
+        tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="korapy-ready-broken-"))
+        root = os.path.join(tmp, "ops", "blue")
+        os.makedirs(root)
+        with open(os.path.join(root, "korapy.toml"), "w", encoding="utf-8") as handle:
+            handle.write("not = [valid toml\n")
+        project = projects_mod.Project(
+            name="blue",
+            unit_prefix="blue-agent-",
+            root=root,
+            eligibility="korapy.policies:basic",
+        )
+        out = io.StringIO()
+        gated, problems, requested, _, _, _, _ = drive._gate_all(
+            [board_item("app", 7, labels=[])],
+            [project],
+            out,
+            now=2000.0,
+            live_set=frozenset(),
+            limits=admission.Limits(total=4),
+            quota_for={"blue": drive.QuotaSource(chains={}, stale_after=10**12)},
+            pool=None,
+            ledger_data={},
+            read_labels=lambda kind, repo, number: [],
+            hold_label="hold",
+            driven={"blue": frozenset({"app"})},
+        )
+        self.assertEqual(gated, [])
+        self.assertEqual(requested, set())
+        self.assertEqual(len(problems), 1)
+        self.assertIn("korapy.toml", problems[0])
+
+    def test_healthy_project_missing_from_injected_map_skips_loudly(self):
+        # A project absent from a hand-threaded ready map is still
+        # skipped fail-closed when its own settings load fine: the
+        # skip reports the project by name instead of running it as
+        # opted out. Unreachable in production (the pass builds the
+        # map from the same project list), so the map is injected.
+        tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="korapy-ready-partial-"))
+        project = plain_project(tmp)
+        out = io.StringIO()
+        gated, problems, requested, _, _, _, _ = drive._gate_all(
+            [board_item("app", 7, labels=[])],
+            [project],
+            out,
+            now=2000.0,
+            live_set=frozenset(),
+            limits=admission.Limits(total=4),
+            quota_for={"blue": drive.QuotaSource(chains={}, stale_after=10**12)},
+            pool=None,
+            ledger_data={},
+            read_labels=lambda kind, repo, number: [],
+            hold_label="hold",
+            ready_labels={},
+            driven={"blue": frozenset({"app"})},
+        )
+        self.assertEqual(gated, [])
+        self.assertEqual(requested, set())
+        self.assertEqual(len(problems), 1)
+        self.assertIn("blue", problems[0])
+        self.assertIn("ready labels", problems[0])
+
 
 class HoldLabelsForTest(unittest.TestCase):
     """`hold_labels_for` resolves each project's entry label.
