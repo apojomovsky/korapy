@@ -986,6 +986,23 @@ class HeartbeatCommandTest(unittest.TestCase):
                 code, _ = self.run_verb(self.parse(), fake_hub, store)
             self.assertEqual(code, 0)
 
+    def test_once_keyboard_interrupt_during_the_beat_exits_zero(self):
+        import os
+        import tempfile
+        from unittest import mock
+
+        from korapy import hubcli
+        from tests.test_drive import stored
+        from tests.test_drive_hub import FakeHub
+
+        with tempfile.TemporaryDirectory(prefix="korapy-hub-beat-") as tmp:
+            store = stored(os.path.join(tmp, "board.sqlite"), [("app", 7, "open")])
+            self.addCleanup(store.close)
+            fake_hub = FakeHub()
+            with mock.patch.object(hubcli, "_beat_once", side_effect=KeyboardInterrupt):
+                code, _ = self.run_verb(self.parse("--once"), fake_hub, store)
+            self.assertEqual(code, 0)
+
     def test_loop_sleeps_every_heartbeat_s(self):
         import os
         import tempfile
@@ -1473,6 +1490,52 @@ class HubClientTest(ServerCase):
         self.assertEqual(reply["renewals"][0]["ok"], True)
         self.assertIsInstance(reply["now"], (int, float))
 
+    def test_heartbeat_carries_a_snapshot_and_host_fields(self):
+        client = self.make_client()
+        doc = {"schema_version": 1, "fleet_header": {"host": "host-1", "now": 1000.0}}
+        reply = client.heartbeat(
+            [],
+            snapshot=doc,
+            address="192.0.2.9:8000",
+            capacity={"cpus": 2},
+            constraints={"docker": False},
+        )
+        self.assertEqual(reply["renewals"], [])
+        store = hub.open_db(self.db)
+        try:
+            row = store.execute(
+                "SELECT address, capacity, constraints FROM hosts WHERE host_id=?",
+                ("host-1",),
+            ).fetchone()
+            saved = store.execute(
+                "SELECT document FROM snapshots WHERE host_id=?", ("host-1",)
+            ).fetchone()
+        finally:
+            store.close()
+        self.assertEqual(row[0], "192.0.2.9:8000")
+        self.assertEqual(json.loads(row[1]), {"cpus": 2})
+        self.assertEqual(json.loads(row[2]), {"docker": False})
+        self.assertEqual(json.loads(saved[0]), doc)
+
+    def test_heartbeat_omits_absent_host_fields(self):
+        client = self.make_client()
+        client.heartbeat(
+            [], address="192.0.2.5:8000", capacity={"cpus": 8}, constraints={"docker": True}
+        )
+        reply = client.heartbeat([])
+        self.assertEqual(reply["renewals"], [])
+        store = hub.open_db(self.db)
+        try:
+            row = store.execute(
+                "SELECT address, capacity, constraints FROM hosts WHERE host_id=?",
+                ("host-1",),
+            ).fetchone()
+        finally:
+            store.close()
+        self.assertEqual(row[0], "192.0.2.5:8000")
+        self.assertEqual(json.loads(row[1]), {"cpus": 8})
+        self.assertEqual(json.loads(row[2]), {"docker": True})
+
     def test_as_hub_now_reads_numbers_and_absent_clocks(self):
         self.assertEqual(hub.as_hub_now(2000.0), 2000.0)
         self.assertEqual(hub.as_hub_now(2000), 2000.0)
@@ -1507,6 +1570,7 @@ class HubClientTest(ServerCase):
             lambda: client.renew("app", 7, "drive-aaa", 1),
             lambda: client.release("app", 7, "drive-aaa", 1),
             lambda: client.claims(),
+            lambda: client.heartbeat([]),
         ):
             with self.assertRaises(hub.HubUnreachable):
                 call()
@@ -1515,6 +1579,8 @@ class HubClientTest(ServerCase):
         client = self.make_client(token="wrong-token")
         with self.assertRaises(hub.HubError):
             client.propose("app", 7, "drive-aaa")
+        with self.assertRaises(hub.HubError):
+            client.heartbeat([])
 
     def test_a_missing_token_file_is_a_hub_error(self):
         client = hub.HubClient(
