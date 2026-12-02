@@ -20,7 +20,9 @@ from typing import cast
 #: charges the shared bucket (and sets the shared cooldown on errors)
 #: through `graphql`/`paced_run`, so a `gh` it spawns inside an agent
 #: unit must not be charged or cooled down a second time by the shim.
-#: The shim still logs the call.
+#: An accounting hint only: the shim's role allow list ignores it and
+#: exempts korapy's own verbs by parentage instead. The shim still logs
+#: the call.
 PACED_MARKER = "KORAPY_GH_PACED"
 
 _active_lock = threading.Lock()
@@ -190,7 +192,9 @@ def run(args: list[str], timeout: float | None = GH_TIMEOUT_S, paced: bool = Fal
     `paced` marks the child for the agent-unit shim (the `gh` on agents' PATH):
     only `graphql` and `paced_run` set it, since they already charged the
     shared bucket (and cool down on errors) upstream. Every other caller
-    leaves it unset so the shim paces the call as usual.
+    leaves it unset so the shim paces the call as usual. The mark skips
+    pacing only; the shim's role allow list exempts korapy's own verbs by
+    parentage, never by this mark.
     """
     # Session leader: stop signals reach the whole group, and an
     # interactive Ctrl-C no longer lands on `gh` directly (it exits on
