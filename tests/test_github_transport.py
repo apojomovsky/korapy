@@ -355,6 +355,174 @@ class RateLimitNotingTest(unittest.TestCase):
         self.assertEqual(note.call_args[0][1], "core")
 
 
+class ThreadedPacerTest(unittest.TestCase):
+    """A threaded pacer learns from paced answers; the shared bucket rests.
+
+    The transport returns bare bodies, so `paced_run`/`graphql` cannot
+    parse headers out of them the way they do for the `gh` subprocess
+    (`-i` text). The transport therefore notes the response headers on
+    the pacer it was built with; None keeps the shared bucket.
+    """
+
+    HEADERS = {
+        "ETag": '"a"',
+        "X-RateLimit-Remaining": "4999",
+        "X-RateLimit-Reset": "1700",
+        "X-RateLimit-Resource": "core",
+    }
+
+    class FakePacer:
+        """The bucket the test threads in: records reports, never waits."""
+
+        def __init__(self):
+            self.notes = []
+
+        def acquire(self, *args, **kwargs):
+            return None
+
+        def charge(self, *args, **kwargs):
+            return None
+
+        def cooldown(self, *args, **kwargs):
+            return None
+
+        def note_reported(self, resource, remaining, reset_epoch):
+            self.notes.append((resource, remaining, reset_epoch))
+
+    def test_paced_success_notes_on_the_threaded_pacer(self):
+        conn = FakeConnection()
+        conn.queue("GET", "/repos/o/r/issues/7", FakeResponse(200, "[]", self.HEADERS))
+        pacer = self.FakePacer()
+        shared = self.FakePacer()
+        runner = make_transport(conn, pacer=pacer)
+        with mock.patch.object(gh, "_pacer", return_value=shared):
+            self.assertEqual(runner(["api", "repos/o/r/issues/7"], paced=True), "[]")
+        self.assertEqual(pacer.notes, [("core", 4999.0, 1700.0)])
+        self.assertEqual(shared.notes, [])
+
+    def test_paced_graphql_notes_the_graphql_resource(self):
+        conn = FakeConnection()
+        headers = dict(self.HEADERS, **{"X-RateLimit-Resource": "graphql"})
+        conn.queue("POST", "/graphql", FakeResponse(200, '{"data": {}}', headers))
+        pacer = self.FakePacer()
+        shared = self.FakePacer()
+        runner = make_transport(conn, pacer=pacer)
+        with mock.patch.object(gh, "_pacer", return_value=shared):
+            runner(["api", "graphql", "-f", "query={ a }"], paced=True)
+        self.assertEqual(pacer.notes, [("graphql", 4999.0, 1700.0)])
+        self.assertEqual(shared.notes, [])
+
+    def test_paced_failure_notes_on_the_threaded_pacer(self):
+        conn = FakeConnection()
+        conn.queue(
+            "GET",
+            "/repos/o/r/issues",
+            FakeResponse(
+                403,
+                '{"message": "You have exceeded a secondary rate limit"}',
+                {**self.HEADERS, "Retry-After": "62"},
+            ),
+        )
+        pacer = self.FakePacer()
+        shared = self.FakePacer()
+        runner = make_transport(conn, pacer=pacer)
+        with mock.patch.object(gh, "_pacer", return_value=shared):
+            with self.assertRaises(gh.GhError):
+                runner(["api", "repos/o/r/issues"], paced=True)
+        self.assertEqual(pacer.notes, [("core", 4999.0, 1700.0)])
+        self.assertEqual(shared.notes, [])
+
+    def test_paced_resync_notes_both_answers_on_the_threaded_pacer(self):
+        since_url = (
+            "repos/o/r/issues?state=all&sort=updated&direction=asc"
+            "&per_page=100&since=2024-01-01T00:00:00Z"
+        )
+        full_url = "repos/o/r/issues?state=all&sort=updated&direction=asc&per_page=100"
+        first_headers = dict(self.HEADERS, **{"ETag": '"e"'})
+        stale_headers = dict(self.HEADERS, **{"X-RateLimit-Remaining": "4995"})
+        fresh_headers = dict(
+            self.HEADERS,
+            **{"ETag": '"e2"', "X-RateLimit-Remaining": "4990", "X-RateLimit-Reset": "1800"},
+        )
+        conn = FakeConnection()
+        conn.queue("GET", "/" + since_url, FakeResponse(200, '["a"]', first_headers))
+        conn.queue("GET", "/" + full_url, FakeResponse(304, "", stale_headers))
+        conn.queue("GET", "/" + full_url, FakeResponse(200, '["a","b"]', fresh_headers))
+        pacer = self.FakePacer()
+        shared = self.FakePacer()
+        runner = make_transport(conn, pacer=pacer)
+        with mock.patch.object(gh, "_pacer", return_value=shared):
+            self.assertEqual(runner(["api", since_url], paced=True), '["a"]')
+            # Same normalized key, different exact URL: the 304 refetches,
+            # and both the stale answer and the fresh one note the pacer.
+            self.assertEqual(runner(["api", full_url], paced=True), '["a","b"]')
+        self.assertEqual(
+            pacer.notes,
+            [
+                ("core", 4999.0, 1700.0),
+                ("core", 4995.0, 1700.0),
+                ("core", 4990.0, 1800.0),
+            ],
+        )
+        self.assertEqual(shared.notes, [])
+
+    def test_unpaced_read_notes_nothing_anywhere(self):
+        conn = FakeConnection()
+        conn.queue("GET", "/repos/o/r/issues/7", FakeResponse(200, "[]", self.HEADERS))
+        pacer = self.FakePacer()
+        shared = self.FakePacer()
+        runner = make_transport(conn, pacer=pacer)
+        with mock.patch.object(gh, "_pacer", return_value=shared):
+            runner(["api", "repos/o/r/issues/7"])
+        self.assertEqual(pacer.notes, [])
+        self.assertEqual(shared.notes, [])
+
+    def test_pacer_without_a_note_method_is_tolerated(self):
+        conn = FakeConnection()
+        conn.queue("GET", "/repos/o/r/issues/7", FakeResponse(200, "[]", self.HEADERS))
+        runner = make_transport(conn, pacer=object())
+        self.assertEqual(runner(["api", "repos/o/r/issues/7"], paced=True), "[]")
+
+    def test_exploding_pacer_never_breaks_a_call(self):
+        class Exploding:
+            def note_reported(self, resource, remaining, reset_epoch):
+                raise RuntimeError("no bucket")
+
+        conn = FakeConnection()
+        conn.queue("GET", "/repos/o/r/issues/7", FakeResponse(200, "[]", self.HEADERS))
+        runner = make_transport(conn, pacer=Exploding())
+        self.assertEqual(runner(["api", "repos/o/r/issues/7"], paced=True), "[]")
+
+    def test_unknown_resource_falls_back_to_the_default(self):
+        class StrictPacer:
+            """A fake with the real pacer's unknown-resource refusal."""
+
+            def __init__(self):
+                self.notes = []
+
+            def note_reported(self, resource, remaining, reset_epoch):
+                if resource not in ("core", "rest", "graphql"):
+                    raise ValueError(f"unknown rate limit resource {resource!r}")
+                self.notes.append((resource, remaining, reset_epoch))
+
+        conn = FakeConnection()
+        headers = dict(self.HEADERS, **{"X-RateLimit-Resource": "search"})
+        conn.queue("GET", "/repos/o/r/issues/7", FakeResponse(200, "[]", headers))
+        pacer = StrictPacer()
+        runner = make_transport(conn, pacer=pacer)
+        runner(["api", "repos/o/r/issues/7"], paced=True)
+        self.assertEqual(pacer.notes, [("core", 4999.0, 1700.0)])
+
+    def test_paced_run_feeds_the_threaded_pacer_end_to_end(self):
+        conn = FakeConnection()
+        conn.queue("GET", "/repos/o/r/issues/7", FakeResponse(200, "[]", self.HEADERS))
+        pacer = self.FakePacer()
+        runner = make_transport(conn, pacer=pacer)
+        out = gh.paced_run(["api", "repos/o/r/issues/7"], run=runner, pacer=pacer)
+        self.assertEqual(out, "[]")
+        self.assertEqual(pacer.notes, [("core", 4999.0, 1700.0)])
+
+
 class ErrorTest(unittest.TestCase):
     def test_expired_token_is_unavailable_with_a_clear_message(self):
         conn = FakeConnection()
