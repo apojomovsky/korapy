@@ -1664,7 +1664,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
         finally:
             conn.close()
 
-    def do_PUT(self) -> None:
+    def _method_not_allowed(self) -> None:
         if self._denied_host():
             return
         if self._refuse_old_major():
@@ -1672,37 +1672,18 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
         self._close_on_unread_body()
         self._send(405, {"error": "hub v1 takes GET and POST only"})
 
-    def do_DELETE(self) -> None:
-        if self._denied_host():
-            return
-        if self._refuse_old_major():
-            return
-        self._close_on_unread_body()
-        self._send(405, {"error": "hub v1 takes GET and POST only"})
+    do_PUT = _method_not_allowed
+    do_DELETE = _method_not_allowed
+    do_PATCH = _method_not_allowed
+    do_HEAD = _method_not_allowed
+    do_OPTIONS = _method_not_allowed
 
-    def do_PATCH(self) -> None:
-        if self._denied_host():
-            return
-        if self._refuse_old_major():
-            return
-        self._close_on_unread_body()
-        self._send(405, {"error": "hub v1 takes GET and POST only"})
-
-    def do_HEAD(self) -> None:
-        if self._denied_host():
-            return
-        if self._refuse_old_major():
-            return
-        self._close_on_unread_body()
-        self._send(405, {"error": "hub v1 takes GET and POST only"})
-
-    def do_OPTIONS(self) -> None:
-        if self._denied_host():
-            return
-        if self._refuse_old_major():
-            return
-        self._close_on_unread_body()
-        self._send(405, {"error": "hub v1 takes GET and POST only"})
+    def __getattr__(self, name: str):
+        # Any other `do_*` method answers 405: v1 registers GET and POST only.
+        # Scoped to `do_` so only method handlers resolve this way.
+        if name.startswith("do_"):
+            return self._method_not_allowed
+        raise AttributeError(name)
 
 
 class HubClient:

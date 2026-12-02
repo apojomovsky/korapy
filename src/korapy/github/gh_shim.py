@@ -1,15 +1,18 @@
-"""The `gh` shim: pace every agent `gh` call through the shared bucket.
+"""The `gh` shim: refuse or pace every agent `gh` call through the shared bucket.
 
 Run as `python -m korapy.github.gh_shim` by the wrapper that
 `korapy.github.ghshim.install_shim` writes. The wrapper names its own
 directory in `KORAPY_GH_SHIM_DIR` and exports the install-time state dir as
 `KORAPY_STATE`. The shim finds the real `gh` on PATH by skipping its own
 directory and every other korapy wrapper, so it never runs itself. For each
-call it takes points from the shared bucket (waiting, with a cap, then
+call it first enforces the per-role allow list (`ghshim.refusal_for`): a
+refused call exits 4 and never reaches the real `gh`. Otherwise it takes
+points from the shared bucket (waiting, with a cap, then
 letting the call through, charged), runs the real `gh` with the same
 arguments, passes stdout and stderr through as they arrive, starts the shared
 cooldown on a rate-limit answer, and appends one redacted line to the call
-log.
+log. Korapy's own paced runner never enters the shim: it resolves the
+real `gh` past every wrapper itself and execs it directly.
 
 Output streams: reader threads copy the child's stdout and stderr chunk by
 chunk. Only the last `ghshim.TAIL_BYTES` of each stream are kept, for the
@@ -32,45 +35,10 @@ from korapy.github import gh, ghshim
 
 USAGE = 4
 NOT_FOUND = 127
-#: Bytes read from a candidate to check for the wrapper marker.
-_MARKER_PROBE = 512
 #: Largest single read from a child's pipe.
 _CHUNK = 64 * 1024
 #: Seconds a reader may keep running after the child exits before the group is killed.
 _READER_JOIN_S = 5.0
-
-
-def _is_wrapper(path):
-    """Whether `path` is a korapy gh wrapper (it carries the marker line)."""
-    try:
-        with open(path, "rb") as handle:
-            head = handle.read(_MARKER_PROBE)
-    except OSError:
-        return False
-    return ghshim.WRAPPER_MARKER.encode() in head
-
-
-def find_on_path(name, skip_dir, path=None):
-    """First executable `name` on PATH that is neither in `skip_dir` nor a korapy wrapper.
-
-    Directories compare by realpath, so a symlink to the shim directory on
-    PATH is skipped too. Any korapy wrapper is skipped, whichever directory
-    it sits in, so a second shim directory cannot loop with this one.
-    """
-    skip = os.path.realpath(skip_dir)
-    search = os.environ.get("PATH", "") if path is None else path
-    for entry in search.split(os.pathsep):
-        if not entry:
-            continue
-        if os.path.realpath(entry) == skip:
-            continue
-        candidate = os.path.join(entry, name)
-        if not (os.path.isfile(candidate) and os.access(candidate, os.X_OK)):
-            continue
-        if _is_wrapper(candidate):
-            continue
-        return candidate
-    return None
 
 
 def _exit_with(returncode):
@@ -181,16 +149,12 @@ def main(argv=None):
         # Without the directory the shim cannot tell itself from the real gh.
         sys.stderr.write(f"gh shim: {ghshim.SHIM_DIR_ENV} is not set\n")
         return USAGE
-    # Library-paced callers (`gh.run(paced=True)`) already charged the bucket
-    # and cooled it down on errors; the marker is an accounting hint only.
-    # Korapy's own verbs are exempt from the role allow list below by
-    # parentage instead (see `ghshim.korapy_parent`): a marker the caller
-    # exports can never prove who spawned the shim.
-    library_paced = ghshim.paced_marker_set()
+    # No exemption: korapy's own paced runner never enters the shim (it
+    # execs the real gh directly), so every call here is refused or
+    # paced under the role list; a missing session reads as the worker
+    # role, so unsetting variables never escapes it. (872)
     refusal = ghshim.refusal_for(args, ghshim.role_of())
-    # Only korapy's own runner is exempt, by parentage it cannot forge;
-    # the marker only skips the already-paid pacing below, never this.
-    if refusal is not None and not ghshim.korapy_parent():
+    if refusal is not None:
         sys.stderr.write(refusal + "\n")
         try:
             ghshim.append_call(
@@ -208,11 +172,11 @@ def main(argv=None):
             except OSError:
                 pass
         return ghshim.REFUSED_EXIT
-    real_gh = find_on_path("gh", shim_dir)
+    real_gh = ghshim.find_on_path("gh", shim_dir)
     if real_gh is None:
         sys.stderr.write("gh shim: no real gh on PATH\n")
         return NOT_FOUND
-    cost = None if library_paced else ghshim.cost_for(args)
+    cost = ghshim.cost_for(args)
     capped = False
     if cost is not None:
         try:
@@ -249,16 +213,13 @@ def main(argv=None):
             f"gh shim: gh timed out after {ghshim.TIMEOUT_S:g}s and was stopped\n".encode()
         )
         sys.stderr.buffer.flush()
-    # A library-paced call already cooled down upstream; setting it here
-    # would double the backoff for the same event.
     hit = False
-    if not library_paced:
-        try:
-            hit = ghshim.pace_after(bytes(err_tail).decode("utf-8", "replace"))
-            if not hit:
-                hit = ghshim.pace_after_payload(bytes(out_tail).decode("utf-8", "replace"), code)
-        except Exception:
-            hit = False
+    try:
+        hit = ghshim.pace_after(bytes(err_tail).decode("utf-8", "replace"))
+        if not hit:
+            hit = ghshim.pace_after_payload(bytes(out_tail).decode("utf-8", "replace"), code)
+    except Exception:
+        hit = False
     try:
         ghshim.append_call(
             caller=ghshim.caller_name(),
@@ -266,7 +227,7 @@ def main(argv=None):
             exit_code=code,
             duration_s=duration,
             throttled=capped or hit,
-            paced=library_paced,
+            paced=False,
         )
     except Exception:
         pass
