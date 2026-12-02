@@ -43,7 +43,7 @@ Two cheap wins also stand out: moving the suite's temp root to tmpfs (AR-14, a m
 
 ## 2. All findings
 
-Bands: **NOW** before more projects or hosts are added; **SOON** within the next few weeks; **LATER** when convenient or when its trigger arrives. Effort: h (hours), d (days). Overlap names an open ticket that touches the same ground; "covered" means that ticket owns the fix.
+Bands: **NOW** before more projects or hosts are added; **SOON** within the next few weeks; **LATER** when convenient or when its trigger arrives. Effort: h (hours), d (days). Overlap names an open ticket that touches the same ground; "covered" means that ticket owns the fix, "joint" means one ticket owns the fix for two findings.
 
 | ID | Source | Dimension | Severity | Effort | Band | Depends on | Overlap |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -53,7 +53,7 @@ Bands: **NOW** before more projects or hosts are added; **SOON** within the next
 | AR-4 | A2 | performance, operability | high | h | NOW | none | #796, docs/19 |
 | AR-5 | A4 | performance, scalability | high | 1-2 d | NOW | AR-4 (to prove) | #796, #738 |
 | AR-6 | A3 | performance, cost | high | d | NOW | AR-4, AR-5 | docs/19, #796 |
-| AR-7 | A1 | performance, scalability | high | h | NOW | AR-4, AR-5 | none |
+| AR-7 | A1 | performance, scalability | high | h | NOW | AR-4, AR-5 | #807 (joint) |
 | AR-8 | A6, C4 (`hub.heartbeat_s`) | reliability, multi-host | high | h-1 d | NOW | AR-7 (pass length) | none |
 | AR-9 | A8 | reliability | normal | h | NOW | AR-6 (audit budget) | #796 |
 | AR-10 | C1, A14, C6 | maintainability | high | 3-5 d staged | NOW (stages 1-2) | none | #790, #795 |
@@ -63,7 +63,7 @@ Bands: **NOW** before more projects or hosts are added; **SOON** within the next
 | AR-14 | C8 | tests, workflow | high | h | NOW | none | docs/21 |
 | AR-15 | C11 | tests | normal | h | NOW | none | none |
 | AR-16 | C19 | product, correctness | normal | h | NOW | none | none |
-| AR-17 | A5 | performance, reliability | normal | h | SOON | none | #739 |
+| AR-17 | A5 | performance, reliability | normal | h | SOON | none | #807 (joint) |
 | AR-18 | A7 | reliability | normal | h | SOON | none | none |
 | AR-19 | A9 | reliability | normal | h | SOON | AR-5 (removes most lookups) | #796 |
 | AR-20 | A10 | reliability, cost | normal | 1-2 d | SOON | none | #791 (covered) |
