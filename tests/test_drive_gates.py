@@ -1201,7 +1201,9 @@ class PullsIndexMapTest(unittest.TestCase):
         fake.index["app"] = {7: [reading("app", 9, kind="pr", state="open")]}
         index_for = drive.pulls_index_for(lambda repo: fake)
         keys = [("app", 7), ("app", 8), ("app", 9)]
-        found, calls, limited = drive.linked_pulls_map(keys, index_for, max_calls=20)
+        found, calls, limited = drive.linked_pulls_map(
+            keys, index_for, max_calls=20, now=9_000_000.0
+        )
         self.assertEqual([pull.number for pull in found[("app", 7)]], [9])
         self.assertEqual([pull.state for pull in found[("app", 7)]], ["open"])
         self.assertEqual(found[("app", 8)], ())
@@ -1214,7 +1216,7 @@ class PullsIndexMapTest(unittest.TestCase):
         fake = FakeTracker()
         index_for = drive.pulls_index_for(lambda repo: fake)
         found, calls, limited = drive.linked_pulls_map(
-            [("app", 7), ("api", 2)], index_for, max_calls=20
+            [("app", 7), ("api", 2)], index_for, max_calls=20, now=9_000_000.0
         )
         self.assertEqual(found[("app", 7)], ())
         self.assertEqual(found[("api", 2)], ())
@@ -1231,7 +1233,7 @@ class PullsIndexMapTest(unittest.TestCase):
         index_for = drive.pulls_index_for(lambda repo: fake)
         errors: dict = {}
         found, calls, limited = drive.linked_pulls_map(
-            [("app", 7)], index_for, max_calls=20, errors=errors
+            [("app", 7)], index_for, max_calls=20, errors=errors, now=9_000_000.0
         )
         self.assertIsNone(found[("app", 7)])
         self.assertEqual(errors[("app", 7)], "tracker down")
@@ -1242,7 +1244,7 @@ class PullsIndexMapTest(unittest.TestCase):
         index_for = drive.pulls_index_for(lambda repo: fake)
         errors: dict = {}
         found, calls, limited = drive.linked_pulls_map(
-            [("app", 7)], index_for, max_calls=20, errors=errors
+            [("app", 7)], index_for, max_calls=20, errors=errors, now=9_000_000.0
         )
         self.assertEqual(found[("app", 7)], ())
         self.assertEqual(errors, {})
@@ -1252,7 +1254,7 @@ class PullsIndexMapTest(unittest.TestCase):
         fake = FakeTracker()
         fake.index["app"] = {7: [reading("app", 9, kind="issue", state="open")]}
         index_for = drive.pulls_index_for(lambda repo: fake)
-        found, _, _ = drive.linked_pulls_map([("app", 7)], index_for, max_calls=20)
+        found, _, _ = drive.linked_pulls_map([("app", 7)], index_for, max_calls=20, now=9_000_000.0)
         self.assertEqual(found[("app", 7)], ())
 
     def test_a_repo_without_a_tracker_reads_as_no_pulls(self):
@@ -1260,7 +1262,9 @@ class PullsIndexMapTest(unittest.TestCase):
             raise KeyError(repo)
 
         index_for = drive.pulls_index_for(missing)
-        found, calls, limited = drive.linked_pulls_map([("app", 7)], index_for, max_calls=20)
+        found, calls, limited = drive.linked_pulls_map(
+            [("app", 7)], index_for, max_calls=20, now=9_000_000.0
+        )
         self.assertEqual(found[("app", 7)], ())
         self.assertEqual(calls, 0)
         self.assertFalse(limited)
@@ -1270,7 +1274,11 @@ class PullsIndexMapTest(unittest.TestCase):
         index_for = drive.pulls_index_for(lambda repo: fake)
         errors: dict = {}
         found, calls, limited = drive.linked_pulls_map(
-            [("app", 7), ("api", 2)], index_for, max_calls=1, errors=errors
+            [("app", 7), ("api", 2)],
+            index_for,
+            max_calls=1,
+            errors=errors,
+            now=9_000_000.0,
         )
         self.assertEqual(calls, 1)
         self.assertTrue(limited)
@@ -1286,7 +1294,7 @@ class PullsIndexMapTest(unittest.TestCase):
         index_for = drive.pulls_index_for(lambda repo: fake)
         errors: dict = {}
         found, calls, limited = drive.linked_pulls_map(
-            [("app", 7)], index_for, max_calls=20, errors=errors
+            [("app", 7)], index_for, max_calls=20, errors=errors, now=9_000_000.0
         )
         self.assertIsNone(found[("app", 7)])
         self.assertIn("pulls lookup limited", errors[("app", 7)])
@@ -1298,7 +1306,9 @@ class MergedSinceTest(unittest.TestCase):
 
     The map builder derives the cutoff from the claim starts, per
     repo: the oldest claim start bounds the listing, and a repo with
-    no live claim lists no closed pull requests at all.
+    no live claim falls back to the horizon behind the pass, so a
+    recently merged pull still lists instead of starting a fresh
+    round on landed work.
     """
 
     def listing(self, seen):
@@ -1333,20 +1343,23 @@ class MergedSinceTest(unittest.TestCase):
         )
         self.assertEqual(seen, {"app": 3000.0, "api": 1000.0})
 
-    def test_a_repo_with_no_live_claim_lists_no_closed_pull(self):
+    def test_a_repo_with_no_live_claim_falls_back_to_the_horizon(self):
         seen: dict = {}
+        now = 9_000_000.0
         drive.linked_pulls_map(
             [("app", 7), ("app", 8)],
             self.listing(seen),
             max_calls=20,
             claims_by_key={("app", 7): None, ("app", 8): None},
+            now=now,
         )
-        self.assertEqual(seen, {"app": None})
+        self.assertEqual(seen, {"app": now - drive.MERGED_SINCE_HORIZON_DAYS * 86400})
 
-    def test_no_claims_map_lists_no_closed_pull(self):
+    def test_no_claims_map_falls_back_to_the_horizon(self):
         seen: dict = {}
-        drive.linked_pulls_map([("app", 7)], self.listing(seen), max_calls=20)
-        self.assertEqual(seen, {"app": None})
+        now = 9_000_000.0
+        drive.linked_pulls_map([("app", 7)], self.listing(seen), max_calls=20, now=now)
+        self.assertEqual(seen, {"app": now - drive.MERGED_SINCE_HORIZON_DAYS * 86400})
 
     def test_a_claim_older_than_the_horizon_is_capped(self):
         seen: dict = {}
@@ -1382,6 +1395,14 @@ class MergedSinceTest(unittest.TestCase):
                 claims_by_key={("app", 7): 2000.0},
             )
         # The cutoff never computed, so the listing never ran.
+        self.assertEqual(seen, {})
+        with self.assertRaises(TypeError):
+            drive.linked_pulls_map(
+                [("app", 7)],
+                self.listing(seen),
+                max_calls=20,
+                claims_by_key={("app", 7): None},
+            )
         self.assertEqual(seen, {})
 
 
@@ -1434,7 +1455,7 @@ class LinkedPullAgreementTest(unittest.TestCase):
         fake.index["app"] = {7: [reading("app", 9, kind="pr", state=state)]}
         index_for = drive.pulls_index_for(lambda repo: fake)
         items = [board_item()]
-        found, _, _ = drive.linked_pulls_map([("app", 7)], index_for, max_calls=20)
+        found, _, _ = drive.linked_pulls_map([("app", 7)], index_for, max_calls=20, now=9_000_000.0)
         rows = eligibility.rows_from_items(items, pulls_by_key=found)
         return fake, rows
 
@@ -1470,7 +1491,7 @@ class LinkedPullAgreementTest(unittest.TestCase):
         fake.index["app"] = {7: [reading("app", 12, kind="pr", state="closed")]}
         index_for = drive.pulls_index_for(lambda repo: fake)
         items = [board_item()]
-        found, _, _ = drive.linked_pulls_map([("app", 7)], index_for, max_calls=20)
+        found, _, _ = drive.linked_pulls_map([("app", 7)], index_for, max_calls=20, now=9_000_000.0)
         (built,) = eligibility.rows_from_items(items, pulls_by_key=found)
         gated = gate(
             entry(row_=built),
@@ -1528,12 +1549,34 @@ class RealPullsChainTest(unittest.TestCase):
         self.assertFalse(limited)
         self.assertEqual(gh.paths(), [self.OPEN, self.CLOSED])
 
-    def test_no_live_claim_lists_no_closed_pull(self):
+    def test_no_live_claim_still_lists_a_recently_merged_pull(self):
         gh, calls, limited, rows = self.tracked_rows(claims={})
-        self.assertEqual(calls, 1)
+        self.assertEqual(calls, 2)
         self.assertFalse(limited)
-        self.assertEqual(gh.paths(), [self.OPEN])
-        self.assertEqual(rows["seven"].pulls, ())
+        self.assertEqual(gh.paths(), [self.OPEN, self.CLOSED])
+        self.assertEqual(
+            rows["seven"].pulls,
+            (
+                LinkedPull(
+                    number=9,
+                    state="merged",
+                    updated_at=self.MERGE_AT,
+                    merged_at=self.MERGE_AT,
+                ),
+            ),
+        )
+
+    def test_an_unclaimed_merged_ticket_withdraws_instead_of_restarting(self):
+        _, _, _, rows = self.tracked_rows(claims={})
+        ordered = [rows["six"], rows["seven"], rows["eight"]]
+        self.assertEqual(
+            [(request.repo, request.number) for request in policies.basic(ordered, now=1000.0)],
+            [("app", 6), ("app", 8)],
+        )
+        gated = gate(entry(number=7, row_=rows["seven"]))
+        self.assertEqual((gated.verdict, gated.code), ("skip", "row"))
+        self.assertIn("merged", gated.reason)
+        self.assertIn("pull #9", gated.reason)
 
     def test_a_merged_pull_reaches_the_row_as_merged(self):
         _, _, _, rows = self.tracked_rows()
