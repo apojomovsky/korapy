@@ -60,6 +60,7 @@ from korapy import (
     settings,
     starve,
     syncli,
+    ticketlint,
     units,
 )
 from korapy import board as store
@@ -1313,6 +1314,95 @@ def check_held_tickets(label, *, max_age_s, open_store, now) -> list[Check]:
     ]
 
 
+#: How many flagged tickets one `ticket-lint` row names before counting the rest.
+_SHOWN_TICKET_LINT = 5
+
+#: The lint rules the doctor row runs: bare refs, dependency wording
+#: and loop pickup. R1 stays out (its findings would print private
+#: data into a health report) and R4 stays out (it is for drafts).
+_TICKET_LINT_RULES = ("R2", "R3", "R5")
+
+
+def check_ticket_lint(open_store) -> list[Check]:
+    """The `ticket-lint` attention row from the store's open tickets.
+
+    No row without a store seam. Otherwise one warn row names the open
+    tickets failing the R2/R3/R5 ticket checks (count and the first few
+    numbers, with the exact fix line), or one ok row when nothing
+    qualifies. Kinds resolve from the store's own issue and pull rows,
+    so the row costs no GitHub calls. Advisory, never an error: even an
+    unreadable store only warns, so the row never flips the exit code.
+    """
+    if open_store is None:
+        return []
+    try:
+        with open_store() as handle:
+            kinds = {}
+            for row in handle.items():
+                kinds.setdefault((row.repo, row.number), getattr(row, "kind", "issue") or "issue")
+            try:
+                pulls = handle.poll_snapshot()
+            except Exception:  # noqa: BLE001 - without pulls every ref reads as missing
+                pulls = ()
+            for pull in pulls or ():
+                if getattr(pull, "kind", "") == "pr":
+                    kinds.setdefault((pull.repo, pull.number), "pr")
+            lookup = ticketlint.kinds_tracker(kinds)
+            flagged = []
+            for row in handle.items(state="open"):
+                if getattr(row, "kind", "issue") != "issue":
+                    continue
+                extra = row.extra if isinstance(row.extra, dict) else {}
+                found = ticketlint.lint(
+                    row.body or "",
+                    repo=row.repo,
+                    labels=tuple(row.labels or ()),
+                    priority=row.priority if isinstance(row.priority, str) else "",
+                    milestone=extra.get("milestone"),
+                    tracker=lookup,
+                    rules=_TICKET_LINT_RULES,
+                )
+                # R3 lists every wording so the author confirms it: a proper
+                # `Depends on:` line always reports "declares a dependency".
+                # That confirmation is not a failure the row should chase,
+                # so a pure-confirmation R3 never flags the ticket. The
+                # question goes to the structured check, never the
+                # finding's English detail, so a rewording cannot re-flag
+                # every properly-declared ticket.
+                body = row.body or ""
+                found = [
+                    item
+                    for item in found
+                    if not (item.rule == "R3" and not ticketlint.r3_has_undeclared(body))
+                ]
+                if found:
+                    flagged.append((row.repo, row.number))
+    except Exception as err:
+        return [
+            Check(
+                "ticket-lint",
+                "warn",
+                f"cannot assess the open tickets: {err}",
+                "make the state dir usable, then run `korapy doctor` again",
+            )
+        ]
+    flagged.sort()
+    if not flagged:
+        return [Check("ticket-lint", "ok", "no open tickets fail the ticket lint (R2/R3/R5)", "")]
+    shown = "; ".join(f"{repo}#{number}" for repo, number in flagged[:_SHOWN_TICKET_LINT])
+    rest = len(flagged) - _SHOWN_TICKET_LINT
+    tail = f" and {rest} more" if rest > 0 else ""
+    tickets = "ticket" if len(flagged) == 1 else "tickets"
+    return [
+        Check(
+            "ticket-lint",
+            "warn",
+            f"{len(flagged)} open {tickets} fail the ticket lint (R2/R3/R5): {shown}{tail}",
+            "run `korapy ticket lint --repo REPO N` for each listed ticket",
+        )
+    ]
+
+
 #: The `outbox` row warns when the queued writes reach this count: a
 #: burst that large never drains in one mirror pass, so the mirror is
 #: stalled or the tracker is refusing writes.
@@ -1821,6 +1911,7 @@ def run_checks(env: Env, *, now: float | None = None) -> list[Check]:
             open_store=env.board_open_store,
             now=moment,
         ),
+        *check_ticket_lint(env.board_open_store),
         *_check_readers(env.reader_errors),
         *check_quota(env.quota_view),
         _check_registry(env.registry_rows, env.registry_error),
