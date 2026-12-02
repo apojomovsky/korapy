@@ -12,9 +12,11 @@ import argparse
 import io
 import json
 import os
+import shutil
 import sqlite3
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
 from korapy import board, drive, drivehub, hub, paths, pressure, registry, settings, trackers, units
@@ -1744,6 +1746,213 @@ class InPassForgePriorityTest(unittest.TestCase):
             )
         self.assertEqual(out, "{}")
         self.assertEqual(seen.get("caller"), "drive")
+
+
+class DriveReclaimVerbTest(unittest.TestCase):
+    """`korapy drive reclaim`: the loop's bounded sweep on demand. Fakes only."""
+
+    IMAGE_ID = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+    OPS_TOML = (
+        "[hygiene.acme-builds]\n"
+        'repo = "acme"\nkind = "dir"\nbase = "cache"\n'
+        'path = "builds"\nselector = "worktree"\n'
+        'owner = "worktree"\ntemplate = "build-{worktree}"\n'
+        "[hygiene.acme-dev]\n"
+        'repo = "acme"\nkind = "image"\n'
+        'prefix = "acme-dev"\nselector = "unreferenced"\nolder_than_days = 3\n'
+        'tag_script = "bin/acme-tags"\n'
+    )
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-drive-reclaim-")
+        self.addCleanup(self.tmp.cleanup)
+        self.cache = os.path.join(self.tmp.name, "cache")
+        self.state = os.path.join(self.tmp.name, "state")
+        os.makedirs(self.cache)
+        os.makedirs(self.state)
+
+    def write_ops(self):
+        ops = os.path.join(self.tmp.name, "ops")
+        os.makedirs(ops, exist_ok=True)
+        with open(os.path.join(ops, "korapy.toml"), "w", encoding="utf-8") as handle:
+            handle.write(self.OPS_TOML)
+        return ops
+
+    def old_build_dir(self):
+        import time
+
+        target = os.path.join(self.cache, "builds", "build-1102-slug")
+        os.makedirs(target)
+        with open(os.path.join(target, "out.bin"), "wb") as handle:
+            handle.write(b"z" * 128)
+        old = time.time() - 9 * 3600
+        for root, _dirs, files in os.walk(target):
+            for name in files:
+                os.utime(os.path.join(root, name), (old, old))
+            os.utime(root, (old, old))
+        return target
+
+    def run_reclaim(self, ops, entries, images, args):
+        # `tests.test_disk` poisons `diskcli.production_remove` at import
+        # for the whole suite, so the verb test injects its own
+        # deleting remover over the temp dirs, the same way the
+        # `disk --apply` tests do.
+        def fake_make_remove(roots):
+            def remove(path):
+                if os.path.isdir(path) and not os.path.islink(path):
+                    shutil.rmtree(path)
+                else:
+                    os.remove(path)
+
+            return remove
+
+        rmi = []
+        with mock.patch.dict(os.environ, {"KORAPY_STATE": self.state, "KORAPY_CACHE": self.cache}):
+            with mock.patch.object(drivehub.diskcli, "production_remove", fake_make_remove):
+                with mock.patch.object(
+                    drivehub.settings,
+                    "load",
+                    return_value={
+                        "git.worktrees": ".worktrees/",
+                        "reclaim.max_paths": 25,
+                    },
+                ):
+                    with mock.patch.object(
+                        drivehub.projects,
+                        "load_all",
+                        return_value=[argparse.Namespace(name="acme", root=ops)],
+                    ):
+                        with mock.patch.object(
+                            drivehub.drive,
+                            "production_registry_entries",
+                            return_value=entries,
+                        ):
+                            with mock.patch.object(
+                                drivehub.diskcli, "production_live", return_value=set()
+                            ):
+                                with mock.patch.object(
+                                    drivehub.gc,
+                                    "git",
+                                    side_effect=AssertionError("no git spawn"),
+                                ):
+                                    with mock.patch.object(
+                                        drivehub.diskcli,
+                                        "production_list_images",
+                                        return_value=list(images),
+                                    ):
+                                        with mock.patch.object(
+                                            drivehub.diskcli,
+                                            "production_list_containers",
+                                            return_value=[],
+                                        ):
+                                            with mock.patch.object(
+                                                drivehub.diskcli,
+                                                "production_remove_image",
+                                                rmi.append,
+                                            ):
+                                                with mock.patch.object(
+                                                    drivehub.diskcli,
+                                                    "production_live_tags",
+                                                    return_value=set(),
+                                                ):
+                                                    out, err = io.StringIO(), io.StringIO()
+                                                    with redirect_stdout(out), redirect_stderr(err):
+                                                        code = drivehub.cmd_drive(args)
+        return code, out.getvalue(), err.getvalue(), rmi
+
+    def test_reclaim_sweeps_dirs_and_images_then_stamps(self):
+        import time
+
+        from korapy import hygiene
+        from tests.test_drive import finished_entry
+
+        target = self.old_build_dir()
+        images = [
+            hygiene.ImageEntry(
+                repository="acme-dev",
+                tag="aa00001",
+                id=self.IMAGE_ID,
+                created=time.time() - 8 * 24 * 3600,
+                size=2_000_000_000,
+            )
+        ]
+        code, out, err, rmi = self.run_reclaim(
+            self.write_ops(),
+            [finished_entry("acme", 1102)],
+            images,
+            argparse.Namespace(drive_verb="reclaim", plan=False, json=False, max_paths=None),
+        )
+        self.assertEqual(code, drive.OK)
+        self.assertFalse(os.path.exists(target))
+        self.assertEqual(rmi, [self.IMAGE_ID])
+        self.assertIn(target, out)
+        self.assertIn(self.IMAGE_ID, out)
+        self.assertEqual(err, "")
+        stamp = os.path.join(self.state, "drive-reclaim.json")
+        with open(stamp, encoding="utf-8") as handle:
+            doc = json.load(handle)
+        self.assertGreater(doc["last_sweep"], time.time() - 60)
+
+    def test_reclaim_max_paths_override_bounds_the_sweep(self):
+        import time
+
+        from korapy import hygiene
+        from tests.test_drive import finished_entry
+
+        target = self.old_build_dir()
+        images = [
+            hygiene.ImageEntry(
+                repository="acme-dev",
+                tag="aa00001",
+                id=self.IMAGE_ID,
+                created=time.time() - 8 * 24 * 3600,
+                size=2_000_000_000,
+            )
+        ]
+        code, _out, _err, rmi = self.run_reclaim(
+            self.write_ops(),
+            [finished_entry("acme", 1102)],
+            images,
+            argparse.Namespace(drive_verb="reclaim", plan=False, json=False, max_paths=1),
+        )
+        self.assertEqual(code, drive.OK)
+        self.assertEqual(rmi, [self.IMAGE_ID])
+        self.assertTrue(os.path.exists(target))
+
+    def test_reclaim_json_output_parses(self):
+        from tests.test_drive import finished_entry
+
+        code, out, _err, _rmi = self.run_reclaim(
+            self.write_ops(),
+            [finished_entry("acme", 1102)],
+            [],
+            argparse.Namespace(drive_verb="reclaim", plan=False, json=True, max_paths=None),
+        )
+        self.assertEqual(code, drive.OK)
+        doc = json.loads(out)
+        self.assertTrue(doc["swept"])
+        self.assertIsInstance(doc["removed"], list)
+        self.assertIsInstance(doc["notes"], list)
+
+    def test_reclaim_with_plan_is_refused(self):
+        code, _out, _err, _rmi = self.run_reclaim(
+            self.write_ops(),
+            [],
+            [],
+            argparse.Namespace(drive_verb="reclaim", plan=True, json=False, max_paths=None),
+        )
+        self.assertEqual(code, drive.USAGE)
+
+    def test_parser_wires_the_reclaim_verb(self):
+        from korapy import cli
+
+        args = cli.build_parser().parse_args(["drive", "reclaim", "--max-paths", "5"])
+        self.assertEqual(args.drive_verb, "reclaim")
+        self.assertEqual(args.max_paths, 5)
+        self.assertIs(args.func, drivehub.cmd_drive)
+        args = cli.build_parser().parse_args(["drive", "reclaim"])
+        self.assertIsNone(args.max_paths)
+        self.assertFalse(args.json)
 
 
 if __name__ == "__main__":
