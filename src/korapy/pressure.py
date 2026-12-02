@@ -89,6 +89,18 @@ def _meminfo_kb(text):
     return (total, available)
 
 
+def mem_total_mb(text):
+    """Host total memory in MB from meminfo text, or None when unknown.
+
+    The one resolver for this fact: the resources snapshot and the heavy
+    ledger host descriptor both divide from here, so one meminfo text
+    cannot give two totals. A non-positive or unparsable `MemTotal`
+    reads as unknown, never as a negative or zero total.
+    """
+    total = _mem_total_kb(_meminfo_fields(text))
+    return None if total is None else round(total / 1024, 1)
+
+
 def _parse_meminfo(text: str | None) -> float | None:
     """``MemAvailable`` as a percent of ``MemTotal``, None when unknown.
 

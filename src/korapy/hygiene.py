@@ -20,22 +20,26 @@ worktree-base root are not enumerated here (listing them needs the
 git seam); the worktree root itself is protected ground, and the
 per-ticket planning tickets exclude live leaves at plan time.
 
-Planning (`plan`) is pure over injected listings: `dir` rules plan
-age, count and size selectors, `session` rules plan the `disk.py`
-session proof unchanged (done registry entry, no live unit, older
-than `retention_days`), and `image` rules plan one row per image ID
-over the injected `images` and `containers` listings plus the
-injected `keep_tags` needs. An image is safe when no running
-container uses its ID, no live worktree or the default branch
-resolves to one of its tags through the rule's `tag_resolver`, and,
-when the rule sets `older_than_days`, its creation time is past the
-floor; the row lists every tag sharing the ID so multi-tag images
-never plan twice. `apply_images` re-lists both sides before
-each removal, and removes by ID through the required
-`remove_image` seam, never by tag.
+Planning (`plan`) is pure over injected scans: `dir` rules plan age,
+count, size and worktree selectors, `image` rules plan the
+unreferenced proof over injected image and container listings (one
+row per image ID, safe when no container uses it, no live tag names
+it and the creation floor passes), and `session` rules plan the
+`disk.py` session proof
+unchanged (done registry entry, no live unit, older than
+`retention_days`). The worktree selector keys per-ticket build
+directories off the live worktrees and the ticket proof: a matching
+entry is a candidate when its worktree is gone, or its ticket is
+done with no live unit, and nothing wrote to it within
+`grace_hours`. `apply` re-plans from a fresh scan and removes only
+rows safe in both runs, through its required `remove` and
+`remove_image` seams (no defaults). Image removal names the ID,
+never a tag, so a tag that moves between plan and apply is still
+removed.
 """
 
 import os
+import re
 from dataclasses import dataclass
 from typing import NamedTuple
 
@@ -45,27 +49,46 @@ from korapy import disk, heavy, paths, prompts, registry, settings, worktrees
 #: existing helper; anything else is exit 4, never a guessed dir.
 BASES = ("cache", "state", "sessions", "worktree")
 
-DIR_SELECTORS = ("age", "count", "size")
+DIR_SELECTORS = ("age", "count", "size", "worktree")
 
 #: The candidate kind directory rows join the `disk` plan as.
 HYGIENE_DIR = "hygiene-dir"
+
+#: The candidate kind unreferenced-image rows join the `disk` plan as.
+#: The row path carries the image ID, never a tag.
+HYGIENE_IMAGE = "hygiene-image"
 
 #: The candidate kind proven-shape session rows join the `disk` plan
 #: as. Leaves with no registry entry read as `disk.UNPROVEN` keep
 #: rows instead, the `disk.py` precedent.
 HYGIENE_SESSION = "hygiene-session"
 
-#: The candidate kind image rows join the `disk` plan as, one row per
-#: image ID listing every tag sharing it.
-HYGIENE_IMAGE = "hygiene-image"
-
 #: Seconds in a day, for the `age` cutoff.
 DAY_S = 24 * 60 * 60
+
+#: Seconds in an hour, for the `worktree` grace cutoff.
+HOUR_S = 60 * 60
 
 
 def _aged_days(now, mtime):
     """Whole days since `mtime`, never negative (a future mtime reads as 0)."""
     return max(0, int((now - mtime) // DAY_S))
+
+
+def _aged_hours(now, mtime):
+    """Whole hours since `mtime`, never negative (a future mtime reads as 0)."""
+    return max(0, int((now - mtime) // HOUR_S))
+
+
+def worktree_token(worktree_path):
+    """The dashed worktree basename a ticket template renders for one worktree.
+
+    The one resolver for it: every template match, every expected-name
+    rendering and every main-clone exclusion reads through here, never a
+    second basename copy. A `<n>-<slug>` worktree renders as its own
+    basename; the main clone renders as its directory name.
+    """
+    return os.path.basename(os.path.normpath(worktree_path))
 
 
 @dataclass(frozen=True)
@@ -86,73 +109,42 @@ class DirEntry:
 
 
 @dataclass(frozen=True)
-class ImageEntry:
-    """One image tag row, as the `list_images` seam reports it.
-
-    One row per `repository:tag`, so several rows can share one `id`.
-    `created` is the image creation time, None when unreadable;
-    `size` is the image bytes. The planner groups rows by `id` and
-    carries one candidate row per image.
-    """
-
-    repository: str
-    tag: str
-    id: str
-    created: float | None
-    size: int = 0
-
-
-@dataclass(frozen=True)
-class ContainerEntry:
-    """One running container, as the `list_containers` seam reports it.
-
-    `image_id` names the image the container runs from, in the same
-    ID form the image rows use (both sides strip a `sha256:` scheme
-    before comparing, so digests and short IDs meet).
-    """
-
-    name: str
-    image_id: str
-
-
-@dataclass(frozen=True)
-class KeepTag:
-    """One tag a live checkout needs, as the tag resolver reports it.
-
-    `tag` is the full `repository:tag` reference the rule's
-    `tag_resolver` command printed; `source` names the checkout that
-    needs it (`worktree <path>` or `default branch <name>`).
-    """
-
-    tag: str
-    source: str
-
-
-@dataclass(frozen=True)
-class KeepTags:
-    """What an image rule must keep for live checkouts.
-
-    `needs` is one entry per checkout whose tag the resolver
-    returned; `unresolved` names the checkouts whose tag the
-    resolver failed to return (a failed command, or output the
-    contract does not define). An unresolved checkout keeps every
-    image under the rule: its need is unknown, so no ID is proven
-    unneeded.
-    """
-
-    needs: tuple[KeepTag, ...] = ()
-    unresolved: tuple[str, ...] = ()
-
-
-@dataclass(frozen=True)
 class Candidate:
-    """One reclaim row: what, how big, why, and whether proven safe."""
+    """One directory row: what, how big, why, and whether proven safe."""
 
     kind: str
     path: str
     bytes: int
     proof: str
     safe: bool
+
+
+@dataclass(frozen=True)
+class ImageEntry:
+    """One image row, as the `list_images` seam reports it.
+
+    `id` is the full image digest in hex, without a scheme; `created`
+    is epoch seconds, None when the listing cannot parse it; `size`
+    is bytes.
+    """
+
+    repository: str
+    tag: str
+    id: str
+    created: float | None
+    size: int
+
+
+@dataclass(frozen=True)
+class ContainerEntry:
+    """One container row, as the `list_containers` seam reports it.
+
+    `image` is the digest (maybe `sha256:`-prefixed) or the
+    `repository:tag` the container runs; `name` names the container.
+    """
+
+    image: str
+    name: str
 
 
 class Rule(NamedTuple):
@@ -169,8 +161,11 @@ class Rule(NamedTuple):
     max_bytes: int | None = None
     prefix: str | None = None
     older_than_days: int | None = None
-    tag_resolver: str | None = None
+    tag_script: str | None = None
     retention_days: int | None = None
+    owner: str | None = None
+    template: str | None = None
+    grace_hours: int | None = None
 
 
 def _fail(where, name, text):
@@ -204,7 +199,53 @@ def _check_repo(raw, where, name):
 
 def _selector_key(selector):
     """The numeric key a directory `selector` takes."""
-    return {"age": "days", "count": "keep", "size": "max_bytes"}[selector]
+    return {"age": "days", "count": "keep", "size": "max_bytes", "worktree": "grace_hours"}[
+        selector
+    ]
+
+
+def _check_base_path(raw, where, name):
+    """`(base, path)` for a directory rule: a known base and a relative path."""
+    base = raw.get("base")
+    if base not in BASES:
+        raise _fail(where, name, f"base {base!r} must be one of {', '.join(BASES)}")
+    path = raw.get("path")
+    if not isinstance(path, str) or not path:
+        raise _fail(where, name, f"path {path!r} must be a non-empty string")
+    return base, path
+
+
+def _check_template(raw, where, name):
+    """The ticket template: exactly one `{worktree}`, naming one entry."""
+    template = raw.get("template")
+    if not isinstance(template, str) or not template:
+        raise _fail(where, name, f"worktree needs template, not {template!r}")
+    if template.count("{worktree}") != 1:
+        raise _fail(
+            where,
+            name,
+            f"template {template!r} must contain exactly one '{{worktree}}'",
+        )
+    if "/" in template or os.sep in template or template.startswith("~"):
+        raise _fail(where, name, f"template {template!r} must name one entry, never a path")
+    return template
+
+
+def _check_worktree_dir(raw, where, name):
+    """`(base, path, owner, template, grace_hours)` for a ticket-keyed rule."""
+    allowed = {"repo", "kind", "base", "path", "selector", "owner", "template", "grace_hours"}
+    for key in raw:
+        # None reads as absent (dict-built rules; TOML has no nulls).
+        if key not in allowed and raw[key] is not None:
+            raise _fail(where, name, f"has no key {key!r}")
+    base, path = _check_base_path(raw, where, name)
+    if raw.get("owner") != "worktree":
+        raise _fail(where, name, f"worktree needs owner 'worktree', not {raw.get('owner')!r}")
+    template = _check_template(raw, where, name)
+    grace = raw.get("grace_hours")
+    if grace is None:
+        return base, path, "worktree", template, 1
+    return base, path, "worktree", template, _whole(grace, where, name, "grace_hours", 0)
 
 
 def _check_dir(raw, where, name):
@@ -218,12 +259,7 @@ def _check_dir(raw, where, name):
         # so a count rule carrying `"days": None` is not an extra key.
         if key not in allowed and raw[key] is not None:
             raise _fail(where, name, f"has no key {key!r}")
-    base = raw.get("base")
-    if base not in BASES:
-        raise _fail(where, name, f"base {base!r} must be one of {', '.join(BASES)}")
-    path = raw.get("path")
-    if not isinstance(path, str) or not path:
-        raise _fail(where, name, f"path {path!r} must be a non-empty string")
+    base, path = _check_base_path(raw, where, name)
     want = _selector_key(selector)
     if raw.get(want) is None:
         raise _fail(where, name, f"{selector} needs {want}")
@@ -239,8 +275,14 @@ def _check_dir(raw, where, name):
 
 
 def _check_image(raw, where, name, repo):
-    """`(prefix, older_than_days, tag_resolver)` for an image rule, repo-scoped."""
-    allowed = {"repo", "kind", "prefix", "selector", "older_than_days", "tag_resolver"}
+    """`(prefix, older_than_days, tag_script)` for an image rule, repo-scoped.
+
+    `tag_script` is the project's tag script (the one resolver): the
+    rule declares it, and the caller runs it once per live checkout
+    to learn which tags are still live. A rule without it cannot prove
+    the current image is not live, so it is required, never defaulted.
+    """
+    allowed = {"repo", "kind", "prefix", "selector", "older_than_days", "tag_script"}
     for key in raw:
         if key not in allowed and raw[key] is not None:
             raise _fail(where, name, f"has no key {key!r}")
@@ -258,13 +300,13 @@ def _check_image(raw, where, name, repo):
             name,
             f"prefix {prefix!r} must start with the rule's repo {repo!r} plus '-' or '/'",
         )
-    resolver = raw.get("tag_resolver")
-    if not isinstance(resolver, str) or not resolver:
-        raise _fail(where, name, f"tag_resolver {resolver!r} must be a non-empty string")
+    script = raw.get("tag_script")
+    if not isinstance(script, str) or not script:
+        raise _fail(where, name, f"tag_script {script!r} must be the project's tag script path")
     floor = raw.get("older_than_days")
     if floor is None:
-        return prefix, None, resolver
-    return prefix, _whole(floor, where, name, "older_than_days", 0), resolver
+        return prefix, None, script
+    return prefix, _whole(floor, where, name, "older_than_days", 0), script
 
 
 def _check_session(raw, where, name):
@@ -295,6 +337,19 @@ def _rule(name, raw, where):
         raise _fail(where, name, f"kind {kind!r} must be one of dir, image, session")
     repo = _check_repo(raw, where, name)
     if kind == "dir":
+        if raw.get("selector") == "worktree":
+            base, path, owner, template, grace = _check_worktree_dir(raw, where, name)
+            return Rule(
+                name=name,
+                repo=repo,
+                kind=kind,
+                base=base,
+                path=path,
+                selector="worktree",
+                owner=owner,
+                template=template,
+                grace_hours=grace,
+            )
         base, path, selector, days, keep, max_bytes = _check_dir(raw, where, name)
         return Rule(
             name=name,
@@ -308,7 +363,7 @@ def _rule(name, raw, where):
             max_bytes=max_bytes,
         )
     if kind == "image":
-        prefix, floor, resolver = _check_image(raw, where, name, repo)
+        prefix, floor, script = _check_image(raw, where, name, repo)
         return Rule(
             name=name,
             repo=repo,
@@ -318,7 +373,7 @@ def _rule(name, raw, where):
             selector="unreferenced",
             prefix=prefix,
             older_than_days=floor,
-            tag_resolver=resolver,
+            tag_script=script,
         )
     base, path, retention = _check_session(raw, where, name)
     return Rule(
@@ -357,7 +412,8 @@ def check_table(raw, where):
 
     `raw` is the carried table (the `[heavy]` precedent): strict keys,
     one kind per rule with exactly its own keys, repo-scoped image
-    prefixes with no overlaps. Any bad rule refuses the whole load.
+    prefixes with no overlaps, every image rule declaring the
+    project's tag script. Any bad rule refuses the whole load.
     """
     if raw is None:
         return {}
@@ -472,8 +528,10 @@ def declared_roots(rules, *, root, env=None, worktrees_setting=None, home=None):
     equal to it, never escaping it, symlinks resolved), must not name
     a `reviews` record dir, and must neither be nor contain protected
     ground (home, clones, worktree roots, state, sessions, cache,
-    ledger). Any refusal is exit 4, naming the rule. Image rules
-    carry no directory root and are skipped.
+    ledger). Overlapping dir-rule roots are refused the same way, so
+    two rules never race `apply` over one tree. Any refusal is exit
+    4, naming the rule. Image rules carry no directory root and are
+    skipped.
     """
     if root is None:
         offenders = sorted(name for name, rule in rules.items() if rule.kind != "image")
@@ -507,7 +565,61 @@ def declared_roots(rules, *, root, env=None, worktrees_setting=None, home=None):
                     f"[hygiene.{name}] root {real} contains {label} {real_grounds}"
                 )
         found[name] = real
+    _check_root_overlap(found, rules)
     return found
+
+
+def _check_root_overlap(found, rules):
+    """Refuse dir rules whose roots overlap, naming both rules.
+
+    Two rules racing `apply` over the same tree must fail here,
+    never at apply time: ticket identity is only `(repo, number)`
+    parsed from the entry name, so overlapping roots across repos
+    could delete one repo's open ticket build dir as another
+    repo's done one. The `_check_prefix_overlap` precedent for
+    image prefixes.
+    """
+    names = sorted(name for name, rule in rules.items() if rule.kind == "dir" and name in found)
+    for pos, first in enumerate(names):
+        for second in names[pos + 1 :]:
+            one, other = found[first], found[second]
+            if one == other or _below_any(one, (other,)) or _below_any(other, (one,)):
+                raise settings.SettingsError(
+                    f"[hygiene.{first}] root {one} overlaps [hygiene.{second}] root {other}"
+                )
+
+
+def cross_root_overlaps(swept):
+    """`(skipped, notes)` for ops roots sharing ground across projects.
+
+    `swept` is `[(ops_root, {name: real})]` holding every swept
+    root's declared roots. `declared_roots` already refuses overlaps
+    inside one ops root, but two projects sharing one host cache dir
+    can still declare the same real root under different repos and
+    race `apply` over one tree, so an overlap across different ops
+    roots skips every ops root touching it here, naming both rule
+    names, instead of planning either. Pure: the sweep only reads
+    the verdict.
+    """
+    flat = [
+        (ops_root, name, real)
+        for ops_root, hroots in swept
+        for name, real in sorted(hroots.items())
+    ]
+    skipped: set = set()
+    notes: list[str] = []
+    for pos, (root, name, real) in enumerate(flat):
+        for other_root, other_name, other in flat[pos + 1 :]:
+            if root == other_root:
+                continue
+            if real == other or _below_any(real, (other,)) or _below_any(other, (real,)):
+                skipped.add(root)
+                skipped.add(other_root)
+                notes.append(
+                    f"reclaim skipped {root}: [{name}] root {real} overlaps "
+                    f"[{other_name}] root {other} of {other_root}"
+                )
+    return skipped, notes
 
 
 def _resolved(entry):
@@ -736,6 +848,253 @@ def _by_mtime_name(found):
     return (found.mtime, os.path.basename(found.path))
 
 
+#: A ticket number leading a worktree token: `<n>-<slug>` or a bare `<n>`.
+_TOKEN_TICKET_RE = re.compile(r"(\d+)(?:-|$)")
+
+
+def _token_ticket(token, repo):
+    """`(repo, number)` the template token names, else None.
+
+    Only a leading ticket number proves the ticket: a token with no
+    number cannot name the entry's owner, so it is never a candidate.
+    """
+    match = _TOKEN_TICKET_RE.match(token)
+    if match is None:
+        return None
+    return (repo, int(match.group(1)))
+
+
+def _template_pattern(template):
+    """The entry-name match for one ticket template (the one compilation)."""
+    head, _, tail = template.partition("{worktree}")
+    return re.compile(re.escape(head) + "(.+)" + re.escape(tail) + r"\Z")
+
+
+def matches_ticket_template(rules, name):
+    """Whether `name` has the entry shape of a ticket-keyed dir rule.
+
+    The one shape check for scans outside planning: `disk` planning
+    drops non-matching names with a note through `_template_pattern`
+    (the one compilation), so any other scan must read through here,
+    never a second pattern.
+    """
+    for rule in rules.values():
+        if rule.kind == "dir" and rule.selector == "worktree":
+            assert rule.template is not None
+            if _template_pattern(rule.template).match(name) is not None:
+                return True
+    return False
+
+
+def _render(rule, token):
+    """The entry name one worktree token renders to under `rule`'s template.
+
+    The one rendering: every expected-name lookup and every main-clone
+    exclusion reads through here, so the template maps exactly one way.
+    """
+    assert rule.template is not None
+    head, _, tail = rule.template.partition("{worktree}")
+    return head + token + tail
+
+
+def _expected_names(rule, ticket_worktrees):
+    """`{entry name: [(worktree path, repo)]}` the live worktrees render to."""
+    found: dict[str, list] = {}
+    for wt_path, repo in ticket_worktrees:
+        found.setdefault(_render(rule, worktree_token(wt_path)), []).append((wt_path, repo))
+    return found
+
+
+def _main_names(rule, mains):
+    """The entry names the main clones render to: never candidates."""
+    return {_render(rule, worktree_token(main)) for main in mains}
+
+
+def _plan_worktree(rule, idle, *, now, entries, live, ticket_worktrees, mains, notes):
+    """Safe rows for ticket-owned entries past `grace_hours`, keep rows else.
+
+    A matching entry is ticket-owned: a candidate when its worktree no
+    longer exists, or its ticket is done by the existing proof (done
+    registry entries, no live unit), and nothing wrote to it within
+    `grace_hours`. Open tickets and the main clone's entry are never
+    candidates; entries matching no template are dropped with a note
+    (shared caches stay out). A `None` live set or `None` worktree
+    listing (the listing itself failed) keeps every entry, once noted.
+    """
+    assert rule.template is not None and rule.grace_hours is not None
+    pattern = _template_pattern(rule.template)
+    cutoff = now - rule.grace_hours * HOUR_S
+    done = disk.done_tickets(entries, now)
+    holding = {ticket for record in entries if (ticket := registry.ticket_of(record)) is not None}
+    if ticket_worktrees is None:
+        rows = [
+            Candidate(
+                HYGIENE_DIR,
+                found.path,
+                found.size,
+                f"kept: the worktree listing failed (rule {rule.name})",
+                False,
+            )
+            for found in idle
+        ]
+        notes.append(f"rule {rule.name}: worktree listing unreadable: ticket candidates are kept")
+        return rows
+    expected = _expected_names(rule, ticket_worktrees)
+    main_rendered = _main_names(rule, mains)
+    rows = []
+    noted_live = False
+    for found in idle:
+        assert found.mtime is not None
+        name = os.path.basename(found.path)
+        match = pattern.match(name)
+        if match is None:
+            notes.append(f"dropped {found.path}: matches no ticket template (rule {rule.name})")
+            continue
+        if name in main_rendered:
+            rows.append(
+                Candidate(
+                    HYGIENE_DIR,
+                    found.path,
+                    found.size,
+                    f"kept: the main clone owns it (rule {rule.name})",
+                    False,
+                )
+            )
+            continue
+        if live is None:
+            rows.append(
+                Candidate(
+                    HYGIENE_DIR,
+                    found.path,
+                    found.size,
+                    f"kept: the live listing failed (rule {rule.name})",
+                    False,
+                )
+            )
+            if not noted_live:
+                notes.append(f"rule {rule.name}: live units unreadable: ticket candidates are kept")
+                noted_live = True
+            continue
+        owners = expected.get(name, [])
+        if owners and any(repo != rule.repo for _, repo in owners):
+            rows.append(
+                Candidate(
+                    HYGIENE_DIR,
+                    found.path,
+                    found.size,
+                    f"kept: a live worktree of another repo owns it (rule {rule.name})",
+                    False,
+                )
+            )
+            continue
+        ticket = _token_ticket(match.group(1), rule.repo)
+        aged = _aged_hours(now, found.mtime)
+        old = found.mtime < cutoff
+        if ticket is None:
+            rows.append(
+                Candidate(
+                    HYGIENE_DIR,
+                    found.path,
+                    found.size,
+                    f"kept: cannot prove the ticket it belongs to (rule {rule.name})",
+                    False,
+                )
+            )
+            continue
+        number = f"{ticket[0]}-{ticket[1]}"
+        if ticket in holding - done:
+            rows.append(
+                Candidate(
+                    HYGIENE_DIR,
+                    found.path,
+                    found.size,
+                    f"kept: ticket {number} is still open (rule {rule.name})",
+                    False,
+                )
+            )
+            continue
+        if ticket in live:
+            rows.append(
+                Candidate(
+                    HYGIENE_DIR,
+                    found.path,
+                    found.size,
+                    f"kept: a live unit holds ticket {number} (rule {rule.name})",
+                    False,
+                )
+            )
+            continue
+        if ticket not in done and not owners:
+            if old:
+                rows.append(
+                    Candidate(
+                        HYGIENE_DIR,
+                        found.path,
+                        found.size,
+                        f"rule {rule.name}; worktree gone; no registry entry; "
+                        f"untouched for {aged}h, grace {rule.grace_hours}h",
+                        True,
+                    )
+                )
+            else:
+                rows.append(
+                    Candidate(
+                        HYGIENE_DIR,
+                        found.path,
+                        found.size,
+                        f"kept: touched {aged}h ago, grace is {rule.grace_hours}h "
+                        f"(rule {rule.name})",
+                        False,
+                    )
+                )
+            continue
+        if ticket not in done:
+            rows.append(
+                Candidate(
+                    HYGIENE_DIR,
+                    found.path,
+                    found.size,
+                    f"kept: has no registry entry: cannot prove nothing is lost (rule {rule.name})",
+                    False,
+                )
+            )
+            continue
+        if not old:
+            rows.append(
+                Candidate(
+                    HYGIENE_DIR,
+                    found.path,
+                    found.size,
+                    f"kept: touched {aged}h ago, grace is {rule.grace_hours}h (rule {rule.name})",
+                    False,
+                )
+            )
+            continue
+        if owners:
+            rows.append(
+                Candidate(
+                    HYGIENE_DIR,
+                    found.path,
+                    found.size,
+                    f"rule {rule.name}; ticket {number} done; no live unit; "
+                    f"untouched for {aged}h, grace {rule.grace_hours}h",
+                    True,
+                )
+            )
+        else:
+            rows.append(
+                Candidate(
+                    HYGIENE_DIR,
+                    found.path,
+                    found.size,
+                    f"rule {rule.name}; ticket {number} done; worktree gone; "
+                    f"untouched for {aged}h, grace {rule.grace_hours}h",
+                    True,
+                )
+            )
+    return rows
+
+
 def _plan_count(rule, live, *, notes):
     """All but the newest `rule.keep` are safe; the survivors are named."""
     assert rule.keep is not None
@@ -800,218 +1159,191 @@ def _plan_size(rule, live, unreadable_bytes):
     return rows
 
 
-def _canon_image_id(value):
-    """The image ID past the `sha256:` scheme rendering.
+def _image_age(now, created):
+    """`created` as `8d` or `21h` ago, never negative."""
+    days = int((now - created) // DAY_S)
+    if days >= 1:
+        return f"{days}d"
+    return f"{max(0, int((now - created) // HOUR_S))}h"
 
-    The lister and the container side may render the same image
-    differently (a short ID beside a digest); both sides compare
-    through here so the renderings meet. Nothing here guesses across
-    distinct IDs: truncation is the seam's to normalize, never ours.
+
+def _normalize_digest(text):
+    """An image digest without its scheme, for the unreferenced match."""
+    digest = text.strip()
+    if digest.startswith("sha256:"):
+        digest = digest[len("sha256:") :]
+    return digest
+
+
+def _image_user(image_id, tags, containers):
+    """The container name running the image, by digest or tag, else None."""
+    names = {image_id} | set(tags)
+    for container in containers:
+        if _normalize_digest(container.image) in names:
+            return container.name
+    return None
+
+
+def _plan_image_id(rule, image_id, rows, *, now, containers, unreadable, live_tags):
+    """The one row for an image ID: safe when unused, untagged-live, past the floor.
+
+    An ID carrying a tag the project's tag script resolves for a live
+    checkout is always kept: the next start from that checkout would
+    rebuild or repull it. `live_tags=None` (the script was unreadable)
+    keeps everything: an unknown live set proves nothing.
     """
-    return value.removeprefix("sha256:")
-
-
-def _group_images(rows):
-    """`{id: [rows]}` with each group in `(repository, tag)` order.
-
-    Groups key on the canonical ID, so one image reported under two
-    renderings still plans as one row.
-    """
-    groups: dict[str, list[ImageEntry]] = {}
-    for row in rows:
-        groups.setdefault(_canon_image_id(row.id), []).append(row)
-    for group in groups.values():
-        group.sort(key=lambda row: (row.repository, row.tag))
-    return groups
-
-
-def resolve_keep_tags(rule, *, worktree_paths, default_branch, resolve_tag):
-    """The `KeepTags` one image rule must keep for live checkouts.
-
-    Calls `resolve_tag(rule.tag_resolver, subject)` for every live
-    worktree path plus the default branch name: the one injectable
-    seam, so tests inject a fake and production runs the rule's one
-    declared command. The command prints the full `repository:tag`
-    the checkout needs (surrounding whitespace is stripped; an empty
-    answer or None means the checkout needs no image). A checkout
-    whose tag the seam fails to return lands in `unresolved` instead
-    of `needs`: its need is unknown, so the planner keeps every
-    image under the rule rather than guessing.
-    """
-    assert rule.tag_resolver is not None
-    needs = []
-    unresolved = []
-    subjects = [(path, f"worktree {path}") for path in worktree_paths]
-    subjects.append((default_branch, f"default branch {default_branch}"))
-    for subject, source in subjects:
-        try:
-            tag = resolve_tag(rule.tag_resolver, subject)
-        except Exception:  # noqa: BLE001 - a failed resolution keeps everything
-            unresolved.append(source)
-            continue
-        if tag is None:
-            continue
-        if not isinstance(tag, str):
-            unresolved.append(source)
-            continue
-        cleaned = tag.strip()
-        if not cleaned:
-            continue
-        needs.append(KeepTag(tag=cleaned, source=source))
-    return KeepTags(needs=tuple(needs), unresolved=tuple(unresolved))
-
-
-def _check_keep_keys(rules, keep_tags):
-    """Refuse stale or missing keep-tags, naming the key (exit 4).
-
-    A stale entry (a renamed rule) would silently drop the needs the
-    resolver reported, and a missing entry (an image rule the
-    resolver never ran for) would silently read as no worktree
-    needing anything on a destructive path. Both refuse instead.
-    """
-    for key in keep_tags:
-        rule = rules.get(key)
-        if rule is None or rule.kind != "image":
-            raise settings.SettingsError(f"[hygiene.{key}] has keep-tags but no image rule")
-    for name, rule in rules.items():
-        if rule.kind == "image" and name not in keep_tags:
-            raise settings.SettingsError(f"[hygiene.{name}] has no keep-tags for its image rule")
-
-
-def _plan_image(rule, groups, containers, *, now, keep, notes):
-    """Safe and keep rows for one image rule, one row per image ID.
-
-    Only groups with a tag under the rule's prefix belong to the
-    rule; a group sharing a tag outside the prefix is dropped with a
-    note, since removing by ID would reach past what the rule proves
-    safe. An ID carrying a tag a live worktree or the default branch
-    needs is kept naming the tag and who needs it; an ID kept while
-    any checkout is unresolved names the failed checkouts instead. A
-    referenced ID is kept naming every using container; an
-    unreferenced ID past the `older_than_days` floor (when set) is
-    safe. `apply_images` re-lists both sides before each
-    `docker rmi <id>`: a tag can move and a container can start
-    between plan and apply, including mid-apply.
-    """
-    assert rule.prefix is not None
-    used = {}
-    for found in containers:
-        used.setdefault(_canon_image_id(found.image_id), []).append(found.name)
-    cutoff = None if rule.older_than_days is None else now - rule.older_than_days * DAY_S
-    wanted: dict[str, list[str]] = {}
-    for need in keep.needs:
-        wanted.setdefault(need.tag, []).append(need.source)
-    rows = []
-    for image_id in sorted(groups):
-        group = groups[image_id]
-        tags = sorted({f"{row.repository}:{row.tag}" for row in group})
-        if not any(row.repository.startswith(rule.prefix) for row in group):
-            continue
-        foreign = sorted(
-            {
-                f"{row.repository}:{row.tag}"
-                for row in group
-                if not row.repository.startswith(rule.prefix)
-            }
+    tags = sorted(f"{row.repository}:{row.tag}" for row in rows)
+    size = max(row.size for row in rows)
+    known = [row.created for row in rows if row.created is not None]
+    created = max(known) if known else None
+    if unreadable:
+        return Candidate(
+            HYGIENE_IMAGE,
+            image_id,
+            size,
+            f"kept: container listing unreadable (rule {rule.name})",
+            False,
         )
-        if foreign:
-            notes.append(
-                f"dropped {image_id}: shares tags outside "
-                f"rule {rule.name}'s prefix {rule.prefix!r}: {', '.join(foreign)}"
-            )
-            continue
-        if keep.unresolved:
-            sources = ", ".join(sorted(set(keep.unresolved)))
-            rows.append(
-                Candidate(
-                    HYGIENE_IMAGE,
-                    image_id,
-                    group[0].size,
-                    f"kept: tag resolver failed for {sources} (rule {rule.name})",
-                    False,
-                )
-            )
-            continue
-        hit = sorted({tag for tag in tags if tag in wanted})
-        if hit:
-            sources = ", ".join(sorted({source for tag in hit for source in wanted[tag]}))
-            rows.append(
-                Candidate(
-                    HYGIENE_IMAGE,
-                    image_id,
-                    group[0].size,
-                    f"kept: tag {', '.join(hit)} is needed by {sources} (rule {rule.name})",
-                    False,
-                )
-            )
-            continue
-        names = sorted(set(used.get(_canon_image_id(image_id), ())))
-        if names:
-            quoted = ", ".join(f"'{name}'" for name in names)
-            noun = "container" if len(names) == 1 else "containers"
-            rows.append(
-                Candidate(
-                    HYGIENE_IMAGE,
-                    image_id,
-                    group[0].size,
-                    f"kept: used by {noun} {quoted} (rule {rule.name})",
-                    False,
-                )
-            )
-            continue
-        created = group[0].created
-        if rule.older_than_days is not None and created is None:
-            rows.append(
-                Candidate(
-                    HYGIENE_IMAGE,
-                    image_id,
-                    group[0].size,
-                    f"kept: creation time is unreadable (rule {rule.name})",
-                    False,
-                )
-            )
-            continue
-        aged = None if created is None else _aged_days(now, created)
-        if cutoff is not None:
-            assert created is not None and aged is not None
-            if not created < cutoff:
-                rows.append(
-                    Candidate(
-                        HYGIENE_IMAGE,
-                        image_id,
-                        group[0].size,
-                        f"kept: built {aged}d ago, floor is {rule.older_than_days}d "
-                        f"(rule {rule.name})",
-                        False,
-                    )
-                )
-                continue
-        built = "" if aged is None else f"; built {aged}d ago"
-        floor = "" if rule.older_than_days is None else f", floor {rule.older_than_days}d"
-        rows.append(
-            Candidate(
+    if live_tags is None:
+        return Candidate(
+            HYGIENE_IMAGE,
+            image_id,
+            size,
+            f"kept: live tags unreadable (rule {rule.name})",
+            False,
+        )
+    live = sorted(set(tags) & set(live_tags))
+    if live:
+        return Candidate(
+            HYGIENE_IMAGE,
+            image_id,
+            size,
+            f"kept: tag {live[0]} is live (rule {rule.name})",
+            False,
+        )
+    user = _image_user(image_id, tags, containers)
+    if user is not None:
+        return Candidate(
+            HYGIENE_IMAGE,
+            image_id,
+            size,
+            f"kept: used by container {user} (rule {rule.name})",
+            False,
+        )
+    floor = rule.older_than_days
+    if floor is not None:
+        if created is None:
+            return Candidate(
                 HYGIENE_IMAGE,
                 image_id,
-                group[0].size,
-                f"rule {rule.name}; tags {', '.join(tags)}; no container uses it{built}{floor}",
-                True,
+                size,
+                f"kept: creation time is unreadable (rule {rule.name})",
+                False,
             )
+        if created >= now - floor * DAY_S:
+            return Candidate(
+                HYGIENE_IMAGE,
+                image_id,
+                size,
+                f"kept: built {_image_age(now, created)} ago, floor is {floor}d (rule {rule.name})",
+                False,
+            )
+        return Candidate(
+            HYGIENE_IMAGE,
+            image_id,
+            size,
+            f"rule {rule.name}; tags {', '.join(tags)}; no container uses it; "
+            f"built {_image_age(now, created)} ago, floor {floor}d",
+            True,
         )
-    listed = set()
-    for group in groups.values():
-        if any(row.repository.startswith(rule.prefix) for row in group):
-            listed.update(f"{row.repository}:{row.tag}" for row in group)
-    if keep.unresolved:
-        sources = ", ".join(sorted(set(keep.unresolved)))
-        notes.append(
-            f"rule {rule.name}: tag resolver failed for {sources}: "
-            f"keeping every image under {rule.prefix!r}"
+    tail = f"; built {_image_age(now, created)} ago" if created is not None else ""
+    return Candidate(
+        HYGIENE_IMAGE,
+        image_id,
+        size,
+        f"rule {rule.name}; tags {', '.join(tags)}; no container uses it{tail}",
+        True,
+    )
+
+
+def root_live_tags(root, rules, mains, pairs, *, resolve):
+    """The `repository:tag` set for one ops root's image rules, None when unproven.
+
+    The one assembly every image plan reads through: each image
+    rule's tag script (a relative path joins `root`, the ops root
+    declaring it) runs once per checkout (the main-clone paths
+    plus the rule repo's live worktree paths) through
+    `resolve(script, checkouts)`. `pairs=None` (the worktree listing
+    failed) reads as None: unknown checkouts prove nothing. Roots
+    with no image rules resolve as empty without running anything;
+    any `None` resolution reads the whole set as None, never
+    partial: a partial live set could name a live image safe.
+    """
+    if not any(rule.kind == "image" for rule in rules.values()):
+        return set()
+    if pairs is None:
+        return None
+    tags: set[str] = set()
+    for rule in rules.values():
+        if rule.kind != "image":
+            continue
+        assert rule.tag_script is not None
+        script = rule.tag_script
+        if not os.path.isabs(script):
+            script = os.path.normpath(os.path.join(root, script))
+        checkouts = list(mains) + [path for path, repo in pairs if repo == rule.repo]
+        resolved = resolve(script, checkouts)
+        if resolved is None:
+            return None
+        tags.update(resolved)
+    return tags
+
+
+def _plan_image(rule, *, now, list_images, list_containers, live_tags, notes):
+    """Safe rows for images no container uses past the floor, keeps else.
+
+    One row per image ID listing all its tags, so tags sharing one ID
+    never plan twice. A row whose repository is not the rule prefix is
+    dropped with a note. A `None` image listing (Docker or the daemon
+    is unreachable) plans no candidates, once noted. A `None`
+    container listing keeps every row with its reason, once noted,
+    and so does a `None` live-tag set (the tag script was
+    unreadable). Missing seams refuse naming the rule: a declared
+    image rule with no wiring fails loudly, never silently doing
+    nothing.
+    """
+    if list_images is None or list_containers is None:
+        raise settings.SettingsError(f"[hygiene.{rule.name}] needs the image listing seams")
+    rows = list_images(rule.prefix)
+    if rows is None:
+        notes.append(f"rule {rule.name}: image listing unreadable: no image candidates are planned")
+        return []
+    containers = list_containers()
+    if containers is None:
+        notes.append(f"rule {rule.name}: container listing unreadable: image candidates are kept")
+    if live_tags is None:
+        notes.append(f"rule {rule.name}: tag script unreadable: image candidates are kept")
+    groups: dict[str, list[ImageEntry]] = {}
+    for row in rows:
+        if row.repository != rule.prefix:
+            notes.append(
+                f"dropped {row.repository}:{row.tag}: repository is outside prefix {rule.prefix}"
+            )
+            continue
+        groups.setdefault(row.id, []).append(row)
+    unreadable = containers is None
+    return [
+        _plan_image_id(
+            rule,
+            image_id,
+            grouped,
+            now=now,
+            containers=() if unreadable else containers,
+            unreadable=unreadable,
+            live_tags=live_tags,
         )
-    for tag in sorted(wanted):
-        if tag not in listed:
-            sources = ", ".join(sorted(set(wanted[tag])))
-            notes.append(f"rule {rule.name}: tag {tag} needed by {sources} matches no listed image")
-    return rows
+        for image_id, grouped in sorted(groups.items())
+    ]
 
 
 def plan(
@@ -1022,44 +1354,45 @@ def plan(
     scan,
     entries=(),
     live=None,
-    images=(),
-    containers=(),
-    keep_tags=None,
+    worktrees=(),
+    mains=(),
+    list_images=None,
+    list_containers=None,
+    live_tags=None,
 ):
-    """`(candidates, notes)` planning every rule kind over injected listings.
+    """`(candidates, notes)` planning every rule kind over injected seams.
 
     `rules` is `{name: Rule}`, `roots` is `{name: realpath}` from
-    `declared_roots` (a missing root for a planned `dir` or `session`
-    rule refuses, naming the rule; image rules carry no directory
-    root and need none), and `scan(root)` lists that root's
-    `DirEntry` rows. `images` is the injected `list_images` output
-    across rules (each rule plans the groups with a tag under its
-    prefix) and `containers` is the injected `list_containers`
-    output. `keep_tags` maps every image rule name to its `KeepTags` as
-    `resolve_keep_tags` returned; a missing entry for an image rule,
-    or a key naming no image rule, refuses with exit 4 (the disk
-    wiring resolves every image rule before planning). `entries` is
-    `registry.load_all()` output and
+    `declared_roots` (a missing root for a planned dir or session rule
+    refuses, naming the rule), and `scan(root)` lists that root's
+    `DirEntry` rows. `entries` is `registry.load_all()` output and
     `live` is the `(repo, number)` ticket set, None when the listing
-    itself failed (every session leaf is then kept). Nothing is
+    itself failed (every session leaf is then kept). `worktrees` is
+    the live `(worktree path, repo)` pairs, None when that listing
+    itself failed (every ticket entry is then kept), and `mains` is
+    the main-clone paths (never candidates). `list_images(prefix)`
+    lists `ImageEntry` rows and `list_containers()` lists
+    `ContainerEntry` rows; both are required when an image rule
+    exists, and a declared image rule with no wiring refuses naming
+    the rule instead of planning nothing. `live_tags` is the
+    `repository:tag` set the caller resolved through each image
+    rule's tag script, None when a script was unreadable (every image
+    row is then kept: an unknown live set proves nothing). Nothing is
     deleted and nothing joins a base and a path here;
     `declared_roots` stays the one join.
     """
     candidates: list[Candidate] = []
     notes: list[str] = []
     grounds = tuple(roots.values())
-    groups = _group_images(images)
-    resolved = keep_tags or {}
-    _check_keep_keys(rules, resolved)
     for name, rule in rules.items():
         if rule.kind == "image":
             candidates.extend(
                 _plan_image(
                     rule,
-                    groups,
-                    containers,
                     now=now,
-                    keep=resolved[name],
+                    list_images=list_images,
+                    list_containers=list_containers,
+                    live_tags=live_tags,
                     notes=notes,
                 )
             )
@@ -1082,6 +1415,19 @@ def plan(
             candidates.extend(_plan_count(rule, idle, notes=notes))
         elif rule.selector == "size":
             candidates.extend(_plan_size(rule, idle, sum(found.bytes for found in kept)))
+        elif rule.selector == "worktree":
+            candidates.extend(
+                _plan_worktree(
+                    rule,
+                    idle,
+                    now=now,
+                    entries=entries,
+                    live=live,
+                    ticket_worktrees=worktrees,
+                    mains=mains,
+                    notes=notes,
+                )
+            )
         else:  # pragma: no cover - check_table refuses any other selector
             raise settings.SettingsError(
                 f"[hygiene.{name}] selector {rule.selector!r} is not planned"
@@ -1089,128 +1435,101 @@ def plan(
     return tuple(candidates), tuple(notes)
 
 
-def _covering_rule(image_rules, group):
-    """The one image rule proving every tag in `group`, else None.
+def _apply_image(candidate, fresh_by_path, *, remove_image, result):
+    """Remove one safe image row still safe on a fresh plan, else keep it.
 
-    Removal names an image ID, so every tag sharing the ID must sit
-    under a single rule's prefix. Zero or several covering rules (a
-    changed config between plan and apply) proves nothing: the
-    caller keeps the ID.
+    Image rows never touch the path containment or symlink checks:
+    the row path is an image ID, and removal names it through
+    `remove_image`, never through the path remover. A row gone from
+    the fresh listing is kept: an image that cannot be resolved
+    proves nothing.
     """
-    covering = [
-        rule for rule in image_rules if all(row.repository.startswith(rule.prefix) for row in group)
-    ]
-    if len(covering) != 1:
-        return None
-    return covering[0]
+    if not candidate.safe:
+        result.kept.append((candidate.path, "not eligible for --apply"))
+        return
+    again = fresh_by_path.get(candidate.path)
+    if again is None or again.kind != HYGIENE_IMAGE:
+        result.kept.append((candidate.path, "no longer listed"))
+        return
+    if not again.safe:
+        result.kept.append((candidate.path, again.proof))
+        return
+    try:
+        remove_image(candidate.path)
+    except Exception as err:  # noqa: BLE001 - one failure must not stop the rest
+        result.kept.append((candidate.path, str(err) or "removal failed"))
+    else:
+        result.removed.append(candidate.path)
 
 
-def apply_images(candidates, *, rules, list_images, list_containers, keep_tags, remove_image, now):
-    """Remove safe `hygiene-image` candidates, re-verified just before removing.
+def apply(
+    candidates,
+    *,
+    rules,
+    roots,
+    now,
+    scan,
+    entries=(),
+    live=None,
+    worktrees=(),
+    mains=(),
+    remove,
+    remove_image,
+    list_images=None,
+    list_containers=None,
+    live_tags=None,
+):
+    """Remove only the safe hygiene rows still safe on a fresh plan.
 
-    `list_images()` and `list_containers()` are the read seams, called
-    fresh before each candidate so no plan-time listing is trusted: a
-    tag can move and a container can start between plan and apply,
-    including mid-apply. `keep_tags` maps every image rule name to
-    its freshly resolved `KeepTags`; a missing entry, or a stale key
-    naming no image rule, refuses naming the key. Resolve them
-    immediately before calling, never reuse the plan-time set.
-    `remove_image(image_id)` is the required destruction seam (no
-    default): it runs non-force `docker rmi <id>`, naming the ID,
-    never a tag, so the daemon refuses an image a container started
-    using as a second guard. Anything else is kept with its reason:
-    a non-image or unsafe row, an unreadable listing, an ID no
-    longer listed, an ID whose fresh tags no single rule covers, an
-    ID carrying a needed tag, an unresolved checkout, a fresh
-    container reference, an unreadable creation time under a floor,
-    or an ID younger than the floor. Returns a `disk.ApplyResult`.
+    `remove(path)` and `remove_image(image_id)` are the required
+    destruction seams (no defaults): a caller that passes nothing
+    fails closed instead of falling back to a real deletion. Each
+    removal re-plans from a fresh `scan`, live set, worktree listing,
+    image listings and live-tag set first and deletes only rows safe
+    in both runs, so a touched entry, a live unit, a reappeared
+    worktree, a container started since the plan, a tag that went
+    live, or a tag that moved is kept with its fresh reason (the
+    registry entries are the plan's snapshot, as in `disk.apply`).
+    Containment mirrors the plan: inside a declared root, never a
+    root itself, never a symlink. Returns a `disk.ApplyResult`.
     """
+    grounds = tuple(roots.values())
+    fresh, _ = plan(
+        rules,
+        roots,
+        now=now,
+        scan=scan,
+        entries=entries,
+        live=live,
+        worktrees=worktrees,
+        mains=mains,
+        list_images=list_images,
+        list_containers=list_containers,
+        live_tags=live_tags,
+    )
+    fresh_by_path = {found.path: found for found in fresh}
     result = disk.ApplyResult()
-    image_rules = [rule for rule in rules.values() if rule.kind == "image"]
-    resolved = keep_tags or {}
-    _check_keep_keys(rules, resolved)
     for candidate in candidates:
-        if candidate.kind != HYGIENE_IMAGE or not candidate.safe:
+        if candidate.kind == HYGIENE_IMAGE:
+            _apply_image(candidate, fresh_by_path, remove_image=remove_image, result=result)
+            continue
+        if candidate.kind not in (HYGIENE_DIR, HYGIENE_SESSION) or not candidate.safe:
             result.kept.append((candidate.path, "not eligible for --apply"))
             continue
-        try:
-            images = list(list_images())
-        except Exception as err:  # noqa: BLE001 - an unreadable listing keeps everything
+        if not _below_any(os.path.realpath(candidate.path), grounds):
+            result.kept.append((candidate.path, "resolves outside a declared root"))
+            continue
+        if os.path.islink(candidate.path):
+            result.kept.append((candidate.path, "is a symlink"))
+            continue
+        again = fresh_by_path.get(candidate.path)
+        if again is None or not again.safe:
             result.kept.append(
-                (candidate.path, f"image listing failed: {str(err) or 'image listing failed'}")
+                (candidate.path, again.proof if again is not None else "no longer safe")
             )
             continue
         try:
-            containers = list(list_containers())
-        except Exception as err:  # noqa: BLE001 - an unreadable listing keeps everything
-            result.kept.append(
-                (
-                    candidate.path,
-                    f"container listing failed: {str(err) or 'container listing failed'}",
-                )
-            )
-            continue
-        groups = _group_images(images)
-        used: dict[str, list[str]] = {}
-        for found in containers:
-            used.setdefault(_canon_image_id(found.image_id), []).append(found.name)
-        group = groups.get(_canon_image_id(candidate.path))
-        if group is None:
-            result.kept.append((candidate.path, "no longer listed"))
-            continue
-        rule = _covering_rule(image_rules, group)
-        if rule is None:
-            result.kept.append((candidate.path, "no single image rule covers it now"))
-            continue
-        assert rule.prefix is not None
-        keep = resolved[rule.name]
-        cutoff = None if rule.older_than_days is None else now - rule.older_than_days * DAY_S
-        if keep.unresolved:
-            sources = ", ".join(sorted(set(keep.unresolved)))
-            result.kept.append(
-                (candidate.path, f"tag resolver failed for {sources} now (rule {rule.name})")
-            )
-            continue
-        wanted: dict[str, list[str]] = {}
-        for need in keep.needs:
-            wanted.setdefault(need.tag, []).append(need.source)
-        tags = {f"{row.repository}:{row.tag}" for row in group}
-        hit = sorted(tag for tag in tags if tag in wanted)
-        if hit:
-            sources = ", ".join(sorted({source for tag in hit for source in wanted[tag]}))
-            result.kept.append(
-                (
-                    candidate.path,
-                    f"tag {', '.join(hit)} is needed by {sources} now (rule {rule.name})",
-                )
-            )
-            continue
-        names = sorted(set(used.get(_canon_image_id(candidate.path), ())))
-        if names:
-            quoted = ", ".join(f"'{name}'" for name in names)
-            noun = "container" if len(names) == 1 else "containers"
-            result.kept.append((candidate.path, f"used by {noun} {quoted} now (rule {rule.name})"))
-            continue
-        created = group[0].created
-        if rule.older_than_days is not None:
-            if created is None:
-                result.kept.append(
-                    (candidate.path, f"creation time is unreadable now (rule {rule.name})")
-                )
-                continue
-            aged = _aged_days(now, created)
-            assert cutoff is not None
-            if not created < cutoff:
-                result.kept.append(
-                    (
-                        candidate.path,
-                        f"built {aged}d ago, floor is {rule.older_than_days}d "
-                        f"now (rule {rule.name})",
-                    )
-                )
-                continue
-        try:
-            remove_image(candidate.path)
+            remove(candidate.path)
         except Exception as err:  # noqa: BLE001 - one failure must not stop the rest
             result.kept.append((candidate.path, str(err) or "removal failed"))
         else:
