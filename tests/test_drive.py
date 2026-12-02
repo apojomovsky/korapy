@@ -12,6 +12,7 @@ import errno
 import fcntl
 import inspect
 import io
+import json
 import os
 import shutil
 import sqlite3
@@ -1858,6 +1859,34 @@ class ReclaimSweepTest(unittest.TestCase):
         params = inspect.signature(drive.reclaim_sweep).parameters
         self.assertIn("make_remove", params)
         self.assertIs(params["make_remove"].default, inspect.Parameter.empty)
+
+
+class ProductionRegistryEntriesTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-registry-entries-")
+        self.addCleanup(self.tmp.cleanup)
+
+    def test_missing_agents_dir_reads_as_none(self):
+        missing = os.path.join(self.tmp.name, "no-agents")
+        self.assertIsNone(drive.production_registry_entries(missing))
+
+    def test_file_instead_of_agents_dir_reads_as_none(self):
+        target = os.path.join(self.tmp.name, "agents")
+        with open(target, "w", encoding="utf-8") as handle:
+            handle.write("{}\n")
+        self.assertIsNone(drive.production_registry_entries(target))
+
+    def test_empty_agents_dir_reads_as_empty(self):
+        agents = os.path.join(self.tmp.name, "agents")
+        os.makedirs(agents)
+        self.assertEqual(drive.production_registry_entries(agents), [])
+
+    def test_entry_file_is_returned(self):
+        agents = os.path.join(self.tmp.name, "agents")
+        os.makedirs(agents)
+        with open(os.path.join(agents, "agent-acme-1102.json"), "w", encoding="utf-8") as handle:
+            json.dump(finished_entry("acme", 1102), handle)
+        self.assertEqual(drive.production_registry_entries(agents), [finished_entry("acme", 1102)])
 
 
 class ReclaimPassTest(unittest.TestCase):

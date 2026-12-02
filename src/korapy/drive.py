@@ -6593,6 +6593,22 @@ def save_reclaim_stamp(path, *, now):
     paths.atomic_write_text(path, json.dumps({"last_sweep": now}, sort_keys=True))
 
 
+def production_registry_entries(path=None):
+    """`registry.load_all`, or None when the agents dir cannot be listed.
+
+    The reclaim sweep skips on None (an unreadable registry proves
+    nothing); `registry.load_all` alone reads an unreadable dir as no
+    entries, which the sweep would mistake for no agents. `path`
+    overrides the agents dir the way `registry.load_all` allows, so
+    tests can point at a temp dir.
+    """
+    try:
+        os.listdir(registry.agents_dir(path))
+    except OSError:
+        return None
+    return registry.load_all(path)
+
+
 def reclaim_sweep(
     ops_roots,
     *,

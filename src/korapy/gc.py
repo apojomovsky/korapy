@@ -35,7 +35,7 @@ import shlex
 import subprocess
 from dataclasses import dataclass, field
 
-from korapy import diffscope, worktrees
+from korapy import diffscope, disk, worktrees
 from korapy.gitenv import clean_env
 
 #: Branch verdicts, ordered from "provably resolved" to "do not touch".
@@ -264,12 +264,11 @@ def _stash_empty(path, run):
 def _managed(real, managed):
     """Whether `real` sits at or below a hygiene-managed root (realpaths).
 
-    The `disk` plan hides the same roots from its own rows through
-    `disk._inside`; this reads the public `worktrees.inside` primitive
-    instead of a second string-prefix copy, so the two spellings agree
-    on normalized absolute paths.
+    The one check is `disk._inside`, which the `disk` plan uses to hide
+    the same roots; this delegates to it instead of re-spelling the
+    containment, so the two plans cannot diverge.
     """
-    return any(real == root or worktrees.inside(real, root) for root in managed)
+    return disk._inside(real, managed)
 
 
 def _scan_root(root_real, known):

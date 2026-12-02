@@ -20,7 +20,7 @@ from korapy import forge as forgeiface
 from korapy import freeze
 from korapy import hub as hubmod
 from korapy import merge
-from korapy import paths, projects, quota, registry, settings, syncli, trackers
+from korapy import paths, projects, quota, settings, syncli, trackers
 from korapy.github import forge as ghforge
 from korapy.github import gh
 from korapy.github.gh import paced_run_with_reset_wait
@@ -691,7 +691,7 @@ def cmd_drive(args: argparse.Namespace) -> int:
             rest_budget=rest_budget,
             reclaim_make_remove=diskcli.production_remove,
             reclaim_scan=diskcli.production_scan,
-            reclaim_entries_fn=registry.load_all,
+            reclaim_entries_fn=drive.production_registry_entries,
             reclaim_live_fn=diskcli.production_live,
             reclaim_list_worktrees=lambda root, setting: diskcli.ticket_worktrees(
                 root, setting, run=gc.git
