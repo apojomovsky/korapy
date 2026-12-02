@@ -293,6 +293,35 @@ def verdict(records, *, passes) -> tuple:
     return ("starved", dominant_cause(totals))
 
 
+def update_read_starvation(previous, starved_now, *, passes, at) -> dict:
+    """The read-starvation record after one pass: `{"passes", "starved"}`. Pure.
+
+    `previous` is the last record (None or unusable reads as none);
+    `starved_now` maps each project starved of its read share this
+    pass to its carried repo count. A still-starved project counts
+    one more consecutive pass; a recovered one clears; a pass with
+    nothing starved clears the whole record, so recovery is quiet.
+    `passes` is the consecutive-pass threshold the doctor judges the
+    counts against, `at` the pass time stamped on each entry. Counts
+    that are not usable integers read as zero repos, and a project
+    entry that is not usable restarts at one.
+    """
+    prior = previous.get("starved") if isinstance(previous, dict) else None
+    prior = prior if isinstance(prior, dict) else {}
+    current = {}
+    for name, carried in dict(starved_now or {}).items():
+        old = prior.get(name)
+        consecutive = old.get("consecutive") if isinstance(old, dict) else None
+        if isinstance(consecutive, bool) or not isinstance(consecutive, int) or consecutive < 1:
+            consecutive = 1
+        else:
+            consecutive += 1
+        if isinstance(carried, bool) or not isinstance(carried, int) or carried < 0:
+            carried = 0
+        current[name] = {"consecutive": consecutive, "repos": carried, "at": at}
+    return {"passes": passes, "starved": current}
+
+
 def detail_for(cause, *, startable, live, cap, passes) -> str:
     """The one starvation sentence the doctor, `why` and notify share. Pure."""
     words = _CAUSE_WORDS.get(cause, cause)

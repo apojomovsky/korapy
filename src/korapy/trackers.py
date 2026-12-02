@@ -337,23 +337,34 @@ class RestBudget:
     ``max_calls`` is the pass's REST call budget (a positive integer;
     anything else is a configuration error). ``wrap`` counts one
     wrapped runner's REST calls; GraphQL calls never count, because
-    the pressure the cap bounds is REST. Past the cap the wrapper
-    raises ``RestBudgetSpent`` instead of calling through, so the step
+    the pressure the cap bounds is REST, unless the caller opts a
+    board entry in (a board poll's GraphQL spends the shared bucket
+    invisibly otherwise). Past the cap the wrapper raises
+    ``RestBudgetSpent`` instead of calling through, so the step
     stops early and the unread rest waits for the next pass. The
     budget is per pass, not per process: the drive builds one and
-    hands it to every entry's runner, then prints ``spent``.
+    hands it to every entry's runner, then prints ``spent``. A pass
+    that divides its allowance names the slice's project, so the
+    sync can attribute an exhausted slice to its project instead of
+    failing the pass.
     """
 
-    def __init__(self, max_calls: int):
+    def __init__(self, max_calls: int, *, project: str | None = None):
         if isinstance(max_calls, bool) or not isinstance(max_calls, int) or max_calls < 1:
             raise ValueError(f"must be a positive integer, not {max_calls!r}")
         self._max_calls = max_calls
+        self._project = project
         self._spent = 0
 
     @property
     def max_calls(self) -> int:
         """The pass's REST call budget."""
         return self._max_calls
+
+    @property
+    def project(self) -> str | None:
+        """The project this slice belongs to, or None for the whole pass."""
+        return self._project
 
     @property
     def spent(self) -> int:
@@ -365,7 +376,7 @@ class RestBudget:
         """Whether the pass spent its whole budget."""
         return self._spent >= self._max_calls
 
-    def wrap(self, run):
+    def wrap(self, run, *, count_graphql=False):
         """Count ``run``'s REST calls against this budget.
 
         Returns a runner with the same ``(args, *rest)`` shape: each
@@ -373,12 +384,15 @@ class RestBudget:
         the call raises ``RestBudgetSpent`` instead of running. The
         budget counts the wrapped call, not the transport attempts
         inside it, so a reset-wait retry that re-sends the same call
-        still spends one. GraphQL calls pass through uncounted.
+        still spends one. GraphQL calls pass through uncounted,
+        unless ``count_graphql`` opts a board entry in: its poll's
+        GraphQL spends the shared bucket but never the slice, so an
+        opted-in call counts one like a REST call.
         """
 
         def capped(args, *rest, **kwargs):
             words = [str(word) for word in (args or [])]
-            if len(words) > 1 and words[0] == "api" and words[1] == "graphql":
+            if len(words) > 1 and words[0] == "api" and words[1] == "graphql" and not count_graphql:
                 return run(args, *rest, **kwargs)
             if self._spent >= self._max_calls:
                 raise RestBudgetSpent(
@@ -586,7 +600,9 @@ def _selected_run(variant, resolved, *, etags=None, carried=None, rest_budget=No
     and per-item REST at its own site). `etags` is ignored when
     `carried` is given. `rest_budget` (None counts nothing) wraps the
     entry's runner, so the pass's REST spend lands on one budget no
-    matter the mode or transport. `caller` is the call-log tag the
+    matter the mode or transport; a board entry's GraphQL counts
+    too, since its poll spends the shared bucket past the slice
+    otherwise. `caller` is the call-log tag the
     paced labels runner logs (board mode tags `board` at its own
     sites). The import stays local: this
     module loads under `settings`, so a top-level transport import
@@ -595,21 +611,30 @@ def _selected_run(variant, resolved, *, etags=None, carried=None, rest_budget=No
     from korapy.github import transport as ghtransport
 
     if not ghtransport.http_selected(resolved):
+        if variant == "labels":
+            runner = functools.partial(paced_run_with_reset_wait, caller=caller)
+            if rest_budget is None:
+                return runner
+            # The paced labels runner spends the shared bucket but
+            # never the slice, so a labels project would keep its
+            # slice whole while draining the bucket past the other
+            # projects: count its REST calls against it, the way the
+            # transport path counts every call through the wrapped
+            # runner. Labels mode issues no GraphQL here, so only
+            # REST counts.
+            return rest_budget.wrap(runner)
         if rest_budget is None or variant != "board":
-            if variant != "labels":
-                return None
-            return functools.partial(paced_run_with_reset_wait, caller=caller)
+            return None
         # The raw `gh` runner counts nothing, so the pass budget would
-        # never spend: count the board reader's REST (its per-item reads
-        # included) against it, the way the transport path counts every
-        # call through the wrapped runner. GraphQL stays uncounted, the
-        # way the wrapper skips it. Label mode keeps its own paced
-        # runner, unchanged.
-        return rest_budget.wrap(gh.run)
+        # never spend: count the board reader's calls (its per-item
+        # REST and its poll's GraphQL alike) against it, the way the
+        # transport path counts every call through the wrapped
+        # runner.
+        return rest_budget.wrap(gh.run, count_graphql=True)
     if carried is None:
         carried = ghtransport.HttpTransport(etags=etags)
     if rest_budget is not None:
-        carried = rest_budget.wrap(carried)
+        carried = rest_budget.wrap(carried, count_graphql=variant == "board")
     if variant == "board":
         return carried
     return _paced_over(carried, caller=caller)

@@ -16,6 +16,8 @@ import threading
 import time
 from typing import cast
 
+from korapy import settings
+
 _active_lock = threading.Lock()
 _active_procs = set()
 _stop = threading.Event()
@@ -350,6 +352,88 @@ REST_WRITE_COST = 5.0
 REPORTED_LIMIT = 5000.0
 #: The pacer state key per reported resource ("rest" is the REST word).
 _RESOURCE_KEYS = {"core": "core_tokens", "rest": "core_tokens", "graphql": "graphql_tokens"}
+#: The refill-rate setting: points a minute the shared bucket refills.
+#: The pass's read allowance spends against this bucket rate, so a
+#: refill slower than a pass spends reads starves the later projects.
+REFILL_SETTING = "github.refill_per_min"
+#: The default refill: unchanged from the hard-coded bucket rate.
+DEFAULT_REFILL_PER_MIN = 60
+
+
+def _check_refill_per_min(value):
+    """One configured refill rate for the settings layer.
+
+    A positive integer, and no faster than the account's hourly
+    budget sustains over an hour: refilling past the reported limit
+    within one hour only spends a budget the provider never granted.
+    """
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"must be an integer, not {value!r}")
+    if value < 1:
+        raise ValueError(f"must refill at least 1 point a minute, not {value!r}")
+    if value * 60 > REPORTED_LIMIT:
+        most = int(REPORTED_LIMIT // 60)
+        raise ValueError(
+            "must not exceed the hourly budget over an hour "
+            f"({REPORTED_LIMIT:g} points an hour allows at most {most}/min)"
+        )
+    return value
+
+
+settings.register(
+    REFILL_SETTING,
+    int,
+    DEFAULT_REFILL_PER_MIN,
+    "points a minute the shared GitHub bucket refills (the bucket rate "
+    "the pass's read allowance spends against; more than the hourly "
+    "budget sustains over an hour is a configuration error)",
+    check=_check_refill_per_min,
+)
+
+
+def refill_per_min(resolved=None) -> int:
+    """The effective refill rate: the one reader of `github.refill_per_min`.
+
+    `resolved` is a settings `Resolved` when the caller already has
+    one. Without one the value is resolved live through the settings
+    layers (host config, the ops root above the working directory,
+    the environment), like every other setting, so a configured rate
+    reaches every paced caller. A settings file that cannot be read
+    falls back to the built-in default: the seam must never break a
+    `gh` call over a settings read, and the caller's own settings
+    load reports the same file's error at its own gate.
+    """
+    if resolved is None:
+        return _default_refill_per_min()
+    return int(resolved[REFILL_SETTING])
+
+
+#: The refill rate resolved once per process: every paced call
+#: otherwise pays a live settings load (a root walk plus full
+#: registry resolution). Callers that already hold a `Resolved`
+#: keep passing it to `refill_per_min` instead. Tests reset the
+#: cache through `reset_default_refill_per_min`.
+_process_refill_per_min: int | None = None
+
+
+def _default_refill_per_min() -> int:
+    """The refill rate when the caller threads none: resolved once."""
+    global _process_refill_per_min
+    if _process_refill_per_min is None:
+        try:
+            resolved = settings.load(root=settings.find_root(os.getcwd()))
+        except settings.SettingsError:
+            return DEFAULT_REFILL_PER_MIN
+        _process_refill_per_min = int(resolved[REFILL_SETTING])
+    return _process_refill_per_min
+
+
+def reset_default_refill_per_min() -> None:
+    """Forget the cached refill rate (tests only)."""
+    global _process_refill_per_min
+    _process_refill_per_min = None
+
+
 #: A paced wait naps in slices this long, so a stop request ends it within
 #: one slice; systemd's stop timeout is 90 s.
 _PACING_NAP_S = 5.0
@@ -601,8 +685,8 @@ def pacing_path() -> str:
 
 
 def _pacer() -> GraphqlPacer:
-    """The machine-wide pacer, in korapy's state dir."""
-    return GraphqlPacer(pacing_path())
+    """The machine-wide pacer, in korapy's state dir, at the configured refill."""
+    return GraphqlPacer(pacing_path(), refill_per_min=refill_per_min())
 
 
 def _variable_flags(key: str, value) -> list[str]:
