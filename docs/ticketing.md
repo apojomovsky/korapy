@@ -3,17 +3,20 @@
 Short rules for filing tickets, each grown from an incident: when an
 incident exposes a gap, the fix ships its rule and its check together.
 Lint a draft file or an open issue with `korapy ticket lint
-[--repo R] [--json] FILE|N` (exit 0 clean, 1 findings, 4 usage error;
-a number needs `--repo owner/name`). The same checks run as the
-advisory `ticket-lint` doctor row over R2, R3 and R5.
+[--repo R] [--json] FILE|N` (exit 0 clean, 1 findings, 3 tracker
+unreachable, 4 usage error; a number needs `--repo owner/name`). The
+same checks run as the advisory `ticket-lint` doctor row over R2, R3
+and R5.
 
 The supported dependency syntax is one line containing `Depends on`
 naming the ticket refs, for example `Depends on: example/demo#12`.
 Only that line creates a dependency; every other wording is prose,
 even when it names a ticket.
 
-Filing gate: every verb or prompt that files an issue runs the lint
-first and refuses on R1 (exit 4) while only warning on the rest.
+Before filing: lint the draft by hand (`korapy ticket lint [--repo
+R] FILE`) and refuse to file while R1 fires; fix or reword the rest
+first. Nothing in the tool files issues, so no verb runs this check;
+it is a must-do step for every filer.
 
 ## R1 privacy
 
@@ -22,7 +25,7 @@ because the repository is public and forbids deployment-tied numbers.
 Rule: no email addresses, home paths, IP addresses, host names,
 account handles naming anyone but the repository owner, or quota or
 usage percentages tied to a deployment. Check: the R1 lint finding;
-filing refuses on it.
+never file while it fires.
 
 ## R2 refs
 

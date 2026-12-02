@@ -1006,7 +1006,7 @@ VERBS: tuple[Verb, ...] = (
         "json_schema": 1,
         "no_json_reason": None,
         "replays_inner": False,
-        "exit_codes": [0, 1, 4],
+        "exit_codes": [0, 1, 3, 4],
     },
     {
         "name": "takeoff",

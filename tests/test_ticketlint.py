@@ -14,7 +14,7 @@ import json
 import os
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 from korapy import doctor, ticketlint
@@ -31,6 +31,10 @@ REPO = "example/demo"
 PRIVATE_EMAIL = "jdoe@" + "contractor-mail.net"
 PRIVATE_IP = "10.20.30." + "40"
 PRIVATE_HOME = "/" + "home/someone" + "/src"
+PRIVATE_IPV6 = "fd12:3456:789a:" + ":1"
+FULL_IPV6 = "fd12:3456:789a:0000:0000:0000:0000:" + "0001"
+MAPPED_LOOPBACK_IPV6 = "::ffff:127.0.0." + "1"
+DOC_IPV6 = "2001:db8:" + ":1"
 
 CLEAN_BODY = (
     "Add a retry to the sync pass so a refused read no longer drops the row.\n"
@@ -153,6 +157,42 @@ class R1Privacy(unittest.TestCase):
         self.assertFalse(ticketlint.refuses([ticketlint.Finding("R2", "d", "f")]))
 
 
+class R1IPv6(unittest.TestCase):
+    def test_a_global_ipv6_address_fires_r1(self):
+        found = findings_for(f"The host {PRIVATE_IPV6} answered.\n")
+        self.assertIn("R1", found)
+        self.assertIn("IP address", found["R1"].detail)
+
+    def test_a_full_form_ipv6_address_fires_r1(self):
+        found = findings_for(f"The host {FULL_IPV6} answered.\n")
+        self.assertIn("R1", found)
+        self.assertIn("IP address", found["R1"].detail)
+
+    def test_loopback_unspecified_documentation_and_mapped_loopback_pass_clean(self):
+        body = (
+            "Loopback ::1, unspecified ::, docs "
+            + DOC_IPV6
+            + ", mapped "
+            + MAPPED_LOOPBACK_IPV6
+            + ".\n"
+            "\n"
+            "## Acceptance\n"
+            "\n"
+            "- [ ] the sync pass retries once\n"
+        )
+        self.assertNotIn("R1", findings_for(body))
+
+    def test_a_clock_time_is_not_an_address(self):
+        body = (
+            "Meet at 12:34 to review the sync pass.\n"
+            "\n"
+            "## Acceptance\n"
+            "\n"
+            "- [ ] the sync pass retries once\n"
+        )
+        self.assertNotIn("R1", findings_for(body))
+
+
 class R2BareRefs(unittest.TestCase):
     def test_a_pr_number_must_be_rewritten_and_a_missing_number_flagged(self):
         found = findings_for("Fix the regression from #2, see also #1 and #3.\n")
@@ -186,6 +226,37 @@ class R3DependencyWording(unittest.TestCase):
 
     def test_plain_prose_passes_clean(self):
         self.assertNotIn("R3", findings_for("The sync pass retries once.\n"))
+
+
+class R3QualifiedRefs(unittest.TestCase):
+    def test_a_longer_declared_number_does_not_cover_its_suffix(self):
+        found = findings_for("Depends on: example/demo#12\n\nMerges after #2 lands.\n")
+        self.assertIn("R3", found)
+        self.assertIn("'Depends on #12' declares a dependency", found["R3"].detail)
+        self.assertIn("'after #2' reads like a dependency but creates none", found["R3"].detail)
+
+    def test_a_bare_wording_does_not_match_a_qualified_declaration(self):
+        found = findings_for("Depends on: other/repo#2\n\n release is blocked by #2.\n")
+        self.assertIn("R3", found)
+        self.assertIn("'Depends on #2' declares a dependency", found["R3"].detail)
+        self.assertIn(
+            "'blocked by #2' reads like a dependency but creates none",
+            found["R3"].detail,
+        )
+
+    def test_a_bare_declaration_covers_its_own_wording_while_prose_creates_none(self):
+        found = findings_for("Depends on: #2\n\nMerges after #2 lands.\n")
+        self.assertIn("R3", found)
+        self.assertIn("'Depends on #2' declares a dependency", found["R3"].detail)
+        self.assertIn("'after #2' reads like a dependency but creates none", found["R3"].detail)
+
+    def test_a_slashed_wording_does_not_match_a_qualified_declaration(self):
+        found = findings_for("Depends on: x#2\n\nFixes depends on /#2.\n")
+        self.assertIn("R3", found)
+        self.assertIn("'Depends on #2' declares a dependency", found["R3"].detail)
+        self.assertIn(
+            "'depends on #2' reads like a dependency but creates none", found["R3"].detail
+        )
 
 
 class R4Acceptance(unittest.TestCase):
@@ -258,6 +329,21 @@ def run_lint(args, tracker):
     return code, out.getvalue()
 
 
+class RaisingTracker:
+    """A tracker whose transport fails on every lookup, not a missing item."""
+
+    def item(self, repo, number):
+        raise RuntimeError("transport down")
+
+
+def run_lint_full(args, tracker):
+    """A `ticket lint` run capturing the code, stdout and stderr."""
+    out, err = io.StringIO(), io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        code = ticketlint.cmd_lint(args, tracker=tracker)
+    return code, out.getvalue(), err.getvalue()
+
+
 class LintVerb(unittest.TestCase):
     def test_a_clean_file_exits_zero_silently(self):
         with tempfile.NamedTemporaryFile(
@@ -301,6 +387,46 @@ class LintVerb(unittest.TestCase):
     def test_a_missing_issue_is_a_usage_error(self):
         code, _ = run_lint(lint_args("3", repo=REPO), FakeTracker())
         self.assertEqual(code, 4)
+
+    def test_a_failing_transport_reads_unreachable_never_a_traceback(self):
+        code, out, err = run_lint_full(lint_args("1", repo=REPO), RaisingTracker())
+        self.assertEqual(code, 3)
+        self.assertEqual(out, "")
+        self.assertIn("example/demo#1", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_a_failing_transport_stays_clean_in_json_mode(self):
+        code, out, err = run_lint_full(lint_args("1", repo=REPO, json_mode=True), RaisingTracker())
+        self.assertEqual(code, 3)
+        self.assertEqual(out, "")
+        self.assertNotIn("Traceback", err)
+
+    def test_a_failing_bare_ref_lookup_in_a_file_reads_unreachable(self):
+        with tempfile.NamedTemporaryFile(
+            "w", suffix=".md", delete=False, encoding="utf-8"
+        ) as handle:
+            handle.write("See #1 for context.\n")
+            path = handle.name
+        try:
+            code, out, err = run_lint_full(lint_args(path, repo=REPO), RaisingTracker())
+        finally:
+            os.unlink(path)
+        self.assertEqual(code, 3)
+        self.assertEqual(out, "")
+        self.assertNotIn("Traceback", err)
+
+    def test_a_file_without_a_repo_never_touches_the_tracker(self):
+        with tempfile.NamedTemporaryFile(
+            "w", suffix=".md", delete=False, encoding="utf-8"
+        ) as handle:
+            handle.write(CLEAN_BODY)
+            path = handle.name
+        try:
+            code, out, _ = run_lint_full(lint_args(path), RaisingTracker())
+        finally:
+            os.unlink(path)
+        self.assertEqual(code, 0)
+        self.assertEqual(out, "")
 
     def test_json_mode_prints_the_schema_and_findings(self):
         with tempfile.NamedTemporaryFile(

@@ -5,12 +5,13 @@ rule: an incident that exposes a gap ships its rule and its check
 together). `lint` is the pure core over plain data; the one injected
 seam is the tracker object R2 resolves bare `#N` refs through, so
 tests pass a fake and production passes the real tracker, never `gh`
-directly. `refuses` is the filing gate every verb or prompt that files
-an issue runs first: R1 refuses (exit 4), the rest only warn.
-`kinds_tracker` adapts a plain `{(repo, number): kind}` map (the
-doctor row reads its kinds from the local board store) to that same
-seam. The `ticket lint` verb below lints a draft file or an open issue
-by number.
+directly. `refuses` is the pre-filing check every filer runs by hand
+before filing an issue: R1 refuses, the rest only warn. Nothing in
+the tool files issues, so no verb runs this gate; it is a must-do
+step documented in `docs/ticketing.md`. `kinds_tracker` adapts a
+plain `{(repo, number): kind}` map (the doctor row reads its kinds
+from the local board store) to that same seam. The `ticket lint`
+verb below lints a draft file or an open issue by number.
 """
 
 import argparse
@@ -23,7 +24,7 @@ from typing import NamedTuple
 from korapy import tracker as iface
 from korapy.github import gh
 
-OK, FINDINGS, USAGE = 0, 1, 4
+OK, FINDINGS, TRACKER, USAGE = 0, 1, 3, 4
 
 #: The version stamped on every `--json` document.
 SCHEMA_VERSION = 1
@@ -89,6 +90,14 @@ _IPV4_RE = re.compile(r"\b(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\b")
 #: Documentation IPv4 prefixes a draft may carry.
 _DOC_IPV4_PREFIXES = (("192", "0", "2"), ("198", "51", "100"), ("203", "0", "113"))
 
+#: An IPv6 candidate: two or more colon-separated groups. Validated by
+#: `_ipv6_groups` below, so a clock time never counts (too few groups
+#: without `::`).
+_IPV6_RE = re.compile(r"(?<![\w:.])(?:[0-9A-Fa-f]{0,4}:){2,}[0-9A-Fa-f:.]*(?![\w:.])")
+
+#: Hex digits, for the group validation below.
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+
 #: A private host name: a dotted name under a private suffix
 #: (including tailnet `ts.net` names). A bare host name cannot be told
 #: from a word, so only these suffixes count.
@@ -127,16 +136,76 @@ def _ipv4_doc(octets) -> bool:
     return any(tuple(octets[: len(prefix)]) == prefix for prefix in _DOC_IPV4_PREFIXES)
 
 
+def _ipv6_groups(candidate) -> list[str] | None:
+    """Eight hex groups for a candidate address, or None when invalid.
+
+    Handles `::` compression and an embedded IPv4 tail (counted as two
+    groups). Anything else with the wrong group count, an empty group
+    outside `::`, a non-hex digit or a second `::` is not an address.
+    """
+    text = candidate
+    if "." in text:
+        tail = text.rsplit(":", 1)[-1]
+        quads = tail.split(".")
+        if len(quads) != 4 or any(not part.isdigit() or int(part) > 255 for part in quads):
+            return None
+        first = int(quads[0]) * 256 + int(quads[1])
+        second = int(quads[2]) * 256 + int(quads[3])
+        text = text[: -len(tail)] + f"{first:04x}:{second:04x}"
+    if text.count("::") > 1:
+        return None
+    if "::" in text:
+        head, _, rest = text.partition("::")
+        hgroups = head.split(":") if head else []
+        tgroups = rest.split(":") if rest else []
+        if len(hgroups) + len(tgroups) > 7:
+            return None
+        groups = hgroups + ["0"] * (8 - len(hgroups) - len(tgroups)) + tgroups
+    else:
+        groups = text.split(":")
+        if len(groups) != 8:
+            return None
+    if any(not group or len(group) > 4 for group in groups):
+        return None
+    if any(char not in _HEX_DIGITS for group in groups for char in group):
+        return None
+    return [group.lower().zfill(4) for group in groups]
+
+
+def _ipv6_doc(groups) -> bool:
+    """Whether IPv6 groups are loopback, unspecified or documentation.
+
+    Mirrors `_ipv4_doc`: the all-zero and `::1` forms, the `2001:db8`
+    documentation prefix, and the IPv4-mapped forms of the same IPv4
+    exclusions (a mapped loopback reads as loopback, never as a leak).
+    """
+    if all(group == "0000" for group in groups):
+        return True
+    if groups == ["0000"] * 7 + ["0001"]:
+        return True
+    if groups[0] == "2001" and groups[1] == "0db8":
+        return True
+    if groups[:5] == ["0"] * 5 and groups[5] in ("0", "ffff"):
+        quads = [
+            str(int(groups[6][:2], 16)),
+            str(int(groups[6][2:], 16)),
+            str(int(groups[7][:2], 16)),
+            str(int(groups[7][2:], 16)),
+        ]
+        return _ipv4_doc(quads)
+    return False
+
+
 def check_r1(body, *, owner="") -> Finding | None:
     """The R1 privacy finding, or None when the body carries no private data.
 
     Email addresses (minus the generic stand-ins), home paths, IP
-    addresses (minus loopback, unspecified and documentation ranges),
-    private host names, `@handle` mentions naming anyone but the
-    repository owner, and quota or usage percentages tied to a
-    deployment each fire: the repository is public, so none of these
-    may be filed. Scans the raw body: a leak inside fenced code is
-    still a leak.
+    addresses both v4 and v6 (minus loopback, unspecified and
+    documentation ranges), private host names, `@handle` mentions
+    naming anyone but the repository owner, and quota or usage
+    percentages tied to a deployment each fire: the repository is
+    public, so none of these may be filed. Scans the raw body: a leak
+    inside fenced code is still a leak.
     """
     hits = []
     email_spans = []
@@ -161,6 +230,15 @@ def check_r1(body, *, owner="") -> Finding | None:
         if any(int(part) > 255 for part in match.groups()):
             continue
         if _ipv4_doc(match.groups()):
+            continue
+        hits.append(f"IP address (line {_line_no(body, match.start())})")
+    for match in _IPV6_RE.finditer(body):
+        if _inside_email(match.span()):
+            continue
+        groups = _ipv6_groups(match.group(0))
+        if groups is None:
+            continue
+        if _ipv6_doc(groups):
             continue
         hits.append(f"IP address (line {_line_no(body, match.start())})")
     for match in _HOST_RE.finditer(body):
@@ -205,9 +283,9 @@ def bare_refs(body) -> tuple[int, ...]:
 def kind_of(tracker, repo, number) -> str | None:
     """`"issue"`, `"pr"` or None (missing) for one bare ref. Pure lookup.
 
-    Only `TrackerError` reads as missing: anything else is a bug in the
-    caller or the tracker, never a clean bill. Any other kind reads as
-    an issue: only pulls link differently.
+    Only `TrackerError` reads as missing: anything else propagates to
+    the verb, which exits 3 instead of printing a traceback. Any other
+    kind reads as an issue: only pulls link differently.
     """
     try:
         item = tracker.item(repo, number)
@@ -242,9 +320,39 @@ def check_r2(body, *, repo, tracker) -> Finding | None:
 
 #: Dependency wording naming a ref on the same line: `depends on`,
 #: `blocked by`, `blocks`, `after` or `requires` followed by `#N`.
+#: The segment between the word and the ref is captured too, so the
+#: wording's qualifier (if any) joins the declaration compare below.
 _WORDING_RE = re.compile(
-    r"(?i)\b(depends on|blocked by|blocks|after|requires)\b[^\n#]{0,60}#(\d+)\b"
+    r"(?i)\b(depends on|blocked by|blocks|after|requires)\b([^\n#]{0,60})#(\d+)\b"
 )
+
+#: A trailing `repo` or `owner/repo` qualifier in front of a wording's `#N`.
+_QUALIFIER_RE = re.compile(r"([\w.-]+(?:/[\w.-]+)?)\s*$")
+
+
+def _wording_ref(segment, number) -> tuple[str | None, int]:
+    """The wording's ref as a `(qualifier, number)` pair.
+
+    A bare `#N` pairs with None; `repo#N` or `owner/repo#N` pairs with
+    its qualifier, read off the segment between the wording and the
+    ref. Compared against `_declared_refs`, never by suffix.
+    """
+    match = _QUALIFIER_RE.search(segment or "")
+    return (match.group(1) if match else None, int(number))
+
+
+def _declared_refs(body) -> set[tuple[str | None, int]]:
+    """Every `Depends on` ref as a `(qualifier, number)` pair. Pure.
+
+    Read through `gh.depends_on`, the same resolver the gate reads
+    (one fact, one place): bare `#N` pairs with None, a qualified
+    ref with its qualifier, each as written.
+    """
+    refs = set()
+    for ref in gh.depends_on(body or ""):
+        qualifier, _, number = ref.rpartition("#")
+        refs.add((qualifier or None, int(number)))
+    return refs
 
 
 def check_r3(body) -> Finding | None:
@@ -255,13 +363,11 @@ def check_r3(body) -> Finding | None:
     against `gh.depends_on`, the same resolver the gate reads), so any
     other wording is named as creating none.
     """
-    declared = set(gh.depends_on(body or ""))
+    declared = _declared_refs(body)
     parts = []
     for match in _WORDING_RE.finditer(body or ""):
-        word, number = match.group(1), match.group(2)
-        if word.lower() == "depends on" and any(
-            ref == f"#{number}" or ref.endswith(f"#{number}") for ref in declared
-        ):
+        word, segment, number = match.group(1), match.group(2), match.group(3)
+        if word.lower() == "depends on" and _wording_ref(segment, number) in declared:
             parts.append(f"'{word} #{number}' declares a dependency; confirm it is real")
         else:
             parts.append(
@@ -422,8 +528,14 @@ def _read_file(path):
         return "", f"korapy ticket lint: cannot read draft file {path}: {reason}"
 
 
+def _unreachable(subject, err) -> int:
+    """The exit for a tracker transport failure: one line, never a traceback."""
+    print(f"korapy ticket lint: cannot reach the tracker for {subject}: {err}", file=sys.stderr)
+    return TRACKER
+
+
 def cmd_lint(args: argparse.Namespace, *, tracker=None) -> int:
-    """Run the verb. Exit 0 clean, 1 findings, 4 usage error."""
+    """Run the verb. Exit 0 clean, 1 findings, 3 tracker unreachable, 4 usage error."""
     repo = args.repo or ""
     if args.target.isdigit():
         number = int(args.target)
@@ -444,15 +556,20 @@ def cmd_lint(args: argparse.Namespace, *, tracker=None) -> int:
         except iface.TrackerError as err:
             print(f"korapy ticket lint: cannot read {repo}#{number}: {err}", file=sys.stderr)
             return USAGE
+        except Exception as err:  # noqa: BLE001 - a transport failure reads as unreachable
+            return _unreachable(f"{repo}#{number}", err)
         extra = item.extra if isinstance(getattr(item, "extra", None), dict) else {}
-        findings = lint(
-            item.body,
-            repo=repo,
-            labels=tuple(getattr(item, "labels", None) or ()),
-            priority=getattr(item, "priority", "") or "",
-            milestone=extra.get("milestone"),
-            tracker=tracker,
-        )
+        try:
+            findings = lint(
+                item.body,
+                repo=repo,
+                labels=tuple(getattr(item, "labels", None) or ()),
+                priority=getattr(item, "priority", "") or "",
+                milestone=extra.get("milestone"),
+                tracker=tracker,
+            )
+        except Exception as err:  # noqa: BLE001 - a transport failure reads as unreachable
+            return _unreachable(f"{repo}#{number}", err)
         subject = f"{repo}#{number}"
     else:
         if repo:
@@ -469,7 +586,10 @@ def cmd_lint(args: argparse.Namespace, *, tracker=None) -> int:
         rules = ["R1", "R3", "R4"] + (["R2"] if repo else [])
         if "R2" in rules and tracker is None:
             tracker = _production_tracker()
-        findings = lint(body, repo=repo, tracker=tracker, rules=rules)
+        try:
+            findings = lint(body, repo=repo, tracker=tracker, rules=rules)
+        except Exception as err:  # noqa: BLE001 - a transport failure reads as unreachable
+            return _unreachable(args.target, err)
         subject = args.target
     if args.json:
         print(
