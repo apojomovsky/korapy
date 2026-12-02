@@ -423,6 +423,25 @@ class RestBudgetTest(unittest.TestCase):
         self.assertEqual(budget.spent, 1)
         self.assertEqual(len(calls), 1)
 
+    def test_selected_run_counts_labels_rest_on_gh_runner(self):
+        from korapy.github import transport as ghtransport
+
+        budget = trackers.RestBudget(1, project="blue")
+        calls = []
+
+        def paced(args, **kwargs):
+            calls.append(list(args))
+            return "{}"
+
+        with mock.patch.object(ghtransport, "http_selected", return_value=False):
+            with mock.patch.object(trackers, "paced_run_with_reset_wait", side_effect=paced):
+                run = trackers._selected_run("labels", object(), rest_budget=budget)
+        run(["api", "repos/acme/app/issues"])
+        self.assertEqual(budget.spent, 1)
+        with self.assertRaises(trackers.RestBudgetSpent):
+            run(["api", "repos/acme/app/issues"])
+        self.assertEqual(len(calls), 1)
+
     def test_selected_run_counts_board_graphql_on_transport(self):
         from korapy.github import transport as ghtransport
 

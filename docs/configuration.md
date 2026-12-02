@@ -222,9 +222,12 @@ projects by `[resources]` weight, with a per-project floor and idle
 projects lending their share, and syncs projects in
 `drive.sync_order` (lower first, default the registration order,
 starved projects first); `drive --plan` prints the order. A board
-poll's GraphQL counts against its project's slice, and a repo the
-shared bucket refuses collapses like a spent slice even with slice
-calls left, so the bucket can no longer fail one project silently.
+poll's GraphQL counts against its project's slice, and so does a
+labels project's spend on the `gh` fallback transport, while a repo
+the shared bucket refuses collapses like a spent slice even with
+slice calls left, so the bucket can no longer fail one project
+silently. Passes that starve the same set rotate who runs first
+instead of repeating the same loser by position.
 A project starved of its share on consecutive passes is recorded
 under the drive dir and announced by the `read-starvation` doctor
 row.

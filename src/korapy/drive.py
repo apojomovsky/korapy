@@ -2098,9 +2098,10 @@ def ordered_projects(names, *, orders=None, starved_first=()) -> list:
     first, ties keeping the given sequence); without positions the
     given sequence stands, so callers pass the registration order.
     Projects starved of their read share in the previous pass move to
-    the front in that same order, so no project is the permanent
-    loser by position. Unknown names in either map are ignored, never
-    invented.
+    the front in the record's order, so passes that starve the same
+    set alternate who runs first instead of repeating the same loser
+    by position (the reader hands the record order already rotated).
+    Unknown names in either map are ignored, never invented.
     """
     base = list(names or ())
     if orders:
@@ -2109,12 +2110,13 @@ def ordered_projects(names, *, orders=None, starved_first=()) -> list:
     if isinstance(starved_first, str):
         raise ValueError(f"starved projects must be names, not {starved_first!r}")
     try:
-        starred = set(starved_first or ())
+        wanted = list(starved_first or ())
+        starred = set(wanted)
     except TypeError:
         raise ValueError(f"starved projects must be names, not {starved_first!r}") from None
-    return [name for name in base if name in starred] + [
-        name for name in base if name not in starred
-    ]
+    known = set(base)
+    front = [name for name in dict.fromkeys(wanted) if name in known]
+    return front + [name for name in base if name not in starred]
 
 
 def _sync_targets(repos, driven, project_order=None) -> list:
@@ -2147,12 +2149,15 @@ def _sync_targets(repos, driven, project_order=None) -> list:
 
 
 def _starved_first_names(path) -> list:
-    """Projects the last pass starved of reads, sorted, else [].
+    """Projects the last pass starved of reads, rotated, else [].
 
     Reads the record file: a missing file reads as no starvation (no
     pass has recorded any yet); an unreadable or corrupt one reads as
     none too, so the pass still syncs in its stated order and the
-    doctor fails closed on the same file.
+    doctor fails closed on the same file. Names keep the record's
+    order with the first-served moved last, so passes that starve the
+    same set alternate who runs first instead of repeating the same
+    loser by position.
     """
     try:
         with open(path, encoding="utf-8") as handle:
@@ -2164,7 +2169,8 @@ def _starved_first_names(path) -> list:
     starved = raw.get("starved")
     if not isinstance(starved, dict):
         return []
-    return sorted(name for name in starved)
+    names = list(starved)
+    return names[1:] + names[:1]
 
 
 def settle_research(

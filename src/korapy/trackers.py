@@ -611,15 +611,25 @@ def _selected_run(variant, resolved, *, etags=None, carried=None, rest_budget=No
     from korapy.github import transport as ghtransport
 
     if not ghtransport.http_selected(resolved):
+        if variant == "labels":
+            runner = functools.partial(paced_run_with_reset_wait, caller=caller)
+            if rest_budget is None:
+                return runner
+            # The paced labels runner spends the shared bucket but
+            # never the slice, so a labels project would keep its
+            # slice whole while draining the bucket past the other
+            # projects: count its REST calls against it, the way the
+            # transport path counts every call through the wrapped
+            # runner. Labels mode issues no GraphQL here, so only
+            # REST counts.
+            return rest_budget.wrap(runner)
         if rest_budget is None or variant != "board":
-            if variant != "labels":
-                return None
-            return functools.partial(paced_run_with_reset_wait, caller=caller)
+            return None
         # The raw `gh` runner counts nothing, so the pass budget would
         # never spend: count the board reader's calls (its per-item
         # REST and its poll's GraphQL alike) against it, the way the
         # transport path counts every call through the wrapped
-        # runner. Label mode keeps its own paced runner, unchanged.
+        # runner.
         return rest_budget.wrap(gh.run, count_graphql=True)
     if carried is None:
         carried = ghtransport.HttpTransport(etags=etags)

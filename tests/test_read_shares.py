@@ -158,14 +158,26 @@ class OrderedProjectsTest(unittest.TestCase):
             ["red", "blue"],
         )
 
-    def test_starved_first_boosts_without_reordering(self):
+    def test_starved_first_keeps_the_record_order(self):
         self.assertEqual(
             drive.ordered_projects(["a", "b", "c"], starved_first=["c"]), ["c", "a", "b"]
         )
         self.assertEqual(
             drive.ordered_projects(["a", "b", "c"], starved_first=["c", "a"]),
-            ["a", "c", "b"],
+            ["c", "a", "b"],
         )
+
+    def test_starved_first_dedupes_and_ignores_unknown(self):
+        self.assertEqual(
+            drive.ordered_projects(["a", "b"], starved_first=["b", "b", "zzz"]),
+            ["b", "a"],
+        )
+
+    def test_repeated_starvation_alternates_who_runs_first(self):
+        first = drive.ordered_projects(["a", "b"], starved_first=["b", "a"])
+        self.assertEqual(first, ["b", "a"])
+        second = drive.ordered_projects(["a", "b"], starved_first=["a", "b"])
+        self.assertEqual(second, ["a", "b"])
 
     def test_unknown_names_are_ignored(self):
         self.assertEqual(
@@ -193,6 +205,49 @@ class OrderedProjectsTest(unittest.TestCase):
     def test_bare_string_starved_first_raises(self):
         with self.assertRaises(ValueError):
             drive.ordered_projects(["blue"], starved_first="blue")
+
+
+class StarvedFirstNamesTest(unittest.TestCase):
+    """The record reader hands the starved set already rotated.
+
+    The record keeps the order the projects starved in (the pass's
+    serve order); the reader moves the first-served last, so
+    consecutive passes that starve the same set alternate who runs
+    first instead of repeating the same loser by position.
+    """
+
+    def read(self, payload):
+        with tempfile.TemporaryDirectory(prefix="korapy-starved-names-") as tmp:
+            path = os.path.join(tmp, "read-starvation.json")
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle)
+            return drive._starved_first_names(path)
+
+    def test_missing_file_reads_as_none(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-starved-names-") as tmp:
+            self.assertEqual(drive._starved_first_names(os.path.join(tmp, "missing.json")), [])
+
+    def test_record_order_rotates_first_served_last(self):
+        payload = {
+            "passes": 3,
+            "starved": {
+                "blue": {"consecutive": 2, "repos": 1, "at": 2000.0},
+                "red": {"consecutive": 2, "repos": 2, "at": 2000.0},
+            },
+        }
+        self.assertEqual(self.read(payload), ["red", "blue"])
+
+    def test_single_starved_project_is_unchanged(self):
+        payload = {
+            "passes": 3,
+            "starved": {"blue": {"consecutive": 1, "repos": 1, "at": 2000.0}},
+        }
+        self.assertEqual(self.read(payload), ["blue"])
+
+    def test_unusable_records_read_as_none(self):
+        for payload in ({"starved": ["blue"]}, {"starved": "blue"}, [1, 2]):
+            with self.subTest(payload=payload):
+                self.assertEqual(self.read(payload), [])
 
 
 class LoopShareCollapseTest(unittest.TestCase):

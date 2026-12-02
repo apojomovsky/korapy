@@ -404,11 +404,34 @@ def refill_per_min(resolved=None) -> int:
     load reports the same file's error at its own gate.
     """
     if resolved is None:
+        return _default_refill_per_min()
+    return int(resolved[REFILL_SETTING])
+
+
+#: The refill rate resolved once per process: every paced call
+#: otherwise pays a live settings load (a root walk plus full
+#: registry resolution). Callers that already hold a `Resolved`
+#: keep passing it to `refill_per_min` instead. Tests reset the
+#: cache through `reset_default_refill_per_min`.
+_process_refill_per_min: int | None = None
+
+
+def _default_refill_per_min() -> int:
+    """The refill rate when the caller threads none: resolved once."""
+    global _process_refill_per_min
+    if _process_refill_per_min is None:
         try:
             resolved = settings.load(root=settings.find_root(os.getcwd()))
         except settings.SettingsError:
             return DEFAULT_REFILL_PER_MIN
-    return int(resolved[REFILL_SETTING])
+        _process_refill_per_min = int(resolved[REFILL_SETTING])
+    return _process_refill_per_min
+
+
+def reset_default_refill_per_min() -> None:
+    """Forget the cached refill rate (tests only)."""
+    global _process_refill_per_min
+    _process_refill_per_min = None
 
 
 #: A paced wait naps in slices this long, so a stop request ends it within

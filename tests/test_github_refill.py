@@ -17,6 +17,10 @@ from korapy.github import gh
 
 
 class RefillSettingTest(unittest.TestCase):
+    def setUp(self):
+        self.addCleanup(gh.reset_default_refill_per_min)
+        gh.reset_default_refill_per_min()
+
     def test_default_is_unchanged(self):
         self.assertEqual(gh.DEFAULT_REFILL_PER_MIN, gh.GRAPHQL_REFILL_PER_MIN)
         self.assertEqual(settings.REGISTRY["github.refill_per_min"].default, 60)
@@ -73,6 +77,17 @@ class RefillSettingTest(unittest.TestCase):
                 expected = os.path.abspath(gh.pacing_path())
         self.assertEqual(seen.get("refill_per_min"), 33)
         self.assertEqual(os.path.abspath(seen["path"]), expected)
+
+    def test_the_live_read_resolves_once_per_process(self):
+        resolved = settings.resolve(project={"github": {"refill_per_min": 33}}, env={})
+        with mock.patch.object(settings, "load", return_value=resolved) as loader:
+            self.assertEqual(gh.refill_per_min(), 33)
+            self.assertEqual(gh.refill_per_min(), 33)
+            self.assertEqual(loader.call_count, 1)
+        gh.reset_default_refill_per_min()
+        other = settings.resolve(project={"github": {"refill_per_min": 44}}, env={})
+        with mock.patch.object(settings, "load", return_value=other):
+            self.assertEqual(gh.refill_per_min(), 44)
 
     def test_the_refill_rate_sets_the_wait(self):
         slow = gh.GraphqlPacer(os.path.join("nowhere", "pacing.json"), refill_per_min=30.0)
