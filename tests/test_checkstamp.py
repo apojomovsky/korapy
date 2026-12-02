@@ -9,6 +9,7 @@ suite or touches git.
 """
 
 import os
+import re
 import unittest
 from pathlib import Path
 
@@ -172,25 +173,71 @@ def pinned_section():
 
 
 class MatrixFailureReport(unittest.TestCase):
-    """A failed matrix leg prints its log, so the job names the test.
+    """A failed matrix leg prints its log tail, so the job names the test.
 
     Each leg runs in the background with stdout captured per Python; the
     recipe used to print only the log path on failure, which names no
-    test on a CI runner where that path means nothing.
+    test on a CI runner where that path means nothing. The tail keeps
+    the unittest failure summary while a full log would flood or
+    truncate the job output; the full log survives as a CI artifact.
     """
 
-    def test_a_failed_leg_prints_its_log(self):
-        self.assertIn('cat "$$logdir/python-$$v.log"', matrix_section())
+    def test_a_failed_leg_prints_the_log_tail(self):
+        self.assertIn('tail -n 80 "$$logdir/python-$$v.log"', matrix_section())
+
+    def test_a_failed_leg_never_dumps_the_whole_log(self):
+        self.assertNotIn('cat "$$logdir/python-$$v.log"', matrix_section())
+
+    def test_a_leg_missing_its_log_stays_quiet(self):
+        self.assertIn("2>/dev/null || true", matrix_section())
 
     def test_the_failure_branch_keeps_naming_which_python_failed(self):
         self.assertIn("Python $$v failed", matrix_section())
 
 
 class PinnedFailureReport(unittest.TestCase):
-    """The pinned run has the same duty: a failure prints the log."""
+    """The pinned run has the same duty: a failure prints the log tail."""
 
-    def test_a_failed_pinned_run_prints_its_log(self):
-        self.assertIn('cat "$$logdir/python-pinned.log"', pinned_section())
+    def test_a_failed_pinned_run_prints_the_log_tail(self):
+        self.assertIn('tail -n 80 "$$logdir/python-pinned.log"', pinned_section())
+
+    def test_a_failed_pinned_run_never_dumps_the_whole_log(self):
+        self.assertNotIn('cat "$$logdir/python-pinned.log"', pinned_section())
+
+    def test_a_pinned_run_missing_its_log_stays_quiet(self):
+        self.assertIn("2>/dev/null || true", pinned_section())
+
+
+def ci_text():
+    return (Path(__file__).resolve().parent.parent / ".github" / "workflows" / "ci.yml").read_text(
+        encoding="utf-8"
+    )
+
+
+class FailedLegArtifact(unittest.TestCase):
+    """A red leg keeps its full log as a short-lived CI artifact.
+
+    The job output carries only the tail, so the per-leg logs the
+    matrix keeps on the runner are staged into the workspace and
+    uploaded when the job fails. The retention stays short: the logs
+    are debugging scratch, and the suite runs against fakes, so they
+    carry no secrets worth keeping.
+    """
+
+    def test_the_workflow_uploads_check_logs_on_failure(self):
+        text = ci_text()
+        self.assertIn("actions/upload-artifact", text)
+        self.assertIn("if: failure()", text)
+        self.assertIn("check-logs", text)
+
+    def test_the_artifact_keeps_a_short_retention(self):
+        match = re.search(r"retention-days:\s*(\d+)", ci_text())
+        self.assertIsNotNone(match)
+        assert match is not None
+        self.assertLessEqual(int(match.group(1)), 30)
+
+    def test_a_missing_log_dir_uploads_nothing_loud(self):
+        self.assertIn("if-no-files-found: ignore", ci_text())
 
 
 class PinnedIsolation(unittest.TestCase):
