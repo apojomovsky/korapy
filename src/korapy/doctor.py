@@ -60,6 +60,7 @@ from korapy import (
     settings,
     starve,
     syncli,
+    ticketlint,
     units,
 )
 from korapy import board as store
@@ -288,6 +289,13 @@ class Env(NamedTuple):
     #: input, or None. None means the watchdog has no reading yet, and
     #: then the report carries no `starvation` row.
     starvation_view: Mapping[str, object] | None = None
+    #: The per-project read-starvation reading: the dict
+    #: `load_read_starvation_view` returns (with the consecutive
+    #: counts, empty when every project syncs within its share), the
+    #: `{"error": ...}` refusal for an unreadable record, or None.
+    #: None means the pass recorded no read starvation yet, and then
+    #: the report carries no `read-starvation` rows.
+    read_starvation_view: Mapping[str, object] | None = None
     #: The selected GitHub transport (`"http"` or `"gh"`), resolved
     #: once by production. None means the caller has no reading, and
     #: then the report carries no `github-transport` row.
@@ -1154,6 +1162,102 @@ def check_starvation(view: Mapping[str, object] | None) -> list[Check]:
     return [Check("starvation", "fail", detail, fix)]
 
 
+#: The fix for a project starved of its read share: the operator's
+#: levers are a bigger pass allowance, a bigger project weight, or a
+#: faster bucket refill.
+_READ_STARVATION_FIX = (
+    "raise drive.rest_max_calls, the project's [resources] weight, "
+    "or github.refill_per_min, then run `korapy drive` again"
+)
+
+
+def check_read_starvation(view: Mapping[str, object] | None) -> list[Check]:
+    """The `read-starvation` attention rows: fail while a project starves.
+
+    No row without a reading or while every project syncs within its
+    share. A project starved of GitHub reads for at least the
+    record's consecutive-pass threshold fails naming the project, the
+    count and the carried repos, so the existing fail-only attention
+    seam (`needsyou.doctor_failing`, read by the dashboard band and
+    the needs-you list) carries it; the exit code follows the
+    documented failing-check rule. An unreadable record fails with
+    the loader's exact message instead.
+    """
+    if view is None or not isinstance(view, dict):
+        return []
+    if "error" in view:
+        error = view["error"]
+        if not isinstance(error, str) or not error:
+            error = "unknown read-starvation reading"
+        return [Check("read-starvation", "fail", error, _STARVATION_INPUT_FIX)]
+    passes = view.get("passes")
+    if isinstance(passes, bool) or not isinstance(passes, int) or passes < 1:
+        return [
+            Check(
+                "read-starvation",
+                "fail",
+                "unknown read-starvation reading",
+                _STARVATION_INPUT_FIX,
+            )
+        ]
+    starved = view.get("starved")
+    if not isinstance(starved, dict):
+        return [
+            Check(
+                "read-starvation",
+                "fail",
+                "unknown read-starvation reading",
+                _STARVATION_INPUT_FIX,
+            )
+        ]
+    rows = []
+    for name in sorted(starved):
+        entry = starved[name]
+        if not isinstance(entry, dict):
+            return [
+                Check(
+                    "read-starvation",
+                    "fail",
+                    "unknown read-starvation reading",
+                    _STARVATION_INPUT_FIX,
+                )
+            ]
+        consecutive = entry.get("consecutive")
+        if isinstance(consecutive, bool) or not isinstance(consecutive, int):
+            return [
+                Check(
+                    "read-starvation",
+                    "fail",
+                    "unknown read-starvation reading",
+                    _STARVATION_INPUT_FIX,
+                )
+            ]
+        if consecutive < passes:
+            continue
+        repos = entry.get("repos")
+        if isinstance(repos, bool) or not isinstance(repos, int) or repos < 0:
+            return [
+                Check(
+                    "read-starvation",
+                    "fail",
+                    "unknown read-starvation reading",
+                    _STARVATION_INPUT_FIX,
+                )
+            ]
+        noun = "repo" if repos == 1 else "repos"
+        rows.append(
+            Check(
+                "read-starvation",
+                "fail",
+                f"project {name} starved of GitHub reads "
+                f"{consecutive} consecutive passes "
+                f"({repos} {noun} carry over)",
+                _READ_STARVATION_FIX,
+            )
+        )
+    return rows
+
+
 #: How many flagged tickets one `held-tickets` row names before counting the rest.
 _SHOWN_HELD = 5
 
@@ -1206,6 +1310,95 @@ def check_held_tickets(label, *, max_age_s, open_store, now) -> list[Check]:
             "warn",
             f"{len(flagged)} held {tickets} need attention: {shown}{tail}",
             "review each held ticket, then drop the hold label or close it",
+        )
+    ]
+
+
+#: How many flagged tickets one `ticket-lint` row names before counting the rest.
+_SHOWN_TICKET_LINT = 5
+
+#: The lint rules the doctor row runs: bare refs, dependency wording
+#: and loop pickup. R1 stays out (its findings would print private
+#: data into a health report) and R4 stays out (it is for drafts).
+_TICKET_LINT_RULES = ("R2", "R3", "R5")
+
+
+def check_ticket_lint(open_store) -> list[Check]:
+    """The `ticket-lint` attention row from the store's open tickets.
+
+    No row without a store seam. Otherwise one warn row names the open
+    tickets failing the R2/R3/R5 ticket checks (count and the first few
+    numbers, with the exact fix line), or one ok row when nothing
+    qualifies. Kinds resolve from the store's own issue and pull rows,
+    so the row costs no GitHub calls. Advisory, never an error: even an
+    unreadable store only warns, so the row never flips the exit code.
+    """
+    if open_store is None:
+        return []
+    try:
+        with open_store() as handle:
+            kinds = {}
+            for row in handle.items():
+                kinds.setdefault((row.repo, row.number), getattr(row, "kind", "issue") or "issue")
+            try:
+                pulls = handle.poll_snapshot()
+            except Exception:  # noqa: BLE001 - without pulls every ref reads as missing
+                pulls = ()
+            for pull in pulls or ():
+                if getattr(pull, "kind", "") == "pr":
+                    kinds.setdefault((pull.repo, pull.number), "pr")
+            lookup = ticketlint.kinds_tracker(kinds)
+            flagged = []
+            for row in handle.items(state="open"):
+                if getattr(row, "kind", "issue") != "issue":
+                    continue
+                extra = row.extra if isinstance(row.extra, dict) else {}
+                found = ticketlint.lint(
+                    row.body or "",
+                    repo=row.repo,
+                    labels=tuple(row.labels or ()),
+                    priority=row.priority if isinstance(row.priority, str) else "",
+                    milestone=extra.get("milestone"),
+                    tracker=lookup,
+                    rules=_TICKET_LINT_RULES,
+                )
+                # R3 lists every wording so the author confirms it: a proper
+                # `Depends on:` line always reports "declares a dependency".
+                # That confirmation is not a failure the row should chase,
+                # so a pure-confirmation R3 never flags the ticket. The
+                # question goes to the structured check, never the
+                # finding's English detail, so a rewording cannot re-flag
+                # every properly-declared ticket.
+                body = row.body or ""
+                found = [
+                    item
+                    for item in found
+                    if not (item.rule == "R3" and not ticketlint.r3_has_undeclared(body))
+                ]
+                if found:
+                    flagged.append((row.repo, row.number))
+    except Exception as err:
+        return [
+            Check(
+                "ticket-lint",
+                "warn",
+                f"cannot assess the open tickets: {err}",
+                "make the state dir usable, then run `korapy doctor` again",
+            )
+        ]
+    flagged.sort()
+    if not flagged:
+        return [Check("ticket-lint", "ok", "no open tickets fail the ticket lint (R2/R3/R5)", "")]
+    shown = "; ".join(f"{repo}#{number}" for repo, number in flagged[:_SHOWN_TICKET_LINT])
+    rest = len(flagged) - _SHOWN_TICKET_LINT
+    tail = f" and {rest} more" if rest > 0 else ""
+    tickets = "ticket" if len(flagged) == 1 else "tickets"
+    return [
+        Check(
+            "ticket-lint",
+            "warn",
+            f"{len(flagged)} open {tickets} fail the ticket lint (R2/R3/R5): {shown}{tail}",
+            "run `korapy ticket lint --repo REPO N` for each listed ticket",
         )
     ]
 
@@ -1708,6 +1901,7 @@ def run_checks(env: Env, *, now: float | None = None) -> list[Check]:
         ),
         *check_day_cap(env.day_cap_view),
         *check_starvation(env.starvation_view),
+        *check_read_starvation(env.read_starvation_view),
         *_check_area_sites(env.area_sites),
         *_check_merge_auto(env.merge_auto_sites),
         *check_freeze(env.freeze_view, env.freeze_max_age_s),
@@ -1717,6 +1911,7 @@ def run_checks(env: Env, *, now: float | None = None) -> list[Check]:
             open_store=env.board_open_store,
             now=moment,
         ),
+        *check_ticket_lint(env.board_open_store),
         *_check_readers(env.reader_errors),
         *check_quota(env.quota_view),
         _check_registry(env.registry_rows, env.registry_error),
@@ -2865,6 +3060,47 @@ def load_starvation_view(log_path=None, state_path=None) -> dict | None:
     return {"episode": episode}
 
 
+def load_read_starvation_view(path=None) -> dict | None:
+    """The per-project read-starvation reading for the live report, or None.
+
+    `{"passes": ..., "starved": ...}` carries the consecutive counts
+    the pass recorded ({} when every project syncs within its share);
+    `{"error": ...}` carries the exact message when the record is
+    unreadable or corrupt, so the row fails closed. A missing file
+    reads as no reading (no pass has recorded any starvation yet).
+    Only the CLI calls this with the default; tests inject the view
+    directly or pass temporary paths.
+    """
+    target = path if path is not None else drivestate.read_starvation_path()
+    try:
+        with open(target, encoding="utf-8") as handle:
+            raw = json.load(handle)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return {"error": f"read-starvation record {target} is unreadable"}
+    except ValueError:
+        return {"error": f"read-starvation record {target} is corrupt"}
+    if not isinstance(raw, dict):
+        return {"error": f"read-starvation record {target} is corrupt"}
+    passes = raw.get("passes")
+    if isinstance(passes, bool) or not isinstance(passes, int) or passes < 1:
+        return {"error": f"read-starvation record {target} is corrupt"}
+    starved = raw.get("starved")
+    if not isinstance(starved, dict):
+        return {"error": f"read-starvation record {target} is corrupt"}
+    for entry in starved.values():
+        if not isinstance(entry, dict):
+            return {"error": f"read-starvation record {target} is corrupt"}
+        consecutive = entry.get("consecutive")
+        if isinstance(consecutive, bool) or not isinstance(consecutive, int) or consecutive < 1:
+            return {"error": f"read-starvation record {target} is corrupt"}
+        repos = entry.get("repos")
+        if isinstance(repos, bool) or not isinstance(repos, int) or repos < 0:
+            return {"error": f"read-starvation record {target} is corrupt"}
+    return {"passes": passes, "starved": dict(starved)}
+
+
 def load_project_problems() -> list[str]:
     """The registry problems for the live report: bad files and policy
     entries that do not resolve. A gathering failure is one problem
@@ -3384,6 +3620,7 @@ def production_env() -> Env:
         pass_view=load_pass_view(),
         day_cap_view=load_day_cap_view(resolved),
         starvation_view=load_starvation_view(),
+        read_starvation_view=load_read_starvation_view(),
         freeze_view=load_freeze_view(resolved),
         freeze_max_age_s=freeze_max_age_s,
         held_label=held_label,

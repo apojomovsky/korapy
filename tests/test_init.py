@@ -320,6 +320,7 @@ TAIL = """# Defaults: uncomment to override.
 # drive.period = "5min"  # systemd timespan the installed timer waits after one pass ends before it starts the next
 # drive.pulls_max_calls = 20  # max GitHub calls one pass spends listing open pulls plus recently updated closed pulls (tickets past the cap fail closed)
 # drive.rest_max_calls = 300  # max REST calls one pass spends through its trackers (loop reads and writes; agent and forge-action calls draw the reserved share instead; the rest carries to the next pass)
+# drive.sync_order = 0  # this project's position in the pass's sync order (lower syncs first; ties and the default 0 keep the registration order)
 #
 # [eligibility]
 # eligibility.milestone_first = false  # order one project's start requests by milestone first (earliest due date, then version title, unmilestoned and closed-milestone last) instead of by priority alone
@@ -333,6 +334,7 @@ TAIL = """# Defaults: uncomment to override.
 # git.worktrees = ".worktrees/"  # worktree root, relative to the clone
 #
 # [github]
+# github.refill_per_min = 60  # points a minute the shared GitHub bucket refills (the bucket rate the pass's read allowance spends against; more than the hourly budget sustains over an hour is a configuration error)
 # github.retry_max_wait_s = 1800  # seconds a GitHub call may wait out a rate limit for its reset before giving up (exit 3)
 # github.transport = "http"  # GitHub API transport for the loop's read paths: stdlib HTTPS or the gh subprocess
 #
@@ -531,6 +533,7 @@ commits.conventional = false
 # drive.period = "5min"  # systemd timespan the installed timer waits after one pass ends before it starts the next
 # drive.pulls_max_calls = 20  # max GitHub calls one pass spends listing open pulls plus recently updated closed pulls (tickets past the cap fail closed)
 # drive.rest_max_calls = 300  # max REST calls one pass spends through its trackers (loop reads and writes; agent and forge-action calls draw the reserved share instead; the rest carries to the next pass)
+# drive.sync_order = 0  # this project's position in the pass's sync order (lower syncs first; ties and the default 0 keep the registration order)
 #
 # [eligibility]
 # eligibility.milestone_first = false  # order one project's start requests by milestone first (earliest due date, then version title, unmilestoned and closed-milestone last) instead of by priority alone
@@ -543,6 +546,7 @@ commits.conventional = false
 # git.worktrees = ".worktrees/"  # worktree root, relative to the clone
 #
 # [github]
+# github.refill_per_min = 60  # points a minute the shared GitHub bucket refills (the bucket rate the pass's read allowance spends against; more than the hourly budget sustains over an hour is a configuration error)
 # github.retry_max_wait_s = 1800  # seconds a GitHub call may wait out a rate limit for its reset before giving up (exit 3)
 # github.transport = "http"  # GitHub API transport for the loop's read paths: stdlib HTTPS or the gh subprocess
 #

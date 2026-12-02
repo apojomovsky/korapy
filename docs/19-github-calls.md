@@ -129,9 +129,14 @@ dispatched command past any flags (`gh pr --repo o/r merge` reads as
 `pr merge`, refused; `gh pr --repo o/r view` reads as `pr view`,
 allowed), exit 4 naming the role, the command and the allow-list
 module. Bare alias names read as unknown groups and are refused, and
-direct `api` writes stay closed; korapy's own verbs
-stay exempt by parentage (a forged paced marker never exempts) and
-operator shells without a session keep today's behaviour.
+direct `api` writes stay closed; korapy's own paced calls and
+its token fetch never enter the shim (both exec the real `gh`
+past every wrapper, so no exported variable can exempt a call),
+while any other unpaced `gh` call still goes through PATH and
+meets the allow list below (only allowlisted shapes such as
+`auth status` survive it), and a shell without a session reads
+as the worker role, so unsetting variables never escapes the
+list (operators keep the shim off their PATH).
 
 ## 2. Verbs for what the scripts do
 
@@ -343,6 +348,34 @@ cache. `docs/commands.md` updates ride with the verb PRs.
 4. Follow-up only: batching, if a `gh-calls --by-shape`
    measurement shows many small reads for one purpose with no
    single call answering it.
+
+## 7. Per-project read shares
+
+Two projects on one host starved the second project in every pass:
+the first project's loop reads spent the whole pass allowance
+(`drive.rest_max_calls`, 300 by default) and the shared bucket sat
+at the agent reserve, so every later read failed with a loop-share
+refusal while the reported GitHub budget stayed healthy. The pass
+now divides its read allowance between the registered projects by
+their `[resources]` weight through the one weight resolver, with a
+per-project floor, so none is starved; idle projects (no driven
+repos this pass) lend their share to the active ones. Projects sync
+in a stated order (the per-project `drive.sync_order` setting,
+lower first, default the registration order), the order shows in
+`drive --plan`, and a project starved of its share in the previous
+pass syncs first in the next; passes that starve the same set
+rotate who runs first instead of repeating the same loser by
+position. The bucket refill rate is the
+`github.refill_per_min` setting (default 60, unchanged): it must
+not exceed what the hourly budget sustains over an hour. A repo the
+shared bucket refuses (the loop-share refusal) collapses like a
+spent slice even with slice calls left, and a board poll's GraphQL
+counts against its project's slice, as does a labels project's
+spend on the `gh` fallback transport, so no spend stays invisible
+to the shares. A project starved on consecutive passes is recorded
+under the drive dir and announced by the `read-starvation` doctor
+row and one pass-summary line per project instead of one line per
+repo.
 
 ## Options:
 

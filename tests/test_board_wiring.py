@@ -619,11 +619,13 @@ class ProductionTrackersTest(WiringCase):
     def test_rest_budget_stops_board_per_item_reads(self):
         """A spent pass budget stops the board poll's per-item REST reads.
 
-        The poll fails with a ``TrackerError`` naming the cap (the way
-        any other outage reads) instead of reading past it, so the sync
-        step reports it and carries the rest to the next pass. Fakes
-        only: the ``gh`` runner is a scripted double, so no subprocess
-        runs.
+        The poll's own GraphQL counts against the same budget (its
+        schema and items reads spend the shared bucket past the
+        slice otherwise); the poll then fails with a ``TrackerError``
+        naming the cap (the way any other outage reads) instead of
+        reading past it, so the sync step reports it and carries the
+        rest to the next pass. Fakes only: the ``gh`` runner is a
+        scripted double, so no subprocess runs.
         """
         from typing import cast
 
@@ -632,7 +634,7 @@ class ProductionTrackersTest(WiringCase):
         from korapy.github import transport as ghtransport
         from tests.test_board_reader import item_node, items_payload
 
-        budget = trackers.RestBudget(1)
+        budget = trackers.RestBudget(3)
         run = BoardFakeRun()
         run.script("BoardSchemaByNumber", [schema_payload(*full_schema_fields())])
         changed = "2026-10-28T13:00:00Z"
@@ -661,8 +663,8 @@ class ProductionTrackersTest(WiringCase):
                     tracker = cast(trackers.BoardBackedTracker, mapping["demo"].tracker)
                     with self.assertRaises(iface.TrackerError) as caught:
                         tracker.poll(tracker.board_schema(), max_pages=10, stored={})
-        self.assertIn("rest budget spent (cap 1", str(caught.exception))
-        self.assertEqual(budget.spent, 1)
+        self.assertIn("rest budget spent (cap 3", str(caught.exception))
+        self.assertEqual(budget.spent, 3)
         rest = [args for args, _ in run.calls if args[1] != "graphql"]
         self.assertEqual(rest, [["api", f"repos/{DEMO}/issues/1"]])
 

@@ -858,6 +858,7 @@ means. The diagnostic commands only read; `mirror` and `sync` write.
 | Nothing starts | `korapy drive --plan` | The candidate table names one reason per ticket. `0 candidate(s)` with exit 0 means nothing is eligible, not that the loop is broken. A `paused:` line means the pause file is in place. |
 | Still nothing, no reason above | `korapy doctor` | A `fail` row stops the loop before tickets: fix the named row first, usually registration, quota readers or the tracker. |
 | A worker restarts or looks wedged | `korapy tail REPO N` | Shows the newest worker session. Pair it with `korapy agent list`: an agent the registry calls stale died without closing, and the next pass restarts its work. |
+| A ticket never starts | `korapy ticket lint --repo R N` | Names what the loop trips on before it files or while the ticket sits open: privacy (R1), a bare ref to a pull request or nothing (R2), dependency wording that creates no dependency (R3), missing acceptance (R4), or a missing type, priority or milestone (R5). |
 | A claim looks stuck | `korapy drive --plan` | The next live pass releases dead claims itself and prints whom it released, keeping the epoch. In hub mode, `korapy hub release REPO N` force-releases one ticket now. |
 | The host looks overloaded | `korapy snapshot` | The `pressure` line and the `resources` charges say whether load, memory or the budget is the ceiling. `korapy disk` adds the reclaim plan, largest first. Launches refused by either read exit 75. |
 | GitHub rate limits | `korapy gh-calls --since 1h` | Per-caller and per-minute totals with throttled calls and query shapes. `korapy mirror` exits 3 when a rate limit stops the pass with nothing sent; `korapy sync` exits 3 when the tracker is unreachable. |
@@ -866,6 +867,7 @@ means. The diagnostic commands only read; `mirror` and `sync` write.
 ```sh
 korapy drive --plan
 korapy doctor
+korapy ticket lint --repo R N
 korapy tail REPO N
 korapy agent list
 korapy snapshot

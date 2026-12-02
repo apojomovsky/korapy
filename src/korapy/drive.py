@@ -24,6 +24,7 @@ import argparse
 import hashlib
 import io
 import json
+import math
 import os
 import re
 import socket
@@ -33,6 +34,7 @@ import time
 import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
+from typing import NamedTuple
 
 from korapy import (
     accounts,
@@ -98,6 +100,7 @@ pause_path = drivestate.pause_path
 day_path = drivestate.day_path
 starve_path = drivestate.starve_path
 starve_state_path = drivestate.starve_state_path
+read_starvation_path = drivestate.read_starvation_path
 log_event = drivestate.log_event
 pause_reason = drivestate.pause_reason
 read_day_count = drivestate.read_day_count
@@ -180,6 +183,18 @@ settings.register(
     "and writes; agent and forge-action calls draw the reserved share "
     "instead; the rest carries to the next pass)",
     check=_positive_calls,
+)
+
+#: The default sync position: with no stated order every project
+#: ties, and ties keep the registration order.
+DEFAULT_SYNC_ORDER = 0
+
+settings.register(
+    "drive.sync_order",
+    int,
+    DEFAULT_SYNC_ORDER,
+    "this project's position in the pass's sync order (lower syncs "
+    "first; ties and the default 0 keep the registration order)",
 )
 
 settings.register(
@@ -1984,6 +1999,180 @@ def driving_project(driven, repo) -> str:
     return ""
 
 
+#: The floor of every active project's read share, in REST calls: a
+#: feed page, a pulls listing and an audit re-read for at least one
+#: repo, so a light project still syncs something every pass while
+#: the heavy projects divide the remainder by weight.
+READ_SHARE_FLOOR = 10
+
+#: The marker of a spent read share in a sync error line: the only
+#: text `RestBudget.wrap` refuses with, so the sync can tell a spent
+#: share from a genuine tracker failure.
+SHARE_SPENT_MARKER = "rest budget spent"
+
+#: The marker of the shared bucket's loop-share refusal in a sync
+#: error line: the pacer fails loop-class reads that would dip into
+#: the reserve kept for agent calls, so a line carrying this reads as
+#: share starvation too, even when the project's own slice is intact.
+LOOP_SHARE_MARKER = "loop share exhausted"
+
+
+def _checked_weight(name, weight):
+    """`weight` as a usable share weight, else ValueError. Pure."""
+    if isinstance(weight, bool) or not isinstance(weight, (int, float)):
+        raise ValueError(f"read share weight for {name!r} must be a number, not {weight!r}")
+    if not math.isfinite(weight) or weight < 0:
+        raise ValueError(f"read share weight for {name!r} must be zero or more")
+    return float(weight)
+
+
+def read_allowance_shares(weights, total, *, floor=READ_SHARE_FLOOR) -> dict:
+    """The pass's read allowance divided between projects, in calls. Pure.
+
+    `weights` maps each active project (no entry means idle: its
+    allowance is borrowed by the active projects) to its
+    `[resources]` weight, read through the one weight resolver; `total`
+    is the pass's allowance (`drive.rest_max_calls`); `floor` is the
+    per-project minimum, so none is starved. Shares follow weights
+    over the remainder past every floor; the leftover calls go to the
+    largest fractional shares, ties by name, so the division sums to
+    `total`. A total below every floor still gives each project its
+    floor: overspending the cap beats starving a project outright.
+    """
+    if isinstance(total, bool) or not isinstance(total, int) or total < 1:
+        raise ValueError(f"read allowance total must be a positive integer, not {total!r}")
+    if isinstance(floor, bool) or not isinstance(floor, int) or floor < 0:
+        raise ValueError(f"read share floor must be zero or more, not {floor!r}")
+    checked = {name: _checked_weight(name, weight) for name, weight in dict(weights or {}).items()}
+    if not checked:
+        return {}
+    shares = {name: floor for name in checked}
+    remaining = total - floor * len(checked)
+    if remaining <= 0:
+        return shares
+    whole = math.fsum(checked.values())
+    if whole <= 0:
+        exact = {name: remaining / len(checked) for name in checked}
+    else:
+        exact = {name: remaining * weight / whole for name, weight in checked.items()}
+    taken = {name: int(exact[name]) for name in checked}
+    leftover = remaining - sum(taken.values())
+    ranked = sorted(checked, key=lambda name: (taken[name] - exact[name], name))
+    for name in ranked[:leftover]:
+        taken[name] += 1
+    return {name: shares[name] + taken[name] for name in checked}
+
+
+def sync_order_for(registered):
+    """Per-project `drive.sync_order`: `{name: order}`.
+
+    The one resolver for the stated sync order, so the claiming pass
+    and the plan agree: lower syncs first, ties keep the given
+    sequence and the default keeps the registration order. It reads
+    each project's settings file, like the area configs do. A project
+    whose settings fail to load is left out of the map and reads as
+    the default: the same broken file already fails the pass
+    elsewhere, so this reader adds no second problem for it.
+    """
+    orders = {}
+    for project in registered or ():
+        try:
+            resolved = settings.load(root=project.root)
+        except settings.SettingsError:
+            continue
+        orders[project.name] = resolved["drive.sync_order"]
+    return orders
+
+
+def _checked_order(name, order):
+    """`order` as a usable sync position, else ValueError. Pure."""
+    if isinstance(order, bool) or not isinstance(order, int):
+        raise ValueError(f"sync order for {name!r} must be an integer, not {order!r}")
+    return order
+
+
+def ordered_projects(names, *, orders=None, starved_first=()) -> list:
+    """Project names in pass order: stated order, starved first. Pure.
+
+    The base order is the stated one (lower `drive.sync_order`
+    first, ties keeping the given sequence); without positions the
+    given sequence stands, so callers pass the registration order.
+    Projects starved of their read share in the previous pass move to
+    the front in the record's order, so passes that starve the same
+    set alternate who runs first instead of repeating the same loser
+    by position (the reader hands the record order already rotated).
+    Unknown names in either map are ignored, never invented.
+    """
+    base = list(names or ())
+    if orders:
+        checked = {name: _checked_order(name, order) for name, order in orders.items()}
+        base = sorted(base, key=lambda name: checked.get(name, DEFAULT_SYNC_ORDER))
+    if isinstance(starved_first, str):
+        raise ValueError(f"starved projects must be names, not {starved_first!r}")
+    try:
+        wanted = list(starved_first or ())
+        starred = set(wanted)
+    except TypeError:
+        raise ValueError(f"starved projects must be names, not {starved_first!r}") from None
+    known = set(base)
+    front = [name for name in dict.fromkeys(wanted) if name in known]
+    return front + [name for name in base if name not in starred]
+
+
+def _sync_targets(repos, driven, project_order=None) -> list:
+    """`[(project, repo)]` in pass order for one sync walk. Pure.
+
+    Projects run in the given order (driven projects missing from it
+    follow sorted by name); repos sort within their project. Repos no
+    project drives sync first under "", so a mis-scoped row surfaces
+    before the shares spend instead of hiding behind them. That group
+    stays uncapped (no slice watches ""), like its pull reads, which
+    take the fallback runner: a spent share elsewhere never collapses
+    an undriven repo's lines the way it does for a mapped project.
+    """
+    order = list(project_order) if project_order is not None else sorted(driven)
+    seen = set(order)
+    sequence = [name for name in order if name in driven]
+    sequence += [name for name in sorted(driven) if name not in seen]
+    by_project: dict = {}
+    for repo in repos:
+        by_project.setdefault(driving_project(driven, repo), []).append(repo)
+    targets = []
+    if "" in by_project:
+        targets.extend(("", repo) for repo in sorted(by_project.pop("")))
+    for name in sequence:
+        if name in by_project:
+            targets.extend((name, repo) for repo in sorted(by_project.pop(name)))
+    for name in sorted(by_project):
+        targets.extend((name, repo) for repo in sorted(by_project[name]))
+    return targets
+
+
+def _starved_first_names(path) -> list:
+    """Projects the last pass starved of reads, rotated, else [].
+
+    Reads the record file: a missing file reads as no starvation (no
+    pass has recorded any yet); an unreadable or corrupt one reads as
+    none too, so the pass still syncs in its stated order and the
+    doctor fails closed on the same file. Names keep the record's
+    order with the first-served moved last, so passes that starve the
+    same set alternate who runs first instead of repeating the same
+    loser by position.
+    """
+    try:
+        with open(path, encoding="utf-8") as handle:
+            raw = json.load(handle)
+    except (OSError, ValueError):
+        return []
+    if not isinstance(raw, dict):
+        return []
+    starved = raw.get("starved")
+    if not isinstance(starved, dict):
+        return []
+    names = list(starved)
+    return names[1:] + names[:1]
+
+
 def settle_research(
     store,
     tracker_factory,
@@ -3009,6 +3198,8 @@ def _pass(
     held_worktrees=None,
     load_per_cpu=None,
     max_load_factor=None,
+    project_order=None,
+    read_starvation_path=None,
 ) -> int:
     """One read-only pass: join eligibility to store rows, gate, print.
 
@@ -3039,6 +3230,10 @@ def _pass(
     nothing) keeps each project on its own repositories, and each
     project with a dropped row prints how many foreign rows it
     ignored. `as_json` prints the JSON document instead of the table.
+    `project_order` (None prints no order line) is the stated project
+    sequence the plan shows, boosted by the projects the
+    `read_starvation_path` record names as starved last pass; the plan
+    reads that record only, never writes it.
     """
     table, problems, pulls_calls, pulls_limited, fatal = plan_rows(
         store,
@@ -3068,6 +3263,13 @@ def _pass(
     )
     if fatal is not None:
         return fatal
+    if project_order is not None:
+        starred = (
+            _starved_first_names(read_starvation_path) if read_starvation_path is not None else []
+        )
+        shown = ordered_projects(list(project_order), starved_first=starred)
+        if shown:
+            print(f"korapy drive: sync order: {', '.join(shown)}", file=err)
     if as_json:
         out.write(
             render_json(table, label=label, pulls_calls=pulls_calls, pulls_limited=pulls_limited)
@@ -3211,6 +3413,57 @@ def production_plan_inputs(*, now, git=None):
     )
 
 
+def _without_share_spent(lines, slice_budget) -> tuple:
+    """`(kept, spent)` splitting a spent share from genuine failures. Pure.
+
+    Lines carrying a share marker read as share starvation, not
+    failure: the pass collapses them into its one line per project
+    instead of failing the repo. The slice marker only counts once
+    the slice is exhausted; the bucket marker counts whenever a
+    slice watches the repo, since the shared bucket can sit at its
+    reserve while the slice still holds calls. Anything else (or any
+    line when no slice watches this repo) stays a genuine failure.
+    """
+    if slice_budget is None:
+        return list(lines), False
+    exhausted = bool(slice_budget.exhausted)
+    kept = []
+    spent = False
+    for line in lines:
+        if LOOP_SHARE_MARKER in line:
+            spent = True
+        elif SHARE_SPENT_MARKER in line and exhausted:
+            spent = True
+        else:
+            kept.append(line)
+    return kept, spent
+
+
+def _note_starved(starved, project, count=1) -> None:
+    """Count `count` share-starved repos for `project`, when recorded."""
+    if starved is None or not project:
+        return
+    starved[project] = starved.get(project, 0) + count
+
+
+class _SummedBudget(NamedTuple):
+    """The pass's summed read spend, cap and exhaustion over every slice."""
+
+    spent: int
+    max_calls: int
+    exhausted: bool
+
+
+def _summed_budget(project_budgets) -> _SummedBudget:
+    """One budget's spend, cap and exhaustion over every project slice. Pure."""
+    budgets = list((project_budgets or {}).values())
+    return _SummedBudget(
+        spent=sum(budget.spent for budget in budgets),
+        max_calls=sum(budget.max_calls for budget in budgets),
+        exhausted=any(budget.exhausted for budget in budgets),
+    )
+
+
 def sync_all(
     store,
     tracker_factory,
@@ -3220,6 +3473,10 @@ def sync_all(
     pulls_max_calls=None,
     audit_per_pass=None,
     rest_budget=None,
+    driven=None,
+    project_order=None,
+    project_budgets=None,
+    starved=None,
 ):
     """Sync every repo with cached rows, each through its own tracker.
 
@@ -3243,7 +3500,23 @@ def sync_all(
     rest carries to the next pass. A budget-skipped repo is not marked
     failed, so the scans still decide from its kept rows that pass;
     under chronic saturation those trailing repos age without bound
-    while the scans decide on them. Returns
+    while the scans decide on them. ``driven`` (None walks every repo
+    with cached rows in name order, exactly as before) switches the
+    walk to project mode: ``{project name: tracker repos it drives}``
+    through the one ``driven_repos`` resolver, visited project by
+    project in ``project_order`` (None reads name order, the
+    registration order) with repos sorted inside each project.
+    ``project_budgets`` (None leaves every project uncapped) is
+    ``{project name: RestBudget}`` slicing the pass allowance between
+    projects: a project whose slice is spent skips its remaining
+    repos quietly, and a repo that spends the slice mid-sync collapses
+    its spent lines instead of failing, so one project's exhaustion
+    never fails the pass or the other projects. A repo the shared
+    bucket refuses (the loop-share refusal) collapses the same way
+    even with slice calls left, and both refusals record the project
+    as starved. ``starved`` (None records nothing) gathers
+    ``{project name: repos carried}`` for the pass summary and the
+    read-starvation record. Returns
     (seen, errors, store_errors, refused, adopt_errors, status_errors,
     adopted, written, audit_errors): the rows the feed and board steps
     applied (audit re-reads never count, so an idle pass over a seeded
@@ -3305,9 +3578,27 @@ def sync_all(
             # report it as the pass's store line (exit 4 with nothing
             # synced) instead of raising past the caller.
             return 0, [], [str(err)], [], [], [], (), (), (), ()
-    for repo in sorted(repos):
+    if driven is None:
+        targets = [(None, repo) for repo in sorted(repos)]
+    else:
+        targets = _sync_targets(repos, driven, project_order)
+    outstanding: dict = {}
+    for project, _repo in targets:
+        outstanding[project] = outstanding.get(project, 0) + 1
+    skipped: set = set()
+    for project, repo in targets:
         if rest_budget is not None and rest_budget.exhausted:
             break
+        slice_budget = (project_budgets or {}).get(project)
+        if project in skipped:
+            outstanding[project] -= 1
+            continue
+        if slice_budget is not None and slice_budget.exhausted:
+            skipped.add(project)
+            _note_starved(starved, project, outstanding[project])
+            outstanding[project] = 0
+            continue
+        outstanding[project] -= 1
         try:
             tracker = tracker_factory(repo)
         except KeyError:
@@ -3329,12 +3620,20 @@ def sync_all(
             cursor=store.get_cursor(repo, sync.CURSOR_NAME),
         )
         seen += result.items_seen
-        errors.extend(result.errors)
+        fed_errors, fed_spent = _without_share_spent(result.errors, slice_budget)
+        errors.extend(fed_errors)
         refused.extend(result.refused)
         store_errors.extend(result.store_errors)
-        if result.errors or result.read_refused:
+        if fed_spent:
+            _note_starved(starved, project)
+        if fed_errors or result.read_refused:
             failed.add(repo)
-        if not result.errors and not result.refused and not result.store_errors:
+        if (
+            not fed_errors
+            and not result.refused
+            and not result.store_errors
+            and not (slice_budget is not None and slice_budget.exhausted)
+        ):
             rolling = sync.audit_repo(
                 store,
                 tracker,
@@ -3343,9 +3642,12 @@ def sync_all(
                 now=now,
                 limit=audit_per_pass,
             )
-            audit_errors.extend(rolling.errors)
+            audit_kept, audit_spent = _without_share_spent(rolling.errors, slice_budget)
+            audit_errors.extend(audit_kept)
             audit_errors.extend(rolling.refused)
             audit_errors.extend(rolling.store_errors)
+            if audit_spent:
+                _note_starved(starved, project)
         if not trackers.is_board_tracker(tracker):
             continue
         try:
@@ -3357,8 +3659,12 @@ def sync_all(
             store_errors.append(f"{repo}: {err}")
             continue
         except iface.TrackerError as err:
-            errors.append(f"{repo}: {err}")
-            failed.add(repo)
+            schema_kept, schema_spent = _without_share_spent([f"{repo}: {err}"], slice_budget)
+            errors.extend(schema_kept)
+            if schema_spent:
+                _note_starved(starved, project)
+            if schema_kept:
+                failed.add(repo)
             continue
         board_result = sync.sync_board_repo(
             store,
@@ -3371,14 +3677,19 @@ def sync_all(
             pulls_max_calls=pulls_max_calls,
         )
         seen += board_result.items_seen
-        errors.extend(board_result.errors)
+        board_kept, board_spent = _without_share_spent(board_result.errors, slice_budget)
+        errors.extend(board_kept)
         refused.extend(board_result.refused)
         store_errors.extend(board_result.store_errors)
-        adopt_errors.extend(board_result.adopt_errors)
-        status_errors.extend(board_result.status_errors)
+        adopt_kept, adopt_spent = _without_share_spent(board_result.adopt_errors, slice_budget)
+        adopt_errors.extend(adopt_kept)
+        status_kept, status_spent = _without_share_spent(board_result.status_errors, slice_budget)
+        status_errors.extend(status_kept)
         adopted.extend(board_result.adopted)
         written.extend(board_result.status_written)
-        if board_result.errors or board_result.read_refused:
+        if board_spent or adopt_spent or status_spent:
+            _note_starved(starved, project)
+        if board_kept or board_result.read_refused:
             failed.add(repo)
     return (
         seen,
@@ -7096,6 +7407,38 @@ def _record_starvation(
     )
 
 
+def _record_read_starvation(path, read_starved, *, now, passes, err) -> None:
+    """Fold this pass's share-starved projects into the read record. Impure.
+
+    None path records nothing. The stored consecutive counts survive
+    across passes, so the next pass serves the starved projects first
+    and the doctor names a project only after `passes` consecutive
+    starved passes; a pass with nothing starved clears the record, so
+    recovery is quiet. A missing file reads as no prior starvation.
+    A present-but-unreadable file warns and starts over, while the
+    doctor fails closed on the same file; a write failure warns and
+    the pass continues.
+    """
+    if path is None:
+        return
+    try:
+        with open(path, encoding="utf-8") as handle:
+            previous = json.load(handle)
+    except FileNotFoundError:
+        previous = None
+    except (OSError, ValueError) as problem:
+        print(f"korapy drive: cannot read read-starvation state: {problem}", file=err)
+        previous = None
+    state = starve.update_read_starvation(previous, read_starved, passes=passes, at=now)
+    try:
+        if state["starved"]:
+            starve.save_state(path, state)
+        else:
+            starve.clear_state(path)
+    except OSError as problem:
+        print(f"korapy drive: cannot record read starvation: {problem}", file=err)
+
+
 def _record_paused_starvation(*, log_path, state_path, reason, now, passes, renotify_s, send, err):
     """Append one paused pass line and fold it into the episode. Impure.
 
@@ -7204,6 +7547,9 @@ def _launching_pass(
     starve_send=None,
     starve_passes=None,
     starve_renotify_s=None,
+    project_order=None,
+    project_budgets=None,
+    read_starvation_path=None,
 ) -> int:
     """One claiming pass: sync, release, gate, claim, launch, merge, mirror, print.
 
@@ -7297,6 +7643,9 @@ def _launching_pass(
             starve_send=starve_send,
             starve_passes=starve_passes,
             starve_renotify_s=starve_renotify_s,
+            project_order=project_order,
+            project_budgets=project_budgets,
+            read_starvation_path=read_starvation_path,
         )
     except Exception as problem:
         print(f"korapy drive: pass failed: {problem}", file=err)
@@ -7401,6 +7750,9 @@ def _launching_pass_body(
     starve_send=None,
     starve_passes=None,
     starve_renotify_s=None,
+    project_order=None,
+    project_budgets=None,
+    read_starvation_path=None,
 ) -> int:
     """One claiming pass: sync, release, gate, claim, launch, merge, mirror, print.
 
@@ -7480,6 +7832,16 @@ def _launching_pass_body(
     prints nothing) caps the pass's REST calls through its trackers;
     the pass prints its spend, and a pass past its budget stops its
     loop reads early while the rest carries to the next pass.
+    `project_budgets` (None syncs uncapped exactly as before) is
+    `{project name: RestBudget}` slicing that allowance between
+    projects in `project_order` (None reads name order): a project
+    whose slice is spent skips its remaining repos quietly, a repo
+    that spends the slice mid-sync collapses its spent lines instead
+    of failing, a repo the shared bucket refuses collapses the same
+    way, and the pass prints one line per starved project.
+    `read_starvation_path` (None records nothing and boosts nothing)
+    persists the per-project read-starvation record the next pass
+    serves first and the doctor reads.
     `merge_run` (None merges nothing) feeds
     the auto-merge step: after the mirror drain, the pass attempts at
     most one merge for the first candidate the gate's rows already
@@ -7523,7 +7885,13 @@ def _launching_pass_body(
             journal.append(entry)
 
     def finish(code, started=0, skipped=None):
-        if rest_budget is not None:
+        if project_budgets:
+            summed = _summed_budget(project_budgets)
+            print(
+                f"korapy drive: REST spend {summed.spent} call(s) (cap {summed.max_calls})",
+                file=err,
+            )
+        elif rest_budget is not None:
             print(
                 f"korapy drive: REST spend {rest_budget.spent} call(s) "
                 f"(cap {rest_budget.max_calls})",
@@ -7592,6 +7960,16 @@ def _launching_pass_body(
             for name, (ok, detail) in quota_results.items():
                 if not ok:
                     print(f"korapy drive: quota {name}: {detail}", file=err)
+    read_starved: dict = {}
+    sync_order = None
+    if project_budgets is not None:
+        starred = (
+            _starved_first_names(read_starvation_path) if read_starvation_path is not None else []
+        )
+        stated = list(project_order) if project_order is not None else sorted(driven or {})
+        sync_order = ordered_projects(stated, starved_first=starred)
+        if sync_order:
+            print(f"korapy drive: sync order: {', '.join(sync_order)}", file=err)
     try:
         (
             seen,
@@ -7611,6 +7989,10 @@ def _launching_pass_body(
             now=now,
             pulls_max_calls=pulls_max_calls,
             rest_budget=rest_budget,
+            driven=driven if project_budgets is not None else None,
+            project_order=sync_order,
+            project_budgets=project_budgets,
+            starved=read_starved if project_budgets is not None else None,
         )
     except board.StoreError as problem:
         print(f"korapy drive: {problem}", file=err)
@@ -7627,6 +8009,21 @@ def _launching_pass_body(
         + list(sync_audit_errors)
     ):
         print(f"korapy drive: {line}", file=err)
+    if project_budgets is not None:
+        _record_read_starvation(
+            read_starvation_path,
+            read_starved,
+            now=now,
+            passes=starve.resolve_passes(starve_passes),
+            err=err,
+        )
+        for name in sync_order or ():
+            if name in read_starved:
+                print(
+                    f"korapy drive: project {name} starved of GitHub reads "
+                    f"({read_starved[name]} repos carry to the next pass)",
+                    file=err,
+                )
     failed_repos = frozenset(sync_failed or ())
     try:
         drift_remaining = len(store.drift_flags())
@@ -8077,7 +8474,11 @@ def _launching_pass_body(
                 started=started,
                 live=len(live_set),
                 cap=limits.total if limits is not None else None,
-                rest_budget=rest_budget,
+                rest_budget=(
+                    rest_budget
+                    if rest_budget is not None or project_budgets is None
+                    else _summed_budget(project_budgets)
+                ),
                 now=now,
                 passes=starve_passes,
                 renotify_s=starve_renotify_s,
@@ -8236,6 +8637,9 @@ def run_pass(
     starve_send=None,
     starve_passes=None,
     starve_renotify_s=None,
+    project_order=None,
+    project_budgets=None,
+    read_starvation_path=None,
 ) -> int:
     """One pass: gate and print, or sync, claim, launch, merge, mirror and print.
 
@@ -8371,7 +8775,17 @@ def run_pass(
     text to the pass's error stream); None disables each write, and a
     plan pass never writes either way. `starve_passes` and
     `starve_renotify_s` tune the verdict and the renotify window (None
-    reads the `starvation.*` defaults). Returns the exit code.
+    reads the `starvation.*` defaults). `project_order` (None keeps
+    the registration order and prints no order line) is the stated
+    project sequence the sync and the plan show; `project_budgets`
+    (None syncs uncapped exactly as before) is `{project name:
+    RestBudget}` slicing the pass's read allowance between projects,
+    and the claiming pass prints one line per project starved of its
+    share instead of a line per repo; `read_starvation_path` (None
+    records nothing and boosts nothing) persists the per-project
+    read-starvation record the next pass serves first and the doctor
+    reads, judged over `starve_passes` consecutive passes. Returns
+    the exit code.
     """
     moment = time.time() if now is None else now
     if pause_path is not None:
@@ -8437,6 +8851,8 @@ def run_pass(
             held_worktrees=held_worktrees,
             load_per_cpu=load_per_cpu,
             max_load_factor=max_load_factor,
+            project_order=project_order,
+            read_starvation_path=read_starvation_path,
             **args,
         )
     try:
@@ -8505,6 +8921,9 @@ def run_pass(
                 starve_send=starve_send,
                 starve_passes=starve_passes,
                 starve_renotify_s=starve_renotify_s,
+                project_order=project_order,
+                project_budgets=project_budgets,
+                read_starvation_path=read_starvation_path,
                 **args,
             )
     except LockHeld as held:
