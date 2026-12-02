@@ -602,8 +602,11 @@ class GraphqlPacer:
         short = max(cost - state[key], 0.0)
         if short > 0.0:
             return short * 60.0 / self.refill_per_min
-        state["tokens"] -= cost
-        state[key] -= cost
+        # The debt stays bounded, like `charge`: debt another resource
+        # left (a charge floors the shared tally too) must not let a
+        # take here push it below the floor.
+        state["tokens"] = max(-self.capacity, state["tokens"] - cost)
+        state[key] = max(-self.capacity, state[key] - cost)
         return 0.0
 
     def _update(self, change) -> float:

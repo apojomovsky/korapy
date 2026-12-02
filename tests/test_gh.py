@@ -779,6 +779,22 @@ class PacerChargeTest(unittest.TestCase):
             with self.assertRaises(gh.GhError):
                 pacer.acquire(cost=1.0)
 
+    def test_take_floors_the_shared_tally_at_minus_capacity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pacer = gh.GraphqlPacer(
+                os.path.join(tmp, "pacing.json"), capacity=2.0, max_wait_s=0.0, now=lambda: 1000.0
+            )
+            # Debt on one resource (floored at -capacity by charge)
+            # must not let a take on the other push the shared tally
+            # below the floor.
+            pacer.charge(4.0)
+            pacer.acquire(cost=2.0, resource="core", priority=gh.AGENT_PRIORITY)
+            with open(os.path.join(tmp, "pacing.json")) as handle:
+                state = json.load(handle)
+            self.assertEqual(state["tokens"], -2.0)
+            self.assertEqual(state["core_tokens"], 0.0)
+            self.assertEqual(state["graphql_tokens"], -2.0)
+
 
 class NoteReportedTest(unittest.TestCase):
     def make_pacer(self, tmp, **kwargs):
