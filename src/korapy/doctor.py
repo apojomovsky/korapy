@@ -33,10 +33,12 @@ from korapy import (
     drivestate,
     freeze,
     heavy,
+    hold,
     host_ledger,
     hub,
     launch,
     merge,
+    mergesetup,
     models,
     paths,
     pressure,
@@ -229,6 +231,16 @@ class Env(NamedTuple):
     #: reading, and then the ok row stays generic; a bad entry is
     #: already a failing row through `project_problems`.
     project_policies: Sequence[tuple[str, str, str | None]] | None = None
+    #: Operator disagreements on tracker repos shared across registered
+    #: projects, gathered once by production. None means the caller has
+    #: no reading, and then the report carries no `drive-operators`
+    #: row.
+    operator_problems: Sequence[str] | None = None
+    #: Hold-label disagreements on tracker repos shared across
+    #: registered projects, gathered once by production. None means
+    #: the caller has no reading, and then the report carries no
+    #: `drive-hold-labels` row.
+    hold_label_problems: Sequence[str] | None = None
     #: Per-project area-lock readings, gathered once by production.
     #: None means the caller has no reading, and then the report
     #: carries no `area:*` rows.
@@ -250,10 +262,27 @@ class Env(NamedTuple):
     #: caller has no reading, and then the report carries no
     #: `drive-pass` row.
     pass_view: Mapping[str, object] | None = None
+    #: The daily start cap reading: the dict `load_day_cap_view`
+    #: returns (with `used`, `cap` and `held`), the `{"error": ...}`
+    #: refusal for a bad setting, or None. None means the caller has
+    #: no reading, or the cap is off, and then the report carries no
+    #: `drive-cap` row.
+    day_cap_view: Mapping[str, object] | None = None
     #: The selected GitHub transport (`"http"` or `"gh"`), resolved
     #: once by production. None means the caller has no reading, and
     #: then the report carries no `github-transport` row.
     github_transport: str | None = None
+    #: The clone's merge readings, gathered once by production. None
+    #: means the caller has no reading, and then the report carries
+    #: no `merge-setup` row.
+    merge_setup: mergesetup.MergeSetup | None = None
+    #: The hold label the `held-tickets` row reads through the board
+    #: store seam. None means the caller has no reading, and then the
+    #: report carries no `held-tickets` row.
+    held_label: str | None = None
+    #: Seconds a held ticket may sit unchanged before the
+    #: `held-tickets` row names it, resolved once by production.
+    held_max_age_s: int = hold.DEFAULT_HOLD_MAX_AGE_S
 
 
 def _check_deps(results: Sequence[deps.Result], error: str | None = None) -> list[Check]:
@@ -301,7 +330,12 @@ def _check_settings(error: str | None) -> Check:
 
 def _check_state_dirs(error: str | None) -> Check:
     if error is None:
-        return Check("state-dir", "ok", "the state and config dirs are writable", "")
+        return Check(
+            "state-dir",
+            "ok",
+            "the state and config dirs are writable and owner-only",
+            "",
+        )
     return Check("state-dir", "fail", error, "create the directory or fix its permissions")
 
 
@@ -431,6 +465,65 @@ def _check_drive_projects(
             "drive-projects",
             "ok",
             "every registration loads and every policy entry resolves",
+            "",
+        )
+    ]
+
+
+def _check_drive_operators(problems: Sequence[str] | None) -> list[Check]:
+    """The `drive-operators` row: no row without a reading.
+
+    None means the caller has no reading: no row. A disagreement fails:
+    two projects map one tracker repo with different operator lists, so
+    the pass refuses (exit 4) naming both. No disagreement is ok.
+    """
+    if problems is None:
+        return []
+    if problems:
+        return [
+            Check(
+                "drive-operators",
+                "fail",
+                "; ".join(problems),
+                "make tracker.operators agree on the shared tracker repo,"
+                " then run `korapy doctor` again",
+            )
+        ]
+    return [
+        Check(
+            "drive-operators",
+            "ok",
+            "every tracker repo shared across projects agrees on operators",
+            "",
+        )
+    ]
+
+
+def _check_drive_hold_labels(problems: Sequence[str] | None) -> list[Check]:
+    """The `drive-hold-labels` row: no row without a reading.
+
+    None means the caller has no reading: no row. A disagreement
+    fails: two projects map one tracker repo with different
+    `board.hold_label` values, so the pass refuses (exit 4) naming
+    both projects and both values. No disagreement is ok.
+    """
+    if problems is None:
+        return []
+    if problems:
+        return [
+            Check(
+                "drive-hold-labels",
+                "fail",
+                "; ".join(problems),
+                "make board.hold_label agree on the shared tracker repo,"
+                " then run `korapy doctor` again",
+            )
+        ]
+    return [
+        Check(
+            "drive-hold-labels",
+            "ok",
+            "every tracker repo shared across projects agrees on the hold label",
             "",
         )
     ]
@@ -882,6 +975,173 @@ def check_drive_pass(
     ]
 
 
+def check_day_cap(view: Mapping[str, object] | None, *, now=None) -> list[Check]:
+    """The `drive-cap` attention row: fail while the cap is blocking.
+
+    No row without a reading, with the cap off, while fresh starts
+    remain, or while the cap holds nothing. A bad setting fails naming
+    it. Otherwise one fail row names the setting, the count and the
+    UTC-midnight reset, through the one wording in
+    `drivestate.day_cap_attention`, so the row and the pass summary
+    line never disagree. Fail (not warn) on a blocking cap, so the
+    existing fail-only attention seam (`needsyou.doctor_failing`, read
+    by the dashboard band and the needs-you list) carries it; the exit
+    code follows the documented failing-check rule.
+    """
+    _ = now
+    if view is None or not isinstance(view, dict):
+        return []
+    if "error" in view:
+        return [
+            Check(
+                "drive-cap",
+                "fail",
+                f"drive.max_starts_per_day {view['error']}",
+                "set drive.max_starts_per_day to 0 for no cap or a positive integer",
+            )
+        ]
+    attention = drivestate.day_cap_attention(
+        used=view.get("used"), cap=view.get("cap"), held=view.get("held", 0)
+    )
+    if attention is None:
+        return []
+    return [Check("drive-cap", "fail", attention["detail"], attention["fix"])]
+
+
+#: How many flagged tickets one `held-tickets` row names before counting the rest.
+_SHOWN_HELD = 5
+
+
+def check_held_tickets(label, *, max_age_s, open_store, now) -> list[Check]:
+    """The `held-tickets` attention row from the store's labels.
+
+    No row without a label reading and a store seam. A store read
+    that fails fails the row, like the board rows. Otherwise one warn
+    row names the held tickets carrying priority `high` or above and
+    the tickets idle past `max_age_s`, through the one derivation in
+    `hold` (idle time stands in for held time: the store records no
+    hold start), or one ok row when nothing qualifies. Warn-only, so
+    the row never flips the exit code on its own.
+    """
+    if label is None or open_store is None:
+        return []
+    try:
+        with open_store() as handle:
+            rows = [
+                {
+                    "repo": item.repo,
+                    "number": item.number,
+                    "labels": list(item.labels or []),
+                    "priority": item.priority if isinstance(item.priority, str) else "",
+                    "extra": dict(item.extra) if isinstance(item.extra, dict) else {},
+                    "tracker_updated_at": item.tracker_updated_at,
+                }
+                for item in handle.items(state="open")
+            ]
+    except Exception as err:
+        return [
+            Check(
+                "held-tickets",
+                "fail",
+                f"cannot read the board store: {err}",
+                "make the state dir usable, then run `korapy doctor` again",
+            )
+        ]
+    flagged = hold.attention(rows, hold_label=label, max_age_s=max_age_s, now=now)
+    if not flagged:
+        return [Check("held-tickets", "ok", "no held high-priority or long-held tickets", "")]
+    shown = "; ".join(f"{found['ref']} ({found['reason']})" for found in flagged[:_SHOWN_HELD])
+    rest = len(flagged) - _SHOWN_HELD
+    tail = f" and {rest} more" if rest > 0 else ""
+    tickets = "ticket" if len(flagged) == 1 else "tickets"
+    return [
+        Check(
+            "held-tickets",
+            "warn",
+            f"{len(flagged)} held {tickets} need attention: {shown}{tail}",
+            "review each held ticket, then drop the hold label or close it",
+        )
+    ]
+
+
+#: The `outbox` row warns when the queued writes reach this count: a
+#: burst that large never drains in one mirror pass, so the mirror is
+#: stalled or the tracker is refusing writes.
+OUTBOX_WARN_COUNT = 10
+
+#: The `outbox` row warns when the oldest queued write is older than
+#: this many seconds: the mirror drains every pass, so anything older
+#: survived several passes and the backlog is the early signal of a
+#: stuck mirror (the variant flip refuses only once it is unavoidable).
+OUTBOX_WARN_AGE_S = 3600
+
+#: How many backed-up repos one `outbox` row names before counting the rest.
+_SHOWN_OUTBOX = 5
+
+
+def check_outbox(open_store, *, now) -> list[Check]:
+    """The `outbox` attention row from the store's queued writes.
+
+    No row without a store seam. A store read that fails fails the
+    row, like the board rows. A drained outbox reads ok, and so do a
+    few fresh writes: one pass may simply not have mirrored yet. A
+    backlog warns naming the repos: the count reached
+    `OUTBOX_WARN_COUNT`, or the oldest write is older than
+    `OUTBOX_WARN_AGE_S` and survived several mirror passes. Warn-only,
+    so the row never flips the exit code on its own: it surfaces the
+    stall before a variant flip refuses with a fail.
+    """
+    if open_store is None:
+        return []
+    try:
+        with open_store() as handle:
+            rows = handle.queued_writes()
+    except Exception as err:
+        return [
+            Check(
+                "outbox",
+                "fail",
+                f"cannot read the board store: {err}",
+                "make the state dir usable, then run `korapy doctor` again",
+            )
+        ]
+    if not rows:
+        return [Check("outbox", "ok", "the outbox is drained", "")]
+    count = len(rows)
+    oldest = max(now - row.created_at for row in rows)
+    if count < OUTBOX_WARN_COUNT and oldest <= OUTBOX_WARN_AGE_S:
+        writes = "write" if count == 1 else "writes"
+        return [
+            Check(
+                "outbox",
+                "ok",
+                f"the outbox holds {count} queued {writes}, oldest {quotacli.format_age(oldest)}",
+                "",
+            )
+        ]
+    repos = sorted({row.repo for row in rows})
+    shown = ", ".join(repos[:_SHOWN_OUTBOX])
+    rest = len(repos) - _SHOWN_OUTBOX
+    tail = f" and {rest} more" if rest > 0 else ""
+    writes = "write" if count == 1 else "writes"
+    reasons = []
+    if count >= OUTBOX_WARN_COUNT:
+        reasons.append(f"{count} queued writes reach the {OUTBOX_WARN_COUNT}-write warning mark")
+    if oldest > OUTBOX_WARN_AGE_S:
+        reasons.append(
+            f"the oldest write is {quotacli.format_age(oldest)} old"
+            f" (past the {quotacli.format_age(OUTBOX_WARN_AGE_S)} warning window)"
+        )
+    return [
+        Check(
+            "outbox",
+            "warn",
+            f"the outbox holds {count} queued {writes} ({shown}{tail}): " + "; ".join(reasons),
+            "run `korapy sync --push` to drain the outbox, then run `korapy doctor` again",
+        )
+    ]
+
+
 def _check_github_transport(value: str | None) -> list[Check]:
     """The GitHub transport row: which runner the loop's reads use.
 
@@ -910,6 +1170,35 @@ def _check_github_transport(value: str | None) -> list[Check]:
             "",
         )
     ]
+
+
+def _check_merge_setup(setup: mergesetup.MergeSetup | None) -> list[Check]:
+    """The `merge-setup` row: no row without a reading, else the module's row.
+
+    The module owns the verdict (ok only when the driver, the
+    routing, rerere and zdiff3 are all active); this only renders. A
+    missing driver warns rather than failing: git falls back to its
+    line merge, so nothing breaks for a contributor without it.
+    """
+    if setup is None:
+        return []
+    row = mergesetup.check_row(setup)
+    return [Check(row.name, row.status, row.detail, row.fix)]
+
+
+def load_merge_setup() -> mergesetup.MergeSetup | None:
+    """The clone's merge readings for the report, or None outside a clone.
+
+    Only production builds it; tests inject the readings into `Env`
+    directly. A directory that is not a git clone carries no row;
+    every gather failure inside a clone reads as data, never a
+    traceback.
+    """
+    try:
+        cwd = os.getcwd()
+    except OSError:
+        return None
+    return mergesetup.load(production_git, cwd, mergesetup.driver_available)
 
 
 def _check_repos(sites: Sequence[repodoctor.RepoSite]) -> list[Check]:
@@ -1264,22 +1553,33 @@ def run_checks(env: Env, *, now: float | None = None) -> list[Check]:
         _check_manager(env.unit_prefix, env.list_fn),
         *_check_drive_timer(env.timer_state),
         *_check_drive_projects(env.project_problems, env.project_policies),
+        *_check_drive_operators(env.operator_problems),
+        *_check_drive_hold_labels(env.hold_label_problems),
         *check_drive_pass(
             env.pass_view,
             now=moment,
             timeout_s=drivestate.SERVICE_TIMEOUT_START_SEC,
         ),
+        *check_day_cap(env.day_cap_view),
         *_check_area_sites(env.area_sites),
         *_check_merge_auto(env.merge_auto_sites),
         *check_freeze(env.freeze_view, env.freeze_max_age_s),
+        *check_held_tickets(
+            env.held_label,
+            max_age_s=env.held_max_age_s,
+            open_store=env.board_open_store,
+            now=moment,
+        ),
         *_check_readers(env.reader_errors),
         *check_quota(env.quota_view),
         _check_registry(env.registry_rows, env.registry_error),
         *check_max_time(env.max_time_s, env.registry_rows, env.reviewer_max_time_s),
         _check_prompts(env.prompts_invalid, env.prompts_stale, env.prompts_error),
         *_check_boards(env),
+        *check_outbox(env.board_open_store, now=moment),
         *_check_github_transport(env.github_transport),
         *_check_repos(env.repo_sites),
+        *_check_merge_setup(env.merge_setup),
         *_check_disk(env.disk),
         *_check_resources(env),
         *_check_hub_auth(env.hub_url, env.hub_auth),
@@ -1344,19 +1644,27 @@ def render(checks: Sequence[Check], json_mode: bool = False) -> str:
 
 
 def check_state_dirs(env: Mapping[str, str] | None = None) -> str | None:
-    """None when the state and config dirs exist and take a probe write.
+    """None when the state and config dirs exist, take a probe write,
+    and are owner-only.
 
-    The probe goes through the one atomic-write helper and is removed
-    after, so a passing check leaves nothing behind. The probe name carries
-    the pid so two concurrent doctors do not share it.
+    New dirs are created owner-only through `paths.ensure_dir`; an
+    existing group- or world-writable dir fails instead of being
+    tightened, so the operator fixes it by hand. The `gh` shim and
+    every resolving eligibility policy file must be free of group
+    and world write bits too: either runs with the operator's uid on
+    the next pass. The probe goes through the one atomic-write helper
+    and is removed after, so a passing check leaves nothing behind.
+    The probe name carries the pid so two concurrent doctors do not
+    share it.
     """
     try:
-        targets = (paths.state_dir(env), paths.config_dir(env))
+        state_dir = paths.state_dir(env)
+        config_dir = paths.config_dir(env)
     except paths.PathError as err:
         return str(err)
-    for target in targets:
+    for target in (state_dir, config_dir):
         try:
-            os.makedirs(target, exist_ok=True)
+            paths.ensure_dir(target)
             probe = os.path.join(target, f".doctor-probe-{os.getpid()}")
             paths.atomic_write_text(probe, "ok")
             try:
@@ -1365,6 +1673,32 @@ def check_state_dirs(env: Mapping[str, str] | None = None) -> str | None:
                 pass
         except OSError as err:
             return f"{target} is not writable: {err}"
+        if paths.is_group_or_world_writable(target):
+            return (
+                f"{target} is group- or world-writable: "
+                "run `chmod 700` on the state and config dirs"
+            )
+    try:
+        from korapy.github import ghshim
+    except ImportError:
+        ghshim = None  # type: ignore[assignment]
+    if ghshim is not None:
+        shim = os.path.join(ghshim.shim_dir(state_dir), ghshim.SHIM_NAME)
+        if os.path.exists(shim) and paths.is_group_or_world_writable(shim):
+            return (
+                f"{shim} is group- or world-writable: "
+                "reinstall the shim so only the owner can write it"
+            )
+    try:
+        policy_files = [source for _, _, source in projects.policy_sources(config_dir) if source]
+    except Exception as err:  # noqa: BLE001 - the drive-projects row owns the registry detail
+        return f"cannot list eligibility policy files: {err}"
+    for source in policy_files:
+        if os.path.isfile(source) and paths.is_group_or_world_writable(source):
+            return (
+                f"{source} is group- or world-writable: "
+                "only the owner may write an eligibility policy file"
+            )
     return None
 
 
@@ -1687,7 +2021,7 @@ def _repo_site(
     except Exception as err:  # noqa: BLE001 - a failed factory is report data
         return repodoctor.RepoSite(name, origin, push=push, cause=str(err))
     try:
-        missing = repo_tracker.missing_labels(tracker_repo)
+        missing = repo_tracker.missing_labels(tracker_repo, hold_label=resolved["board.hold_label"])
     except Exception as err:  # noqa: BLE001 - a failed read is report data
         return repodoctor.RepoSite(name, origin, push=push, cause=str(err))
     try:
@@ -1981,6 +2315,13 @@ def load_resource_readings(
             pressure.DEFAULT_MIN_MEM_AVAILABLE_PCT,
         )
     heavy_lane, heavy_error, heavy_path, heavy_bytes, heavy_mtime = _load_heavy_lane()
+    loaded = resourcedoctor.load_unit_samples(
+        prefixes, entries, list_fn=list_fn, run=run, now=moment
+    )
+    if loaded is None:
+        unit_samples, units_excluded = None, 0
+    else:
+        unit_samples, units_excluded = loaded.samples, loaded.excluded
     return resourcedoctor.ResourceReadings(
         host=limits.host if limits is not None else None,
         shares=dict(limits.projects) if limits is not None else {},
@@ -2013,6 +2354,9 @@ def load_resource_readings(
         heavy_now=moment,
         heavy_estimates=_load_heavy_estimates(),
         heavy_wait_factor=_load_heavy_wait_factor(resolved),
+        role_charges=dict(tables.roles) if tables is not None else {},
+        unit_samples=unit_samples,
+        units_excluded=units_excluded,
     )
 
 
@@ -2170,6 +2514,57 @@ def load_pass_view() -> dict | None:
     return {"pending_since": pending}
 
 
+def load_day_cap_view(resolved=None) -> dict | None:
+    """The daily start cap reading for the live report, or None.
+
+    `{"used", "cap", "held"}` from the raw
+    `drive.max_starts_per_day` setting, the day counter and the last
+    pass's cap skips; None with no reading, no journal yet, or the
+    cap off (0). A bad setting reads as `{"error": ...}` so the row
+    fails naming it. Only the CLI calls this; tests inject the view
+    directly.
+    """
+    try:
+        cfg = resolved if resolved is not None else settings.load(root=None)
+    except settings.SettingsError:
+        return None
+    try:
+        raw = cfg["drive.max_starts_per_day"]
+    except KeyError:
+        return None
+    try:
+        cap = drivestate.resolve_max_starts(raw)
+    except ValueError:
+        return {"error": "must not be negative"}
+    if cap is None:
+        return None
+    moment = time.time()
+    try:
+        used = drivestate.read_day_count(drivestate.day_path(), drivestate._day_string(moment))
+    except (OSError, drivestate.JournalError):
+        return None
+    held = 0
+    try:
+        status = drivestate.drive_status(
+            now=moment,
+            max_starts=raw,
+            journal_path=drivestate.journal_path(),
+            pause_path=drivestate.pause_path(),
+            freeze_path=freeze.freeze_path(),
+            day_path=drivestate.day_path(),
+            lock_path=drivestate.lock_path(),
+        )
+    except (OSError, ValueError, drivestate.JournalError):
+        status = None
+    if isinstance(status, dict):
+        skipped = status.get("skipped_by_reason")
+        if isinstance(skipped, dict):
+            count = skipped.get("cap", 0)
+            if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
+                held = count
+    return {"used": used, "cap": cap, "held": held}
+
+
 def load_project_problems() -> list[str]:
     """The registry problems for the live report: bad files and policy
     entries that do not resolve. A gathering failure is one problem
@@ -2188,6 +2583,78 @@ def load_project_policies() -> list[tuple[str, str, str | None]] | None:
     reading sources never re-imports a policy module."""
     _, sources = load_project_report()
     return sources
+
+
+def load_operator_problems(*, git) -> list[str] | None:
+    """Operator disagreements on shared tracker repos, or None without a reading.
+
+    Resolves every registered project's operators through the shared
+    helper and judges the claims through `syncli.operator_disagreement`,
+    the same judge the dispatch pass reads, so the report and the pass
+    never disagree. A registry that does not load, or a project whose
+    repos do not resolve, is None (no row: the projects row or the repo
+    rows already carry the failure), never a guess and never a
+    traceback. `git` is the required origin seam (tests pass a fake);
+    the one runner reaches the helper, not two. Only the CLI calls
+    this; tests inject `operator_problems` directly or call this with
+    a fake git.
+    """
+    try:
+        registered = projects.load_all()
+    except (projects.ProjectsError, paths.PathError, settings.SettingsError, OSError):
+        return None
+    claims = []
+    for project in registered:
+        try:
+            names = settings.repo_names(project.root)
+        except settings.SettingsError:
+            return None
+        entries, problem = syncli.repo_operators(project.root, names, git)
+        if problem is not None or entries is None:
+            return None
+        for _name, (tracker_repo, ops) in entries.items():
+            claims.append((project.name, tracker_repo, ops))
+    problem = syncli.operator_disagreement(claims)
+    return [problem] if problem is not None else []
+
+
+def load_hold_label_problems(*, git) -> list[str] | None:
+    """Hold-label disagreements on shared tracker repos, or None without a reading.
+
+    Resolves every registered project's hold label per `[[repo]]`
+    entry through the REPO layer (the same layer `hold_labels_for`,
+    setup and `new` read) and judges the claims through
+    `syncli.hold_label_disagreement`, the same judge the dispatch
+    pass reads, so the report and the pass never disagree. A registry
+    that does not load, entries that do not resolve, or a label that
+    does not load is None (no row: the projects, repo, quota or held
+    rows already carry the failure), never a guess and never a
+    traceback. `git` is the required origin seam (tests pass a fake);
+    an entry that needs the origin spawns through it, but an explicit
+    `tracker.repo` never does. Only the CLI calls this; tests inject
+    `hold_label_problems` directly or call this with a fake git.
+    """
+    try:
+        registered = projects.load_all()
+    except (projects.ProjectsError, paths.PathError, settings.SettingsError, OSError):
+        return None
+    claims = []
+    for project in registered:
+        try:
+            names = settings.repo_names(project.root)
+        except settings.SettingsError:
+            return None
+        entries, problem = syncli.repo_operators(project.root, names, git)
+        if problem is not None or entries is None:
+            return None
+        for name, (tracker_repo, _ops) in entries.items():
+            try:
+                label = settings.load(root=project.root, repo=name)["board.hold_label"]
+            except settings.SettingsError:
+                continue
+            claims.append((project.name, tracker_repo, label))
+    problem = syncli.hold_label_disagreement(claims)
+    return [problem] if problem is not None else []
 
 
 def load_profile_state(resolved, settings_error: str | None) -> ProfileState:
@@ -2494,6 +2961,8 @@ def production_env() -> Env:
         push_probe=push_probe,
     )
     project_problems, project_policies = load_project_report()
+    operator_problems = load_operator_problems(git=production_git)
+    hold_label_problems = load_hold_label_problems(git=production_git)
     area_sites = load_area_report()
     merge_auto_sites = load_merge_auto_report()
     timer_state = load_timer_state()
@@ -2503,6 +2972,20 @@ def production_env() -> Env:
         )
     except KeyError:
         freeze_max_age_s = freeze.DEFAULT_MAX_AGE_S
+    try:
+        held_label = resolved["board.hold_label"] if resolved is not None else hold.HOLD_LABEL
+    except KeyError:
+        held_label = hold.HOLD_LABEL
+    if not isinstance(held_label, str):
+        held_label = hold.HOLD_LABEL
+    try:
+        held_max_age_s = (
+            resolved["board.hold_max_age_s"]
+            if resolved is not None
+            else hold.DEFAULT_HOLD_MAX_AGE_S
+        )
+    except KeyError:
+        held_max_age_s = hold.DEFAULT_HOLD_MAX_AGE_S
     hub_url = _production_hub_url(resolved)
     hub_token = read_hub_token() if hub_url else None
     hub_auth = load_hub_auth(hub_url)
@@ -2542,18 +3025,24 @@ def production_env() -> Env:
         repo_sites=repo_sites,
         project_problems=project_problems,
         project_policies=project_policies,
+        operator_problems=operator_problems,
+        hold_label_problems=hold_label_problems,
         area_sites=area_sites,
         merge_auto_sites=merge_auto_sites,
         timer_state=timer_state,
         pass_view=load_pass_view(),
+        day_cap_view=load_day_cap_view(resolved),
         freeze_view=load_freeze_view(resolved),
         freeze_max_age_s=freeze_max_age_s,
+        held_label=held_label,
+        held_max_age_s=held_max_age_s,
         hub_url=hub_url or None,
         hub_auth=hub_auth,
         hub_probe=hub_probe,
         profile_state=profile_state,
         quota_view=load_quota_view(resolved),
         github_transport=github_transport,
+        merge_setup=load_merge_setup(),
     )
 
 

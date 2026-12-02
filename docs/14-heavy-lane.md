@@ -1,7 +1,6 @@
 # 14: a heavy lane so agents share bursty work
 
-Status: design, awaiting maintainer approval. No code ships with
-this doc. It decides how several agents on one host share the
+Status: built (tickets 1 to 6 in section 13 ship as `heavy.py` and `heavycli.py`). It decides how several agents on one host share the
 bursty, CPU- and memory-heavy parts of their work (a full test
 suite, a build) so that one runs while another waits for its turn,
 smartly rather than by a fixed count. It evaluates the six-point

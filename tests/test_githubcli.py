@@ -76,7 +76,7 @@ blocked_by_column = "Blocked by"
 NAMES = [label.name for label in iface.BOOTSTRAP_LABELS]
 
 
-def entry(name="app", repo="acme/app", variant="labels", board=None):
+def entry(name="app", repo="acme/app", variant="labels", board=None, hold_label="hold"):
     """One setup entry as plain data, the way ``setup_entry`` resolves it."""
     return trackers.SetupEntry(
         name=name,
@@ -86,6 +86,7 @@ def entry(name="app", repo="acme/app", variant="labels", board=None):
         board=board,
         max_pages=20,
         adopt_limit=20,
+        hold_label=hold_label,
     )
 
 
@@ -277,6 +278,51 @@ class ExitCodeTest(SetupRootCase):
             out,
         )
 
+    def test_a_custom_hold_label_bootstraps_the_custom_name(self):
+        fake = FakeTracker()
+        code = self.run_setup(
+            {"app": entry(hold_label="paused")}, {"app": fake}, refuse_provisioner()
+        )
+        self.assertEqual(code, 0)
+        out = self.out.getvalue()
+        self.assertIn("created label paused on acme/app\n", out)
+        self.assertNotIn("created label hold on acme/app\n", out)
+        self.assertIn(("ensure_labels", "acme/app", "paused"), fake.calls)
+
+    def test_a_custom_hold_label_plan_lists_the_custom_name(self):
+        fake = FakeTracker()
+        code = self.run_setup(
+            {"app": entry(hold_label="paused")},
+            {"app": fake},
+            refuse_provisioner(),
+            plan=True,
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("would create label paused on acme/app", self.out.getvalue())
+        self.assertIn(("missing_labels", "acme/app", "paused"), fake.calls)
+
+    def test_a_colliding_hold_label_is_exit_4_with_the_entry_name(self):
+        fake = FakeTracker()
+        code = self.run_setup(
+            {"app": entry(hold_label="ready")}, {"app": fake}, refuse_provisioner()
+        )
+        self.assertEqual(code, 4)
+        self.assertIn("[[repo]] app", self.err.getvalue())
+        self.assertIn("collides", self.err.getvalue())
+        self.assertEqual(self.out.getvalue(), "")
+
+    def test_a_colliding_hold_label_plan_is_exit_4(self):
+        fake = FakeTracker()
+        code = self.run_setup(
+            {"app": entry(hold_label="ready")},
+            {"app": fake},
+            refuse_provisioner(),
+            plan=True,
+        )
+        self.assertEqual(code, 4)
+        self.assertIn("[[repo]] app", self.err.getvalue())
+        self.assertIn("collides", self.err.getvalue())
+
     def test_created_plus_refused_is_still_1(self):
         fake = FakeTracker(refused={"hold"})
         code = self.run_setup({"app": entry()}, {"app": fake}, refuse_provisioner())
@@ -324,7 +370,7 @@ class ExitCodeTest(SetupRootCase):
         )
         self.assertEqual(code, 0)
         self.assertEqual(app.calls, [])
-        self.assertIn(("ensure_labels", "acme/lib"), lib.calls)
+        self.assertIn(("ensure_labels", "acme/lib", "hold"), lib.calls)
 
     def test_an_unknown_repo_is_exit_4(self):
         fake = FakeTracker()
@@ -364,7 +410,7 @@ class ExitCodeTest(SetupRootCase):
             )
         self.assertEqual(code, 4)
         self.assertIn("app", self.err.getvalue())
-        self.assertIn(("ensure_labels", "acme/lib"), lib.calls)
+        self.assertIn(("ensure_labels", "acme/lib", "hold"), lib.calls)
 
     def test_a_failed_construction_counts_4_and_the_rest_still_run(self):
         with open(os.path.join(self.root, "korapy.toml"), "w", encoding="utf-8") as handle:
@@ -389,7 +435,7 @@ class ExitCodeTest(SetupRootCase):
             )
         self.assertEqual(code, 4)
         self.assertIn("app", self.err.getvalue())
-        self.assertIn(("ensure_labels", "acme/lib"), lib.calls)
+        self.assertIn(("ensure_labels", "acme/lib", "hold"), lib.calls)
 
 
 class LabelsOnlyTest(SetupRootCase):
@@ -684,7 +730,7 @@ class PlanTest(SetupRootCase):
         self.assertEqual(code, 0)
         self.assertEqual([kind for kind, _ in provisioner.calls], ["dry_run"])
         self.assertNotIn("ensure_labels", [call[0] for call in fake.calls])
-        self.assertIn(("missing_labels", "acme/app"), fake.calls)
+        self.assertIn(("missing_labels", "acme/app", "hold"), fake.calls)
         out = self.out.getvalue()
         self.assertIn("would create label ready on acme/app", out)
         self.assertIn("would create project on acme/app", out)

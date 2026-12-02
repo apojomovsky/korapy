@@ -27,6 +27,17 @@ CSP = (
 
 WEB_FILES = ("index.html", "app.css", "app.js", "api.js", "fmt.js", "views.js")
 
+NEXT_FILES = (
+    "index.html",
+    "agent.js",
+    "app.js",
+    "home.js",
+    "words.js",
+    "tokens.css",
+    "components.css",
+    "theme.js",
+)
+
 CONTENT_TYPES = {
     "index.html": "text/html; charset=utf-8",
     "app.css": "text/css; charset=utf-8",
@@ -78,7 +89,13 @@ class AssetTable(unittest.TestCase):
         from korapy import webui
 
         assets = webui.load_assets()
-        want = ["/"] + [f"/ui/{name}" for name in WEB_FILES if name != "index.html"]
+        # T1 serves the redesign shell from the same table: `/next`
+        # plus its assets, alongside the old UI which keeps `/`.
+        want = (
+            ["/", "/next"]
+            + [f"/ui/{name}" for name in WEB_FILES if name != "index.html"]
+            + [f"/ui/next/{name}" for name in NEXT_FILES if name != "index.html"]
+        )
         self.assertEqual(sorted(assets), sorted(want))
         for path, asset in assets.items():
             self.assertTrue(asset.data, path)
@@ -336,13 +353,15 @@ class SourceDiscipline(unittest.TestCase):
         # sort menu, placeholders) and the caps with it:
         # 82 KB a file, 170 KB total. Ticket 669 adds the doctor row
         # and the peek pane and the caps with it:
-        # 84 KB a file, 172 KB total.
+        # 84 KB a file, 172 KB total. Ticket 793 adds the project
+        # shares to the capacity card and the caps with it:
+        # 85 KB a file, 174 KB total.
         total = 0
         for name in WEB_FILES:
             size = len(web_bytes(name))
-            self.assertLessEqual(size, 84 * 1024, name)
+            self.assertLessEqual(size, 85 * 1024, name)
             total += size
-        self.assertLessEqual(total, 172 * 1024)
+        self.assertLessEqual(total, 174 * 1024)
 
     def test_poll_backoff_table_is_pinned(self):
         text = web_bytes("api.js").decode("utf-8")

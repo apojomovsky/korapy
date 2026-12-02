@@ -16,7 +16,24 @@ from importlib import resources
 
 #: The files that ship the dashboard, and the only names the UI routes
 #: ever serve. `index.html` answers `/`; the rest answer `/ui/<name>`.
-WEB_FILES = ("index.html", "app.css", "app.js", "api.js", "fmt.js", "views.js")
+#: The redesign shell lives under `next/`: `next/index.html` answers
+#: `/next` (the document); the rest answer `/ui/next/<name>` (assets).
+WEB_FILES = (
+    "index.html",
+    "app.css",
+    "app.js",
+    "api.js",
+    "fmt.js",
+    "views.js",
+    "next/index.html",
+    "next/agent.js",
+    "next/app.js",
+    "next/home.js",
+    "next/words.js",
+    "next/tokens.css",
+    "next/components.css",
+    "next/theme.js",
+)
 
 #: The generated backend-identity route. One constant, read by the
 #: asset table check and the host handler alike, so the path cannot
@@ -32,6 +49,14 @@ CONTENT_TYPES = {
     "api.js": "text/javascript; charset=utf-8",
     "fmt.js": "text/javascript; charset=utf-8",
     "views.js": "text/javascript; charset=utf-8",
+    "next/index.html": "text/html; charset=utf-8",
+    "next/agent.js": "text/javascript; charset=utf-8",
+    "next/app.js": "text/javascript; charset=utf-8",
+    "next/home.js": "text/javascript; charset=utf-8",
+    "next/words.js": "text/javascript; charset=utf-8",
+    "next/tokens.css": "text/css; charset=utf-8",
+    "next/components.css": "text/css; charset=utf-8",
+    "next/theme.js": "text/javascript; charset=utf-8",
     "config.json": "application/json",
 }
 
@@ -75,15 +100,23 @@ def etag_for(data: bytes) -> str:
 def build_assets(files: dict[str, bytes]) -> dict[str, Asset]:
     """The servable table for raw `files` keyed by bare file name.
 
-    `index.html` maps to `/`; every other known name maps to
-    `/ui/<name>`. Unknown names never enter the table, and lookup is
-    by exact key, so traversal shapes can never resolve.
+    `index.html` maps to `/`; `next/index.html` maps to `/next`;
+    every other known name maps to `/ui/<name>`, so a `next/` file
+    answers `/ui/next/<name>`. Unknown names never enter the table,
+    and lookup is by exact key, so traversal shapes can never resolve.
     """
     table = {}
     for name, data in files.items():
         if name not in CONTENT_TYPES or name in ("config.json",):
             continue
-        key = "/" if name == "index.html" else f"/ui/{name}"
+        if name == "index.html":
+            key = "/"
+        elif name == "next/index.html":
+            key = "/next"
+        elif name.startswith("next/"):
+            key = "/ui/" + name
+        else:
+            key = f"/ui/{name}"
         table[key] = Asset(data=data, content_type=CONTENT_TYPES[name], etag=etag_for(data))
     return table
 
@@ -140,4 +173,4 @@ def config_headers() -> tuple:
 
 def is_ui_path(path: str) -> bool:
     """Whether `path` (already split from any query) is a UI route."""
-    return path == "/" or path == CONFIG_PATH or path.startswith("/ui/")
+    return path in ("/", "/next", CONFIG_PATH) or path.startswith("/ui/")

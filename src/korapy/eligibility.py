@@ -501,21 +501,21 @@ def _load_file(path: str, *, entry: str, project: str, base: str | None = None) 
     return module, os.path.abspath(path)
 
 
-def _accepts_ready(func: Callable[..., Any]) -> bool:
-    """Whether the policy entry declares a `ready` keyword. Pure.
+def _accepts(func: Callable[..., Any], name: str) -> bool:
+    """Whether the policy entry declares the `name` keyword. Pure.
 
     Policies keep the `(rows, *, now)` contract: only an entry that
-    declares `ready` (like `korapy.policies:basic`) receives the
-    project's resolved `board.ready` label, so existing custom policies
-    keep working and never see the value. An entry declaring `**kwargs`
-    accepts it the same way. An unsignaturable entry reads as not
-    accepting, so it is called as before.
+    declares the keyword (like `korapy.policies:basic` declares `ready`
+    and `hold_label`) receives the resolved value, so existing custom
+    policies keep working and never see it. An entry declaring
+    `**kwargs` accepts it the same way. An unsignaturable entry reads
+    as not accepting, so it is called as before.
     """
     try:
         params = inspect.signature(func).parameters
     except (TypeError, ValueError):
         return False
-    if "ready" in params and params["ready"].kind in (
+    if name in params and params[name].kind in (
         inspect.Parameter.POSITIONAL_OR_KEYWORD,
         inspect.Parameter.KEYWORD_ONLY,
         inspect.Parameter.VAR_KEYWORD,
@@ -535,6 +535,9 @@ class LoadedPolicy:
     module reports none), so a shadowed name shows which copy won.
     `ready` carries the project's resolved `board.ready` label and
     reaches only entries that declare it; the rest run as before.
+    `hold_label` carries the resolved `board.hold_label`, or None when
+    the caller resolved nothing: it reaches only entries that declare
+    it, and None never reaches an entry (the policy default applies).
     """
 
     project: str
@@ -543,13 +546,20 @@ class LoadedPolicy:
     source: str | None = None
 
     def eligible(
-        self, rows: Sequence[TicketRow], *, now: float, ready: str = ""
+        self,
+        rows: Sequence[TicketRow],
+        *,
+        now: float,
+        ready: str = "",
+        hold_label: str | None = None,
     ) -> list[StartRequest]:
         try:
-            if _accepts_ready(self.func):
-                found = self.func(list(rows), now=now, ready=ready)
-            else:
-                found = self.func(list(rows), now=now)
+            kwargs: dict[str, Any] = {}
+            if _accepts(self.func, "ready"):
+                kwargs["ready"] = ready
+            if hold_label is not None and _accepts(self.func, "hold_label"):
+                kwargs["hold_label"] = hold_label
+            found = self.func(list(rows), now=now, **kwargs)
         except EligibilityError as err:
             raise EligibilityError(
                 f"project {self.project}: eligibility {self.entry!r} failed: {err}"
@@ -659,6 +669,7 @@ def for_project(
     pulls_by_key: Mapping[tuple[str, int], tuple | None] | None = None,
     pulls_errors: Mapping[tuple[str, int], str] | None = None,
     ready: str = "",
+    hold_label: str | None = None,
 ) -> Outcome:
     """One project's ordered requests over these store items.
 
@@ -668,9 +679,11 @@ def for_project(
     maps (repo, number) to the first error that read reported, so the
     rows carry the cause with them. `ready` is the project's resolved
     `board.ready` label, forwarded only to entries that declare it.
-    Raises EligibilityError (exit 4, naming the project and the entry)
-    when the entry does not load or the answer is invalid. Blocks only
-    this project: the caller moves on to the next one.
+    `hold_label` is the resolved `board.hold_label`, or None when the
+    caller resolved nothing, forwarded only to entries that declare
+    it. Raises EligibilityError (exit 4, naming the project and the
+    entry) when the entry does not load or the answer is invalid.
+    Blocks only this project: the caller moves on to the next one.
     """
     if not project.eligibility:
         return Outcome([], no_entry_line(project.name))
@@ -680,6 +693,7 @@ def for_project(
             rows_from_items(items, pulls_by_key=pulls_by_key, pulls_errors=pulls_errors),
             now=now,
             ready=ready,
+            hold_label=hold_label,
         ),
         None,
     )

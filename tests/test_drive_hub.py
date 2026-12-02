@@ -10,6 +10,7 @@ recording fakes. No `gh`, no systemd, no network, no real state dir.
 
 import argparse
 import io
+import json
 import os
 import sqlite3
 import tempfile
@@ -17,10 +18,11 @@ import unittest
 from unittest import mock
 
 from korapy import board, drive, drivehub, hub, paths, registry, settings, trackers, units
+from korapy import tracker as tracker_iface
 from tests.test_drive import policy_source, stored
 from tests.test_drive_claims import FakeLauncher, drive_pass
 from tests.test_drive_stuck import AGENT, FakeStop, claimed
-from tests.test_tracker import FakeTracker, reading
+from tests.test_tracker import FakeTracker, item_payload, pull_payload, reading
 
 NOW = 2000.0
 HOST = "host-1"
@@ -1189,6 +1191,9 @@ class CmdDriveHubBuildTest(unittest.TestCase):
         units_patch = mock.patch("korapy.units.list_units", return_value=[])
         units_patch.start()
         self.addCleanup(units_patch.stop)
+        all_patch = mock.patch("korapy.units.list_all", return_value=[])
+        all_patch.start()
+        self.addCleanup(all_patch.stop)
 
     def run_plan(self):
         out, err = io.StringIO(), io.StringIO()
@@ -1306,6 +1311,118 @@ class CmdDriveHubBuildTest(unittest.TestCase):
         self.assertIsNotNone(seen.get("driven"))
         self.assertEqual(seen["driven"], {"blue": frozenset({"acme/app"})})
 
+    def test_board_mode_reads_linked_pull_labels_from_repository_rest(self):
+        board_tracker = mock.Mock()
+        entry = trackers.RepoTracker("app", "acme/app", [], "board", board_tracker)
+        payloads = {
+            "repos/acme/app/issues/12": item_payload(
+                12, labels=[{"name": "hold"}], pull_request={}
+            ),
+            "repos/acme/app/pulls/12": pull_payload(12),
+        }
+
+        def run_pass(**kwargs):
+            self.assertEqual(kwargs["read_labels"]("pr", "acme/app", 12), ["hold"])
+            return 0
+
+        with (
+            mock.patch.object(trackers, "production_trackers", return_value=({"app": entry}, None)),
+            mock.patch.object(
+                drivehub,
+                "in_pass_gh_run",
+                side_effect=lambda args, **_: json.dumps(payloads[args[1]]),
+            ) as run,
+            mock.patch.object(drive, "run_pass", side_effect=run_pass),
+        ):
+            code, _logged, errors = self.run_non_plan()
+        self.assertEqual(code, 0, errors)
+        self.assertIn("repos/acme/app/issues/12", run.call_args_list[0].args[0])
+        board_tracker.item.assert_not_called()
+
+    def test_linked_pull_label_reads_log_the_drive_caller(self):
+        board_tracker = mock.Mock()
+        entry = trackers.RepoTracker("app", "acme/app", [], "board", board_tracker)
+        payloads = {
+            "repos/acme/app/issues/12": item_payload(
+                12, labels=[{"name": "hold"}], pull_request={}
+            ),
+            "repos/acme/app/pulls/12": pull_payload(12),
+        }
+        calls = []
+
+        def fake_run(args, **kwargs):
+            calls.append((list(args), dict(kwargs)))
+            return json.dumps(payloads[args[1]])
+
+        def run_pass(**kwargs):
+            self.assertEqual(kwargs["read_labels"]("pr", "acme/app", 12), ["hold"])
+            return 0
+
+        with (
+            mock.patch.object(trackers, "production_trackers", return_value=({"app": entry}, None)),
+            mock.patch.object(drivehub, "in_pass_gh_run", side_effect=fake_run),
+            mock.patch.object(drive, "run_pass", side_effect=run_pass),
+        ):
+            code, _logged, errors = self.run_non_plan()
+        self.assertEqual(code, 0, errors)
+        self.assertTrue(calls, "the pull-label read must reach in_pass_gh_run")
+        for _args, kwargs in calls:
+            self.assertEqual(kwargs.get("caller"), "drive")
+
+    def test_linked_pull_label_reads_spend_the_rest_budget(self):
+        board_tracker = mock.Mock()
+        entry = trackers.RepoTracker("app", "acme/app", [], "board", board_tracker)
+        seen_trackers: dict = {}
+        seen_run: dict = {}
+
+        def recording_trackers(*args, **kwargs):
+            seen_trackers.update(kwargs)
+            return ({"app": entry}, None)
+
+        def spy_run_pass(**kwargs):
+            seen_run.update(kwargs)
+            return 0
+
+        def fake_run(args, **kwargs):
+            path = args[1]
+            number = int(path.rsplit("/", 1)[-1])
+            if "/pulls/" in path:
+                return json.dumps(pull_payload(number))
+            return json.dumps(item_payload(number, labels=[{"name": "hold"}], pull_request={}))
+
+        with (
+            mock.patch.object(trackers, "production_trackers", side_effect=recording_trackers),
+            mock.patch.object(drivehub, "in_pass_gh_run", side_effect=fake_run) as run,
+            mock.patch.object(drive, "run_pass", side_effect=spy_run_pass),
+        ):
+            code, _logged, errors = self.run_non_plan()
+            self.assertEqual(code, 0, errors)
+            budget = seen_trackers.get("rest_budget")
+            self.assertIsInstance(budget, trackers.RestBudget)
+            assert isinstance(budget, trackers.RestBudget)
+            read_labels = seen_run["read_labels"]
+            self.assertEqual(budget.spent, 0)
+            # A linked-pull read goes through REST and spends the
+            # budget, so without the wrap this stays at zero and the
+            # cap never trips.
+            self.assertEqual(read_labels("pr", "acme/app", 12), ["hold"])
+            self.assertGreater(budget.spent, 0)
+            # Past the cap the next pull read raises instead of running,
+            # which the hold gate reports as an unreadable skip.
+            spent_err: Exception | None = None
+            for number in range(13, 13 + budget.max_calls):
+                try:
+                    read_labels("pr", "acme/app", number)
+                except tracker_iface.TrackerError as err:
+                    spent_err = err
+                    break
+            self.assertIsNotNone(spent_err, "a spent budget must stop linked-pull reads")
+            self.assertIn("rest budget spent", str(spent_err))
+            calls_at_cap = run.call_count
+            with self.assertRaises(tracker_iface.TrackerError):
+                read_labels("pr", "acme/app", 999999)
+            self.assertEqual(run.call_count, calls_at_cap)
+
     def test_non_plan_with_unusable_token_path_is_a_usage_error(self):
         with open(os.path.join(self.config, "config.toml"), "w", encoding="utf-8") as handle:
             handle.write('[hub]\nurl = "http://host-1:8000"\nhost_id = "host-1"\n')
@@ -1403,7 +1520,7 @@ class CmdDriveHubBuildTest(unittest.TestCase):
         ):
             code = drivehub.cmd_drive(argparse.Namespace(plan=False, drive_verb=None))
         self.assertEqual(code, 0)
-        self.assertEqual(err.getvalue(), "")
+        self.assertEqual(err.getvalue(), "korapy drive: REST spend 0 call(s) (cap 300)\n")
         self.assertEqual(
             RecordingHub.built, [(url, host_id, os.path.join(self.config, "hub-token"))]
         )
@@ -1476,6 +1593,46 @@ class CmdDriveHubBuildTest(unittest.TestCase):
         self.assertIs(seen.get("carried"), built[0])
         built[0].close.assert_called_once_with()
 
+    def test_non_plan_threads_one_rest_budget_into_trackers_and_pass(self):
+        fake_tracker = FakeTracker(
+            [reading(repo="acme/app", number=7, author="operator", updated_at=1900.0)]
+        )
+        entry = trackers.RepoTracker(
+            name="app",
+            tracker_repo="acme/app",
+            operators=["operator"],
+            variant="labels",
+            tracker=fake_tracker,
+        )
+        seen_trackers: dict = {}
+        seen_run: dict = {}
+
+        def recording_trackers(*args, **kwargs):
+            seen_trackers.update(kwargs)
+            return ({"acme/app": entry}, None)
+
+        def spy_run_pass(*args, **kwargs):
+            seen_run.update(kwargs)
+            return 0
+
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.object(trackers, "production_trackers", side_effect=recording_trackers),
+            mock.patch.object(drive, "run_pass", side_effect=spy_run_pass),
+            mock.patch.object(drive.sys, "stdout", out),
+            mock.patch.object(drive.sys, "stderr", err),
+        ):
+            code = drivehub.cmd_drive(argparse.Namespace(plan=False, drive_verb=None))
+        self.assertEqual(code, 0)
+        # One budget for the whole pass: dropping `rest_budget=` at
+        # either call site leaves the spend at zero and the cap dead,
+        # so both hand-offs are pinned to the same object.
+        budget = seen_trackers.get("rest_budget")
+        self.assertIsInstance(budget, trackers.RestBudget)
+        assert isinstance(budget, trackers.RestBudget)
+        self.assertEqual(budget.max_calls, 300)
+        self.assertIs(seen_run.get("rest_budget"), budget)
+
     def test_non_plan_with_hub_url_but_no_host_id_is_a_usage_error(self):
         with open(os.path.join(self.config, "config.toml"), "w", encoding="utf-8") as handle:
             handle.write('[hub]\nurl = "http://host-1:8000"\n')
@@ -1509,6 +1666,76 @@ class HubVersionMappingTest(unittest.TestCase):
             mode.propose("app", 7, "drive-aaa")
         self.assertIn(str(hub.HUB_API + 1), str(caught.exception))
         self.assertIn(str(hub.HUB_API), str(caught.exception))
+
+
+class InPassForgePriorityTest(unittest.TestCase):
+    """The pass's own forge merges on the agent share.
+
+    A rate-limited merge is left for the next pass, but a merely busy
+    loop share must not stop it: the in-pass runner spends the reserve
+    the loop's own reads stop at. Pinned end to end: one in-pass call
+    into a recording bucket asserts ``AGENT_PRIORITY`` reaches
+    ``acquire``.
+    """
+
+    def test_in_pass_run_draws_the_agent_share(self):
+        from korapy.github import gh
+
+        priorities = []
+
+        class RecordingPacer:
+            def acquire(self, cost=gh.GRAPHQL_CALL_COST, resource=None, priority=None):
+                priorities.append(priority)
+
+            def cooldown(self, seconds):
+                return None
+
+        out = drivehub.in_pass_gh_run(
+            ["api", "repos/acme/app/merges"],
+            run=lambda args, **kwargs: "{}",
+            pacer=RecordingPacer(),
+        )
+        self.assertEqual(out, "{}")
+        self.assertEqual(priorities, [gh.AGENT_PRIORITY])
+
+    def test_in_pass_run_tags_drive_merge(self):
+        from unittest import mock
+
+        from korapy.github import gh
+
+        seen = {}
+        with mock.patch.object(
+            drivehub,
+            "paced_run_with_reset_wait",
+            side_effect=lambda args, **kwargs: seen.update(kwargs) or "{}",
+        ):
+            out = drivehub.in_pass_gh_run(
+                ["api", "repos/acme/app/merges"],
+                run=lambda args, **kwargs: "{}",
+                pacer=mock.Mock(),
+            )
+        self.assertEqual(out, "{}")
+        self.assertEqual(seen.get("caller"), "drive-merge")
+        self.assertEqual(seen.get("priority"), gh.AGENT_PRIORITY)
+        self.assertEqual(seen.get("budget_s"), drivehub.DRIVE_MERGE_BUDGET_S)
+
+    def test_in_pass_run_threads_a_caller_override(self):
+        from unittest import mock
+
+        seen = {}
+        with mock.patch.object(
+            drivehub,
+            "paced_run_with_reset_wait",
+            side_effect=lambda args, **kwargs: seen.update(kwargs) or "{}",
+        ):
+            out = drivehub.in_pass_gh_run(
+                ["api", "repos/acme/app/issues/12"],
+                caller="drive",
+                run=lambda args, **kwargs: "{}",
+                pacer=mock.Mock(),
+            )
+        self.assertEqual(out, "{}")
+        self.assertEqual(seen.get("caller"), "drive")
 
 
 if __name__ == "__main__":

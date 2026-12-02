@@ -53,6 +53,7 @@ class RenameCountsTest(TempStoreTest):
                 "status_sets": 0,
                 "drift": 0,
                 "etags": 0,
+                "board_schemas": 0,
             },
         )
 
@@ -69,6 +70,7 @@ class RenameCountsTest(TempStoreTest):
                 "status_sets": 1,
                 "drift": 1,
                 "etags": 1,
+                "board_schemas": 0,
             },
         )
 
@@ -84,6 +86,7 @@ class RenameCountsTest(TempStoreTest):
                 "status_sets": 0,
                 "drift": 0,
                 "etags": 0,
+                "board_schemas": 0,
             },
         )
 
@@ -103,6 +106,7 @@ class RenameRepoTest(TempStoreTest):
                 "status_sets": 1,
                 "drift": 1,
                 "etags": 1,
+                "board_schemas": 0,
             },
         )
         self.assertEqual(
@@ -115,6 +119,7 @@ class RenameRepoTest(TempStoreTest):
                 "status_sets": 0,
                 "drift": 0,
                 "etags": 0,
+                "board_schemas": 0,
             },
         )
         self.assertEqual(store.rename_counts(NEW), counts)
@@ -169,6 +174,7 @@ class RenameRepoTest(TempStoreTest):
                 "status_sets": 0,
                 "drift": 0,
                 "etags": 0,
+                "board_schemas": 0,
             },
         )
         self.assertEqual(
@@ -181,6 +187,7 @@ class RenameRepoTest(TempStoreTest):
                 "status_sets": 1,
                 "drift": 1,
                 "etags": 0,
+                "board_schemas": 0,
             },
         )
 
@@ -202,6 +209,24 @@ class RenameRepoTest(TempStoreTest):
         with board.open_store(target) as snap:
             self.assertEqual(snap.rename_counts(OLD)["items"], 2)
             self.assertEqual(snap.claim_of(OLD, 1).agent, HOLDER)
+
+    def test_backup_into_is_owner_only(self):
+        import stat
+
+        store = populated(self.open())
+        target = os.path.join(self.tmp.name, "mode.sqlite")
+        store.backup_into(target)
+        self.assertEqual(oct(stat.S_IMODE(os.stat(target).st_mode)), oct(0o600))
+
+    def test_a_failed_backup_chmod_leaves_nothing_behind(self):
+        from unittest import mock
+
+        store = populated(self.open())
+        target = os.path.join(self.tmp.name, "insecure.sqlite")
+        with mock.patch.object(board.os, "chmod", side_effect=OSError("denied")):
+            with self.assertRaises(board.StoreError):
+                store.backup_into(target)
+        self.assertFalse(os.path.exists(target))
 
 
 class ParseNamesTest(unittest.TestCase):
@@ -263,6 +288,81 @@ class BackupNameTest(unittest.TestCase):
                 handle.write("x")
         self.assertEqual(reponame.prune_backups(tmp.name), [])
         self.assertEqual(sorted(os.listdir(tmp.name)), sorted(foreign))
+
+    def test_newest_backup_returns_the_newest_path(self):
+        import tempfile
+
+        from korapy import reponame
+
+        tmp = tempfile.TemporaryDirectory(prefix="korapy-rename-newest-")
+        self.addCleanup(tmp.cleanup)
+        for stamp in (1000.0, 3000.0, 2000.0):
+            with open(
+                os.path.join(tmp.name, reponame.backup_name(stamp)), "w", encoding="utf-8"
+            ) as handle:
+                handle.write("x")
+        with open(os.path.join(tmp.name, "board.sqlite"), "w", encoding="utf-8") as handle:
+            handle.write("x")
+        self.assertEqual(
+            reponame.newest_backup(tmp.name),
+            os.path.join(tmp.name, reponame.backup_name(3000.0)),
+        )
+
+    def test_newest_backup_none_when_no_backup(self):
+        import tempfile
+
+        from korapy import reponame
+
+        tmp = tempfile.TemporaryDirectory(prefix="korapy-rename-newest-empty-")
+        self.addCleanup(tmp.cleanup)
+        self.assertIsNone(reponame.newest_backup(tmp.name))
+        with open(os.path.join(tmp.name, "board.sqlite"), "w", encoding="utf-8") as handle:
+            handle.write("x")
+        self.assertIsNone(reponame.newest_backup(tmp.name))
+        self.assertIsNone(reponame.newest_backup(os.path.join(tmp.name, "missing")))
+
+    def test_daily_backup_due(self):
+        import tempfile
+
+        from korapy import reponame
+
+        tmp = tempfile.TemporaryDirectory(prefix="korapy-rename-due-")
+        self.addCleanup(tmp.cleanup)
+        self.assertTrue(reponame.daily_backup_due(tmp.name, 200000.0))
+        with open(
+            os.path.join(tmp.name, reponame.backup_name(1000.0)), "w", encoding="utf-8"
+        ) as handle:
+            handle.write("x")
+        self.assertTrue(reponame.daily_backup_due(tmp.name, 200000.0))
+        with open(
+            os.path.join(tmp.name, reponame.backup_name(200000.0)), "w", encoding="utf-8"
+        ) as handle:
+            handle.write("x")
+        self.assertFalse(reponame.daily_backup_due(tmp.name, 200000.0))
+        os.remove(os.path.join(tmp.name, reponame.backup_name(200000.0)))
+        suffixed = reponame.backup_name(200000.0).replace(".sqlite", "-2.sqlite")
+        with open(os.path.join(tmp.name, suffixed), "w", encoding="utf-8") as handle:
+            handle.write("x")
+        self.assertFalse(reponame.daily_backup_due(tmp.name, 200000.0))
+
+    def test_fresh_backup_path_uniquifies_a_clash(self):
+        import tempfile
+
+        from korapy import reponame
+
+        tmp = tempfile.TemporaryDirectory(prefix="korapy-rename-fresh-")
+        self.addCleanup(tmp.cleanup)
+        store_path = os.path.join(tmp.name, "board.sqlite")
+        first = reponame.fresh_backup_path(store_path, 1000.0)
+        with open(first, "w", encoding="utf-8") as handle:
+            handle.write("x")
+        second = reponame.fresh_backup_path(store_path, 1000.0)
+        self.assertNotEqual(first, second)
+        self.assertTrue(second.endswith("-2.sqlite"))
+        self.assertEqual(
+            reponame._backup_stamp(os.path.basename(second)),
+            reponame._backup_stamp(os.path.basename(first)),
+        )
 
     def test_suffixed_stamp_parses(self):
         from korapy import reponame
@@ -1022,10 +1122,10 @@ class RenameRootCase(TempStoreTest):
         self.assertEqual(self.backups(), [])
 
     def test_clobbered_backup_target_is_never_removed(self):
-        from korapy import repocli
+        from korapy import repocli, reponame
 
         self.setUpStore()
-        target = repocli._backup_target(self.path, NOW)
+        target = reponame.fresh_backup_path(self.path, NOW)
 
         class ClobberedStore(LosingStore):
             def backup_into(self, path):

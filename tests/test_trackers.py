@@ -5,11 +5,14 @@ network, no subprocess, no real state dir. Production passes the real
 runners through ``build_tracker`` defaults.
 """
 
+import json
 import unittest
+from unittest import mock
 
 from korapy import settings
 from korapy import tracker as iface
 from korapy import trackers
+from korapy.github import gh
 from tests.test_board_fields import FakePacer
 from tests.test_board_reader import (
     BoardFakeRun,
@@ -305,7 +308,7 @@ class BackedEnsureTest(unittest.TestCase):
     def test_ensure_runs_the_rest_label_calls(self):
         calls = []
 
-        def run(args):
+        def run(args, **kwargs):
             calls.append(list(args))
             if list(args) == ["api", f"repos/{REPO}/labels?per_page=100&page=1"]:
                 return "[]"
@@ -319,6 +322,349 @@ class BackedEnsureTest(unittest.TestCase):
             len([call for call in calls if "--method" in call]),
             len(iface.BOOTSTRAP_LABELS),
         )
+
+
+class RestBudgetTest(unittest.TestCase):
+    """The pass's own REST spend: counted, capped, carried to the next pass.
+
+    The budget wraps one pass's tracker runners. Each REST call counts
+    one; GraphQL never counts (the pressure is REST). Past the cap the
+    wrapper raises ``RestBudgetSpent`` (a ``TrackerError``, so every
+    existing per-call handler stops its step and carries the rest to
+    the next pass) instead of spending.
+    """
+
+    def test_rest_calls_count_one_each(self):
+        budget = trackers.RestBudget(3)
+        calls = []
+
+        def run(args):
+            calls.append(list(args))
+            return "{}"
+
+        wrapped = budget.wrap(run)
+        wrapped(["api", "repos/acme/app"])
+        wrapped(["api", "repos/acme/app/issues/1"])
+        self.assertEqual(budget.spent, 2)
+        self.assertFalse(budget.exhausted)
+        self.assertEqual(len(calls), 2)
+
+    def test_graphql_calls_never_count(self):
+        budget = trackers.RestBudget(1)
+        wrapped = budget.wrap(lambda args: "{}")
+        wrapped(["api", "graphql", "-f", "query={ viewer { login } }"])
+        self.assertEqual(budget.spent, 0)
+        self.assertFalse(budget.exhausted)
+
+    def test_past_the_cap_the_wrapper_raises_instead_of_spending(self):
+        budget = trackers.RestBudget(1)
+        calls = []
+
+        def run(args):
+            calls.append(list(args))
+            return "{}"
+
+        wrapped = budget.wrap(run)
+        wrapped(["api", "repos/acme/app"])
+        self.assertTrue(budget.exhausted)
+        with self.assertRaises(trackers.RestBudgetSpent) as caught:
+            wrapped(["api", "repos/acme/app"])
+        self.assertIn("cap 1", str(caught.exception))
+        self.assertEqual(budget.spent, 1)
+        self.assertEqual(len(calls), 1)
+
+    def test_the_stop_signal_carries_through_existing_handlers(self):
+        self.assertTrue(issubclass(trackers.RestBudgetSpent, iface.TrackerError))
+        self.assertFalse(issubclass(trackers.RestBudgetSpent, iface.TrackerRateLimited))
+
+    def test_a_non_positive_cap_is_a_configuration_error(self):
+        for bad in (0, -3, True, "10"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    trackers.RestBudget(bad)  # ty: ignore[invalid-argument-type]
+
+
+class RecordingPacer:
+    """A bucket double that records the class of every acquire."""
+
+    def __init__(self):
+        self.priorities = []
+
+    def acquire(self, cost=gh.GRAPHQL_CALL_COST, resource=None, priority=None):
+        self.priorities.append(priority)
+
+    def cooldown(self, seconds):
+        return None
+
+
+class AgentPriorityWiringTest(unittest.TestCase):
+    """Verb forge and tracker calls draw the agent share.
+
+    The ``korapy github`` verbs spend the reserve the loop's own reads
+    stop at, so a productive call never loses to bookkeeping reads.
+    Each wiring below is pinned end to end: one public call into a
+    recording bucket asserts ``AGENT_PRIORITY`` reaches ``acquire``.
+    """
+
+    def drive(self, call, payload):
+        from korapy.github import transport as ghtransport
+
+        pacer = RecordingPacer()
+        with mock.patch.object(ghtransport, "http_selected", return_value=False):
+            with mock.patch.object(gh, "_pacer", return_value=pacer):
+                with mock.patch.object(gh, "run", return_value=json.dumps(payload)):
+                    call()
+        return pacer.priorities
+
+    def test_verb_forge_draws_the_agent_share(self):
+        self.assertEqual(
+            self.drive(
+                lambda: trackers.production_forge().repo_exists("acme/app"),
+                payload={},
+            ),
+            [gh.AGENT_PRIORITY],
+        )
+
+    def test_verb_tracker_draws_the_agent_share(self):
+        self.assertEqual(
+            self.drive(
+                lambda: trackers.production_tracker().item("acme/app", 7),
+                payload=item_payload(7),
+            ),
+            [gh.AGENT_PRIORITY],
+        )
+
+    def test_http_verb_forge_draws_the_agent_share(self):
+        from korapy.github import transport as ghtransport
+
+        calls = []
+
+        class FakeTransport:
+            def __call__(self, args, **kwargs):
+                calls.append(list(args))
+                return "{}"
+
+        pacer = RecordingPacer()
+        with mock.patch.object(ghtransport, "http_selected", return_value=True):
+            with mock.patch.object(ghtransport, "HttpTransport", return_value=FakeTransport()):
+                with mock.patch.object(gh, "_pacer", return_value=pacer):
+                    trackers.production_forge().repo_exists("acme/app")
+        self.assertEqual(calls, [["api", "repos/acme/app"]])
+        self.assertEqual(pacer.priorities, [gh.AGENT_PRIORITY])
+
+    def test_http_verb_tracker_draws_the_agent_share(self):
+        from korapy.github import transport as ghtransport
+
+        pacer = RecordingPacer()
+        with mock.patch.object(ghtransport, "http_selected", return_value=True):
+            with mock.patch.object(
+                ghtransport,
+                "HttpTransport",
+                return_value=lambda args, **kwargs: json.dumps(item_payload(7)),
+            ):
+                with mock.patch.object(gh, "_pacer", return_value=pacer):
+                    trackers.production_tracker().item("acme/app", 7)
+        self.assertEqual(pacer.priorities, [gh.AGENT_PRIORITY])
+
+    def test_verb_rate_limit_draws_the_agent_share(self):
+        self.assertEqual(
+            self.drive(
+                trackers.production_rate_limit,
+                payload={
+                    "resources": {
+                        "core": {"limit": 5000, "remaining": 4999, "reset": 1700000600},
+                        "graphql": {"limit": 5000, "remaining": 99, "reset": 1700000900},
+                    }
+                },
+            ),
+            [gh.AGENT_PRIORITY],
+        )
+
+    def test_paced_runner_defaults_to_the_loop_class(self):
+        seen = []
+
+        def paced(args, **kwargs):
+            seen.append(kwargs.get("priority"))
+            return "{}"
+
+        run = trackers._paced_over(lambda args, **kwargs: "{}")
+        with mock.patch.object(trackers, "paced_run_with_reset_wait", side_effect=paced):
+            run(["api", "x"])
+        self.assertEqual(seen, [gh.LOOP_PRIORITY])
+
+
+class CallerTagWiringTest(unittest.TestCase):
+    """Each production runner tags its own caller.
+
+    The drive loop's reads keep the default `drive` tag while the
+    `korapy github` verbs tag `github`, so `gh-calls` attributes each
+    line to the caller that spent it.
+    """
+
+    def test_paced_runner_defaults_to_the_drive_caller(self):
+        seen = {}
+
+        def paced(args, **kwargs):
+            seen.update(kwargs)
+            return "{}"
+
+        run = trackers._paced_over(lambda args, **kwargs: "{}")
+        with mock.patch.object(trackers, "paced_run_with_reset_wait", side_effect=paced):
+            run(["api", "x"])
+        self.assertEqual(seen.get("caller"), "drive")
+
+    def test_paced_runner_threads_an_explicit_caller(self):
+        seen = {}
+
+        def paced(args, **kwargs):
+            seen.update(kwargs)
+            return "{}"
+
+        run = trackers._paced_over(lambda args, **kwargs: "{}", caller="github")
+        with mock.patch.object(trackers, "paced_run_with_reset_wait", side_effect=paced):
+            run(["api", "x"])
+        self.assertEqual(seen.get("caller"), "github")
+
+    def test_agent_runner_tags_github(self):
+        seen = {}
+
+        def paced(args, **kwargs):
+            seen.update(kwargs)
+            return "{}"
+
+        with mock.patch.object(trackers, "paced_run_with_reset_wait", side_effect=paced):
+            trackers._agent_run(["api", "x"])
+        self.assertEqual(seen.get("caller"), "github")
+        self.assertEqual(seen.get("priority"), gh.AGENT_PRIORITY)
+
+    def test_verb_forge_tags_github(self):
+        seen = {}
+
+        def paced(args, **kwargs):
+            seen.update(kwargs)
+            return "{}"
+
+        with mock.patch.object(trackers, "paced_run_with_reset_wait", side_effect=paced):
+            self.assertTrue(trackers.production_forge().repo_exists("acme/app"))
+        self.assertEqual(seen.get("caller"), "github")
+
+    def test_verb_tracker_tags_github(self):
+        from tests.test_tracker import item_payload
+
+        seen = {}
+
+        def paced(args, **kwargs):
+            seen.update(kwargs)
+            return json.dumps(item_payload(7))
+
+        with mock.patch.object(trackers, "paced_run_with_reset_wait", side_effect=paced):
+            item = trackers.production_tracker().item("acme/app", 7)
+        self.assertEqual(sorted(item.labels), ["priority:high", "ready"])
+        self.assertEqual(seen.get("caller"), "github")
+
+    def test_http_verb_forge_tags_github(self):
+        from korapy.github import transport as ghtransport
+
+        seen = {}
+
+        def paced(args, *, run, **kwargs):
+            seen.update(kwargs)
+            return run(args)
+
+        def fake_transport(args, **kwargs):
+            return "{}"
+
+        with mock.patch.object(ghtransport, "http_selected", return_value=True):
+            with mock.patch.object(ghtransport, "HttpTransport", return_value=fake_transport):
+                with mock.patch.object(trackers, "paced_run_with_reset_wait", side_effect=paced):
+                    self.assertTrue(trackers.production_forge().repo_exists("acme/app"))
+        self.assertEqual(seen.get("caller"), "github")
+        self.assertEqual(seen.get("priority"), gh.AGENT_PRIORITY)
+
+    def test_http_verb_tracker_tags_github(self):
+        from korapy.github import transport as ghtransport
+        from tests.test_tracker import item_payload
+
+        seen = {}
+
+        def paced(args, *, run, **kwargs):
+            seen.update(kwargs)
+            return run(args)
+
+        def fake_transport(args, **kwargs):
+            return json.dumps(item_payload(7))
+
+        with mock.patch.object(ghtransport, "http_selected", return_value=True):
+            with mock.patch.object(ghtransport, "HttpTransport", return_value=fake_transport):
+                with mock.patch.object(trackers, "paced_run_with_reset_wait", side_effect=paced):
+                    item = trackers.production_tracker().item("acme/app", 7)
+        self.assertEqual(sorted(item.labels), ["priority:high", "ready"])
+        self.assertEqual(seen.get("caller"), "github")
+        self.assertEqual(seen.get("priority"), gh.AGENT_PRIORITY)
+
+    def test_rate_limit_reader_tags_github(self):
+        seen = {}
+
+        def paced(args, **kwargs):
+            seen.update(kwargs)
+            return json.dumps(
+                {
+                    "resources": {
+                        "core": {"remaining": 10, "reset": 9999999999},
+                        "graphql": {"remaining": 10, "reset": 9999999999},
+                    }
+                }
+            )
+
+        with mock.patch.object(trackers, "paced_run_with_reset_wait", side_effect=paced):
+            reading = trackers.production_rate_limit()
+        self.assertEqual(reading["core"]["remaining"], 10)
+        self.assertEqual(seen.get("caller"), "github")
+
+    def test_production_forge_threads_an_explicit_caller(self):
+        from tests.test_forge import threads_data
+
+        seen = {}
+
+        def paced(args, **kwargs):
+            seen.update(kwargs)
+            return "{}"
+
+        with mock.patch.object(trackers, "paced_run_with_reset_wait", side_effect=paced):
+            forge = trackers.production_forge(caller="takeoff")
+            self.assertTrue(forge.repo_exists("acme/app"))
+        self.assertEqual(seen.get("caller"), "takeoff")
+
+        gql = {}
+
+        def fake_graphql(query, **kwargs):
+            gql.update(kwargs)
+            return threads_data(decision="APPROVED")
+
+        with mock.patch.object(gh, "graphql_with_reset_wait", side_effect=fake_graphql):
+            threads = forge.review_threads("acme/app", 7)
+        self.assertFalse(threads.change_requested)
+        self.assertEqual(gql.get("caller"), "takeoff")
+
+    def test_http_production_forge_threads_an_explicit_caller(self):
+        from korapy.github import transport as ghtransport
+
+        seen = {}
+
+        def paced(args, *, run, **kwargs):
+            seen.update(kwargs)
+            return run(args)
+
+        def fake_transport(args, **kwargs):
+            return "{}"
+
+        with mock.patch.object(ghtransport, "http_selected", return_value=True):
+            with mock.patch.object(ghtransport, "HttpTransport", return_value=fake_transport):
+                with mock.patch.object(trackers, "paced_run_with_reset_wait", side_effect=paced):
+                    forge = trackers.production_forge(caller="takeoff")
+                    self.assertTrue(forge.repo_exists("acme/app"))
+        self.assertEqual(seen.get("caller"), "takeoff")
+        self.assertEqual(seen.get("priority"), gh.AGENT_PRIORITY)
 
 
 if __name__ == "__main__":

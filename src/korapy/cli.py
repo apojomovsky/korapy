@@ -41,6 +41,7 @@ from korapy import (
     syncli,
     takeoffcli,
     units,
+    why,
 )
 from korapy.github import ghcli
 
@@ -91,7 +92,7 @@ def cmd_paths(args: argparse.Namespace) -> int:
     if args.mkdir:
         for path in resolved.values():
             try:
-                os.makedirs(path, exist_ok=True)
+                paths.ensure_dir(path)
             except OSError as err:
                 print(f"korapy: cannot create {path}: {err.strerror}", file=sys.stderr)
                 return USAGE
@@ -103,26 +104,36 @@ def cmd_paths(args: argparse.Namespace) -> int:
     return OK
 
 
+def _projects_live_counts(registered):
+    """`{name: live}` per registered project, from the host registry settings."""
+    if not registered:
+        return {}
+    try:
+        return launch.project_live_counts(registered, units.list_units, registry.config())
+    except units.UnitsError as err:
+        print(f"korapy: {err}", file=sys.stderr)
+        raise
+    except settings.SettingsError as err:
+        print(f"korapy: {err}", file=sys.stderr)
+        raise
+
+
 def cmd_projects(args: argparse.Namespace) -> int:
     import json
 
+    if getattr(args, "projects_verb", None) == "share":
+        return cmd_projects_share(
+            list(getattr(args, "assignments", None) or []), json_flag=args.json
+        )
     try:
         registered = projects.load_all()
     except projects.ProjectsError as err:
         print(f"korapy: {err}", file=sys.stderr)
         return USAGE
     try:
-        counts = (
-            launch.project_live_counts(registered, units.list_units, registry.config())
-            if registered
-            else {}
-        )
-    except units.UnitsError as err:
-        print(f"korapy: {err}", file=sys.stderr)
-        return err.exit_code
-    except settings.SettingsError as err:
-        print(f"korapy: {err}", file=sys.stderr)
-        return USAGE
+        counts = _projects_live_counts(registered)
+    except (units.UnitsError, settings.SettingsError) as err:
+        return getattr(err, "exit_code", USAGE)
     rows = [
         {
             "name": project.name,
@@ -144,6 +155,88 @@ def cmd_projects(args: argparse.Namespace) -> int:
             f"floor={row['floor']} ceiling={ceiling} live={row['live']}"
         )
     return OK
+
+
+def cmd_projects_share(items: list, json_flag: bool = False) -> int:
+    """Show or set the fleet shares between projects (percentages of weight)."""
+    import json
+
+    try:
+        registered = projects.load_all()
+    except projects.ProjectsError as err:
+        print(f"korapy: {err}", file=sys.stderr)
+        return USAGE
+    if items:
+        changes = {}
+        for item in items:
+            name, sep, text = item.partition("=")
+            if not sep or not name or not text:
+                print(
+                    f"korapy projects: {item!r} is not NAME=VALUE",
+                    file=sys.stderr,
+                )
+                return USAGE
+            if name in changes:
+                print(
+                    f"korapy projects: {name!r} is named twice",
+                    file=sys.stderr,
+                )
+                return USAGE
+            try:
+                changes[name] = projects.parse_share(text, f"korapy projects share {item}")
+            except projects.ProjectsError as err:
+                print(f"korapy: {err}", file=sys.stderr)
+                return USAGE
+        try:
+            changed = projects.set_weights(changes)
+        except projects.ProjectsError as err:
+            print(f"korapy: {err}", file=sys.stderr)
+            return USAGE
+        except settings.SettingsError as err:
+            print(f"korapy: {err}", file=sys.stderr)
+            return USAGE
+        if json_flag:
+            try:
+                rows = _share_rows_with_live(projects.load_all())
+            except (units.UnitsError, settings.SettingsError) as err:
+                return getattr(err, "exit_code", USAGE)
+            print(json.dumps({"changed": changed, "shares": rows}, indent=2, sort_keys=True))
+            return OK
+        for row in changed:
+            print(
+                f"{row['name']}: "
+                f"{projects.format_share(row['old'])} -> {projects.format_share(row['new'])}"
+            )
+        return OK
+    try:
+        rows = _share_rows_with_live(registered)
+    except (units.UnitsError, settings.SettingsError) as err:
+        return getattr(err, "exit_code", USAGE)
+    if json_flag:
+        print(json.dumps({"shares": rows}, indent=2, sort_keys=True))
+        return OK
+    for row in rows:
+        ceiling = "none" if row["ceiling"] is None else row["ceiling"]
+        print(
+            f"{row['name']} configured={projects.format_share(row['configured'])} "
+            f"effective={projects.format_share(row['effective'])} "
+            f"live={row['live']} ceiling={ceiling}"
+        )
+    return OK
+
+
+def _share_rows_with_live(registered):
+    """Share rows with live counts; failures print once and keep their exit code."""
+    counts = _projects_live_counts(registered)
+    try:
+        total = projects.total_cap()
+    except settings.SettingsError as err:
+        print(f"korapy: {err}", file=sys.stderr)
+        raise
+    return [
+        {**row, "live": counts.get(row["name"], 0)}
+        for row in projects.share_rows(registered, total_cap=total)
+    ]
 
 
 def cmd_prose(args: argparse.Namespace) -> int:
@@ -193,8 +286,29 @@ def cmd_budget(args: argparse.Namespace) -> int:
     return OK
 
 
+class _VersionAction(argparse.Action):
+    """Print the version and build commit, then exit 0.
+
+    A custom action (not `action="version"`) so the line is composed only
+    when asked: building it reads the install metadata and shells out to
+    git, which no other invocation should pay for.
+    """
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        from korapy import version
+
+        print(version.describe())
+        raise SystemExit(0)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="korapy", description=__doc__)
+    parser.add_argument(
+        "--version",
+        action=_VersionAction,
+        nargs=0,
+        help="print the version and the commit it was built from",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
     p = sub.add_parser(
         "deps",
@@ -219,6 +333,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="the registered projects and their live agents (counted with the host registry settings)",
     )
     p.add_argument("--json", action="store_true", help="print the stable document")
+    project_verbs = p.add_subparsers(dest="projects_verb", required=False)
+    share = project_verbs.add_parser(
+        "share",
+        help="show or set the fleet shares between projects (weight percentages)",
+    )
+    share.add_argument("--json", action="store_true", help="print the stable document")
+    share.add_argument(
+        "assignments",
+        nargs="*",
+        help="NAME=VALUE ...: set the shares (percentages, normalised to 100)",
+    )
     p.set_defaults(func=cmd_projects)
     from korapy import budget
     from korapy.diffscope import BASE_HELP
@@ -266,6 +391,7 @@ def build_parser() -> argparse.ArgumentParser:
     leakcli.add_parser(sub)
     takeoffcli.add_parser(sub)
     mirrorcli.add_parser(sub)
+    why.add_parser(sub, why.production_seams())
     new.add_parser(sub)
     profilecli.add_parser(sub, profilecli.production_seams())
     promptscli.add_parser(sub)
@@ -275,6 +401,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    try:
+        os.umask(0o077)
+    except OSError as err:
+        print(f"korapy: cannot set a private umask: {err}", file=sys.stderr)
+        return USAGE
     parser = build_parser()
     try:
         args = parser.parse_args(argv)
