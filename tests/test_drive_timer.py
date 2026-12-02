@@ -59,6 +59,44 @@ class UnitText(unittest.TestCase):
         self.assertNotIn("Unit=", drive.timer_text())
 
 
+class FailureHookProblem(unittest.TestCase):
+    def test_a_fresh_install_has_a_complete_hook(self):
+        env = home_env()
+
+        def run(argv, timeout):
+            return proc("")
+
+        drive.install_timer(env=env, run=run)
+        self.assertIsNone(drive.failure_hook_problem(env=env))
+
+    def test_a_service_predating_the_reporter_warns(self):
+        env = home_env()
+        service_path, _timer_path = drive.unit_paths(env=env)
+        os.makedirs(os.path.dirname(service_path), exist_ok=True)
+        with open(service_path, "w", encoding="utf-8") as handle:
+            handle.write(
+                "[Unit]\nDescription=run the korapy dispatch pass on its schedule\n"
+                "\n[Service]\nType=oneshot\nExecStart=/bin/true\n"
+            )
+        problem = drive.failure_hook_problem(env=env)
+        assert problem is not None
+        self.assertIn(drive.FAIL_SERVICE_NAME, problem)
+        self.assertIn("predates", problem)
+
+    def test_a_hook_without_its_reporter_unit_warns(self):
+        env = home_env()
+        service_path, _timer_path = drive.unit_paths(env=env)
+        os.makedirs(os.path.dirname(service_path), exist_ok=True)
+        with open(service_path, "w", encoding="utf-8") as handle:
+            handle.write(drive.service_text())
+        problem = drive.failure_hook_problem(env=env)
+        assert problem is not None
+        self.assertIn(drive.FAIL_SERVICE_NAME, problem)
+
+    def test_no_installed_service_warns_nothing(self):
+        self.assertIsNone(drive.failure_hook_problem(env=home_env()))
+
+
 class TimerDir(unittest.TestCase):
     def test_unit_files_live_in_the_systemd_user_dir(self):
         env = home_env()
