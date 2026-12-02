@@ -1603,10 +1603,13 @@ def body_linked_issue_refs(
 _DEPENDS_LINE_RE = re.compile(r"^.*\bdepends on\b.*$", re.IGNORECASE | re.MULTILINE)
 
 #: A dependency ref on a `Depends on` line: a bare `#N` or a qualified
-#: `repo#N` / `owner/repo#N`, as written. The lookbehind keeps the tail
-#: of a word from reading as a ref; a qualified match consumes its
-#: qualifier, so its `#N` tail never double-counts as a bare ref.
-_DEPENDS_REF_RE = re.compile(r"(?<![\w/])([\w.-]+(?:/[\w.-]+)?#\d+|#\d+)\b")
+#: `repo#N` / `owner/repo#N`, as written. Over-qualified shapes such as
+#: `a/b/c#N` ride through as written too, so the gate fails closed on
+#: them as another repository instead of starting the ticket. The
+#: lookbehind keeps the tail of a word from reading as a ref; a
+#: qualified match consumes its qualifier, so its `#N` tail never
+#: double-counts as a bare ref.
+_DEPENDS_REF_RE = re.compile(r"(?<![\w/])([\w.-]+(?:/[\w.-]+)*#\d+|#\d+)\b")
 
 
 def depends_on(body: str | None) -> tuple[str, ...]:
@@ -1615,7 +1618,9 @@ def depends_on(body: str | None) -> tuple[str, ...]:
     Only lines containing "depends on" (case-insensitive) contribute:
     bare `#N` refs plus qualified `repo#N` and `owner/repo#N` refs,
     each as written. A qualified ref stays qualified so the gate fails
-    closed on another repository; `depends_blocked_by` resolves the
+    closed on another repository; an over-qualified ref such as
+    `a/b/c#N` stays as written too, so it blocks the same way instead
+    of reading as no dependency. `depends_blocked_by` resolves the
     bare ones against the tracker's own repo. Duplicates collapse to
     their first appearance; a missing or empty body reads as no
     dependencies.

@@ -341,10 +341,12 @@ def check_r2(body, *, repo, tracker) -> Finding | None:
 #: refs, never just the first.
 _WORDING_KEY_RE = re.compile(r"(?i)\b(depends on|blocked by|blocks|after|requires)\b")
 
-#: A ticket ref on a wording line: an optional `repo` or `owner/repo`
-#: qualifier plus `#N`. A leading `/` carries no qualifier (`/#2` reads
+#: A ticket ref on a wording line: an optional qualifier plus `#N`.
+#: Over-qualified shapes such as `a/b/c` ride through as written, so
+#: the wording compares the same ref the gate reads through
+#: `gh.depends_on`. A leading `/` carries no qualifier (`/#2` reads
 #: as a bare `#2`), matching the declaration compare below.
-_LINE_REF_RE = re.compile(r"(?:([\w.-]+(?:/[\w.-]+)?))?#(\d+)\b")
+_LINE_REF_RE = re.compile(r"(?:([\w.-]+(?:/[\w.-]+)*))?#(\d+)\b")
 
 
 def _declared_refs(body) -> set[tuple[str | None, int]]:
