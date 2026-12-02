@@ -86,6 +86,41 @@ class AgentState(unittest.TestCase):
         got = dashboard.agent_state(entry(note=None), "live", T0)
         self.assertEqual(got["doing"], "unknown")
 
+    def test_busy_command_reads_working_with_command_and_age(self):
+        got = dashboard.agent_state(
+            entry(note="", last_seen=T0 - 900),
+            "live",
+            T0,
+            command={"name": "make check", "age_s": 840},
+        )
+        self.assertEqual(got["derived"], "working")
+        self.assertEqual(got["doing"], "make check, 14 min")
+
+    def test_busy_command_keeps_the_note_signal(self):
+        got = dashboard.agent_state(
+            entry(note="running tests", last_seen=T0 - 900),
+            "live",
+            T0,
+            command={"name": "make check", "age_s": 840},
+        )
+        self.assertEqual(got["derived"], "testing")
+        self.assertEqual(got["doing"], "make check, 14 min")
+
+    def test_busy_command_is_ignored_off_live_rows(self):
+        command = {"name": "make check", "age_s": 840}
+        stale = dashboard.agent_state(entry(), "stale", T0, command=command)
+        self.assertEqual(stale["derived"], "stalled")
+        finished = dashboard.agent_state(
+            entry(ended_at=T0 - 5, outcome="ok"), "finished", T0, command=command
+        )
+        self.assertEqual(finished["derived"], "finished")
+
+    def test_broken_command_reads_as_no_command(self):
+        for bad in (None, {}, {"name": "", "age_s": 1}, {"name": "x", "age_s": "soon"}):
+            got = dashboard.agent_state(entry(note="", last_seen=T0 - 900), "live", T0, command=bad)
+            self.assertEqual(got["derived"], "idle", repr(bad))
+            self.assertEqual(got["doing"], "unknown", repr(bad))
+
     def test_unreadable_time_reads_unknown(self):
         got = dashboard.agent_state(entry(last_seen="soon"), "live", T0)
         self.assertEqual(got["idle_s"], "unknown")
