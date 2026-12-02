@@ -121,6 +121,11 @@ def cmd_resume(
         result = pause.clear_pauses(pause_file, hard_pause_file, freeze_file)
     except freeze.FreezeError as problem:
         print(f"korapy resume: {problem}", file=err)
+        print(
+            "korapy resume: inspect the freeze file, then remove or repair it"
+            " and run `korapy resume` again",
+            file=err,
+        )
         return USAGE
     except OSError as problem:
         print(f"korapy resume: cannot clear the pause: {problem}", file=err)

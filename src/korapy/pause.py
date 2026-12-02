@@ -83,6 +83,22 @@ def _modified_at(path):
         return None
 
 
+def pause_kind(pause_path, hard_pause_path):
+    """Which operator pause file stands: `"hard"`, `"soft"`, or None.
+
+    Reads the same files `hard_holds` and `pause_view` read, hard
+    first: a standing hard file wins over a standing soft one, and a
+    missing pair reads None (even while a freeze holds, which the
+    status reports through its own flag). Raises OSError when a file
+    that stands cannot be read, like the readers above.
+    """
+    if hard_pause_path is not None and _first_line(hard_pause_path) is not None:
+        return "hard"
+    if _first_line(pause_path) is not None:
+        return "soft"
+    return None
+
+
 def _view(kind, reason, since, now):
     """One pause reading: the start and its age against `now`."""
     age = None
@@ -152,7 +168,11 @@ def clear_pauses(pause_path, hard_pause_path, freeze_path=None):
     record stands, kept or cleared. A freeze-owned pause (the record
     says the freeze wrote it and the file still carries its text)
     stays for `freeze end`; anything the operator wrote or edited
-    since goes. A corrupt freeze raises instead of guessing.
+    since goes. A corrupt freeze raises instead of guessing, even
+    when the operator's own pause stands beside it: `pause --status`
+    may still name that pause while `resume` refuses. Recover by
+    hand in that case: inspect the freeze file, and when no sweep is
+    actually running, remove or repair it, then run resume again.
     """
     record = None
     if freeze_path is not None:

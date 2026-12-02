@@ -1662,6 +1662,82 @@ class CmdDriveHubBuildTest(unittest.TestCase):
         self.assertIn("host_id", err.getvalue())
 
 
+class CmdDriveHardGateTest(unittest.TestCase):
+    """The `cmd_drive` hard-pause gate stands before the store opens. Fakes only.
+
+    The hard file lives in the temporary state dir; `board.open_store`
+    is a bomb, so any open (even a read) fails the test. One held
+    test pins the exit code and the single line; a path-error and an
+    unreadable-file test pin the two failure branches to exit 4.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-drive-hard-gate-")
+        self.addCleanup(self.tmp.cleanup)
+        self.state = os.path.join(self.tmp.name, "state")
+        self.config = os.path.join(self.tmp.name, "config")
+        os.makedirs(os.path.join(self.config, "projects.d"))
+        env = {"KORAPY_STATE": self.state, "KORAPY_CONFIG": self.config}
+        self._env_patch = mock.patch.dict(os.environ, env)
+        self._env_patch.start()
+        self.addCleanup(self._env_patch.stop)
+
+    def run_drive(self, **over):
+        args = argparse.Namespace(plan=False, drive_verb=None)
+        for key, value in over.items():
+            setattr(args, key, value)
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.object(
+                board,
+                "open_store",
+                side_effect=AssertionError("hard pause must not open the store"),
+            ) as opened,
+            mock.patch.object(drive.sys, "stdout", out),
+            mock.patch.object(drive.sys, "stderr", err),
+        ):
+            code = drivehub.cmd_drive(args)
+        return code, out.getvalue(), err.getvalue(), opened
+
+    def test_hard_pause_stops_before_the_store_opens(self):
+        from korapy import drivestate
+
+        hard_path = drivestate.hard_pause_path()
+        os.makedirs(os.path.dirname(hard_path), exist_ok=True)
+        with open(hard_path, "w", encoding="utf-8") as handle:
+            handle.write("protect the budget\n")
+        for plan in (False, True):
+            code, logged, errors, opened = self.run_drive(plan=plan)
+            self.assertEqual(code, 0)
+            self.assertEqual(
+                errors.strip().splitlines(), ["korapy drive: hard paused: protect the budget"]
+            )
+            self.assertEqual(logged, "")
+            opened.assert_not_called()
+
+    def test_hard_pause_path_error_is_a_usage_error(self):
+        from korapy import drivestate
+
+        problem = paths.PathError("state dir misconfigured")
+        with mock.patch.object(drivestate, "hard_pause_path", side_effect=problem):
+            code, logged, errors, opened = self.run_drive()
+        self.assertEqual(code, 4)
+        self.assertIn("korapy drive: state dir misconfigured", errors)
+        self.assertEqual(logged, "")
+        opened.assert_not_called()
+
+    def test_unreadable_hard_pause_is_a_usage_error(self):
+        from korapy import drivestate
+
+        hard_path = drivestate.hard_pause_path()
+        os.makedirs(hard_path, exist_ok=True)
+        code, logged, errors, opened = self.run_drive()
+        self.assertEqual(code, 4)
+        self.assertIn("korapy drive: cannot read the hard pause file", errors)
+        self.assertEqual(logged, "")
+        opened.assert_not_called()
+
+
 class HubVersionMappingTest(unittest.TestCase):
     def test_a_newer_hub_major_on_the_claim_path_is_a_config_error(self):
         class OldHost(FakeHub):

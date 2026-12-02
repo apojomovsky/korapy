@@ -156,6 +156,93 @@ class ResumeVerbTest(unittest.TestCase):
         self.assertFalse(os.path.exists(self.paths["pause_file"]))
 
 
+class VerbErrorTest(unittest.TestCase):
+    """The verb-level error branches read as usage errors, never tracebacks.
+
+    The pure-function failures are pinned in `test_pause.py`; these pin
+    the mapping at the verb, including the blanket production-files
+    handler and the corrupt-freeze hand recovery.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-pause-errors-")
+        self.addCleanup(self.tmp.cleanup)
+        self.paths = files(self.tmp.name)
+
+    def run_pause(self, args, **over):
+        params = dict(self.paths)
+        params.update(over)
+        out, err = io.StringIO(), io.StringIO()
+        code = pausecli.cmd_pause(args, now=4600.0, out=out, err=err, **params)
+        return code, out.getvalue(), err.getvalue()
+
+    def run_resume(self, **over):
+        params = dict(self.paths)
+        params.update(over)
+        out, err = io.StringIO(), io.StringIO()
+        code = pausecli.cmd_resume(argparse.Namespace(), out=out, err=err, **params)
+        return code, out.getvalue(), err.getvalue()
+
+    def live_pause(self, args):
+        out, err = io.StringIO(), io.StringIO()
+        code = pausecli.cmd_pause(args, now=4600.0, out=out, err=err)
+        return code, out.getvalue(), err.getvalue()
+
+    def live_resume(self):
+        out, err = io.StringIO(), io.StringIO()
+        code = pausecli.cmd_resume(argparse.Namespace(), out=out, err=err)
+        return code, out.getvalue(), err.getvalue()
+
+    def write(self, name, text):
+        with open(self.paths[name], "w", encoding="utf-8") as handle:
+            handle.write(text)
+
+    def test_pause_path_error_is_a_usage_error(self):
+        from korapy import paths
+
+        problem = paths.PathError("state dir misconfigured")
+        with mock.patch("korapy.drivestate.pause_path", side_effect=problem):
+            code, _, err = self.live_pause(pause_args(reason="operator break"))
+        self.assertEqual(code, 4)
+        self.assertIn("korapy pause: state dir misconfigured", err)
+
+    def test_pause_write_failure_is_a_usage_error(self):
+        with mock.patch("korapy.pause.write_pause", side_effect=OSError("denied")):
+            code, _, err = self.run_pause(pause_args(reason="operator break"))
+        self.assertEqual(code, 4)
+        self.assertIn("cannot hold the loop", err)
+
+    def test_status_on_a_corrupt_freeze_is_a_usage_error(self):
+        self.write("freeze_file", "{not json")
+        code, _, err = self.run_pause(pause_args(status=True))
+        self.assertEqual(code, 4)
+        self.assertIn("korapy pause: ", err)
+
+    def test_resume_on_a_corrupt_freeze_names_the_hand_recovery(self):
+        self.write("freeze_file", "{not json")
+        self.write("pause_file", "operator break\n")
+        code, _, err = self.run_resume()
+        self.assertEqual(code, 4)
+        self.assertIn("korapy resume: ", err)
+        self.assertIn("run `korapy resume` again", err)
+        self.assertTrue(os.path.exists(self.paths["pause_file"]))
+
+    def test_resume_clear_failure_is_a_usage_error(self):
+        with mock.patch("korapy.pause.clear_pauses", side_effect=OSError("denied")):
+            code, _, err = self.run_resume()
+        self.assertEqual(code, 4)
+        self.assertIn("cannot clear the pause", err)
+
+    def test_resume_path_error_is_a_usage_error(self):
+        from korapy import paths
+
+        problem = paths.PathError("state dir misconfigured")
+        with mock.patch("korapy.drivestate.pause_path", side_effect=problem):
+            code, _, err = self.live_resume()
+        self.assertEqual(code, 4)
+        self.assertIn("korapy resume: state dir misconfigured", err)
+
+
 class UnifiedResumeTest(unittest.TestCase):
     """Bare `korapy resume` clears a pause; with REPO N it resumes a session.
 

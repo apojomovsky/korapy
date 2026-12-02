@@ -119,6 +119,43 @@ class PauseViewTest(unittest.TestCase):
             self.view()
 
 
+class PauseKindTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-pause-kind-")
+        self.addCleanup(self.tmp.cleanup)
+        self.paths = files(self.tmp.name)
+
+    def kind(self):
+        return pause.pause_kind(self.paths["pause_path"], self.paths["hard_pause_path"])
+
+    def test_nothing_standing_is_no_kind(self):
+        self.assertIsNone(self.kind())
+
+    def test_soft_file_reads_soft(self):
+        write(self.paths["pause_path"], "operator break\n")
+        self.assertEqual(self.kind(), "soft")
+
+    def test_hard_file_reads_hard(self):
+        write(self.paths["hard_pause_path"], "protect the budget\n")
+        self.assertEqual(self.kind(), "hard")
+
+    def test_hard_wins_over_soft(self):
+        write(self.paths["pause_path"], "operator break\n")
+        write(self.paths["hard_pause_path"], "protect the budget\n")
+        self.assertEqual(self.kind(), "hard")
+
+    def test_freeze_alone_is_no_kind(self):
+        freeze.write_freeze(
+            self.paths["freeze_path"], reason="sweep", until=[], now=1000.0, owned_pause=False
+        )
+        self.assertIsNone(self.kind())
+
+    def test_unreadable_hard_path_raises(self):
+        os.makedirs(self.paths["hard_pause_path"])
+        with self.assertRaises(OSError):
+            self.kind()
+
+
 class WritePauseTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="korapy-pause-write-")
@@ -344,6 +381,80 @@ class DoctorPauseRowTest(unittest.TestCase):
             86400,
         )
         self.assertEqual(rows, [])
+
+
+class StatusKindTest(unittest.TestCase):
+    """`drive_status` carries which pause file stands, for the dashboard loop row."""
+
+    def setUp(self):
+        import json as _json
+
+        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-pause-status-")
+        self.addCleanup(self.tmp.cleanup)
+        self.paths = files(self.tmp.name)
+        journal = os.path.join(self.tmp.name, "journal.jsonl")
+        with open(journal, "w", encoding="utf-8") as handle:
+            handle.write(_json.dumps({"event": "pass_start", "at": 1000.0}) + "\n")
+            handle.write(_json.dumps({"event": "pass_end", "at": 1001.0, "exit": 0}) + "\n")
+        self.paths["journal_path"] = journal
+        self.paths["day_path"] = os.path.join(self.tmp.name, "starts.json")
+        self.paths["lock_path"] = os.path.join(self.tmp.name, "drive.lock")
+
+    def status(self):
+        from korapy import drivestate
+
+        return drivestate.drive_status(
+            now=4600.0,
+            max_starts=50,
+            journal_path=self.paths["journal_path"],
+            pause_path=self.paths["pause_path"],
+            hard_pause_path=self.paths["hard_pause_path"],
+            freeze_path=self.paths["freeze_path"],
+            day_path=self.paths["day_path"],
+            lock_path=self.paths["lock_path"],
+        )
+
+    def test_nothing_standing_is_no_kind(self):
+        got = self.status()
+        self.assertFalse(got["paused"])
+        self.assertIsNone(got["pause_kind"])
+
+    def test_soft_pause_reads_soft(self):
+        write(self.paths["pause_path"], "operator break\n")
+        got = self.status()
+        self.assertTrue(got["paused"])
+        self.assertEqual(got["pause_kind"], "soft")
+        self.assertEqual(got["pause_reason"], "operator break")
+
+    def test_hard_pause_reads_hard(self):
+        write(self.paths["hard_pause_path"], "protect the budget\n")
+        got = self.status()
+        self.assertTrue(got["paused"])
+        self.assertEqual(got["pause_kind"], "hard")
+        self.assertEqual(got["pause_reason"], "protect the budget")
+
+    def test_hard_wins_over_soft(self):
+        write(self.paths["pause_path"], "operator break\n")
+        write(self.paths["hard_pause_path"], "protect the budget\n")
+        got = self.status()
+        self.assertEqual(got["pause_kind"], "hard")
+
+    def test_freeze_alone_is_no_kind(self):
+        freeze.write_freeze(
+            self.paths["freeze_path"], reason="sweep", until=[], now=1000.0, owned_pause=False
+        )
+        got = self.status()
+        self.assertTrue(got["frozen"])
+        self.assertIsNone(got["pause_kind"])
+
+    def test_corrupt_freeze_beside_a_soft_pause_reads_soft_and_frozen(self):
+        write(self.paths["freeze_path"], "{not json")
+        write(self.paths["pause_path"], "operator break\n")
+        got = self.status()
+        self.assertTrue(got["frozen"])
+        self.assertIsNotNone(got["freeze_error"])
+        self.assertEqual(got["pause_kind"], "soft")
+        self.assertEqual(got["pause_reason"], "operator break")
 
 
 class PauseMaxAgeTest(unittest.TestCase):

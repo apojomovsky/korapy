@@ -819,7 +819,10 @@ never takes the drive lock.
   `snapshot` and the dashboard show the standing pause the same way.
   A pause past `pause.max_age_s` (default in [`configuration.md`](configuration.md))
   warns in `korapy doctor`, so a forgotten pause never blocks dispatch
-  silently. No setting
+  silently. A corrupt freeze file fails closed: `pause --status` may
+  still name the operator pause while `korapy resume` refuses.
+  Recover by hand then: inspect the freeze file, and when no sweep is
+  actually running, remove or repair it and run resume again. No setting
   roundtrip: an operator holds or clears the loop with the verbs
   above. A `drive.enabled` setting is deliberately not added: two
   switches would disagree, and one fact lives in one place.

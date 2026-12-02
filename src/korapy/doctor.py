@@ -2900,6 +2900,7 @@ def load_day_cap_view(resolved=None) -> dict | None:
             max_starts=raw,
             journal_path=drivestate.journal_path(),
             pause_path=drivestate.pause_path(),
+            hard_pause_path=drivestate.hard_pause_path(),
             freeze_path=freeze.freeze_path(),
             day_path=drivestate.day_path(),
             lock_path=drivestate.lock_path(),

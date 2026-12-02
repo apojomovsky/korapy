@@ -355,6 +355,9 @@ def drive_status(
     `max_starts` is the raw setting, resolved through
     `resolve_max_starts`: 0 reports no cap (`max_starts_per_day` and
     `starts_remaining` None), a negative one raises ValueError.
+    `pause_kind` names the standing operator pause file (`"hard"` or
+    `"soft"`, None when neither stands, even while a freeze holds,
+    which the `frozen` flag reports instead).
     """
     try:
         with open(journal_path, encoding="utf-8") as handle:
@@ -416,6 +419,7 @@ def drive_status(
     freeze_error = None
     try:
         reason = pause_reason(pause_path, freeze_path, hard_path=hard_pause_path)
+        kind = pause.pause_kind(pause_path, hard_pause_path)
         if freeze_path is not None:
             record = freeze.read_freeze(freeze_path)
             if record is not None:
@@ -426,8 +430,10 @@ def drive_status(
         freeze_error = str(err)
         try:
             reason = pause_reason(pause_path, hard_path=hard_pause_path)
+            kind = pause.pause_kind(pause_path, hard_pause_path)
         except OSError:
             reason = None
+            kind = None
         if reason is None:
             reason = f"freeze unreadable: {err}"
     return {
@@ -437,6 +443,7 @@ def drive_status(
         "lock_held": check_lock(lock_path),
         "paused": reason is not None,
         "pause_reason": reason,
+        "pause_kind": kind,
         "pause_file": PAUSE_NAME,
         "frozen": frozen,
         "freeze_until": freeze_until,
