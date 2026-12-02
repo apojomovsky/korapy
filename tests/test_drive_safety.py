@@ -1044,6 +1044,23 @@ class HardPauseTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("hard paused", err)
 
+    def test_both_pauses_report_the_hard_hold(self):
+        from tests.test_drive import stored
+
+        with open(self.paths["pause_path"], "w", encoding="utf-8") as handle:
+            handle.write("operator break\n")
+        with open(self.paths["hard_pause_path"], "w", encoding="utf-8") as handle:
+            handle.write("protect the budget\n")
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        code, _, err, launcher = self.passing(store, found=[("blue", [("app", 7, "start")])])
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            err.strip().splitlines(), ["korapy drive: hard paused: protect the budget"]
+        )
+        self.assertEqual(launcher.calls, [])
+        self.assertIsNone(store.claim_of("app", 7))
+
     def test_status_names_the_hard_pause_first(self):
         journal = os.path.join(self.tmp.name, "journal.jsonl")
         with open(journal, "w", encoding="utf-8") as handle:

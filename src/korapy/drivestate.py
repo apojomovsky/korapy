@@ -18,7 +18,7 @@ import os
 import time
 from collections.abc import Callable
 
-from korapy import freeze, paths, settings, units
+from korapy import freeze, paths, pause, settings, units
 
 settings.register(
     "drive.max_starts_per_day",
@@ -202,14 +202,9 @@ def pause_reason(path, freeze_path=None, hard_path=None):
     operator pause wins over the freeze when both stand.
     """
     if hard_path is not None:
-        try:
-            with open(hard_path, encoding="utf-8") as handle:
-                hard_text = handle.read()
-        except FileNotFoundError:
-            pass
-        else:
-            first = hard_text.splitlines()[0].strip() if hard_text.splitlines() else ""
-            return first if first else "paused by operator"
+        hard = pause.hard_holds(hard_path)
+        if hard is not None:
+            return hard
     try:
         with open(path, encoding="utf-8") as handle:
             text = handle.read()

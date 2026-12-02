@@ -245,6 +245,53 @@ class ClearPausesTest(unittest.TestCase):
         self.assertTrue(os.path.exists(self.paths["pause_path"]))
 
 
+class PauseReasonHardTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-pause-reason-")
+        self.addCleanup(self.tmp.cleanup)
+        self.paths = files(self.tmp.name)
+
+    def test_hard_file_wins_over_soft_and_matches_hard_holds(self):
+        from korapy import drivestate
+
+        write(self.paths["pause_path"], "operator break\n")
+        write(self.paths["hard_pause_path"], "protect the budget\nsecond line\n")
+        self.assertEqual(
+            drivestate.pause_reason(
+                self.paths["pause_path"], hard_path=self.paths["hard_pause_path"]
+            ),
+            pause.hard_holds(self.paths["hard_pause_path"]),
+        )
+        self.assertEqual(
+            drivestate.pause_reason(
+                self.paths["pause_path"], hard_path=self.paths["hard_pause_path"]
+            ),
+            "protect the budget",
+        )
+
+    def test_missing_hard_file_falls_back_to_soft(self):
+        from korapy import drivestate
+
+        write(self.paths["pause_path"], "operator break\n")
+        self.assertEqual(
+            drivestate.pause_reason(
+                self.paths["pause_path"], hard_path=self.paths["hard_pause_path"]
+            ),
+            "operator break",
+        )
+
+    def test_empty_hard_file_reads_the_operator_fallback(self):
+        from korapy import drivestate
+
+        write(self.paths["hard_pause_path"], "\n")
+        self.assertEqual(
+            drivestate.pause_reason(
+                self.paths["pause_path"], hard_path=self.paths["hard_pause_path"]
+            ),
+            "paused by operator",
+        )
+
+
 class DoctorPauseRowTest(unittest.TestCase):
     def test_no_reading_is_no_row(self):
         from korapy import doctor
@@ -288,6 +335,15 @@ class DoctorPauseRowTest(unittest.TestCase):
         rows = doctor.check_pause(RuntimeError("no permission"), 86400)
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0].status, "fail")
+
+    def test_frozen_stand_is_no_pause_row(self):
+        from korapy import doctor
+
+        rows = doctor.check_pause(
+            {"kind": "frozen", "reason": "frozen: sweep", "since": 1000.0, "age_s": 60},
+            86400,
+        )
+        self.assertEqual(rows, [])
 
 
 class PauseMaxAgeTest(unittest.TestCase):

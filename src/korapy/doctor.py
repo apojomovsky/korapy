@@ -1067,8 +1067,10 @@ def check_pause(view: Mapping[str, object] | Exception | None, max_age_s: int) -
 
     A standing pause reads ok with its kind, reason and age; past
     `max_age_s` it warns, so a forgotten hand-held pause never blocks
-    dispatch silently. An unreadable pause state fails: the loop holds
-    on broken state and the operator must repair it.
+    dispatch silently. A frozen-only stand carries no row: the
+    `drive-freeze` row already owns it. An unreadable pause state
+    fails: the loop holds on broken state and the operator must repair
+    it.
     """
     if view is None:
         return []
@@ -1081,6 +1083,8 @@ def check_pause(view: Mapping[str, object] | Exception | None, max_age_s: int) -
                 "repair or remove the pause files, then run `korapy doctor` again",
             )
         ]
+    if view.get("kind") == "frozen":
+        return []
     kind = view.get("kind")
     kind_text = f" ({kind})" if kind in ("soft", "hard") else ""
     reason = view.get("reason") or "no reason recorded"
