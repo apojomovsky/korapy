@@ -95,6 +95,7 @@ def explain(
     merge=None,
     journal=(),
     now=0.0,
+    fleet=None,
 ):
     """The ticket's joined document from plain reader data. Pure.
 
@@ -102,7 +103,10 @@ def explain(
     knows nothing); ages count back from `now`. `known` is true when
     any reader knows the ticket. `paused` is the pause/freeze reason
     holding the whole pass, or None: it never marks the ticket known,
-    but it is often why nothing moves.
+    but it is often why nothing moves. `fleet` is the starvation
+    reading (the active episode, or the loader's error): it never
+    marks the ticket known either, but names the fleet state when a
+    waiting ticket's reason is idle capacity.
     """
     agents = [dict(entry, age_s=_age(entry.get("last_seen"), now)) for entry in agents or ()]
     journal = list(journal or ())
@@ -130,6 +134,7 @@ def explain(
         "review": review,
         "merge": merge,
         "journal": journal,
+        "fleet": fleet,
     }
     return doc
 
@@ -150,6 +155,22 @@ def render_text(doc):
     lines = [f"{doc['repo']}#{doc['number']}"]
     if doc.get("paused") is not None:
         lines.append(f"paused: {doc['paused']}")
+    fleet = doc.get("fleet")
+    if isinstance(fleet, dict):
+        if "error" in fleet:
+            error = fleet["error"]
+            if not isinstance(error, str) or not error:
+                error = "unknown starvation reading"
+            lines.append(f"fleet: {error}")
+        elif isinstance(fleet.get("episode"), dict):
+            episode = fleet["episode"]
+            detail = episode.get("detail")
+            fix = episode.get("fix")
+            if not isinstance(detail, str) or not detail:
+                detail = "unknown starvation reading"
+            lines.append(f"fleet: {detail}")
+            if isinstance(fix, str) and fix:
+                lines.append(f"  fix: {fix}")
     if not doc["known"]:
         lines.append(
             "unknown ticket: no plan row, claim, agent, session,"
@@ -283,6 +304,9 @@ class Seams:
     merge: Callable[[Setup, str, int], object]
     journal: Callable[[Setup, list, int, int], list]
     now: Callable[[], float]
+    #: The fleet starvation reading (`doctor.load_starvation_view` in
+    #: production, plain data in tests): None reads as no fleet line.
+    starvation: Callable[[], object] = lambda: None
 
 
 def _production_setup():
@@ -447,6 +471,15 @@ def _production_journal(setup, trackers, number, last):
     return read_ticket_journal(trackers, number, last)
 
 
+def _production_starvation():
+    from korapy import doctor
+
+    try:
+        return doctor.load_starvation_view()
+    except (OSError, paths.PathError) as problem:
+        return {"error": f"starvation check unavailable: {problem}"}
+
+
 def production_seams():
     """The live readers: store and local state only, never GitHub."""
     return Seams(
@@ -459,6 +492,7 @@ def production_seams():
         merge=_production_merge,
         journal=_production_journal,
         now=time.time,
+        starvation=_production_starvation,
     )
 
 
@@ -509,6 +543,7 @@ def cmd_why(args, seams=None):
             merge=seams.merge(setup, repo, number),
             journal=seams.journal(setup, trackers, number, last),
             now=moment,
+            fleet=seams.starvation(),
         )
     except SetupError as problem:
         print(f"korapy why: {problem}", file=sys.stderr)
