@@ -1,4 +1,4 @@
-"""Verified push with a pre-push suite stamp.
+"""Verified push with one shared suite proof per tree.
 
 Pushes die after a long pre-push hook: git opens the SSH connection,
 the hook runs the suite for minutes, then the pack goes over the idle
@@ -8,10 +8,12 @@ connection the server already dropped. Two halves fix it:
   <branch>` with `HEAD`. On mismatch it retries once. Exit codes follow
   the public table: 0 landed and verified, 1 hook refusal or a missing
   ref after retry, 3 unreachable remote, 4 usage error.
-- The retry must not pay for the suite twice. The pre-push hook stamps
-  the tree it already passed (`.git/korapy-pre-push-stamp`, holding
-  `<tree> <hook-digest>`); a stamp hit skips the suite, and any tree or
-  hook change invalidates the stamp so the suite runs again.
+- The retry must not pay for the suite twice. The pre-push hook reads
+  the same proof `make check` writes (`checkstamp`, under the cache
+  dir); a fresh proof for the identical clean tree skips the suite, and
+  a hook that runs the full suite itself stamps the pinned proof, so a
+  retry reuses it. One proof per tree: the takeoff, the gate and the
+  ship all read the same file through the same helper.
 
 Seams: every git call goes through `run`, stamp reads/writes through
 `read_text`/`write_text`, so tests run with fakes and no network.
@@ -26,8 +28,6 @@ import time
 from korapy import checkstamp
 
 OK, FAILED, API, CONFIG = 0, 1, 3, 4
-
-STAMP_NAME = "korapy-pre-push-stamp"
 
 #: Push stderr fragments that mean the remote was never reached. A dead
 #: connection retries cleanly; anything else (hook refusal, rejection)
@@ -88,39 +88,6 @@ def abs_git_dir(cwd, run=None, env=None):
     return (proc.stdout or "").strip()
 
 
-def hook_path(cwd, run=None, env=None):
-    """The pre-push hook git runs here, honouring `core.hooksPath`.
-
-    `--git-path` resolves the hooks dir the way git itself does: a
-    relative `core.hooksPath` is taken from the top of the working tree,
-    and with no setting it is the common git dir's `hooks/`.
-    """
-    run = run or default_run
-    proc = _git(
-        cwd, ["rev-parse", "--path-format=absolute", "--git-path", "hooks/pre-push"], run, env
-    )
-    if proc.returncode != 0:
-        return ""
-    return (proc.stdout or "").strip()
-
-
-def hook_digest(cwd, run=None, env=None):
-    """Content id of the installed pre-push hook, via `git hash-object`.
-
-    The hook hashes its own installed file the same way, so both sides
-    always agree with no shared constant to drift. Empty when unreadable:
-    the stamp then never hits and the suite always runs (safe default).
-    """
-    run = run or default_run
-    path = hook_path(cwd, run, env)
-    if not path:
-        return ""
-    proc = run(["git", "hash-object", path], env=env)
-    if proc.returncode != 0:
-        return ""
-    return (proc.stdout or "").strip()
-
-
 def tree_hash(cwd, run=None, env=None):
     run = run or default_run
     proc = _git(cwd, ["rev-parse", "HEAD^{tree}"], run, env)
@@ -129,34 +96,26 @@ def tree_hash(cwd, run=None, env=None):
     return (proc.stdout or "").strip()
 
 
-def stamp_path(cwd, run=None, env=None):
-    directory = abs_git_dir(cwd, run, env)
-    if not directory:
-        return ""
-    return os.path.join(directory, STAMP_NAME)
+def record_pass(cwd=None, run=None, write=None, tree=None, env=None, now=None):
+    """Stamp the pinned proof after the hook's own full-suite pass.
 
-
-def read_stamp(cwd, run=None, read=None, env=None):
-    read = read or read_text
-    path = stamp_path(cwd, run, env)
-    if not path:
-        return ""
-    try:
-        return (read(path) or "").strip()
-    except OSError:
-        return ""
-
-
-def record_pass(cwd, run=None, write=None, tree=None, digest=None, env=None):
-    """Stamp the tree the suite just passed. Returns True when written."""
+    One proof per tree: the hook writes the same stamp file `make check`
+    writes (`checkstamp`), for the pinned interpreter only, so a retry on
+    this tree reuses it instead of running the suite again. Only a full
+    suite pass stamps: a subset or skipped gate proves nothing and writes
+    nothing. Returns True when written.
+    """
     write = write or write_text
+    cwd = cwd or os.getcwd()
     tree = tree if tree is not None else tree_hash(cwd, run, env)
-    digest = digest if digest is not None else hook_digest(cwd, run, env)
-    path = stamp_path(cwd, run, env)
-    if not tree or not digest or not path:
+    moment = time.time() if now is None else now
+    if not tree:
         return False
     try:
-        write(path, f"{tree} {digest}\n")
+        write(
+            checkstamp.stamp_path(tree, env),
+            checkstamp.format_stamp(tree, checkstamp.LOCAL_PYTHONS, moment),
+        )
     except OSError:
         return False
     return True
@@ -175,52 +134,42 @@ def working_dirty(cwd, run=None, env=None):
     return bool((proc.stdout or "").strip())
 
 
-def proof_decision(own_text, own_expected, matrix_text, *, tree, pythons, now, dirty):
-    """One resolver for the hook's skip: both proofs in, one decision out.
+def proof_decision(matrix_text, *, tree, now, dirty):
+    """One resolver for the hook's skip: the shared proof in, one decision out.
 
-    `own_text` is the hook's own stamp file content ("" when missing),
-    `own_expected` the `<tree> <hook-digest>` line it must hold (""
-    when the tree or digest is unresolvable, which never hits);
-    `matrix_text` the green-matrix stamp text; `tree` the current
-    `HEAD^{tree}`, `pythons` the interpreters a reused proof must
-    cover, `now` epoch seconds, `dirty` whether the working tree has
-    uncommitted changes. Returns `(skip, reason)`: `skip` True only for
-    an own-stamp hit or a fresh matrix proof for the identical clean
-    tree; `reason` is "own-stamp" or "matrix-proof" for a skip, else
-    the miss word ("dirty-tree", or the checkstamp verdict) that tells
-    the hook to run the suite as before.
+    `matrix_text` is the shared stamp file content ("" when missing);
+    `tree` the current `HEAD^{tree}`, `now` epoch seconds, `dirty`
+    whether the working tree has uncommitted changes. The need is always
+    the pinned set: a matrix stamp covers it as a superset, so the local
+    proof and the matrix proof are one file (`checkstamp`). Returns
+    `(skip, reason)`: `skip` True only for a fresh proof covering the
+    pinned set on the identical clean tree; `reason` is "proof" for a
+    skip, else the miss word ("dirty-tree", or the checkstamp verdict)
+    that tells the hook to run the suite as before.
     """
     if dirty:
         return False, "dirty-tree"
-    if own_expected and (own_text or "").strip() == own_expected:
-        return True, "own-stamp"
-    verdict = checkstamp.stamp_status(matrix_text, tree, pythons, now)
-    if verdict == "fresh":
-        return True, "matrix-proof"
-    return False, verdict
+    if checkstamp.stamp_covers(matrix_text, tree, checkstamp.LOCAL_PYTHONS, now):
+        return True, "proof"
+    return False, checkstamp.stamp_status(matrix_text, tree, checkstamp.LOCAL_PYTHONS, now)
 
 
-def hook_decision(cwd=None, run=None, read=None, matrix_read=None, env=None, now=None):
+def hook_decision(cwd=None, run=None, matrix_read=None, env=None, now=None):
     """Gather the hook's real inputs and resolve the skip.
 
-    Called by the pre-push hook: the tree, hook digest, both stamp
-    texts, the dirt flag and the clock arrive from git, the stamp
-    files and the cache dir (resolved through `paths`, never trusted
-    across trees). Every input stays injectable, so tests run with
-    fakes. Returns `(skip, reason)` like `proof_decision`.
+    Called by the pre-push hook: the tree, the shared stamp text, the
+    dirt flag and the clock arrive from git and the cache dir (resolved
+    through `paths`, never trusted across trees). Every input stays
+    injectable, so tests run with fakes. Returns `(skip, reason)` like
+    `proof_decision`.
     """
     cwd = cwd or os.getcwd()
     env = os.environ if env is None else env
     now = time.time() if now is None else now
     tree = tree_hash(cwd, run, env)
-    digest = hook_digest(cwd, run, env)
-    own_expected = f"{tree} {digest}" if tree and digest else ""
     return proof_decision(
-        read_stamp(cwd, run, read, env),
-        own_expected,
-        checkstamp.read_stamp(env, matrix_read),
+        checkstamp.read_stamp(tree, env, matrix_read),
         tree=tree,
-        pythons=checkstamp.MATRIX_PYTHONS,
         now=now,
         dirty=working_dirty(cwd, run, env),
     )

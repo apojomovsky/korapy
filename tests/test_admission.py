@@ -259,12 +259,54 @@ class Settings(unittest.TestCase):
     def test_admission_registers_its_settings(self):
         self.assertEqual(settings.REGISTRY["admission.total_cap"].default, 4)
         self.assertEqual(settings.REGISTRY["admission.repo_cap"].default, 0)
+        self.assertEqual(settings.REGISTRY["admission.max_load_factor"].default, 1.2)
         self.assertIn("korapy.admission", settings.PROVIDERS)
+
+    def test_the_factor_default_matches_the_admission_default(self):
+        # Two spellings of one number: the resolver default and the
+        # registered default must agree, or a gate without settings
+        # would judge by a different line than a gate with them.
+        self.assertEqual(
+            settings.REGISTRY["admission.max_load_factor"].default,
+            A.DEFAULT_MAX_LOAD_FACTOR,
+        )
 
     def test_a_host_file_may_set_admission_keys(self):
         resolved = settings.resolve(host={"admission": {"total_cap": 6, "repo_cap": 2}}, env={})
         self.assertEqual(resolved["admission.total_cap"], 6)
         self.assertEqual(resolved["admission.repo_cap"], 2)
+
+
+class LoadGate(unittest.TestCase):
+    """No fresh agent starts while the host load sits above the factor.
+
+    Pure over plain readings: the one-minute load per cpu, the factor,
+    and a described request. Unknown load never blocks; an unusable
+    factor is a configuration error, never a silent pass.
+    """
+
+    def test_a_quiet_host_starts(self):
+        self.assertIsNone(A.load_refusal(0.4, 1.2, described="start a r#1"))
+
+    def test_load_at_the_factor_starts(self):
+        self.assertIsNone(A.load_refusal(1.2, 1.2, described="start a r#1"))
+
+    def test_load_above_the_factor_refuses_with_numbers(self):
+        reason = A.load_refusal(2.5, 1.2, described="start a r#1")
+        self.assertIn("start a r#1", reason)
+        self.assertIn("2.5", reason)
+        self.assertIn("1.2", reason)
+
+    def test_unknown_load_never_blocks(self):
+        self.assertIsNone(A.load_refusal(None, 1.2, described="start a r#1"))
+
+    def test_a_zero_or_negative_factor_is_a_configuration_error(self):
+        for bad in (0, 0.0, -1.5, float("nan"), float("inf")):
+            with self.subTest(factor=bad):
+                with self.assertRaises(A.LimitsError) as caught:
+                    A.load_refusal(0.1, bad, described="start a r#1")
+                self.assertIn("admission.max_load_factor", str(caught.exception))
+        self.assertEqual(A.LimitsError.exit_code, 4)
 
 
 if __name__ == "__main__":

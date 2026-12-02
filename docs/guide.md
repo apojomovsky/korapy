@@ -728,6 +728,19 @@ reports the verdict without queueing or running. Everything after
 holders, waiters, learned costs and the last few recent rows. An empty lane is an empty list,
 not a failure.
 
+Suites share one test lane across agents on a host: `korapy lane run
+--name tests -- CMD` takes one of `lanes.tests` slots (default 3) and
+runs the command, waiting in a queue otherwise; a wait past
+`lanes.wait_s` exits 75, and the command's exit passes through
+unchanged. `make check` runs the suite once on the pinned interpreter
+(the full matrix stays in CI with `make check MATRIX=1`), and one green
+proof per tree is written once and reused by the takeoff ritual, the
+push gate and the ship, so a ticket pays for the suite once per tree.
+No fresh agent starts while the one-minute load per cpu sits above
+`admission.max_load_factor` (default 1.2); `korapy doctor` carries a
+`test-lane` row saying whether the host can carry a higher agent
+count.
+
 A renamed tracker repository keeps its issues, so plain reads keep
 working through the forge redirect; but the board store keys every
 row by the old `owner/name`. `korapy repo rename` moves those keys
