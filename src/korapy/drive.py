@@ -2550,8 +2550,9 @@ def ready_labels_for(registered):
     policy selects as before. A project whose settings fail to load is
     left out of the map, like the area configs: the pre-pass skips it
     instead of reading it as opted out and spending pulls lookups its
-    rows never use, and the main loop reports the quota problem for the
-    same file, so this reader adds no second problem for it.
+    rows never use, and the main loop skips it too (reporting the same
+    file through the quota read, or through the skip itself when quotas
+    were pre-seeded), so this reader adds no second problem for it.
     """
     labels = {}
     for project in registered:
@@ -2896,6 +2897,22 @@ def _gate_all(
             except settings.SettingsError as problem:
                 problems.append(f"korapy drive: {problem}")
                 continue
+        if project.name not in ready_labels:
+            # Settings failed to load after quotas were seeded: a
+            # live pass reports the same file through the quota read
+            # above and never reaches here, so surface the failure
+            # for the pre-seeded path instead of reading the project
+            # as opted out and dispatching its unlabelled tickets.
+            try:
+                settings.load(root=project.root)
+            except settings.SettingsError as problem:
+                problems.append(f"korapy drive: {problem}")
+            else:
+                problems.append(
+                    f"korapy drive: project {project.name} is missing "
+                    "from the ready labels, skipping its rows"
+                )
+            continue
         shown = [item for item in items if item.repo in allowed]
         if project.name in policy_errors:
             problems.append(f"korapy drive: {policy_errors[project.name]}")
@@ -2925,7 +2942,7 @@ def _gate_all(
             requests = policy.eligible(
                 project_rows,
                 now=now,
-                ready=ready_labels.get(project.name, ""),
+                ready=ready_labels[project.name],
                 hold_label=hold_for(project.name, hold_label),
             )
         except eligibility.EligibilityError as problem:
