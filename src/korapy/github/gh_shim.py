@@ -151,7 +151,8 @@ def main(argv=None):
         return USAGE
     # No exemption: korapy's own paced runner never enters the shim (it
     # execs the real gh directly), so every call here is refused or
-    # paced with no environment consulted. (872)
+    # paced under the role list; a missing session reads as the worker
+    # role, so unsetting variables never escapes it. (872)
     refusal = ghshim.refusal_for(args, ghshim.role_of())
     if refusal is not None:
         sys.stderr.write(refusal + "\n")

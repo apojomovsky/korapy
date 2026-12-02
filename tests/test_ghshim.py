@@ -1312,11 +1312,10 @@ class GhCallsCommandTest(unittest.TestCase):
 class RoleOfTest(unittest.TestCase):
     """The shim reads the agent role from the session's role file.
 
-    Neither a session pointer nor an agent id (an operator shell) reads
-    as None and keeps today's behaviour; an agent id without a session
-    reads as the worker role, so dropping the pointer never escapes the
-    list. A session without a readable known role reads as the worker
-    role too, so every agent lands under the allow list.
+    Fail-closed: no session pointer (with or without an agent id)
+    reads as the worker role, so unsetting variables never escapes
+    the list. A session without a readable known role reads as the
+    worker role too, so every caller lands under the allow list.
     """
 
     def _env(self, root, role="worker", write=True):
@@ -1327,12 +1326,12 @@ class RoleOfTest(unittest.TestCase):
                 handle.write(role + "\n")
         return {"KORAPY_SESSION": session}
 
-    def test_no_session_pointer_is_no_role(self):
-        self.assertIsNone(ghshim.role_of({}))
-        self.assertIsNone(ghshim.role_of({"KORAPY_SESSION": "  "}))
-        self.assertIsNone(ghshim.role_of({"KORAPY_AGENT_ID": "  "}))
-
-    def test_an_agent_id_without_a_session_is_the_worker_role(self):
+    def test_no_session_pointer_is_the_worker_role(self):
+        # The 872 bypass: unsetting both variables used to read as no
+        # role and skip the list. Every unset shape now reads as worker.
+        self.assertEqual(ghshim.role_of({}), "worker")
+        self.assertEqual(ghshim.role_of({"KORAPY_SESSION": "  "}), "worker")
+        self.assertEqual(ghshim.role_of({"KORAPY_AGENT_ID": "  "}), "worker")
         self.assertEqual(ghshim.role_of({"KORAPY_AGENT_ID": "worker-0@h"}), "worker")
         self.assertEqual(
             ghshim.role_of({"KORAPY_AGENT_ID": "worker-0@h", "KORAPY_SESSION": "  "}),
@@ -1345,7 +1344,7 @@ class RoleOfTest(unittest.TestCase):
 
     def test_recorded_role_is_returned(self):
         with tempfile.TemporaryDirectory() as tmp:
-            for role in ("worker", "reviewer", "triage", "research"):
+            for role in ("worker", "reviewer", "triage", "research", "coordinator"):
                 with self.subTest(role=role):
                     self.assertEqual(ghshim.role_of(self._env(tmp, role)), role)
 
@@ -1380,7 +1379,7 @@ class AllowListTest(unittest.TestCase):
     for the reviewer role only.
     """
 
-    ROLES = ("worker", "reviewer", "triage", "research")
+    ROLES = ("worker", "reviewer", "triage", "research", "coordinator")
 
     DENIED = [
         # The ticket's scenario.
@@ -1713,8 +1712,15 @@ class AllowListTest(unittest.TestCase):
                 for role in self.ROLES:
                     self.assertIsNotNone(ghshim.refusal_for(argv, role))
 
-    def test_no_role_file_is_no_refusal(self):
-        for argv in self.DENIED + self.ALLOWED:
+    def test_no_role_reads_as_the_worker_role(self):
+        # A None role lands under the same list as a worker: denied
+        # shapes refuse, allowed shapes pass. (872)
+        for argv in self.DENIED:
+            with self.subTest(argv=argv):
+                message = ghshim.refusal_for(argv, None)
+                self.assertIsNotNone(message)
+                self.assertIn("for role worker", message)
+        for argv in self.ALLOWED:
             with self.subTest(argv=argv):
                 self.assertIsNone(ghshim.refusal_for(argv, None))
 
@@ -1727,6 +1733,14 @@ class AllowListTest(unittest.TestCase):
             with self.subTest(argv=argv):
                 for role in self.ROLES:
                     self.assertIsNotNone(ghshim.refusal_for(argv, role))
+
+    def test_unreadable_api_flags_are_refused(self):
+        # Flags the shim cannot read before `api` refuse: the shape
+        # could be anything, so it never reads as a cheap pass.
+        for role in self.ROLES:
+            message = ghshim.refusal_for(["--body", "text", "api", "repos/o/r"], role)
+            self.assertIsNotNone(message)
+            self.assertIn("cannot read", message)
 
     def test_merge_api_names_korapy_merge(self):
         message = ghshim.refusal_for(["api", "repos/o/r/pulls/12/merge", "-X", "PUT"], "worker")
@@ -1934,8 +1948,9 @@ class RefusalEndToEndTest(unittest.TestCase):
         self.bindir = os.path.join(self.tmp.name, "bin")
         os.makedirs(self.bindir)
         self.wrapper = ghshim.install_shim(self.shimdir, state=self.tmp.name)
-        # The base env models an operator shell: no agent id and no
-        # session pointer. Agent cases add both through `_agent_env`.
+        # The base env models a shell with no agent id and no session
+        # pointer, which reads as the worker role. Agent cases add both
+        # through `_agent_env`.
         self.env = dict(
             os.environ,
             PATH=os.pathsep.join([self.shimdir, self.bindir]),
@@ -1998,19 +2013,45 @@ class RefusalEndToEndTest(unittest.TestCase):
         self.assertNotIn(b"ran", proc.stdout)
         self.assertIn(b"comment", proc.stderr)
 
-    def test_operator_shell_without_a_session_passes_through(self):
-        self._stub("#!/bin/sh\necho ok\nexit 0\n")
+    def test_shell_without_a_session_is_refused(self):
+        # Fail-closed (872): no session pointer and no agent id reads
+        # as the worker role, so the merge refuses and gh never runs.
+        self._stub("#!/bin/sh\necho ran\nexit 0\n")
         proc = self._shim("pr", "merge", "12")
+        self.assertEqual(proc.returncode, 4)
+        self.assertEqual(proc.stdout, b"")
+        self.assertNotIn(b"ran", proc.stdout)
+        self.assertIn(b"korapy merge", proc.stderr)
+        (rec,) = self._log()
+        self.assertEqual(rec["exit"], 4)
+        self.assertEqual(rec["argv"], ["pr", "merge"])
+
+    def test_flagged_merge_without_a_session_is_refused(self):
+        # Flags and all, the call still refuses: unsetting variables
+        # never escapes the list.
+        self._stub("#!/bin/sh\necho ran\nexit 0\n")
+        proc = self._shim("pr", "--repo", "o/r", "merge", "12")
+        self.assertEqual(proc.returncode, 4)
+        self.assertEqual(proc.stdout, b"")
+        self.assertNotIn(b"ran", proc.stdout)
+        self.assertIn(b"korapy merge", proc.stderr)
+
+    def test_allowed_read_without_a_session_passes_through(self):
+        # Fail-closed refuses writes; allowlisted reads still reach gh.
+        self._stub("#!/bin/sh\necho ok\nexit 0\n")
+        proc = self._shim("pr", "view", "12")
         self.assertEqual(proc.returncode, 0)
         self.assertEqual(proc.stdout, b"ok\n")
 
-    def test_operator_flagged_merge_passes_through(self):
-        # No session pointer and no agent id behaves as today: flags
-        # and all, the call reaches the real gh.
-        self._stub("#!/bin/sh\necho ok\nexit 0\n")
-        proc = self._shim("pr", "--repo", "o/r", "merge", "12")
-        self.assertEqual(proc.returncode, 0)
-        self.assertEqual(proc.stdout, b"ok\n")
+    def test_coordinator_merge_is_refused_before_gh_runs(self):
+        # The coordinator runs under the shared tables like a worker.
+        self._stub("#!/bin/sh\necho ran\nexit 0\n")
+        proc = self._shim("pr", "merge", "12", env=self._agent_env("coordinator"))
+        self.assertEqual(proc.returncode, 4)
+        self.assertEqual(proc.stdout, b"")
+        self.assertNotIn(b"ran", proc.stdout)
+        self.assertIn(b"for role coordinator", proc.stderr)
+        self.assertIn(b"korapy merge", proc.stderr)
 
     def test_agent_id_without_a_session_is_refused(self):
         self._stub("#!/bin/sh\necho ran\nexit 0\n")

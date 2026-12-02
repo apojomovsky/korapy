@@ -132,7 +132,9 @@ module. Bare alias names read as unknown groups and are refused, and
 direct `api` writes stay closed; korapy's own verbs
 never enter the shim (the paced runner execs the real `gh` past
 every wrapper, so no exported variable can exempt a call) and
-operator shells without a session keep today's behaviour.
+a shell without a session reads as the worker role, so unsetting
+variables never escapes the list (operators keep the shim off
+their PATH).
 
 ## 2. Verbs for what the scripts do
 

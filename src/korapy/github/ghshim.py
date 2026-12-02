@@ -21,23 +21,25 @@ the wrong file, and the pacer state is never touched by rotation.
 
 Korapy's own paced runner never enters the shim: `gh.run(paced=True)`
 resolves the real `gh` past every wrapper and execs it directly, so no
-exported variable can exempt a call from the role allow list below.
-Every call the shim sees is refused or paced with no environment
-consulted. A same-uid agent can still run the real `gh` by path and
-skip the shim entirely; the separate uid with its own login stays the
-real boundary for that and needs its own design.
+exported variable can exempt a call from the role allow list below
+(872). Every call the shim sees is refused or paced under that list;
+a process with no readable session reads as the worker role, so
+unsetting variables never escapes the list. A same-uid agent can still
+run the real `gh` by path and skip the shim entirely; the separate
+uid with its own login stays the real boundary for that and needs its
+own design.
 
 Besides pacing, the shim enforces a per-role allow list: anything not
 named is refused. The agent's role comes from the session's role file
 (`launch.ROLE_FILE`), found through the session dir the launch exports
-(`launch.SESSION_VAR`). An operator shell has neither a session pointer
-nor an agent id, so it behaves as today; a process with an agent id but
-no readable session reads as the worker role, so unsetting the pointer
-never escapes the list. The session dir is same-uid writable, so a
-reviewer can still rewrite its own role file and read as worker; only
-the separate uid (the real boundary above) closes that. Every refusal
-names the role, the command and this module, plus the korapy verb to
-use, or the operator when no verb performs it.
+(`launch.SESSION_VAR`). A process with no session pointer and no agent
+id reads as the worker role too, so it is refused like any agent;
+operators keep the shim off their PATH (`install_shim` never puts it
+on one). The session dir is same-uid writable, so a reviewer can still
+rewrite its own role file and read as worker; only the separate uid
+(the real boundary above) closes that. Every refusal names the role,
+the command and this module, plus the korapy verb to use, or the
+operator when no verb performs it.
 
 Alias expansion happens inside the real `gh` after the shim approves the
 call, so a bare alias name reads as an unknown first word and is
@@ -101,14 +103,17 @@ TAIL_BYTES = 64 * 1024
 
 #: Environment entry naming the agent's session dir, exported by the launch.
 #: `launch.SESSION_VAR` is the writer; this module only reads. The copies
-#: agree by test. An operator shell has none and no agent id; a process
-#: with an agent id but no session reads as the worker role.
+#: agree by test. A process with no session (or no agent id either)
+#: reads as the worker role, so unsetting variables never escapes the
+#: list below.
 SESSION_ENV = "KORAPY_SESSION"
 #: The session file holding the launch's prompt role. `launch.ROLE_FILE`
 #: is the writer; this module only reads. The copies agree by test.
 ROLE_FILE = "role"
-#: Every prompt role the shim knows (`prompts.ROLES` by test).
-AGENT_ROLES = ("worker", "reviewer", "triage", "research")
+#: Every prompt role the shim knows (`prompts.ROLES` by test). The
+#: coordinator runs under the shared tables like a worker; only the
+#: reviewer role gets the extra review write below.
+AGENT_ROLES = ("worker", "reviewer", "triage", "research", "coordinator")
 #: The role limited to commenting and reviewing (`prompts.ROLES` by test).
 REVIEWER_ROLE = "reviewer"
 #: The role a session without a readable known role runs as
@@ -174,9 +179,8 @@ _AGENT_WRITES = frozenset(
 
 #: Write shapes only the reviewer role may run, on top of the shared
 #: tables: posting (never approving or dismissing) reviews, the way the
-#: project review flow needs. Workers, triage and research post comments
-#: only; approvals are recorded with `korapy review record`, never with
-#: gh.
+#: project review flow needs. Every other role posts comments only;
+#: approvals are recorded with `korapy review record`, never with gh.
 _REVIEWER_WRITES = frozenset(
     {
         ("pr", "review"),
@@ -730,18 +734,16 @@ def _is_local(first, rest):
 def role_of(env=None):
     """The agent role for this process, from the session's role file.
 
-    None for an operator shell (no `SESSION_ENV` and no agent id), which
-    keeps today's behaviour. A process with an agent id but no session
-    reads as the worker role, so dropping the pointer never escapes the
-    list below. A session without a readable known role reads as the
-    worker role too, so every agent lands under the deny list.
+    Never None: a process with no session pointer (or no agent id
+    either) reads as the worker role, so unsetting variables never
+    escapes the list below. A session without a readable known role
+    reads as the worker role too, so every caller lands under the
+    deny list. Pure: reads `env` (default the process environment).
     """
     source = os.environ if env is None else env
     session = (source.get(SESSION_ENV) or "").strip()
     if not session:
-        if (source.get(AGENT_ID_ENV) or "").strip():
-            return DEFAULT_ROLE
-        return None
+        return DEFAULT_ROLE
     try:
         with open(os.path.join(session, ROLE_FILE), encoding="utf-8") as handle:
             role = handle.read().strip()
@@ -773,15 +775,16 @@ def _refuse(shape, role, hint):
 def refusal_for(argv, role):
     """Why `role` must not run `argv`, else None.
 
-    None for an operator shell (role None) and for anything the tables
-    allow. `api` reads (a bare endpoint, an explicit GET or HEAD, a
-    readable GraphQL query) pass; every other `api` shape is refused.
-    Every other refusal names the korapy verb to use, or the operator
-    when no verb performs it. Pure: no bucket, no clock, no log.
+    None for anything the tables allow. A None role reads as the worker
+    role, so every caller without a session lands under the deny list.
+    `api` reads (a bare endpoint, an explicit GET or HEAD, a readable
+    GraphQL query) pass; every other `api` shape is refused. Every
+    other refusal names the korapy verb to use, or the operator when no
+    verb performs it. Pure: no bucket, no clock, no log.
     """
-    words = [str(word) for word in (argv or [])]
     if role is None:
-        return None
+        role = DEFAULT_ROLE
+    words = [str(word) for word in (argv or [])]
     cmd = _command_words(words)
     if not cmd:
         # Bare `gh` (or only flags): prints help, runs nothing.

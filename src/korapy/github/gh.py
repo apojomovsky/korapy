@@ -185,8 +185,9 @@ def run(args: list[str], timeout: float | None = GH_TIMEOUT_S, paced: bool = Fal
     shared bucket (and cool down on errors) upstream. The runner resolves
     the real binary past every korapy wrapper, so no exported variable
     can exempt a call from the shim's role allow list (872); when no
-    real binary resolves it falls back to `gh` on PATH. Every other
-    caller leaves it unset and runs `gh` on PATH as usual.
+    real binary resolves it raises `unavailable` instead of falling back
+    to `gh` on PATH, which could be the shim itself. Every other caller
+    leaves it unset and runs `gh` on PATH as usual.
     """
     # Session leader: stop signals reach the whole group, and an
     # interactive Ctrl-C no longer lands on `gh` directly (it exits on
@@ -203,12 +204,12 @@ def run(args: list[str], timeout: float | None = GH_TIMEOUT_S, paced: bool = Fal
         from korapy.github import ghshim
 
         try:
-            binary = ghshim.real_gh_path() or "gh"
+            resolved = ghshim.real_gh_path()
         except Exception:
-            # Best-effort like the rest of the pacing path: a broken
-            # lookup must never break a call, and the shim paces
-            # whatever reaches it.
-            binary = "gh"
+            resolved = None
+        if resolved is None:
+            raise GhError("unavailable", "no real gh on PATH (only korapy wrappers resolve)")
+        binary = resolved
     proc = subprocess.Popen(
         [binary, *child_args],
         stdout=subprocess.PIPE,
