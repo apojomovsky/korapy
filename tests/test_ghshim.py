@@ -1307,7 +1307,7 @@ class RoleOfTest(unittest.TestCase):
 
     def test_recorded_role_is_returned(self):
         with tempfile.TemporaryDirectory() as tmp:
-            for role in ("worker", "reviewer", "triage", "research"):
+            for role in ("worker", "reviewer", "triage", "research", "coordinator"):
                 with self.subTest(role=role):
                     self.assertEqual(ghshim.role_of(self._env(tmp, role)), role)
 
@@ -1402,7 +1402,7 @@ class AllowListTest(unittest.TestCase):
     for the reviewer role only.
     """
 
-    ROLES = ("worker", "reviewer", "triage", "research")
+    ROLES = ("worker", "reviewer", "triage", "research", "coordinator")
 
     DENIED = [
         # The ticket's scenario.
@@ -1812,7 +1812,7 @@ class CommandWordsTest(unittest.TestCase):
         self.assertEqual(ghshim._command_words(["--version", "pr", "merge"]), ["pr", "merge"])
         self.assertEqual(ghshim._command_words(["-V", "pr", "merge"]), ["pr", "merge"])
         self.assertEqual(ghshim._command_words(["--version"]), [])
-        for role in ("worker", "triage", "research", "reviewer"):
+        for role in ("worker", "triage", "research", "reviewer", "coordinator"):
             with self.subTest(role=role):
                 self.assertIsNotNone(ghshim.refusal_for(["--version", "pr", "merge"], role))
                 self.assertIsNone(ghshim.refusal_for(["--version"], role))
@@ -1911,7 +1911,7 @@ class ReviewerAllowTest(unittest.TestCase):
         ):
             with self.subTest(argv=argv):
                 self.assertIsNone(ghshim.refusal_for(argv, "reviewer"))
-                for role in ("worker", "triage", "research"):
+                for role in ("worker", "triage", "research", "coordinator"):
                     message = ghshim.refusal_for(argv, role)
                     self.assertIsNotNone(message, f"{argv} allowed for {role}")
 
