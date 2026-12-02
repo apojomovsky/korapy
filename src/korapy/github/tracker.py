@@ -243,12 +243,13 @@ class GithubTracker:
             raise self._write_error(err) from err
 
     def seed_forks(self, known: dict[tuple[str, int], bool]) -> None:
-        """Prime the fork cache from the store's persisted flags.
+        """Prime the fork cache from verified non-fork flags.
 
-        A fork origin never changes, so a flag the store already holds
-        stays authoritative: the next ``_from_fork`` for that pull
-        request spends no ``pulls/{n}`` read. Seeding never overrides a
-        flag this tracker already read live in this pass.
+        The sync primes only stored non-fork flags, which always came
+        from a successful read, so a primed flag stays authoritative:
+        the next ``_from_fork`` for that pull request spends no
+        ``pulls/{n}`` read. Seeding never overrides a flag this
+        tracker already read live in this pass.
         """
         for key, flag in known.items():
             self._forks.setdefault(key, bool(flag))
@@ -256,30 +257,46 @@ class GithubTracker:
     def _from_fork(self, repo, number) -> bool:
         """Whether PR ``number`` comes from a fork, cached per tracker.
 
-        The pulls endpoint alone carries ``head.repo``. A pull payload
-        that cannot be read reads as a fork: the item turns external
-        instead of being trusted.
+        The pulls endpoint alone carries ``head.repo``. A fork status
+        that cannot be read is a ``TrackerError``, never a guess: the
+        read fails and the item is re-read next pass instead of turning
+        external for good. Only a successful read is cached. A
+        successful read whose source repository was deleted answers
+        ``head.repo`` null; that shape never heals, so it reads as
+        from a fork instead of failing every pass.
         """
         key = (repo, number)
         if key not in self._forks:
             try:
                 payload = json.loads(self._get(f"repos/{repo}/pulls/{number}"))
-            except (iface.TrackerError, ValueError):
-                payload = None
+            except iface.TrackerError:
+                raise
+            except ValueError as err:
+                raise _fail(f"pull {repo}#{number} is not JSON: {err}") from err
             fork = None
+            deleted = False
             if isinstance(payload, dict):
                 head = payload.get("head")
-                head_repo = head.get("repo") if isinstance(head, dict) else None
-                if isinstance(head_repo, dict):
-                    fork = head_repo.get("fork")
-            self._forks[key] = True if fork is None else bool(fork)
+                if isinstance(head, dict):
+                    head_repo = head.get("repo")
+                    if head_repo is None and "repo" in head:
+                        deleted = True
+                    elif isinstance(head_repo, dict):
+                        fork = head_repo.get("fork")
+            if deleted:
+                self._forks[key] = True
+            else:
+                if not isinstance(fork, bool):
+                    raise _fail(f"pull {repo}#{number} has no fork flag")
+                self._forks[key] = fork
         return self._forks[key]
 
     def _parse(self, repo, payload, *, forks=True) -> iface.TrackerItem:
         """One issues- or pulls-endpoint object as a ``TrackerItem``.
 
         Anything short of the full shape is a ``TrackerError``, never a
-        guess; a PR whose fork info cannot be read is ``from_fork``.
+        guess; a PR whose fork info cannot be read raises instead of
+        reading as ``from_fork``.
         Pulls-endpoint objects carry ``head`` instead of the issues
         endpoint's ``pull_request`` marker, which is how they read as
         ``kind="pr"``. A closed pull request the endpoint reports as
