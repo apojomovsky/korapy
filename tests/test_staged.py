@@ -97,6 +97,40 @@ class ScanLine(unittest.TestCase):
 #: added test line carries a hit the pre-commit gate would refuse.
 HIT = "jane@" + "private.example"
 
+#: Bare ignores are built the same way: an added test line carrying a
+#: bare ignore would fail the very gate it tests.
+BARE_CODE = "# no" + "qa: TID251"
+BARE_BLANKET = "# no" + "qa"
+JUSTIFIED = "# noqa: TID251 - the seam owns this call"
+
+
+class NoqaLine(unittest.TestCase):
+    def check(self, path, text):
+        return [finding.rule for finding in staged.scan_lines([(path, 1, text)])]
+
+    def test_a_justified_ignore_has_no_hits(self):
+        self.assertEqual(self.check("x.py", "import x " + JUSTIFIED), [])
+
+    def test_a_plain_comment_has_no_hits(self):
+        self.assertEqual(self.check("x.py", "import x  # the seam owns it"), [])
+        self.assertEqual(self.check("x.py", "a bare ignore fails the gate"), [])
+
+    def test_a_code_without_a_reason_hits(self):
+        self.assertEqual(self.check("x.py", "import x  " + BARE_CODE), [staged.RULE_NOQA])
+
+    def test_a_blanket_ignore_hits(self):
+        self.assertEqual(self.check("x.py", "import x  " + BARE_BLANKET), [staged.RULE_NOQA])
+
+    def test_a_dash_without_text_hits(self):
+        self.assertEqual(self.check("x.py", "import x  " + BARE_CODE + " -"), [staged.RULE_NOQA])
+
+    def test_a_reason_with_codes_hits_nothing(self):
+        line = "import x  # noqa: TID251, F401 - the seam owns both"
+        self.assertEqual(self.check("x.py", line), [])
+
+    def test_prose_outside_python_never_hits(self):
+        self.assertEqual(self.check("notes.md", "word " + BARE_CODE), [])
+
 
 class ScanDiff(unittest.TestCase):
     DIFF = """diff --git a/src/korapy/push.py b/src/korapy/push.py
@@ -159,6 +193,17 @@ index 111..222 100644
         self.assertEqual(len(found), 1)
         self.assertEqual(found[0].rule, staged.RULE_CONFLICT)
 
+    def test_bare_noqa_in_python_is_flagged_with_path(self):
+        diff = "--- a/x.py\n+++ b/x.py\n@@ -1 +1,2 @@\n keep\n+import x  " + BARE_CODE + "\n"
+        found = staged.scan_diff(diff)
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0].path, "x.py")
+        self.assertEqual(found[0].rule, staged.RULE_NOQA)
+
+    def test_bare_noqa_outside_python_is_ignored(self):
+        diff = "--- a/notes.md\n+++ b/notes.md\n@@ -1 +1,2 @@\n keep\n+word " + BARE_CODE + "\n"
+        self.assertEqual(staged.scan_diff(diff), [])
+
 
 class FormatReport(unittest.TestCase):
     def test_clean_scan_reports_nothing(self):
@@ -193,6 +238,28 @@ class FormatArgv(unittest.TestCase):
         # The Makefile formats the whole tree, so it carries no `--`
         # separator; every other word must match the hook's check.
         self.assertEqual(tuple(lint[0].split()), tuple(w for w in staged.FORMAT_ARGV if w != "--"))
+
+    def test_ruff_argv_runs_the_locked_check(self):
+        self.assertEqual(staged.RUFF_ARGV[:4], ("uv", "run", "--locked", "ruff"))
+        self.assertIn("check", staged.RUFF_ARGV)
+
+    def test_ruff_argv_matches_the_hook(self):
+        from pathlib import Path
+
+        hook = (Path(__file__).resolve().parent.parent / ".githooks" / "pre-commit").read_text()
+        start = hook.index("uv run --locked ruff check")
+        words = hook[start:].split()
+        self.assertEqual(tuple(words[: len(staged.RUFF_ARGV)]), staged.RUFF_ARGV)
+
+    def test_ruff_argv_matches_makefile_lint(self):
+        from pathlib import Path
+
+        lines = (Path(__file__).resolve().parent.parent / "Makefile").read_text().splitlines()
+        lint = [line for line in lines if line.strip().startswith("uv run --locked ruff check")]
+        self.assertEqual(len(lint), 1)
+        # The Makefile lints the whole tree, so it carries no `--`
+        # separator; every other word must match the hook's check.
+        self.assertEqual(tuple(lint[0].split()), tuple(w for w in staged.RUFF_ARGV if w != "--"))
 
 
 if __name__ == "__main__":

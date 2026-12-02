@@ -2251,7 +2251,7 @@ class GithubBoardProvisioner:
         instead, since resetting people's colors is forbidden and new
         ids would silently invalidate every map in the wild.
         """
-        missing = [option for option in plan.options]
+        missing = list(plan.options)
         resend = list(plan.resend)
         if any(
             option.id is None or option.color is None or option.description is None
