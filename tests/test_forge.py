@@ -1570,6 +1570,88 @@ class ReviewThreadsTest(unittest.TestCase):
             adapter.review_threads("not-a-repo", 7)
         self.assertEqual(run.calls, [])
 
+    def test_review_threads_tags_the_forge_caller(self):
+        from tests.test_board_fields import FakePacer
+
+        seen = {}
+
+        def fake_graphql(query, **kwargs):
+            seen.update(kwargs)
+            return threads_data(decision="APPROVED")
+
+        run = GraphqlRun(threads_data(decision="APPROVED"))
+        adapter = ghforge.GithubForge(run, pacer=FakePacer(), graphql_run=run, caller="merge")
+        with mock.patch.object(gh, "graphql_with_reset_wait", side_effect=fake_graphql):
+            threads = adapter.review_threads("acme/lib", 7)
+        self.assertFalse(threads.change_requested)
+        self.assertEqual(seen.get("caller"), "merge")
+
+    def test_review_threads_defaults_to_the_drive_caller(self):
+        from tests.test_board_fields import FakePacer
+
+        seen = {}
+
+        def fake_graphql(query, **kwargs):
+            seen.update(kwargs)
+            return threads_data(decision="APPROVED")
+
+        run = GraphqlRun(threads_data(decision="APPROVED"))
+        adapter = ghforge.GithubForge(run, pacer=FakePacer(), graphql_run=run)
+        with mock.patch.object(gh, "graphql_with_reset_wait", side_effect=fake_graphql):
+            adapter.review_threads("acme/lib", 7)
+        self.assertEqual(seen.get("caller"), "drive")
+
+
+class VerbForgeCallerTagTest(unittest.TestCase):
+    """Every verb's production forge tags its review-threads read.
+
+    The merge gate's GraphQL read must land on the verb's own call-log
+    tag (not the drive default), so `gh-calls` attributes each verb's
+    evaluation apart from loop reads.
+    """
+
+    def threads_caller(self, forge_adapter):
+        seen = {}
+
+        def fake_graphql(query, **kwargs):
+            seen.update(kwargs)
+            return threads_data(decision="APPROVED")
+
+        with mock.patch.object(gh, "graphql_with_reset_wait", side_effect=fake_graphql):
+            threads = forge_adapter.review_threads("acme/lib", 7)
+        self.assertFalse(threads.change_requested)
+        return seen.get("caller")
+
+    def test_merge_forge_tags_merge(self):
+        from korapy import mergecli
+
+        self.assertEqual(self.threads_caller(mergecli._production_forge()), "merge")
+
+    def test_gc_forge_tags_gc(self):
+        from korapy import gccli
+
+        self.assertEqual(self.threads_caller(gccli._production_forge()), "gc")
+
+    def test_review_forge_tags_review(self):
+        from korapy import reviewcli
+
+        self.assertEqual(self.threads_caller(reviewcli._production_forge()), "review")
+
+    def test_new_forge_tags_new(self):
+        from korapy import new
+
+        self.assertEqual(self.threads_caller(new._production_forge()), "new")
+
+    def test_github_forge_tags_github(self):
+        from korapy import trackers
+
+        self.assertEqual(self.threads_caller(trackers.production_forge()), "github")
+
+    def test_drive_forge_tags_drive_merge(self):
+        from korapy import drivehub
+
+        self.assertEqual(self.threads_caller(drivehub.in_pass_forge()), "drive-merge")
+
 
 class FakeForgeReadsTest(unittest.TestCase):
     def test_review_threads_default_clear(self):

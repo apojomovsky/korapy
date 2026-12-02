@@ -737,5 +737,28 @@ class GcTest(unittest.TestCase):
         self.assertEqual(cmds[name], f"git branch -d {quoted}")
 
 
+class ProductionForgeCallerTest(unittest.TestCase):
+    """The gc forge tags its calls `gc`.
+
+    The `korapy gc` verb's forge reads must read apart from the drive
+    loop's own reads in `gh-calls`, so the production runner threads
+    the gc caller tag through the reset-wait retry.
+    """
+
+    def test_production_forge_tags_gc(self):
+        from korapy.github import gh
+
+        seen = {}
+
+        def recording(args, **kwargs):
+            seen.update(kwargs)
+            return "{}"
+
+        with mock.patch.object(gh, "paced_run_with_reset_wait", side_effect=recording):
+            with mock.patch.object(gh, "_default_budget_s", return_value=0):
+                self.assertTrue(gccli._production_forge().repo_exists("acme/app"))
+        self.assertEqual(seen.get("caller"), "gc")
+
+
 if __name__ == "__main__":
     unittest.main()

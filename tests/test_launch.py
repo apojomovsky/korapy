@@ -4088,5 +4088,62 @@ class NoSliceStopgap(unittest.TestCase):
             self.assertNotIn("--slice", options, verb)
 
 
+class ProductionTrackerCallerTest(unittest.TestCase):
+    """The launch tracker tags its calls `launch`.
+
+    The ticket re-reads that resolve a profile read labels through the
+    production tracker, so it threads the launch caller tag through the
+    reset-wait retry; `gh-calls` then reads launch traffic apart from
+    the drive loop's own reads.
+    """
+
+    def test_production_tracker_tags_launch(self):
+        from korapy.github import gh
+        from tests.test_tracker import item_payload
+
+        seen = {}
+
+        def recording(args, **kwargs):
+            seen.update(kwargs)
+            return json.dumps(item_payload(7))
+
+        with mock.patch.object(gh, "paced_run_with_reset_wait", side_effect=recording):
+            with mock.patch.object(gh, "_default_budget_s", return_value=0):
+                item = launchcli._production_tracker().item("acme/app", 7)
+        self.assertEqual(sorted(item.labels), ["priority:high", "ready"])
+        self.assertEqual(seen.get("caller"), "launch")
+
+
+class ProfileTrackerCallerTagTest(unittest.TestCase):
+    """The launch profile re-read tags its calls `launch`.
+
+    The profile assignment re-read past the freshness bound rides the
+    shared tracker factory, so it threads the launch caller tag the
+    same way the launch tracker does; `gh-calls` then reads launch
+    traffic apart from the drive loop's own reads.
+    """
+
+    def test_profile_tracker_threads_the_launch_caller(self):
+        from korapy import trackers
+
+        seen = {}
+        sentinel = object()
+
+        def fake_trackers(root, names, **kwargs):
+            seen.update(kwargs)
+            return ({names[0]: SimpleNamespace(tracker=sentinel)}, None)
+
+        seams = SimpleNamespace(tracker=None)
+        args = SimpleNamespace(profile=None)
+        tgt = SimpleNamespace(
+            resolved=SimpleNamespace(profiles={"default": {}}),
+            root="ops-root",
+            repo="repo",
+        )
+        with mock.patch.object(trackers, "production_trackers", side_effect=fake_trackers):
+            self.assertIs(launchcli._profile_tracker(seams, args, tgt), sentinel)
+        self.assertEqual(seen.get("caller"), "launch")
+
+
 if __name__ == "__main__":
     unittest.main()
