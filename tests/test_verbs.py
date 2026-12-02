@@ -253,6 +253,13 @@ class ModuleExitCodeScanTest(unittest.TestCase):
     `return result.exit_code`) are invisible to this scan; the
     coord per-verb test and the runtime spot checks cover those
     paths instead.
+
+    Coverage is at group-union granularity: where one module serves
+    several verbs with different contracts (quota, drive, hub), a verb
+    returning a sibling verb's code would still pass here. That is the
+    accepted approximation: per-verb precision for those paths rests
+    on the coord per-verb test above and the runtime spot checks
+    (`quota mark`/`unmark` return only OK and NOTHING).
     """
 
     #: Each group scans whole modules, or single handler functions
@@ -382,6 +389,24 @@ class JsonAuditTest(unittest.TestCase):
                 self.assertIn(name, self.manifest)
                 self.assertTrue(self.manifest[name]["supports_json"], name)
                 self.assertIsNotNone(self.manifest[name]["json_schema"], name)
+
+    def test_every_read_verb_supports_json_or_states_why(self):
+        """Every read verb offers `--json` or names its reason in the manifest.
+
+        `no_json_reason` is the machine-readable form of the ticket's
+        "verbs that cannot say so": a coordinator or a generated adapter
+        tells a read verb that never will have `--json` (a stated reason)
+        from one that simply lacks it (neither the flag nor a reason).
+        """
+        for name, entry in self.manifest.items():
+            with self.subTest(verb=name):
+                reason = entry["no_json_reason"]
+                if entry["access"] != "read" or entry["supports_json"]:
+                    self.assertIsNone(reason, name)
+                else:
+                    self.assertIsInstance(reason, str, name)
+                    if isinstance(reason, str):
+                        self.assertTrue(reason.strip(), name)
 
     def test_stamped_shapes_match_their_code_version(self):
         """Where the document stamps `schema_version`, the manifest agrees."""

@@ -840,8 +840,8 @@ lists every verb once with its flags, its read or write access, its
 future surface build on the same listing the reference checks.
 
 The agent-facing version of this section is `skills/coordinator.md`:
-the same verbs, exit codes and gate rules, written for the reviewer
-prompt instead of the operator.
+the same verbs, exit codes and gate rules, written for the coordinator
+instead of the operator.
 
 ## Troubleshooting
 
