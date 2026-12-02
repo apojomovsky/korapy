@@ -2,10 +2,11 @@
 
 One fact, one place for every file the pass and its readers share:
 the single-instance lock, the journal directory and file, the pause
-file, the day counter, the user timer identity and state, and the
-read-only `drive_status` view the snapshot builds. The dispatch pass
-(`korapy.drive`) and the operator verbs take these from here, never
-through the module that launches and stops agents.
+file, the day counter, the user timer identity and state, the unit
+files with the failure-hook verdict, and the read-only `drive_status`
+view the snapshot builds. The dispatch pass (`korapy.drive`) and the
+operator verbs take these from here, never through the module that
+launches and stops agents.
 """
 
 import contextlib
@@ -63,6 +64,8 @@ JOURNAL_MAX = 500
 ARCHIVE_KEEP_DAYS = 14
 PAUSE_NAME = "drive.pause"
 DAY_NAME = "drive.starts.json"
+STARVE_NAME = "starve.jsonl"
+STARVE_STATE_NAME = "starve-state.json"
 
 
 class JournalError(Exception):
@@ -87,6 +90,16 @@ def pause_path():
 def day_path():
     """The day counter file: inside the state dir."""
     return os.path.join(paths.state_dir(), DAY_NAME)
+
+
+def starve_path(base=None):
+    """The starvation pass log: one numeric line per pass, under `base` or the drive dir."""
+    return os.path.join(base if base is not None else drive_dir(), STARVE_NAME)
+
+
+def starve_state_path(base=None):
+    """The starvation episode and notify state, under `base` or the drive dir."""
+    return os.path.join(base if base is not None else drive_dir(), STARVE_STATE_NAME)
 
 
 def _day_string(now):
@@ -459,6 +472,7 @@ def drive_lock(path):
 #: install step writes these exact file names.
 TIMER_NAME = "korapy-drive.timer"
 SERVICE_NAME = "korapy-drive.service"
+FAIL_SERVICE_NAME = "korapy-drive-fail.service"
 
 #: Timeout for the read-only `systemctl is-enabled` query and for the
 #: install step's `daemon-reload` and `enable` calls.
@@ -518,3 +532,54 @@ def timer_state(run=units.default_run) -> str:
     raise units.Unreachable(
         f"cannot read the {TIMER_NAME} state: {(err_text or out or proc.returncode)}"
     )
+
+
+def timer_dir(env=None) -> str:
+    """The systemd user unit dir: `systemd/user` under the XDG config home.
+
+    The base resolves through `paths.config_home`, so the fallback and
+    the relative-value rule agree with every other XDG dir in one
+    place. This is systemd's dir, not one of korapy's, so only this
+    join lives here.
+    """
+    return os.path.normpath(os.path.join(paths.config_home(env), "systemd", "user"))
+
+
+def unit_paths(env=None) -> tuple:
+    """(service path, timer path) the install step writes. Pure."""
+    directory = timer_dir(env)
+    return os.path.join(directory, SERVICE_NAME), os.path.join(directory, TIMER_NAME)
+
+
+def fail_unit_path(env=None) -> str:
+    """The failure-reporter unit path the install step writes. Pure."""
+    return os.path.join(timer_dir(env), FAIL_SERVICE_NAME)
+
+
+def failure_hook_problem(env=None) -> str | None:
+    """Why the installed pass units cannot report a dying loop, or None.
+
+    A unit set installed before the failure reporter still starts
+    passes, but its service file names no `OnFailure=` hook, so the
+    hook never records a failed-pass episode and the doctor stays
+    green while the loop dies nightly. Returns the warning detail
+    when the installed service file lacks the shipped hook, or when
+    the hook names a reporter unit that is not installed; None when
+    no service file is installed or the hook reads complete. An
+    unreadable file is not proof of staleness, so it reads as None:
+    the timer row still reports what the manager answers.
+    """
+    service_path, _timer_path = unit_paths(env)
+    try:
+        with open(service_path, encoding="utf-8") as handle:
+            text = handle.read()
+    except OSError:
+        return None
+    if f"OnFailure={FAIL_SERVICE_NAME}" not in text:
+        return (
+            f"the installed {SERVICE_NAME} predates the failure reporter "
+            f"(no OnFailure={FAIL_SERVICE_NAME})"
+        )
+    if not os.path.exists(fail_unit_path(env)):
+        return f"the installed {SERVICE_NAME} names {FAIL_SERVICE_NAME} which is not installed"
+    return None
