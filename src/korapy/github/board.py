@@ -622,10 +622,14 @@ class BoardReader:
         prove current reads live instead: a missing row (first sync), a
         stale row (the issue changed, or changed between the feed and
         this poll), a node whose kind the stored row does not match (an
-        issue node never reuses a pull-request row and vice versa), a
-        node whose issue time is unreadable, or a row whose milestone
-        triple is partial. A corrupt snapshot row never reaches here:
-        the sync step falls back to live reads before the poll runs.
+        issue node never reuses a pull-request row and vice versa), or
+        a row whose milestone triple is partial. A node whose issue time
+        is unreadable fails closed with a ``TrackerError`` when a row
+        covers it (the time check cannot run, so nothing proves the
+        stored facts current); with no covering row the gate is skipped
+        and the node reads live like any other first sighting. A corrupt
+        snapshot row never reaches here: the sync step falls back to
+        live reads before the poll runs.
         """
         if not stored:
             return None

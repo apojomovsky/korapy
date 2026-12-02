@@ -49,6 +49,7 @@ def image_rule(**over):
         "kind": "image",
         "prefix": "acme-dev",
         "selector": "unreferenced",
+        "tag_script": "bin/acme-tags",
     }
     rule.update(over)
     return rule
@@ -229,6 +230,21 @@ class CheckTableCase(unittest.TestCase):
             with self.subTest(raw=raw):
                 with self.assertRaises(settings.SettingsError):
                     hygiene.check_table({"x": raw}, "korapy.toml")
+
+    def test_image_rule_without_tag_script_is_refused(self):
+        for bad in (None, "", 7):
+            raw = image_rule()
+            if bad is None:
+                del raw["tag_script"]
+            else:
+                raw["tag_script"] = bad
+            with self.subTest(script=bad):
+                with self.assertRaisesRegex(settings.SettingsError, "tag_script"):
+                    hygiene.check_table({"x": raw}, "korapy.toml")
+
+    def test_image_rule_declares_the_tag_script(self):
+        rules = hygiene.check_table({"x": image_rule(tag_script="bin/other-tags")}, "korapy.toml")
+        self.assertEqual(rules["x"].tag_script, "bin/other-tags")
 
     def test_prefix_must_start_with_repo_plus_separator(self):
         for prefix in ("acme-dev", "acme/dev", "acme-a-b"):
@@ -514,6 +530,11 @@ def entry(path, *, mtime, size=100, symlink=False, realpath=None):
     )
 
 
+def fail_image(image_id):
+    """An image remover that must never run: dir and session rows route to `remove`."""
+    raise AssertionError(f"image remover must never run here: {image_id}")
+
+
 class DirPlanAgeCase(unittest.TestCase):
     def test_old_entry_is_safe_with_proof_naming_rule_and_days(self):
         candidates, _notes = plan_rules(
@@ -761,10 +782,10 @@ class DirPlanSizeCase(unittest.TestCase):
 
 
 class DirPlanScopeCase(unittest.TestCase):
-    def test_image_rules_are_skipped(self):
-        candidates, notes = plan_rules({"acme-images": image_rule()})
-        self.assertEqual(candidates, ())
-        self.assertEqual(notes, ())
+    def test_image_rule_without_seams_is_refused_naming_the_rule(self):
+        rules = hygiene.check_table({"acme-images": image_rule()}, "korapy.toml")
+        with self.assertRaisesRegex(settings.SettingsError, "acme-images"):
+            hygiene.plan(rules, {}, now=NOW, scan=lambda root: [])
 
     def test_empty_scan_plans_nothing(self):
         candidates, notes = plan_rules({"acme-scratch": dir_rule()})
@@ -1123,8 +1144,18 @@ class SessionPlanScopeCase(unittest.TestCase):
         self.assertEqual(len(notes), 1)
         self.assertIn("is a symlink", notes[0])
 
-    def test_image_rules_are_still_skipped(self):
-        candidates, notes = session_plan({"acme-images": image_rule()}, {})
+    def test_image_rule_plans_beside_session_rules(self):
+        raw = {"acme-old": session_rule(), "acme-dev": image_rule()}
+        rules = hygiene.check_table(raw, "korapy.toml")
+        candidates, notes = hygiene.plan(
+            rules,
+            {"acme-old": "/sessions/acme-old", "acme-dev": "/unused"},
+            now=NOW,
+            scan=lambda root: [],
+            list_images=lambda prefix: [],
+            list_containers=lambda: [],
+            live_tags=set(),
+        )
         self.assertEqual(candidates, ())
         self.assertEqual(notes, ())
 
@@ -1271,6 +1302,1134 @@ class ResolverGuardTest(unittest.TestCase):
             "def declared_roots(base, rule):\n    return os.path.join(base, rule.path)\n"
         )
         self.assertEqual(_rule_path_joins_in(tree), [("declared_roots", 2)])
+
+
+def wt_rule(**over):
+    rule = {
+        "repo": "acme",
+        "kind": "dir",
+        "base": "cache",
+        "path": "acme/builds",
+        "selector": "worktree",
+        "owner": "worktree",
+        "template": "build-{worktree}",
+    }
+    rule.update(over)
+    return rule
+
+
+HOUR = 3600
+
+
+class _Unreadable:
+    """Sentinel: leave the container-listing seam unset."""
+
+
+#: Pass nothing to leave the container-listing seam unset.
+_UNREADABLE = _Unreadable()
+
+
+def wt_plan(
+    raw,
+    entries_by_root,
+    *,
+    entries=(),
+    live=frozenset(),
+    worktrees=(),
+    mains=(),
+    now=NOW,
+    roots=None,
+    images=None,
+    containers: list | _Unreadable = _UNREADABLE,
+    live_tags=frozenset(),
+):
+    """`hygiene.plan` over `raw` tables with a fake scan and fake worktrees."""
+    rules = hygiene.check_table(raw, "korapy.toml")
+    if roots is None:
+        roots = {name: "/cache/builds" for name in raw}
+
+    def scan(root):
+        return list(entries_by_root.get(root, []))
+
+    kwargs = {}
+    if images is not None:
+        kwargs["list_images"] = lambda prefix: list(images.get(prefix, []))
+    if not isinstance(containers, _Unreadable):
+        kwargs["list_containers"] = lambda: list(containers)
+    return hygiene.plan(
+        rules,
+        roots,
+        now=now,
+        scan=scan,
+        entries=list(entries),
+        live=live,
+        worktrees=None if worktrees is None else list(worktrees),
+        mains=list(mains),
+        live_tags=live_tags,
+        **kwargs,
+    )
+
+
+class WorktreeConfigCase(unittest.TestCase):
+    def test_worktree_selector_parses_with_defaults(self):
+        rules = hygiene.check_table({"acme-builds": wt_rule()}, "korapy.toml")
+        rule = rules["acme-builds"]
+        self.assertEqual(
+            (rule.selector, rule.owner, rule.template, rule.grace_hours),
+            ("worktree", "worktree", "build-{worktree}", 1),
+        )
+
+    def test_explicit_grace_hours_parses(self):
+        rules = hygiene.check_table({"x": wt_rule(grace_hours=5)}, "korapy.toml")
+        self.assertEqual(rules["x"].grace_hours, 5)
+
+    def test_zero_grace_is_allowed(self):
+        rules = hygiene.check_table({"x": wt_rule(grace_hours=0)}, "korapy.toml")
+        self.assertEqual(rules["x"].grace_hours, 0)
+
+    def test_missing_owner_is_refused(self):
+        raw = wt_rule()
+        del raw["owner"]
+        with self.assertRaisesRegex(settings.SettingsError, "owner"):
+            hygiene.check_table({"x": raw}, "korapy.toml")
+
+    def test_wrong_owner_is_refused(self):
+        with self.assertRaisesRegex(settings.SettingsError, "owner"):
+            hygiene.check_table({"x": wt_rule(owner="ticket")}, "korapy.toml")
+
+    def test_missing_template_is_refused(self):
+        raw = wt_rule()
+        del raw["template"]
+        with self.assertRaisesRegex(settings.SettingsError, "template"):
+            hygiene.check_table({"x": raw}, "korapy.toml")
+
+    def test_template_without_a_placeholder_is_refused(self):
+        with self.assertRaisesRegex(settings.SettingsError, "template"):
+            hygiene.check_table({"x": wt_rule(template="builds")}, "korapy.toml")
+
+    def test_template_with_two_placeholders_is_refused(self):
+        with self.assertRaisesRegex(settings.SettingsError, "template"):
+            hygiene.check_table(
+                {"x": wt_rule(template="build-{worktree}-{worktree}")}, "korapy.toml"
+            )
+
+    def test_template_with_a_separator_is_refused(self):
+        with self.assertRaisesRegex(settings.SettingsError, "template"):
+            hygiene.check_table({"x": wt_rule(template="build/{worktree}")}, "korapy.toml")
+
+    def test_bad_grace_values_are_refused(self):
+        for bad in (-1, True, "1", 1.5):
+            with self.subTest(grace=bad):
+                with self.assertRaises(settings.SettingsError):
+                    hygiene.check_table({"x": wt_rule(grace_hours=bad)}, "korapy.toml")
+
+    def test_age_selector_refuses_worktree_keys(self):
+        for key in ("owner", "template", "grace_hours"):
+            with self.subTest(key=key):
+                with self.assertRaisesRegex(settings.SettingsError, key):
+                    hygiene.check_table({"x": dir_rule(**{key: "worktree"})}, "korapy.toml")
+
+    def test_worktree_selector_refuses_age_keys(self):
+        for raw in (wt_rule(days=7), wt_rule(keep=2), wt_rule(max_bytes=10)):
+            with self.subTest(raw=raw):
+                with self.assertRaises(settings.SettingsError):
+                    hygiene.check_table({"x": raw}, "korapy.toml")
+
+    def test_token_is_the_dashed_worktree_basename(self):
+        self.assertEqual(
+            hygiene.worktree_token("/ops/main/.worktrees/1102-some-slug"), "1102-some-slug"
+        )
+        self.assertEqual(hygiene.worktree_token("/ops/main"), "main")
+
+
+class WorktreePlanCase(unittest.TestCase):
+    ROOT = "/cache/builds"
+
+    def by_path(self, candidates):
+        return {found.path: found for found in candidates}
+
+    def test_done_ticket_with_a_gone_worktree_is_safe(self):
+        candidates, _notes = wt_plan(
+            {"acme-builds": wt_rule()},
+            {self.ROOT: [entry(f"{self.ROOT}/build-1102-slug", mtime=NOW - 2 * HOUR)]},
+            entries=[finished_entry("acme", 1102)],
+            live=set(),
+        )
+        (found,) = candidates
+        self.assertEqual((found.kind, found.safe), ("hygiene-dir", True))
+        self.assertIn("acme-builds", found.proof)
+        self.assertIn("acme-1102", found.proof)
+        self.assertIn("gone", found.proof)
+        self.assertIn("2h", found.proof)
+
+    def test_open_ticket_is_kept_even_when_its_worktree_is_gone(self):
+        candidates, _notes = wt_plan(
+            {"acme-builds": wt_rule()},
+            {self.ROOT: [entry(f"{self.ROOT}/build-1102-slug", mtime=NOW - 9 * HOUR)]},
+            entries=[live_entry("acme", 1102)],
+            live=set(),
+        )
+        (found,) = candidates
+        self.assertEqual(found.kind, "hygiene-dir")
+        self.assertFalse(found.safe)
+        self.assertIn("still open", found.proof)
+        self.assertIn("acme-1102", found.proof)
+
+    def test_live_unit_keeps_a_done_ticket(self):
+        candidates, _notes = wt_plan(
+            {"acme-builds": wt_rule()},
+            {self.ROOT: [entry(f"{self.ROOT}/build-1102-slug", mtime=NOW - 9 * HOUR)]},
+            entries=[finished_entry("acme", 1102)],
+            live={("acme", 1102)},
+        )
+        (found,) = candidates
+        self.assertFalse(found.safe)
+        self.assertIn("live unit", found.proof)
+
+    def test_entry_written_within_grace_is_kept(self):
+        candidates, _notes = wt_plan(
+            {"acme-builds": wt_rule()},
+            {self.ROOT: [entry(f"{self.ROOT}/build-1102-slug", mtime=NOW - 30 * 60)]},
+            entries=[finished_entry("acme", 1102)],
+            live=set(),
+        )
+        (found,) = candidates
+        self.assertFalse(found.safe)
+        self.assertIn("grace", found.proof)
+
+    def test_boundary_grace_is_kept(self):
+        candidates, _notes = wt_plan(
+            {"acme-builds": wt_rule()},
+            {self.ROOT: [entry(f"{self.ROOT}/build-1102-slug", mtime=NOW - HOUR)]},
+            entries=[finished_entry("acme", 1102)],
+            live=set(),
+        )
+        (found,) = candidates
+        self.assertFalse(found.safe)
+
+    def test_shared_cache_matches_no_template(self):
+        candidates, notes = wt_plan(
+            {"acme-builds": wt_rule()},
+            {self.ROOT: [entry(f"{self.ROOT}/shared-cache", mtime=NOW - 9 * HOUR)]},
+            entries=[finished_entry("acme", 1102)],
+            live=set(),
+        )
+        self.assertEqual(candidates, ())
+        self.assertEqual(len(notes), 1)
+        self.assertIn("shared-cache", notes[0])
+        self.assertIn("no ticket template", notes[0])
+
+    def test_main_clone_is_never_a_candidate(self):
+        candidates, _notes = wt_plan(
+            {"acme-builds": wt_rule()},
+            {self.ROOT: [entry(f"{self.ROOT}/build-main", mtime=NOW - 9 * HOUR)]},
+            entries=[finished_entry("acme", 1102)],
+            live=set(),
+            mains=["/wt/main"],
+        )
+        (found,) = candidates
+        self.assertFalse(found.safe)
+        self.assertIn("main clone", found.proof)
+
+    def test_unknown_ticket_with_a_gone_worktree_is_safe(self):
+        candidates, _notes = wt_plan(
+            {"acme-builds": wt_rule()},
+            {self.ROOT: [entry(f"{self.ROOT}/build-1102-slug", mtime=NOW - 9 * HOUR)]},
+            entries=[],
+            live=set(),
+        )
+        (found,) = candidates
+        self.assertTrue(found.safe)
+        self.assertIn("no registry entry", found.proof)
+        self.assertIn("gone", found.proof)
+
+    def test_unknown_ticket_with_a_live_worktree_is_kept(self):
+        candidates, _notes = wt_plan(
+            {"acme-builds": wt_rule()},
+            {self.ROOT: [entry(f"{self.ROOT}/build-1102-slug", mtime=NOW - 9 * HOUR)]},
+            entries=[],
+            live=set(),
+            worktrees=[("/wt/acme/.worktrees/1102-slug", "acme")],
+        )
+        (found,) = candidates
+        self.assertFalse(found.safe)
+        self.assertIn("no registry entry", found.proof)
+
+    def test_done_ticket_with_a_live_worktree_is_safe(self):
+        candidates, _notes = wt_plan(
+            {"acme-builds": wt_rule()},
+            {self.ROOT: [entry(f"{self.ROOT}/build-1102-slug", mtime=NOW - 9 * HOUR)]},
+            entries=[finished_entry("acme", 1102)],
+            live=set(),
+            worktrees=[("/wt/acme/.worktrees/1102-slug", "acme")],
+        )
+        (found,) = candidates
+        self.assertTrue(found.safe)
+        self.assertIn("no live unit", found.proof)
+
+    def test_live_worktree_of_another_repo_is_kept(self):
+        candidates, _notes = wt_plan(
+            {"acme-builds": wt_rule()},
+            {self.ROOT: [entry(f"{self.ROOT}/build-1102-slug", mtime=NOW - 9 * HOUR)]},
+            entries=[finished_entry("acme", 1102)],
+            live=set(),
+            worktrees=[("/wt/other/.worktrees/1102-slug", "other")],
+        )
+        (found,) = candidates
+        self.assertFalse(found.safe)
+        self.assertIn("another repo", found.proof)
+
+    def test_live_worktrees_of_both_repos_sharing_a_name_are_kept(self):
+        candidates, _notes = wt_plan(
+            {"acme-builds": wt_rule()},
+            {self.ROOT: [entry(f"{self.ROOT}/build-1102-slug", mtime=NOW - 9 * HOUR)]},
+            entries=[finished_entry("acme", 1102)],
+            live=set(),
+            worktrees=[
+                ("/wt/acme/.worktrees/1102-slug", "acme"),
+                ("/wt/other/.worktrees/1102-slug", "other"),
+            ],
+        )
+        (found,) = candidates
+        self.assertFalse(found.safe)
+        self.assertIn("another repo", found.proof)
+
+    def test_entry_without_a_ticket_number_is_kept(self):
+        candidates, _notes = wt_plan(
+            {"acme-builds": wt_rule()},
+            {self.ROOT: [entry(f"{self.ROOT}/build-cache", mtime=NOW - 9 * HOUR)]},
+            entries=[],
+            live=set(),
+        )
+        (found,) = candidates
+        self.assertFalse(found.safe)
+        self.assertIn("cannot prove the ticket", found.proof)
+
+    def test_unreadable_live_listing_keeps_every_entry(self):
+        candidates, notes = wt_plan(
+            {"acme-builds": wt_rule()},
+            {self.ROOT: [entry(f"{self.ROOT}/build-1102-slug", mtime=NOW - 9 * HOUR)]},
+            entries=[finished_entry("acme", 1102)],
+            live=None,
+        )
+        (found,) = candidates
+        self.assertFalse(found.safe)
+        self.assertIn("live listing failed", found.proof)
+        self.assertTrue(any("unreadable" in note for note in notes))
+
+    def test_unreadable_worktree_listing_keeps_every_entry(self):
+        candidates, notes = wt_plan(
+            {"acme-builds": wt_rule()},
+            {self.ROOT: [entry(f"{self.ROOT}/build-1102-slug", mtime=NOW - 9 * HOUR)]},
+            entries=[finished_entry("acme", 1102)],
+            live=set(),
+            worktrees=None,
+        )
+        (found,) = candidates
+        self.assertFalse(found.safe)
+        self.assertIn("worktree listing failed", found.proof)
+        self.assertTrue(any("unreadable" in note for note in notes))
+
+    def test_symlink_is_dropped_with_a_note(self):
+        candidates, notes = wt_plan(
+            {"acme-builds": wt_rule()},
+            {
+                self.ROOT: [
+                    entry(f"{self.ROOT}/build-1102-slug", mtime=NOW - 9 * HOUR, symlink=True)
+                ]
+            },
+            entries=[finished_entry("acme", 1102)],
+            live=set(),
+        )
+        self.assertEqual(candidates, ())
+        self.assertTrue(any("is a symlink" in note for note in notes))
+
+
+class WorktreeApplyCase(unittest.TestCase):
+    ROOT = "/cache/builds"
+
+    def run_apply(
+        self,
+        old,
+        fresh,
+        *,
+        entries=(),
+        live=frozenset(),
+        worktrees=(),
+        mains=(),
+        remove=None,
+        remove_image=None,
+        candidates=None,
+        fresh_worktrees="plan",
+        fresh_live="plan",
+    ):
+        rules = hygiene.check_table({"acme-builds": wt_rule()}, "korapy.toml")
+        roots = {"acme-builds": self.ROOT}
+        if fresh_worktrees == "plan":
+            fresh_worktrees = worktrees
+        if fresh_live == "plan":
+            fresh_live = live
+        if candidates is None:
+            planned, _ = hygiene.plan(
+                rules,
+                roots,
+                now=NOW,
+                scan=lambda root: list(old),
+                entries=list(entries),
+                live=live,
+                worktrees=None if worktrees is None else list(worktrees),
+                mains=list(mains),
+            )
+            candidates = planned
+        removed = []
+
+        def fail_image(image_id):
+            raise AssertionError(f"image remover must never run for dir rows: {image_id}")
+
+        result = hygiene.apply(
+            candidates,
+            rules=rules,
+            roots=roots,
+            now=NOW,
+            scan=lambda root: list(fresh),
+            entries=list(entries),
+            live=fresh_live,
+            worktrees=None if fresh_worktrees is None else list(fresh_worktrees),
+            mains=list(mains),
+            remove=removed.append if remove is None else remove,
+            remove_image=fail_image if remove_image is None else remove_image,
+        )
+        return result, removed
+
+    def test_apply_removes_a_still_safe_entry(self):
+        old = [entry(f"{self.ROOT}/build-1102-slug", mtime=NOW - 9 * HOUR, size=7)]
+        result, removed = self.run_apply(
+            old, old, entries=[finished_entry("acme", 1102)], live=set()
+        )
+        self.assertEqual(result.removed, [f"{self.ROOT}/build-1102-slug"])
+        self.assertEqual(result.kept, [])
+        self.assertEqual(removed, [f"{self.ROOT}/build-1102-slug"])
+
+    def test_apply_keeps_an_entry_touched_since_the_plan(self):
+        old = [entry(f"{self.ROOT}/build-1102-slug", mtime=NOW - 9 * HOUR, size=7)]
+        fresh = [entry(f"{self.ROOT}/build-1102-slug", mtime=NOW, size=7)]
+        result, removed = self.run_apply(
+            old, fresh, entries=[finished_entry("acme", 1102)], live=set()
+        )
+        self.assertEqual(result.removed, [])
+        self.assertEqual(removed, [])
+        (path, reason) = result.kept[0]
+        self.assertEqual(path, f"{self.ROOT}/build-1102-slug")
+        self.assertIn("grace", reason)
+
+    def test_apply_keeps_a_ticket_that_reopened(self):
+        old = [entry(f"{self.ROOT}/build-1102-slug", mtime=NOW - 9 * HOUR, size=7)]
+        result, removed = self.run_apply(
+            old,
+            old,
+            entries=[finished_entry("acme", 1102)],
+            live=set(),
+            fresh_live={("acme", 1102)},
+        )
+        self.assertEqual(result.removed, [])
+        self.assertEqual(removed, [])
+        self.assertIn("live unit", result.kept[0][1])
+
+    def test_apply_keeps_an_entry_whose_worktree_reappeared(self):
+        old = [entry(f"{self.ROOT}/build-1102-slug", mtime=NOW - 9 * HOUR, size=7)]
+        result, removed = self.run_apply(old, old, entries=[], live=set(), fresh_worktrees=None)
+        self.assertEqual(result.removed, [])
+        self.assertEqual(removed, [])
+        self.assertIn("worktree listing failed", result.kept[0][1])
+
+    def test_removal_failures_are_kept_with_their_reason(self):
+        old = [entry(f"{self.ROOT}/build-1102-slug", mtime=NOW - 9 * HOUR, size=7)]
+
+        def fail(path):
+            raise OSError("read-only")
+
+        result, _removed = self.run_apply(
+            old, old, entries=[finished_entry("acme", 1102)], live=set(), remove=fail
+        )
+        self.assertEqual(result.removed, [])
+        self.assertIn("read-only", result.kept[0][1])
+
+    def test_unsafe_rows_are_never_eligible(self):
+        rows = [
+            hygiene.Candidate(
+                hygiene.HYGIENE_DIR, f"{self.ROOT}/build-1102-slug", 7, "kept: young", False
+            )
+        ]
+        result, removed = self.run_apply(
+            [], [], entries=[finished_entry("acme", 1102)], live=set(), candidates=rows
+        )
+        self.assertEqual(result.removed, [])
+        self.assertEqual(removed, [])
+        self.assertIn("not eligible", result.kept[0][1])
+
+    def test_unknown_kinds_are_never_eligible(self):
+        rows = [hygiene.Candidate("pr-body", f"{self.ROOT}/x", 7, "old draft", True)]
+        result, removed = self.run_apply([], [], candidates=rows)
+        self.assertEqual(result.removed, [])
+        self.assertEqual(removed, [])
+        self.assertIn("not eligible", result.kept[0][1])
+
+    def test_candidate_outside_the_roots_is_refused(self):
+        rows = [
+            hygiene.Candidate(hygiene.HYGIENE_DIR, "/elsewhere/build-1102-slug", 7, "safe", True)
+        ]
+        result, removed = self.run_apply([], [], candidates=rows)
+        self.assertEqual(result.removed, [])
+        self.assertEqual(removed, [])
+        self.assertIn("outside a declared root", result.kept[0][1])
+
+    def test_candidate_symlink_is_refused_even_when_the_scan_lies(self):
+        import os
+        import tempfile
+
+        with tempfile.TemporaryDirectory(prefix="korapy-hygiene-") as tmp:
+            target = os.path.join(tmp, "real")
+            os.mkdir(target)
+            link = os.path.join(tmp, "build-1102-slug")
+            os.symlink(target, link)
+            lying = [hygiene.DirEntry(path=link, mtime=NOW - 9 * HOUR, size=7)]
+            rules = hygiene.check_table({"acme-builds": wt_rule()}, "korapy.toml")
+            roots = {"acme-builds": tmp}
+            planned, _ = hygiene.plan(
+                rules,
+                roots,
+                now=NOW,
+                scan=lambda root: list(lying),
+                entries=[finished_entry("acme", 1102)],
+                live=set(),
+            )
+            self.assertTrue(planned and planned[0].safe)
+            removed = []
+            result = hygiene.apply(
+                planned,
+                rules=rules,
+                roots=roots,
+                now=NOW,
+                scan=lambda root: list(lying),
+                entries=[finished_entry("acme", 1102)],
+                live=set(),
+                remove=removed.append,
+                remove_image=fail_image,
+            )
+            self.assertEqual(result.removed, [])
+            self.assertEqual(removed, [])
+            self.assertIn("symlink", result.kept[0][1])
+
+    def test_session_rows_apply_through_the_same_path(self):
+        rules = hygiene.check_table({"acme-old": session_rule()}, "korapy.toml")
+        roots = {"acme-old": "/sessions/acme-old"}
+        leaf_path = "/sessions/acme-old/acme-7"
+        old = [entry(leaf_path, mtime=NOW - 40 * DAY, size=3)]
+        planned, _ = hygiene.plan(
+            rules,
+            roots,
+            now=NOW,
+            scan=lambda root: list(old),
+            entries=[finished_entry("acme", 7)],
+            live=set(),
+        )
+        self.assertTrue(planned and planned[0].safe)
+        removed = []
+        result = hygiene.apply(
+            planned,
+            rules=rules,
+            roots=roots,
+            now=NOW,
+            scan=lambda root: list(old),
+            entries=[finished_entry("acme", 7)],
+            live=set(),
+            remove=removed.append,
+            remove_image=fail_image,
+        )
+        self.assertEqual(result.removed, [leaf_path])
+        self.assertEqual(removed, [leaf_path])
+
+
+class DirRootOverlapCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-hygiene-")
+        self.addCleanup(self.tmp.cleanup)
+        self.env = tmp_env(self.tmp.name)
+        self.ops = os.path.join(self.tmp.name, "ops")
+        os.makedirs(self.ops)
+
+    def roots(self, raw, **kw):
+        rules = hygiene.check_table(raw, "korapy.toml")
+        return hygiene.declared_roots(rules, root=self.ops, env=self.env, **kw)
+
+    def test_equal_dir_roots_are_refused_naming_both_rules(self):
+        raw = {
+            "a-builds": wt_rule(path="acme/builds"),
+            "b-builds": wt_rule(path="acme/builds", repo="other"),
+        }
+        with self.assertRaisesRegex(settings.SettingsError, r"a-builds.*b-builds"):
+            self.roots(raw)
+
+    def test_nested_dir_roots_are_refused(self):
+        raw = {
+            "outer": dir_rule(path="acme"),
+            "inner": dir_rule(path="acme/builds", selector="size", max_bytes=10, days=None),
+        }
+        with self.assertRaisesRegex(settings.SettingsError, "overlap"):
+            self.roots(raw)
+
+    def test_disjoint_dir_roots_are_allowed(self):
+        roots = self.roots(
+            {
+                "a": dir_rule(path="acme/a"),
+                "b": dir_rule(path="acme/b"),
+            }
+        )
+        self.assertEqual(set(roots), {"a", "b"})
+
+    def test_image_rules_do_not_overlap(self):
+        roots = self.roots(
+            {
+                "a": dir_rule(path="acme/a"),
+                "imgs": image_rule(),
+            }
+        )
+        self.assertEqual(set(roots), {"a"})
+
+
+class ImageNoteCase(unittest.TestCase):
+    def test_image_rule_plans_beside_dir_rules(self):
+        raw = {"acme-builds": wt_rule(), "acme-dev": image_rule()}
+        candidates, notes = wt_plan(
+            raw,
+            {"/cache/builds": [entry("/cache/builds/build-1102-slug", mtime=NOW - 9 * HOUR)]},
+            entries=[finished_entry("acme", 1102)],
+            live=set(),
+            images={"acme-dev": []},
+            containers=[],
+        )
+        self.assertEqual(len(candidates), 1)
+        self.assertTrue(candidates[0].safe)
+        self.assertEqual(candidates[0].kind, hygiene.HYGIENE_DIR)
+        self.assertFalse(any("not planned yet" in note for note in notes))
+
+    def test_image_only_plan_carries_no_dir_candidates(self):
+        candidates, notes = wt_plan({"acme-dev": image_rule()}, {}, images={}, containers=[])
+        self.assertEqual([found for found in candidates if found.kind == hygiene.HYGIENE_DIR], [])
+        self.assertEqual(notes, ())
+
+    def test_matches_ticket_template(self):
+        rules = hygiene.check_table({"acme-builds": wt_rule()}, "korapy.toml")
+        self.assertTrue(hygiene.matches_ticket_template(rules, "build-1102-slug"))
+        self.assertFalse(hygiene.matches_ticket_template(rules, "shared-cache"))
+        self.assertFalse(hygiene.matches_ticket_template(rules, "acme"))
+
+    def test_matches_ticket_template_with_no_worktree_rule(self):
+        rules = hygiene.check_table({"acme-scratch": dir_rule()}, "korapy.toml")
+        self.assertFalse(hygiene.matches_ticket_template(rules, "build-1102-slug"))
+
+
+def image_row(repository, tag, *, id, days_ago=None, hours_ago=None, size=2_000_000_000):
+    """One fake image-listing row, created `days_ago`/`hours_ago` back (None unreadable)."""
+    if days_ago is None and hours_ago is None:
+        created = None
+    else:
+        created = NOW - (days_ago or 0) * DAY - (hours_ago or 0) * HOUR
+    return hygiene.ImageEntry(repository=repository, tag=tag, id=id, created=created, size=size)
+
+
+def container_row(image, name):
+    """One fake container-listing row: the image it runs, by digest or tag."""
+    return hygiene.ContainerEntry(image=image, name=name)
+
+
+def plan_images(raw, by_prefix, containers, *, now=NOW, live_tags=frozenset()):
+    """`hygiene.plan` over `raw` tables with fake image and container listings.
+
+    A `by_prefix` value of None (or a `by_prefix` of None) reads as an
+    unreadable image listing, mirroring the containers-None case.
+    """
+    rules = hygiene.check_table(raw, "korapy.toml")
+
+    def list_images(prefix):
+        if by_prefix is None:
+            return None
+        rows = by_prefix.get(prefix, [])
+        return None if rows is None else list(rows)
+
+    return hygiene.plan(
+        rules,
+        {},
+        now=now,
+        scan=lambda root: [],
+        list_images=list_images,
+        list_containers=lambda: None if containers is None else list(containers),
+        live_tags=live_tags,
+    )
+
+
+class ImagePlanCase(unittest.TestCase):
+    ID = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+
+    def test_unreferenced_old_image_is_safe_naming_rule_tags_age_and_floor(self):
+        rows = [
+            image_row("acme-dev", "aa00001", id=self.ID, days_ago=8),
+            image_row("acme-dev", "aa00002", id=self.ID, days_ago=8),
+        ]
+        candidates, notes = plan_images(
+            {"acme-dev": image_rule(older_than_days=3)},
+            {"acme-dev": rows},
+            [],
+        )
+        (found,) = candidates
+        self.assertEqual(
+            (found.kind, found.path, found.bytes, found.safe),
+            (hygiene.HYGIENE_IMAGE, self.ID, 2_000_000_000, True),
+        )
+        self.assertEqual(
+            found.proof,
+            "rule acme-dev; tags acme-dev:aa00001, acme-dev:aa00002; "
+            "no container uses it; built 8d ago, floor 3d",
+        )
+        self.assertEqual(notes, ())
+
+    def test_same_id_groups_into_one_row(self):
+        rows = [
+            image_row("acme-dev", "b", id=self.ID, days_ago=9, size=30),
+            image_row("acme-dev", "a", id=self.ID, days_ago=9, size=20),
+        ]
+        candidates, _notes = plan_images({"acme-dev": image_rule()}, {"acme-dev": rows}, [])
+        (found,) = candidates
+        self.assertTrue(found.safe)
+        self.assertIn("tags acme-dev:a, acme-dev:b", found.proof)
+        self.assertEqual(found.bytes, 30)
+
+    def test_container_digest_match_keeps_naming_the_container(self):
+        rows = [image_row("acme-dev", "aa00001", id=self.ID, days_ago=8)]
+        candidates, _notes = plan_images(
+            {"acme-dev": image_rule(older_than_days=3)},
+            {"acme-dev": rows},
+            [container_row(f"sha256:{self.ID}", "dev-box")],
+        )
+        (found,) = candidates
+        self.assertFalse(found.safe)
+        self.assertEqual(found.proof, "kept: used by container dev-box (rule acme-dev)")
+
+    def test_container_tag_name_match_keeps(self):
+        rows = [image_row("acme-dev", "aa00001", id=self.ID, days_ago=8)]
+        candidates, _notes = plan_images(
+            {"acme-dev": image_rule(older_than_days=3)},
+            {"acme-dev": rows},
+            [container_row("acme-dev:aa00001", "dev-box")],
+        )
+        (found,) = candidates
+        self.assertFalse(found.safe)
+        self.assertIn("used by container dev-box", found.proof)
+
+    def test_young_image_is_kept_with_floor_reason(self):
+        rows = [image_row("acme-dev", "aa00003", id=self.ID, hours_ago=21)]
+        candidates, _notes = plan_images(
+            {"acme-dev": image_rule(older_than_days=3)},
+            {"acme-dev": rows},
+            [],
+        )
+        (found,) = candidates
+        self.assertFalse(found.safe)
+        self.assertEqual(found.proof, "kept: built 21h ago, floor is 3d (rule acme-dev)")
+
+    def test_boundary_age_is_kept(self):
+        rows = [image_row("acme-dev", "aa00003", id=self.ID, days_ago=3)]
+        candidates, _notes = plan_images(
+            {"acme-dev": image_rule(older_than_days=3)},
+            {"acme-dev": rows},
+            [],
+        )
+        (found,) = candidates
+        self.assertFalse(found.safe)
+
+    def test_no_floor_plans_an_unreferenced_image(self):
+        rows = [image_row("acme-dev", "aa00001", id=self.ID, hours_ago=1)]
+        candidates, _notes = plan_images({"acme-dev": image_rule()}, {"acme-dev": rows}, [])
+        (found,) = candidates
+        self.assertTrue(found.safe)
+        self.assertNotIn("floor", found.proof)
+
+    def test_unreadable_created_with_a_floor_is_kept(self):
+        rows = [image_row("acme-dev", "aa00001", id=self.ID)]
+        candidates, _notes = plan_images(
+            {"acme-dev": image_rule(older_than_days=3)},
+            {"acme-dev": rows},
+            [],
+        )
+        (found,) = candidates
+        self.assertFalse(found.safe)
+        self.assertEqual(found.proof, "kept: creation time is unreadable (rule acme-dev)")
+
+    def test_unreadable_created_without_a_floor_is_safe(self):
+        rows = [image_row("acme-dev", "aa00001", id=self.ID)]
+        candidates, _notes = plan_images({"acme-dev": image_rule()}, {"acme-dev": rows}, [])
+        (found,) = candidates
+        self.assertTrue(found.safe)
+
+    def test_foreign_repository_is_dropped_with_a_note(self):
+        rows = [image_row("other-dev", "x", id=self.ID, days_ago=8)]
+        candidates, notes = plan_images({"acme-dev": image_rule()}, {"acme-dev": rows}, [])
+        self.assertEqual(candidates, ())
+        self.assertEqual(len(notes), 1)
+        self.assertIn("outside prefix acme-dev", notes[0])
+
+    def test_unreadable_containers_keep_everything_with_a_note(self):
+        rows = [image_row("acme-dev", "aa00001", id=self.ID, days_ago=8)]
+        candidates, notes = plan_images({"acme-dev": image_rule()}, {"acme-dev": rows}, None)
+        (found,) = candidates
+        self.assertFalse(found.safe)
+        self.assertIn("container listing unreadable", found.proof)
+        self.assertTrue(any("container listing unreadable" in note for note in notes))
+
+    def test_unreadable_images_plan_nothing_with_a_note(self):
+        candidates, notes = plan_images({"acme-dev": image_rule()}, {"acme-dev": None}, [])
+        self.assertEqual(candidates, ())
+        self.assertEqual(len(notes), 1)
+        self.assertIn("image listing unreadable", notes[0])
+
+    def test_live_tag_is_always_kept_naming_the_tag(self):
+        rows = [
+            image_row("acme-dev", "aa00001", id=self.ID, days_ago=8),
+            image_row("acme-dev", "aa00002", id=self.ID, days_ago=8),
+        ]
+        candidates, _notes = plan_images(
+            {"acme-dev": image_rule(older_than_days=3)},
+            {"acme-dev": rows},
+            [],
+            live_tags={"acme-dev:aa00002"},
+        )
+        (found,) = candidates
+        self.assertFalse(found.safe)
+        self.assertEqual(found.proof, "kept: tag acme-dev:aa00002 is live (rule acme-dev)")
+
+    def test_live_tag_keeps_an_image_without_a_floor(self):
+        rows = [image_row("acme-dev", "aa00001", id=self.ID, hours_ago=1)]
+        candidates, _notes = plan_images(
+            {"acme-dev": image_rule()},
+            {"acme-dev": rows},
+            [],
+            live_tags={"acme-dev:aa00001"},
+        )
+        (found,) = candidates
+        self.assertFalse(found.safe)
+        self.assertIn("is live", found.proof)
+
+    def test_other_live_tags_do_not_keep_the_row(self):
+        rows = [image_row("acme-dev", "aa00001", id=self.ID, days_ago=8)]
+        candidates, _notes = plan_images(
+            {"acme-dev": image_rule(older_than_days=3)},
+            {"acme-dev": rows},
+            [],
+            live_tags={"acme-dev:aa00009", "other-dev:x"},
+        )
+        (found,) = candidates
+        self.assertTrue(found.safe)
+
+    def test_unknown_live_tags_keep_everything_with_a_note(self):
+        rows = [image_row("acme-dev", "aa00001", id=self.ID, days_ago=8)]
+        candidates, notes = plan_images(
+            {"acme-dev": image_rule(older_than_days=3)},
+            {"acme-dev": rows},
+            [],
+            live_tags=None,
+        )
+        (found,) = candidates
+        self.assertFalse(found.safe)
+        self.assertIn("live tags unreadable", found.proof)
+        self.assertTrue(any("tag script unreadable" in note for note in notes))
+
+
+class ImageApplyCase(unittest.TestCase):
+    ID = ImagePlanCase.ID
+    RULES = {"acme-dev": image_rule(older_than_days=3)}
+
+    def run_apply(
+        self,
+        old,
+        fresh,
+        old_containers,
+        fresh_containers,
+        *,
+        remove_image=None,
+        live_tags=frozenset(),
+        fresh_live_tags=frozenset(),
+    ):
+        rules = hygiene.check_table(self.RULES, "korapy.toml")
+        planned, _ = hygiene.plan(
+            rules,
+            {},
+            now=NOW,
+            scan=lambda root: [],
+            list_images=lambda prefix: list(old),
+            list_containers=lambda: list(old_containers),
+            live_tags=live_tags,
+        )
+        removed = []
+
+        def fail_remove(path):
+            raise AssertionError(f"path remover must never run for images: {path}")
+
+        result = hygiene.apply(
+            planned,
+            rules=rules,
+            roots={},
+            now=NOW,
+            scan=lambda root: [],
+            list_images=lambda prefix: list(fresh),
+            list_containers=lambda: list(fresh_containers),
+            remove=fail_remove,
+            remove_image=removed.append if remove_image is None else remove_image,
+            live_tags=fresh_live_tags,
+        )
+        return result, removed
+
+    def old(self):
+        return [image_row("acme-dev", "aa00001", id=self.ID, days_ago=8)]
+
+    def test_apply_removes_the_id_never_the_tag(self):
+        result, removed = self.run_apply(self.old(), self.old(), [], [])
+        self.assertEqual(result.removed, [self.ID])
+        self.assertEqual(removed, [self.ID])
+
+    def test_apply_keeps_an_image_referenced_since_the_plan(self):
+        result, removed = self.run_apply(
+            self.old(), self.old(), [], [container_row(f"sha256:{self.ID}", "dev-box")]
+        )
+        self.assertEqual(result.removed, [])
+        self.assertEqual(removed, [])
+        self.assertIn("used by container dev-box", result.kept[0][1])
+
+    def test_apply_keeps_an_image_gone_from_the_listing(self):
+        result, removed = self.run_apply(self.old(), [], [], [])
+        self.assertEqual(result.removed, [])
+        self.assertEqual(removed, [])
+        self.assertIn("no longer listed", result.kept[0][1])
+
+    def test_apply_still_removes_when_a_tag_moves(self):
+        fresh = [image_row("acme-dev", "aa00002", id=self.ID, days_ago=8)]
+        result, removed = self.run_apply(self.old(), fresh, [], [])
+        self.assertEqual(result.removed, [self.ID])
+        self.assertEqual(removed, [self.ID])
+
+    def test_apply_keeps_an_image_whose_tag_went_live(self):
+        result, removed = self.run_apply(
+            self.old(),
+            self.old(),
+            [],
+            [],
+            fresh_live_tags={"acme-dev:aa00001"},
+        )
+        self.assertEqual(result.removed, [])
+        self.assertEqual(removed, [])
+        self.assertIn("is live", result.kept[0][1])
+
+    def test_apply_keeps_an_image_whose_tags_are_unknown(self):
+        result, removed = self.run_apply(
+            self.old(),
+            self.old(),
+            [],
+            [],
+            fresh_live_tags=None,
+        )
+        self.assertEqual(result.removed, [])
+        self.assertEqual(removed, [])
+        self.assertIn("live tags unreadable", result.kept[0][1])
+
+    def test_removal_failures_are_kept_with_their_reason(self):
+        def fail(image_id):
+            raise OSError("rmi refused")
+
+        result, _removed = self.run_apply(self.old(), self.old(), [], [], remove_image=fail)
+        self.assertEqual(result.removed, [])
+        self.assertIn("rmi refused", result.kept[0][1])
+
+    def test_unsafe_image_rows_are_never_eligible(self):
+        rules = hygiene.check_table(self.RULES, "korapy.toml")
+        rows = [hygiene.Candidate(hygiene.HYGIENE_IMAGE, self.ID, 9, "kept: young", False)]
+        result = hygiene.apply(
+            rows,
+            rules=rules,
+            roots={},
+            now=NOW,
+            scan=lambda root: [],
+            list_images=lambda prefix: [],
+            list_containers=lambda: [],
+            remove=lambda path: None,
+            remove_image=lambda image_id: None,
+        )
+        self.assertEqual(result.removed, [])
+        self.assertIn("not eligible", result.kept[0][1])
+
+    def test_remove_image_is_required(self):
+        import inspect
+
+        params = inspect.signature(hygiene.apply).parameters
+        self.assertIs(params["remove_image"].default, inspect.Parameter.empty)
+
+
+class RootLiveTagsCase(unittest.TestCase):
+    def resolve(self, calls, results):
+        def run(script, checkouts):
+            calls.append((script, list(checkouts)))
+            return results.get(script)
+
+        return run
+
+    def test_no_image_rules_resolve_empty_without_running(self):
+        calls = []
+
+        def fail(script, checkouts):
+            raise AssertionError("no script may run without image rules")
+
+        rules = hygiene.check_table({"x": dir_rule()}, "korapy.toml")
+        tags = hygiene.root_live_tags("/ops", rules, ["/main"], [], resolve=fail)
+        self.assertEqual(tags, set())
+        self.assertEqual(calls, [])
+
+    def test_each_rule_runs_its_script_over_mains_and_own_worktrees(self):
+        calls = []
+        results = {
+            "/ops/bin/acme-tags": {"acme-dev:aa00001"},
+            "/ops/bin/other-tags": {"other-dev:bb00002"},
+        }
+        rules = hygiene.check_table(
+            {
+                "acme-dev": image_rule(),
+                "other-dev": image_rule(
+                    repo="other", prefix="other-dev", tag_script="bin/other-tags"
+                ),
+            },
+            "korapy.toml",
+        )
+        tags = hygiene.root_live_tags(
+            "/ops",
+            rules,
+            ["/main-acme", "/main-other"],
+            [("/wt/acme-1", "acme"), ("/wt/other-1", "other")],
+            resolve=self.resolve(calls, results),
+        )
+        self.assertEqual(tags, {"acme-dev:aa00001", "other-dev:bb00002"})
+        by_script = dict(calls)
+        self.assertEqual(
+            sorted(by_script["/ops/bin/acme-tags"]),
+            ["/main-acme", "/main-other", "/wt/acme-1"],
+        )
+        self.assertEqual(
+            sorted(by_script["/ops/bin/other-tags"]),
+            ["/main-acme", "/main-other", "/wt/other-1"],
+        )
+
+    def test_relative_script_joins_the_ops_root(self):
+        calls = []
+        rules = hygiene.check_table({"acme-dev": image_rule()}, "korapy.toml")
+        hygiene.root_live_tags(
+            "/ops",
+            rules,
+            [],
+            [],
+            resolve=self.resolve(calls, {"/ops/bin/acme-tags": set()}),
+        )
+        ((script, _checkouts),) = calls
+        self.assertEqual(script, "/ops/bin/acme-tags")
+
+    def test_absolute_script_is_used_as_declared(self):
+        calls = []
+        rules = hygiene.check_table(
+            {"acme-dev": image_rule(tag_script="/usr/local/bin/acme-tags")}, "korapy.toml"
+        )
+        hygiene.root_live_tags(
+            "/ops",
+            rules,
+            [],
+            [],
+            resolve=self.resolve(calls, {"/usr/local/bin/acme-tags": set()}),
+        )
+        ((script, _checkouts),) = calls
+        self.assertEqual(script, "/usr/local/bin/acme-tags")
+
+    def test_failed_resolution_reads_the_whole_set_as_unknown(self):
+        rules = hygiene.check_table(
+            {
+                "acme-dev": image_rule(),
+                "other-dev": image_rule(repo="other", prefix="other-dev"),
+            },
+            "korapy.toml",
+        )
+        calls = []
+        tags = hygiene.root_live_tags(
+            "/ops",
+            rules,
+            [],
+            [],
+            resolve=self.resolve(calls, {"/ops/bin/acme-tags": None}),
+        )
+        self.assertIsNone(tags)
+        self.assertEqual(len(calls), 1)
+
+    def test_missing_worktree_listing_reads_as_unknown(self):
+        rules = hygiene.check_table({"acme-dev": image_rule()}, "korapy.toml")
+
+        def fail(script, checkouts):
+            raise AssertionError("no script may run without checkouts")
+
+        self.assertIsNone(hygiene.root_live_tags("/ops", rules, ["/main"], None, resolve=fail))
+
+
+class CrossRootOverlapCase(unittest.TestCase):
+    def test_disjoint_roots_sweep_everywhere(self):
+        skipped, notes = hygiene.cross_root_overlaps(
+            [
+                ("/ops/a", {"builds": "/cache/a/builds"}),
+                ("/ops/b", {"builds": "/cache/b/builds"}),
+            ]
+        )
+        self.assertEqual(skipped, set())
+        self.assertEqual(notes, [])
+
+    def test_equal_roots_skip_both_sides_naming_both(self):
+        skipped, notes = hygiene.cross_root_overlaps(
+            [
+                ("/ops/a", {"builds": "/cache/shared/builds"}),
+                ("/ops/b", {"builds": "/cache/shared/builds"}),
+            ]
+        )
+        self.assertEqual(skipped, {"/ops/a", "/ops/b"})
+        self.assertEqual(len(notes), 1)
+        self.assertIn("/ops/a", notes[0])
+        self.assertIn("/ops/b", notes[0])
+
+    def test_nested_roots_skip_both_sides(self):
+        skipped, notes = hygiene.cross_root_overlaps(
+            [
+                ("/ops/a", {"all": "/cache/shared"}),
+                ("/ops/b", {"builds": "/cache/shared/builds"}),
+            ]
+        )
+        self.assertEqual(skipped, {"/ops/a", "/ops/b"})
+        self.assertEqual(len(notes), 1)
+
+    def test_overlap_inside_one_root_is_not_a_cross_overlap(self):
+        skipped, notes = hygiene.cross_root_overlaps(
+            [("/ops/a", {"all": "/cache/a", "builds": "/cache/a/builds"})]
+        )
+        self.assertEqual(skipped, set())
+        self.assertEqual(notes, [])
+
+    def test_unrelated_roots_still_sweep(self):
+        skipped, notes = hygiene.cross_root_overlaps(
+            [
+                ("/ops/a", {"builds": "/cache/shared/builds"}),
+                ("/ops/b", {"builds": "/cache/shared/builds"}),
+                ("/ops/c", {"builds": "/cache/c/builds"}),
+            ]
+        )
+        self.assertEqual(skipped, {"/ops/a", "/ops/b"})
+        self.assertNotIn("/ops/c", skipped)
 
 
 if __name__ == "__main__":

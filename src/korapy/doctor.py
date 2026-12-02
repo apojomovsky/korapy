@@ -30,12 +30,15 @@ from korapy import (
     admission,
     boarddoctor,
     deps,
+    disk,
+    diskcli,
     drivestate,
     freeze,
     heavy,
     hold,
     host_ledger,
     hub,
+    hygiene,
     lane,
     launch,
     merge,
@@ -300,6 +303,18 @@ class Env(NamedTuple):
     #: Seconds a held ticket may sit unchanged before the
     #: `held-tickets` row names it, resolved once by production.
     held_max_age_s: int = hold.DEFAULT_HOLD_MAX_AGE_S
+    #: Why the hygiene rules are unusable, or None. Set means the
+    #: report carries a failing `hygiene` row; None with `hygiene_uncovered`
+    #: None means no reading and no row.
+    hygiene_error: str | None = None
+    #: Per-ticket artifact paths under a base no rule covers, or None
+    #: for no reading. A list (possibly empty) means the report carries
+    #: the `hygiene` row: warn when non-empty, ok when empty.
+    hygiene_uncovered: Sequence[str] | None = None
+    #: Token-carrying paths under a ticket-keyed root that match no
+    #: rule's template (planning never makes them candidates), or None
+    #: for no reading. Named separately in the `hygiene` row detail.
+    hygiene_shadowed: Sequence[str] | None = None
 
 
 def _check_deps(results: Sequence[deps.Result], error: str | None = None) -> list[Check]:
@@ -892,6 +907,59 @@ def _check_disk(pressure: str | None) -> list[Check]:
             "warn",
             "disk pressure unknown: a filesystem could not be read",
             "check the state, cache and sessions dirs, then run `korapy doctor` again",
+        )
+    ]
+
+
+#: The detail suffix naming rule-root entries no template manages.
+_SHADOWED_SUFFIX = "entries under a rule root match no ticket template (never candidates)"
+
+
+def _shadowed_suffix(shadowed) -> str:
+    if not shadowed:
+        return ""
+    return f"; {_SHADOWED_SUFFIX}: {', '.join(shadowed)}"
+
+
+def check_hygiene(error, uncovered, shadowed=()) -> list[Check]:
+    """The hygiene row: fail on unusable rules, warn on uncovered artifacts.
+
+    `error` names rules that cannot run (bad shape): fail loudly,
+    never silently doing nothing. `uncovered`
+    lists per-ticket artifact paths under a base no rule covers: warn
+    naming them. `shadowed` lists token-carrying paths under a
+    ticket-keyed root that match no rule's template: named separately
+    in the detail, never as covered. `(None, None)` carries no reading
+    and no row.
+    """
+    if error is not None:
+        return [
+            Check(
+                "hygiene",
+                "fail",
+                f"hygiene rules are unusable: {error}",
+                "fix the [hygiene.*] tables in korapy.toml, then run `korapy doctor` again",
+            )
+        ]
+    if uncovered is None:
+        return []
+    if uncovered:
+        return [
+            Check(
+                "hygiene",
+                "warn",
+                f"per-ticket artifacts with no covering rule: {', '.join(uncovered)}"
+                f"{_shadowed_suffix(shadowed)}",
+                'declare a [hygiene.<name>] dir rule with selector "worktree" '
+                "in korapy.toml, then run `korapy doctor` again",
+            )
+        ]
+    return [
+        Check(
+            "hygiene",
+            "ok",
+            f"hygiene rules cover the per-ticket artifacts{_shadowed_suffix(shadowed or ())}",
+            "",
         )
     ]
 
@@ -1660,6 +1728,7 @@ def run_checks(env: Env, *, now: float | None = None) -> list[Check]:
         *_check_repos(env.repo_sites),
         *_check_merge_setup(env.merge_setup),
         *_check_disk(env.disk),
+        *check_hygiene(env.hygiene_error, env.hygiene_uncovered, env.hygiene_shadowed),
         *_check_lane(env),
         *_check_resources(env),
         *_check_hub_auth(env.hub_url, env.hub_auth),
@@ -2227,6 +2296,128 @@ def _read_pressure(reader) -> tuple[float | None, float | None]:
         ncpu = None
     reading = pressure.read(loadavg, meminfo, ncpu)
     return (reading.load_per_cpu, reading.mem_available_pct)
+
+
+def _token_hit(name, tokens):
+    """Whether `name` carries a worktree token on a non-alphanumeric boundary.
+
+    Substring matching alone fires on generic main-clone tokens (`main`
+    matches `domain`); the boundary keeps those quiet while ticket
+    tokens (`1102-slug` in `build-1102-slug`) still hit.
+    """
+    return any(
+        re.search(r"(?<![A-Za-z0-9])" + re.escape(token) + r"(?![A-Za-z0-9])", name)
+        for token in tokens
+    )
+
+
+def _uncovered_under(base, tokens, grounds, ticket_grounds, rules):
+    """`(uncovered, shadowed)` token-carrying paths at the top two levels.
+
+    Per-ticket artifacts nest one level down (`<base>/<project>/build-<ticket>`),
+    so both the top entries and their immediate children are checked; anything
+    deeper stays out (a full walk is too heavy for a health report). Symlinked
+    dirs are not descended. `uncovered` holds paths outside every declared
+    root that need a rule: entries with a ticket-template shape, or every
+    token-carrier when no ticket-keyed rule exists yet. `shadowed` holds
+    paths under a ticket-keyed root that match no rule's template: planning
+    drops those with a note, so they are reported separately instead of
+    reading as covered.
+    """
+    uncovered: list[str] = []
+    shadowed: list[str] = []
+
+    def consider(entry_name, full):
+        if not _token_hit(entry_name, tokens):
+            return
+        real = os.path.realpath(full)
+        if disk._inside(real, grounds):
+            if disk._inside(real, ticket_grounds) and not hygiene.matches_ticket_template(
+                rules, entry_name
+            ):
+                shadowed.append(full)
+            return
+        if ticket_grounds and not hygiene.matches_ticket_template(rules, entry_name):
+            return
+        uncovered.append(full)
+
+    try:
+        top = sorted(os.listdir(base))
+    except OSError:
+        return uncovered, shadowed
+    for entry_name in top:
+        full = os.path.join(base, entry_name)
+        consider(entry_name, full)
+        try:
+            if os.path.islink(full) or not os.path.isdir(full):
+                continue
+            children = sorted(os.listdir(full))
+        except OSError:
+            continue
+        for child in children:
+            consider(child, os.path.join(full, child))
+    return uncovered, shadowed
+
+
+def load_hygiene_view(settings_error, *, root=None, env=None, run=None):
+    """`(error, uncovered, shadowed)` for the hygiene row, `(None, None, None)` with no reading.
+
+    `error` names rules that cannot run (a bad rule): the row fails
+    loudly, never silently doing nothing. `uncovered` lists per-ticket artifact paths under the
+    cache or state base that no declared rule root covers: the row
+    warns naming them. `shadowed` lists token-carrying paths under a
+    ticket-keyed root that match no rule's template (planning drops
+    them with a note): the row names them separately instead of
+    reading them as covered. Anything unreadable on the way there
+    reads as no reading, never a failure here: the settings row
+    already covers broken ground. Only production calls this; tests
+    inject the triple into `Env` directly, or pass a temp root with
+    fakes.
+    """
+    if settings_error is not None:
+        return (None, None, None)
+    if root is None:
+        try:
+            root = settings.find_root(os.getcwd())
+        except (OSError, settings.SettingsError):
+            return (None, None, None)
+    if not root:
+        return (None, None, None)
+    try:
+        hrules = hygiene.rules(root)
+    except settings.SettingsError as err:
+        return (str(err), None, None)
+    try:
+        resolved = settings.load(root=root, env=env)
+        wt_setting = resolved["git.worktrees"]
+    except (settings.SettingsError, KeyError):
+        wt_setting = None
+    try:
+        hroots = hygiene.declared_roots(hrules, root=root, env=env, worktrees_setting=wt_setting)
+    except settings.SettingsError as err:
+        return (str(err), None, None)
+    listing = diskcli.ticket_worktrees(root, wt_setting, run=run)
+    if listing.failed:
+        # A listing that cannot prove which worktrees are gone proves
+        # nothing: no reading beats a half-blind warning.
+        return (None, None, None)
+    tokens = {hygiene.worktree_token(path) for path, _repo in listing.pairs}
+    tokens.update(hygiene.worktree_token(main) for main in listing.mains)
+    if not tokens:
+        return (None, [], [])
+    grounds = [os.path.realpath(value) for value in hroots.values()]
+    ticket_grounds = [
+        os.path.realpath(hroots[name])
+        for name, rule in hrules.items()
+        if rule.kind == "dir" and rule.selector == "worktree" and name in hroots
+    ]
+    uncovered: list[str] = []
+    shadowed: list[str] = []
+    for base in (paths.cache_dir(env), paths.state_dir(env)):
+        found, hid = _uncovered_under(base, tokens, grounds, ticket_grounds, hrules)
+        uncovered.extend(found)
+        shadowed.extend(hid)
+    return (None, sorted(set(uncovered)), sorted(set(shadowed)))
 
 
 def _load_heavy_lane():
@@ -3147,6 +3338,7 @@ def production_env() -> Env:
     hub_token = read_hub_token() if hub_url else None
     hub_auth = load_hub_auth(hub_url)
     hub_probe = load_hub_probe(hub_url, hub_token)
+    hygiene_error, hygiene_uncovered, hygiene_shadowed = load_hygiene_view(settings_error)
     profile_state = load_profile_state(resolved, settings_error)
     try:
         from korapy.github import transport as ghtransport
@@ -3203,6 +3395,9 @@ def production_env() -> Env:
         quota_view=load_quota_view(resolved),
         github_transport=github_transport,
         merge_setup=load_merge_setup(),
+        hygiene_error=hygiene_error,
+        hygiene_uncovered=hygiene_uncovered,
+        hygiene_shadowed=hygiene_shadowed,
     )
 
 
