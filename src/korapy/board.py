@@ -129,7 +129,9 @@ class Item:
     fetched_at: float = 0.0
     confidence: str = CONFIRMED
     external: bool = False
-    extra: dict = field(default_factory=dict)
+    # `None` reads as no board concepts (tested in `test_eligibility`):
+    # readers normalize it with an `isinstance` check, never a guess.
+    extra: dict | None = field(default_factory=dict)
     agent: str = ""
     status: str = ""
     from_fork: bool = False

@@ -183,7 +183,9 @@ def check_bind(bind: str, port: int, *, allow_remote: bool, has_token: bool) -> 
     A loopback bind needs no token file: every request must instead
     carry a loopback Host, or it answers 421 before routing or auth.
     """
-    if isinstance(port, bool) or not isinstance(port, int) or port < 0 or port > 65535:
+    # `port` is a validated `int` (argparse): only the bool case (a
+    # subclass) and the range need checks here.
+    if isinstance(port, bool) or port < 0 or port > 65535:
         return f"serve port {port!r} must be 0-65535"
     if not is_loopback(bind) and not allow_remote:
         return f"non-loopback bind {bind!r} needs --allow-remote and a token file"
@@ -747,7 +749,10 @@ class _State:
 
     def __init__(
         self,
-        build: Callable[[], dict],
+        # `object` on purpose: the handlers below answer 500 on a
+        # non-dict builder result instead of crashing (tested), so the
+        # `isinstance` guards stay live checks, not dead ones.
+        build: Callable[[], object],
         clock: Callable[[], float],
         quiet: bool,
         allowed_origins: tuple[str, ...] = (),
@@ -757,7 +762,7 @@ class _State:
         projects_fn: Callable[[], list] | None = None,
         tail_fn: Callable[[str, int, int], str] | None = None,
         tail_max: int = TAIL_MAX_DEFAULT,
-        peek_fn: Callable[[str, int, int, "str | None"], dict] | None = None,
+        peek_fn: Callable[[str, int, int, "str | None"], object] | None = None,
         events_fn: Callable[[str], list] | None = None,
         journal_fn: Callable[[str], list] | None = None,
         shipped_fn: Callable[[], list] | None = None,
@@ -1802,7 +1807,8 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 def make_server(
-    build: Callable[[], dict] | None = None,
+    # `object`: junk builders answer 500 (tested); see `_State`.
+    build: Callable[[], object] | None = None,
     port: int = 0,
     clock: Callable[[], float] | None = None,
     quiet: bool = False,
@@ -1814,7 +1820,7 @@ def make_server(
     projects_fn: Callable[[], list] | None = None,
     tail_fn: Callable[[str, int, int], str] | None = None,
     tail_max: int = TAIL_MAX_DEFAULT,
-    peek_fn: Callable[[str, int, int, "str | None"], dict] | None = None,
+    peek_fn: Callable[[str, int, int, "str | None"], object] | None = None,
     events_fn: Callable[[str], list] | None = None,
     journal_fn: Callable[[str], list] | None = None,
     shipped_fn: Callable[[], list] | None = None,

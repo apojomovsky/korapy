@@ -486,7 +486,7 @@ class FailClosed(unittest.TestCase):
     def test_selections_none_reads_as_empty(self):
         found, provenance = profiles.resolve(
             parsed("fast"),
-            None,  # ty: ignore[invalid-argument-type]
+            None,
             repo=REPO,
             role=ROLE,
             number=NUMBER,
