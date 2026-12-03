@@ -57,6 +57,8 @@ pub const MOVE_WORD: &str = "move";
 /// The hint-bar words for keys that work now (T5 adds the `:` line).
 /// Home quits on `q`, so the bar says quit, not back.
 pub const BACK_WORD: &str = "quit";
+/// The hint-bar word for opening the full-screen agent view.
+pub const OPEN_WORD: &str = "open";
 pub const PANES_WORD: &str = "panes";
 pub const JUMP_WORD: &str = "jump";
 pub const FOLD_WORD: &str = "fold";
@@ -244,6 +246,51 @@ pub fn peek_failed(label: Option<&str>, misdirected: bool) -> String {
 pub fn peek_unavailable(label: &str) -> String {
     format!("Peek: {label} (no session to peek)")
 }
+/// The model fallback when a row names none: the web's `modelName`
+/// fallback in `agent.js`, reused verbatim.
+pub const MODEL_NOT_RECORDED: &str = "not recorded";
+
+/// Capitalize one word: the web's `capFirst` in `agent.js`, used for
+/// the ticket stage. An empty word reads `unknown`, never an empty
+/// stage.
+pub fn cap_first(word: &str) -> String {
+    let mut chars = word.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+        None => "unknown".to_string(),
+    }
+}
+
+/// The stage text for an agent row: the ticket's stage
+/// capitalized, with the round while it counts (`stageText` in
+/// `agent.js`: `Working, round 1`). A missing ticket reads no stage
+/// at all, so the caller omits the facts row instead.
+pub fn stage_text(stage: &str, round: Option<i64>) -> String {
+    let base = cap_first(stage);
+    match round {
+        Some(n) if n >= 1 => format!("{base}, round {n}"),
+        _ => base,
+    }
+}
+
+/// The agent view title: `Agent repo-a#41 worker`, or the agent id
+/// when the row names no ticket (the web's pane heading in
+/// `agent.js`: `Agent ` plus the ref or the id, beside the role).
+pub fn agent_title(ref_or_id: &str, role: &str) -> String {
+    format!("Agent {ref_or_id} {role}")
+}
+
+/// The agent view facts: the server's status word, the model and the
+/// stage text, comma separated (`agent.js` shows Doing, Stage,
+/// Running for and Model; the TUI carries the words the review
+/// names: status, model, stage).
+pub fn agent_facts(status: &str, model: &str, stage: Option<&str>) -> String {
+    let mut facts = format!("{status}, model {model}");
+    if let Some(stage) = stage {
+        facts.push_str(&format!(", stage {stage}"));
+    }
+    facts
+}
 pub const TERMINAL_TOO_SMALL: &str = "terminal too small";
 
 /// Words that must never reach the screen: registry and board
@@ -345,6 +392,10 @@ mod tests {
             peek_failed(Some("repo-a#41 worker"), true),
             peek_failed(None, false),
             peek_unavailable("repo-a#41 worker"),
+            agent_title("repo-a#41", "worker"),
+            agent_facts("running", "model-x", Some("Working, round 1")),
+            agent_facts("running", MODEL_NOT_RECORDED, None),
+            stage_text("working", Some(1)),
         ];
         for line in lines {
             for banned in BANNED {
@@ -439,6 +490,21 @@ mod tests {
         assert_eq!(
             peek_unavailable("repo-a#41 worker"),
             "Peek: repo-a#41 worker (no session to peek)"
+        );
+        assert_eq!(cap_first("working"), "Working");
+        assert_eq!(cap_first(""), "unknown");
+        assert_eq!(stage_text("working", Some(1)), "Working, round 1");
+        assert_eq!(stage_text("merged", Some(2)), "Merged, round 2");
+        assert_eq!(stage_text("queued", Some(0)), "Queued");
+        assert_eq!(stage_text("queued", None), "Queued");
+        assert_eq!(agent_title("repo-a#41", "worker"), "Agent repo-a#41 worker");
+        assert_eq!(
+            agent_facts("running", "model-x", Some("Working, round 1")),
+            "running, model model-x, stage Working, round 1"
+        );
+        assert_eq!(
+            agent_facts("running", MODEL_NOT_RECORDED, None),
+            "running, model not recorded"
         );
     }
 }

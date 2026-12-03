@@ -432,21 +432,27 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
             vec![Effect::Quit(0)]
         }
         Some(Action::Close) => {
-            // Esc closes the help overlay first and never quits; with
-            // no overlay open it closes the agent view, like before.
+            // Esc closes the help overlay first and never quits;
+            // with no overlay open it closes the agent view, and on
+            // the peek pane it returns focus to the list (the spec:
+            // Esc back to the list). The pane stays open.
             if app.home.show_help {
                 app.home.show_help = false;
-            } else {
+            } else if app.screen == Screen::Agent {
                 app.screen = Screen::Home;
+            } else if app.home.focus == crate::layout::Pane::Peek {
+                app.home.focus = crate::layout::Pane::Agents;
             }
             Vec::new()
         }
         Some(Action::Open) => {
             // Enter on a needs-you item jumps to its agent row first
             // (doctor and limit items, which name no ticket, stay
-            // quiet until T4 draws Limits); Enter on an agent row
-            // stays quiet until T3 draws the agent view. T3 owns
-            // peek fetching, so a peek focus stays quiet here.
+            // quiet until T4 draws Limits); Enter on a Running now
+            // row opens the full-screen agent view for the selected
+            // agent (which opens the peek pane too, so the view is
+            // live). Enter stays quiet on the peek pane and on the
+            // agent view itself.
             if app.screen == Screen::Home && app.home.focus == crate::layout::Pane::NeedsYou {
                 match home::need_enter_target(
                     app.snapshot.as_ref(),
@@ -460,11 +466,18 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
                     // Doctor and limit items name no ticket and
                     // Limits draws no pane until T4: Enter stays
                     // quiet instead of focusing a pane the screen
-                    // never shows. Enter on Running now stays quiet
-                    // until T3 draws the agent view, so a following
-                    // `q` still quits instead of backing out.
+                    // never shows.
                     home::NeedTarget::Limits | home::NeedTarget::None => {}
                 }
+            } else if app.screen == Screen::Home
+                && app.home.focus == crate::layout::Pane::Agents
+                && app
+                    .selected
+                    .as_deref()
+                    .is_some_and(|id| peek::row_for_id(app.snapshot.as_ref(), id).is_some())
+            {
+                app.screen = Screen::Agent;
+                app.peek.open = true;
             }
             Vec::new()
         }
@@ -484,14 +497,37 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
             }
             effects
         }
-        Some(action @ (Action::PeekFollow | Action::JumpPeek)) => {
-            // The re-follow compares against the selection's target so
-            // an unchanged target keeps the reader's place.
-            let current = match (&app.snapshot, &app.selected) {
-                (Some(snapshot), Some(selected)) => peek::parse_selected(snapshot, selected),
-                _ => None,
-            };
-            peek::on_action(&mut app.peek, action, current.as_ref())
+        Some(Action::PeekFollow) => {
+            // `p` toggles the pane: opening moves focus to it and
+            // pins follow to the selection (an unchanged target
+            // keeps the reader's place); closing returns focus to
+            // Running now. On the agent view the pane is the view,
+            // so `p` stays quiet there.
+            if app.screen != Screen::Home {
+                return Vec::new();
+            }
+            if app.peek.open {
+                app.peek.open = false;
+                app.home.focus = crate::layout::Pane::Agents;
+                Vec::new()
+            } else {
+                app.peek.open = true;
+                app.home.focus = crate::layout::Pane::Peek;
+                let current = match (&app.snapshot, &app.selected) {
+                    (Some(snapshot), Some(selected)) => peek::parse_selected(snapshot, selected),
+                    _ => None,
+                };
+                peek::on_action(&mut app.peek, Action::PeekFollow, current.as_ref())
+            }
+        }
+        Some(Action::JumpPeek) => {
+            // `gp` sets focus to Peek while the pane is open and
+            // stays quiet otherwise, so focus never parks where no
+            // pane shows.
+            if app.peek.open && app.screen == Screen::Home {
+                app.home.focus = crate::layout::Pane::Peek;
+            }
+            Vec::new()
         }
         // T5 owns the `:` command line: it replaces that arm with
         // its dispatcher. Unmapped keys stay quiet.
@@ -511,6 +547,7 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
                 &mut app.selected,
                 app.snapshot.as_ref(),
                 home_action,
+                app.peek.open,
             )
         }
         Some(home_action) => home::on_action(
@@ -518,6 +555,7 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
             &mut app.selected,
             app.snapshot.as_ref(),
             home_action,
+            app.peek.open,
         ),
     }
 }
@@ -730,14 +768,18 @@ mod tests {
         assert_eq!(app.selected.as_deref(), Some("agent-a9"));
         assert_eq!(app.home.focus, Pane::Agents);
         assert_eq!(app.screen, Screen::Home, "the first Enter jumps, not opens");
-        // The second Enter stays quiet until T3 draws the agent
-        // view: no screen change, so a following `q` still quits.
+        // The second Enter opens the full-screen agent view for
+        // the jumped-to row (which opens the peek pane too).
         assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert_eq!(app.screen, Screen::Agent);
+        assert!(app.peek.open, "the agent view opens the pane with it");
+        // Esc closes the view back to Home; `q` there quits.
+        assert_eq!(press(&mut app, "Esc"), Vec::new());
         assert_eq!(app.screen, Screen::Home);
         assert_eq!(
             press(&mut app, "q"),
             vec![Effect::Quit(0)],
-            "Enter then q quits"
+            "back on Home, q quits"
         );
         assert!(app.quit);
     }
@@ -767,9 +809,10 @@ mod tests {
     }
 
     #[test]
-    fn enter_stays_quiet_on_running_now_and_a_miss_keeps_the_screen() {
+    fn enter_opens_the_agent_view_and_a_miss_keeps_the_screen() {
         use crate::layout::Pane;
         let mut app = app_with_snapshot();
+        app.snapshot = Some(snapshot_with_agent("agent-a9", "repo-a", 41, "worker"));
         // Enter on the Needs-you pane jumps first: with no items it
         // stays Home instead of opening the agent view.
         update(
@@ -788,9 +831,10 @@ mod tests {
         );
         assert_eq!(
             app.screen,
-            Screen::Home,
-            "Enter on Running now stays quiet until T3"
+            Screen::Agent,
+            "Enter on Running now opens the agent view"
         );
+        assert!(app.peek.open, "the agent view opens the pane with it");
         update(
             &mut app,
             Event::Fetched(Err(crate::client::ClientError::Down("refused".to_string()))),
@@ -1171,10 +1215,12 @@ mod tests {
 
     #[test]
     fn r_refetches_the_peek_pane_while_it_has_a_target() {
-        // The pane is on screen (peek focus): the explicit refresh
-        // parks a peek fetch beside the snapshot poll.
+        // The pane is on screen (`p` opened it, peek focus): the
+        // explicit refresh parks a peek fetch beside the snapshot
+        // poll.
         let mut app = app_with_snapshot();
         app.snapshot = Some(snapshot_with_agent("agent-a9", "repo-a", 41, "worker"));
+        app.peek.open = true;
         app.home.focus = Pane::Peek;
         let effects = press(&mut app, "r");
         assert_eq!(effects.len(), 2);
@@ -1206,11 +1252,14 @@ mod tests {
 
     #[test]
     fn r_refetches_peek_on_the_agent_screen() {
-        // The full-screen agent view always shows the pane, so `r`
+        // Opening the agent view opens the pane too, so `r`
         // refetches peek there whatever holds Home's focus.
         let mut app = app_with_snapshot();
         app.snapshot = Some(snapshot_with_agent("agent-a9", "repo-a", 41, "worker"));
-        app.screen = Screen::Agent;
+        app.home.focus = Pane::Agents;
+        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert_eq!(app.screen, Screen::Agent);
+        assert!(app.peek.open, "Enter opens the pane with the view");
         assert_eq!(press(&mut app, "r").len(), 2);
     }
 
@@ -1322,6 +1371,46 @@ mod tests {
     }
 
     #[test]
+    fn every_tab_p_gp_and_esc_leaves_exactly_one_focus_rule() {
+        // The N1 rule at the App level: after every Tab, Shift-Tab,
+        // `p`, `gp` and Esc exactly one pane carries the heavy rule,
+        // so focus is never lost and never parks on a hidden peek.
+        // The frame mirrors the draw path (peek lines ride along
+        // while open, the lists alone while closed).
+        let mut app = app_with_snapshot();
+        app.snapshot = Some(snapshot_with_agent("agent-a9", "repo-a", 41, "worker"));
+        app.selected = Some("agent-a9".to_string());
+        for key in ["p", "Tab", "Tab", "Tab", "g", "p", "Esc", "p", "Shift-Tab"] {
+            press(&mut app, key);
+            let peek = if app.peek.open {
+                peek::render(&app.peek, app.snapshot.as_ref(), 80, false)
+            } else {
+                Vec::new()
+            };
+            let frame = home::home_frame(
+                &app.home,
+                app.snapshot.as_ref(),
+                app.selected.as_deref(),
+                0,
+                80,
+                24,
+                false,
+                &peek,
+            );
+            let rules = usize::from(frame.needs_rule.is_some())
+                + usize::from(frame.agents_rule.is_some())
+                + usize::from(frame.peek_rule.is_some());
+            assert_eq!(
+                rules, 1,
+                "after {key:?}: one rule, focus {:?} open {}, got {frame:?}",
+                app.home.focus, app.peek.open,
+            );
+        }
+        assert!(!app.peek.open, "the walk ends with the pane closed");
+        assert_eq!(app.home.focus, crate::layout::Pane::NeedsYou);
+    }
+
+    #[test]
     fn a_stale_peek_answer_is_dropped() {
         use crate::model::{PeekDoc, PeekLine};
         let mut app = app_with_snapshot();
@@ -1398,11 +1487,12 @@ mod tests {
     }
 
     #[test]
-    fn za_folds_through_the_home_slot_and_p_pins_peek() {
+    fn za_folds_through_the_home_slot_and_p_toggles_peek() {
         // Ended rows fold by default; `za` unfolds them, `za` again
         // folds them back.
         let mut app = app_with_snapshot();
         assert!(app.peek.following, "peek follows the selection by default");
+        assert!(!app.peek.open, "the pane opens on `p`, not by default");
         assert!(app.home.fold_ended, "ended rows fold by default");
         assert_eq!(press(&mut app, "z"), Vec::new());
         assert_eq!(app.keys.prefix, Some('z'));
@@ -1412,16 +1502,23 @@ mod tests {
         assert_eq!(press(&mut app, "a"), Vec::new());
         assert!(app.home.fold_ended, "`za` folds them again");
         assert_eq!(press(&mut app, "p"), Vec::new());
-        assert!(!app.peek.following, "`p` pauses the follow");
+        assert!(app.peek.open, "`p` opens the pane");
+        assert!(app.peek.following, "`p` pins follow to the selection");
+        assert_eq!(app.home.focus, Pane::Peek, "`p` moves focus to the pane");
         assert_eq!(press(&mut app, "p"), Vec::new());
-        assert!(app.peek.following, "`p` pins peek to the selection again");
+        assert!(!app.peek.open, "a second `p` closes the pane");
+        assert_eq!(
+            app.home.focus,
+            Pane::Agents,
+            "closing returns focus to Running now"
+        );
     }
 
     #[test]
-    fn gp_stays_quiet_away_from_peek() {
-        // `g` then `p` resolves through the key table but moves no
-        // focus (peek focus arrives through `Tab`): bare `p` still
-        // reaches the follow toggle instead of moving focus.
+    fn gp_sets_peek_focus_while_open_and_stays_quiet_otherwise() {
+        // `gp` moves focus to the pane while it is open (through
+        // `Tab` or `p`); with the pane closed it stays quiet so
+        // focus never parks where no pane shows.
         use crate::layout::Pane;
         let mut app = app_with_snapshot();
         assert_eq!(app.home.focus, Pane::NeedsYou);
@@ -1430,10 +1527,40 @@ mod tests {
         assert_eq!(press(&mut app, "p"), Vec::new());
         assert_eq!(app.keys.prefix, None, "the prefix clears once used");
         assert_eq!(app.home.focus, Pane::NeedsYou, "`gp` moves no focus");
+        assert!(!app.peek.open, "the quiet jump never opens the pane");
         assert!(app.peek.following, "the quiet jump never touches follow");
+        // Open the pane, leave it, jump back with `gp`.
         assert_eq!(press(&mut app, "p"), Vec::new());
-        assert!(!app.peek.following, "bare `p` still reaches follow");
-        assert_eq!(app.home.focus, Pane::NeedsYou, "`p` moves no focus");
+        assert_eq!(app.home.focus, Pane::Peek);
+        assert_eq!(press(&mut app, "Tab"), Vec::new());
+        assert_eq!(app.home.focus, Pane::NeedsYou);
+        assert_eq!(press(&mut app, "g"), Vec::new());
+        assert_eq!(press(&mut app, "p"), Vec::new());
+        assert_eq!(app.home.focus, Pane::Peek, "`gp` jumps to the open pane");
+    }
+
+    #[test]
+    fn esc_on_peek_returns_focus_to_the_list_and_p_stays_quiet_on_agent() {
+        // Esc on Peek returns focus to Running now (the pane stays
+        // open); on the agent view `p` stays quiet because the pane
+        // is the view.
+        use crate::layout::Pane;
+        let mut app = app_with_snapshot();
+        assert_eq!(press(&mut app, "p"), Vec::new());
+        assert_eq!(app.home.focus, Pane::Peek);
+        assert_eq!(press(&mut app, "Esc"), Vec::new());
+        assert_eq!(app.home.focus, Pane::Agents, "Esc backs out to the list");
+        assert!(app.peek.open, "Esc moves focus, never closes");
+        assert!(!app.quit, "Esc never quits");
+        app.snapshot = Some(snapshot_with_agent("agent-a9", "repo-a", 41, "worker"));
+        app.selected = Some("agent-a9".to_string());
+        app.home.focus = Pane::Agents;
+        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert_eq!(app.screen, Screen::Agent);
+        assert_eq!(press(&mut app, "p"), Vec::new());
+        assert!(app.peek.open, "`p` stays quiet on the agent view");
+        assert_eq!(press(&mut app, "Esc"), Vec::new());
+        assert_eq!(app.screen, Screen::Home, "Esc closes the agent view");
     }
 
     #[test]

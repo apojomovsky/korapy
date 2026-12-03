@@ -10,7 +10,7 @@
 
 use crate::app::Effect;
 use crate::keys::{help_text, hint_text, Action};
-use crate::layout::{breakpoint, Breakpoint, Pane};
+use crate::layout::{breakpoint, Areas, Breakpoint, Pane};
 use crate::model::{AgentRow, NeedsYouItem, Section, Snapshot};
 use crate::words;
 
@@ -477,22 +477,30 @@ pub fn need_enter_target(
     NeedTarget::None
 }
 
-fn focus_next(pane: Pane) -> Pane {
-    // Only Needs you and Running now draw panes until T3 and T4
-    // draw Peek and Limits: Tab toggles between the two drawn
-    // panes, so focus always lands on a visible rule and cursor.
-    match pane {
-        Pane::NeedsYou => Pane::Agents,
-        _ => Pane::NeedsYou,
+fn focus_next(pane: Pane, peek_open: bool) -> Pane {
+    // Tab walks the drawn panes only: with the peek pane open it
+    // cycles Needs you, Running now, Peek; closed, it toggles
+    // between the two list panes, so focus always lands on a
+    // visible rule and cursor.
+    match (pane, peek_open) {
+        (Pane::NeedsYou, _) => Pane::Agents,
+        (Pane::Agents, true) => Pane::Peek,
+        (Pane::Agents, false) => Pane::NeedsYou,
+        (Pane::Peek, _) => Pane::NeedsYou,
+        (Pane::Limits, true) => Pane::NeedsYou,
+        (Pane::Limits, false) => Pane::Agents,
     }
 }
 
-fn focus_prev(pane: Pane) -> Pane {
-    // Mirrors `focus_next`: the drawn panes only, until T3 and T4
-    // draw theirs.
-    match pane {
-        Pane::Agents => Pane::NeedsYou,
-        _ => Pane::Agents,
+fn focus_prev(pane: Pane, peek_open: bool) -> Pane {
+    // Mirrors `focus_next`: the drawn panes only, the peek pane
+    // while it is open.
+    match (pane, peek_open) {
+        (Pane::Agents, _) => Pane::NeedsYou,
+        (Pane::NeedsYou, true) => Pane::Peek,
+        (Pane::NeedsYou, false) => Pane::Agents,
+        (Pane::Peek, _) => Pane::Agents,
+        (Pane::Limits, _) => Pane::Agents,
     }
 }
 
@@ -569,12 +577,15 @@ fn edge(
 
 /// Handle one Home-group action. Counts arrive as signed steps from
 /// the app layer (`5j` is down five, `5k` up five); every other
-/// action spends the pending count by resolving alone.
+/// action spends the pending count by resolving alone. The focus
+/// order depends on `peek_open`: Tab walks the peek pane only while
+/// it is drawn.
 pub fn on_action(
     state: &mut HomeState,
     selected: &mut Option<String>,
     snapshot: Option<&Snapshot>,
     action: Action,
+    peek_open: bool,
 ) -> Vec<Effect> {
     match action {
         Action::MoveUp => step(state, selected, snapshot, -1),
@@ -594,16 +605,17 @@ pub fn on_action(
             state.fold_ended = !state.fold_ended;
             ensure_selection(state, selected, snapshot);
         }
-        Action::FocusNext => state.focus = focus_next(state.focus),
-        Action::FocusPrev => state.focus = focus_prev(state.focus),
+        Action::FocusNext => state.focus = focus_next(state.focus, peek_open),
+        Action::FocusPrev => state.focus = focus_prev(state.focus, peek_open),
         Action::JumpNeeds => state.focus = Pane::NeedsYou,
         Action::JumpAgents => state.focus = Pane::Agents,
-        // The `gp` jump stays quiet so focus never jumps where
-        // the peek pane is hidden.
+        // The `gp` jump moves focus to the peek pane while it is
+        // open and stays quiet otherwise, so focus never parks
+        // where no pane shows.
         Action::JumpPeek => {
-            // `gp` never reaches this arm: `dispatch` routes the peek
-            // group through `peek::on_action`, which stays quiet, so
-            // focus arrives through `Tab` instead.
+            if peek_open {
+                state.focus = Pane::Peek;
+            }
         }
         Action::Help => state.show_help = !state.show_help,
         _ => {}
@@ -613,8 +625,8 @@ pub fn on_action(
 
 /// The heavy rule marking the focused pane's title: a full-width
 /// run under the title, never colour alone. ASCII mirrors it with
-/// `=`.
-fn focus_rule(width: usize, ascii: bool) -> String {
+/// `=`. Shared with the peek block the draw path lays out.
+pub(crate) fn focus_rule(width: usize, ascii: bool) -> String {
     let mark = if ascii { '=' } else { '\u{2501}' };
     std::iter::repeat_n(mark, width).collect()
 }
@@ -650,6 +662,12 @@ pub struct HomeFrame {
     pub side_by_side: bool,
     /// The left column width in side-by-side mode.
     pub left_width: usize,
+    /// The peek pane title (empty while the pane is hidden).
+    pub peek_title: String,
+    /// The heavy rule under the peek title, when the pane holds focus.
+    pub peek_rule: Option<String>,
+    /// The visible peek rows under the title.
+    pub peek_rows: Vec<String>,
 }
 
 impl HomeFrame {
@@ -673,10 +691,25 @@ impl HomeFrame {
         block
     }
 
+    /// The peek block: title, rule and rows. Empty while the pane is
+    /// hidden, so a closed pane costs no rows.
+    pub fn peek_block(&self) -> Vec<String> {
+        if self.peek_title.is_empty() {
+            return Vec::new();
+        }
+        let mut block = vec![self.peek_title.clone()];
+        if let Some(rule) = &self.peek_rule {
+            block.push(rule.clone());
+        }
+        block.extend(self.peek_rows.iter().cloned());
+        block
+    }
+
     /// Flatten the frame to full-width screen lines: the header, the
     /// panes (zipped side by side, or stacked with minimum heights),
-    /// and the fixed bottom hint row. Empty blocks stay out, so the
-    /// help overlay is the help text plus the hint bar only.
+    /// the peek block under the lists, and the fixed bottom hint row.
+    /// Empty blocks stay out, so the help overlay is the help text
+    /// plus the hint bar only.
     pub fn flatten(&self) -> Vec<String> {
         let mut lines = self.header.clone();
         if self.side_by_side {
@@ -691,6 +724,7 @@ impl HomeFrame {
                 line.push_str(r);
                 lines.push(line);
             }
+            lines.extend(self.peek_block());
         } else {
             if !self.needs_title.is_empty() {
                 lines.extend(self.needs_block());
@@ -698,6 +732,7 @@ impl HomeFrame {
             if !self.agents_title.is_empty() {
                 lines.extend(self.agents_block());
             }
+            lines.extend(self.peek_block());
         }
         lines.push(self.hint.clone());
         lines
@@ -757,9 +792,13 @@ fn cursor_line(rows: &[String]) -> Option<usize> {
 /// the fixed header and the fixed hint bar: side by side from 100
 /// columns up (each column gets the full body height), stacked below
 /// that with a four-row minimum for Needs you and a three-row
-/// minimum for Running now. Detail that would overflow compacts
-/// first (only the cursor item keeps its why/do lines) and scrolls
-/// after that.
+/// minimum for Running now. The open peek pane takes what is left
+/// under the lists (the whole body on narrow terminals while
+/// focused), so the lists keep their rows and scroll under the
+/// cursor. Detail that would overflow compacts first (only the
+/// cursor item keeps its why/do lines) and scrolls after that. The
+/// `peek` lines arrive already width-cut (empty while the pane is
+/// hidden); the frame only windows them to the rows left.
 #[allow(clippy::too_many_arguments)]
 pub fn home_frame(
     state: &HomeState,
@@ -769,6 +808,7 @@ pub fn home_frame(
     width: u16,
     height: u16,
     ascii: bool,
+    peek: &[String],
 ) -> HomeFrame {
     let wide = breakpoint(width, height) == Breakpoint::Wide;
     // Side by side splits 60/40 for Needs you: its why lines stop
@@ -776,7 +816,9 @@ pub fn home_frame(
     let left_width = (width as usize) * 3 / 5;
     let hint = hint_text(state.focus, width);
     let mut header = vec![title_line(snapshot, age_s)];
+    let empty_peek = || (String::new(), None, Vec::new());
     let Some(doc) = snapshot else {
+        let (peek_title, peek_rule, peek_rows) = empty_peek();
         return HomeFrame {
             header: {
                 header.push(words::VERDICT_UNAVAILABLE.to_string());
@@ -792,9 +834,13 @@ pub fn home_frame(
             focus: state.focus,
             side_by_side: wide,
             left_width,
+            peek_title,
+            peek_rule,
+            peek_rows,
         };
     };
     if state.show_help {
+        let (peek_title, peek_rule, peek_rows) = empty_peek();
         header.extend(help_text().lines().map(str::to_string));
         return HomeFrame {
             header,
@@ -808,6 +854,9 @@ pub fn home_frame(
             focus: state.focus,
             side_by_side: false,
             left_width,
+            peek_title,
+            peek_rule,
+            peek_rows,
         };
     }
     let now = doc.fleet_header.as_ref().and_then(|h| h.now);
@@ -818,6 +867,45 @@ pub fn home_frame(
     header.extend(data_problems(doc));
     let narrow = breakpoint(width, height) == Breakpoint::Narrow;
     let body = (height as usize).saturating_sub(header.len() + 1);
+    // The open peek pane takes what is left after the lists keep
+    // their minimum rows; on narrow terminals it takes the whole
+    // body while focused (the one `Areas` fullscreen rule). The
+    // focused rule rides inside the peek share, so the marker and
+    // body lines never lose their last row to it. A focused peek is
+    // always drawn, so focus never parks on an invisible rule.
+    let fullscreen = Areas::layout(width, height, state.focus).peek_fullscreen && !peek.is_empty();
+    let peek_rule_h = usize::from(state.focus == Pane::Peek && !peek.is_empty());
+    let peek_h = if peek.is_empty() {
+        0
+    } else if fullscreen {
+        (peek.len() + peek_rule_h).min(body)
+    } else {
+        const LISTS_MIN: usize = NEEDS_MIN + AGENTS_MIN;
+        let mut take = (peek.len() + peek_rule_h).min(body.saturating_sub(LISTS_MIN));
+        if take == 0 && state.focus == Pane::Peek && body > 0 {
+            take = (peek.len() + peek_rule_h).min(body);
+        }
+        take
+    };
+    // The lists hide entirely when nothing is left (the focused
+    // peek owns the body) instead of crowding one row in.
+    let lists_body = body.saturating_sub(peek_h);
+    let (peek_title, peek_rule, peek_rows) = if peek_h == 0 {
+        (String::new(), None, Vec::new())
+    } else {
+        let rule_h = usize::from(state.focus == Pane::Peek);
+        let rows = peek
+            .iter()
+            .skip(1)
+            .take(peek_h.saturating_sub(1 + rule_h))
+            .cloned()
+            .collect();
+        (
+            peek[0].clone(),
+            (state.focus == Pane::Peek).then(|| focus_rule(width as usize, ascii)),
+            rows,
+        )
+    };
     let full_needs: Vec<String> = {
         let block = home_needs_block(state, doc, now, ascii, false);
         block.into_iter().skip(1).collect()
@@ -854,8 +942,14 @@ pub fn home_frame(
     let needs_rule_h = usize::from(state.focus == Pane::NeedsYou);
     let agents_rule_h = usize::from(state.focus == Pane::Agents);
     let block_h = |rows: &[String], rule_h: usize| rows.len() + 1 + rule_h;
-    if wide {
-        let col = body;
+    // The lists lay out in the rows the peek pane leaves: the pane
+    // takes what is left, never the other way round. Nothing left
+    // hides the lists entirely (the focused peek owns the body).
+    let hide_lists = lists_body == 0;
+    let (needs_title, needs_rows, agents_title, agents_rows) = if hide_lists {
+        (String::new(), Vec::new(), String::new(), Vec::new())
+    } else if wide {
+        let col = lists_body;
         let mut needs_rows = full_needs;
         if block_h(&needs_rows, needs_rule_h) > col {
             needs_rows = compact_needs;
@@ -864,60 +958,75 @@ pub fn home_frame(
         let needs_rows = fit(&needs_rows, cap, 1);
         let cap = col.saturating_sub(1 + agents_rule_h);
         let agents_rows = fit(&agents_rows, cap, row_lines);
-        let right_width = (width as usize).saturating_sub(left_width + 1);
-        return HomeFrame {
-            header,
-            needs_title,
-            needs_rule: (state.focus == Pane::NeedsYou).then(|| focus_rule(left_width, ascii)),
-            needs_rows,
-            agents_title,
-            agents_rule: (state.focus == Pane::Agents).then(|| focus_rule(right_width, ascii)),
-            agents_rows,
-            hint,
-            focus: state.focus,
-            side_by_side: true,
-            left_width,
+        (needs_title, needs_rows, agents_title, agents_rows)
+    } else {
+        let full_h = block_h(&full_needs, needs_rule_h) + block_h(&agents_rows, agents_rule_h);
+        let compact_h =
+            block_h(&compact_needs, needs_rule_h) + block_h(&agents_rows, agents_rule_h);
+        // The Needs-you cap in stacked mode: everything when it
+        // fits, the compact detail when that fits, else the minimum
+        // share.
+        let needs_cap = if full_h <= lists_body {
+            block_h(&full_needs, needs_rule_h)
+        } else if compact_h <= lists_body {
+            block_h(&compact_needs, needs_rule_h)
+        } else {
+            NEEDS_MIN.max(lists_body.saturating_sub(AGENTS_MIN))
         };
-    }
-    let full_h = block_h(&full_needs, needs_rule_h) + block_h(&agents_rows, agents_rule_h);
-    let compact_h = block_h(&compact_needs, needs_rule_h) + block_h(&agents_rows, agents_rule_h);
-    // The Needs-you cap in stacked mode: everything when it fits,
-    // the compact detail when that fits, else the minimum share.
-    let needs_cap = if full_h <= body {
-        block_h(&full_needs, needs_rule_h)
-    } else if compact_h <= body {
-        block_h(&compact_needs, needs_rule_h)
-    } else {
-        NEEDS_MIN.max(body.saturating_sub(AGENTS_MIN))
+        let chosen = if full_h <= lists_body {
+            &full_needs
+        } else {
+            &compact_needs
+        };
+        let needs_rows = fit(chosen, needs_cap.saturating_sub(1 + needs_rule_h), 1);
+        // Running now takes the rows minus what Needs you actually
+        // fills after windowing, so unused needs rows hand down to
+        // the agents instead of blanking above the hint bar.
+        let needs_actual = 1 + needs_rule_h + needs_rows.len();
+        let agents_cap = lists_body.saturating_sub(needs_actual);
+        let agents_rows = fit(
+            &agents_rows,
+            agents_cap.saturating_sub(1 + agents_rule_h),
+            row_lines,
+        );
+        (needs_title, needs_rows, agents_title, agents_rows)
     };
-    let chosen = if full_h <= body {
-        &full_needs
-    } else {
-        &compact_needs
-    };
-    let needs_rows = fit(chosen, needs_cap.saturating_sub(1 + needs_rule_h), 1);
-    // Running now takes the body minus what Needs you actually
-    // fills after windowing, so unused needs rows hand down to the
-    // agents instead of blanking above the hint bar.
-    let needs_actual = 1 + needs_rule_h + needs_rows.len();
-    let agents_cap = body.saturating_sub(needs_actual);
-    let agents_rows = fit(
-        &agents_rows,
-        agents_cap.saturating_sub(1 + agents_rule_h),
-        row_lines,
-    );
+    let right_width = (width as usize).saturating_sub(left_width + 1);
     HomeFrame {
         header,
         needs_title,
-        needs_rule: (state.focus == Pane::NeedsYou).then(|| focus_rule(width as usize, ascii)),
+        needs_rule: if hide_lists {
+            None
+        } else if state.focus == Pane::NeedsYou {
+            Some(if wide {
+                focus_rule(left_width, ascii)
+            } else {
+                focus_rule(width as usize, ascii)
+            })
+        } else {
+            None
+        },
         needs_rows,
         agents_title,
-        agents_rule: (state.focus == Pane::Agents).then(|| focus_rule(width as usize, ascii)),
+        agents_rule: if hide_lists {
+            None
+        } else if state.focus == Pane::Agents {
+            Some(if wide {
+                focus_rule(right_width, ascii)
+            } else {
+                focus_rule(width as usize, ascii)
+            })
+        } else {
+            None
+        },
         agents_rows,
         hint,
         focus: state.focus,
-        side_by_side: false,
+        side_by_side: wide && !hide_lists,
         left_width,
+        peek_title,
+        peek_rule,
+        peek_rows,
     }
 }
 
@@ -937,11 +1046,12 @@ pub fn home_lines(
     width: u16,
     height: u16,
     ascii: bool,
+    peek: &[String],
 ) -> Vec<String> {
     if breakpoint(width, height) == Breakpoint::TooSmall {
         return vec![words::too_small_line(width, height)];
     }
-    home_frame(state, snapshot, selected, age_s, width, height, ascii).flatten()
+    home_frame(state, snapshot, selected, age_s, width, height, ascii, peek).flatten()
 }
 
 #[cfg(test)]
@@ -1129,23 +1239,41 @@ mod tests {
         let doc = fixture_doc();
         let mut state = state_on_agents();
         let mut selected = Some("agent-a9".to_string());
-        on_action(&mut state, &mut selected, Some(&doc), Action::MoveDown);
+        on_action(
+            &mut state,
+            &mut selected,
+            Some(&doc),
+            Action::MoveDown,
+            false,
+        );
         assert_eq!(selected.as_deref(), Some("agent-b2"));
-        on_action(&mut state, &mut selected, Some(&doc), Action::MoveUp);
+        on_action(&mut state, &mut selected, Some(&doc), Action::MoveUp, false);
         assert_eq!(selected.as_deref(), Some("agent-a9"));
-        on_action(&mut state, &mut selected, Some(&doc), Action::MoveUp);
+        on_action(&mut state, &mut selected, Some(&doc), Action::MoveUp, false);
         assert_eq!(
             selected.as_deref(),
             Some("agent-a9"),
             "motions clamp at the first row"
         );
-        on_action(&mut state, &mut selected, Some(&doc), Action::LastRow);
+        on_action(
+            &mut state,
+            &mut selected,
+            Some(&doc),
+            Action::LastRow,
+            false,
+        );
         assert_eq!(
             selected.as_deref(),
             Some("agent-a8"),
             "ended rows stay folded"
         );
-        on_action(&mut state, &mut selected, Some(&doc), Action::FirstRow);
+        on_action(
+            &mut state,
+            &mut selected,
+            Some(&doc),
+            Action::FirstRow,
+            false,
+        );
         assert_eq!(selected.as_deref(), Some("agent-a9"));
     }
 
@@ -1154,18 +1282,36 @@ mod tests {
         let doc = fixture_doc();
         let mut state = state_on_agents();
         let mut selected = Some("agent-a9".to_string());
-        on_action(&mut state, &mut selected, Some(&doc), Action::MoveCount(2));
+        on_action(
+            &mut state,
+            &mut selected,
+            Some(&doc),
+            Action::MoveCount(2),
+            false,
+        );
         assert_eq!(selected.as_deref(), Some("agent-a1"));
-        on_action(&mut state, &mut selected, Some(&doc), Action::MoveCount(-2));
+        on_action(
+            &mut state,
+            &mut selected,
+            Some(&doc),
+            Action::MoveCount(-2),
+            false,
+        );
         assert_eq!(selected.as_deref(), Some("agent-a9"));
         state.view_height = 4;
-        on_action(&mut state, &mut selected, Some(&doc), Action::HalfDown);
+        on_action(
+            &mut state,
+            &mut selected,
+            Some(&doc),
+            Action::HalfDown,
+            false,
+        );
         assert_eq!(
             selected.as_deref(),
             Some("agent-a1"),
             "half of 4 rows is two"
         );
-        on_action(&mut state, &mut selected, Some(&doc), Action::HalfUp);
+        on_action(&mut state, &mut selected, Some(&doc), Action::HalfUp, false);
         assert_eq!(selected.as_deref(), Some("agent-a9"));
     }
 
@@ -1175,76 +1321,195 @@ mod tests {
         let mut state = HomeState::default();
         assert_eq!(state.focus, Pane::NeedsYou);
         let mut selected = Some("agent-a9".to_string());
-        on_action(&mut state, &mut selected, Some(&doc), Action::MoveDown);
+        on_action(
+            &mut state,
+            &mut selected,
+            Some(&doc),
+            Action::MoveDown,
+            false,
+        );
         assert_eq!(state.need_cursor, 1, "needs-you moves on its pane");
         assert_eq!(selected.as_deref(), Some("agent-a9"), "agents stay put");
         state.focus = Pane::Peek;
-        on_action(&mut state, &mut selected, Some(&doc), Action::MoveDown);
+        on_action(
+            &mut state,
+            &mut selected,
+            Some(&doc),
+            Action::MoveDown,
+            false,
+        );
         assert_eq!(state.need_cursor, 1, "peek scrolling belongs to T3");
     }
 
     #[test]
     fn tab_cycles_focus_and_jumps_land() {
-        // Tab toggles between the two drawn panes only: Peek and
-        // Limits draw no pane until T3 and T4, so Tab never parks
+        // Tab walks the drawn panes only: with the peek pane closed
+        // it toggles between the two list panes, so Tab never parks
         // focus where no rule or cursor can show.
         let doc = fixture_doc();
         let mut state = HomeState::default();
         let mut selected = None;
         assert_eq!(state.focus, Pane::NeedsYou);
-        on_action(&mut state, &mut selected, Some(&doc), Action::FocusNext);
+        on_action(
+            &mut state,
+            &mut selected,
+            Some(&doc),
+            Action::FocusNext,
+            false,
+        );
         assert_eq!(state.focus, Pane::Agents);
-        on_action(&mut state, &mut selected, Some(&doc), Action::FocusNext);
+        on_action(
+            &mut state,
+            &mut selected,
+            Some(&doc),
+            Action::FocusNext,
+            false,
+        );
         assert_eq!(state.focus, Pane::NeedsYou);
-        on_action(&mut state, &mut selected, Some(&doc), Action::FocusPrev);
+        on_action(
+            &mut state,
+            &mut selected,
+            Some(&doc),
+            Action::FocusPrev,
+            false,
+        );
         assert_eq!(state.focus, Pane::Agents);
-        on_action(&mut state, &mut selected, Some(&doc), Action::FocusPrev);
+        on_action(
+            &mut state,
+            &mut selected,
+            Some(&doc),
+            Action::FocusPrev,
+            false,
+        );
         assert_eq!(state.focus, Pane::NeedsYou, "`h` steps focus back");
-        on_action(&mut state, &mut selected, Some(&doc), Action::JumpNeeds);
+        on_action(
+            &mut state,
+            &mut selected,
+            Some(&doc),
+            Action::JumpNeeds,
+            false,
+        );
         assert_eq!(state.focus, Pane::NeedsYou);
-        on_action(&mut state, &mut selected, Some(&doc), Action::JumpAgents);
+        on_action(
+            &mut state,
+            &mut selected,
+            Some(&doc),
+            Action::JumpAgents,
+            false,
+        );
         assert_eq!(state.focus, Pane::Agents);
-        // Peek draws no pane until T3: `gp` stays quiet.
-        on_action(&mut state, &mut selected, Some(&doc), Action::JumpPeek);
-        assert_eq!(state.focus, Pane::Agents, "`gp` moves no focus until T3");
+        // A closed pane hides from the focus order: `gp` stays
+        // quiet and Tab skips it.
+        on_action(
+            &mut state,
+            &mut selected,
+            Some(&doc),
+            Action::JumpPeek,
+            false,
+        );
+        assert_eq!(
+            state.focus,
+            Pane::Agents,
+            "`gp` moves no focus while closed"
+        );
+        on_action(
+            &mut state,
+            &mut selected,
+            Some(&doc),
+            Action::FocusNext,
+            false,
+        );
+        assert_eq!(state.focus, Pane::NeedsYou);
+        // Open, Tab cycles through the peek pane and `gp` lands it.
+        on_action(
+            &mut state,
+            &mut selected,
+            Some(&doc),
+            Action::JumpPeek,
+            true,
+        );
+        assert_eq!(state.focus, Pane::Peek, "`gp` jumps to the open pane");
+        on_action(
+            &mut state,
+            &mut selected,
+            Some(&doc),
+            Action::FocusNext,
+            true,
+        );
+        assert_eq!(state.focus, Pane::NeedsYou);
+        on_action(
+            &mut state,
+            &mut selected,
+            Some(&doc),
+            Action::FocusPrev,
+            true,
+        );
+        assert_eq!(state.focus, Pane::Peek);
+        on_action(
+            &mut state,
+            &mut selected,
+            Some(&doc),
+            Action::FocusPrev,
+            true,
+        );
+        assert_eq!(state.focus, Pane::Agents);
         // Even from an undrawn pane Tab recovers to a drawn one.
-        on_action(&mut state, &mut selected, Some(&doc), Action::FocusNext);
+        state.focus = Pane::Limits;
+        on_action(
+            &mut state,
+            &mut selected,
+            Some(&doc),
+            Action::FocusNext,
+            true,
+        );
         assert_eq!(state.focus, Pane::NeedsYou);
     }
 
     #[test]
     fn tab_always_leaves_exactly_one_focus_rule_on_screen() {
-        // The N1 rule: after any Tab or Shift-Tab exactly one
-        // pane carries the heavy rule, so focus is never lost.
+        // The N1 rule: after any Tab, Shift-Tab, `p`, `gp` or Esc
+        // exactly one pane carries the heavy rule, so focus is never
+        // lost. The App layer owns `p` and Esc (covered there); here
+        // the Home slot walks the focus order in both pane states,
+        // with the peek block drawn while open.
         let doc = fixture_doc();
-        let mut state = HomeState::default();
-        let mut selected = Some("agent-b2".to_string());
-        for action in [
-            Action::FocusNext,
-            Action::JumpPeek,
-            Action::FocusNext,
-            Action::FocusPrev,
-            Action::FocusPrev,
-            Action::JumpPeek,
-            Action::FocusNext,
-        ] {
-            on_action(&mut state, &mut selected, Some(&doc), action);
-            for (width, height) in [(80u16, 24u16), (120, 40), (60, 20), (40, 12)] {
-                let frame = home_frame(
-                    &state,
-                    Some(&doc),
-                    selected.as_deref(),
-                    3,
-                    width,
-                    height,
-                    false,
-                );
-                let rules = usize::from(frame.needs_rule.is_some())
-                    + usize::from(frame.agents_rule.is_some());
-                assert_eq!(
-                    rules, 1,
-                    "{width}x{height} after {action:?}: one rule, got {frame:?}"
-                );
+        let peek_open = vec![
+            "Peek: repo-b#7 worker running (following)".to_string(),
+            "19:40:00 curve summary written".to_string(),
+        ];
+        for open in [false, true] {
+            let mut state = HomeState::default();
+            let mut selected = Some("agent-b2".to_string());
+            let peek: &[String] = if open { &peek_open } else { &[] };
+            for action in [
+                Action::FocusNext,
+                Action::JumpPeek,
+                Action::FocusNext,
+                Action::FocusPrev,
+                Action::FocusPrev,
+                Action::JumpPeek,
+                Action::FocusNext,
+            ] {
+                on_action(&mut state, &mut selected, Some(&doc), action, open);
+                for (width, height) in [(80u16, 24u16), (120, 40), (60, 20), (40, 12)] {
+                    let frame = home_frame(
+                        &state,
+                        Some(&doc),
+                        selected.as_deref(),
+                        3,
+                        width,
+                        height,
+                        false,
+                        peek,
+                    );
+                    let rules = usize::from(frame.needs_rule.is_some())
+                        + usize::from(frame.agents_rule.is_some())
+                        + usize::from(frame.peek_rule.is_some());
+                    assert_eq!(
+                        rules, 1,
+                        "{width}x{height} after {action:?} (open={open}): one rule, got {frame:?}"
+                    );
+                }
             }
         }
     }
@@ -1257,7 +1522,13 @@ mod tests {
         assert!(state.fold_ended);
         let folded = home_agents_block(&state, &doc, None, fixture_now(&doc), false, false);
         assert!(folded.join("\n").contains("1 ended"), "got {folded:?}");
-        on_action(&mut state, &mut selected, Some(&doc), Action::FoldEnded);
+        on_action(
+            &mut state,
+            &mut selected,
+            Some(&doc),
+            Action::FoldEnded,
+            false,
+        );
         let open = home_agents_block(&state, &doc, None, fixture_now(&doc), false, false);
         assert!(open.join("\n").contains("ended repo-a#40"), "got {open:?}");
         assert!(!open.join("\n").contains("1 ended"));
@@ -1372,7 +1643,13 @@ mod tests {
         let mut state = state_on_agents();
         state.fold_ended = false;
         let mut selected = Some("agent-same".to_string());
-        on_action(&mut state, &mut selected, Some(&doc), Action::MoveDown);
+        on_action(
+            &mut state,
+            &mut selected,
+            Some(&doc),
+            Action::MoveDown,
+            false,
+        );
         assert_eq!(selected.as_deref(), Some("agent-same"));
         assert_eq!(
             need_enter_target(Some(&doc), 0, false),
@@ -1386,13 +1663,13 @@ mod tests {
         let doc = fixture_doc();
         let mut state = HomeState::default();
         let mut selected = None;
-        on_action(&mut state, &mut selected, Some(&doc), Action::Help);
+        on_action(&mut state, &mut selected, Some(&doc), Action::Help, false);
         assert!(state.show_help);
-        let shown = home_lines(&state, Some(&doc), None, 0, 80, 24, false).join("\n");
+        let shown = home_lines(&state, Some(&doc), None, 0, 80, 24, false, &[]).join("\n");
         assert!(shown.contains("every version 1 key"), "got {shown:?}");
         assert!(shown.contains("refetch"), "got {shown:?}");
         assert!(shown.contains(&hint_bar(state.focus)));
-        on_action(&mut state, &mut selected, Some(&doc), Action::Help);
+        on_action(&mut state, &mut selected, Some(&doc), Action::Help, false);
         assert!(!state.show_help);
     }
 
@@ -1448,7 +1725,16 @@ mod tests {
         for width in [80u16, 120u16] {
             let mut state = HomeState::default();
             state.focus = Pane::Agents;
-            let shown = home_lines(&state, Some(&doc), Some("agent-b2"), 3, width, 24, false);
+            let shown = home_lines(
+                &state,
+                Some(&doc),
+                Some("agent-b2"),
+                3,
+                width,
+                24,
+                false,
+                &[],
+            );
             let text = shown.join("\n");
             assert!(
                 text.contains("7 things need you (2 running, 1 waiting, 1 held)."),
@@ -1493,7 +1779,8 @@ mod tests {
         let doc = fixture_doc();
         let state = HomeState::default();
         assert_eq!(state.focus, Pane::NeedsYou);
-        let text = home_lines(&state, Some(&doc), Some("agent-b2"), 3, 80, 24, false).join("\n");
+        let text =
+            home_lines(&state, Some(&doc), Some("agent-b2"), 3, 80, 24, false, &[]).join("\n");
         assert!(
             text.contains("> \u{25c6} Decision"),
             "needs-you marks its cursor, got {text:?}"
@@ -1502,7 +1789,7 @@ mod tests {
             !text.contains("> \u{25cf}"),
             "agents stays unmarked while needs-you holds focus, got {text:?}"
         );
-        let frame = home_frame(&state, Some(&doc), Some("agent-b2"), 3, 80, 24, false);
+        let frame = home_frame(&state, Some(&doc), Some("agent-b2"), 3, 80, 24, false, &[]);
         assert!(frame.needs_rule.is_some());
         assert!(frame.agents_rule.is_none());
         assert!(
@@ -1517,10 +1804,10 @@ mod tests {
         );
         let mut agents = HomeState::default();
         agents.focus = Pane::Agents;
-        let frame = home_frame(&agents, Some(&doc), Some("agent-b2"), 3, 80, 24, false);
+        let frame = home_frame(&agents, Some(&doc), Some("agent-b2"), 3, 80, 24, false, &[]);
         assert!(frame.agents_rule.is_some());
         assert!(frame.needs_rule.is_none());
-        let ascii = home_frame(&agents, Some(&doc), Some("agent-b2"), 3, 80, 24, true);
+        let ascii = home_frame(&agents, Some(&doc), Some("agent-b2"), 3, 80, 24, true, &[]);
         assert!(
             ascii
                 .agents_rule
@@ -1531,7 +1818,8 @@ mod tests {
             "ASCII rule mirrors the heavy run, got {:?}",
             ascii.agents_rule
         );
-        let text = home_lines(&agents, Some(&doc), Some("agent-b2"), 3, 80, 24, false).join("\n");
+        let text =
+            home_lines(&agents, Some(&doc), Some("agent-b2"), 3, 80, 24, false, &[]).join("\n");
         assert!(
             text.contains("> \u{25cf} running repo-b#7"),
             "agents marks the selection on its focused pane, got {text:?}"
@@ -1549,7 +1837,17 @@ mod tests {
         let doc = fixture_doc();
         let mut state = HomeState::default();
         let mut selected = None;
-        let text = home_lines(&state, Some(&doc), selected.as_deref(), 3, 80, 12, false).join("\n");
+        let text = home_lines(
+            &state,
+            Some(&doc),
+            selected.as_deref(),
+            3,
+            80,
+            12,
+            false,
+            &[],
+        )
+        .join("\n");
         assert!(
             text.contains("host-1  data as of"),
             "the title row stays fixed, got {text:?}"
@@ -1559,11 +1857,26 @@ mod tests {
             "cursor 0 shows at the top, got {text:?}"
         );
         for _ in 0..6 {
-            on_action(&mut state, &mut selected, Some(&doc), Action::MoveDown);
+            on_action(
+                &mut state,
+                &mut selected,
+                Some(&doc),
+                Action::MoveDown,
+                false,
+            );
         }
         assert_eq!(state.need_cursor, 6);
-        let scrolled =
-            home_lines(&state, Some(&doc), selected.as_deref(), 3, 80, 12, false).join("\n");
+        let scrolled = home_lines(
+            &state,
+            Some(&doc),
+            selected.as_deref(),
+            3,
+            80,
+            12,
+            false,
+            &[],
+        )
+        .join("\n");
         assert!(
             scrolled.contains("host-1  data as of"),
             "the title row stays fixed while scrolling, got {scrolled:?}"
@@ -1594,7 +1907,7 @@ mod tests {
         let doc = fixture_doc();
         let mut state = HomeState::default();
         state.fold_ended = false;
-        let frame = home_frame(&state, Some(&doc), None, 3, 60, 20, false);
+        let frame = home_frame(&state, Some(&doc), None, 3, 60, 20, false, &[]);
         assert!(!frame.side_by_side);
         let lines = frame.flatten();
         assert_eq!(
@@ -1643,7 +1956,7 @@ mod tests {
         let doc = fixture_doc();
         let mut state = state_on_agents();
         let mut selected = None;
-        let shown = home_lines(&state, Some(&doc), None, 0, 50, 20, false).join("\n");
+        let shown = home_lines(&state, Some(&doc), None, 0, 50, 20, false, &[]).join("\n");
         assert!(
             shown.contains("  \u{2715} lost repo-a#41"),
             "the first row keeps its head line, got {shown:?}"
@@ -1654,10 +1967,25 @@ mod tests {
         );
         // The window never splits a row: moving the selection down
         // brings the next whole row into view.
-        on_action(&mut state, &mut selected, Some(&doc), Action::MoveDown);
+        on_action(
+            &mut state,
+            &mut selected,
+            Some(&doc),
+            Action::MoveDown,
+            false,
+        );
         assert_eq!(selected.as_deref(), Some("agent-b2"));
-        let scrolled =
-            home_lines(&state, Some(&doc), selected.as_deref(), 0, 50, 20, false).join("\n");
+        let scrolled = home_lines(
+            &state,
+            Some(&doc),
+            selected.as_deref(),
+            0,
+            50,
+            20,
+            false,
+            &[],
+        )
+        .join("\n");
         assert!(scrolled.contains("repo-b#7"), "got {scrolled:?}");
         assert!(
             scrolled.contains("    worker 20m"),
@@ -1668,7 +1996,16 @@ mod tests {
     #[test]
     fn under_40x12_names_the_real_size() {
         let doc = fixture_doc();
-        let shown = home_lines(&HomeState::default(), Some(&doc), None, 0, 39, 12, false);
+        let shown = home_lines(
+            &HomeState::default(),
+            Some(&doc),
+            None,
+            0,
+            39,
+            12,
+            false,
+            &[],
+        );
         assert_eq!(
             shown,
             vec!["terminal too small: needs 40x12, has 39x12".to_string()]
@@ -1781,8 +2118,17 @@ mod tests {
                 first.status = Some("restless\x1b".to_string());
             }
         }
-        let shown =
-            home_lines(&HomeState::default(), Some(&doc), None, 0, 120, 40, false).join("\n");
+        let shown = home_lines(
+            &HomeState::default(),
+            Some(&doc),
+            None,
+            0,
+            120,
+            40,
+            false,
+            &[],
+        )
+        .join("\n");
         assert!(shown.contains("pickoption"), "got {shown:?}");
         assert!(
             shown.contains("7 things need you (2 running)."),
@@ -1861,8 +2207,17 @@ mod tests {
             })),
             ..Default::default()
         };
-        let shown =
-            home_lines(&HomeState::default(), Some(&doc), None, 0, 80, 24, false).join("\n");
+        let shown = home_lines(
+            &HomeState::default(),
+            Some(&doc),
+            None,
+            0,
+            80,
+            24,
+            false,
+            &[],
+        )
+        .join("\n");
         for banned in words::BANNED {
             assert!(
                 !shown.contains(banned),

@@ -43,10 +43,14 @@ pub struct PeekTarget {
 /// shows, and where the scroll sits.
 #[derive(Debug)]
 pub struct PeekState {
-    /// Whether peek follows the selection (`p` toggles, `G`
-    /// re-pins; scrolling up pauses too). Paused keeps the held
-    /// target and still refreshes it; it only stops retargeting on
-    /// selection change.
+    /// Whether the pane is open on Home (`p` toggles it open and
+    /// moves focus to it; closing returns focus to Running now).
+    /// The worker polls only while the pane is on screen, so a
+    /// closed pane costs zero calls.
+    pub open: bool,
+    /// Whether peek follows the selection (`G` re-pins; scrolling
+    /// up pauses too). Paused keeps the held target and still
+    /// refreshes it; it only stops retargeting on selection change.
     pub following: bool,
     /// The line offset into the shown document.
     pub scroll: usize,
@@ -85,9 +89,10 @@ pub struct PeekPoll {
 impl Default for PeekState {
     fn default() -> Self {
         PeekState {
-            // Peek follows the selection out of the box (`p` pauses,
-            // `G` pins it again); with no selection that resolves to
-            // no target and costs zero calls.
+            // The pane opens on `p` (which pins it to the selection
+            // too); with no selection that resolves to no target and
+            // costs zero calls. `G` re-pins an open pane.
+            open: false,
             following: true,
             scroll: 0,
             shown: None,
@@ -148,6 +153,92 @@ pub fn row_for_target<'a>(
             && row.number == Some(target.number)
             && row.role == target.role
     })
+}
+
+/// The ticket stage for one peek target, from the snapshot's
+/// tickets section: the stage word plus its round, or `None` when the
+/// section is absent or names nothing for the ticket. The web's
+/// `stageFor` in `agent.js` reads the same way (repo plus number
+/// match, a non-empty stage string, the round while it counts); the
+/// caller omits the stage when this reads `None`.
+pub fn stage_for(
+    snapshot: Option<&Snapshot>,
+    target: &PeekTarget,
+) -> Option<(String, Option<i64>)> {
+    let tickets = match snapshot?.tickets.as_ref()? {
+        crate::model::Section::Data(tickets) => tickets.as_array()?,
+        crate::model::Section::Error { .. } => return None,
+    };
+    for ticket in tickets {
+        let repo = ticket.get("repo").and_then(|v| v.as_str());
+        let number = ticket.get("number").and_then(|v| v.as_u64());
+        if repo != Some(target.repo.as_str()) || number != Some(target.number) {
+            continue;
+        }
+        let stage = ticket.get("stage").and_then(|v| v.as_str()).unwrap_or("");
+        if stage.is_empty() {
+            return None;
+        }
+        let round = ticket.get("round").and_then(|v| v.as_i64());
+        return Some((stage.to_string(), round));
+    }
+    None
+}
+
+/// The agent row one id names, when it is still listed. The full
+/// screen agent view keys on the id (not the peek target), so a
+/// ticketless row still opens its view with its own header.
+pub fn row_for_id<'a>(snapshot: Option<&'a Snapshot>, id: &str) -> Option<&'a AgentRow> {
+    let rows = match snapshot?.agents.as_ref()? {
+        crate::model::Section::Data(rows) => rows,
+        crate::model::Section::Error { .. } => return None,
+    };
+    rows.iter().find(|row| row.id.as_deref() == Some(id))
+}
+
+/// The full-screen agent view header for one selected agent: the
+/// ticket (or the id with no ticket), the role, the server's status
+/// word, the model and the stage. Every part is cleaned sent text,
+/// with the web's fallbacks (`no ticket` is the pane's own line, the
+/// role and model fall back like `agent.js`, a missing status reads
+/// `unknown`, a missing ticket drops the stage).
+pub fn agent_header(snapshot: Option<&Snapshot>, selected: Option<&str>) -> Vec<String> {
+    let Some(id) = selected else {
+        return vec![crate::render::clean(crate::words::PEEK_NO_TICKET)];
+    };
+    let row = row_for_id(snapshot, id);
+    let ref_or_id = row
+        .and_then(|row| {
+            let repo = row.repo.as_deref().filter(|repo| !repo.is_empty())?;
+            let number = row.number?;
+            Some(format!("{repo}#{number}"))
+        })
+        .unwrap_or_else(|| id.to_string());
+    let role = row
+        .and_then(|row| row.role.as_deref())
+        .filter(|role| !role.is_empty())
+        .unwrap_or(crate::words::ROLE_NOT_RECORDED);
+    let status = row.map(crate::home::row_status).unwrap_or("unknown");
+    let model = row
+        .and_then(|row| row.model.as_deref())
+        .filter(|model| !model.is_empty())
+        .unwrap_or(crate::words::MODEL_NOT_RECORDED);
+    let target = row.and_then(|row| {
+        let repo = row.repo.as_deref().filter(|repo| !repo.is_empty())?;
+        Some(PeekTarget {
+            repo: repo.to_string(),
+            number: row.number?,
+            role: row.role.clone(),
+        })
+    });
+    let stage = target
+        .as_ref()
+        .and_then(|target| stage_for(snapshot, target))
+        .map(|(stage, round)| crate::words::stage_text(&stage, round));
+    vec![
+        crate::render::clean(&crate::words::agent_title(&ref_or_id, role)),
+        crate::render::clean(&crate::words::agent_facts(status, model, stage.as_deref())),
+    ]
 }
 
 /// Whether the selected agent id still names a listed row. A
@@ -238,14 +329,18 @@ pub fn sync_shown(snapshot: Option<&Snapshot>, selected: Option<&str>, state: &m
 }
 
 /// The worker's ask for one tick: the target to keep fresh, or `None`
-/// for zero calls. The pane polls only while it is on screen: the
-/// full-screen agent view always shows it, while on Home it is live
-/// only with peek focus (a hidden pane makes zero calls). No
-/// snapshot means no calls on either screen: an API refusal drops
-/// the snapshot, so a refused server stays quiet here even while the
-/// pane is paused on a held target.
+/// for zero calls. The pane polls only while it is on screen: on
+/// Home it is live only while open with peek focus, and the
+/// full-screen agent view is live only while open too (a closed pane
+/// makes zero calls on either screen). No snapshot means no calls on
+/// either screen: an API refusal drops the snapshot, so a refused
+/// server stays quiet here even while the pane is paused on a held
+/// target.
 pub fn ask_for(app: &App) -> Option<PeekTarget> {
     app.snapshot.as_ref()?;
+    if !app.peek.open {
+        return None;
+    }
     match app.screen {
         Screen::Home => {
             if app.home.focus != Pane::Peek {
@@ -464,8 +559,13 @@ fn render_line(line: &crate::model::PeekLine) -> String {
 /// The pane text: the title plus the scrolled body window, each line
 /// cut to the visible width so a narrow terminal never wraps the
 /// pane. `render_peek` calls this with the snapshot (for the title's
-/// status word and model) and the pane width.
-pub fn render(state: &PeekState, snapshot: Option<&Snapshot>, width: usize) -> Vec<String> {
+/// status word and model), the pane width and the glyph set.
+pub fn render(
+    state: &PeekState,
+    snapshot: Option<&Snapshot>,
+    width: usize,
+    ascii: bool,
+) -> Vec<String> {
     if state.shown.is_none() && state.doc.is_none() && !state.miss {
         // No ticket, or the agent left: one line names it, with no
         // title above it.
@@ -474,7 +574,7 @@ pub fn render(state: &PeekState, snapshot: Option<&Snapshot>, width: usize) -> V
         } else {
             crate::render::clean(crate::words::PEEK_NO_TICKET)
         };
-        return vec![truncate(&line, width)];
+        return vec![truncate(&line, width, ascii)];
     }
     let row = state
         .shown
@@ -483,31 +583,44 @@ pub fn render(state: &PeekState, snapshot: Option<&Snapshot>, width: usize) -> V
     let mut out = vec![truncate(
         &crate::render::clean(&title_for(state.shown.as_ref(), state.following, row)),
         width,
+        ascii,
     )];
     let body = body_for(state);
     let start = state.scroll.min(body.len());
-    out.extend(body[start..].iter().map(|line| truncate(line, width)));
+    out.extend(
+        body[start..]
+            .iter()
+            .map(|line| truncate(line, width, ascii)),
+    );
     out
 }
 
-/// Cut one line to the visible display width (a zero width keeps
-/// nothing). Widths count columns, not characters, so wide text is
-/// cut by what the terminal shows: two CJK columns count two.
-fn truncate(line: &str, width: usize) -> String {
+/// Cut one line to the visible display width, marking the cut with
+/// the shared truncation marker (`…`, `~` in ASCII) so a cut line
+/// never passes as whole. A zero width keeps nothing. Widths count
+/// columns, not characters, so wide text is cut by what the terminal
+/// shows: two CJK columns count two.
+fn truncate(line: &str, width: usize, ascii: bool) -> String {
     use unicode_width::UnicodeWidthChar;
-    if unicode_width::UnicodeWidthStr::width(line) <= width {
+    use unicode_width::UnicodeWidthStr;
+    if width == 0 {
+        return String::new();
+    }
+    if UnicodeWidthStr::width(line) <= width {
         return line.to_string();
     }
+    let mark = if ascii { "~" } else { "…" };
     let mut out = String::new();
     let mut taken = 0;
     for ch in line.chars() {
         let char_width = UnicodeWidthChar::width(ch).unwrap_or(0);
-        if taken + char_width > width {
+        if taken + char_width > width - 1 {
             break;
         }
         out.push(ch);
         taken += char_width;
     }
+    out.push_str(mark);
     out
 }
 
@@ -532,12 +645,13 @@ pub fn pause_for_up_scroll(state: &mut PeekState) {
 }
 
 /// Handle one peek-group action. T3 owns the peek fetch and text:
-/// the follow pin toggles, scroll motions move the offset, every
-/// other group row stays quiet. `current` is the selection's target
-/// once re-following (the caller resolves it): a re-follow onto the
-/// already shown target keeps the reader's place, and only a changed
-/// target resets the scroll. A changed target that still awaits its
-/// fetch resets again in `on_fetched`, so no scroll ever carries over.
+/// scroll motions move the offset, `p` pins follow through the App
+/// dispatch below (which also opens the pane), every other group row
+/// stays quiet. `current` is the selection's target once re-pinned
+/// (the caller resolves it): pinning onto the already shown target
+/// keeps the reader's place, and only a changed target resets the
+/// scroll. A changed target that still awaits its fetch resets again
+/// in `on_fetched`, so no scroll ever carries over.
 pub fn on_action(
     state: &mut PeekState,
     action: Action,
@@ -545,10 +659,12 @@ pub fn on_action(
 ) -> Vec<Effect> {
     match action {
         Action::PeekFollow => {
-            state.following = !state.following;
+            // Pin follow to the selection: opening the pane pins it,
+            // and `G` re-pins it wherever focus sits. Idempotent.
+            state.following = true;
             // Retargeting (or holding) is the worker's job: it sees
             // the resolved target change on its next tick.
-            if state.following && current != state.shown.as_ref() {
+            if current != state.shown.as_ref() {
                 state.scroll = 0;
             }
             Vec::new()
@@ -645,13 +761,17 @@ mod tests {
     }
 
     #[test]
-    fn p_toggles_the_follow_pin() {
+    fn p_pins_the_follow_pin() {
+        // `p` opens the pane pinned to the selection: pausing moves
+        // through `k`, re-pinning through `p` or `G`. The pin
+        // itself is idempotent, never a toggle.
         let mut state = PeekState::default();
         assert!(state.following);
         on_action(&mut state, Action::PeekFollow, Some(&target()));
-        assert!(!state.following);
+        assert!(state.following, "`p` keeps follow pinned");
+        state.following = false;
         on_action(&mut state, Action::PeekFollow, Some(&target()));
-        assert!(state.following);
+        assert!(state.following, "`p` re-pins a paused pane");
     }
 
     #[test]
@@ -688,14 +808,14 @@ mod tests {
     }
 
     #[test]
-    fn pausing_keeps_the_scroll() {
+    fn pinning_keeps_the_scroll() {
         let mut state = PeekState::default();
         state.shown = Some(target());
         state.doc = Some(ready_doc(&["a", "b", "c"]));
         state.scroll = 2;
         on_action(&mut state, Action::PeekFollow, Some(&target()));
-        assert!(!state.following);
-        assert_eq!(state.scroll, 2, "pausing never moves the reader");
+        assert!(state.following, "pinning keeps follow pinned");
+        assert_eq!(state.scroll, 2, "pinning never moves the reader");
     }
 
     #[test]
@@ -783,6 +903,8 @@ mod tests {
         let mut app = App::default();
         app.screen = screen;
         app.home.focus = crate::layout::Pane::Peek;
+        // The pane is open: `p` opened it and moved focus to it.
+        app.peek.open = true;
         app.snapshot = Some(snapshot_with(vec![agent_row(
             "agent-a9", "repo-a", 41, "worker",
         )]));
@@ -856,7 +978,7 @@ mod tests {
         assert!(state.doc.is_none());
         assert!(!state.unknown);
         assert_eq!(
-            render(&state, Some(&snapshot), 80),
+            render(&state, Some(&snapshot), 80, false),
             vec!["Peek: no ticket, no peek".to_string()]
         );
     }
@@ -874,7 +996,7 @@ mod tests {
         assert!(state.doc.is_none());
         assert!(state.unknown);
         assert_eq!(
-            render(&state, Some(&snapshot), 80),
+            render(&state, Some(&snapshot), 80, false),
             vec!["this agent is no longer listed".to_string()]
         );
     }
@@ -967,6 +1089,24 @@ mod tests {
             line: "refused".to_string(),
         });
         assert_eq!(ask_for(&app), None);
+    }
+
+    #[test]
+    fn ask_while_closed_costs_zero_calls_on_either_screen() {
+        // `p` closed the pane: even with peek focus and a ticketed
+        // selection, a closed pane makes zero calls. Closing stops
+        // the worker's poll; opening restarts it.
+        for screen in [Screen::Home, Screen::Agent] {
+            let mut app = app_with_selection_on(screen);
+            app.peek.open = false;
+            assert_eq!(ask_for(&app), None, "closed stays quiet on {screen:?}");
+            app.peek.open = true;
+            assert_eq!(
+                ask_for(&app),
+                Some(target()),
+                "opening restarts the poll on {screen:?}"
+            );
+        }
     }
 
     #[test]
@@ -1213,25 +1353,28 @@ mod tests {
     #[test]
     fn no_target_reads_the_no_ticket_wording() {
         let state = PeekState::default();
-        let text = render(&state, None, 80);
+        let text = render(&state, None, 80, false);
         assert_eq!(text, vec!["Peek: no ticket, no peek".to_string()]);
     }
 
     #[test]
     fn no_target_cuts_to_the_visible_width() {
+        // A cut line is marked, never passed off as whole.
         let state = PeekState::default();
-        let text = render(&state, None, 10);
-        assert_eq!(text, vec!["Peek: no t".to_string()]);
+        let text = render(&state, None, 10, false);
+        assert_eq!(text, vec!["Peek: no …".to_string()]);
+        let ascii = render(&state, None, 10, true);
+        assert_eq!(ascii, vec!["Peek: no ~".to_string()]);
     }
 
     #[test]
     fn the_title_names_the_target_and_the_follow_word() {
         let mut state = PeekState::default();
         state.shown = Some(target());
-        let text = render(&state, None, 80);
+        let text = render(&state, None, 80, false);
         assert_eq!(text[0], "Peek: repo-a#41 worker (following)");
         state.following = false;
-        let text = render(&state, None, 80);
+        let text = render(&state, None, 80, false);
         assert_eq!(text[0], "Peek: repo-a#41 worker (paused, G to follow)");
     }
 
@@ -1247,13 +1390,13 @@ mod tests {
         }]);
         let mut state = PeekState::default();
         state.shown = Some(target());
-        let text = render(&state, Some(&snapshot), 80);
+        let text = render(&state, Some(&snapshot), 80, false);
         assert_eq!(
             text[0],
             "Peek: repo-a#41 worker running model-x (following)"
         );
         // A target with no listed row names the target alone.
-        let text = render(&state, None, 80);
+        let text = render(&state, None, 80, false);
         assert_eq!(text[0], "Peek: repo-a#41 worker (following)");
     }
 
@@ -1279,7 +1422,7 @@ mod tests {
             number: 41,
             role: Some("reviewer".to_string()),
         });
-        let text = render(&state, Some(&snapshot), 80);
+        let text = render(&state, Some(&snapshot), 80, false);
         assert_eq!(text[0], "Peek: repo-a#41 reviewer quiet (following)");
     }
 
@@ -1289,7 +1432,7 @@ mod tests {
         state.shown = Some(target());
         state.doc = Some(ready_doc(&["first", "second"]));
         state.scroll = 1;
-        let text = render(&state, None, 80);
+        let text = render(&state, None, 80, false);
         assert_eq!(text[0], "Peek: repo-a#41 worker (following)");
         assert_eq!(text[1], "19:40:01 second");
     }
@@ -1299,26 +1442,27 @@ mod tests {
         let mut state = PeekState::default();
         state.shown = Some(target());
         state.doc = Some(ready_doc(&["0123456789abcdef"]));
-        let text = render(&state, None, 10);
+        let text = render(&state, None, 10, false);
         assert!(
             text.iter().all(|line| line.chars().count() <= 10),
             "{text:?}"
         );
-        let wide = render(&state, None, 80);
+        let wide = render(&state, None, 80, false);
         assert!(wide[1].contains("0123456789abcdef"));
     }
 
     #[test]
     fn wide_text_is_cut_by_columns_not_characters() {
         // Two CJK columns count two: a character cut to 12 would keep
-        // `19:40:00 日本語` (15 columns) and overflow the pane.
+        // `19:40:00 日本語` (15 columns) and overflow the pane. The
+        // cut is marked, counting toward the width.
         use unicode_width::UnicodeWidthStr;
         let mut state = PeekState::default();
         state.shown = Some(target());
         state.doc = Some(ready_doc(&["日本語ab"]));
-        let text = render(&state, None, 12);
+        let text = render(&state, None, 12, false);
         assert_eq!(text.len(), 2);
-        assert_eq!(text[1], "19:40:00 日");
+        assert_eq!(text[1], "19:40:00 日…");
         assert!(
             UnicodeWidthStr::width(text[1].as_str()) <= 12,
             "the cut counts columns, got {text:?}"
@@ -1337,7 +1481,7 @@ mod tests {
             }],
             truncated: false,
         });
-        let text = render(&state, None, 80);
+        let text = render(&state, None, 80, false);
         assert!(
             text.iter()
                 .all(|line| !line.chars().any(|c| c.is_control())),
@@ -1480,5 +1624,112 @@ mod tests {
         );
         let due = fetched + REFRESH + Duration::from_millis(1);
         assert_eq!(peek_due(&mut poll, Some(target()), due), Some(target()));
+    }
+
+    fn snapshot_with_tickets(
+        rows: Vec<crate::model::AgentRow>,
+        tickets: Vec<serde_json::Value>,
+    ) -> Snapshot {
+        Snapshot {
+            agents: Some(Section::Data(rows)),
+            tickets: Some(Section::Data(serde_json::Value::Array(tickets))),
+            ..Default::default()
+        }
+    }
+
+    fn ticket(repo: &str, number: u64, stage: &str, round: i64) -> serde_json::Value {
+        serde_json::json!({"repo": repo, "number": number, "stage": stage, "round": round})
+    }
+
+    #[test]
+    fn the_stage_comes_from_the_ticket_section() {
+        // The web's `stageFor`: repo plus number match, the stage
+        // word with its round while it counts.
+        let snapshot = snapshot_with_tickets(
+            vec![agent_row("agent-a9", "repo-a", 41, "worker")],
+            vec![ticket("repo-a", 41, "working", 1)],
+        );
+        assert_eq!(
+            stage_for(Some(&snapshot), &target()),
+            Some(("working".to_string(), Some(1)))
+        );
+    }
+
+    #[test]
+    fn the_stage_reads_nothing_without_a_matching_ticket() {
+        // No ticket, an empty stage, a zero round and an error
+        // section all read no stage: the header drops it instead of
+        // guessing.
+        let plain = snapshot_with(vec![agent_row("agent-a9", "repo-a", 41, "worker")]);
+        assert_eq!(stage_for(Some(&plain), &target()), None);
+        let empty_stage = snapshot_with_tickets(
+            vec![agent_row("agent-a9", "repo-a", 41, "worker")],
+            vec![ticket("repo-a", 41, "", 1)],
+        );
+        assert_eq!(stage_for(Some(&empty_stage), &target()), None);
+        let zero_round = snapshot_with_tickets(
+            vec![agent_row("agent-a9", "repo-a", 41, "worker")],
+            vec![ticket("repo-a", 41, "queued", 0)],
+        );
+        assert_eq!(
+            stage_for(Some(&zero_round), &target()),
+            Some(("queued".to_string(), Some(0)))
+        );
+        let errored = Snapshot {
+            tickets: Some(Section::Error {
+                error: "boom".to_string(),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(stage_for(Some(&errored), &target()), None);
+        assert_eq!(stage_for(None, &target()), None);
+    }
+
+    #[test]
+    fn the_agent_view_names_ticket_role_status_model_and_stage() {
+        // The full-screen agent view header carries the five facts
+        // the review names, all from sent data.
+        let mut row = agent_row("agent-a9", "repo-a", 41, "worker");
+        row.status = Some("running".to_string());
+        row.model = Some("model-x".to_string());
+        let snapshot = snapshot_with_tickets(vec![row], vec![ticket("repo-a", 41, "working", 2)]);
+        assert_eq!(
+            agent_header(Some(&snapshot), Some("agent-a9")),
+            vec![
+                "Agent repo-a#41 worker".to_string(),
+                "running, model model-x, stage Working, round 2".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_agent_view_falls_back_without_a_ticket_or_a_row() {
+        // A ticketless row still opens its view: the id stands in
+        // for the ref, the role and model fall back like the web,
+        // and a missing ticket drops the stage.
+        let snapshot = snapshot_with(vec![crate::model::AgentRow {
+            id: Some("agent-free".to_string()),
+            ..Default::default()
+        }]);
+        assert_eq!(
+            agent_header(Some(&snapshot), Some("agent-free")),
+            vec![
+                "Agent agent-free role not recorded".to_string(),
+                "unknown, model not recorded".to_string(),
+            ]
+        );
+        // No selection names the miss line; an unknown id keeps its
+        // own header with no stage.
+        assert_eq!(
+            agent_header(Some(&snapshot), None),
+            vec!["Peek: no ticket, no peek".to_string()]
+        );
+        assert_eq!(
+            agent_header(Some(&snapshot), Some("agent-gone")),
+            vec![
+                "Agent agent-gone role not recorded".to_string(),
+                "unknown, model not recorded".to_string(),
+            ]
+        );
     }
 }

@@ -135,11 +135,25 @@ pub fn render_agents(app: &App) -> String {
 
 /// The peek pane (T3 owns the text): the title plus the scrolled
 /// body, every line through the shared sanitiser. Callers pass the
-/// pane width so a narrow terminal never wraps the pane; the full
-/// Home render in T2 lays these lines out. The snapshot rides along
-/// for the title's status word and model.
-pub fn render_peek(app: &App, width: usize) -> String {
-    crate::peek::render(&app.peek, app.snapshot.as_ref(), width).join("\n")
+/// pane width so a narrow terminal never wraps the pane, and the
+/// glyph set for the cut marker; the Home and agent draws lay these
+/// lines out. The snapshot rides along for the title's status word
+/// and model.
+pub fn render_peek(app: &App, width: usize, ascii: bool) -> String {
+    crate::peek::render(&app.peek, app.snapshot.as_ref(), width, ascii).join("\n")
+}
+
+/// The peek lines for one frame: the pane text split into rows, or
+/// nothing while the pane is closed. The frame windows them to the
+/// rows left under the lists.
+fn peek_lines(app: &App, width: usize, ascii: bool) -> Vec<String> {
+    if !app.peek.open {
+        return Vec::new();
+    }
+    render_peek(app, width, ascii)
+        .lines()
+        .map(str::to_string)
+        .collect()
 }
 
 /// Stub: the footer (T4 owns the chips and sentences).
@@ -178,14 +192,63 @@ pub fn step<B: Backend>(
     pending
 }
 
-/// Draw Home: the one real draw path. The main loop calls this after
-/// every event (snapshot answers, resizes, ticks), and the snapshot
-/// screens exercise the same function, so the pinned buffers show
-/// what the terminal shows. The header rows and the hint bar stay
-/// fixed while a pane scrolls under its cursor; when content
-/// overflows, the hint bar pins to the bottom row. Focused pane
-/// titles draw bold beside their heavy rule, so focus is never
-/// colour alone.
+/// Draw the full-screen agent view: the agent's header (ticket,
+/// role, server status word, model, stage) and the peek at full
+/// size, with the agent hint bar pinned to the bottom row.
+fn draw_agent(frame: &mut ratatui::Frame<'_>, app: &App, ascii: bool, width: u16, height: u16) {
+    let buffer = frame.buffer_mut();
+    let bold = Style::default().add_modifier(Modifier::BOLD);
+    let plain = Style::default();
+    let mut put = |x: u16, y: u16, line: &str, max: u16, style: Style| {
+        if y >= height {
+            return;
+        }
+        buffer.set_string(x, y, truncate_line(line, max, ascii), style);
+    };
+    let mut y = 0u16;
+    for (index, line) in crate::peek::agent_header(app.snapshot.as_ref(), app.selected.as_deref())
+        .iter()
+        .enumerate()
+    {
+        if y + 1 >= height {
+            break;
+        }
+        put(0, y, line, width, if index == 0 { bold } else { plain });
+        y += 1;
+    }
+    // The peek at full size: title plus the scrolled body windowed
+    // to the rows left. The rows already count columns, so the cell
+    // writer keeps them verbatim.
+    let body_h = (height as usize).saturating_sub(y as usize + 1);
+    let peek = render_peek(app, width as usize, ascii);
+    for line in peek.lines().take(body_h) {
+        if y + 1 >= height {
+            break;
+        }
+        put(0, y, line, width, plain);
+        y += 1;
+    }
+    if height > 0 {
+        put(
+            0,
+            height - 1,
+            &crate::keys::hint_text_agent(width),
+            width,
+            plain,
+        );
+    }
+}
+
+/// Draw Home (and the agent view): the one real draw path. The main
+/// loop calls this after every event (snapshot answers, resizes,
+/// ticks), and the snapshot screens exercise the same function, so
+/// the pinned buffers show what the terminal shows. The header rows
+/// and the hint bar stay fixed while a pane scrolls under its cursor;
+/// when content overflows, the hint bar pins to the bottom row.
+/// Focused pane titles draw bold beside their heavy rule, so focus is
+/// never colour alone. `Enter` on a Running now row switches to the
+/// agent view (which reads `app.screen` here); the peek pane draws
+/// under the lists while open.
 pub fn draw_home<B: Backend>(
     terminal: &mut Terminal<B>,
     app: &App,
@@ -202,11 +265,17 @@ pub fn draw_home<B: Backend>(
             );
             return;
         }
+        if app.screen == crate::app::Screen::Agent {
+            draw_agent(frame, app, ascii, width, height);
+            return;
+        }
         let snapshot = app.snapshot.as_ref();
         let selected = app.selected.as_deref();
         let age_s = app.footer_age().unwrap_or(0);
-        let fr =
-            crate::home::home_frame(&app.home, snapshot, selected, age_s, width, height, ascii);
+        let peek = peek_lines(app, width as usize, ascii);
+        let fr = crate::home::home_frame(
+            &app.home, snapshot, selected, age_s, width, height, ascii, &peek,
+        );
         let buffer = frame.buffer_mut();
         let bold = Style::default().add_modifier(Modifier::BOLD);
         let plain = Style::default();
@@ -273,6 +342,23 @@ pub fn draw_home<B: Backend>(
                     put(0, y, line, width, style);
                     y += 1;
                 }
+            }
+        }
+        // The open peek pane under the lists, with the same
+        // bold-title heavy-rule focus marking as the list panes.
+        let peeked = fr.peek_block();
+        if !(peeked.is_empty() || (peeked.len() == 1 && peeked[0].is_empty())) {
+            for (index, line) in peeked.iter().enumerate() {
+                if y + 1 >= height {
+                    break;
+                }
+                let style = if index == 0 && fr.focus == Pane::Peek {
+                    bold
+                } else {
+                    plain
+                };
+                put(0, y, line, width, style);
+                y += 1;
             }
         }
         if height > 0 {
@@ -570,8 +656,8 @@ mod tests {
         app
     }
 
-    fn render_peek_screen(terminal: &mut Terminal<TestBackend>, app: &App) {
-        let text = render_peek(app, terminal.backend().buffer().area.width as usize);
+    fn render_peek_screen(terminal: &mut Terminal<TestBackend>, app: &App, ascii: bool) {
+        let text = render_peek(app, terminal.backend().buffer().area.width as usize, ascii);
         terminal
             .draw(|frame| {
                 frame.render_widget(
@@ -585,42 +671,42 @@ mod tests {
     #[test]
     fn peek_screen_at_80_columns() {
         let mut terminal = backend(80, 24);
-        render_peek_screen(&mut terminal, &peek_screen_app());
+        render_peek_screen(&mut terminal, &peek_screen_app(), false);
         check_snapshot("peek-80x24.txt", &rendered(&terminal));
     }
 
     #[test]
     fn peek_screen_at_120_columns() {
         let mut terminal = backend(120, 40);
-        render_peek_screen(&mut terminal, &peek_screen_app());
+        render_peek_screen(&mut terminal, &peek_screen_app(), false);
         check_snapshot("peek-120x40.txt", &rendered(&terminal));
     }
 
     #[test]
     fn peek_screen_at_60_columns_fullscreen() {
         let mut terminal = backend(60, 20);
-        render_peek_screen(&mut terminal, &peek_screen_app());
+        render_peek_screen(&mut terminal, &peek_screen_app(), false);
         check_snapshot("peek-60x20.txt", &rendered(&terminal));
     }
 
     #[test]
     fn peek_screen_at_80_columns_ascii() {
         let mut terminal = backend(80, 24);
-        render_peek_screen(&mut terminal, &peek_screen_app());
+        render_peek_screen(&mut terminal, &peek_screen_app(), true);
         check_snapshot("peek-80x24-ascii.txt", &rendered(&terminal));
     }
 
     #[test]
     fn peek_screen_at_120_columns_ascii() {
         let mut terminal = backend(120, 40);
-        render_peek_screen(&mut terminal, &peek_screen_app());
+        render_peek_screen(&mut terminal, &peek_screen_app(), true);
         check_snapshot("peek-120x40-ascii.txt", &rendered(&terminal));
     }
 
     #[test]
     fn peek_screen_at_60_columns_fullscreen_ascii() {
         let mut terminal = backend(60, 20);
-        render_peek_screen(&mut terminal, &peek_screen_app());
+        render_peek_screen(&mut terminal, &peek_screen_app(), true);
         check_snapshot("peek-60x20-ascii.txt", &rendered(&terminal));
     }
 
@@ -633,7 +719,7 @@ mod tests {
         // non-ASCII "ASCII" screen.
         for (width, height) in [(80, 24), (120, 40), (60, 20)] {
             let mut terminal = backend(width, height);
-            render_peek_screen(&mut terminal, &peek_screen_app());
+            render_peek_screen(&mut terminal, &peek_screen_app(), true);
             let out = rendered(&terminal);
             assert!(
                 out.is_ascii(),
@@ -663,7 +749,7 @@ mod tests {
             }],
             truncated: false,
         });
-        let text = render_peek(&app, 80);
+        let text = render_peek(&app, 80, false);
         assert!(
             text.contains("Peek: repo-a#41 worker (following)"),
             "the pane names its target and follow word, got {text:?}"
@@ -672,7 +758,7 @@ mod tests {
             text.contains("19:40:02 curve summary written"),
             "the pane shows the fetched text, got {text:?}"
         );
-        let empty = render_peek(&App::default(), 60);
+        let empty = render_peek(&App::default(), 60, false);
         assert_eq!(empty, "Peek: no ticket, no peek");
     }
 
@@ -757,8 +843,8 @@ mod tests {
         app.footer = Some(Footer::Ok { age_s: 3 });
         app.selected = Some("agent-b2".to_string());
         // Needs-you focus keeps every advertised key live: Enter
-        // jumps from Needs you and stays quiet on Running now, so
-        // only the Needs-you bar names it.
+        // jumps from Needs you and opens the agent view on Running
+        // now, so each bar names its own Enter.
         app.home = HomeState {
             fold_ended: false,
             focus: crate::layout::Pane::NeedsYou,
@@ -778,6 +864,7 @@ mod tests {
             width,
             height,
             ascii,
+            &[],
         );
         let mut shown: Vec<String> = lines
             .iter()
@@ -908,6 +995,7 @@ mod tests {
             80,
             24,
             false,
+            &[],
         )
         .join("\n");
         assert!(
@@ -921,12 +1009,177 @@ mod tests {
         check_screen("home-80x24-folded-unicode.txt", &out);
     }
 
+    /// One Home screen with the peek pane open through the real draw
+    /// path: the fixture app with a ticketed selection, the pane open
+    /// and focused (the live polling state), and a ready answer with
+    /// the truncation marker. The follow state reads in words, never
+    /// colour: the title names it, and each status cell still pairs
+    /// its glyph with its word.
+    fn home_peek_screen(width: u16, height: u16, ascii: bool, name: &str) {
+        use crate::home::HomeState;
+        use crate::model::{PeekDoc, PeekLine};
+        let mut app = App::default();
+        app.snapshot = Some(fixture_snapshot());
+        app.footer = Some(Footer::Ok { age_s: 3 });
+        app.selected = Some("agent-b2".to_string());
+        app.peek.open = true;
+        app.home = HomeState {
+            focus: crate::layout::Pane::Peek,
+            ..HomeState::default()
+        };
+        app.peek.shown = Some(crate::peek::PeekTarget {
+            repo: "repo-b".to_string(),
+            number: 7,
+            role: Some("worker".to_string()),
+        });
+        app.peek.doc = Some(PeekDoc {
+            state: "ready".to_string(),
+            lines: vec![
+                PeekLine {
+                    at: "19:40:00".to_string(),
+                    text: "curve summary written".to_string(),
+                },
+                PeekLine {
+                    at: "19:40:01".to_string(),
+                    text: "review pass started".to_string(),
+                },
+                PeekLine {
+                    at: "19:40:02".to_string(),
+                    text: "waiting on the checks".to_string(),
+                },
+            ],
+            truncated: true,
+        });
+        let mut terminal = backend(width, height);
+        draw_home(&mut terminal, &app, ascii).unwrap();
+        let out = rendered(&terminal);
+        for marker in [
+            "7 things need you (2 running, 1 waiting, 1 held).",
+            "data as of 19:42:16, 3 s old",
+            "Peek: repo-b#7 worker running m1 (following)",
+            "19:40:00 curve summary written",
+            "Older lines are in the session file.",
+        ] {
+            let head = truncate_line(marker, width, ascii);
+            assert!(
+                out.contains(&head),
+                "{name}: the buffer keeps {head:?}, got {out:?}"
+            );
+        }
+        if width >= 80 {
+            // The open pane takes what is left: Needs you and Running
+            // now keep their rows beside and above it.
+            for marker in ["Needs you", "Running now"] {
+                assert!(
+                    out.contains(marker),
+                    "{name}: the lists keep their rows, got {out:?}"
+                );
+            }
+        }
+        assert!(
+            out.contains("Tab") && out.contains('?'),
+            "{name}: the hint bar stays fixed on the bottom row, got {out:?}"
+        );
+        check_screen(name, &out);
+    }
+
+    /// The T3 Home matrix with the peek pane open: the three spec
+    /// widths in unicode and ASCII. The Home-composed screens after
+    /// both tickets merge land with the follow-up; these pin the
+    /// pane open at every width first.
+    #[test]
+    fn home_peek_screens_pin_the_open_pane() {
+        for (width, height) in [(80u16, 24u16), (120, 40), (60, 20)] {
+            home_peek_screen(
+                width,
+                height,
+                false,
+                &format!("home-peek-{width}x{height}-unicode.txt"),
+            );
+            home_peek_screen(
+                width,
+                height,
+                true,
+                &format!("home-peek-{width}x{height}-ascii.txt"),
+            );
+        }
+    }
+
+    /// One full-screen agent view through the real draw path: the
+    /// fixture app on the selected agent, with the pane open and a
+    /// ready answer. The header names the ticket, the role, the
+    /// server's status word, the model and the stage; the peek below
+    /// reads at full size.
+    fn agent_screen(width: u16, height: u16, ascii: bool, name: &str) {
+        use crate::app::Screen;
+        use crate::model::{PeekDoc, PeekLine};
+        let mut app = App::default();
+        app.snapshot = Some(fixture_snapshot());
+        app.footer = Some(Footer::Ok { age_s: 3 });
+        app.selected = Some("agent-b2".to_string());
+        app.screen = Screen::Agent;
+        app.peek.open = true;
+        app.peek.shown = Some(crate::peek::PeekTarget {
+            repo: "repo-b".to_string(),
+            number: 7,
+            role: Some("worker".to_string()),
+        });
+        app.peek.doc = Some(PeekDoc {
+            state: "ready".to_string(),
+            lines: vec![
+                PeekLine {
+                    at: "19:40:00".to_string(),
+                    text: "curve summary written".to_string(),
+                },
+                PeekLine {
+                    at: "19:40:01".to_string(),
+                    text: "review pass started".to_string(),
+                },
+            ],
+            truncated: false,
+        });
+        let mut terminal = backend(width, height);
+        draw_home(&mut terminal, &app, ascii).unwrap();
+        let out = rendered(&terminal);
+        for marker in [
+            "Agent repo-b#7 worker",
+            "running, model m1, stage Working, round 1",
+            "Peek: repo-b#7 worker running m1 (following)",
+            "19:40:00 curve summary written",
+        ] {
+            let head = truncate_line(marker, width, ascii);
+            assert!(
+                out.contains(&head),
+                "{name}: the buffer keeps {head:?}, got {out:?}"
+            );
+        }
+        assert!(
+            out.contains("q back") || out.contains("q Esc"),
+            "{name}: the agent bar names the way back, got {out:?}"
+        );
+        check_screen(name, &out);
+    }
+
+    #[test]
+    fn agent_screens_pin_the_header_and_full_size_peek() {
+        agent_screen(80, 24, false, "agent-80x24-unicode.txt");
+        agent_screen(80, 24, true, "agent-80x24-ascii.txt");
+    }
+
     #[test]
     fn home_too_small_names_the_real_size() {
         use crate::home::HomeState;
         let doc = fixture_snapshot();
-        let lines =
-            crate::home::home_lines(&HomeState::default(), Some(&doc), None, 0, 39, 12, false);
+        let lines = crate::home::home_lines(
+            &HomeState::default(),
+            Some(&doc),
+            None,
+            0,
+            39,
+            12,
+            false,
+            &[],
+        );
         assert_eq!(
             lines,
             vec!["terminal too small: needs 40x12, has 39x12".to_string()]
@@ -1009,6 +1262,99 @@ mod tests {
         assert!(
             out.contains("10 s old"),
             "a tick redraws the as-of age, got {out:?}"
+        );
+    }
+
+    #[test]
+    fn tab_or_p_to_peek_makes_the_request_and_closing_stops_it() {
+        // Tab or `p` to Peek makes the peek request go out, and
+        // closing it stops it: the main loop drives `step` for every
+        // keypress, the mirrored ask follows, and the worker polls
+        // only while the pane is on screen (zero calls closed).
+        use crate::app::Event;
+        use crate::model::{PeekDoc, PeekLine};
+        let mut app = App::default();
+        app.snapshot = Some(fixture_snapshot());
+        app.footer = Some(Footer::Ok { age_s: 3 });
+        app.selected = Some("agent-b2".to_string());
+        let mut terminal = backend(80, 24);
+        assert_eq!(
+            crate::peek::ask_for(&app),
+            None,
+            "closed: the worker makes zero calls"
+        );
+        let effects = step(
+            &mut app,
+            Event::Key {
+                key: "p".to_string(),
+            },
+            &mut terminal,
+            false,
+        );
+        assert!(effects.is_empty(), "opening parks no fetch itself");
+        assert!(app.peek.open, "`p` opens the pane");
+        assert_eq!(app.home.focus, crate::layout::Pane::Peek);
+        let want = crate::peek::PeekTarget {
+            repo: "repo-b".to_string(),
+            number: 7,
+            role: Some("worker".to_string()),
+        };
+        assert_eq!(
+            crate::peek::ask_for(&app),
+            Some(want.clone()),
+            "the worker's next tick fetches the ticketed selection"
+        );
+        // The worker's answer folds back through the same `step`,
+        // and the buffer shows the pane under the lists.
+        step(
+            &mut app,
+            Event::PeekFetched {
+                target: want,
+                result: Ok(PeekDoc {
+                    state: "ready".to_string(),
+                    lines: vec![PeekLine {
+                        at: "19:40:00".to_string(),
+                        text: "curve summary written".to_string(),
+                    }],
+                    truncated: false,
+                }),
+            },
+            &mut terminal,
+            false,
+        );
+        let out = rendered(&terminal);
+        assert!(
+            out.contains("Peek: repo-b#7 worker running m1 (following)"),
+            "the buffer shows the live pane, got {out:?}"
+        );
+        assert!(
+            out.contains("19:40:00 curve summary written"),
+            "the fetched text reaches the screen, got {out:?}"
+        );
+        assert!(
+            out.contains("Running now"),
+            "the lists keep their rows above the pane, got {out:?}"
+        );
+        // Closing stops the poll: the ask goes quiet and the pane
+        // leaves the screen.
+        step(
+            &mut app,
+            Event::Key {
+                key: "p".to_string(),
+            },
+            &mut terminal,
+            false,
+        );
+        assert!(!app.peek.open, "a second `p` closes the pane");
+        assert_eq!(
+            crate::peek::ask_for(&app),
+            None,
+            "closed: the worker makes zero calls again"
+        );
+        let out = rendered(&terminal);
+        assert!(
+            !out.contains("Peek: repo-b#7"),
+            "the closed pane leaves the screen, got {out:?}"
         );
     }
 }

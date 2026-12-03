@@ -1,0 +1,24 @@
+Agent repo-b#7 worker
+running, model m1, stage Working, round 1
+Peek: repo-b#7 worker running m1 (following)
+19:40:00 curve summary written
+19:40:01 review pass started
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+q back  Esc close  r refetch  ? this help
