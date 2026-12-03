@@ -2204,7 +2204,8 @@ mod tests {
         assert_eq!(app.selected.as_deref(), Some("agent-a9"));
         assert_eq!(app.home.focus, Pane::Agents);
         // `:theme light` switches the theme, `:ascii` the glyphs,
-        // `:help` the overlay, and an unknown line stays quiet.
+        // `:help` the overlay, and an unknown line answers with
+        // the no-match line instead of staying quiet.
         for (keys, check) in [
             (
                 vec![":", "t", "h", "e", "m", "e", " ", "l", "i", "g", "h", "t"],

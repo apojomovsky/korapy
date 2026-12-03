@@ -145,26 +145,59 @@ pub fn matches_for(snapshot: Option<&Snapshot>, query: &str, fold_ended: bool) -
 /// `query` in `line`, non-overlapping and in order. The draw path
 /// styles these spans bold and reversed (never colour alone), so a
 /// match reads without colour too. An empty query matches nothing.
+///
+/// The ranges index the original `line` chars, never a lowercased
+/// copy: some mappings change the length (`İ` lowercases to two
+/// chars), so lowercased indexes would slice the wrong span or run
+/// past the end and panic the draw path. Matching compares each
+/// original char's lowercase expansion in turn, which accepts
+/// exactly the same matches as comparing the concatenated
+/// expansions, while every span stays a valid slice of `line`.
 pub fn match_spans(line: &str, query: &str) -> Vec<(usize, usize)> {
     if query.is_empty() {
         return Vec::new();
     }
-    let lower_line: Vec<char> = line.to_lowercase().chars().collect();
     let needle: Vec<char> = query.to_lowercase().chars().collect();
-    if needle.is_empty() || needle.len() > lower_line.len() {
+    if needle.is_empty() {
         return Vec::new();
     }
+    let orig: Vec<char> = line.chars().collect();
     let mut spans = Vec::new();
     let mut at = 0;
-    while at + needle.len() <= lower_line.len() {
-        if lower_line[at..at + needle.len()] == needle[..] {
-            spans.push((at, at + needle.len()));
-            at += needle.len();
-        } else {
-            at += 1;
+    while at < orig.len() {
+        match match_end_at(&orig, at, &needle) {
+            Some(end) => {
+                spans.push((at, end));
+                at = end;
+            }
+            None => at += 1,
         }
     }
     spans
+}
+
+/// The end index of a match starting at `start`, or `None`: every
+/// char of the needle must equal the concatenated per-char
+/// lowercase expansions of `orig[start..end]`, so the returned end
+/// is always an original-char boundary within bounds.
+fn match_end_at(orig: &[char], start: usize, needle: &[char]) -> Option<usize> {
+    let mut want = 0;
+    let mut at = start;
+    while want < needle.len() && at < orig.len() {
+        for piece in orig[at].to_lowercase() {
+            if want < needle.len() && piece == needle[want] {
+                want += 1;
+            } else {
+                return None;
+            }
+        }
+        at += 1;
+    }
+    if want == needle.len() {
+        Some(at)
+    } else {
+        None
+    }
 }
 
 /// Step one match forward, wrapping around the list.
@@ -207,12 +240,10 @@ pub fn parse_command(input: &str) -> Command {
     }
     // The theme switch takes only a word-boundary `theme` plus a
     // valid name: `:theme-9` or `:themes` names a visible row and
-    // must stay a go-to query, and `:theme neon` falls through to
-    // the go-to path so the no-match line answers instead of
-    // silence.
-    if text == "theme" {
-        return Command::Unknown(text.to_string());
-    }
+    // stays a go-to query, and anything else starting with `theme`
+    // (an unknown name like `:theme neon`, or the bare `:theme`
+    // with no name) falls through to the go-to path so the
+    // no-match line answers instead of silence.
     if let Some(rest) = text.strip_prefix("theme") {
         if rest.starts_with(char::is_whitespace) {
             let name = rest.trim();
@@ -523,6 +554,26 @@ mod tests {
     }
 
     #[test]
+    fn match_spans_index_the_original_chars() {
+        // `İ` (U+0130) lowercases to two chars (`i` plus a combining
+        // dot), so a lowercased copy runs one char longer than the
+        // line: indexes from that copy would slice the wrong span
+        // here, or run past the end and panic the draw path. The
+        // spans stay native to the line instead.
+        let line = "İ worker";
+        let spans = match_spans(line, "worker");
+        assert_eq!(spans, vec![(2, 8)]);
+        // Every span slices the original chars, exactly as
+        // `row_line` slices them: no wrong span, no panic.
+        let chars: Vec<char> = line.chars().collect();
+        for (start, end) in &spans {
+            let _ = &chars[*start..*end];
+        }
+        assert_eq!(match_spans("İ", "İ"), vec![(0, 1)]);
+        assert_eq!(match_spans("İ", "i\u{307}"), vec![(0, 1)]);
+    }
+
+    #[test]
     fn next_and_prev_wrap_around() {
         assert_eq!(next_index(0, 0), 0);
         assert_eq!(prev_index(0, 0), 0);
@@ -578,11 +629,19 @@ mod tests {
             Command::Unknown(String::new()),
             "an empty submit stays quiet"
         );
+    }
+
+    #[test]
+    fn a_bare_theme_answers_instead_of_staying_quiet() {
+        // A bare `:theme` with no name is a go-to query like any
+        // other non-command text, so the no-match line answers (or
+        // a row named like it jumps) instead of silence.
         assert_eq!(
             parse_command("theme"),
-            Command::Unknown("theme".to_string()),
-            "a bare theme with no name stays quiet"
+            Command::GoTo("theme".to_string()),
+            "a bare theme with no name answers, never silent"
         );
+        assert_eq!(parse_command(":theme"), Command::GoTo("theme".to_string()));
     }
 
     #[test]
