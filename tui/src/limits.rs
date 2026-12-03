@@ -107,14 +107,19 @@ pub fn loop_chip(
 /// The chip line: the loop chip plus every limits verdict chip the
 /// server sent, each in brackets, in document order. Chips carry no
 /// counts the server did not send; a chip the tone table never saw
-/// stays off the screen, like the web's verdict filter.
+/// stays off the screen, like the web's verdict filter. The server
+/// repeats the loop pause inside the verdict (`_held_chips` emits
+/// `Loop paused` / `Loop frozen`), so when the derived pause chip
+/// shows those two server texts stay off: the pause still reads
+/// once, and the `N ticket(s) held` chips keep their place.
 pub fn chip_line(snapshot: &Snapshot) -> String {
-    let mut chips: Vec<String> = Vec::new();
-    if let Some(chip) = loop_chip(
+    let loop_chip = loop_chip(
         snapshot.holds.as_ref(),
         snapshot.plan.as_ref(),
         drive_paused(snapshot),
-    ) {
+    );
+    let mut chips: Vec<String> = Vec::new();
+    if let Some(chip) = loop_chip.as_deref() {
         chips.push(format!("[{chip}]"));
     }
     if let Some(limits) = snapshot.limits.as_ref() {
@@ -124,9 +129,19 @@ pub fn chip_line(snapshot: &Snapshot) -> String {
             }
             if let Some(text) = chip.text.as_deref() {
                 let text = clean(text);
-                if !text.is_empty() {
-                    chips.push(format!("[{text}]"));
+                if text.is_empty() {
+                    continue;
                 }
+                // The duplication only exists when the pause shows:
+                // a running countdown never coincides with a server
+                // loop chip, so a verbatim pause text then stays on
+                // the line like any other server-sent chip.
+                if loop_chip.as_deref() == Some(words::LOOP_PAUSED)
+                    && (text == "Loop paused" || text == "Loop frozen")
+                {
+                    continue;
+                }
+                chips.push(format!("[{text}]"));
             }
         }
     }
@@ -136,17 +151,23 @@ pub fn chip_line(snapshot: &Snapshot) -> String {
 /// One data-problem line per unreadable source behind the verdict
 /// and limits cards, in `HOME_SECTIONS` order. Missing sections read
 /// as no reading, never as a failure: only a built `{"error"}` body
-/// prints a line.
+/// prints a line. `github` is a panel section holding a plain
+/// document, so its error body reads through the same `{"error"}`
+/// rule in its `HOME_SECTIONS` position, mirroring the web's
+/// `problemNotices` loop.
 pub fn data_problem_lines(snapshot: &Snapshot) -> Vec<String> {
     let mut lines = Vec::new();
     for section in HOME_SECTIONS {
-        if snapshot.section_is_error(section) {
+        let is_error = if section == "github" {
+            snapshot
+                .github
+                .as_ref()
+                .is_some_and(|github| value_is_error(github).is_some())
+        } else {
+            snapshot.section_is_error(section)
+        };
+        if is_error {
             lines.push(words::data_problem_home_line(section));
-        }
-    }
-    if let Some(github) = snapshot.github.as_ref() {
-        if value_is_error(github).is_some() {
-            lines.push(words::data_problem_home_line("github"));
         }
     }
     lines
@@ -616,6 +637,96 @@ mod t4_tests {
         assert!(
             !line.contains("brand-new") && !line.contains("no tone"),
             "an unknown tone stays off the screen, got {line:?}"
+        );
+    }
+
+    #[test]
+    fn a_server_loop_pause_chip_never_doubles_the_derived_chip() {
+        // The server repeats the loop pause inside `limits.verdict`
+        // (`_held_chips` emits `Loop paused` / `Loop frozen`), so a
+        // real paused snapshot would chip the pause twice without the
+        // skip: once derived, once verbatim.
+        let mut doc = fixture_snapshot();
+        if let Some(holds) = doc.holds.as_mut() {
+            holds.loop_state.paused = Some(true);
+        }
+        if let Some(limits) = doc.limits.as_mut() {
+            limits.verdict.push(VerdictChip {
+                tone: Some("held".to_string()),
+                text: Some("Loop paused".to_string()),
+            });
+            limits.verdict.push(VerdictChip {
+                tone: Some("held".to_string()),
+                text: Some("1 ticket held".to_string()),
+            });
+        }
+        let line = chip_line(&doc);
+        assert_eq!(
+            line.matches("[Loop paused]").count(),
+            1,
+            "the pause chips once, got {line:?}"
+        );
+        assert!(
+            line.contains("[1 ticket held]"),
+            "held-ticket chips keep their place, got {line:?}"
+        );
+    }
+
+    #[test]
+    fn a_server_frozen_chip_never_doubles_the_derived_pause() {
+        // Frozen reads as the derived `Loop paused` chip, so the
+        // server's `Loop frozen` verdict text stays off the line.
+        let mut doc = fixture_snapshot();
+        if let Some(holds) = doc.holds.as_mut() {
+            holds.loop_state.paused = None;
+            holds.loop_state.frozen = Some(true);
+        }
+        if let Some(limits) = doc.limits.as_mut() {
+            limits.verdict.push(VerdictChip {
+                tone: Some("held".to_string()),
+                text: Some("Loop frozen".to_string()),
+            });
+        }
+        let line = chip_line(&doc);
+        assert!(
+            line.contains("[Loop paused]") && !line.contains("Loop frozen"),
+            "frozen names the pause once, got {line:?}"
+        );
+    }
+
+    #[test]
+    fn a_running_loop_keeps_a_verbatim_pause_text_it_did_not_derive() {
+        // The skip only applies when the derived chip is present: a
+        // running loop leaves a server `Loop paused` text alone.
+        let mut doc = fixture_snapshot();
+        if let Some(limits) = doc.limits.as_mut() {
+            limits.verdict.push(VerdictChip {
+                tone: Some("held".to_string()),
+                text: Some("Loop paused".to_string()),
+            });
+        }
+        let line = chip_line(&doc);
+        assert!(
+            line.contains("next pass") && line.contains("[Loop paused]"),
+            "no derived chip means no skip, got {line:?}"
+        );
+    }
+
+    #[test]
+    fn the_github_line_prints_in_home_sections_position() {
+        // The web `problemNotices` loop walks `HOME_SECTIONS` in
+        // order, so a `github` error body prints 5th, after `quota`.
+        let text = std::fs::read_to_string(repo_root().join("docs/assets/dashboard-fixture.json"))
+            .expect("fixture reads");
+        let mut value: serde_json::Value = serde_json::from_str(&text).expect("fixture parses");
+        value["quota"] = serde_json::json!({"error": "boom"});
+        value["github"] = serde_json::json!({"error": "boom"});
+        let doc: Snapshot = serde_json::from_value(value).expect("error shapes parse");
+        let lines = data_problem_lines(&doc);
+        assert_eq!(lines.len(), 2, "one line per failed source, got {lines:?}");
+        assert!(
+            lines[0].contains("quota") && lines[1].contains("github"),
+            "github prints in HOME_SECTIONS position, got {lines:?}"
         );
     }
 
