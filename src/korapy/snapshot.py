@@ -1257,6 +1257,13 @@ def collect_kwargs() -> dict:
     except Exception as exc:  # noqa: BLE001 - one broken reader must not break the rest
         quota_view = exc
     try:
+        pass_gap_s = drivestate.period_s(resolved["drive.period"])
+    except (KeyError, TypeError, ValueError):
+        # A settings table that never heard of `drive.period` (or a
+        # gap that no longer parses) reads the shipped gap downstream:
+        # the snapshot degrades one countdown, never the section.
+        pass_gap_s = None
+    try:
         drive_view = drivestate.drive_status(
             now=now,
             max_starts=resolved["drive.max_starts_per_day"],
@@ -1266,6 +1273,7 @@ def collect_kwargs() -> dict:
             freeze_path=freeze.freeze_path(),
             day_path=drivestate.day_path(),
             lock_path=drivestate.lock_path(),
+            period_s=pass_gap_s,
         )
     except Exception as exc:  # noqa: BLE001 - one broken reader must not break the rest
         drive_view = exc

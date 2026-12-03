@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from korapy import cli, drive, drivehub, paths, units
+from korapy import cli, drive, drivehub, drivestate, paths, units
 
 
 def proc(stdout="", stderr="", returncode=0):
@@ -292,6 +292,40 @@ class PeriodSetting(unittest.TestCase):
                 self.assertEqual(ctx.exception.exit_code, 4)
                 with self.assertRaises(drive.settings.SettingsError):
                     drive.settings.resolve(host={"drive.period": period}, project={}, env={})
+
+
+class PeriodSeconds(unittest.TestCase):
+    def test_the_shipped_gap_is_five_minutes_in_seconds(self):
+        self.assertEqual(drivestate.period_s(drive.TIMER_GAP), 300)
+
+    def test_plain_timespans_convert_to_seconds(self):
+        cases = {
+            "5min": 300,
+            "30min": 1800,
+            "1min": 60,
+            "90s": 90,
+            "300": 300,
+            "1h": 3600,
+            "1h 30min": 5400,
+            "1.5h": 5400,
+            "1min 30s": 90,
+            "500ms": 0,
+        }
+        for period, seconds in cases.items():
+            with self.subTest(period=period):
+                self.assertEqual(drivestate.period_s(period), seconds)
+
+    def test_nonsense_periods_raise_before_anything_is_written(self):
+        for period in ("", "   ", "5 bananas", "-5min", "5min-", "min", "*:0/5"):
+            with self.subTest(period=period):
+                with self.assertRaises(ValueError):
+                    drivestate.period_s(period)
+
+    def test_every_accepted_gap_converts(self):
+        for period in ("5min", "90s", "1h 30min", "300", "1.5h", "30min", "1min"):
+            with self.subTest(period=period):
+                drive.timer_text(period)
+                self.assertGreater(drivestate.period_s(period), 0)
 
 
 class InstallTimer(unittest.TestCase):
