@@ -331,6 +331,10 @@ class PullsLookupPassTest(unittest.TestCase):
             "repos/app/pulls?state=open&sort=updated&direction=asc&per_page=100",
             [],
         )
+        gh.add(
+            "repos/app/pulls?state=closed&sort=updated&direction=desc&per_page=100",
+            [],
+        )
         adapter = ghtracker.GithubTracker(gh)
         code, out, _ = self.run_pass(
             store,
@@ -343,8 +347,8 @@ class PullsLookupPassTest(unittest.TestCase):
         )
         self.assertEqual(code, 0)
         pulls_calls = [call for call in gh.calls if call[1].startswith("repos/app/pulls?")]
-        self.assertEqual(len(pulls_calls), 1)
-        self.assertIn("pulls calls 1", out)
+        self.assertEqual(len(pulls_calls), 2)
+        self.assertIn("pulls calls 2", out)
 
     def test_a_pass_with_no_fetchable_candidate_lists_nothing(self):
         store = stored(self.db, [("app", 7, "closed")])
