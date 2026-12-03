@@ -178,6 +178,12 @@ class AddHostTest(StoreCase):
         self.assertIsNone(hub.verify_token(self.store, ""))
         self.assertIsNone(hub.verify_token(self.store, None))
 
+    def test_mistyped_token_verifies_to_nobody_not_a_bare_type_error(self):
+        self.add_host()
+        for presented in (b"t", 0, 123, ["t"]):
+            with self.subTest(presented=presented):
+                self.assertIsNone(hub.verify_token(self.store, presented))
+
 
 class GrantTest(StoreCase):
     def setUp(self):
