@@ -1872,6 +1872,8 @@ def merged_since_for(repo, numbers, claims_by_key, *, now: float) -> float:
     time raises ``TypeError`` instead of paging history without a
     bound.
     """
+    # Defense in depth against untyped callers passing None despite
+    # the annotation: fail closed instead of paging history unbounded.
     if now is None:
         raise TypeError("merged_since_for needs the pass time: no bound without now")
     starts = []
