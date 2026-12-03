@@ -37,8 +37,8 @@ REVIEWS_DIRNAME = "reviews"
 #: role can back a record. The spelling agrees with `prompts.ROLES`
 #: and with the role leaves the drive starts; `test_reviewrecord`
 #: pins the three together, so a rename fails there instead of
-#: silently unproving every review. `drive` still spells roles
-#: inline at its call sites.
+#: silently unproving every review. `drive` spells the role through
+#: this constant, and the same test fails on any inline copy.
 REVIEWER_ROLE = "reviewer"
 
 
