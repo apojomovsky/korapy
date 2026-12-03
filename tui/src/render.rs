@@ -1348,8 +1348,9 @@ mod tests {
         let out = rendered(&terminal);
         // The lists size first: their markers and the peek title hold
         // at every width. The peek body shows where the lists leave
-        // rows for it (80x24 and 120x40); at 60x20 the lists fill the
-        // body and the title carries the pane alone.
+        // rows for it (80x24 and 120x40); at 60x20 the lists keep
+        // every head and all but one agent row, and the title carries
+        // the pane with one line.
         for marker in [
             "7 things need you (2 running, 1 waiting, 1 held).",
             "data as of 19:42:16, 3 s old",
@@ -1389,9 +1390,11 @@ mod tests {
     }
 
     /// One Home screen with a long peek tail through the real draw
-    /// path: a 40-line answer at 80x24. The lists size first, so
-    /// Needs you and Running now keep every row and the peek takes
-    /// only what is left.
+    /// path: a 40-line answer at 80x24, 120x40 and 60x20. The lists
+    /// size first, so Needs you and Running now keep every row and
+    /// the peek takes only what is left; at 60x20 the body cannot
+    /// hold the compacted lists beside even the peek minimum, so
+    /// exactly one agent row scrolls there.
     fn home_peek_long_screen(width: u16, height: u16, ascii: bool, name: &str) {
         use crate::home::HomeState;
         use crate::model::{PeekDoc, PeekLine};
@@ -1437,6 +1440,8 @@ mod tests {
         home_peek_long_screen(80, 24, true, "home-peek-long-80x24-ascii.txt");
         home_peek_long_screen(120, 40, false, "home-peek-long-120x40-unicode.txt");
         home_peek_long_screen(120, 40, true, "home-peek-long-120x40-ascii.txt");
+        home_peek_long_screen(60, 20, false, "home-peek-long-60x20-unicode.txt");
+        home_peek_long_screen(60, 20, true, "home-peek-long-60x20-ascii.txt");
     }
 
     /// The T3 Home matrix with the peek pane open: the three spec

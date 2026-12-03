@@ -1174,15 +1174,15 @@ pub fn home_frame(
     // and its rows, so a narrow row never splits). The row priority
     // is the lists first (every row), then the hint bar (already
     // fixed above the body), then the open peek (what the user just
-    // asked to open), then Limits, which collapses to its title (or
-    // its first meter row if one row is spare) while the peek is
-    // open and is never drawn at the expense of a list row or the
-    // peek minimum. While Limits holds focus it still needs its
+    // asked to open), then Limits, which collapses to its title plus
+    // at most its first meter row while the peek is open (a lone
+    // spare row never survives the list minimums, so a title alone
+    // reaches no size) and is never drawn at the expense of a list
+    // row or the peek minimum. While Limits holds focus it still needs its
     // title, its rule and at least one row to take focus: Tab only
     // parks where all three can show.
     const NEEDS_MIN: usize = 4;
     const AGENTS_MIN: usize = 4;
-    const LISTS_MIN: usize = NEEDS_MIN + AGENTS_MIN;
     // One pane block is its title, its focus rule (the focused
     // pane only: an unfocused title carries no rule) and its rows.
     let needs_rule_h = usize::from(state.focus == Pane::NeedsYou);
@@ -1251,17 +1251,17 @@ pub fn home_frame(
     } else if lists_natural + peek_min <= body {
         (peek.len() + peek_rule_h).min(body.saturating_sub(lists_natural))
     } else {
-        let mut take = (peek.len() + peek_rule_h).min(body.saturating_sub(LISTS_MIN));
-        if take == 0 && state.focus == Pane::Peek && body > 0 {
-            take = (peek.len() + peek_rule_h).min(body);
-        }
-        // The overflow branch keeps the same minimum as the
-        // natural branch: the lists shrink, scroll or hide instead
-        // of the open pane vanishing while it still polls.
-        if take < peek_min {
-            take = peek_min.min(body);
-        }
-        take
+        // Overflow: the lists alone (compacted) already fill the
+        // body, so the peek takes only the rows the lists do not
+        // need, never fewer than its minimum, capped at its
+        // natural length. Only when even the minimum does not fit
+        // alongside the natural lists do the lists scroll, losing
+        // as few rows as possible. The minimum keeps a drawn pane
+        // whenever the body holds one, so the open pane never
+        // vanishes while it still polls.
+        let peek_natural = peek.len() + peek_rule_h;
+        let leftover = body.saturating_sub(lists_natural);
+        peek_natural.min(peek_min.max(leftover)).min(body)
     };
     // The lists hide entirely when nothing is left (the focused
     // peek owns the body) instead of crowding one row in.
@@ -3197,57 +3197,167 @@ mod tests {
 
     #[test]
     fn a_long_peek_leaves_every_list_row_drawn() {
-        // The lists size first: with a 40-line peek open, and with
-        // the pane closed, every Needs-you head and every
-        // Running-now row is still drawn at 80x24 and 120x40, the
-        // peek taking only what is left and Limits collapsing to its
-        // title (or hiding) instead of dropping a list row. The
-        // Running-now block is searched on its own: the same ticket
-        // text also appears in Needs you, so the joined screen cannot
-        // prove every agent row fits. At 60x20 the body holds 16 rows
-        // while the unfolded lists need 15 and even the peek minimum
-        // needs 2, so the lists scroll under the cursor there by
-        // design; the sweep below pins the minimums at that size.
+        // The lists size first: with a short or a 40-line peek
+        // open, and with the pane closed, every Needs-you head and
+        // every Running-now row is still drawn at 80x24 and 120x40,
+        // folded or not, the peek taking only what is left and
+        // Limits collapsing (to its title plus at most one row, or
+        // hiding) instead of dropping a list row. The Running-now
+        // block is searched on its own: the same ticket text also
+        // appears in Needs you, so the joined screen cannot prove
+        // every agent row fits. At 60x20 the body holds 16 rows
+        // while the compacted lists need 15 and even the peek
+        // minimum needs 2, so exactly one list row scrolls under the
+        // cursor there by design; the optimum test below pins that
+        // minimum loss at that size.
         let doc = fixture_doc();
-        let mut peek = vec!["Peek: repo-b#7 worker running (following)".to_string()];
-        peek.extend((0..40).map(|n| format!("19:40:{n:02} tail line {n}")));
+        let mut long = vec!["Peek: repo-b#7 worker running (following)".to_string()];
+        long.extend((0..40).map(|n| format!("19:40:{n:02} tail line {n}")));
+        let mut short = vec!["Peek: repo-b#7 worker running (following)".to_string()];
+        short.extend((0..3).map(|n| format!("19:40:0{n} tail line {n}")));
         for (width, height) in [(80u16, 24u16), (120, 40)] {
-            for open in [true, false] {
+            for fold in [false, true] {
+                for (kind, peek) in [("short", &short), ("long", &long)] {
+                    for open in [true, false] {
+                        let state = HomeState {
+                            focus: Pane::Agents,
+                            fold_ended: fold,
+                            ..HomeState::default()
+                        };
+                        let lines: &[String] = if open { peek } else { &[] };
+                        let frame = home_frame(
+                            &state,
+                            Some(&doc),
+                            Some("agent-b2"),
+                            3,
+                            width,
+                            height,
+                            false,
+                            lines,
+                            "",
+                        );
+                        let tag = format!("{width}x{height} fold={fold} {kind} open={open}");
+                        let needs = frame.needs_block().join("\n");
+                        for item in needs_items(&doc) {
+                            let head = item.title.as_deref().unwrap_or("");
+                            assert!(
+                                needs.contains(head),
+                                "{tag}: the needs-you row {head:?} stays drawn, got {needs:?}"
+                            );
+                        }
+                        let agents = frame.agents_block().join("\n");
+                        for row in agent_rows(&doc, fold) {
+                            let reference = ticket_ref(row);
+                            assert!(
+                                agents.contains(&reference),
+                                "{tag}: the running-now row {reference:?} stays drawn, got {agents:?}"
+                            );
+                        }
+                        if fold {
+                            assert!(
+                                agents.contains("1 ended"),
+                                "{tag}: the folded ended line stays drawn, got {agents:?}"
+                            );
+                        }
+                        // Exactly one focus rule rides on the focused
+                        // list pane while the peek stays open beside it.
+                        let rules = [
+                            frame.needs_rule.is_some(),
+                            frame.agents_rule.is_some(),
+                            frame.peek_rule.is_some(),
+                        ]
+                        .into_iter()
+                        .filter(|on| *on)
+                        .count();
+                        assert_eq!(rules, 1, "{tag}: one focus rule only");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn overflow_sizes_lose_only_one_list_row() {
+        // At 60x20 the body holds 16 rows (20 minus the 3 header
+        // rows and the hint bar) while the compacted lists need 15
+        // and even the peek minimum needs 2: 15 + 2 = 17 > 16, so
+        // the lists must scroll, and the overflow branch loses as
+        // few rows as possible, exactly one content line. Every
+        // Needs-you head stays, the open peek keeps its title and one
+        // line, Limits hides, and exactly one focus rule shows.
+        // Folded, every agent row stays and only the folded ended
+        // summary scrolls; unfolded, four of the five rows stay with
+        // the selection visible. (The closed 60x20 frame is T2's
+        // reserve path and still scrolls there too; this ticket owns
+        // the open pane only.)
+        let doc = fixture_doc();
+        let mut long = vec!["Peek: repo-b#7 worker running (following)".to_string()];
+        long.extend((0..40).map(|n| format!("19:40:{n:02} tail line {n}")));
+        let mut short = vec!["Peek: repo-b#7 worker running (following)".to_string()];
+        short.extend((0..3).map(|n| format!("19:40:0{n} tail line {n}")));
+        for fold in [false, true] {
+            for (kind, peek) in [("short", &short), ("long", &long)] {
                 let state = HomeState {
                     focus: Pane::Agents,
-                    fold_ended: false,
+                    fold_ended: fold,
                     ..HomeState::default()
                 };
-                let lines: &[String] = if open { &peek } else { &[] };
                 let frame = home_frame(
                     &state,
                     Some(&doc),
                     Some("agent-b2"),
                     3,
-                    width,
-                    height,
+                    60,
+                    20,
                     false,
-                    lines,
+                    peek,
                     "",
                 );
+                let tag = format!("60x20 fold={fold} {kind} open");
                 let needs = frame.needs_block().join("\n");
                 for item in needs_items(&doc) {
                     let head = item.title.as_deref().unwrap_or("");
                     assert!(
                         needs.contains(head),
-                        "{width}x{height} open={open}: the needs-you row {head:?} stays drawn, got {needs:?}"
+                        "{tag}: the needs-you row {head:?} stays drawn, got {needs:?}"
                     );
                 }
                 let agents = frame.agents_block().join("\n");
-                for row in agent_rows(&doc, false) {
-                    let reference = ticket_ref(row);
-                    assert!(
-                        agents.contains(&reference),
-                        "{width}x{height} open={open}: the running-now row {reference:?} stays drawn, got {agents:?}"
-                    );
+                assert!(
+                    agents.contains("repo-b#7"),
+                    "{tag}: the selected row stays drawn, got {agents:?}"
+                );
+                // Four of five content lines: every folded agent row,
+                // or four of five unfolded rows.
+                assert_eq!(
+                    frame.agents_rows.len(),
+                    4,
+                    "{tag}: only one list row scrolls, got {agents:?}"
+                );
+                if fold {
+                    for reference in ["repo-a#41", "repo-b#7", "repo-a#42", "repo-a#40"] {
+                        assert!(
+                            agents.contains(reference),
+                            "{tag}: the running-now row {reference:?} stays drawn, got {agents:?}"
+                        );
+                    }
+                } else {
+                    for reference in ["repo-a#41", "repo-b#7", "repo-a#42"] {
+                        assert!(
+                            agents.contains(reference),
+                            "{tag}: the running-now row {reference:?} stays drawn, got {agents:?}"
+                        );
+                    }
                 }
-                // Exactly one focus rule rides on the focused list
-                // pane while the peek stays open beside it.
+                assert!(
+                    !frame.peek_title.is_empty() && frame.peek_rows.len() == 1,
+                    "{tag}: the open peek keeps its title and one line, got {:?}",
+                    frame.peek_rows
+                );
+                assert!(
+                    frame.limits_title.is_empty() && frame.limits_rows.is_empty(),
+                    "{tag}: Limits hides instead of taking a list row"
+                );
                 let rules = [
                     frame.needs_rule.is_some(),
                     frame.agents_rule.is_some(),
@@ -3256,10 +3366,7 @@ mod tests {
                 .into_iter()
                 .filter(|on| *on)
                 .count();
-                assert_eq!(
-                    rules, 1,
-                    "{width}x{height} open={open}: one focus rule only"
-                );
+                assert_eq!(rules, 1, "{tag}: one focus rule only");
             }
         }
     }
