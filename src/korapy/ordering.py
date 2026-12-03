@@ -5,8 +5,8 @@ wait oldest first, then the project, repo and number for
 determinism. A project opting into ``milestone_first`` instead orders
 by milestone first, but only among its own candidates. Every helper
 here is pure: it reads only the candidate it is given. ``drive`` owns
-the gate that consumes this order; it re-exports the public names so
-existing readers keep working.
+the gate that consumes this order; it re-exports ``GateInput``,
+``milestone_suffix`` and ``order`` so existing readers keep working.
 """
 
 import datetime
