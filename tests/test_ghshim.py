@@ -279,6 +279,7 @@ class RedactionTest(unittest.TestCase):
             (["--hostname", "example.com", "pr", "view", "12"], ["pr", "view"]),
             (["--repo", "o/r", "auth", "status"], ["auth", "status"]),
             (["--repo", "o/r", "api", "graphql"], ["api", "graphql"]),
+            (["--repo", "o/r", "-R", "p/q", "pr", "merge", "12"], ["pr", "merge"]),
         ):
             with self.subTest(argv=argv):
                 self.assertEqual(ghshim.short_argv(argv), want)
@@ -392,6 +393,7 @@ class ShapeTest(unittest.TestCase):
             ["-Ro/r", "api", "graphql", "-f", "query={ viewer { login } }"],
             ["--repo=o/r", "api", "graphql", "-f", "query={ viewer { login } }"],
             ["--hostname", "example.com", "api", "graphql", "-f", "query={ viewer { login } }"],
+            ["--repo", "o/r", "-R", "p/q", "api", "graphql", "-f", "query={ viewer { login } }"],
         ):
             with self.subTest(argv=argv):
                 self.assertEqual(ghshim.shape_for(argv), "viewer")
