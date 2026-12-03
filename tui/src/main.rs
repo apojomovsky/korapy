@@ -1631,6 +1631,113 @@ mod tests {
     }
 
     #[test]
+    fn a_manual_refetch_forces_a_version_poll_while_refused() {
+        // While an API refusal holds the worker polls the version
+        // route only: `r` bypasses the version backoff and re-checks
+        // at once instead of polling the snapshot.
+        use std::sync::Mutex as StdMutex;
+        let versions: Arc<StdMutex<Vec<std::time::Instant>>> = Arc::new(StdMutex::new(Vec::new()));
+        let snapshots: Arc<StdMutex<Vec<std::time::Instant>>> = Arc::new(StdMutex::new(Vec::new()));
+        let seen_versions = Arc::clone(&versions);
+        let seen_snapshots = Arc::clone(&snapshots);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap().to_string();
+        let server = thread::spawn(move || {
+            // One immediate version re-check plus the forced one;
+            // no snapshot GET is ever due while refused.
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                if reader.read_line(&mut first).unwrap_or(0) == 0 {
+                    return;
+                }
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    if line.trim_end().is_empty() {
+                        break;
+                    }
+                }
+                let body = if first.starts_with("GET /v1/version ") {
+                    seen_versions
+                        .lock()
+                        .unwrap()
+                        .push(std::time::Instant::now());
+                    "{\"api\":1,\"schema_version\":11}".to_string()
+                } else {
+                    seen_snapshots
+                        .lock()
+                        .unwrap()
+                        .push(std::time::Instant::now());
+                    "{\"schema_version\":11}".to_string()
+                };
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                if stream.write_all(reply.as_bytes()).is_err() {
+                    return;
+                }
+            }
+        });
+        let client = Client::loopback(&addr).expect("loopback client");
+        let (tx, rx) = mpsc::channel();
+        let (wake_tx, wake_rx) = mpsc::channel();
+        let refetch = Arc::new(AtomicBool::new(false));
+        let _worker = spawn_fetcher(
+            tx,
+            client,
+            60,
+            Arc::new(Mutex::new(None)),
+            Arc::new(AtomicBool::new(true)),
+            PeekInputs {
+                slot: Arc::new(Mutex::new(None)),
+                refresh: Arc::new(Mutex::new(None)),
+                wake: wake_rx,
+            },
+            Arc::clone(&refetch),
+        );
+        // The refused worker re-checks at once on its first pass,
+        // then backs off: the debounce wakes after it stay quiet
+        // with no extra version GET.
+        let first = rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the first refused re-check answers");
+        assert!(matches!(first, Event::Version { .. }));
+        thread::sleep(Duration::from_millis(350));
+        assert_eq!(versions.lock().unwrap().len(), 1);
+        let pressed = std::time::Instant::now();
+        refetch.store(true, Ordering::SeqCst);
+        let _ = wake_tx.send(());
+        let event = rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the forced re-check answers within one second");
+        assert!(
+            matches!(event, Event::Version { .. }),
+            "the forced poll is a version re-check, got {event:?}"
+        );
+        assert_eq!(versions.lock().unwrap().len(), 2);
+        let checked = versions.lock().unwrap();
+        assert!(
+            checked[1].duration_since(pressed) < Duration::from_secs(1),
+            "`r` re-checks within one second while refused"
+        );
+        drop(checked);
+        assert!(
+            snapshots.lock().unwrap().is_empty(),
+            "no snapshot GET while refused, even on `r`"
+        );
+        drop(wake_tx);
+        let _ = server.join();
+    }
+
+    #[test]
     fn no_version_recheck_while_the_interval_holds() {
         // The backoff takes no selection and no ask: a whole interval
         // of debounce-slice wakes stays quiet, so an unchanged
