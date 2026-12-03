@@ -630,6 +630,19 @@ def repo_names(root):
     return entry_names(read_project(root), project_path)
 
 
+def abs_clone(root, clone):
+    """A clone path as an absolute path, resolved against the ops root.
+
+    The one resolver for a relative `clone.path`: every reader joins
+    the ops root and normalizes here, so the worktree base, the
+    recorded clone ground, the launch target and both doctors never
+    disagree after a one-sided normalization edit.
+    """
+    if os.path.isabs(clone):
+        return os.path.normpath(clone)
+    return os.path.normpath(os.path.join(root, clone))
+
+
 def match_covering(table, root, clone, project_name):
     """The ``[[repo]]`` entry name whose ``clone.path`` covers ``clone``.
 
@@ -648,8 +661,7 @@ def match_covering(table, root, clone, project_name):
         path = values.get("clone.path")
         if not path:
             continue
-        if not os.path.isabs(path):
-            path = os.path.normpath(os.path.join(root, path))
+        path = abs_clone(root, path)
         if os.path.realpath(path) == want:
             matched.append(name)
     if len(matched) > 1:

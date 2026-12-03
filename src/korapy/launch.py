@@ -194,12 +194,9 @@ def target(root, repo, env=None, flags=None):
     path = resolved["clone.path"]
     if not path:
         raise LaunchError(f"repo {repo!r} has no clone.path in korapy.toml")
-    if os.path.isabs(path):
-        clone = os.path.normpath(path)
-    elif root:
-        clone = os.path.normpath(os.path.join(root, path))
-    else:
+    if not os.path.isabs(path) and not root:
         raise LaunchError(f"clone.path {path!r} is relative and there is no ops root")
+    clone = settings.abs_clone(root, path)
     if not os.path.exists(os.path.join(clone, ".git")):
         raise LaunchError(f"{clone} is not a git clone (repo {repo!r})")
     return Target(

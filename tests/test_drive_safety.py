@@ -384,6 +384,7 @@ class CrashTest(unittest.TestCase):
     def passing(self, store, launcher, **fields):
         crash = fields.pop("crash_after_launch", False)
         mirror_crash = fields.pop("crash_in_mirror", False)
+        interrupt = fields.pop("interrupt_after_launch", False)
         out, err = io.StringIO(), io.StringIO()
         params = dict(self.paths)
         params.update(fields)
@@ -405,6 +406,9 @@ class CrashTest(unittest.TestCase):
                 code = call()
         elif mirror_crash:
             with mock.patch.object(drive.mirror, "push_repos", side_effect=RuntimeError("boom")):
+                code = call()
+        elif interrupt:
+            with mock.patch.object(drive, "handle_stuck", side_effect=KeyboardInterrupt("stopped")):
                 code = call()
         else:
             code = call()
@@ -578,6 +582,79 @@ class CrashTest(unittest.TestCase):
         with open(self.paths["day_path"], encoding="utf-8") as handle:
             counted = json.load(handle)
         self.assertEqual(counted["starts"], 2)
+
+    def test_no_launcher_clean_and_crash_passes_agree_on_skips(self):
+        first_db = os.path.join(self.tmp.name, "board-one.sqlite")
+        first = stored(first_db, [("app", 7, "open")])
+        self.addCleanup(first.close)
+        code, _, _ = self.passing(
+            first,
+            None,
+            found=[("blue", [("app", 7, "start")])],
+            now=NOW,
+        )
+        self.assertEqual(code, 0)
+        clean_end = journal_lines(self.paths["journal_path"])[-1]
+        self.assertEqual(clean_end["event"], "pass_end")
+        self.assertEqual(clean_end["started"], 0)
+
+        os.remove(self.paths["journal_path"])
+        second_db = os.path.join(self.tmp.name, "board-two.sqlite")
+        second = stored(second_db, [("app", 7, "open")])
+        self.addCleanup(second.close)
+        code, _, err = self.passing(
+            second,
+            None,
+            found=[("blue", [("app", 7, "start")])],
+            now=NOW,
+            agent_states={},
+            crash_after_launch=True,
+        )
+        self.assertEqual(code, 4)
+        self.assertIn("boom", err)
+        crash_end = journal_lines(self.paths["journal_path"])[-1]
+        self.assertEqual(crash_end["event"], "pass_end")
+        self.assertEqual(crash_end["started"], 0)
+        self.assertEqual(crash_end["skipped_by_reason"], clean_end["skipped_by_reason"])
+        self.assertEqual(clean_end["skipped_by_reason"], {"skip": 1})
+
+    def test_interrupt_after_launches_ends_pass_and_reraises(self):
+        store = stored(self.db, [("app", 7, "open"), ("app", 8, "open")])
+        self.addCleanup(store.close)
+        launcher = FakeLauncher()
+        with self.assertRaises(KeyboardInterrupt):
+            self.passing(
+                store,
+                launcher,
+                found=[("blue", [("app", 7, "start"), ("app", 8, "start")])],
+                now=NOW,
+                agent_states={},
+                interrupt_after_launch=True,
+            )
+        entries = journal_lines(self.paths["journal_path"])
+        starts = [entry for entry in entries if entry["event"] == "start"]
+        self.assertEqual([entry["ticket"] for entry in starts], ["app#7", "app#8"])
+        end = entries[-1]
+        self.assertEqual(end["event"], "pass_end")
+        self.assertEqual(end["exit"], 4)
+        self.assertEqual(end["started"], 2)
+
+    def test_crash_without_journal_returns_usage_and_writes_nothing(self):
+        store = stored(self.db, [("app", 7, "open"), ("app", 8, "open")])
+        self.addCleanup(store.close)
+        launcher = FakeLauncher()
+        code, _, err = self.passing(
+            store,
+            launcher,
+            found=[("blue", [("app", 7, "start"), ("app", 8, "start")])],
+            now=NOW,
+            agent_states={},
+            crash_after_launch=True,
+            journal_path=None,
+        )
+        self.assertEqual(code, 4)
+        self.assertIn("boom", err)
+        self.assertFalse(os.path.exists(self.paths["journal_path"]))
 
 
 class OrphanReleaseCountTest(unittest.TestCase):
