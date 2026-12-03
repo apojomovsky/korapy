@@ -845,7 +845,7 @@ mod tests {
         );
         let errored = Snapshot {
             agents: Some(Section::Error {
-                error: "boom".to_string(),
+                error: Some("boom".to_string()),
             }),
             ..Default::default()
         };
@@ -1029,7 +1029,7 @@ mod tests {
         assert!(!state.unknown);
         let errored = Snapshot {
             agents: Some(Section::Error {
-                error: "boom".to_string(),
+                error: Some("boom".to_string()),
             }),
             ..Default::default()
         };
@@ -1659,7 +1659,7 @@ mod tests {
         );
         let errored = Snapshot {
             tickets: Some(Section::Error {
-                error: "boom".to_string(),
+                error: Some("boom".to_string()),
             }),
             ..Default::default()
         };

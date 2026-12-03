@@ -298,11 +298,13 @@ fn update_event(app: &mut App, event: Event) -> Vec<Effect> {
             peek::on_fetched(&mut app.peek, &target, result, current.as_ref());
             Vec::new()
         }
-        Event::Resize { height, .. } => {
+        Event::Resize { width, height } => {
             // The renderer learns the same size from the terminal;
             // the state mirrors it here so `Ctrl-d`/`Ctrl-u`/PgDn/PgUp
-            // move half of the real screen, not the default.
+            // move half of the real screen, not the default, and so
+            // the Tab cycle can skip a pane that draws no block.
             app.home.view_height = (height as usize).max(1);
+            app.home.view_width = (width as usize).max(1);
             Vec::new()
         }
     }
@@ -581,6 +583,22 @@ fn update_key(app: &mut App, key: &str) -> Vec<Effect> {
     dispatch(app, lookup(mode, key).or_else(|| lookup(Mode::Home, key)))
 }
 
+/// The peek pane's current lines for the Home focus probe: the same
+/// text the frame lays out, so Tab skips exactly the panes the screen
+/// hides. Row counts never depend on the width or the glyph set, so
+/// the mirrored size and the stored glyph set do.
+fn peek_probe_lines(app: &App) -> Vec<String> {
+    if !app.peek.open {
+        return Vec::new();
+    }
+    peek::render(
+        &app.peek,
+        app.snapshot.as_ref(),
+        app.home.view_width.max(1),
+        app.ascii,
+    )
+}
+
 /// Run one resolved action: app-level transitions stay here, and
 /// each pane group dispatches to its slot's stub handler so T2, T3
 /// and later tickets never edit the same match arm.
@@ -617,6 +635,9 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
             (other, _) => return peek::on_action(&mut app.peek, other, None),
         }
     }
+    // The Home focus probe sizes these lines; rendering them once per
+    // dispatch keeps Tab, Enter and `gp` on the rows the screen shows.
+    let peek = peek_probe_lines(app);
     match action {
         Some(Action::BackOrQuit) => {
             // The help overlay backs out first: `?` then `q` closes
@@ -656,12 +677,14 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
         }
         Some(Action::Open) => {
             // Enter on a needs-you item jumps to its agent row first
-            // (doctor and limit items, which name no ticket, stay
-            // quiet until T4 draws Limits); Enter on a Running now
-            // row opens the full-screen agent view for the selected
-            // agent (which opens the peek pane too, so the view is
-            // live). Enter stays quiet on the peek pane and on the
-            // agent view itself.
+            // (a limit item, which names no ticket, focuses Limits
+            // instead; a doctor finding stays put, its why and do
+            // live on Needs you); Enter on a Running now row opens
+            // the full-screen agent view for the selected agent
+            // (which opens the peek pane too, so the view is live).
+            // Enter stays quiet on the peek pane and on the agent
+            // view itself. T3 owns peek fetching, so a peek focus
+            // stays quiet here.
             if app.screen == Screen::Home && app.home.focus == crate::layout::Pane::NeedsYou {
                 match home::need_enter_target(
                     app.snapshot.as_ref(),
@@ -672,11 +695,24 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
                         app.selected = Some(id);
                         app.home.focus = crate::layout::Pane::Agents;
                     }
-                    // Doctor and limit items name no ticket and
-                    // Limits draws no pane until T4: Enter stays
-                    // quiet instead of focusing a pane the screen
-                    // never shows.
-                    home::NeedTarget::Limits | home::NeedTarget::None => {}
+                    // Limit items name no ticket: Enter focuses the
+                    // Limits pane that shows their sentence, but only
+                    // through the one Tab predicate, so focus never
+                    // parks where no title, rule and row can show.
+                    // Enter on Running now stays quiet until T3 draws
+                    // the agent view, so a following `q` still quits
+                    // instead of backing out.
+                    home::NeedTarget::Limits => {
+                        if home::limits_takes_focus(
+                            &app.home,
+                            app.snapshot.as_ref(),
+                            app.selected.as_deref(),
+                            &peek,
+                        ) {
+                            app.home.focus = crate::layout::Pane::Limits;
+                        }
+                    }
+                    home::NeedTarget::None => {}
                 }
             } else if app.screen == Screen::Home
                 && app.home.focus == crate::layout::Pane::Agents
@@ -786,7 +822,7 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
                 &mut app.selected,
                 app.snapshot.as_ref(),
                 home_action,
-                app.peek.open,
+                &peek,
             )
         }
         Some(home_action) => home::on_action(
@@ -794,7 +830,7 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
             &mut app.selected,
             app.snapshot.as_ref(),
             home_action,
-            app.peek.open,
+            &peek,
         ),
     }
 }
@@ -1109,10 +1145,10 @@ mod tests {
     }
 
     #[test]
-    fn enter_on_a_doctor_item_stays_quiet_until_t4() {
-        // Doctor and limit items name no ticket: Enter resolves a
-        // Limits target, but Limits draws no pane until T4, so the
-        // app layer keeps it quiet instead of moving focus.
+    fn enter_on_a_doctor_item_stays_on_needs_you() {
+        // A doctor finding names no ticket, but its why and do live
+        // on Needs you and the Limits pane shows no doctor text, so
+        // Enter stays put instead of parking focus elsewhere.
         use crate::layout::Pane;
         use crate::model::Section;
         let mut app = app_with_snapshot();
@@ -1130,6 +1166,92 @@ mod tests {
         assert_eq!(press(&mut app, "Enter"), Vec::new());
         assert_eq!(app.home.focus, Pane::NeedsYou);
         assert_eq!(app.screen, Screen::Home);
+    }
+
+    fn limit_snapshot() -> crate::model::Snapshot {
+        use crate::model::{NeedsYou, NeedsYouItem, Quota, QuotaProvider, QuotaWindow, Section};
+        use std::collections::BTreeMap;
+        crate::model::Snapshot {
+            quota: Some(Section::Data(Quota {
+                providers: BTreeMap::from([(
+                    "provider-a".to_string(),
+                    QuotaProvider {
+                        state: Some("ok".to_string()),
+                        windows: BTreeMap::from([(
+                            "weekly".to_string(),
+                            QuotaWindow {
+                                used_pct: Some(42.0),
+                            },
+                        )]),
+                        stale: None,
+                        ..Default::default()
+                    },
+                )]),
+            })),
+            needs_you: Some(Section::Data(NeedsYou {
+                items: vec![NeedsYouItem {
+                    kind: Some("limit-blocked".to_string()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn enter_on_a_limit_item_focuses_limits_while_it_draws() {
+        // A limit item names no ticket but reads its sentence in the
+        // Limits pane, so Enter parks focus there through the one
+        // Tab predicate.
+        use crate::layout::Pane;
+        let mut app = app_with_snapshot();
+        app.snapshot = Some(limit_snapshot());
+        assert!(crate::home::limits_takes_focus(
+            &app.home,
+            app.snapshot.as_ref(),
+            app.selected.as_deref(),
+            &[]
+        ));
+        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert_eq!(app.home.focus, Pane::Limits);
+        assert_eq!(app.screen, Screen::Home);
+    }
+
+    #[test]
+    fn enter_on_a_limit_item_stays_put_when_limits_draws_nothing() {
+        // The overflow mirror of the Tab skip: thirty extra agent
+        // rows at 100x10 leave the body no Limits rows, so Enter
+        // stays on Needs you instead of parking focus where no
+        // title, rule and row can show.
+        use crate::layout::Pane;
+        use crate::model::{AgentRow, Section};
+        let mut app = app_with_snapshot();
+        let mut doc = limit_snapshot();
+        let mut agents = vec![AgentRow {
+            id: Some("agent-a9".to_string()),
+            status: Some("running".to_string()),
+            ..Default::default()
+        }];
+        for n in 0..30 {
+            agents.push(AgentRow {
+                id: Some(format!("agent-overflow-{n}")),
+                status: Some("running".to_string()),
+                ..Default::default()
+            });
+        }
+        doc.agents = Some(Section::Data(agents));
+        app.snapshot = Some(doc);
+        app.home.view_width = 100;
+        app.home.view_height = 10;
+        assert!(!crate::home::limits_takes_focus(
+            &app.home,
+            app.snapshot.as_ref(),
+            app.selected.as_deref(),
+            &[]
+        ));
+        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert_eq!(app.home.focus, Pane::NeedsYou);
     }
 
     #[test]
@@ -1736,6 +1858,7 @@ mod tests {
                 );
                 let rules = usize::from(frame.needs_rule.is_some())
                     + usize::from(frame.agents_rule.is_some())
+                    + usize::from(frame.limits_rule.is_some())
                     + usize::from(frame.peek_rule.is_some());
                 assert_eq!(
                     rules, 1,
@@ -2076,6 +2199,7 @@ mod tests {
         app.home.focus = crate::layout::Pane::Agents;
         app.home.fold_ended = false;
         assert_eq!(app.home.view_height, 20, "the default before any size");
+        assert_eq!(app.home.view_width, 80, "the default before any size");
         assert_eq!(
             update(
                 &mut app,
@@ -2087,6 +2211,7 @@ mod tests {
             Vec::new()
         );
         assert_eq!(app.home.view_height, 12);
+        assert_eq!(app.home.view_width, 80);
         assert_eq!(press(&mut app, "Ctrl-d"), Vec::new());
         assert_eq!(
             app.selected.as_deref(),
