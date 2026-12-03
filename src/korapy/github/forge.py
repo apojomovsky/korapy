@@ -441,7 +441,15 @@ def _parse_changed_file(item, number):
 class GithubForge:
     """``korapy.forge.Forge`` over ``gh api`` REST calls."""
 
-    def __init__(self, run, pacer=None, graphql_run=None, caller="drive", branch_cache=None):
+    def __init__(
+        self,
+        run,
+        pacer=None,
+        graphql_run=None,
+        caller="drive",
+        branch_cache=None,
+        priority=gh.LOOP_PRIORITY,
+    ):
         """``run(args)`` returns stdout and raises when ``gh`` fails.
 
         ``pacer`` meters the one GraphQL read (the review threads);
@@ -454,12 +462,16 @@ class GithubForge:
         repo-object call.
         ``caller`` names the call-log tag the review-threads read
         logs, so ``gh-calls`` attributes the verb that spent it.
+        ``priority`` is the bucket class the review-threads read
+        draws: loop reads stop at the reserve, agent and forge-action
+        forges spend it.
         """
         self._run = run
         self._pacer = pacer
         self._graphql_run = gh.run if graphql_run is None else graphql_run
         self._branch_cache = {} if branch_cache is None else branch_cache
         self._caller = caller
+        self._priority = priority
 
     def current_user(self) -> str:
         try:
@@ -588,7 +600,9 @@ class GithubForge:
         One GraphQL read (resolved state is GraphQL-only), taken only
         when a merge is evaluated. The shared GraphQL bucket meters
         it; a rate limit waits out the reported reset through the
-        reset-wait retry, like every other GraphQL read.
+        reset-wait retry, like every other GraphQL read. The read
+        draws the forge's bucket class: loop forges stop at the
+        reserve, agent and forge-action forges spend it.
         """
         if not _REPO.fullmatch(repo or ""):
             raise forge.ForgeError(f"unusable forge repo {repo!r}")
@@ -599,6 +613,7 @@ class GithubForge:
                 run=self._graphql_run,
                 pacer=self._pacer,
                 caller=self._caller,
+                priority=self._priority,
                 owner=owner,
                 name=name,
                 number=number,

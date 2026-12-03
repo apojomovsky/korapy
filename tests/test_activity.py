@@ -88,6 +88,18 @@ class MergePure(unittest.TestCase):
         merged = serve.merge_activity({"proj-a": [bad]}, {}, 9999999999.0)
         self.assertEqual(len(merged), 1)
 
+    def test_merge_since_boundary_is_inclusive(self):
+        import datetime
+
+        at = "2026-01-01T12:00:00+00:00"
+        since = datetime.datetime(2026, 1, 1, 12, 0, tzinfo=datetime.timezone.utc).timestamp()
+        merged = serve.merge_activity({"proj-a": [journal_at("edge", at)]}, {}, since)
+        self.assertEqual([row["text"] for row in merged], ["edge"])
+
+    def test_activity_limits_match_board_limits(self):
+        self.assertEqual(serve.ACTIVITY_LIMIT_DEFAULT, serve.BOARD_LIMIT_DEFAULT)
+        self.assertEqual(serve.ACTIVITY_LIMIT_MAX, serve.BOARD_LIMIT_MAX)
+
 
 class ActivityRoute(ServeCase):
     def start_activity(self, journals, events, shipped=None, **kwargs):
@@ -311,6 +323,40 @@ class CountReviewRounds(unittest.TestCase):
         self.assertEqual(serve.count_review_rounds("not a repo!", 7), 0)
         self.assertEqual(serve.count_review_rounds("app", 0), 0)
 
+    def test_unexpected_type_reads_zero(self):
+        self.assertEqual(serve.count_review_rounds("app", 7, sessions_root=123), 0)
+
+    def test_mistyped_rounds_read_zero_through_production_reader(self):
+        import os
+        from unittest import mock
+
+        from korapy import board, reviewrecord
+
+        with tempfile.TemporaryDirectory(prefix="korapy-activity-mistyped-") as tmp:
+            state_dir = os.path.join(tmp, "state")
+            sessions_dir = os.path.join(tmp, "sessions")
+            os.makedirs(state_dir)
+            os.makedirs(sessions_dir)
+            with mock.patch.dict(
+                os.environ, {"KORAPY_STATE": state_dir, "KORAPY_SESSIONS": sessions_dir}
+            ):
+                with board.open_store() as store:
+                    store.upsert_item(
+                        board.Item(
+                            repo="app",
+                            number=9,
+                            title="nine",
+                            state="closed",
+                            author="alice",
+                            tracker_updated_at=300.0,
+                        ),
+                        operators=["alice"],
+                        now=1000.0,
+                    )
+                with mock.patch.object(reviewrecord, "all_records", side_effect=TypeError("boom")):
+                    rows = serve.read_shipped()
+        self.assertEqual([(row["number"], row["rounds"]) for row in rows], [(9, 0)])
+
     def test_rounds_count_valid_records_whatever_the_verdict(self):
         import os
 
@@ -388,6 +434,54 @@ class ActivityFixtureContract(ServeCase):
             self.assertEqual(payload["entries"], activity["entries"])
             self.assertEqual(payload["shipped"], activity["shipped"])
             self.assertEqual(payload["total"], 1)
+        finally:
+            import os
+
+            os.unlink(path)
+
+    def test_fixture_mode_since_boundary_is_inclusive(self):
+        import datetime
+
+        at = "2026-01-01T12:00:00+00:00"
+        since = datetime.datetime(2026, 1, 1, 12, 0, tzinfo=datetime.timezone.utc).timestamp()
+        activity = {
+            "entries": [
+                {
+                    "project": "proj-a",
+                    "source": "journal",
+                    "at": at,
+                    "holder": "agent-1",
+                    "generation": 1,
+                    "kind": "note",
+                    "refs": [],
+                    "text": "edge",
+                },
+                {
+                    "project": "proj-a",
+                    "source": "journal",
+                    "at": "2026-01-01T10:00:00+00:00",
+                    "holder": "agent-1",
+                    "generation": 1,
+                    "kind": "note",
+                    "refs": [],
+                    "text": "old",
+                },
+            ],
+            "shipped": [],
+        }
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as handle:
+            json.dump({"activity": activity}, handle)
+            path = handle.name
+        try:
+            fixture = serve.fixture_activity(path)
+            server, _ = self.start_server(
+                FakeBuilder(healthy_doc()),
+                activity_fixture=fixture,
+            )
+            status, _, body = self.fetch(server, "GET", f"/v1/activity?since={since}")
+            self.assertEqual(status, 200)
+            payload = json.loads(body)
+            self.assertEqual([row["text"] for row in payload["entries"]], ["edge"])
         finally:
             import os
 

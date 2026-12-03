@@ -1236,6 +1236,7 @@ def graphql_with_reset_wait(
     sleep=None,
     stop=None,
     caller="drive",
+    priority: str = LOOP_PRIORITY,
     **variables,
 ) -> dict:
     """`graphql` under the reset-wait retry (docs/19, section 1).
@@ -1246,13 +1247,16 @@ def graphql_with_reset_wait(
     with, so an in-process caller waits the way a script would.
     `budget_s` defaults to the bound resolved once per process;
     `caller` names the call-log tag (default `"drive"`), shared by
-    every retried line including the reset read; tests inject a fake
-    clock, sleep, and stop. Like `paced_run_with_reset_wait`, the
-    guessed cooldown never lands while a retry manages the call: the
-    reported reset is the authority, while the bucket still charges
-    and still learns reported counts. The name is reserved for the
-    tag and is never sent as a variable, the way `graphql` reserves
-    `run`, `pacer`, `caller` and `priority`.
+    every retried line including the reset read; `priority` is the
+    bucket class (loop reads stop at the reserve, agent and
+    forge-action calls spend it), threaded through the GraphQL read
+    and the reset read alike; tests inject a fake clock, sleep, and
+    stop. Like `paced_run_with_reset_wait`, the guessed cooldown never
+    lands while a retry manages the call: the reported reset is the
+    authority, while the bucket still charges and still learns reported
+    counts. `caller` and `priority` are reserved for the seams and are
+    never sent as variables, the way `graphql` reserves `run`,
+    `pacer`, `caller` and `priority`.
     """
     from korapy.github.retry import run_with_reset_wait
 
@@ -1262,8 +1266,12 @@ def graphql_with_reset_wait(
 
     def attempt(call_args):
         if list(call_args) == ["api", "rate_limit"]:
-            return paced_run(list(call_args), run=raw, pacer=inner_pacer, caller=caller)
-        return graphql(query, run=raw, pacer=inner_pacer, caller=caller, **variables)
+            return paced_run(
+                list(call_args), run=raw, pacer=inner_pacer, caller=caller, priority=priority
+            )
+        return graphql(
+            query, run=raw, pacer=inner_pacer, caller=caller, priority=priority, **variables
+        )
 
     # The reset read answers `str` for the helper; the GraphQL attempt
     # answers the `data` dict, which is what the caller gets back. The

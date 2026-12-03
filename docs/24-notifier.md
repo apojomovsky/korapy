@@ -63,8 +63,9 @@ the signatures stay dependency-free:
 - `poll(cursor) -> (answers, cursor)`, where each answer carries a
   message id, the option-list generation and the chosen option index
   (section 1, Telegram), and the responder tag the transport reports.
-  The answer path verifies the responder against the configured
-  credentials (section 4) before mapping an answer onto
+  The answer path verifies the responder chat id and sender id
+  against the configured credentials (section 4) before mapping an
+  answer onto
   `decision.record`: an answer from anyone else is ignored, logged
   without its body, and records nothing.
 
@@ -111,7 +112,8 @@ Adapters:
   against the stored option list for the tapped generation: a tap
   whose generation no longer matches the stored one is stale, answers
   nothing, and reports which message is current. The adapter accepts
-  only answers whose chat matches the configured chat id (section 4);
+  only answers whose chat id and sender id both match the configured
+  credentials (section 4);
   anything else is ignored and logged without its body, and records
   nothing (section 2).
 - Later adapters (ntfy and others) implement the same two functions.
@@ -201,9 +203,10 @@ one-line-per-send log show (refusals and deferrals counted by reason):
 - PROPOSED `notify.quiet_hours`, default `23:00-07:00` local: sends
   inside the window wait for the window's end (decisions included;
   the digest stays readable). The window is one setting in one place,
-  read by the send path and reported by the status output. A deferred
-  send exits 1 with reason `deferred-quiet` and counts the deferral in
-  the status counters; it counts against `max_per_hour` and
+  read by the send path and reported by the `notify digest` footer.
+  A deferred send exits 1 with reason `deferred-quiet` and counts the
+  deferral in the footer and log counters; it counts against
+  `max_per_hour` and
   `max_per_day` only when it is actually sent after the window, never
   while waiting.
 - PROPOSED `notify.muted`, default empty: per-category mute
@@ -218,13 +221,15 @@ one-line-per-send log show (refusals and deferrals counted by reason):
 Every sent message is logged: one line per send (time, category, key,
 message id, outcome) beside the journal, so the maintainer can audit
 volume without re-reading chat. Bodies are built only from ticket
-refs, questions and options (section 1), which carry no secrets by
-construction; the token and the chat id never appear in a body and
-never in the log (section 4).
+refs, questions and options (section 1); that text is
+operator-authored and untrusted, so the log carries key, ids and
+outcome only, never body text. The token and the chat id never appear
+in a body and never in the log (section 4).
 
 ## 4. Secrets
 
-Secrets are never settings: the bot token and the chat id live in one
+Secrets are never settings: the bot token, the chat id, and the
+maintainer sender id live in one
 host file resolved through exactly one helper in `paths` (PROPOSED
 `notify_credentials_path`, defaulting under the config dir), with
 mode 0600. The send and poll paths read it at call time and keep no
@@ -232,7 +237,8 @@ copy; the value is never stored, never logged, and never leaves the
 host except toward the transport. A missing or unreadable file refuses
 the send with exit 4 (configuration), naming the path but nothing in
 it. The public repository contains no ids: no token, no chat id, no
-bot name. PROPOSED: the leak scan asserts the tree carries no
+sender id, no bot name. PROPOSED: the leak scan asserts the tree
+carries no
 token-shaped secret, like every other secret the tree refuses
 (T5 extends the staged scan, which today covers em-dash, conflict
 markers, emails, IPs and home paths).
@@ -286,8 +292,10 @@ docs-freshness rule.
   with fakes: one tap records exactly the comment a typed record would
   post (whole-line check, label removal, logbook); a stale-generation
   tap answers nothing and names the current message; an answer from a
-  chat other than the configured chat id is ignored, logged without
-  its body, and records nothing; no call passes the refusing network
+  chat other than the configured chat id, or from a sender other than
+  the configured sender id even when the chat matches, is ignored,
+  logged without its body, and records nothing; no call passes the
+  refusing network
   fake except through the seam.
 - T4: the controls. `notify.enabled` default false, quiet hours
   deferral, per-category mute, the hourly and daily caps with
@@ -303,7 +311,8 @@ docs-freshness rule.
   like any send, persists in the sent state when refused or deferred,
   is sent before new keys, and is retried, never dropped; an overlapping run
   exits 2 and sends nothing; each send appends exactly one log line
-  with no secret in it.
+  with key, ids and outcome only (no body text, no secret), even when
+  the ticket text contains a token-shaped string.
 - T5: secrets and the doctor row. `notify_credentials_path` through
   `paths`, read at call time, mode 0600, missing file exits 4 naming
   the path; a `notify-credentials` doctor row (fail when enabled
@@ -331,4 +340,3 @@ Options:
 1. long-poll getUpdates, no inbound port (recommended)
 2. webhook receiver (needs its own design)
 3. plain-text replies instead of buttons
-

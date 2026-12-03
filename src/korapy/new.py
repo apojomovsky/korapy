@@ -425,6 +425,7 @@ def _production_forge():
             args, caller="new", priority=gh.AGENT_PRIORITY, **kwargs
         ),
         caller="new",
+        priority=gh.AGENT_PRIORITY,
     )
 
 
