@@ -67,12 +67,16 @@ def _production_forge():
 
     The call log tag is `review`, apart from the drive loop's own
     `drive`, so `gh-calls` attributes the verb's calls on their own.
+    Reviews are productive calls, so they draw the agent class,
+    spending the reserve the loop's own reads stop at.
     """
     from korapy.github import forge as ghforge
     from korapy.github import gh
 
     return ghforge.GithubForge(
-        lambda args, **kwargs: gh.paced_run_with_reset_wait(args, caller="review", **kwargs),
+        lambda args, **kwargs: gh.paced_run_with_reset_wait(
+            args, caller="review", priority=gh.AGENT_PRIORITY, **kwargs
+        ),
         caller="review",
     )
 
