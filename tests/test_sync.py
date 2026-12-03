@@ -561,13 +561,48 @@ class ResyncTest(StoreCase):
         fake.items_break_after = 1
         result = sync.resync_repo(self.store, fake, REPO, operators=["alice"], now=T0)
         self.assertEqual(len(result.errors), 1)
-        self.assertEqual(result.cursor, tracker.format_cursor(T0 - 50))
-        self.assertEqual(self.store.get_cursor(REPO, sync.CURSOR_NAME), result.cursor)
+        self.assertIsNone(result.cursor)
+        self.assertIsNone(self.store.get_cursor(REPO, sync.CURSOR_NAME))
         row, _ = self.store.item(REPO, 2, now=T0)
         self.assertEqual(row.title, "New")
         for number in (1, 3):
             row, _ = self.store.item(REPO, number, now=T0)
             self.assertEqual(row.confidence, board.CONFIRMED)
+
+    def test_resync_error_keeps_old_cursor_and_next_pass_delivers_rest(self):
+        # A cut-short listing (a pacer refusal mid-walk reads the same
+        # way: the listing raises halfway) never advances the cursor
+        # past the unread items, so they arrive on the next pass
+        # instead of sitting below an advanced cursor for good (#809).
+        self.stored(1, title="Old", tracker_updated_at=T0 - 200)
+        self.store.set_cursor(REPO, sync.CURSOR_NAME, tracker.format_cursor(T0 - 200))
+        failing = FakeTracker(
+            [
+                reading(number=1, title="Old", updated_at=T0 - 200),
+                reading(number=2, title="New", updated_at=T0 - 50),
+                reading(number=3, title="Fresh", updated_at=T0),
+            ]
+        )
+        failing.items_break_after = 2
+        result = sync.resync_repo(self.store, failing, REPO, operators=["alice"], now=T0)
+        self.assertEqual(len(result.errors), 1)
+        self.assertEqual(result.cursor, tracker.format_cursor(T0 - 200))
+        self.assertEqual(
+            self.store.get_cursor(REPO, sync.CURSOR_NAME), tracker.format_cursor(T0 - 200)
+        )
+        whole = FakeTracker(
+            [
+                reading(number=1, title="Old", updated_at=T0 - 200),
+                reading(number=2, title="New", updated_at=T0 - 50),
+                reading(number=3, title="Fresh", updated_at=T0),
+            ]
+        )
+        result = sync.resync_repo(self.store, whole, REPO, operators=["alice"], now=T0)
+        self.assertEqual(result.errors, ())
+        self.assertEqual(result.items_seen, 3)
+        self.assertEqual(result.cursor, tracker.format_cursor(T0))
+        row, _ = self.store.item(REPO, 3, now=T0)
+        self.assertEqual(row.title, "Fresh")
 
     def test_resync_empty_listing_marks_everything_absent(self):
         self.stored(1)
@@ -588,6 +623,72 @@ class ResyncTest(StoreCase):
         self.assertIn(REPO, result.refused[0])
         row, _ = self.store.item(REPO, 1, now=T0)
         self.assertEqual(row.confidence, board.CONFIRMED)
+
+
+class PacerCutSyncTest(StoreCase):
+    """A pacer refusal mid-feed keeps the cursor; the next pass delivers.
+
+    The feed's first page lists on the agent class (a first sync
+    takes what it needs); when the bucket refuses the second page,
+    the sync keeps its cursor and the unread items arrive next pass
+    instead of sitting below an advanced cursor for good (#809).
+    """
+
+    def test_pacer_refusal_keeps_cursor_and_next_pass_delivers(self):
+        import json as jsonlib
+
+        from korapy.github import gh as ghmod
+        from korapy.github import tracker as ghtracker
+        from tests.test_tracker import item_payload
+
+        per_page = ghtracker.PER_PAGE
+        base = f"repos/{REPO}/issues?state=all&sort=updated&direction=asc&per_page={per_page}"
+        first = [
+            item_payload(number, updated_at=tracker.format_cursor(T0 + number))
+            for number in range(1, per_page + 1)
+        ]
+        tail = [
+            item_payload(
+                per_page + 1,
+                updated_at=tracker.format_cursor(T0 + per_page + 1),
+            )
+        ]
+        refusal = (
+            "loop share exhausted (1 points would dip into the "
+            "30-point reserve kept for agent calls; shortfall 1 "
+            "points, refill needs 1s); retry next pass"
+        )
+        priorities: list = []
+        pages: dict = {base: first, base + "&page=2": ghmod.GhError("unavailable", refusal)}
+
+        def run(args, priority="loop"):
+            priorities.append(priority)
+            answer = pages[args[1]]
+            if isinstance(answer, Exception):
+                raise answer
+            return jsonlib.dumps(answer)
+
+        adapter = ghtracker.GithubTracker(run)
+        result = sync.sync_repo(self.store, adapter, REPO, operators=["alice"], now=T0, cursor=None)
+        self.assertEqual(result.items_seen, 0)
+        self.assertEqual(len(result.errors), 1)
+        self.assertIn("loop share exhausted", result.errors[0])
+        self.assertIsNone(result.cursor)
+        self.assertIsNone(self.store.get_cursor(REPO, sync.CURSOR_NAME))
+        self.assertEqual(self.store.items(repo=REPO), [])
+        # The cut happened on the agent class: the first sync takes
+        # what it needs instead of failing at the loop reserve (both
+        # the full first page and the refused second page).
+        self.assertEqual(priorities, ["agent", "agent"])
+
+        pages[base + "&page=2"] = tail
+        result = sync.sync_repo(self.store, adapter, REPO, operators=["alice"], now=T0, cursor=None)
+        self.assertEqual(result.errors, ())
+        self.assertEqual(result.items_seen, per_page + 1)
+        self.assertEqual(result.cursor, tracker.format_cursor(T0 + per_page + 1))
+        self.assertEqual(self.store.get_cursor(REPO, sync.CURSOR_NAME), result.cursor)
+        rows = self.store.items(repo=REPO)
+        self.assertEqual(len(rows), per_page + 1)
 
 
 class AuditTest(StoreCase):

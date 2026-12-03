@@ -137,11 +137,15 @@ def _posted_statuses(payload, label):
 def _status_red(payload, label):
     """Whether the combined status answer already refuses the branch.
 
-    ``failure`` and ``error`` are red, as are ``pending`` and
-    ``expected`` while the answer carries posted statuses. A
-    ``pending`` or ``expected`` answer with no posted statuses is no
-    signal (see ``_posted_statuses``); ``success`` leaves the verdict
-    to the check runs. Anything else is ``ForgeError``, never a guess.
+    ``failure`` and ``error`` are red. ``success`` leaves the verdict
+    to the check runs. A ``pending`` or ``expected`` answer is red
+    only when one posted status already finished red (``failure`` or
+    ``error``); a pending answer whose posted statuses are all still
+    waiting (or that carries no posted statuses at all) carries no
+    completed failure, so the check runs decide instead (see
+    ``_posted_statuses``). Anything else (an unknown combined state,
+    or a posted status with no usable state) is ``ForgeError``, never
+    a guess.
     """
     state = payload.get("state")
     if state in ("failure", "error"):
@@ -149,28 +153,41 @@ def _status_red(payload, label):
     if state == "success":
         return False
     if state in ("pending", "expected"):
+        statuses = payload.get("statuses")
+        if isinstance(statuses, list):
+            for status in statuses:
+                sub = status.get("state") if isinstance(status, dict) else None
+                if sub in ("failure", "error"):
+                    return True
+                if not isinstance(sub, str):
+                    raise _shape(f"branch status for {label} has a bad status entry")
+            return False
         return _posted_statuses(payload, label) > 0
     raise _shape(f"branch status for {label} is {state!r}")
 
 
 def _check_runs_green(payload, label):
-    """Whether every check run on ``label`` reads as green.
+    """The check-run verdict for one page: True, False, or None.
 
-    A run still running (``status`` anything but ``completed``) reads
-    as not green, and a completed run reads as green only when its
-    ``conclusion`` is in ``_GREEN_CONCLUSIONS``. An empty run list
-    reads as green for the page: the caller (``_branch_runs_green``)
-    maps zero runs across all pages to unknown (None), never green,
-    so a branch with no checks at all never pauses the gate.
-    Anything but a list of objects with a string ``status`` (and, when
-    completed, a string ``conclusion``) is an unusable answer
-    (``ForgeError``), never a guess.
+    True reads as every run on the page completed green (a completed
+    run counts only when its ``conclusion`` is in
+    ``_GREEN_CONCLUSIONS``); False reads as a completed run with any
+    other conclusion (a failure is a failure, even beside runs still
+    in flight); None reads as at least one run still running
+    (``status`` anything but ``completed``) with no completed red.
+    An empty run list reads as True for the page: the caller
+    (``_branch_runs_green``) maps zero runs across all pages to
+    unknown (None), never green, so a branch with no checks at all
+    never pauses the gate. Anything but a list of objects with a
+    string ``status`` (and, when completed, a string ``conclusion``)
+    is an unusable answer (``ForgeError``), never a guess.
     """
     if not isinstance(payload, dict):
         raise _shape(f"check runs on {label} are not an object")
     runs = payload.get("check_runs")
     if not isinstance(runs, list):
         raise _shape(f"check runs on {label} are not a list")
+    running = False
     for run in runs:
         if not isinstance(run, dict):
             raise _shape(f"check run on {label} is not an object")
@@ -178,13 +195,14 @@ def _check_runs_green(payload, label):
         if not isinstance(status, str):
             raise _shape(f"check run on {label} has no status")
         if status != "completed":
-            return False
+            running = True
+            continue
         conclusion = run.get("conclusion")
         if not isinstance(conclusion, str):
             raise _shape(f"check run on {label} has no conclusion")
         if conclusion not in _GREEN_CONCLUSIONS:
             return False
-    return True
+    return None if running else True
 
 
 def _merge_sha(payload, number, state):
@@ -441,7 +459,15 @@ def _parse_changed_file(item, number):
 class GithubForge:
     """``korapy.forge.Forge`` over ``gh api`` REST calls."""
 
-    def __init__(self, run, pacer=None, graphql_run=None, caller="drive", branch_cache=None):
+    def __init__(
+        self,
+        run,
+        pacer=None,
+        graphql_run=None,
+        caller="drive",
+        branch_cache=None,
+        priority=gh.LOOP_PRIORITY,
+    ):
         """``run(args)`` returns stdout and raises when ``gh`` fails.
 
         ``pacer`` meters the one GraphQL read (the review threads);
@@ -454,12 +480,16 @@ class GithubForge:
         repo-object call.
         ``caller`` names the call-log tag the review-threads read
         logs, so ``gh-calls`` attributes the verb that spent it.
+        ``priority`` is the bucket class the review-threads read
+        draws: loop reads stop at the reserve, agent and forge-action
+        forges spend it.
         """
         self._run = run
         self._pacer = pacer
         self._graphql_run = gh.run if graphql_run is None else graphql_run
         self._branch_cache = {} if branch_cache is None else branch_cache
         self._caller = caller
+        self._priority = priority
 
     def current_user(self) -> str:
         try:
@@ -588,7 +618,9 @@ class GithubForge:
         One GraphQL read (resolved state is GraphQL-only), taken only
         when a merge is evaluated. The shared GraphQL bucket meters
         it; a rate limit waits out the reported reset through the
-        reset-wait retry, like every other GraphQL read.
+        reset-wait retry, like every other GraphQL read. The read
+        draws the forge's bucket class: loop forges stop at the
+        reserve, agent and forge-action forges spend it.
         """
         if not _REPO.fullmatch(repo or ""):
             raise forge.ForgeError(f"unusable forge repo {repo!r}")
@@ -599,6 +631,7 @@ class GithubForge:
                 run=self._graphql_run,
                 pacer=self._pacer,
                 caller=self._caller,
+                priority=self._priority,
                 owner=owner,
                 name=name,
                 number=number,
@@ -754,24 +787,28 @@ class GithubForge:
                 return index
             page += 1
 
-    def default_branch_green(self, repo: str) -> bool | None:
-        """Whether ``repo``'s default branch head is green, else unknown.
+    def default_branch_green(self, repo: str) -> bool | str | None:
+        """The default-branch reading for ``repo``: green, red, running, or unknown.
 
         Resolves the default branch through the repo object (a name
         this forge already resolved costs no second read), then reads
         its combined commit status and its check runs. The status
-        ``failure`` and ``error`` read as red, as do ``pending`` and
-        ``expected`` while the answer carries posted statuses; a
-        ``pending`` or ``expected`` answer with no posted statuses
+        ``failure`` and ``error`` read as red, as does a ``pending``
+        or ``expected`` answer with a posted status that already
+        finished red; a pending answer with no completed failure
         carries no status signal (the status endpoint never reflects
-        check runs), so the check runs decide instead. ``success``
-        needs green check runs too: either signal failing closed keeps
-        the gate shut. A head with no signal at all (a status with no
-        posted statuses, and no check runs) reads as unknown (None):
-        neither green nor red, so the gate stays open while reporting
-        it. The check-runs listing pages to a short page, so a head
-        with more runs than one page holds never reads green off a
-        truncated prefix. A missing branch, an empty answer, an
+        check runs), so the check runs decide instead. A completed
+        check run with a non-green conclusion reads as red (a failure
+        is a failure, even beside runs still in flight); runs all
+        still in flight with no completed red read as running
+        (``forge.RUNNING``): unknown, never red. ``success`` needs
+        green check runs too. A head with no signal at all (a status
+        with no posted statuses, and no check runs) reads as unknown
+        (None): neither green nor red, so the gate stays open while
+        reporting it. Only the head is read: earlier commits are never
+        consulted. The check-runs listing pages to a short page, so a
+        head with more runs than one page holds never reads settled
+        off a truncated prefix. A missing branch, an empty answer, an
         unknown state or an unusable page is ``ForgeError``, never a
         guess.
         """
@@ -803,16 +840,19 @@ class GithubForge:
         return None
 
     def _branch_runs_green(self, repo, ref):
-        """Whether every check run on the default-branch head reads green.
+        """The check-run verdict for the default-branch head.
 
-        Pages the check-runs listing to a short page and refuses on
-        the first page that is not all green, so a truncated listing
-        never passes. No runs at all reads as unknown (None), which
-        only the status verdict can still turn green; a malformed
-        page is ``ForgeError``, never a guess.
+        Pages the check-runs listing to a short page: True when every
+        run completed green, False on the first completed red (a
+        failure is a failure, so paging keeps reading past running
+        pages), ``forge.RUNNING`` when runs are still in flight with
+        no completed red, None when no runs exist at all (only the
+        status verdict can still turn that green). A malformed page is
+        ``ForgeError``, never a guess.
         """
         page = 1
         seen = 0
+        running = False
         while True:
             try:
                 payload = json.loads(
@@ -824,11 +864,16 @@ class GithubForge:
                 raise
             except Exception as err:
                 raise forge.ForgeError(f"unusable branch check runs for {repo}: {err}") from err
-            if not _check_runs_green(payload, repo):
+            verdict = _check_runs_green(payload, repo)
+            if verdict is False:
                 return False
+            if verdict is None:
+                running = True
             seen += len(payload["check_runs"])
             if len(payload["check_runs"]) < PER_PAGE:
-                return True if seen else None
+                if not seen:
+                    return None
+                return forge.RUNNING if running else True
             page += 1
 
     def linked_issues(self, body: str) -> list[int]:

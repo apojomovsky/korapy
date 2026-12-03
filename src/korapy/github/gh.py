@@ -319,12 +319,13 @@ GRAPHQL_CALL_COST = 3.0
 #: conservative on both scales).
 GRAPHQL_MUTATION_COST = 5.0
 #: Sustained use caps at 3600 points per hour (72% of the primary
-#: budget), leaving the rest for traffic outside the bucket. Capacity
-#: 120 covers the largest measured single-pass burst (a cold pass at 74
-#: points plus a full archived-inclusive read at 36) with headroom,
-#: while bounding the machine-wide burst to a small fraction of the
-#: secondary cap even when every call is a mutation.
-GRAPHQL_CAPACITY = 120.0
+#: budget), leaving the rest for traffic outside the bucket. The one
+#: capacity literal lives here: `DEFAULT_BUCKET_CAPACITY` below names
+#: the same points for the settings layer (a test pins the two
+#: together with the pass allowance), so a pass that spent its whole
+#: allowance still fits the bucket, while a smaller bucket fails loop
+#: reads at the reserve and starves the later steps.
+GRAPHQL_CAPACITY = 330.0
 GRAPHQL_REFILL_PER_MIN = 60.0
 GRAPHQL_MAX_WAIT_S = 120.0
 GRAPHQL_COOLDOWN_S = 60.0
@@ -351,6 +352,19 @@ REST_WRITE_COST = 5.0
 REPORTED_LIMIT = 5000.0
 #: The pacer state key per reported resource ("rest" is the REST word).
 _RESOURCE_KEYS = {"core": "core_tokens", "rest": "core_tokens", "graphql": "graphql_tokens"}
+#: The bucket-capacity setting: points the shared bucket holds. The
+#: default fits one full pass's read allowance plus the reserve, so a
+#: normal pass never fails at the reserve on a full bucket; the
+#: drive pass refuses to start (exit 4) when the configured capacity
+#: cannot hold the pass allowance plus the reserve.
+BUCKET_CAPACITY_SETTING = "github.bucket_capacity"
+#: The default capacity: the default pass allowance (300) plus the
+#: loop reserve (30), naming `GRAPHQL_CAPACITY` above instead of
+#: repeating its literal. It duplicates `drive.DEFAULT_REST_MAX_CALLS`
+#: because the settings layer owns each default beside its check and
+#: `gh` cannot import the drive; `tests/test_github_bucket.py` pins
+#: all three together, so change them at once.
+DEFAULT_BUCKET_CAPACITY = int(GRAPHQL_CAPACITY)
 #: The refill-rate setting: points a minute the shared bucket refills.
 #: The pass's read allowance spends against this bucket rate, so a
 #: refill slower than a pass spends reads starves the later projects.
@@ -377,6 +391,37 @@ def _check_refill_per_min(value):
             f"({REPORTED_LIMIT:g} points an hour allows at most {most}/min)"
         )
     return value
+
+
+def _check_bucket_capacity(value) -> int:
+    """One configured bucket capacity for the settings layer.
+
+    A positive integer, and larger than the reserve kept for agent
+    and forge-action calls: a bucket at or below the reserve could
+    never serve a loop read, so it is a configuration error, not a
+    bucket. The drive pass additionally refuses a capacity below its
+    own allowance plus the reserve, where both settings meet.
+    """
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"must be an integer, not {value!r}")
+    if value <= int(LOOP_RESERVE_POINTS):
+        raise ValueError(
+            f"must hold more than the {LOOP_RESERVE_POINTS:g}-point reserve "
+            f"kept for agent calls, not {value!r} "
+            f"(one normal pass needs {DEFAULT_BUCKET_CAPACITY})"
+        )
+    return value
+
+
+settings.register(
+    BUCKET_CAPACITY_SETTING,
+    int,
+    DEFAULT_BUCKET_CAPACITY,
+    "points the shared GitHub bucket holds (at least one pass's "
+    "drive.rest_max_calls plus the agent reserve; smaller fails the "
+    "pass at the reserve, so the pass refuses to start instead)",
+    check=_check_bucket_capacity,
+)
 
 
 settings.register(
@@ -433,6 +478,63 @@ def reset_default_refill_per_min() -> None:
     _process_refill_per_min = None
 
 
+def bucket_capacity(resolved=None) -> int:
+    """The effective bucket capacity: the one reader of `github.bucket_capacity`.
+
+    `resolved` is a settings `Resolved` when the caller already has
+    one. Without one the value is resolved live through the settings
+    layers, like the refill rate, so a configured capacity reaches
+    every paced caller. A settings file that cannot be read falls
+    back to the built-in default, the way the refill rate does: the
+    seam must never break a `gh` call over a settings read, and the
+    caller's own settings load reports the same file's error at its
+    own gate. A configured value at or below the reserve is a
+    configuration error, so it raises instead of handing back a
+    bucket that could never serve a loop read.
+    """
+    if resolved is None:
+        return _default_bucket_capacity()
+    return _check_bucket_capacity(int(resolved[BUCKET_CAPACITY_SETTING]))
+
+
+#: The capacity resolved once per process, beside the refill rate:
+#: every paced call otherwise pays a live settings load. Callers
+#: that already hold a `Resolved` keep passing it to
+#: `bucket_capacity` instead. Tests reset the cache through
+#: `reset_default_bucket_capacity`.
+_process_bucket_capacity: int | None = None
+
+
+def _default_bucket_capacity() -> int:
+    """The bucket capacity when the caller threads none: resolved once."""
+    global _process_bucket_capacity
+    if _process_bucket_capacity is None:
+        try:
+            resolved = settings.load(root=settings.find_root(os.getcwd()))
+        except settings.SettingsError:
+            return DEFAULT_BUCKET_CAPACITY
+        try:
+            _process_bucket_capacity = _check_bucket_capacity(
+                int(resolved[BUCKET_CAPACITY_SETTING])
+            )
+        except (KeyError, TypeError, ValueError):
+            # No usable reading (a sparse test double, a hand-made
+            # mapping): the seam must never break a `gh` call over a
+            # settings read, so it falls back to the default, the way
+            # an unreadable file does. A genuinely misconfigured value
+            # still fails where settings load: the check runs in the
+            # settings layer, and the drive pass gates the cross-key
+            # fit before syncing.
+            return DEFAULT_BUCKET_CAPACITY
+    return _process_bucket_capacity
+
+
+def reset_default_bucket_capacity() -> None:
+    """Forget the cached bucket capacity (tests only)."""
+    global _process_bucket_capacity
+    _process_bucket_capacity = None
+
+
 #: A paced wait naps in slices this long, so a stop request ends it within
 #: one slice; systemd's stop timeout is 90 s.
 _PACING_NAP_S = 5.0
@@ -483,13 +585,25 @@ class GraphqlPacer:
 
     def acquire(
         self,
+        *,
         cost: float = GRAPHQL_CALL_COST,
         resource: str = "graphql",
         priority: str = LOOP_PRIORITY,
     ) -> None:
+        """Take `cost` points for `resource`, waiting while the bucket is short.
+
+        Cost and resource are keyword-only: the take this delegates to
+        orders its own parameters differently, so a positional second
+        argument would bind to the wrong parameter and silently pace
+        the wrong bucket. A positional pass fails fast instead.
+        """
         waited = 0.0
         while True:
-            wait = self._update(lambda state, now: self._take(state, now, cost, resource, priority))
+            wait = self._update(
+                lambda state, now: self._take(
+                    state, now, cost=cost, resource=resource, priority=priority
+                )
+            )
             if wait <= 0.0:
                 return
             if stop_requested():
@@ -508,14 +622,16 @@ class GraphqlPacer:
             self.sleep(nap)
             waited += nap
 
-    def charge(self, cost: float, resource: str = "graphql") -> None:
+    def charge(self, *, cost: float, resource: str = "graphql") -> None:
         """Deduct `cost` without waiting, for a call that goes through anyway.
 
         A call whose wait exceeded the cap still hit the API, so it must still
         draw on the bucket. The balance may go negative, down to -capacity, so
         the debt stays bounded and later callers wait it off. The debt lands
         on the caller's resource sub-balance (and the legacy shared tally),
-        so later callers of the same resource wait it off.
+        so later callers of the same resource wait it off. Cost and
+        resource are keyword-only, like `acquire`: one spelling, so a
+        positional second argument cannot bind to the wrong parameter.
         """
         key = _RESOURCE_KEYS.get(resource, "graphql_tokens")
 
@@ -580,7 +696,7 @@ class GraphqlPacer:
 
         return self._update(peek)
 
-    def _take(self, state, now, cost, resource="graphql", priority=LOOP_PRIORITY):
+    def _take(self, state, now, *, cost, resource="graphql", priority=LOOP_PRIORITY):
         if state["cooldown_until"] > now:
             return state["cooldown_until"] - now
         # Spending is isolated per resource: only the resource's own
@@ -592,12 +708,17 @@ class GraphqlPacer:
             # The loop's share is spent: fail fast instead of napping,
             # so the step stops early and the reserved remainder stays
             # for agent and forge-action calls. An agent-class acquire
-            # of the same points succeeds below.
+            # of the same points succeeds below. The message names the
+            # shortfall and the refill wait, so the pass summary can
+            # say how long the next pass must wait.
+            shortfall = cost - (state[key] - LOOP_RESERVE_POINTS)
+            refill_s = max(0.0, shortfall) * 60.0 / self.refill_per_min
             raise GhError(
                 "unavailable",
                 f"loop share exhausted ({cost:g} points would dip into the "
-                f"{LOOP_RESERVE_POINTS:g}-point reserve kept for agent calls); "
-                "retry next pass",
+                f"{LOOP_RESERVE_POINTS:g}-point reserve kept for agent calls; "
+                f"shortfall {max(0.0, shortfall):g} points, "
+                f"refill needs {refill_s:.0f}s); retry next pass",
             )
         short = max(cost - state[key], 0.0)
         if short > 0.0:
@@ -687,8 +808,12 @@ def pacing_path() -> str:
 
 
 def _pacer() -> GraphqlPacer:
-    """The machine-wide pacer, in korapy's state dir, at the configured refill."""
-    return GraphqlPacer(pacing_path(), refill_per_min=refill_per_min())
+    """The machine-wide pacer, in korapy's state dir, at the configured capacity and refill."""
+    return GraphqlPacer(
+        pacing_path(),
+        capacity=float(bucket_capacity()),
+        refill_per_min=refill_per_min(),
+    )
 
 
 def _variable_flags(key: str, value) -> list[str]:
@@ -1204,7 +1329,9 @@ def paced_run_with_reset_wait(
     `priority` is the bucket class (loop reads stop at the reserve,
     agent and forge-action calls spend it). A loop-share stop is not
     a rate-limit answer, so the retry re-raises it at once instead of
-    sleeping out a reset. Tests inject a fake clock, sleep, and stop.
+    sleeping out a reset. A caller-supplied `stop` governs the reset
+    naps only; naps inside the retried paced calls still consult the
+    global seam flag. Tests inject a fake clock, sleep, and stop.
     """
     from korapy.github.retry import run_with_reset_wait
 
@@ -1236,6 +1363,7 @@ def graphql_with_reset_wait(
     sleep=None,
     stop=None,
     caller="drive",
+    priority: str = LOOP_PRIORITY,
     **variables,
 ) -> dict:
     """`graphql` under the reset-wait retry (docs/19, section 1).
@@ -1246,13 +1374,18 @@ def graphql_with_reset_wait(
     with, so an in-process caller waits the way a script would.
     `budget_s` defaults to the bound resolved once per process;
     `caller` names the call-log tag (default `"drive"`), shared by
-    every retried line including the reset read; tests inject a fake
-    clock, sleep, and stop. Like `paced_run_with_reset_wait`, the
-    guessed cooldown never lands while a retry manages the call: the
-    reported reset is the authority, while the bucket still charges
-    and still learns reported counts. The name is reserved for the
-    tag and is never sent as a variable, the way `graphql` reserves
-    `run`, `pacer`, `caller` and `priority`.
+    every retried line including the reset read; `priority` is the
+    bucket class (loop reads stop at the reserve, agent and
+    forge-action calls spend it), threaded through the GraphQL read
+    and the reset read alike; a caller-supplied `stop` governs the
+    reset naps only, while naps inside the retried paced calls still
+    consult the global seam flag; tests inject a fake clock, sleep,
+    and stop. Like `paced_run_with_reset_wait`, the guessed cooldown never
+    lands while a retry manages the call: the reported reset is the
+    authority, while the bucket still charges and still learns reported
+    counts. `caller` and `priority` are reserved for the seams and are
+    never sent as variables, the way `graphql` reserves `run`,
+    `pacer`, `caller` and `priority`.
     """
     from korapy.github.retry import run_with_reset_wait
 
@@ -1262,8 +1395,12 @@ def graphql_with_reset_wait(
 
     def attempt(call_args):
         if list(call_args) == ["api", "rate_limit"]:
-            return paced_run(list(call_args), run=raw, pacer=inner_pacer, caller=caller)
-        return graphql(query, run=raw, pacer=inner_pacer, caller=caller, **variables)
+            return paced_run(
+                list(call_args), run=raw, pacer=inner_pacer, caller=caller, priority=priority
+            )
+        return graphql(
+            query, run=raw, pacer=inner_pacer, caller=caller, priority=priority, **variables
+        )
 
     # The reset read answers `str` for the helper; the GraphQL attempt
     # answers the `data` dict, which is what the caller gets back. The

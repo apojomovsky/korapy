@@ -12,6 +12,13 @@ OPEN = "open"
 MERGED = "merged"
 CLOSED = "closed"
 
+#: The default-branch reading while checks are still running: at
+#: least one check run has not completed and none completed red.
+#: Running is unknown, never red: like None (no signal at all) it
+#: never pauses the drive gate, but unlike None it is reported as
+#: still running so the pass shows a busy branch is being watched.
+RUNNING = "running"
+
 
 class ForgeError(Exception):
     """The forge could not be reached or answered something unusable.
@@ -184,14 +191,19 @@ class Forge(Protocol):
         something unusable."""
         ...
 
-    def default_branch_green(self, repo: str) -> bool | None:
+    def default_branch_green(self, repo: str) -> bool | str | None:
         """Whether ``repo``'s default branch is green. Raises ``ForgeError``
         when the forge is unreachable or answers something unusable.
 
-        True reads as passing checks on the default branch head; False
-        reads as failing or still running. None reads as no signal at
-        all (neither a status nor a check run on the head), which is
-        neither green nor red. Only the adapters know provider shapes."""
+        True reads as passing checks on the default branch head;
+        False reads as a completed failure (a completed check run
+        with a non-green conclusion, a failure or error combined
+        state, or a posted status that finished red). ``RUNNING``
+        reads as checks still in flight with no completed failure:
+        unknown, never red. None reads as no signal at all (neither
+        a status nor a check run on the head), which is neither green
+        nor red. The head alone decides: earlier commits are never
+        consulted. Only the adapters know provider shapes."""
         ...
 
     def merge(self, repo: str, number: int, *, head_sha: str, method: str) -> str:

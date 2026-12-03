@@ -11,7 +11,7 @@ import unittest
 from unittest import mock
 
 from korapy import accounts, admission, drive, projects, quota, quota_ledger
-from tests.test_drive import driven_for, policy_source, stored
+from tests.test_drive import assert_quiet_except_bucket, driven_for, policy_source, stored
 
 
 T0 = 2000.0
@@ -396,7 +396,7 @@ class PassRefreshTest(unittest.TestCase):
         )
         self.assertEqual(code, 0)
         self.assertEqual(reader.calls, 0)
-        self.assertEqual(err, "")
+        assert_quiet_except_bucket(self, err)
 
     def test_no_refresh_runs_without_the_age(self):
         store = stored(self.db, [("app", 7, "open")])
@@ -413,7 +413,7 @@ class PassRefreshTest(unittest.TestCase):
         )
         self.assertEqual(code, 0)
         self.assertEqual(reader.calls, 0)
-        self.assertEqual(err, "")
+        assert_quiet_except_bucket(self, err)
 
 
 class PoolNoneRefreshTest(unittest.TestCase):
@@ -514,7 +514,7 @@ class PoolNoneRefreshTest(unittest.TestCase):
             )
         self.assertEqual(reader.calls, 0)
         self.assertEqual(code, 0)
-        self.assertEqual(err, "")
+        assert_quiet_except_bucket(self, err)
 
     def test_a_none_pool_whose_listing_fails_exits_usage(self):
         store = stored(self.db, [("app", 7, "open")])
@@ -554,7 +554,7 @@ class PoolNoneRefreshTest(unittest.TestCase):
         self.assertEqual(reader.calls, 0)
         self.assertEqual(listed.call_count, 0)
         self.assertEqual(code, 0)
-        self.assertEqual(err, "")
+        assert_quiet_except_bucket(self, err)
 
 
 class PassRefreshLockBranchTest(unittest.TestCase):

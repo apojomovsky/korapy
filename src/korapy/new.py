@@ -425,6 +425,7 @@ def _production_forge():
             args, caller="new", priority=gh.AGENT_PRIORITY, **kwargs
         ),
         caller="new",
+        priority=gh.AGENT_PRIORITY,
     )
 
 
@@ -516,32 +517,48 @@ def _remote_created(repo, forge):
 
 
 def _resolved_hold_label(ops_root, entry_name):
-    """The new entry's resolved `board.hold_label`, or None on a read failure.
+    """The new entry's resolved `board.hold_label`: `(label, problem)`.
 
     `init.apply` just wrote the ops root, so the read normally answers
     the entry's configured label (including a `--set
-    board.hold_label=` value). None reads as the default at ensure
-    time; a settings read never fails the bootstrap itself.
+    board.hold_label=` value). The read runs twice: a transient failure
+    right after the write retries once before giving up. `label` is
+    None on failure and reads as the default at ensure time; `problem`
+    is None on success, else the failure text the caller reports beside
+    the bootstrap report instead of failing silent to the default (the
+    gate and the policy resolve the same setting separately, so a quiet
+    default here would bootstrap one label while they enforce another).
     """
-    try:
-        return settings.load(root=ops_root, repo=entry_name)["board.hold_label"]
-    except (settings.SettingsError, paths.PathError, OSError):
-        return None
+    last: Exception | None = None
+    for _ in range(2):
+        try:
+            return settings.load(root=ops_root, repo=entry_name)["board.hold_label"], None
+        except (settings.SettingsError, paths.PathError, OSError) as err:
+            last = err
+    return None, str(last)
 
 
-def _bootstrap_labels(repo, tracker, *, hold_label=None):
+def _bootstrap_labels(repo, tracker, *, hold_label=None, hold_problem=None):
     """Ensure the board labels, printing the created/kept/refused report.
 
     `hold_label` carries the new entry's resolved `board.hold_label`
     (None reads as the default): the hold entry is created under that
-    name, the way `github setup` creates it. Returns `(changed,
-    refused)`, or None when the tracker is unreachable: the manual
-    `github setup` command is printed as the next step, and the caller
-    exits 3. A validation rejection (a 422 the tracker answered) is
-    refused, not unreachable: only the reason line is printed here and
-    `(False, True)` is returned, so the caller takes its refused branch
-    with the same next step (exit 1).
+    name, the way `github setup` creates it. `hold_problem` carries
+    the resolver failure text (None on success): printed beside the
+    report, so an unreadable setting never quietly bootstraps the
+    default while the gate and the policy later enforce the configured
+    label. Returns `(changed, refused)`, or None when the tracker is
+    unreachable: the manual `github setup` command is printed as the
+    next step, and the caller exits 3. A validation rejection (a 422
+    the tracker answered) is refused, not unreachable: only the reason
+    line is printed here and `(False, True)` is returned, so the caller
+    takes its refused branch with the same next step (exit 1).
     """
+    if hold_problem is not None:
+        sys.stdout.write(
+            f"hold label unreadable on {repo} ({hold_problem}): bootstrapping "
+            f"the default {tracker_iface.HOLD_LABEL!r}; next: korapy github setup\n"
+        )
     try:
         report = tracker.ensure_labels(repo, hold_label=hold_label)
     except ValueError as err:
@@ -792,8 +809,9 @@ def _apply(opts, git, forge, tracker, provisioner_factory):
             remote_changed = True
             sys.stdout.write(f"created remote {repo}\n")
         origin_changed = _ensure_origin(target, url, git)
+        hold_label, hold_problem = _resolved_hold_label(ops_root, opts.name)
         bootstrapped = _bootstrap_labels(
-            repo, tracker, hold_label=_resolved_hold_label(ops_root, opts.name)
+            repo, tracker, hold_label=hold_label, hold_problem=hold_problem
         )
         if bootstrapped is None:
             return UNREACHABLE

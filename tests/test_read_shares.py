@@ -261,8 +261,8 @@ class LoopShareCollapseTest(unittest.TestCase):
 
     refusal = (
         "acme/api: tracker unreachable: loop share exhausted (1 points "
-        "would dip into the 30-point reserve kept for agent calls); "
-        "retry next pass"
+        "would dip into the 30-point reserve kept for agent calls; "
+        "shortfall 1 points, refill needs 1s); retry next pass"
     )
 
     def test_loop_share_collapses_without_slice_exhaustion(self):
@@ -437,7 +437,8 @@ class SyncAllProjectsTest(unittest.TestCase):
         self.addCleanup(store.close)
         refusal = (
             "tracker unreachable: loop share exhausted (1 points would dip "
-            "into the 30-point reserve kept for agent calls); retry next pass"
+            "into the 30-point reserve kept for agent calls; shortfall 1 "
+            "points, refill needs 1s); retry next pass"
         )
 
         class BucketEmpty(FakeTracker):
@@ -540,7 +541,8 @@ class PassSummaryTest(unittest.TestCase):
         self.addCleanup(store.close)
         refusal = (
             "tracker unreachable: loop share exhausted (1 points would dip "
-            "into the 30-point reserve kept for agent calls); retry next pass"
+            "into the 30-point reserve kept for agent calls; shortfall 1 "
+            "points, refill needs 1s); retry next pass"
         )
 
         class BucketEmpty(FakeTracker):
@@ -772,6 +774,343 @@ class DoctorReadStarvationTest(unittest.TestCase):
         ]
         failing = needsyou.doctor_failing(view)
         self.assertEqual(len(failing), 1)
+
+
+class PacerStarvationStateTest(unittest.TestCase):
+    def test_first_stall_opens_count_at_one(self):
+        state = starve.update_pacer_starvation(None, True, passes=3, at=2000.0)
+        self.assertEqual(state["passes"], 3)
+        self.assertEqual(
+            state["starved"]["pacer"],
+            {"consecutive": 1, "at": 2000.0},
+        )
+
+    def test_repeated_stall_increments_and_clean_pass_clears(self):
+        previous = {
+            "passes": 3,
+            "starved": {"pacer": {"consecutive": 1, "at": 1000.0}},
+        }
+        state = starve.update_pacer_starvation(previous, True, passes=3, at=2000.0)
+        self.assertEqual(state["starved"]["pacer"]["consecutive"], 2)
+        cleared = starve.update_pacer_starvation(state, False, passes=3, at=3000.0)
+        self.assertEqual(cleared["starved"], {})
+
+    def test_unusable_previous_state_starts_over(self):
+        for previous in (None, [], {"starved": []}, {"starved": {"pacer": []}}):
+            with self.subTest(previous=previous):
+                state = starve.update_pacer_starvation(previous, True, passes=3, at=2000.0)
+                self.assertEqual(state["starved"]["pacer"]["consecutive"], 1)
+
+    def test_record_roundtrip_through_drive_helper(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-pacer-record-") as tmp:
+            path = os.path.join(tmp, "pacer-starvation.json")
+            drive._record_pacer_starvation(path, True, now=2000.0, passes=3, err=io.StringIO())
+            with open(path, encoding="utf-8") as handle:
+                first = json.load(handle)
+            self.assertEqual(first["starved"]["pacer"]["consecutive"], 1)
+            drive._record_pacer_starvation(path, True, now=3000.0, passes=3, err=io.StringIO())
+            with open(path, encoding="utf-8") as handle:
+                second = json.load(handle)
+            self.assertEqual(second["starved"]["pacer"]["consecutive"], 2)
+            drive._record_pacer_starvation(path, False, now=4000.0, passes=3, err=io.StringIO())
+            self.assertFalse(os.path.exists(path))
+
+    def test_none_path_records_nothing(self):
+        drive._record_pacer_starvation(None, True, now=2000.0, passes=3, err=io.StringIO())
+
+
+class DoctorPacerStarvationTest(unittest.TestCase):
+    def view(self, consecutive=None, passes=3):
+        starved = {} if consecutive is None else {"pacer": {"consecutive": consecutive}}
+        return {"passes": passes, "starved": starved}
+
+    def test_quiet_below_threshold(self):
+        self.assertEqual(doctor.check_pacer_starvation(self.view(2)), [])
+
+    def test_quiet_without_a_reading(self):
+        self.assertEqual(doctor.check_pacer_starvation(None), [])
+        self.assertEqual(doctor.check_pacer_starvation(self.view(None)), [])
+
+    def test_names_stalled_passes_at_threshold(self):
+        rows = doctor.check_pacer_starvation(self.view(3))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0].name, "pacer-starvation")
+        self.assertEqual(rows[0].status, "fail")
+        self.assertIn("3 consecutive passes", rows[0].detail)
+        self.assertIn("github.bucket_capacity", rows[0].fix)
+
+    def test_malformed_entries_fail_closed(self):
+        for starved in ({"pacer": []}, {"pacer": {"consecutive": "3"}}):
+            with self.subTest(starved=starved):
+                rows = doctor.check_pacer_starvation({"passes": 3, "starved": starved})
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0].status, "fail")
+                self.assertIn("unknown", rows[0].detail)
+
+    def test_error_view_fails_naming_the_cause(self):
+        rows = doctor.check_pacer_starvation({"error": "boom"})
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0].status, "fail")
+        self.assertIn("boom", rows[0].detail)
+
+    def test_missing_file_reads_as_no_view(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-pacer-doctor-") as tmp:
+            self.assertIsNone(
+                doctor.load_pacer_starvation_view(os.path.join(tmp, "pacer-starvation.json"))
+            )
+
+    def test_corrupt_file_fails_closed(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-pacer-doctor-") as tmp:
+            path = os.path.join(tmp, "pacer-starvation.json")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("{not json")
+            view = doctor.load_pacer_starvation_view(path)
+            self.assertIsNotNone(view)
+            assert view is not None
+            self.assertIn("error", view)
+            rows = doctor.check_pacer_starvation(view)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0].status, "fail")
+
+    def test_roundtrip_through_the_state_file(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-pacer-doctor-") as tmp:
+            path = os.path.join(tmp, "pacer-starvation.json")
+            state = starve.update_pacer_starvation(None, True, passes=3, at=2000.0)
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(state, handle)
+            view = doctor.load_pacer_starvation_view(path)
+            self.assertEqual(doctor.check_pacer_starvation(view), [])
+            state = starve.update_pacer_starvation(state, True, passes=3, at=3000.0)
+            state = starve.update_pacer_starvation(state, True, passes=3, at=4000.0)
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(state, handle)
+            rows = doctor.check_pacer_starvation(doctor.load_pacer_starvation_view(path))
+            self.assertEqual(len(rows), 1)
+            self.assertIn("3 consecutive passes", rows[0].detail)
+
+    def test_failing_rows_reach_needs_you(self):
+        rows = doctor.check_pacer_starvation(self.view(3))
+        view = [
+            {"name": row.name, "status": row.status, "detail": row.detail, "fix": row.fix}
+            for row in rows
+        ]
+        failing = needsyou.doctor_failing(view)
+        self.assertEqual(len(failing), 1)
+
+
+class SyncAllPacerTest(unittest.TestCase):
+    """`sync_all` records every repo the shared bucket refuses, once each."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-pacer-sync-")
+        self.addCleanup(self.tmp.cleanup)
+        self.db = os.path.join(self.tmp.name, "board.sqlite")
+
+    def stored(self, *repos):
+        store = stored(self.db, [(repo, 7, "open") for repo in repos])
+        self.addCleanup(store.close)
+        return store
+
+    def refusal(self):
+        return (
+            "tracker unreachable: loop share exhausted (1 points would dip "
+            "into the 30-point reserve kept for agent calls; shortfall 1 "
+            "points, refill needs 1s); retry next pass"
+        )
+
+    def test_two_refused_repos_both_recorded(self):
+        from korapy import tracker as iface
+
+        store = self.stored("acme/app", "acme/api")
+        refusal = self.refusal()
+
+        class BucketEmpty(FakeTracker):
+            def changes(self, repo, cursor):
+                raise iface.TrackerError(refusal)
+
+        hits: list = []
+        drive.sync_all(
+            store,
+            lambda repo: BucketEmpty(),
+            operators=[],
+            now=2000.0,
+            pacer_starved=hits,
+        )
+        self.assertEqual(hits, ["acme/api", "acme/app"])
+
+    def test_feed_and_schema_refusals_dedupe_to_one_hit(self):
+        from korapy import tracker as iface
+
+        store = self.stored("acme/app")
+        refusal = self.refusal()
+
+        class BoardBucketEmpty(FakeTracker):
+            board_poll_pages = 5
+
+            def board_schema(self):
+                raise iface.TrackerError(refusal)
+
+            def poll(self, *args, **kwargs):
+                raise AssertionError("the poll never runs past a refused schema")
+
+            def changes(self, repo, cursor):
+                raise iface.TrackerError(refusal)
+
+        hits: list = []
+        drive.sync_all(
+            store,
+            lambda repo: BoardBucketEmpty(),
+            operators=[],
+            now=2000.0,
+            pacer_starved=hits,
+        )
+        self.assertEqual(hits, ["acme/app"])
+
+    def test_board_poll_refusal_records_the_stall(self):
+        from korapy import sync as sync_module
+        from korapy import tracker as iface
+
+        store = self.stored("acme/app")
+        refusal = self.refusal()
+
+        class BoardTracker(FakeTracker):
+            board_poll_pages = 5
+
+            def board_schema(self):
+                return object()
+
+            def poll(self, *args, **kwargs):
+                raise AssertionError("the poll runs inside sync_board_repo")
+
+        board_error = sync_module.SyncResult(0, None, (f"acme/app: {iface.TrackerError(refusal)}",))
+        hits: list = []
+        with (
+            mock.patch.object(sync_module, "cached_board_schema", return_value=object()),
+            mock.patch.object(sync_module, "sync_board_repo", return_value=board_error),
+        ):
+            drive.sync_all(
+                store,
+                lambda repo: BoardTracker([reading(repo=repo, number=7, updated_at=2000.0)]),
+                operators=[],
+                now=2000.0,
+                pacer_starved=hits,
+            )
+        self.assertEqual(hits, ["acme/app"])
+
+
+class BucketGateTest(unittest.TestCase):
+    def test_fitting_bucket_needs_no_fix_line(self):
+        self.assertIsNone(
+            drive.check_bucket_fits_allowance(capacity=330, allowance=300, reserve=30)
+        )
+        self.assertIsNone(
+            drive.check_bucket_fits_allowance(capacity=500, allowance=300, reserve=30)
+        )
+
+    def test_small_bucket_names_both_settings_and_the_minimum(self):
+        fix = drive.check_bucket_fits_allowance(capacity=120, allowance=300, reserve=30)
+        self.assertIsNotNone(fix)
+        assert fix is not None
+        self.assertIn("github.bucket_capacity", fix)
+        self.assertIn("120", fix)
+        self.assertIn("drive.rest_max_calls", fix)
+        self.assertIn("330", fix)
+
+
+class DriveBucketSummaryTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-pacer-drive-")
+        self.addCleanup(self.tmp.cleanup)
+        self.db = os.path.join(self.tmp.name, "board.sqlite")
+        self.lock = os.path.join(self.tmp.name, "drive.lock")
+        self.state = os.path.join(self.tmp.name, "pacer-starvation.json")
+
+    def test_pass_prints_bucket_start_and_end_levels(self):
+        store = stored(self.db, [("acme/app", 7, "open")])
+        self.addCleanup(store.close)
+        out, err = io.StringIO(), io.StringIO()
+        hermetic_pass(
+            store,
+            self.lock,
+            out,
+            err,
+            plan=False,
+            found=(),
+            tracker_factory=lambda repo: FakeTracker(
+                [reading(repo=repo, number=7, updated_at=2000.0)]
+            ),
+            now=2000.0,
+            pacer_starvation_path=self.state,
+        )
+        lines = [line for line in err.getvalue().splitlines() if "bucket " in line]
+        self.assertEqual(len(lines), 2, err.getvalue())
+        self.assertTrue(lines[0].startswith("korapy drive: bucket start "))
+        self.assertTrue(lines[1].startswith("korapy drive: bucket end "))
+        # A clean pass records no pacer stall.
+        self.assertFalse(os.path.exists(self.state))
+
+    def test_pacer_refusal_records_the_stall_and_prints_a_line(self):
+        from korapy import tracker as iface
+
+        store = stored(self.db, [("acme/app", 7, "open")])
+        self.addCleanup(store.close)
+        refusal = (
+            "tracker unreachable: loop share exhausted (1 points would dip "
+            "into the 30-point reserve kept for agent calls; shortfall 1 "
+            "points, refill needs 1s); retry next pass"
+        )
+
+        class BucketEmpty(FakeTracker):
+            def changes(self, repo, cursor):
+                raise iface.TrackerError(refusal)
+
+        out, err = io.StringIO(), io.StringIO()
+        hermetic_pass(
+            store,
+            self.lock,
+            out,
+            err,
+            plan=False,
+            found=(),
+            tracker_factory=lambda repo: BucketEmpty(),
+            now=2000.0,
+            pacer_starvation_path=self.state,
+        )
+        text = err.getvalue()
+        self.assertIn("ended early at the shared bucket", text)
+        self.assertIn("acme/app", text)
+        with open(self.state, encoding="utf-8") as handle:
+            recorded = json.load(handle)
+        self.assertEqual(recorded["starved"]["pacer"]["consecutive"], 1)
+
+    def test_small_bucket_refuses_with_the_fix_line(self):
+        from korapy.github import gh as ghmod
+
+        store = stored(self.db, [("acme/app", 7, "open")])
+        self.addCleanup(store.close)
+        seen = []
+
+        def factory(repo):
+            seen.append(repo)
+            return FakeTracker([reading(repo=repo, number=7, updated_at=2000.0)])
+
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(ghmod, "bucket_capacity", return_value=120):
+            code = hermetic_pass(
+                store,
+                self.lock,
+                out,
+                err,
+                plan=False,
+                found=(),
+                tracker_factory=factory,
+                now=2000.0,
+                pacer_starvation_path=self.state,
+            )
+        self.assertEqual(code, 4)
+        self.assertIn("github.bucket_capacity", err.getvalue())
+        self.assertIn("drive.rest_max_calls", err.getvalue())
+        self.assertEqual(seen, [])
 
 
 if __name__ == "__main__":

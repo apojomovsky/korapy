@@ -134,6 +134,16 @@ class RecordReading(unittest.TestCase):
                     )
                     self.assertIsNone(budget.load())
 
+    def test_unwritable_target_records_nothing(self):
+        from korapy.github import budget
+
+        with tempfile.TemporaryDirectory(prefix="korapy-budget-") as tmp:
+            blocker = os.path.join(tmp, "blocker")
+            with open(blocker, "w", encoding="utf-8") as handle:
+                handle.write("not a dir")
+            target = os.path.join(blocker, "budget.json")
+            self.assertIsNone(budget.record("rest", 4842, 5000, RESET, now=T0, path=target))
+
 
 class SnapshotSection(unittest.TestCase):
     def recorded(self):

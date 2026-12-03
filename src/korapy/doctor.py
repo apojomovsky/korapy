@@ -304,6 +304,13 @@ class Env(NamedTuple):
     #: None means the pass recorded no read starvation yet, and then
     #: the report carries no `read-starvation` rows.
     read_starvation_view: Mapping[str, object] | None = None
+    #: The machine-wide pacer-starvation reading: the dict
+    #: `load_pacer_starvation_view` returns (with the consecutive
+    #: stalled-pass count, empty when every pass syncs within the
+    #: bucket), the `{"error": ...}` refusal for an unreadable
+    #: record, or None. None means no pass ended early at the bucket
+    #: yet, and then the report carries no `pacer-starvation` row.
+    pacer_starvation_view: Mapping[str, object] | None = None
     #: The selected GitHub transport (`"http"` or `"gh"`), resolved
     #: once by production. None means the caller has no reading, and
     #: then the report carries no `github-transport` row.
@@ -1148,30 +1155,50 @@ def check_drive_pass(
 
 
 def check_branch_unknown(view: Mapping[str, object] | None) -> list[Check]:
-    """The `drive-branches` row: warn while a repo has no CI signal.
+    """The `drive-branches` row: warn while a repo has no settled CI signal.
 
     No reading, or the last pass finding every repository with a
-    default-branch signal, carries no row. Otherwise one warn row
-    names the repositories the last pass read as unknown (no posted
-    status and no check run on the default branch head), through the
-    same `no signal on the default branch` wording the pass prints.
-    Warn-only, so the row never flips the exit code on its own:
-    unknown never pauses fresh starts or auto-merge.
+    settled default-branch signal, carries no row. Otherwise one warn
+    row names the repositories the last pass read as unknown (no
+    posted status and no check run on the default branch head),
+    through the same `no signal on the default branch` wording the
+    pass prints, plus the repositories read as still running (runs in
+    flight, no completed failure), through the pass's `still running`
+    wording. Warn-only, so the row never flips the exit code on its
+    own: neither unknown nor running ever pauses fresh starts or
+    auto-merge.
     """
     if view is None or not isinstance(view, dict):
         return []
     repos = view.get("unknown_branches")
-    if not repos:
+    running = view.get("running_branches")
+    if repos is None:
+        repos = []
+    if running is None:
+        running = []
+    if not repos and not running:
         return []
     if not isinstance(repos, list) or not all(isinstance(repo, str) and repo for repo in repos):
         return []
+    if not isinstance(running, list) or not all(isinstance(repo, str) and repo for repo in running):
+        return []
+    parts = []
+    if repos:
+        parts.append(
+            f"no signal on the default branch: {', '.join(repos)} "
+            "(unknown never pauses fresh starts or auto-merge)"
+        )
+    if running:
+        parts.append(
+            f"default branch checks still running: {', '.join(running)} "
+            "(running never pauses fresh starts or auto-merge)"
+        )
     return [
         Check(
             "drive-branches",
             "warn",
-            f"no signal on the default branch: {', '.join(repos)} "
-            "(unknown never pauses fresh starts or auto-merge)",
-            "add CI checks to the default branch, or ignore: unknown never pauses",
+            "; ".join(parts),
+            "add CI checks to the default branch, or ignore: neither unknown nor running pauses",
         )
     ]
 
@@ -1247,12 +1274,96 @@ def check_starvation(view: Mapping[str, object] | None) -> list[Check]:
 
 
 #: The fix for a project starved of its read share: the operator's
-#: levers are a bigger pass allowance, a bigger project weight, or a
-#: faster bucket refill.
+#: levers are a bigger pass allowance, a bigger project weight, a
+#: bigger bucket, or a faster bucket refill.
 _READ_STARVATION_FIX = (
     "raise drive.rest_max_calls, the project's [resources] weight, "
-    "or github.refill_per_min, then run `korapy drive` again"
+    "github.bucket_capacity, or github.refill_per_min, "
+    "then run `korapy drive` again"
 )
+
+
+#: The fix for passes ended early at the shared bucket: the
+#: operator's levers are a bigger bucket or a faster refill (the
+#: same levers, because the whole pass shares one bucket).
+_PACER_STARVATION_FIX = (
+    "raise github.bucket_capacity or github.refill_per_min, then run `korapy drive` again"
+)
+
+
+def check_pacer_starvation(view: Mapping[str, object] | None) -> list[Check]:
+    """The `pacer-starvation` attention row: fail while the bucket stalls.
+
+    No row without a reading or while every pass syncs within the
+    bucket. Passes ended early at the shared bucket's loop reserve
+    for at least the record's consecutive-pass threshold fail naming
+    the count, so the existing fail-only attention seam
+    (`needsyou.doctor_failing`, read by the dashboard band and the
+    needs-you list) carries it; the exit code follows the
+    documented failing-check rule. An unreadable record fails with
+    the loader's exact message instead. This is the row feeds #1100.
+    """
+    if view is None or not isinstance(view, dict):
+        return []
+    if "error" in view:
+        error = view["error"]
+        if not isinstance(error, str) or not error:
+            error = "unknown pacer-starvation reading"
+        return [Check("pacer-starvation", "fail", error, _PACER_STARVATION_FIX)]
+    passes = view.get("passes")
+    if isinstance(passes, bool) or not isinstance(passes, int) or passes < 1:
+        return [
+            Check(
+                "pacer-starvation",
+                "fail",
+                "unknown pacer-starvation reading",
+                _PACER_STARVATION_FIX,
+            )
+        ]
+    starved = view.get("starved")
+    if not isinstance(starved, dict):
+        return [
+            Check(
+                "pacer-starvation",
+                "fail",
+                "unknown pacer-starvation reading",
+                _PACER_STARVATION_FIX,
+            )
+        ]
+    entry = starved.get("pacer")
+    if entry is None:
+        return []
+    if not isinstance(entry, dict):
+        return [
+            Check(
+                "pacer-starvation",
+                "fail",
+                "unknown pacer-starvation reading",
+                _PACER_STARVATION_FIX,
+            )
+        ]
+    consecutive = entry.get("consecutive")
+    if isinstance(consecutive, bool) or not isinstance(consecutive, int):
+        return [
+            Check(
+                "pacer-starvation",
+                "fail",
+                "unknown pacer-starvation reading",
+                _PACER_STARVATION_FIX,
+            )
+        ]
+    if consecutive < passes:
+        return []
+    return [
+        Check(
+            "pacer-starvation",
+            "fail",
+            "passes ended early at the shared GitHub bucket "
+            f"{consecutive} consecutive passes; "
+            "later steps starve until the bucket fits a pass",
+            _PACER_STARVATION_FIX,
+        )
+    ]
 
 
 def check_read_starvation(view: Mapping[str, object] | None) -> list[Check]:
@@ -1987,6 +2098,7 @@ def run_checks(env: Env, *, now: float | None = None) -> list[Check]:
         *check_day_cap(env.day_cap_view),
         *check_starvation(env.starvation_view),
         *check_read_starvation(env.read_starvation_view),
+        *check_pacer_starvation(env.pacer_starvation_view),
         *_check_area_sites(env.area_sites),
         *_check_merge_auto(env.merge_auto_sites),
         *check_freeze(env.freeze_view, env.freeze_max_age_s),
@@ -3053,11 +3165,13 @@ def load_merge_auto_report() -> list[MergeAutoSite] | None:
 def load_pass_view() -> dict | None:
     """The drive pass reading for the live report, or None.
 
-    `{"pending_since": at, "unknown_branches": [...]}` names the last
-    `pass_start` with no `pass_end` after it (`{"pending_since":
-    None}` when every pass finished) plus the repositories the last
-    pass found with no default-branch signal at all (the last
-    `branch_unknown` event's repo list). A missing or unreadable
+    `{"pending_since": at, "unknown_branches": [...],
+    "running_branches": [...]}` names the last `pass_start` with no
+    `pass_end` after it (`{"pending_since": None}` when every pass
+    finished) plus the repositories the last pass found with no
+    default-branch signal at all (the last `branch_unknown` event's
+    repo list) and the repositories found still running (the last
+    `branch_running` event's repo list). A missing or unreadable
     journal is None (no row: with no reading the row cannot judge).
     Blank and corrupt lines are skipped, the way the area report
     reads the same journal. Only the live journal is read: a
@@ -3073,6 +3187,7 @@ def load_pass_view() -> dict | None:
         return None
     pending: float | None = None
     unknown: list = []
+    running: list = []
     for line in raw:
         if not line.strip():
             continue
@@ -3094,7 +3209,11 @@ def load_pass_view() -> dict | None:
             repos = entry.get("repos")
             if isinstance(repos, list) and all(isinstance(repo, str) and repo for repo in repos):
                 unknown = list(repos)
-    return {"pending_since": pending, "unknown_branches": unknown}
+        elif event == "branch_running":
+            repos = entry.get("repos")
+            if isinstance(repos, list) and all(isinstance(repo, str) and repo for repo in repos):
+                running = list(repos)
+    return {"pending_since": pending, "unknown_branches": unknown, "running_branches": running}
 
 
 def load_day_cap_view(resolved=None) -> dict | None:
@@ -3216,6 +3335,45 @@ def load_read_starvation_view(path=None) -> dict | None:
         repos = entry.get("repos")
         if isinstance(repos, bool) or not isinstance(repos, int) or repos < 0:
             return {"error": f"read-starvation record {target} is corrupt"}
+    return {"passes": passes, "starved": dict(starved)}
+
+
+def load_pacer_starvation_view(path=None) -> dict | None:
+    """The machine-wide pacer-starvation reading for the live report, or None.
+
+    `{"passes": ..., "starved": {"pacer": ...}}` carries the
+    consecutive stalled-pass count the pass recorded ({} when every
+    pass syncs within the bucket); `{"error": ...}` carries the
+    exact message when the record is unreadable or corrupt, so the
+    row fails closed. A missing file reads as no reading (no pass
+    has stalled at the bucket yet). Only the CLI calls this with the
+    default; tests inject the view directly or pass temporary paths.
+    """
+    target = path if path is not None else drivestate.pacer_starvation_path()
+    try:
+        with open(target, encoding="utf-8") as handle:
+            raw = json.load(handle)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return {"error": f"pacer-starvation record {target} is unreadable"}
+    except ValueError:
+        return {"error": f"pacer-starvation record {target} is corrupt"}
+    if not isinstance(raw, dict):
+        return {"error": f"pacer-starvation record {target} is corrupt"}
+    passes = raw.get("passes")
+    if isinstance(passes, bool) or not isinstance(passes, int) or passes < 1:
+        return {"error": f"pacer-starvation record {target} is corrupt"}
+    starved = raw.get("starved")
+    if not isinstance(starved, dict):
+        return {"error": f"pacer-starvation record {target} is corrupt"}
+    entry = starved.get("pacer")
+    if entry is not None:
+        if not isinstance(entry, dict):
+            return {"error": f"pacer-starvation record {target} is corrupt"}
+        consecutive = entry.get("consecutive")
+        if isinstance(consecutive, bool) or not isinstance(consecutive, int) or consecutive < 1:
+            return {"error": f"pacer-starvation record {target} is corrupt"}
     return {"passes": passes, "starved": dict(starved)}
 
 
@@ -3745,6 +3903,7 @@ def production_env() -> Env:
         day_cap_view=load_day_cap_view(resolved),
         starvation_view=load_starvation_view(),
         read_starvation_view=load_read_starvation_view(),
+        pacer_starvation_view=load_pacer_starvation_view(),
         freeze_view=load_freeze_view(resolved),
         freeze_max_age_s=freeze_max_age_s,
         pause_view=load_pause_view(resolved),

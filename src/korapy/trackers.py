@@ -572,13 +572,16 @@ def production_board_provisioner(*, run=None, pacer=None) -> GithubBoardProvisio
 def _paced_over(transport, priority=gh.LOOP_PRIORITY, caller="drive"):
     """The labels-mode paced runner over one transport (one pass's sharing).
 
-    ``priority`` is the bucket class the runner draws: the pass's own
-    trackers read as loop, the forge-action verbs as agent. ``caller``
-    is the call-log tag the runner logs: the pass's own trackers read
-    as ``drive``, the ``korapy github`` verbs as ``github``.
+    ``priority`` is the bucket class the runner draws by default: the
+    pass's own trackers read as loop, the forge-action verbs as agent.
+    A caller that names ``priority`` per call (the tracker's full
+    listings, which take what they need) overrides it for that call.
+    ``caller`` is the call-log tag the runner logs: the pass's own
+    trackers read as ``drive``, the ``korapy github`` verbs as
+    ``github``.
     """
 
-    def run(args):
+    def run(args, priority=priority):
         return paced_run_with_reset_wait(args, run=transport, priority=priority, caller=caller)
 
     return run
@@ -672,10 +675,11 @@ def production_forge(*, run=None, caller="github"):
             _paced_over(carried, gh.AGENT_PRIORITY, caller=caller),
             graphql_run=carried,
             caller=caller,
+            priority=gh.AGENT_PRIORITY,
         )
     if run is None:
         run = functools.partial(_agent_run, caller=caller)
-    return github_forge.GithubForge(run, caller=caller)
+    return github_forge.GithubForge(run, caller=caller, priority=gh.AGENT_PRIORITY)
 
 
 def production_tracker(*, run=None) -> iface.Tracker:

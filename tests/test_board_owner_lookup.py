@@ -185,6 +185,27 @@ class TwoAliasFailureTest(unittest.TestCase):
         self.assertEqual(found.project_id, "PVT_1")
         self.assertEqual(pacer.cooldowns, [])
 
+    def test_rate_limited_body_on_a_failed_run_retries(self):
+        pacer = FakePacer()
+        body = {"data": None, "errors": [{"type": "RATE_LIMITED", "message": "slow down"}]}
+        run = BoardFakeRun().script(
+            "BoardSchemaByNumber",
+            [
+                gh.GhError("other", "generic failure", output=json.dumps(body)),
+                noisy_schema_body(),
+            ],
+        )
+        run.add_rest(
+            "rate_limit",
+            {"resources": {"core": {"reset": 0}, "graphql": {"reset": 1000}}},
+        )
+        found = reader_for(run, pacer=pacer).schema()
+        # The failure's body carries the rate limit while its message
+        # names nothing, so the read waits out the reported reset and
+        # resolves on the retry, with no guessed cooldown.
+        self.assertEqual(found.project_id, "PVT_1")
+        self.assertEqual(pacer.cooldowns, [])
+
     def test_two_alias_read_waits_out_a_future_reset(self):
         class Clock:
             def __init__(self):
@@ -263,8 +284,10 @@ class TwoAliasCallLogTest(unittest.TestCase):
 
     The two-alias reads go through the raw ``run`` seam (``gh.graphql``
     refuses a body carrying ``errors`` beside partial ``data``), so the
-    helper logs each attempt itself: one line carrying the board caller
-    tag and the query shape, never query text or variables.
+    helper logs each attempt itself: one final line carrying the board
+    caller tag and the query shape, never query text or variables. A
+    read that waits out a rate limit logs the reset probe's
+    ``paced_run`` line first, the way ``graphql_with_reset_wait`` does.
     """
 
     def _new_records(self, before):
@@ -318,7 +341,7 @@ class TwoAliasCallLogTest(unittest.TestCase):
         (rec,) = self._new_records(before)
         self.assertEqual(rec["caller"], "board")
         self.assertEqual(rec["shape"], "organization+user")
-        self.assertNotEqual(rec["exit"], 0)
+        self.assertEqual(rec["exit"], 1)
         self.assertFalse(rec["throttled"])
 
     def test_rate_limited_body_logs_one_throttled_failing_line(self):
@@ -342,7 +365,7 @@ class TwoAliasCallLogTest(unittest.TestCase):
         ]
         self.assertEqual(rec["caller"], "board")
         self.assertEqual(rec["shape"], "organization+user")
-        self.assertNotEqual(rec["exit"], 0)
+        self.assertEqual(rec["exit"], 1)
         self.assertTrue(rec["throttled"])
         line = json.dumps(rec)
         self.assertNotIn(LOGIN, line)
@@ -363,11 +386,78 @@ class TwoAliasCallLogTest(unittest.TestCase):
         ]
         self.assertEqual(rec["caller"], "board")
         self.assertEqual(rec["shape"], "organization+user")
-        self.assertNotEqual(rec["exit"], 0)
+        self.assertEqual(rec["exit"], 1)
         self.assertTrue(rec["throttled"])
         line = json.dumps(rec)
         self.assertNotIn(LOGIN, line)
         self.assertNotIn("projectV2", line)
+
+    def test_throttled_retry_logs_probe_then_success(self):
+        before = self._record_count()
+        run = BoardFakeRun().script(
+            "BoardSchemaByNumber",
+            [
+                gh.GhError("unavailable", "GraphQL: API rate limit exceeded"),
+                noisy_schema_body(),
+            ],
+        )
+        run.add_rest(
+            "rate_limit",
+            {"resources": {"core": {"reset": 0}, "graphql": {"reset": 1000}}},
+        )
+        found = reader_for(run).schema()
+        self.assertEqual(found.project_id, "PVT_1")
+        probe, final = self._new_records(before)
+        self.assertEqual(probe["caller"], "board")
+        self.assertEqual(final["caller"], "board")
+        self.assertEqual(final["shape"], "organization+user")
+        self.assertEqual(final["exit"], 0)
+        self.assertFalse(final["throttled"])
+        self.assertEqual(probe["exit"], 0)
+        self.assertFalse(probe["throttled"])
+        self.assertEqual(probe["shape"], "api rate_limit")
+        for rec in (probe, final):
+            line = json.dumps(rec)
+            self.assertNotIn(LOGIN, line)
+            self.assertNotIn("projectV2", line)
+
+    def test_non_dict_body_logs_one_failing_line(self):
+        before = self._record_count()
+        query = (
+            "query BoardSchemaByNumber($owner: String!) { "
+            "user(login: $owner) { id } "
+            "organization(login: $owner) { id } }"
+        )
+
+        def run(args, **kwargs):
+            return "[1, 2]"
+
+        with self.assertRaisesRegex(iface.TrackerError, "unusable board answer"):
+            boardreader._two_alias_data(query, {"owner": LOGIN}, run, FakePacer())
+        (rec,) = self._new_records(before)
+        self.assertEqual(rec["caller"], "board")
+        self.assertEqual(rec["shape"], "organization+user")
+        self.assertEqual(rec["exit"], 1)
+        self.assertFalse(rec["throttled"])
+
+    def test_non_dict_data_logs_one_failing_line(self):
+        before = self._record_count()
+        query = (
+            "query BoardSchemaByNumber($owner: String!) { "
+            "user(login: $owner) { id } "
+            "organization(login: $owner) { id } }"
+        )
+
+        def run(args, **kwargs):
+            return '{"data": [1]}'
+
+        with self.assertRaisesRegex(iface.TrackerError, "unusable board answer"):
+            boardreader._two_alias_data(query, {"owner": LOGIN}, run, FakePacer())
+        (rec,) = self._new_records(before)
+        self.assertEqual(rec["caller"], "board")
+        self.assertEqual(rec["shape"], "organization+user")
+        self.assertEqual(rec["exit"], 1)
+        self.assertFalse(rec["throttled"])
 
 
 class DoctorResolvesUserOwnedBoardTest(unittest.TestCase):

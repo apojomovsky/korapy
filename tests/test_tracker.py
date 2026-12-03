@@ -988,6 +988,27 @@ class PaginationTest(unittest.TestCase):
         with self.assertRaises(tracker.TrackerError):
             self.adapter.changes("acme/app", None)
 
+    def test_second_page_pacer_refusal_fails_closed_not_partial(self):
+        # A fake pacer that refuses the second page (the loop-share
+        # refusal): the feed raises instead of delivering page 1 as a
+        # partial feed, so the sync keeps its cursor and the page-2
+        # items arrive next pass instead of sitting below it (#809).
+        refusal = (
+            "loop share exhausted (1 points would dip into the "
+            "30-point reserve kept for agent calls; shortfall 1 "
+            "points, refill needs 1s); retry next pass"
+        )
+        self.pages("acme/app", [item_payload(1), item_payload(2)])
+        self.gh.fail(
+            "repos/acme/app/issues?state=all&sort=updated&direction=asc&per_page=2&page=2",
+            ghmod.GhError("unavailable", refusal),
+        )
+        with self.assertRaises(tracker.TrackerError) as caught:
+            self.adapter.changes("acme/app", None)
+        self.assertIn("loop share exhausted", str(caught.exception))
+        with self.assertRaises(tracker.TrackerError):
+            list(self.adapter.items("acme/app"))
+
     def test_items_walks_every_page(self):
         self.pages(
             "acme/app",
@@ -1142,6 +1163,71 @@ class PaginationTest(unittest.TestCase):
 
         with self.assertRaises(tracker.TrackerError):
             ghtracker.GithubTracker(run).changes("acme/app", None)
+
+
+class PacerPriorityTest(unittest.TestCase):
+    """Full listings draw the agent class; incremental reads stay loop.
+
+    A resync (and the first sync, which lists everything) takes what
+    it needs: the listing waits for refill instead of failing at the
+    loop reserve. Incremental reads keep failing fast at the reserve
+    so a spent share stops the step early.
+    """
+
+    def setUp(self):
+        self.priorities = []
+        self.script = []
+
+    def fake_run(self, args, priority=None):
+        self.priorities.append(priority)
+        answer = self.script.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return json.dumps(answer)
+
+    def adapter(self):
+        return ghtracker.GithubTracker(self.fake_run)
+
+    def test_first_sync_lists_on_the_agent_class(self):
+        self.script = [[item_payload(1)]]
+        found, _ = self.adapter().changes("acme/app", None)
+        self.assertEqual([item.number for item in found], [1])
+        self.assertEqual(self.priorities, ["agent"])
+
+    def test_incremental_read_keeps_the_runner_default(self):
+        self.script = [[item_payload(1, updated_at=ISO1)]]
+        found, _ = self.adapter().changes("acme/app", ISO0)
+        self.assertEqual([item.number for item in found], [1])
+        # No explicit class: the runner's own default paces the read
+        # (loop for the pass, agent for the `korapy github` verbs).
+        self.assertEqual(self.priorities, [None])
+
+    def test_resync_lists_on_the_agent_class(self):
+        old_per_page = ghtracker.PER_PAGE
+        ghtracker.PER_PAGE = 2
+        try:
+            self.script = [
+                [item_payload(1), item_payload(2)],
+                [item_payload(3, updated_at=ISO1)],
+                [item_payload(1), item_payload(2)],
+                [item_payload(3, updated_at=ISO1)],
+            ]
+            found = list(self.adapter().items("acme/app"))
+        finally:
+            ghtracker.PER_PAGE = old_per_page
+        self.assertEqual([item.number for item in found], [1, 2, 3])
+        self.assertEqual(self.priorities, ["agent"] * 4)
+
+    def test_run_without_a_priority_keyword_keeps_working(self):
+        calls = []
+
+        def plain(args):
+            calls.append(list(args))
+            return json.dumps([item_payload(1)])
+
+        found, _ = ghtracker.GithubTracker(plain).changes("acme/app", None)
+        self.assertEqual([item.number for item in found], [1])
+        self.assertEqual(len(calls), 1)
 
 
 class DecisionRecordTest(unittest.TestCase):

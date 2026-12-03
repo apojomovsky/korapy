@@ -278,6 +278,48 @@ class RunWithResetWaitTest(unittest.TestCase):
         self.assertEqual(clock.sleeps, [])
         self.assertEqual(len(run.calls), 2)
 
+    def test_reported_wait_counts_reset_sleep_only(self):
+        # The bound is wall-clock around every call and sleep, so pacer
+        # naps inside the retried call consume it too; the stderr total
+        # still counts the reset naps only, never the inner naps.
+        clock = Clock()
+        run = ScriptedRun(clock, [limited(), rate_limit_payload(clock), "ok"], advance=80.0)
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(self.run_retry(run, clock), "ok")
+        self.assertIn(f"waited {sum(clock.sleeps):g}s", err.getvalue())
+        self.assertGreater(clock.t - 1000.0, sum(clock.sleeps))
+
+    def test_a_preset_custom_stop_never_interrupts_an_inner_pacer_wait(self):
+        # The documented split: a caller-supplied stop governs the
+        # reset naps; naps inside the retried call consult only the
+        # global seam flag, so a preset custom stop never interrupts
+        # them. The inner take drains a spent bucket through fake naps.
+        clock = Clock()
+        with tempfile.TemporaryDirectory() as tmp:
+            pacer = gh.GraphqlPacer(
+                os.path.join(tmp, "pacing.json"),
+                capacity=4.0,
+                refill_per_min=60.0,
+                max_wait_s=120.0,
+                now=clock.now,
+                sleep=clock.sleep,
+            )
+            pacer.charge(cost=4.0, resource="core")
+
+            def attempt(args):
+                pacer.acquire(cost=1.0, resource="core", priority=gh.AGENT_PRIORITY)
+                return "ok"
+
+            out = retry.run_with_reset_wait(
+                attempt,
+                ["api", "repos/acme/lib/pulls/7"],
+                budget_s=1800.0,
+                now=clock.now,
+                sleep=clock.sleep,
+                stop=lambda: True,
+            )
+        self.assertEqual(out, "ok")
+
     def test_an_out_of_range_reset_gives_up_without_crashing(self):
         clock = Clock()
         payload = json.dumps({"resources": {"core": {"reset": 10**1000}, "graphql": {"reset": 0}}})
@@ -739,6 +781,90 @@ class GraphqlWithResetWaitTest(unittest.TestCase):
                 owner="example",
             )
         self.assertEqual(seen.get("caller"), "drive")
+
+    def test_the_graphql_priority_defaults_to_loop(self):
+        clock = Clock()
+        seen = {}
+
+        def fake_graphql(query, **kwargs):
+            seen.update(kwargs)
+            return {"ok": True}
+
+        with mock.patch.object(gh, "graphql", side_effect=fake_graphql):
+            gh.graphql_with_reset_wait(
+                self.QUERY,
+                run=lambda args, **kwargs: "unused",
+                pacer=StubPacer(),
+                budget_s=1800.0,
+                now=clock.now,
+                sleep=clock.sleep,
+                owner="example",
+            )
+        self.assertEqual(seen.get("priority"), gh.LOOP_PRIORITY)
+
+    def test_the_agent_priority_threads_through_to_the_graphql_call(self):
+        clock = Clock()
+        seen = {}
+        forwarded = []
+        real_args = gh.graphql_args
+
+        def fake_graphql(query, **kwargs):
+            seen.update(kwargs)
+            return {"ok": True}
+
+        def recording_args(query, variables):
+            forwarded.append(dict(variables))
+            return real_args(query, variables)
+
+        with (
+            mock.patch.object(gh, "graphql", side_effect=fake_graphql),
+            mock.patch.object(gh, "graphql_args", side_effect=recording_args),
+        ):
+            out = gh.graphql_with_reset_wait(
+                self.QUERY,
+                run=lambda args, **kwargs: "unused",
+                pacer=StubPacer(),
+                budget_s=1800.0,
+                now=clock.now,
+                sleep=clock.sleep,
+                priority=gh.AGENT_PRIORITY,
+                owner="example",
+            )
+        self.assertEqual(out, {"ok": True})
+        self.assertEqual(seen.get("priority"), gh.AGENT_PRIORITY)
+        # The class is consumed by the wrapper, never sent as a variable.
+        self.assertTrue(forwarded)
+        self.assertTrue(all("priority" not in variables for variables in forwarded))
+
+    def test_the_rate_limit_read_shares_the_priority(self):
+        clock = Clock()
+        run = GraphqlRun(
+            clock,
+            [
+                limited("GraphQL: API rate limit exceeded"),
+                json.dumps({"data": {"repository": {"id": "R_1"}}}),
+            ],
+        )
+        paced_seen = {}
+
+        def fake_paced(args, **kwargs):
+            paced_seen.update(kwargs)
+            return rate_limit_payload(clock)
+
+        with mock.patch.object(gh, "paced_run", side_effect=fake_paced):
+            with contextlib.redirect_stderr(io.StringIO()):
+                out = gh.graphql_with_reset_wait(
+                    self.QUERY,
+                    run=run,
+                    pacer=StubPacer(),
+                    budget_s=1800.0,
+                    now=clock.now,
+                    sleep=clock.sleep,
+                    priority=gh.AGENT_PRIORITY,
+                    owner="example",
+                )
+        self.assertEqual(out, {"repository": {"id": "R_1"}})
+        self.assertEqual(paced_seen.get("priority"), gh.AGENT_PRIORITY)
 
 
 class PureResetTest(unittest.TestCase):

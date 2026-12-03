@@ -772,7 +772,7 @@ class PacerChargeTest(unittest.TestCase):
             pacer = gh.GraphqlPacer(
                 os.path.join(tmp, "pacing.json"), capacity=2.0, max_wait_s=0.0, now=lambda: 1000.0
             )
-            pacer.charge(5.0)
+            pacer.charge(cost=5.0)
             # The debt is floored at -capacity: 2 - 5 becomes -2, not -3.
             with open(os.path.join(tmp, "pacing.json")) as handle:
                 self.assertEqual(json.load(handle)["tokens"], -2.0)
@@ -787,13 +787,47 @@ class PacerChargeTest(unittest.TestCase):
             # Debt on one resource (floored at -capacity by charge)
             # must not let a take on the other push the shared tally
             # below the floor.
-            pacer.charge(4.0)
+            pacer.charge(cost=4.0)
             pacer.acquire(cost=2.0, resource="core", priority=gh.AGENT_PRIORITY)
             with open(os.path.join(tmp, "pacing.json")) as handle:
                 state = json.load(handle)
             self.assertEqual(state["tokens"], -2.0)
             self.assertEqual(state["core_tokens"], 0.0)
             self.assertEqual(state["graphql_tokens"], -2.0)
+
+
+class PacerKeywordOnlyTest(unittest.TestCase):
+    """Cost and resource never bind positionally: one spelling only.
+
+    `acquire(cost, resource, ...)` puts the resource second while the
+    take it delegates to puts a different parameter second, so a
+    positional second argument would silently change pacing behavior.
+    Both spell cost and resource keyword-only; a positional pass
+    fails fast instead of pacing the wrong bucket.
+    """
+
+    def make_pacer(self, tmp, **kwargs) -> gh.GraphqlPacer:
+        return gh.GraphqlPacer(
+            os.path.join(tmp, "pacing.json"), now=lambda: 1000.0, sleep=lambda s: None, **kwargs
+        )
+
+    def test_acquire_rejects_a_positional_cost_and_resource(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pacer = self.make_pacer(tmp)
+            with self.assertRaises(TypeError):
+                pacer.acquire(1.0, "core")  # ty: ignore[too-many-positional-arguments]
+
+    def test_charge_rejects_a_positional_cost(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pacer = self.make_pacer(tmp)
+            with self.assertRaises(TypeError):
+                pacer.charge(5.0)  # ty: ignore[missing-argument, too-many-positional-arguments]
+
+    def test_charge_rejects_a_positional_resource(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pacer = self.make_pacer(tmp)
+            with self.assertRaises(TypeError):
+                pacer.charge(5.0, "core")  # ty: ignore[missing-argument, too-many-positional-arguments]
 
 
 class NoteReportedTest(unittest.TestCase):
@@ -812,7 +846,7 @@ class NoteReportedTest(unittest.TestCase):
             pacer.note_reported("core", 2500, 2000.0)
             state = self.read_state(tmp)
             # 2500 of 5000 reported points maps to half the bucket.
-            self.assertEqual(state["core_tokens"], 60.0)
+            self.assertEqual(state["core_tokens"], gh.GRAPHQL_CAPACITY / 2)
             self.assertEqual(state["graphql_tokens"], gh.GRAPHQL_CAPACITY)
             self.assertEqual(state["cooldown_until"], 0.0)
 
@@ -821,7 +855,7 @@ class NoteReportedTest(unittest.TestCase):
             pacer = self.make_pacer(tmp)
             pacer.note_reported("graphql", 2500, 2000.0)
             pacer.note_reported("graphql", 5000, 2000.0)
-            self.assertEqual(self.read_state(tmp)["graphql_tokens"], 60.0)
+            self.assertEqual(self.read_state(tmp)["graphql_tokens"], gh.GRAPHQL_CAPACITY / 2)
 
     def test_zero_remaining_pushes_the_cooldown_to_the_reset(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -968,7 +1002,7 @@ class HeaderCaptureTest(unittest.TestCase):
                 state = json.load(handle)
             # A resource the bucket never heard of folds into the
             # default instead of raising out of a successful call.
-            self.assertEqual(state["core_tokens"], 60.0)
+            self.assertEqual(state["core_tokens"], gh.GRAPHQL_CAPACITY / 2)
             self.assertEqual(state["graphql_tokens"], gh.GRAPHQL_CAPACITY)
 
     def test_the_subprocess_seam_shares_the_same_unknown_resource_fallback(self):
