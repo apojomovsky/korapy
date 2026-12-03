@@ -1519,6 +1519,33 @@ class BranchUnknownTest(unittest.TestCase):
             "drive-branches", names(doctor.run_checks(env(pass_view=view), now=self.T0))
         )
 
+    def test_running_repos_warn_naming_each_repo(self):
+        view = {"pending_since": None, "unknown_branches": [], "running_branches": ["acme/app"]}
+        checks = doctor.run_checks(env(pass_view=view), now=self.T0)
+        found = [check for check in checks if check.name == "drive-branches"]
+        self.assertEqual([check.status for check in found], ["warn"])
+        self.assertIn("still running", found[0].detail)
+        self.assertIn("acme/app", found[0].detail)
+        self.assertEqual(doctor.exit_code(checks), 0)
+
+    def test_running_and_unknown_combine_in_one_row(self):
+        view = {
+            "pending_since": None,
+            "unknown_branches": ["acme/other"],
+            "running_branches": ["acme/app"],
+        }
+        checks = doctor.run_checks(env(pass_view=view), now=self.T0)
+        found = [check for check in checks if check.name == "drive-branches"]
+        self.assertEqual(len(found), 1)
+        self.assertIn("no signal on the default branch", found[0].detail)
+        self.assertIn("still running", found[0].detail)
+
+    def test_a_malformed_running_list_carries_no_row(self):
+        view = {"pending_since": None, "unknown_branches": [], "running_branches": "acme/app"}
+        self.assertNotIn(
+            "drive-branches", names(doctor.run_checks(env(pass_view=view), now=self.T0))
+        )
+
 
 class LoadPassViewTest(unittest.TestCase):
     """`load_pass_view` reads the last unfinished pass off the journal."""
@@ -1546,7 +1573,7 @@ class LoadPassViewTest(unittest.TestCase):
                     json.dumps({"event": "pass_end", "at": self.T0 - 500, "exit": 0}),
                 ]
             ),
-            {"pending_since": None, "unknown_branches": []},
+            {"pending_since": None, "unknown_branches": [], "running_branches": []},
         )
 
     def test_two_starts_with_no_end_leave_the_latest_pending(self):
@@ -1559,7 +1586,7 @@ class LoadPassViewTest(unittest.TestCase):
                     json.dumps({"event": "pass_start", "at": self.T0 - 100}),
                 ]
             ),
-            {"pending_since": float(self.T0 - 100), "unknown_branches": []},
+            {"pending_since": float(self.T0 - 100), "unknown_branches": [], "running_branches": []},
         )
 
     def test_a_corrupt_pass_end_does_not_clear_the_pending_pass(self):
@@ -1570,7 +1597,57 @@ class LoadPassViewTest(unittest.TestCase):
                     json.dumps({"event": "pass_end"}),
                 ]
             ),
-            {"pending_since": float(self.T0 - 900), "unknown_branches": []},
+            {"pending_since": float(self.T0 - 900), "unknown_branches": [], "running_branches": []},
+        )
+
+    def test_the_last_branch_running_event_names_the_repos(self):
+        self.assertEqual(
+            self.view(
+                [
+                    json.dumps({"event": "pass_start", "at": self.T0 - 900}),
+                    json.dumps(
+                        {"event": "branch_running", "repos": ["acme/old"], "at": self.T0 - 800}
+                    ),
+                    json.dumps(
+                        {"event": "branch_running", "repos": ["acme/app"], "at": self.T0 - 100}
+                    ),
+                    json.dumps({"event": "pass_end", "at": self.T0 - 50, "exit": 0}),
+                ]
+            ),
+            {"pending_since": None, "unknown_branches": [], "running_branches": ["acme/app"]},
+        )
+
+    def test_an_empty_branch_running_list_clears_the_repos(self):
+        self.assertEqual(
+            self.view(
+                [
+                    json.dumps(
+                        {"event": "branch_running", "repos": ["acme/app"], "at": self.T0 - 800}
+                    ),
+                    json.dumps({"event": "branch_running", "repos": [], "at": self.T0 - 100}),
+                ]
+            ),
+            {"pending_since": None, "unknown_branches": [], "running_branches": []},
+        )
+
+    def test_a_malformed_branch_running_event_keeps_the_last_reading(self):
+        self.assertEqual(
+            self.view(
+                [
+                    json.dumps({"event": "pass_start", "at": self.T0 - 900}),
+                    json.dumps(
+                        {"event": "branch_running", "repos": ["acme/app"], "at": self.T0 - 800}
+                    ),
+                    json.dumps(
+                        {"event": "branch_running", "repos": "acme/app", "at": self.T0 - 100}
+                    ),
+                ]
+            ),
+            {
+                "pending_since": float(self.T0 - 900),
+                "unknown_branches": [],
+                "running_branches": ["acme/app"],
+            },
         )
 
     def test_the_last_branch_unknown_event_names_the_repos(self):
@@ -1587,7 +1664,7 @@ class LoadPassViewTest(unittest.TestCase):
                     json.dumps({"event": "pass_end", "at": self.T0 - 50, "exit": 0}),
                 ]
             ),
-            {"pending_since": None, "unknown_branches": ["acme/app"]},
+            {"pending_since": None, "unknown_branches": ["acme/app"], "running_branches": []},
         )
 
     def test_an_empty_branch_unknown_list_clears_the_repos(self):
@@ -1600,7 +1677,7 @@ class LoadPassViewTest(unittest.TestCase):
                     json.dumps({"event": "branch_unknown", "repos": [], "at": self.T0 - 100}),
                 ]
             ),
-            {"pending_since": None, "unknown_branches": []},
+            {"pending_since": None, "unknown_branches": [], "running_branches": []},
         )
 
     def test_a_malformed_branch_unknown_event_keeps_the_last_reading(self):
@@ -1616,7 +1693,11 @@ class LoadPassViewTest(unittest.TestCase):
                     ),
                 ]
             ),
-            {"pending_since": float(self.T0 - 900), "unknown_branches": ["acme/app"]},
+            {
+                "pending_since": float(self.T0 - 900),
+                "unknown_branches": ["acme/app"],
+                "running_branches": [],
+            },
         )
 
 
