@@ -377,13 +377,18 @@ class NextSourceDiscipline(unittest.TestCase):
         needs = body.find("state.needsToken")
         self.assertGreater(needs, -1, "renderOffline names the 401 branch")
         branch = body[needs : body.find("} else if", needs)]
-        self.assertIn(
-            "snapshotNowS",
-            branch,
-            "the 401 branch keeps stale data on screen, so it names its age",
+        null = branch.find("state.snapshotNowS === null")
+        self.assertGreater(
+            null,
+            -1,
+            "the 401 branch keeps stale data on screen, so it checks for it",
         )
-        self.assertIn("formatSpan(state.ageS)", branch)
-        self.assertIn("Choose Token to paste it.", body)
+        paste = branch.find("Choose Token to paste it.")
+        self.assertGreater(paste, null, "no data keeps the paste-it wording")
+        inner_else = branch.find("} else {", null)
+        self.assertGreater(inner_else, paste, "the paste-it wording sits in the null consequent")
+        stale = branch.find("formatSpan(state.ageS)")
+        self.assertGreater(stale, inner_else, "stale data names its age after the else")
 
     def test_freshness_clock_is_utc_and_names_the_zone(self):
         app = next_bytes("app.js").decode("utf-8")
