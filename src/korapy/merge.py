@@ -190,9 +190,11 @@ def lock_path(repo: str) -> str:
     """The per-repo merge lock file for `owner/name`.
 
     The only path join for it (AGENTS.md, "One fact, one place"). The
-    slash becomes `+`, so no repo name can leave the lock dir.
+    slash becomes `+`, so no repo name can leave the lock dir. The
+    spelling is lowercased, so case variants of one repository share
+    one lock file instead of merging twice.
     """
-    return os.path.join(paths.state_dir(), MERGES_DIRNAME, repo.replace("/", "+") + ".lock")
+    return os.path.join(paths.state_dir(), MERGES_DIRNAME, repo.lower().replace("/", "+") + ".lock")
 
 
 #: The lock seam: production locks with fcntl; tests assign fakes.

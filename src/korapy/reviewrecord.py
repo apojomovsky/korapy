@@ -43,9 +43,20 @@ REVIEWER_ROLE = "reviewer"
 
 
 def _pairs(short_to_tracker):
-    """`(short, tracker)` pairs for a map or an iterable of pairs. Pure."""
+    """`(short, tracker)` pairs for a map or an iterable of pairs. Pure.
+
+    A per-project `{project: {short: tracker}}` map is refused loudly:
+    its project names would otherwise read as short names and resolve
+    the wrong tracker. Callers holding per-project maps flatten them
+    to pairs first (the drive pass does this once per pass).
+    """
     if hasattr(short_to_tracker, "items"):
-        return list(short_to_tracker.items())
+        pairs = list(short_to_tracker.items())
+        if any(hasattr(tracker, "items") for _short, tracker in pairs):
+            raise ValueError(
+                "per-project repo maps cannot resolve here: pass (short, tracker) pairs"
+            )
+        return pairs
     return [(short, tracker) for short, tracker in (short_to_tracker or ())]
 
 
@@ -57,7 +68,9 @@ def local_repo(repo, short_to_tracker):
     resolver; single-root callers through the shared per-repo map),
     or an iterable of `(short, tracker)` pairs when two projects name
     the same short for different tracker repos: pairs keep both
-    trackers, which a map keyed by the short name cannot.
+    trackers, which a map keyed by the short name cannot. A per-project
+    `{project: {short: tracker}}` map is refused with ValueError: pass
+    pairs instead.
     Records live beside the ticket's session dir, which is named for
     the short entry name, while the store and the loop key tickets by
     the tracker repo: this is the one place that spelling is decided,
@@ -91,7 +104,8 @@ def store_reader(short_to_tracker, sessions_root=None):
     record the reviewer wrote under the short name. `sessions_root`
     pins the session tree (tests); None reads the host default. An
     unresolvable key raises ValueError naming it, for the caller to
-    report loudly.
+    report loudly; a per-project map is refused the same way `local_repo`
+    refuses it: pass `(short, tracker)` pairs.
     """
 
     def read(repo, number):

@@ -798,6 +798,52 @@ class AgentTitleTest(unittest.TestCase):
         self.assertIsNone(row["title"])
 
 
+class CollectDegradeTitlesTest(unittest.TestCase):
+    """Ticket 891: `collect_kwargs` degrades unreadable joins to null titles.
+
+    An unreadable board store or unresolvable repo maps must not fail
+    the snapshot: the collector degrades both to None, and the built
+    rows carry a null title, exactly like the old UI.
+    """
+
+    def collect(self, rows):
+        with (
+            mock.patch("korapy.snapshot._settings_root", return_value=None),
+            mock.patch("korapy.settings.load", return_value=resolved_settings()),
+            mock.patch("korapy.projects.load_all", return_value=[]),
+            mock.patch("korapy.registry.load_all", return_value=[]),
+            mock.patch("korapy.units.list_units", return_value=[]),
+            mock.patch("korapy.units.tree_table", return_value={}),
+            mock.patch("korapy.registry.visible", return_value=rows),
+            mock.patch("korapy.accounts.providers", return_value=[]),
+            mock.patch("korapy.quota_ledger.load", return_value={}),
+            mock.patch("korapy.quotacli.snapshot", return_value=quota_view()),
+            mock.patch("korapy.drivestate.drive_status", return_value={}),
+            mock.patch("korapy.coordevents.unresolved", return_value=[]),
+            mock.patch("korapy.doctorrecord.load_last_checks", return_value=None),
+            mock.patch("korapy.resources.read_pressure", return_value=(doc_pressure(), [])),
+            mock.patch("korapy.snapshot.default_measured", return_value=None),
+            mock.patch("korapy.board.open_store", side_effect=OSError("store unreadable")),
+            mock.patch(
+                "korapy.repomaps.production_repo_maps",
+                side_effect=ValueError("maps unresolvable"),
+            ),
+        ):
+            return snapshot.collect_kwargs()
+
+    def test_unreadable_store_and_maps_degrade_to_null_titles(self):
+        rows = view(
+            (entry("r1", project="proj-a", repo="repo-a", number=1, role="reviewer"), "live")
+        )
+        kwargs = self.collect(rows)
+        self.assertIsNone(kwargs["board_titles"])
+        self.assertIsNone(kwargs["repo_maps"])
+        (row,) = snapshot.build(**kwargs)["agents"]
+        self.assertEqual(row["role"], "reviewer")
+        self.assertEqual(row["project"], "proj-a")
+        self.assertIsNone(row["title"])
+
+
 class ErrorHelpers(unittest.TestCase):
     def test_error_text_prefers_the_message(self):
         self.assertEqual(snapshot.error_text(ValueError("ledger gone")), "ledger gone")
