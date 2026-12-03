@@ -482,6 +482,9 @@ def cmd_drive_reclaim(args: argparse.Namespace) -> int:
         worktrees_setting=host_settings["git.worktrees"],
         state_path=drive.reclaim_stamp_path(),
         as_json=bool(getattr(args, "json", False)),
+        gc_plan=gc.plan,
+        pr_index_fn=diskcli.production_pr_index,
+        git_run=gc.git,
     )
 
 
@@ -808,6 +811,9 @@ def cmd_drive(args: argparse.Namespace) -> int:
             reclaim_max_paths=host_settings["reclaim.max_paths"],
             reclaim_every_s=host_settings["reclaim.every_s"],
             reclaim_state_path=drive.reclaim_stamp_path(),
+            reclaim_gc_plan=gc.plan,
+            reclaim_pr_index_fn=diskcli.production_pr_index,
+            reclaim_git_run=gc.git,
             load_per_cpu=load_per_cpu,
             max_load_factor=max_load_factor,
             starve_log=drive.starve_path(),

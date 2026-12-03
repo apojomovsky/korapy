@@ -38,6 +38,7 @@ never a tag, so a tag that moves between plan and apply is still
 removed.
 """
 
+import errno
 import os
 import re
 from dataclasses import dataclass
@@ -1422,6 +1423,58 @@ def plan(
     return tuple(candidates), tuple(notes)
 
 
+#: Errnos that read as somebody else's files: container builds that
+#: ran as root leave files the invoking user cannot delete.
+ROOT_OWNED_ERRNOS = frozenset({errno.EACCES, errno.EPERM, errno.EROFS})
+
+
+def removal_reason(size, err):
+    """The kept reason for a failed path removal.
+
+    Permission failures read as root-owned files with the fix (run the
+    build container as the invoking user), so one unremovable entry is
+    reported, never fatal; anything else keeps the error text. The
+    sweep continues either way.
+    """
+    if isinstance(err, OSError) and err.errno in ROOT_OWNED_ERRNOS:
+        return f"root-owned files ({size} bytes), run the build container as the invoking user"
+    return str(err) or "removal failed"
+
+
+def find_root_owned(rules, roots, *, stat=os.stat, euid=None):
+    """`["rule <name> (project <repo>): <path>", ...]` for unremovable entries.
+
+    `roots` is `{rule name: realpath}` from `declared_roots`, and the
+    project is each rule's repo. An immediate entry whose owner differs
+    from the effective uid cannot be removed by the sweep's remover, so
+    the doctor names it instead of letting the sweep discover it. Only
+    the top level is read: a full walk is too heavy for a health
+    report. `stat` and `euid` are seams; tests inject fakes, so no test
+    depends on who owns the checkout.
+    """
+    try:
+        me = os.geteuid() if euid is None else euid
+    except (AttributeError, OSError):
+        return []
+    found = []
+    for name, root in sorted(roots.items()):
+        rule = rules.get(name)
+        repo = rule.repo if rule is not None else "?"
+        try:
+            names = sorted(os.listdir(root))
+        except OSError:
+            continue
+        for entry in names:
+            path = os.path.join(root, entry)
+            try:
+                owned = stat(path).st_uid == me
+            except OSError:
+                continue
+            if not owned:
+                found.append(f"rule {name} (project {repo}): {path}")
+    return found
+
+
 def _apply_image(candidate, fresh_by_path, *, remove_image, result):
     """Remove one safe image row still safe on a fresh plan, else keep it.
 
@@ -1518,7 +1571,7 @@ def apply(
         try:
             remove(candidate.path)
         except Exception as err:  # noqa: BLE001 - one failure must not stop the rest
-            result.kept.append((candidate.path, str(err) or "removal failed"))
+            result.kept.append((candidate.path, removal_reason(candidate.bytes, err)))
         else:
             result.removed.append(candidate.path)
     return result

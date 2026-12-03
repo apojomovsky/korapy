@@ -213,6 +213,24 @@ def ticket_session_dir(repo, number, env=None, root=None):
     return os.path.join(root or sessions_dir(env), f"{repo}-{number}")
 
 
+def ticket_scratch_dir(repo, number, env=None, root=None):
+    """One ticket's scratch directory, `<cache>/<repo>/scratch/<number>`.
+
+    Agent runs write probe and coverage scratch here, so the files stay
+    under one ticket-keyed root a `worktree`-selector hygiene rule
+    reclaims by template (a bare number parses as the ticket through
+    the leading-number rule). `root` replaces the cache dir (tests).
+    A repo name that could leave the root, or a number that is not a
+    positive integer, is a usage error.
+    """
+    repo = str(repo or "")
+    if not plain_repo_name(repo):
+        raise PathError(f"repo name {repo!r} is not a plain repository name")
+    if isinstance(number, bool) or not isinstance(number, int) or number < 1:
+        raise PathError(f"ticket number {number!r} must be a positive integer")
+    return os.path.join(root or os.path.join(cache_dir(env), repo), "scratch", str(number))
+
+
 #: One ticket root directly under the sessions dir: `<repo>-<number>`.
 _TICKET_DIR_RE = re.compile(rf"{REPO_NAME.pattern}-[1-9][0-9]*")
 

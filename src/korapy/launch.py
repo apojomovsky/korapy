@@ -57,6 +57,48 @@ SESSION_VAR = "KORAPY_SESSION"
 #: and for sessions launched before roles were recorded.
 ROLE_FILE = "role"
 
+#: The temp-directory variables a launch points at the ticket's scratch
+#: dir, so probe and coverage scratch lands under one ticket-keyed root
+#: a `worktree`-selector hygiene rule reclaims by template.
+SCRATCH_ENV_VARS = ("TMPDIR", "TEMP", "TMP")
+
+
+def scratch_dir(repo, number, env=None):
+    """One ticket's scratch directory. The one resolver: every launch
+    and every prompt names the ticket's scratch through
+    `paths.ticket_scratch_dir`, never a second join."""
+    return paths.ticket_scratch_dir(repo, number, env=env)
+
+
+def ensure_scratch_dir(repo, number, env=None):
+    """Create the ticket's scratch dir (owner-only) and return it.
+
+    Raises LaunchError when the directory cannot be made: a launch
+    without scratch would scatter temp files no rule reclaims.
+    """
+    scratch = scratch_dir(repo, number, env=env)
+    try:
+        paths.ensure_dir(scratch)
+    except OSError as err:
+        raise LaunchError(f"cannot make the agent's scratch dir: {err}") from None
+    return scratch
+
+
+def scratch_env(scratch):
+    """The unit environment entries pointing temp files at `scratch`."""
+    return dict.fromkeys(SCRATCH_ENV_VARS, scratch)
+
+
+def scratch_note(scratch):
+    """The launched prompt lines naming the ticket's scratch dir."""
+    return (
+        "## Scratch\n\n"
+        f"Write probe and coverage scratch under {scratch} (already "
+        "`TMPDIR`, `TEMP` and `TMP`): never beside the worktree, so "
+        "the reclaim sweep can tell ticket scratch from shared caches."
+    )
+
+
 settings.register("clone.path", str, "", "the repository's main clone (relative to the ops root)")
 settings.register("clone.default_branch", str, "main", "the default branch of the clone")
 
@@ -1029,6 +1071,10 @@ def launch(
             prompt = factory(workdir, branch)
             _check_text(prompt, "prompt")
 
+    scratch = ensure_scratch_dir(tgt.repo, number)
+    prompt = prompt.rstrip() + "\n\n" + scratch_note(scratch) + "\n"
+    scratch_extra = scratch_env(scratch)
+
     with units.spawn_lock():
         decided = admit(
             tgt,
@@ -1095,7 +1141,7 @@ def launch(
                         reviewer=reviewer,
                         session_id=session_id,
                     )
-                env = _env(adapter, session, unit, extra=push_extra)
+                env = _env(adapter, session, unit, extra={**push_extra, **scratch_extra})
             except ValueError as err:
                 raise LaunchError(str(err)) from None
             argv = units.unit_argv(
@@ -1517,7 +1563,15 @@ def resume(
                 max_time=limit_text,
                 reviewer=(recorded == "reviewer"),
             )
-            env = _env(adapter, session, unit, extra=push_extra)
+            env = _env(
+                adapter,
+                session,
+                unit,
+                extra={
+                    **push_extra,
+                    **scratch_env(ensure_scratch_dir(tgt.repo, number)),
+                },
+            )
         except ValueError as err:
             raise LaunchError(str(err)) from None
         argv = units.unit_argv(
