@@ -22,7 +22,7 @@ class StoreCase(unittest.TestCase):
         self.store = board.open_store(self.path)
         self.addCleanup(self.store.close)
 
-    def stored(self, number, **over: Any):
+    def stored(self, number, now=T0 - 100, **over: Any):
         params: dict[str, Any] = {"repo": REPO, "number": number}
         params.update(over)
         self.store.upsert_item(
@@ -42,7 +42,7 @@ class StoreCase(unittest.TestCase):
                 from_fork=params.get("from_fork", False),
             ),
             operators=["alice"],
-            now=T0 - 100,
+            now=now,
         )
 
 
@@ -593,7 +593,10 @@ class ResyncTest(StoreCase):
 class AuditTest(StoreCase):
     def test_audit_rereads_oldest_first(self):
         self.stored(1)
-        self.stored(2)
+        # Row 2 verified most recently, so the limit-2 slice must skip
+        # it for row 3: identical stamps would pass on the number
+        # tiebreak without proving oldest-first order.
+        self.stored(2, now=T0 - 50)
         self.stored(3)
         fake = FakeTracker(
             [
@@ -605,9 +608,12 @@ class AuditTest(StoreCase):
         result = sync.audit_repo(self.store, fake, REPO, operators=["alice"], now=T0, limit=2)
         self.assertEqual(result.items_seen, 2)
         self.assertEqual(result.errors, ())
-        self.assertEqual([call[1:] for call in fake.calls], [(REPO, 1), (REPO, 2)])
-        row, _ = self.store.item(REPO, 1, now=T0)
-        self.assertEqual(row.title, "One")
+        self.assertEqual([call[1:] for call in fake.calls], [(REPO, 1), (REPO, 3)])
+        for number, title in ((1, "One"), (3, "Three")):
+            row, _ = self.store.item(REPO, number, now=T0)
+            self.assertEqual(row.title, title)
+        row, _ = self.store.item(REPO, 2, now=T0)
+        self.assertEqual(row.title, "Title")
 
     def test_audit_isolates_a_failing_item(self):
         self.stored(1)
@@ -1080,6 +1086,22 @@ class SyncAllTest(StoreCase):
         self.assertEqual(len(store_errors), 1)
         self.assertIn("board.schema_max_age_s", store_errors[0])
         self.assertEqual(fake.board_calls, [])
+
+    def test_broken_audit_setting_is_a_store_line(self):
+        # The ticket's scenario: KORAPY_SYNC_AUDIT_PER_PASS=many. The
+        # audit default fails before any repo runs, so the pass reports
+        # the line instead of raising past the caller: no repo syncs,
+        # nothing is refused, and the audit never runs.
+        self.stored(1, tracker_updated_at=T0 - 100)
+        fake = FakeTracker([reading(number=1, updated_at=T0)])
+        with mock.patch.dict(os.environ, {"KORAPY_SYNC_AUDIT_PER_PASS": "many"}):
+            seen, errors, store_errors, refused, _, _, _, _, audit_errors, failed = drive.sync_all(
+                self.store, lambda repo: fake, operators=["alice"], now=T0
+            )
+        self.assertEqual((seen, errors, refused, audit_errors, failed), (0, [], [], (), ()))
+        self.assertEqual(len(store_errors), 1)
+        self.assertIn("KORAPY_SYNC_AUDIT_PER_PASS", store_errors[0])
+        self.assertEqual(fake.calls, [])
 
     def test_broken_env_audit_default_is_a_store_line(self):
         # One broken env value poisons every settings load, so the
