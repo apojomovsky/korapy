@@ -1489,6 +1489,37 @@ class DrivePassTest(unittest.TestCase):
         self.assertEqual(doctor.exit_code(checks), 0)
 
 
+class BranchUnknownTest(unittest.TestCase):
+    """The `drive-branches` row: warn while a repo has no CI signal."""
+
+    T0 = 1_800_000_000.0
+
+    def test_no_reading_carries_no_row(self):
+        self.assertNotIn("drive-branches", names(doctor.run_checks(env(), now=self.T0)))
+
+    def test_no_unknown_repos_is_quiet(self):
+        view = {"pending_since": None, "unknown_branches": []}
+        self.assertNotIn(
+            "drive-branches", names(doctor.run_checks(env(pass_view=view), now=self.T0))
+        )
+
+    def test_unknown_repos_warn_naming_each_repo(self):
+        view = {"pending_since": None, "unknown_branches": ["acme/app", "acme/other"]}
+        checks = doctor.run_checks(env(pass_view=view), now=self.T0)
+        found = [check for check in checks if check.name == "drive-branches"]
+        self.assertEqual([check.status for check in found], ["warn"])
+        self.assertIn("no signal on the default branch", found[0].detail)
+        self.assertIn("acme/app", found[0].detail)
+        self.assertIn("acme/other", found[0].detail)
+        self.assertEqual(doctor.exit_code(checks), 0)
+
+    def test_a_malformed_unknown_list_carries_no_row(self):
+        view = {"pending_since": None, "unknown_branches": "acme/app"}
+        self.assertNotIn(
+            "drive-branches", names(doctor.run_checks(env(pass_view=view), now=self.T0))
+        )
+
+
 class LoadPassViewTest(unittest.TestCase):
     """`load_pass_view` reads the last unfinished pass off the journal."""
 
@@ -1515,7 +1546,7 @@ class LoadPassViewTest(unittest.TestCase):
                     json.dumps({"event": "pass_end", "at": self.T0 - 500, "exit": 0}),
                 ]
             ),
-            {"pending_since": None},
+            {"pending_since": None, "unknown_branches": []},
         )
 
     def test_two_starts_with_no_end_leave_the_latest_pending(self):
@@ -1528,7 +1559,7 @@ class LoadPassViewTest(unittest.TestCase):
                     json.dumps({"event": "pass_start", "at": self.T0 - 100}),
                 ]
             ),
-            {"pending_since": float(self.T0 - 100)},
+            {"pending_since": float(self.T0 - 100), "unknown_branches": []},
         )
 
     def test_a_corrupt_pass_end_does_not_clear_the_pending_pass(self):
@@ -1539,7 +1570,53 @@ class LoadPassViewTest(unittest.TestCase):
                     json.dumps({"event": "pass_end"}),
                 ]
             ),
-            {"pending_since": float(self.T0 - 900)},
+            {"pending_since": float(self.T0 - 900), "unknown_branches": []},
+        )
+
+    def test_the_last_branch_unknown_event_names_the_repos(self):
+        self.assertEqual(
+            self.view(
+                [
+                    json.dumps({"event": "pass_start", "at": self.T0 - 900}),
+                    json.dumps(
+                        {"event": "branch_unknown", "repos": ["acme/old"], "at": self.T0 - 800}
+                    ),
+                    json.dumps(
+                        {"event": "branch_unknown", "repos": ["acme/app"], "at": self.T0 - 100}
+                    ),
+                    json.dumps({"event": "pass_end", "at": self.T0 - 50, "exit": 0}),
+                ]
+            ),
+            {"pending_since": None, "unknown_branches": ["acme/app"]},
+        )
+
+    def test_an_empty_branch_unknown_list_clears_the_repos(self):
+        self.assertEqual(
+            self.view(
+                [
+                    json.dumps(
+                        {"event": "branch_unknown", "repos": ["acme/app"], "at": self.T0 - 800}
+                    ),
+                    json.dumps({"event": "branch_unknown", "repos": [], "at": self.T0 - 100}),
+                ]
+            ),
+            {"pending_since": None, "unknown_branches": []},
+        )
+
+    def test_a_malformed_branch_unknown_event_keeps_the_last_reading(self):
+        self.assertEqual(
+            self.view(
+                [
+                    json.dumps({"event": "pass_start", "at": self.T0 - 900}),
+                    json.dumps(
+                        {"event": "branch_unknown", "repos": ["acme/app"], "at": self.T0 - 800}
+                    ),
+                    json.dumps(
+                        {"event": "branch_unknown", "repos": "acme/app", "at": self.T0 - 100}
+                    ),
+                ]
+            ),
+            {"pending_since": float(self.T0 - 900), "unknown_branches": ["acme/app"]},
         )
 
 

@@ -1193,6 +1193,17 @@ class CmdDriveHubBuildTest(unittest.TestCase):
         units_patch = mock.patch("korapy.units.list_units", return_value=[])
         units_patch.start()
         self.addCleanup(units_patch.stop)
+        branch_patch = mock.patch.object(
+            drive,
+            "branch_green_map",
+            side_effect=lambda repos, forge=None, cache=None: (
+                dict.fromkeys(repos, True),
+                0,
+            ),
+        )
+        branch_patch.start()
+        self.addCleanup(branch_patch.stop)
+        self._branch_patch = branch_patch
         all_patch = mock.patch("korapy.units.list_all", return_value=[])
         all_patch.start()
         self.addCleanup(all_patch.stop)
@@ -1308,6 +1319,32 @@ class CmdDriveHubBuildTest(unittest.TestCase):
         self.assertIsNotNone(seen.get("driven"))
         self.assertEqual(seen["driven"], {"blue": frozenset({"acme/app"})})
 
+    def test_plan_consults_forge_red_refuses_start(self):
+        from tests.test_forge import FakeForge
+
+        fake = FakeForge(branch_green={"acme/app": False})
+        self._branch_patch.stop()
+        self.addCleanup(self._branch_patch.start)
+        with mock.patch.object(drivehub, "in_pass_forge", return_value=fake):
+            code, logged, _errors = self.run_plan()
+        self.assertEqual(code, 0)
+        self.assertIn("acme/app#7", logged)
+        self.assertIn("branch-green", logged)
+        self.assertIn("default branch", logged)
+        self.assertEqual(fake.branch_requested, ["acme/app"])
+
+    def test_plan_without_forge_wiring_would_pass_silently(self):
+        seen = {}
+
+        def spy(*args, **kwargs):
+            seen.update(kwargs)
+            return 0
+
+        with mock.patch.object(drive, "run_pass", side_effect=spy):
+            code, _logged, _errors = self.run_plan()
+        self.assertEqual(code, 0)
+        self.assertIsNotNone(seen.get("forge"))
+
     def test_claiming_pass_hands_a_non_none_driven_to_run_pass(self):
         seen = {}
 
@@ -1320,6 +1357,58 @@ class CmdDriveHubBuildTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIsNotNone(seen.get("driven"))
         self.assertEqual(seen["driven"], {"blue": frozenset({"acme/app"})})
+
+    def test_claiming_pass_hands_forge_to_run_pass(self):
+        seen = {}
+
+        def spy(*args, **kwargs):
+            seen.update(kwargs)
+            return 0
+
+        with mock.patch.object(drive, "run_pass", side_effect=spy):
+            code, _logged, _errors = self.run_non_plan()
+        self.assertEqual(code, 0)
+        self.assertIsNotNone(seen.get("forge"))
+
+    def test_claiming_consults_forge_red_refuses_start(self):
+        from tests.test_forge import FakeForge
+
+        fake = FakeForge(branch_green={"acme/app": False})
+        fake_tracker = FakeTracker(
+            [reading(repo="acme/app", number=7, author="operator", updated_at=1900.0)]
+        )
+        launcher = FakeLauncher()
+        entry = trackers.RepoTracker(
+            name="app",
+            tracker_repo="acme/app",
+            operators=["operator"],
+            variant="labels",
+            tracker=fake_tracker,
+        )
+        out, err = io.StringIO(), io.StringIO()
+        self._branch_patch.stop()
+        self.addCleanup(self._branch_patch.start)
+        with (
+            mock.patch.object(drivehub, "in_pass_forge", return_value=fake),
+            mock.patch.object(
+                drive, "production_operators", return_value=({"acme/app": ["operator"]}, None)
+            ),
+            mock.patch.object(
+                trackers, "production_trackers", return_value=({"acme/app": entry}, None)
+            ),
+            mock.patch.object(drive, "production_launcher", return_value=launcher),
+            mock.patch.object(drive, "production_stopper", return_value=FakeStop()),
+            mock.patch.object(drive.sys, "stdout", out),
+            mock.patch.object(drive.sys, "stderr", err),
+        ):
+            code = drivehub.cmd_drive(argparse.Namespace(plan=False, drive_verb=None))
+        self.assertEqual(code, 0)
+        logged = out.getvalue()
+        self.assertIn("acme/app#7", logged)
+        self.assertIn("branch-green", logged)
+        self.assertIn("default branch", logged)
+        self.assertEqual(launcher.calls, [])
+        self.assertEqual(fake.branch_requested, ["acme/app"])
 
     def test_board_mode_reads_linked_pull_labels_from_repository_rest(self):
         board_tracker = mock.Mock()
@@ -1843,6 +1932,18 @@ class InPassForgePriorityTest(unittest.TestCase):
             )
         self.assertEqual(out, "{}")
         self.assertEqual(seen.get("caller"), "drive")
+
+
+class InPassForgeBranchCacheTest(unittest.TestCase):
+    """`in_pass_forge` hands the pass's branch-name cache to the forge."""
+
+    def test_threads_the_within_pass_cache(self):
+        from korapy.github import forge as ghforge
+
+        cache: dict = {}
+        forged = drivehub.in_pass_forge(resolved={"github.transport": "gh"}, branch_cache=cache)
+        self.assertIsInstance(forged, ghforge.GithubForge)
+        self.assertIs(forged._branch_cache, cache)
 
 
 class DriveReclaimVerbTest(unittest.TestCase):
