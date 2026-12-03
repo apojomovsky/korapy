@@ -100,8 +100,18 @@ class RefillSettingTest(unittest.TestCase):
             "core_tokens": 120.0,
             "graphql_tokens": 30.0,
         }
-        self.assertEqual(slow._take(dict(state), 1000.0, 33.0, "graphql", gh.AGENT_PRIORITY), 6.0)
-        self.assertEqual(fast._take(dict(state), 1000.0, 33.0, "graphql", gh.AGENT_PRIORITY), 3.0)
+        self.assertEqual(
+            slow._take(
+                dict(state), 1000.0, cost=33.0, resource="graphql", priority=gh.AGENT_PRIORITY
+            ),
+            6.0,
+        )
+        self.assertEqual(
+            fast._take(
+                dict(state), 1000.0, cost=33.0, resource="graphql", priority=gh.AGENT_PRIORITY
+            ),
+            3.0,
+        )
 
 
 if __name__ == "__main__":
