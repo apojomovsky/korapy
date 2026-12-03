@@ -326,10 +326,26 @@ class TuiImageGate(unittest.TestCase):
         self.assertIn("command -v docker", make_recipe("tui-check"))
 
 
+MAKE_PRUNE_VAR = re.compile(r"\$\((TUI_PRUNE_PRE|TUI_PRUNE_POST)\)")
+
+
+def expand_prune_vars(recipe):
+    """The shared prune step, expanded where each recipe references it."""
+    text = MAKEFILE.read_text(encoding="utf-8")
+
+    def repl(match):
+        var = re.search(r"^%s\s*=\s*(.+)$" % match.group(1), text, re.MULTILINE)
+        assert var is not None, f"Makefile has no {match.group(1)}"
+        return var.group(1)
+
+    return MAKE_PRUNE_VAR.sub(repl, recipe)
+
+
 class TuiImagePrune(unittest.TestCase):
     """Only the latest TUI image is kept: each build removes the prior ID."""
 
     def assert_prunes_prior_id(self, recipe, target):
+        recipe = expand_prune_vars(recipe)
         with self.subTest(target=target):
             self.assertIn("docker image inspect", recipe)
             self.assertIn("korapy-tui:local", recipe)
@@ -337,8 +353,10 @@ class TuiImagePrune(unittest.TestCase):
             # The removal names the ID captured before the build, never the tag.
             self.assertRegex(recipe, r"docker\s+(image\s+)?rm\b[^\n]*\$\$?prev")
             self.assertNotRegex(recipe, r"docker\s+(image\s+)?rm\b[^\n]*korapy-tui:local")
-            # Never forced: a container using the old image keeps it.
+            # Never forced: a container using the old image keeps it, and the
+            # removal stays non-fatal so an image in use never fails the build.
             self.assertNotIn("--force", recipe)
+            self.assertRegex(recipe, r"docker\s+(image\s+)?rm\b[^\n]*\|\| true")
             # Capture before the build, remove after it.
             self.assertLess(
                 recipe.find("docker image inspect"),
@@ -348,12 +366,25 @@ class TuiImagePrune(unittest.TestCase):
             # A failed or skipped build removes nothing.
             self.assertIn("code=$$?", recipe)
             self.assertRegex(recipe, r'\$\$code"\s*=\s*"0"')
+            # Only a changed ID is removed: an unchanged rebuild keeps the
+            # image it just tagged, and an empty capture removes nothing.
+            self.assertIn('[ -n "$$prev" ]', recipe)
+            self.assertIn('[ -n "$$new" ]', recipe)
+            self.assertRegex(recipe, r'\$\$prev"\s*!=\s*"\$\$new"')
 
     def test_make_tui_removes_the_prior_image_id(self):
         self.assert_prunes_prior_id(make_recipe("tui"), "tui")
 
     def test_make_tui_check_image_stage_removes_the_prior_image_id(self):
         self.assert_prunes_prior_id(make_recipe("tui-check"), "tui-check")
+
+    def test_an_unguarded_rm_fails_the_contract(self):
+        """A recipe that removes without the changed-ID guard fails closed."""
+        recipe = expand_prune_vars(make_recipe("tui"))
+        unguarded = recipe.replace(' && [ "$$prev" != "$$new" ]', "")
+        self.assertNotIn('$$prev" != "$$new"', unguarded)
+        with self.assertRaises(AssertionError):
+            self.assertRegex(unguarded, r'\$\$prev"\s*!=\s*"\$\$new"')
 
     def test_the_doc_states_only_the_latest_image_is_kept(self):
         self.assertIn(
