@@ -346,6 +346,26 @@ def _migrate_6_to_7(conn):
     conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
 
+#: SQLite primary error codes where a failed ``VACUUM INTO`` means the
+#: target name is already taken: 1 is what this tree reports for
+#: ``output file already exists``, 14 covers builds that report the
+#: same refusal as a failed open. Either keeps the winner's backup.
+_VACUUM_TARGET_TAKEN_CODES = frozenset({1, 14})
+
+
+def _vacuum_target_taken(err):
+    """Whether ``err`` lost a backup-name race against a concurrent opener.
+
+    The English message and the stable error code are read together:
+    either one keeps the winner's backup, so a reworded message still
+    lands on the code. The attribute is missing on hand-built errors,
+    so it is read leniently.
+    """
+    if "already exists" in str(err).lower():
+        return True
+    return getattr(err, "sqlite_errorcode", None) in _VACUUM_TARGET_TAKEN_CODES
+
+
 @contextlib.contextmanager
 def _txn(conn):
     """One atomic store transaction; rolls back instead of half-writing."""
@@ -1249,7 +1269,9 @@ class Store:
         the day's backup, unless the target was already there: a lost
         backup-name race against a concurrent opener leaves the
         winner's backup intact, since ``VACUUM INTO`` never overwrites
-        an existing file and only our own partial may go. Raises
+        an existing file and only our own partial may go. The race is
+        read from the error message and the stable error code together,
+        so a reworded message still keeps the winner's backup. Raises
         ``StoreError`` when the snapshot cannot be written or protected.
         """
         literal = "'" + str(path).replace("'", "''") + "'"
@@ -1257,7 +1279,7 @@ class Store:
         try:
             self._conn.execute(f"VACUUM INTO {literal}")
         except sqlite3.Error as err:
-            if not existed and "already exists" not in str(err).lower():
+            if not existed and not _vacuum_target_taken(err):
                 try:
                     os.remove(path)
                 except OSError:
