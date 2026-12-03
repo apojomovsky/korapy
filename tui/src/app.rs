@@ -165,8 +165,22 @@ pub enum Effect {
     Quit(i32),
 }
 
-/// The pure transition: no IO, no clock read.
+/// The pure transition: no IO, no clock read. After every event the
+/// peek text is reconciled with the resolved target, so a selection
+/// or snapshot that addresses nothing clears the old text instead of
+/// leaving it under the wrong title.
 pub fn update(app: &mut App, event: Event) -> Vec<Effect> {
+    let effects = update_event(app, event);
+    peek::sync_shown(
+        app.snapshot.as_ref(),
+        app.selected.as_deref(),
+        &mut app.peek,
+    );
+    effects
+}
+
+/// The event arms of the pure transition, before the peek sync.
+fn update_event(app: &mut App, event: Event) -> Vec<Effect> {
     match event {
         Event::Key { key } => update_key(app, &key),
         Event::Tick { now_epoch_s } => {
@@ -367,6 +381,9 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
     if app.home.focus == Pane::Peek && action.is_some_and(peek::is_scroll_action) {
         match (action.unwrap(), count) {
             (Action::MoveUp, Some(n)) => {
+                // A counted climb (`5k`) pauses like a plain `k`: the
+                // reader is leaving the live tail.
+                peek::pause_for_up_scroll(&mut app.peek);
                 peek::scroll_by(&mut app.peek, -(n as i64));
                 return Vec::new();
             }
@@ -833,6 +850,7 @@ mod tests {
     fn movement_keys_scroll_the_peek_pane_while_it_holds_focus() {
         use crate::model::{PeekDoc, PeekLine};
         let mut app = app_with_snapshot();
+        app.snapshot = Some(snapshot_with_agent("agent-a9", "repo-a", 41, "worker"));
         app.peek.shown = Some(peek_target());
         app.peek.doc = Some(PeekDoc {
             state: "ready".to_string(),
@@ -863,6 +881,7 @@ mod tests {
     fn a_count_rides_into_the_peek_scroll() {
         use crate::model::{PeekDoc, PeekLine};
         let mut app = app_with_snapshot();
+        app.snapshot = Some(snapshot_with_agent("agent-a9", "repo-a", 41, "worker"));
         app.peek.shown = Some(peek_target());
         app.peek.doc = Some(PeekDoc {
             state: "ready".to_string(),
@@ -887,6 +906,7 @@ mod tests {
     fn a_count_keeps_its_direction_in_the_peek_scroll() {
         use crate::model::{PeekDoc, PeekLine};
         let mut app = app_with_snapshot();
+        app.snapshot = Some(snapshot_with_agent("agent-a9", "repo-a", 41, "worker"));
         app.peek.shown = Some(peek_target());
         app.peek.doc = Some(PeekDoc {
             state: "ready".to_string(),
@@ -968,6 +988,79 @@ mod tests {
         assert_eq!(app.peek.shown, Some(peek_target()));
         assert!(!app.peek.miss);
         assert_eq!(app.peek.doc.as_ref().unwrap().lines.len(), 1);
+    }
+
+    #[test]
+    fn the_pane_clears_when_the_selected_agent_leaves() {
+        // The snapshot arrives without the selected agent: the old
+        // peek text must go at once, not linger under a new title.
+        let mut app = app_with_snapshot();
+        app.snapshot = Some(snapshot_with_agent("agent-a9", "repo-a", 41, "worker"));
+        app.peek.shown = Some(peek_target());
+        app.peek.doc = Some(crate::model::PeekDoc {
+            state: "ready".to_string(),
+            lines: vec![crate::model::PeekLine {
+                at: "t".to_string(),
+                text: "kept".to_string(),
+            }],
+            truncated: false,
+        });
+        update(
+            &mut app,
+            Event::Fetched(Ok(SnapshotFetch::Fresh {
+                snapshot: Box::new(snapshot_with_agent("agent-other", "repo-b", 7, "worker")),
+                etag: None,
+            })),
+        );
+        assert!(app.peek.shown.is_none(), "stale text never lingers");
+        assert!(app.peek.doc.is_none());
+        assert!(app.peek.unknown);
+    }
+
+    #[test]
+    fn the_pane_clears_when_the_selection_loses_its_ticket() {
+        // The selection moves to a ticketless row: any event clears
+        // the old text for the no-ticket line, never the unknown one.
+        let mut app = app_with_snapshot();
+        let mut snapshot = snapshot_with_agent("agent-a9", "repo-a", 41, "worker");
+        if let Some(crate::model::Section::Data(rows)) = snapshot.agents.as_mut() {
+            rows.push(crate::model::AgentRow {
+                id: Some("agent-free".to_string()),
+                ..Default::default()
+            });
+        }
+        app.snapshot = Some(snapshot);
+        app.selected = Some("agent-free".to_string());
+        app.peek.shown = Some(peek_target());
+        update(&mut app, Event::Tick { now_epoch_s: 1012 });
+        assert!(app.peek.shown.is_none());
+        assert!(!app.peek.unknown, "a listed agent is never unknown");
+    }
+
+    #[test]
+    fn k_while_following_pauses_the_peek_pane() {
+        // `k` with peek focus pauses follow; `G` follows again. The
+        // list motion never reaches the Home slot while focused.
+        let mut app = app_with_snapshot();
+        app.snapshot = Some(snapshot_with_agent("agent-a9", "repo-a", 41, "worker"));
+        app.peek.shown = Some(peek_target());
+        app.peek.doc = Some(crate::model::PeekDoc {
+            state: "ready".to_string(),
+            lines: (0..20)
+                .map(|i| crate::model::PeekLine {
+                    at: "t".to_string(),
+                    text: format!("line {i}"),
+                })
+                .collect(),
+            truncated: false,
+        });
+        app.home.focus = Pane::Peek;
+        assert!(app.peek.following);
+        assert_eq!(press(&mut app, "k"), Vec::new());
+        assert!(!app.peek.following, "`k` pauses follow");
+        assert_eq!(app.peek.scroll, 0, "the top saturates");
+        assert_eq!(press(&mut app, "G"), Vec::new());
+        assert!(app.peek.following, "`G` follows again");
     }
 
     #[test]

@@ -110,30 +110,59 @@ pub const WRONG_TOKEN: &str = "Wrong token: this server answered 401.";
 /// TUI-only words, used nowhere on the web.
 pub const FOLLOWING: &str = "following";
 pub const PEEK_HELD: &str = "paused, G to follow";
-/// The peek pane title with no ticket addressed (T3).
-pub const PEEK_NO_TICKET: &str = "Peek: no ticket selected";
+/// The peek pane line with no ticket addressed: the web's
+/// `NO_TICKET_TEXT` under the pane prefix (T3).
+pub const PEEK_NO_TICKET: &str = "Peek: no ticket, no peek";
+/// The peek pane line when the held or selected agent has left the
+/// snapshot: the web's `UNKNOWN_AGENT_TEXT`, verbatim.
+pub const UNKNOWN_AGENT: &str = "this agent is no longer listed";
+/// The marker line when the server cut the peek short: the web's
+/// tail marker, shown instead of hiding the cut.
+pub const PEEK_TRUNCATED: &str = "Older lines are in the session file.";
 
 /// The peek pane title for a target: `Peek: repo-a#41 worker
-/// (following)` or the paused word (T3).
-pub fn peek_title(label: &str, following: bool) -> String {
-    format!(
-        "Peek: {label} ({})",
+/// running model-x (following)` or the paused word (T3). The status
+/// word and the model come from the snapshot row and ride along so
+/// the title names what the pane shows.
+pub fn peek_title(
+    label: &str,
+    following: bool,
+    status: Option<&str>,
+    model: Option<&str>,
+) -> String {
+    let mut title = format!("Peek: {label}");
+    for fact in [status, model].into_iter().flatten() {
+        if !fact.is_empty() {
+            title.push(' ');
+            title.push_str(fact);
+        }
+    }
+    title.push_str(&format!(
+        " ({})",
         if following { FOLLOWING } else { PEEK_HELD }
-    )
+    ));
+    title
 }
 
-/// The miss line for a failed peek fetch (T3): the pane states the
-/// miss, never an empty pane.
-pub fn peek_miss(label: Option<&str>) -> String {
+/// The failure line for a failed peek fetch (T3): a refused host
+/// names the refusal, every other failure (a 4xx or 5xx, a timeout)
+/// reads the web's `peek unavailable`, never an empty pane.
+pub fn peek_failed(label: Option<&str>, misdirected: bool) -> String {
+    let detail = if misdirected {
+        "server refused the Host"
+    } else {
+        "peek unavailable"
+    };
     match label {
-        Some(label) => format!("Peek: {label} (cannot reach the server)"),
-        None => "Peek: cannot reach the server".to_string(),
+        Some(label) => format!("Peek: {label} ({detail})"),
+        None => format!("Peek: {detail}"),
     }
 }
 
-/// The unavailable line for a `not-available` peek answer (T3).
+/// The unavailable line for a `not-available` peek answer, or a
+/// ready answer with zero lines (T3): the web's `NO_SESSION_TEXT`.
 pub fn peek_unavailable(label: &str) -> String {
-    format!("Peek: {label} (not available)")
+    format!("Peek: {label} (no session to peek)")
 }
 pub const TERMINAL_TOO_SMALL: &str = "terminal too small";
 
@@ -228,10 +257,13 @@ mod tests {
             NO_SNAPSHOT_YET.to_string(),
             UNKNOWN_HOST.to_string(),
             PEEK_NO_TICKET.to_string(),
-            peek_title("repo-a#41 worker", true),
-            peek_title("repo-a#41 worker", false),
-            peek_miss(Some("repo-a#41 worker")),
-            peek_miss(None),
+            UNKNOWN_AGENT.to_string(),
+            PEEK_TRUNCATED.to_string(),
+            peek_title("repo-a#41 worker", true, Some("running"), Some("model-x")),
+            peek_title("repo-a#41 worker", false, None, None),
+            peek_failed(Some("repo-a#41 worker"), false),
+            peek_failed(Some("repo-a#41 worker"), true),
+            peek_failed(None, false),
             peek_unavailable("repo-a#41 worker"),
         ];
         for line in lines {
@@ -273,20 +305,32 @@ mod tests {
             "server schema older than this TUI (built for schema 10, server 9)"
         );
         assert_eq!(
-            peek_title("repo-a#41 worker", true),
+            peek_title("repo-a#41 worker", true, Some("running"), Some("model-x")),
+            "Peek: repo-a#41 worker running model-x (following)"
+        );
+        assert_eq!(
+            peek_title("repo-a#41 worker", true, None, None),
             "Peek: repo-a#41 worker (following)"
         );
         assert_eq!(
-            peek_title("repo-a#41", false),
+            peek_title("repo-a#41", false, None, None),
             "Peek: repo-a#41 (paused, G to follow)"
         );
+        assert_eq!(PEEK_NO_TICKET, "Peek: no ticket, no peek");
+        assert_eq!(UNKNOWN_AGENT, "this agent is no longer listed");
+        assert_eq!(PEEK_TRUNCATED, "Older lines are in the session file.");
         assert_eq!(
-            peek_miss(Some("repo-a#41 worker")),
-            "Peek: repo-a#41 worker (cannot reach the server)"
+            peek_failed(Some("repo-a#41 worker"), false),
+            "Peek: repo-a#41 worker (peek unavailable)"
         );
         assert_eq!(
+            peek_failed(Some("repo-a#41 worker"), true),
+            "Peek: repo-a#41 worker (server refused the Host)"
+        );
+        assert_eq!(peek_failed(None, false), "Peek: peek unavailable");
+        assert_eq!(
             peek_unavailable("repo-a#41 worker"),
-            "Peek: repo-a#41 worker (not available)"
+            "Peek: repo-a#41 worker (no session to peek)"
         );
     }
 }

@@ -98,9 +98,10 @@ pub fn render_agents(_app: &App) -> String {
 /// The peek pane (T3 owns the text): the title plus the scrolled
 /// body, every line through the shared sanitiser. Callers pass the
 /// pane width so a narrow terminal never wraps the pane; the full
-/// Home render in T2 lays these lines out.
+/// Home render in T2 lays these lines out. The snapshot rides along
+/// for the title's status word and model.
 pub fn render_peek(app: &App, width: usize) -> String {
-    crate::peek::render(&app.peek, width).join("\n")
+    crate::peek::render(&app.peek, app.snapshot.as_ref(), width).join("\n")
 }
 
 /// Stub: the footer (T4 owns the chips and sentences).
@@ -337,6 +338,104 @@ mod tests {
         );
     }
 
+    /// The peek pane alone at the three spec widths (80, 120 and
+    /// the 60-column full-screen fallback): the committed screens for
+    /// this ticket. The Home-composed screens land with T2's layout
+    /// in a follow-up after both tickets merge. The pane carries no
+    /// glyphs, so the unicode render is already ASCII-clean: the
+    /// ascii test below pins that instead of blessing duplicate
+    /// files.
+    fn peek_screen_app() -> App {
+        use crate::model::{PeekDoc, PeekLine};
+        let mut app = App::default();
+        app.snapshot = Some(Snapshot {
+            agents: Some(crate::model::Section::Data(vec![crate::model::AgentRow {
+                id: Some("agent-a9".to_string()),
+                repo: Some("repo-a".to_string()),
+                number: Some(41),
+                role: Some("worker".to_string()),
+                status: Some("running".to_string()),
+                model: Some("model-x".to_string()),
+                ..Default::default()
+            }])),
+            ..Default::default()
+        });
+        app.selected = Some("agent-a9".to_string());
+        app.peek.shown = Some(crate::peek::PeekTarget {
+            repo: "repo-a".to_string(),
+            number: 41,
+            role: Some("worker".to_string()),
+        });
+        app.peek.doc = Some(PeekDoc {
+            state: "ready".to_string(),
+            lines: vec![
+                PeekLine {
+                    at: "19:40:00".to_string(),
+                    text: "curve summary written".to_string(),
+                },
+                PeekLine {
+                    at: "19:40:01".to_string(),
+                    text: "review pass started".to_string(),
+                },
+                PeekLine {
+                    at: "19:40:02".to_string(),
+                    text: "waiting on the checks".to_string(),
+                },
+            ],
+            truncated: true,
+        });
+        app
+    }
+
+    fn render_peek_screen(terminal: &mut Terminal<TestBackend>, app: &App) {
+        let text = render_peek(app, terminal.backend().buffer().area.width as usize);
+        terminal
+            .draw(|frame| {
+                frame.render_widget(
+                    Paragraph::new(text.as_str()).wrap(Wrap { trim: false }),
+                    frame.area(),
+                );
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn peek_screen_at_80_columns() {
+        let mut terminal = backend(80, 24);
+        render_peek_screen(&mut terminal, &peek_screen_app());
+        check_snapshot("peek-80x24.txt", &rendered(&terminal));
+    }
+
+    #[test]
+    fn peek_screen_at_120_columns() {
+        let mut terminal = backend(120, 40);
+        render_peek_screen(&mut terminal, &peek_screen_app());
+        check_snapshot("peek-120x40.txt", &rendered(&terminal));
+    }
+
+    #[test]
+    fn peek_screen_at_60_columns_fullscreen() {
+        let mut terminal = backend(60, 20);
+        render_peek_screen(&mut terminal, &peek_screen_app());
+        check_snapshot("peek-60x20.txt", &rendered(&terminal));
+    }
+
+    #[test]
+    fn peek_screens_stay_ascii_clean() {
+        // The peek pane prints words only, no glyphs: the unicode
+        // render at every spec width is already ASCII, so no
+        // separate ASCII screen can drift from it.
+        for (width, height) in [(80, 24), (120, 40), (60, 20)] {
+            let mut terminal = backend(width, height);
+            render_peek_screen(&mut terminal, &peek_screen_app());
+            let out = rendered(&terminal);
+            assert!(
+                out.is_ascii(),
+                "the peek screen stays ASCII at {width}x{height}, got {out:?}"
+            );
+        }
+    }
+
     /// T1 pins these skeleton shapes: the 80x24 home, the 40x12
     /// boundary, and the too-small screen. The full matrix at
     /// 80x24, 120x40, 60x20 and 40x12 (unicode, ASCII, `NO_COLOR`)
@@ -369,7 +468,7 @@ mod tests {
             "the pane shows the fetched text, got {text:?}"
         );
         let empty = render_peek(&App::default(), 60);
-        assert_eq!(empty, "Peek: no ticket selected");
+        assert_eq!(empty, "Peek: no ticket, no peek");
     }
 
     #[test]

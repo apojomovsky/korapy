@@ -518,6 +518,24 @@ mod tests {
     }
 
     #[test]
+    fn a_500_on_peek_reads_as_down() {
+        // A 500 is a failed peek, not a refusal: the pane degrades to
+        // its shared unavailable line and retries on its cadence.
+        let body = "{\"error\": \"peek unavailable\"}";
+        let (addr, handle) = fake_server(response(
+            "500 Internal Server Error",
+            &[("Content-Type", "application/json")],
+            body,
+        ));
+        let client = Client::loopback(&addr).unwrap();
+        assert!(matches!(
+            client.peek("repo-a", 41, Some("worker"), None).unwrap_err(),
+            ClientError::Down(_)
+        ));
+        handle.join().unwrap();
+    }
+
+    #[test]
     fn a_peek_server_that_never_replies_reads_as_down() {
         // The server accepts and then stays silent: the read timeout
         // bounds the call and the pane degrades instead of hanging.
