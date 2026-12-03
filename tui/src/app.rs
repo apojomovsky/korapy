@@ -7,7 +7,7 @@
 //! index, and a worker and a reviewer on one ticket stay two rows.
 
 use crate::client::{ClientError, SnapshotFetch};
-use crate::constants::{BUILT_API_VERSION, BUILT_SCHEMA_VERSION};
+use crate::constants::{retry_interval_s, BUILT_API_VERSION, BUILT_SCHEMA_VERSION};
 use crate::home::HomeState;
 use crate::keys::{is_sequence_prefix, lookup, Action, Mode};
 use crate::layout::Pane;
@@ -126,10 +126,18 @@ pub struct App {
     pub auto_ascii: bool,
     /// The limits slot: a later ticket owns its pane.
     pub limits: LimitsState,
-    /// The snapshot poll interval in seconds, carried for the cold
-    /// down header (`retrying in N s`). Set once at startup from the
-    /// parsed config alongside the address in the waiting footer.
+    /// The snapshot poll interval in seconds, the base of the
+    /// shared retry backoff. Set once at startup from the parsed
+    /// config alongside the address in the waiting footer.
     pub poll_s: u64,
+    /// Seconds until the next snapshot retry while down: the live
+    /// countdown the cold header names. Re-armed from the
+    /// scheduler's current wait on every failed poll (and on `r`,
+    /// which restamps the worker's timer), ticked down once per
+    /// second, re-armed to the bare interval on the first success,
+    /// so the header counts to the retry instead of naming the
+    /// bare interval.
+    pub retry_in_s: u64,
     /// The footer state.
     pub footer: Option<Footer>,
     /// Whether the program asked to quit.
@@ -235,6 +243,12 @@ fn update_event(app: &mut App, event: Event) -> Vec<Effect> {
                 | Some(Footer::Down { age_s: slot, .. })
                 | Some(Footer::SchemaWarning { age_s: slot, .. }) => *slot = age_s,
                 _ => {}
+            }
+            // The retry countdown ticks down with the same beat the
+            // worker's timer runs on, so the header shows the
+            // seconds left, not the bare interval.
+            if matches!(app.footer, Some(Footer::Down { .. })) {
+                app.retry_in_s = app.retry_in_s.saturating_sub(1);
             }
             Vec::new()
         }
@@ -741,6 +755,10 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
             // drains the refresh slot unconditionally, so parking a
             // hidden target would cost a call the ticket forbids. A
             // hidden pane costs zero peek calls, even on `r`.
+            // The forced poll restamps the worker's timer from now,
+            // so the countdown re-arms to the full wait with it: `r`
+            // still retries at once, and the number stays true after.
+            app.arm_retry();
             let mut effects = vec![Effect::FetchSnapshot];
             if let Some(target) = peek::ask_for(app) {
                 effects.push(Effect::FetchPeek {
@@ -926,6 +944,30 @@ impl App {
         }
     }
 
+    /// The worker's current wait for this miss streak, mirrored
+    /// for the header: one interval while healthy, the shared
+    /// backoff step per miss after that. A streak with no snapshot
+    /// yet counts the startup direct poll, which never stepped the
+    /// worker schedule, so it reads one step back: the first failed
+    /// poll names one interval, the second two, matching the
+    /// worker's walk exactly.
+    fn scheduled_retry_s(&self) -> u64 {
+        if self.missed == 0 {
+            return self.poll_s;
+        }
+        let stepped = self
+            .missed
+            .saturating_sub(u32::from(self.snapshot.is_none()));
+        retry_interval_s(self.poll_s, stepped)
+    }
+
+    /// Re-arm the retry countdown from the scheduler's current
+    /// wait, so the header counts to the same retry the worker
+    /// waits for.
+    fn arm_retry(&mut self) {
+        self.retry_in_s = self.scheduled_retry_s().max(1);
+    }
+
     /// Seconds since the snapshot's own `now`: the pure age for one
     /// tick, falling back to the carried age before the first read.
     fn as_of_age(&self, now_epoch_s: u64) -> u64 {
@@ -1002,6 +1044,10 @@ impl App {
                 self.snapshot = Some(*snapshot);
                 self.etag = etag;
                 self.missed = 0;
+                // The first success clears the countdown residue: the
+                // next scheduled poll is one interval out, like the
+                // worker's own reset.
+                self.arm_retry();
                 // A fresh snapshot reclamps the Home selection: an id
                 // that is still visible survives, anything else falls
                 // back to the first visible row, so the cursor never
@@ -1027,13 +1073,23 @@ impl App {
                     return vec![Effect::FetchVersion];
                 }
             }
-            Ok(SnapshotFetch::NotModified) => {}
+            Ok(SnapshotFetch::NotModified) => {
+                // A 304 proves the server answered: the miss streak
+                // ends here exactly like the worker's own reset, so
+                // the two counts stay in lockstep.
+                self.missed = 0;
+                self.arm_retry();
+            }
             Err(ClientError::Unauthorized) => {
                 self.missed += 1;
+                self.arm_retry();
                 self.footer = Some(Footer::WrongToken);
             }
             Err(_) => {
                 self.missed += 1;
+                // The countdown mirrors the scheduler's wait for this
+                // streak, so the header counts to the same retry.
+                self.arm_retry();
                 // A wrong token keeps its own sentence: a later failed
                 // poll must not flip it back to the down state. A
                 // schema warning survives a miss the same way, or the
@@ -2785,6 +2841,116 @@ mod tests {
             "the first success clears the sentence, got {:?}",
             footer_line(&app)
         );
+    }
+
+    #[test]
+    fn the_cold_countdown_walks_the_backoff_and_ticks_down() {
+        use crate::client::{ClientError, SnapshotFetch};
+        use crate::render::footer_line;
+        // Down from the start at the default interval: the first
+        // miss names one interval, the second two, the third four,
+        // because the streak counts the startup direct poll, which
+        // never stepped the worker schedule. The header then counts
+        // down to the retry instead of repeating the interval.
+        let mut app = App {
+            footer: Some(Footer::Waiting {
+                addr: "127.0.0.1:8420".to_string(),
+            }),
+            poll_s: 5,
+            ..Default::default()
+        };
+        let miss = |app: &mut App| {
+            app.note_fetch(Err(ClientError::Down("refused".to_string())));
+        };
+        miss(&mut app);
+        assert_eq!(app.missed, 1);
+        assert_eq!(app.retry_in_s, 5, "the first miss names one interval");
+        assert!(
+            footer_line(&app).contains("retrying in 5 s."),
+            "got {:?}",
+            footer_line(&app)
+        );
+        miss(&mut app);
+        assert_eq!(app.retry_in_s, 10, "the second miss names two intervals");
+        miss(&mut app);
+        assert_eq!(app.missed, 3);
+        assert_eq!(
+            app.retry_in_s, 20,
+            "three misses walk to the third backoff step, not the bare interval"
+        );
+        assert!(
+            footer_line(&app).contains("retrying in 20 s."),
+            "got {:?}",
+            footer_line(&app)
+        );
+        // Ten seconds pass: the header shows the seconds left.
+        for tick in 1..=10u64 {
+            update(&mut app, Event::Tick { now_epoch_s: tick });
+        }
+        assert_eq!(app.retry_in_s, 10, "the countdown ticks down, got it");
+        assert!(
+            footer_line(&app).contains("retrying in 10 s."),
+            "got {:?}",
+            footer_line(&app)
+        );
+        // `r` retries at once and re-arms the full wait with it.
+        let effects = press(&mut app, "r");
+        assert!(
+            effects.contains(&Effect::FetchSnapshot),
+            "`r` still retries at once, got {effects:?}"
+        );
+        assert_eq!(
+            app.retry_in_s, 20,
+            "`r` restamps the timer to the full wait, got it"
+        );
+        // The first success clears the sentence with no residue.
+        app.note_fetch(Ok(SnapshotFetch::Fresh {
+            snapshot: Box::new(Snapshot::default()),
+            etag: None,
+        }));
+        assert_eq!(app.footer, Some(Footer::Ok { age_s: 0 }));
+        assert!(
+            !footer_line(&app).contains("Cannot reach the server"),
+            "the first success clears the sentence, got {:?}",
+            footer_line(&app)
+        );
+    }
+
+    #[test]
+    fn the_warm_outage_counts_without_the_direct_poll_step() {
+        use crate::client::ClientError;
+        // A live dashboard carries no direct-poll step in its
+        // streak: two misses name two intervals, matching the
+        // worker's own walk exactly.
+        let mut app = app_with_snapshot();
+        app.poll_s = 5;
+        app.note_fetch(Err(ClientError::Down("boom".to_string())));
+        assert_eq!(app.missed, 1);
+        assert_eq!(
+            app.retry_in_s, 10,
+            "the first warm miss names two intervals"
+        );
+        app.note_fetch(Err(ClientError::Down("boom".to_string())));
+        assert_eq!(app.missed, 2);
+        assert_eq!(app.retry_in_s, 20, "the second warm miss names four");
+    }
+
+    #[test]
+    fn a_304_ends_the_miss_streak_like_the_worker() {
+        use crate::client::{ClientError, SnapshotFetch};
+        // A 304 proves the server answered: the streak ends here
+        // exactly like the worker's own reset, so the two counts
+        // stay in lockstep and the next poll rides the bare
+        // interval again.
+        let mut app = app_with_snapshot();
+        app.poll_s = 5;
+        app.note_fetch(Err(ClientError::Down("boom".to_string())));
+        app.note_fetch(Err(ClientError::Down("boom".to_string())));
+        assert_eq!(app.missed, 2);
+        app.note_fetch(Ok(SnapshotFetch::NotModified));
+        assert_eq!(app.missed, 0, "a 304 ends the streak");
+        assert_eq!(app.retry_in_s, 5, "the next poll rides the bare interval");
+        assert!(app.snapshot.is_some(), "a 304 keeps the panes");
     }
 
     #[test]

@@ -45,15 +45,16 @@ fn as_of_line(app: &App) -> String {
 /// The down sentence for the app state, if the server is down: the
 /// one sentence every surface names, so Home, the agent view and
 /// `--plain` can never disagree. Before the first read it names the
-/// tried address and the poll interval; after that it names the
-/// last-good age.
+/// tried address and the live retry countdown; after that it names
+/// the last-good age.
 fn down_sentence(app: &App) -> Option<String> {
     match &app.footer {
         Some(Footer::Down {
             addr: Some(addr), ..
-        }) if app.snapshot.is_none() => {
-            Some(words::cannot_reach_at_line(&clean(addr), app.poll_s.max(1)))
-        }
+        }) if app.snapshot.is_none() => Some(words::cannot_reach_at_line(
+            &clean(addr),
+            app.retry_in_s.max(1),
+        )),
         Some(Footer::Down { .. }) if app.snapshot.is_none() => Some(words::down_line(words::NEVER)),
         Some(Footer::Down { age_s, .. }) => Some(words::down_line(&words::age_ago(*age_s))),
         _ => None,
@@ -67,7 +68,7 @@ fn down_sentence(app: &App) -> Option<String> {
 /// read stays named while the sentence says how long ago it read,
 /// so a frozen dashboard reads as down, never as merely old.
 /// Before the first read the cold address rides along instead: the
-/// header names the tried address and the poll interval.
+/// header names the tried address and the live retry countdown.
 pub(crate) fn title_for(
     snapshot: Option<&Snapshot>,
     age_s: u64,
@@ -325,14 +326,14 @@ fn draw_agent(frame: &mut ratatui::Frame<'_>, app: &App, ascii: bool, width: u16
 /// snapshot at all the footer line stands alone, like the waiting
 /// screen does.
 /// The cold down address for the Home frame, when the server is
-/// down before the first read: the tried address and the poll
-/// interval. Warm outages carry no address; live and waiting
-/// states carry none either.
+/// down before the first read: the tried address and the live
+/// retry countdown. Warm outages carry no address; live and
+/// waiting states carry none either.
 fn cold_info(app: &App) -> Option<(&str, u64)> {
     match &app.footer {
         Some(Footer::Down {
             addr: Some(addr), ..
-        }) if app.snapshot.is_none() => Some((addr.as_str(), app.poll_s.max(1))),
+        }) if app.snapshot.is_none() => Some((addr.as_str(), app.retry_in_s.max(1))),
         _ => None,
     }
 }
@@ -1446,11 +1447,14 @@ mod tests {
     }
 
     /// A cold down app: no snapshot yet, the first poll failed, so
-    /// the footer carries the tried address and the poll interval.
-    /// The outage screens read what the terminal reads.
+    /// the footer carries the tried address and the countdown sits
+    /// at one interval. The outage screens read what the terminal
+    /// reads.
     fn cold_app() -> App {
         let mut app = App::default();
         app.poll_s = 5;
+        app.missed = 1;
+        app.retry_in_s = 5;
         app.footer = Some(Footer::Down {
             age_s: 0,
             addr: Some("127.0.0.1:8420".to_string()),
@@ -1464,12 +1468,19 @@ mod tests {
     /// and the buffer keeps the header cell (truncated with the
     /// shared marker at narrow widths). Stored under
     /// `tests/screens/` beside the warm down matrix.
-    fn cold_screen(width: u16, height: u16, ascii: bool, nocolor: bool, name: &str) {
-        let app = cold_app();
+    fn cold_screen(
+        width: u16,
+        height: u16,
+        ascii: bool,
+        nocolor: bool,
+        name: &str,
+        app: &App,
+        retry_s: u64,
+    ) {
         let mut terminal = backend(width, height);
-        draw_home(&mut terminal, &app, ascii).unwrap();
+        draw_home(&mut terminal, app, ascii).unwrap();
         let out = rendered(&terminal);
-        let cold = Some(("127.0.0.1:8420", 5));
+        let cold = Some(("127.0.0.1:8420", retry_s));
         let text = crate::home::home_lines(
             &app.home,
             app.snapshot.as_ref(),
@@ -1484,9 +1495,10 @@ mod tests {
             "",
         )
         .join("\n");
-        let sentence = "Cannot reach the server at 127.0.0.1:8420; retrying in 5 s.";
+        let sentence =
+            format!("Cannot reach the server at 127.0.0.1:8420; retrying in {retry_s} s.");
         assert!(
-            text.contains(sentence),
+            text.contains(sentence.as_str()),
             "{name}: the header names the address and the retry, got {text:?}"
         );
         assert_eq!(
@@ -1506,7 +1518,7 @@ mod tests {
             !text.contains(words::AGENTS_FAILED),
             "{name}: no agent-list-failed line, got {text:?}"
         );
-        let head = truncate_line(sentence, width, ascii);
+        let head = truncate_line(sentence.as_str(), width, ascii);
         assert!(
             out.contains(&head),
             "{name}: the buffer keeps the header, got {out:?}"
@@ -1530,9 +1542,66 @@ mod tests {
     /// reads each stored screen.
     #[test]
     fn cold_screens_pin_the_honest_empty_screen() {
-        cold_screen(80, 24, false, false, "home-cold-80x24-unicode.txt");
-        cold_screen(120, 40, false, false, "home-cold-120x40-unicode.txt");
-        cold_screen(60, 20, false, false, "home-cold-60x20-unicode.txt");
+        let first_miss = cold_app();
+        cold_screen(
+            80,
+            24,
+            false,
+            false,
+            "home-cold-80x24-unicode.txt",
+            &first_miss,
+            5,
+        );
+        cold_screen(
+            120,
+            40,
+            false,
+            false,
+            "home-cold-120x40-unicode.txt",
+            &first_miss,
+            5,
+        );
+        cold_screen(
+            60,
+            20,
+            false,
+            false,
+            "home-cold-60x20-unicode.txt",
+            &first_miss,
+            5,
+        );
+    }
+
+    /// One cold down screen after three missed polls: the header
+    /// counts the backoff (20 s at the default interval), not the
+    /// bare interval. The app folds three real failures, so the
+    /// pinned number proves the countdown the terminal shows. The
+    /// author reads the stored screen.
+    #[test]
+    fn cold_screens_pin_the_backoff_countdown_after_three_misses() {
+        use crate::client::ClientError;
+        let mut app = App::default();
+        app.poll_s = 5;
+        app.footer = Some(Footer::Waiting {
+            addr: "127.0.0.1:8420".to_string(),
+        });
+        for _ in 0..3 {
+            app.note_fetch(Err(ClientError::Down("refused".to_string())));
+        }
+        assert_eq!(app.missed, 3);
+        assert_eq!(
+            app.retry_in_s, 20,
+            "three misses arm the third backoff step, got it"
+        );
+        cold_screen(
+            80,
+            24,
+            false,
+            false,
+            "home-cold-3miss-80x24-unicode.txt",
+            &app,
+            20,
+        );
     }
 
     #[test]

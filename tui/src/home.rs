@@ -529,7 +529,7 @@ pub fn chip_line(snapshot: &Snapshot) -> Option<String> {
 /// the host stays beside the down sentence with the last-good age,
 /// so the header tells the outage instead of an ever-growing age.
 /// Before the first read the cold address rides along instead: the
-/// header names the tried address and the poll interval.
+/// header names the tried address and the live retry countdown.
 pub fn title_line(
     snapshot: Option<&Snapshot>,
     age_s: u64,

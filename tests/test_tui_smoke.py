@@ -12,7 +12,9 @@ the outage within two poll intervals, then clears it when the
 stub returns. A cold-start case launches against a dead port and
 proves the honest empty screen names the sentence and the tried
 address within two poll intervals, then shows Home with no
-residue once the stub appears. Standard library only (``pty``,
+residue once the stub appears. A further cold-start case proves
+the header number walks the backoff (2 s, then 4 s) instead of
+repeating the bare interval. Standard library only (``pty``,
 ``os`` and friends).
 
 Skips with a message when the binary is missing (``make tui``
@@ -116,6 +118,18 @@ def read_until(master, needle, timeout_s=20.0):
             raise AssertionError(f"pty EOF before {needle!r}; saw {seen[-200:]!r}")
         seen += chunk
     return seen
+
+
+def read_until_redrawn_digit(master, digit, timeout_s=20.0):
+    """Read until the header countdown repaints to ``digit``.
+
+    ratatui repaints only the changed digit cell on a tick, so the
+    full sentence never re-emits after the first draw: the evidence
+    is the styled digit write itself (an SGR sequence, the digit,
+    then the reset).
+    """
+    needle = b"m" + str(digit).encode() + b"\x1b["
+    return read_until(master, needle, timeout_s=timeout_s)
 
 
 @unittest.skipUnless(
@@ -323,6 +337,45 @@ class TuiSmoke(unittest.TestCase):
             except OSError:
                 pass
         self.assertEqual(code, 0, "q still quits after recovery")
+
+    def test_cold_header_counts_down_the_backoff(self):
+        """The cold header names the growing backoff, not the interval.
+
+        Down from the very first poll with a 2 s interval, the first
+        failed poll names a 2 s retry and the second names 4 s: the
+        header walks the same doubling backoff the scheduler waits
+        instead of repeating the bare interval. Later ticks repaint
+        only the digit cell, so the second step is matched as the
+        redrawn digit, not the whole sentence.
+        """
+        import socket
+
+        poll_s = 2
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+        probe.close()
+        proc, master = self._spawn_tui(port, poll_s=poll_s)
+        try:
+            read_until(master, ENTER_ALTERNATE)
+            started_at = time.monotonic()
+            read_until(master, b"retrying in 2 s", timeout_s=30)
+            read_until_redrawn_digit(master, 4, timeout_s=30)
+            elapsed = time.monotonic() - started_at
+            self.assertLessEqual(
+                elapsed,
+                2 * poll_s + 10,
+                "the header names the next backoff step within two poll "
+                f"intervals ({poll_s}s each) plus scheduling slack, took {elapsed:.1f}s",
+            )
+            os.write(master, b"q")
+            code = proc.wait(timeout=10)
+        finally:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        self.assertEqual(code, 0, "q still quits after the outage count")
 
     def test_r_refetches_within_one_second(self):
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), RefetchStubHandler)

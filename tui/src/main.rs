@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use korapy_tui::app::{self, App, Effect, Event, Footer};
 use korapy_tui::client::{Client, ClientError, SnapshotFetch};
-use korapy_tui::constants::{self, BUILT_API_VERSION, POLL_BACKOFF_MAX_S, POLL_S_DEFAULT};
+use korapy_tui::constants::{self, BUILT_API_VERSION, POLL_S_DEFAULT};
 use korapy_tui::model::VersionDoc;
 use korapy_tui::render::{self, footer_line};
 use korapy_tui::terminal::{self, TerminalGuard};
@@ -293,7 +293,8 @@ fn note_version_seen(state: &mut VersionBackoff, done: Instant, fingerprint: &st
 /// version route and never on the snapshot route. A failed snapshot
 /// poll retries with a capped backoff (the poll interval doubling
 /// to at most the design ceiling, reset on the first success) and
-/// never exits the loop. The ETag has one owner: the slot the main
+/// never exits the loop. The step comes from the shared helper, so
+/// the header counts to the same wait. The ETag has one owner: the slot the main
 /// loop mirrors `App.etag` into, which the worker re-reads before
 /// every poll, so a manual refetch never leaves the worker sending
 /// a stale tag. The refusal flag has one owner too: the main loop
@@ -330,6 +331,9 @@ fn spawn_fetcher(
         // The first snapshot poll keeps its old cadence (one interval
         // after spawn: the main loop already polled once directly).
         let mut snapshot_due = std::time::Instant::now() + Duration::from_secs(poll_s);
+        // Consecutive snapshot failures: the backoff step the
+        // header mirrors, so the two count the same misses.
+        let mut fails: u32 = 0;
         // The refused version re-check rides its own backing-off
         // timer, never the debounce tick: without this gate a refused
         // server costs a version GET per wake instead of one per
@@ -340,7 +344,10 @@ fn spawn_fetcher(
             interval_s: poll_s,
             last: None,
         };
-        let mut wait_s = poll_s;
+        // No initializer: every pass assigns the wait (the refused
+        // branch or the snapshot match below) before the deadline
+        // stamp reads it.
+        let mut wait_s: u64;
         loop {
             // The loop sleeps on a channel wait with a timeout, never
             // a fixed sleep per tick: the main loop wakes it when the
@@ -446,13 +453,19 @@ fn spawn_fetcher(
             match &answer {
                 Ok(SnapshotFetch::Fresh { etag: next, .. }) => {
                     *etag_slot.lock().unwrap() = next.clone();
+                    fails = 0;
                     wait_s = poll_s;
                 }
                 Ok(SnapshotFetch::NotModified) => {
+                    fails = 0;
                     wait_s = poll_s;
                 }
                 Err(_) => {
-                    wait_s = wait_s.saturating_mul(2).min(POLL_BACKOFF_MAX_S);
+                    // The capped doubling lives in the shared helper,
+                    // so the header counts to this same wait instead
+                    // of the bare interval.
+                    fails = fails.saturating_add(1);
+                    wait_s = constants::retry_interval_s(poll_s, fails);
                 }
             }
             // Stamped from the pass anchor, not from after the peek

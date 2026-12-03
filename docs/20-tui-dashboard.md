@@ -293,7 +293,9 @@ shows a zero fleet as truth, and never exits on a failed poll:
 `korapy serve` being restarted is a normal event. Before the
 first success there are no panes to keep, so the screen reads
 an honest empty instead: the header says the server cannot be
-reached at the tried address with the poll interval, the body
+reached at the tried address with the live retry countdown (the
+same doubling backoff the scheduler waits: one interval after
+the first miss, doubling to at most 30 s), the body
 says what to do in one line, and the list-fallback lines stay
 out; `--plain` prints the same sentence and exits 3. A failed `/v1/peek` degrades only its own
 pane (section 1.1); the Home panes keep their as-of time. The
@@ -371,7 +373,8 @@ from the web, unchanged:
 - `Cannot reach the server; showing data from N ago.` for the
   down state with data, and `Cannot reach the server at ADDR;
   retrying in N s.` with the tunnel hint below it for the down
-  state before the first read.
+  state before the first read, where N counts down to the next
+  retry instead of naming the bare interval.
 - `Wrong token: this server answered 401.` for a 401 answer.
 
 Ban on screen: `stale`, `stalled`, `active`, `live`, `unheld`,
