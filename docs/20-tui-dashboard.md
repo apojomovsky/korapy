@@ -602,7 +602,11 @@ Gating, stated plainly so a reviewer can hold the line:
   lane) so the container suite gates TUI work. Without Docker on
   the host the image stage prints a skip note and the gate passes
   on the host suite; with Docker installed but its daemon
-  unreachable the image stage fails. CI may add it as a separate
+  unreachable the image stage fails. The gate ends with the pty
+  smoke test (`tests/test_tui_smoke.py`, skipped without the
+  built binary): a TUI change is not done until the built binary
+  has been run on a pty, because only the smoke test exercises
+  the real terminal takeover. CI may add it as a separate
   opt-in job; it must not join the default matrix until a
   maintainer decides the TUI is load-bearing.
 - `docs/commands.md` and `docs/configuration.md` do not change:
