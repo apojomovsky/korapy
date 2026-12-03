@@ -18,7 +18,7 @@ import os
 import time
 from collections.abc import Callable
 
-from korapy import freeze, paths, settings, units
+from korapy import freeze, paths, pause, settings, units
 
 settings.register(
     "drive.max_starts_per_day",
@@ -63,9 +63,11 @@ JOURNAL_ARCHIVE_PREFIX = "journal-"
 JOURNAL_MAX = 500
 ARCHIVE_KEEP_DAYS = 14
 PAUSE_NAME = "drive.pause"
+HARD_PAUSE_NAME = "drive.pause.hard"
 DAY_NAME = "drive.starts.json"
 STARVE_NAME = "starve.jsonl"
 STARVE_STATE_NAME = "starve-state.json"
+READ_STARVATION_NAME = "read-starvation.json"
 
 
 class JournalError(Exception):
@@ -87,6 +89,14 @@ def pause_path():
     return os.path.join(paths.state_dir(), PAUSE_NAME)
 
 
+def hard_pause_path():
+    """The hard pause file: inside the state dir, beside the soft one.
+
+    The only hard-pause path join (AGENTS.md, "One fact, one place").
+    """
+    return os.path.join(paths.state_dir(), HARD_PAUSE_NAME)
+
+
 def day_path():
     """The day counter file: inside the state dir."""
     return os.path.join(paths.state_dir(), DAY_NAME)
@@ -100,6 +110,11 @@ def starve_path(base=None):
 def starve_state_path(base=None):
     """The starvation episode and notify state, under `base` or the drive dir."""
     return os.path.join(base if base is not None else drive_dir(), STARVE_STATE_NAME)
+
+
+def read_starvation_path(base=None):
+    """The per-project read-starvation record, under `base` or the drive dir."""
+    return os.path.join(base if base is not None else drive_dir(), READ_STARVATION_NAME)
 
 
 def _day_string(now):
@@ -184,13 +199,18 @@ def log_event(path, event):
     paths.atomic_write_text(path, "".join(line + "\n" for line in live))
 
 
-def pause_reason(path, freeze_path=None):
-    """The effective pause reason: the pause file, else the freeze, else None.
+def pause_reason(path, freeze_path=None, hard_path=None):
+    """The effective pause reason: hard pause, pause file, freeze, else None.
 
     One resolver for every reader: the dispatch pass, the snapshot and
     the dashboard all ask here, so a freeze holds the same pause with
-    no second flag. The operator pause wins when both stand.
+    no second flag. The hard pause wins over the soft one, and the
+    operator pause wins over the freeze when both stand.
     """
+    if hard_path is not None:
+        hard = pause.hard_holds(hard_path)
+        if hard is not None:
+            return hard
     try:
         with open(path, encoding="utf-8") as handle:
             text = handle.read()
@@ -321,7 +341,15 @@ def orphan_release_count(events) -> int:
 
 
 def drive_status(
-    *, now, max_starts, journal_path, pause_path, freeze_path=None, day_path, lock_path
+    *,
+    now,
+    max_starts,
+    journal_path,
+    pause_path,
+    hard_pause_path=None,
+    freeze_path=None,
+    day_path,
+    lock_path,
 ):
     """The `snapshot` drive section from host state (pure reads).
 
@@ -333,6 +361,9 @@ def drive_status(
     `max_starts` is the raw setting, resolved through
     `resolve_max_starts`: 0 reports no cap (`max_starts_per_day` and
     `starts_remaining` None), a negative one raises ValueError.
+    `pause_kind` names the standing operator pause file (`"hard"` or
+    `"soft"`, None when neither stands, even while a freeze holds,
+    which the `frozen` flag reports instead).
     """
     try:
         with open(journal_path, encoding="utf-8") as handle:
@@ -393,7 +424,8 @@ def drive_status(
     freeze_until: list = []
     freeze_error = None
     try:
-        reason = pause_reason(pause_path, freeze_path)
+        reason = pause_reason(pause_path, freeze_path, hard_path=hard_pause_path)
+        kind = pause.pause_kind(pause_path, hard_pause_path)
         if freeze_path is not None:
             record = freeze.read_freeze(freeze_path)
             if record is not None:
@@ -403,9 +435,11 @@ def drive_status(
         frozen = True
         freeze_error = str(err)
         try:
-            reason = pause_reason(pause_path)
+            reason = pause_reason(pause_path, hard_path=hard_pause_path)
+            kind = pause.pause_kind(pause_path, hard_pause_path)
         except OSError:
             reason = None
+            kind = None
         if reason is None:
             reason = f"freeze unreadable: {err}"
     return {
@@ -415,6 +449,7 @@ def drive_status(
         "lock_held": check_lock(lock_path),
         "paused": reason is not None,
         "pause_reason": reason,
+        "pause_kind": kind,
         "pause_file": PAUSE_NAME,
         "frozen": frozen,
         "freeze_until": freeze_until,

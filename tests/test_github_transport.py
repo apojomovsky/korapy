@@ -661,7 +661,7 @@ class CloseTest(unittest.TestCase):
         runner.close()
         self.assertEqual(conn.closed, 1)
         runner(["api", "repos/o/r"])
-        self.assertEqual(len([r for r in conn.requests]), 2)
+        self.assertEqual(len(list(conn.requests)), 2)
 
 
 class SettingsTest(unittest.TestCase):
@@ -712,7 +712,7 @@ class LoopbackTest(unittest.TestCase):
                 body = self.bodies.get(self.path, b"{}")
                 self._send(200, body, {"ETag": self.etag})
 
-            def log_message(self, format, *args):  # noqa: A002
+            def log_message(self, format, *args):  # noqa: A002 - stdlib override keeps the name
                 pass
 
         cls.server = http.server.HTTPServer(("127.0.0.1", 0), Handler)

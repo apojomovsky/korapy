@@ -6,6 +6,7 @@ source is missing. No subprocess, no network, no file reads here; the
 snapshot layer owns collecting, this module owns deriving.
 """
 
+import math as _math
 import re as _re
 import time as _time
 
@@ -151,6 +152,55 @@ def agent_state(entry, state, now, command=None):
             if derived == "idle":
                 derived = "working"
     return {"derived": derived, "idle_s": idle, "doing": doing}
+
+
+#: Status words, one per agent row, decided here for every client.
+#: The web words table (`web/next/words.js`, `AGENT_STATUSES`) labels
+#: exactly these words: a new word fails the web suite until the table
+#: learns its meaning, like the stages and the needs-you kinds.
+STATUSES = ("running", "quiet", "lost", "failed", "ended")
+
+
+def _finite_number(value):
+    """Whether `value` is a finite int or float (bools are never numbers)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return _math.isfinite(value)
+
+
+def agent_status(row, quiet_after_s):
+    """One agent's status word from its snapshot row (pure).
+
+    The one classifier every client reads: the web pane, Home and
+    Tickets views render the row's `status` verbatim, and the TUI reads
+    the same word. Finished rows read their outcome (`failed` stays
+    `failed`, like `timed-out`, anything else reads `ended`). Stale
+    rows read `lost`: only a live unit is ever busy, so a command fact
+    never overrides it. A live row carrying the snapshot's command
+    reads `running` past the quiet bound: the agent is silent because
+    the command holds it, not because it went quiet. A silent row past
+    the bound reads `quiet`, everything else reads `running`. Anything
+    but a row reads `unknown`, never a guess; an unusable bound reads
+    as no bound, so the row reads `running` instead of `quiet`.
+    """
+    word = "unknown"
+    if isinstance(row, dict):
+        state = row.get("state")
+        if state == "finished":
+            word = "failed" if row.get("derived") in ("failed", "timed-out") else "ended"
+        elif state == "stale":
+            word = "lost"
+        elif state == "live" and isinstance(row.get("command"), str) and row.get("command") != "":
+            word = "running"
+        elif (
+            _finite_number(row.get("idle_s"))
+            and _finite_number(quiet_after_s)
+            and row.get("idle_s") >= quiet_after_s
+        ):
+            word = "quiet"
+        else:
+            word = "running"
+    return word if word in STATUSES else "unknown"
 
 
 def sort_key(row):
@@ -540,7 +590,13 @@ def plan_projection(drive_view, now):
 
 #: The holds loop when the drive section is missing or broken: every
 #: field reads unknown, never a guessed unpaused loop.
-UNKNOWN_LOOP = {"paused": "unknown", "frozen": "unknown", "reason": "unknown", "since": "unknown"}
+UNKNOWN_LOOP = {
+    "paused": "unknown",
+    "frozen": "unknown",
+    "reason": "unknown",
+    "since": "unknown",
+    "pause_kind": "unknown",
+}
 
 
 def _holds_loop(drive_view, holds_view):
@@ -548,8 +604,11 @@ def _holds_loop(drive_view, holds_view):
 
     `since` is the freeze record's creation time while frozen (the
     pause file the freeze holds as fallback), the pause file's
-    modification time while paused, else None. Anything but a bool
-    `paused`/`frozen` pair reads the unknown loop, never a guess.
+    modification time while paused, else None. `pause_kind` names the
+    standing operator pause file (`"hard"` or `"soft"`, None when
+    neither stands), so a hard pause never reads like a soft one.
+    Anything but a bool `paused`/`frozen` pair reads the unknown
+    loop, never a guess.
     """
     if not isinstance(drive_view, dict) or "error" in drive_view:
         return dict(UNKNOWN_LOOP)
@@ -560,6 +619,9 @@ def _holds_loop(drive_view, holds_view):
     reason = drive_view.get("pause_reason")
     if reason is not None and not isinstance(reason, str):
         return dict(UNKNOWN_LOOP)
+    kind = drive_view.get("pause_kind")
+    if kind is not None and kind not in ("hard", "soft"):
+        return dict(UNKNOWN_LOOP)
     since = None
     if isinstance(holds_view, dict):
         freeze_created = holds_view.get("freeze_created")
@@ -568,7 +630,13 @@ def _holds_loop(drive_view, holds_view):
             since = freeze_created
         elif paused and _is_time(pause_since):
             since = pause_since
-    return {"paused": paused, "frozen": frozen, "reason": reason, "since": since}
+    return {
+        "paused": paused,
+        "frozen": frozen,
+        "reason": reason,
+        "since": since,
+        "pause_kind": kind,
+    }
 
 
 def _is_time(value):

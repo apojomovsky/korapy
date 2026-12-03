@@ -14,7 +14,8 @@ import signal
 import subprocess
 import threading
 import time
-from typing import cast
+
+from korapy import settings
 
 _active_lock = threading.Lock()
 _active_procs = set()
@@ -350,6 +351,88 @@ REST_WRITE_COST = 5.0
 REPORTED_LIMIT = 5000.0
 #: The pacer state key per reported resource ("rest" is the REST word).
 _RESOURCE_KEYS = {"core": "core_tokens", "rest": "core_tokens", "graphql": "graphql_tokens"}
+#: The refill-rate setting: points a minute the shared bucket refills.
+#: The pass's read allowance spends against this bucket rate, so a
+#: refill slower than a pass spends reads starves the later projects.
+REFILL_SETTING = "github.refill_per_min"
+#: The default refill: unchanged from the hard-coded bucket rate.
+DEFAULT_REFILL_PER_MIN = 60
+
+
+def _check_refill_per_min(value):
+    """One configured refill rate for the settings layer.
+
+    A positive integer, and no faster than the account's hourly
+    budget sustains over an hour: refilling past the reported limit
+    within one hour only spends a budget the provider never granted.
+    """
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"must be an integer, not {value!r}")
+    if value < 1:
+        raise ValueError(f"must refill at least 1 point a minute, not {value!r}")
+    if value * 60 > REPORTED_LIMIT:
+        most = int(REPORTED_LIMIT // 60)
+        raise ValueError(
+            "must not exceed the hourly budget over an hour "
+            f"({REPORTED_LIMIT:g} points an hour allows at most {most}/min)"
+        )
+    return value
+
+
+settings.register(
+    REFILL_SETTING,
+    int,
+    DEFAULT_REFILL_PER_MIN,
+    "points a minute the shared GitHub bucket refills (the bucket rate "
+    "the pass's read allowance spends against; more than the hourly "
+    "budget sustains over an hour is a configuration error)",
+    check=_check_refill_per_min,
+)
+
+
+def refill_per_min(resolved=None) -> int:
+    """The effective refill rate: the one reader of `github.refill_per_min`.
+
+    `resolved` is a settings `Resolved` when the caller already has
+    one. Without one the value is resolved live through the settings
+    layers (host config, the ops root above the working directory,
+    the environment), like every other setting, so a configured rate
+    reaches every paced caller. A settings file that cannot be read
+    falls back to the built-in default: the seam must never break a
+    `gh` call over a settings read, and the caller's own settings
+    load reports the same file's error at its own gate.
+    """
+    if resolved is None:
+        return _default_refill_per_min()
+    return int(resolved[REFILL_SETTING])
+
+
+#: The refill rate resolved once per process: every paced call
+#: otherwise pays a live settings load (a root walk plus full
+#: registry resolution). Callers that already hold a `Resolved`
+#: keep passing it to `refill_per_min` instead. Tests reset the
+#: cache through `reset_default_refill_per_min`.
+_process_refill_per_min: int | None = None
+
+
+def _default_refill_per_min() -> int:
+    """The refill rate when the caller threads none: resolved once."""
+    global _process_refill_per_min
+    if _process_refill_per_min is None:
+        try:
+            resolved = settings.load(root=settings.find_root(os.getcwd()))
+        except settings.SettingsError:
+            return DEFAULT_REFILL_PER_MIN
+        _process_refill_per_min = int(resolved[REFILL_SETTING])
+    return _process_refill_per_min
+
+
+def reset_default_refill_per_min() -> None:
+    """Forget the cached refill rate (tests only)."""
+    global _process_refill_per_min
+    _process_refill_per_min = None
+
+
 #: A paced wait naps in slices this long, so a stop request ends it within
 #: one slice; systemd's stop timeout is 90 s.
 _PACING_NAP_S = 5.0
@@ -601,8 +684,8 @@ def pacing_path() -> str:
 
 
 def _pacer() -> GraphqlPacer:
-    """The machine-wide pacer, in korapy's state dir."""
-    return GraphqlPacer(pacing_path())
+    """The machine-wide pacer, in korapy's state dir, at the configured refill."""
+    return GraphqlPacer(pacing_path(), refill_per_min=refill_per_min())
 
 
 def _variable_flags(key: str, value) -> list[str]:
@@ -1167,18 +1250,21 @@ def graphql_with_reset_wait(
         return graphql(query, run=raw, pacer=inner_pacer, caller=caller, **variables)
 
     # The reset read answers `str` for the helper; the GraphQL attempt
-    # answers the `data` dict, which is what the caller gets back.
-    return cast(
-        dict,
-        run_with_reset_wait(
-            attempt,
-            args,
-            budget_s=_default_budget_s() if budget_s is None else budget_s,
-            now=time.time if now is None else now,
-            sleep=time.sleep if sleep is None else sleep,
-            stop=stop,
-        ),
+    # answers the `data` dict, which is what the caller gets back. The
+    # helper's declared return is the reset read's `str`, so the answer
+    # is narrowed at runtime instead of cast (a `str` to `dict` cast is
+    # disjoint): only the attempt's answer ever reaches the caller.
+    out = run_with_reset_wait(
+        attempt,
+        args,
+        budget_s=_default_budget_s() if budget_s is None else budget_s,
+        now=time.time if now is None else now,
+        sleep=time.sleep if sleep is None else sleep,
+        stop=stop,
     )
+    if not isinstance(out, dict):
+        raise GhError("other", f"unusable graphql answer: {out!r}")
+    return out
 
 
 def pacer_cooldown_remaining() -> float:
@@ -1247,13 +1333,14 @@ def contains_literal_escapes(body: str) -> bool:
     return "\\n" in stripped or "\\r" in stripped
 
 
-def _split_outside_fences(body: str) -> list[tuple[str, bool]]:
+def split_outside_fences(body: str) -> list[tuple[str, bool]]:
     """Split body into (line, outside_fence) pairs, tracking fenced blocks.
 
     A fence opens on a line whose leading run is three or more backticks or
     tildes. It closes only on a bare run of the same character at least as
     long as the opener, so a ``~~~`` block is not ended by a ```` ``` ````
     line and vice versa. Fence lines are returned with outside=False.
+    The public reader for fence-aware scans (one fact, one place).
     """
     import re as _re
 
@@ -1262,9 +1349,13 @@ def _split_outside_fences(body: str) -> list[tuple[str, bool]]:
     for line in body.split("\n"):
         stripped = line.strip()
         if fence is None:
-            m = _re.match(r"(`{3,}|~{3,})", line.lstrip())
+            lstripped = line.lstrip()
+            m = _re.match(r"(`{3,}|~{3,})", lstripped)
             if m:
-                fence = (m.group(1)[0], len(m.group(1)))
+                # The opener's first character, not `group(1)[0]`
+                # (`Match.group` types as `str | Any`): the match
+                # anchors at the start, so it is `lstripped[0]`.
+                fence = (lstripped[0], len(m.group(1)))
                 rows.append((line, False))
                 continue
         else:
@@ -1292,7 +1383,7 @@ def extract_review_section(body: str) -> str | None:
 
     if not body:
         return None
-    rows = _split_outside_fences(body)
+    rows = split_outside_fences(body)
     start = None
     for i, (line, outside) in enumerate(rows):
         if outside and _re.match(r"#{1,6}\s+review\s*$", line, _re.IGNORECASE):
@@ -1333,7 +1424,7 @@ def has_readme_na_note(body: str) -> bool:
 
     if not body:
         return False
-    text = "\n".join(line for line, outside in _split_outside_fences(body) if outside)
+    text = "\n".join(line for line, outside in split_outside_fences(body) if outside)
     return _re.search(r"readme\s*:\s*n/?a\b", text, _re.IGNORECASE) is not None
 
 
@@ -1378,7 +1469,7 @@ def body_text_outside_code(body: str) -> str:
     import re as _re
 
     return "\n".join(
-        _re.sub(r"(`+).*?\1", "", line) for line, outside in _split_outside_fences(body) if outside
+        _re.sub(r"(`+).*?\1", "", line) for line, outside in split_outside_fences(body) if outside
     )
 
 
@@ -1486,7 +1577,7 @@ def closes_issue_numbers_from_body(body: str) -> list[int]:
     if not body:
         return []
     text = "\n".join(
-        _re.sub(r"(`+).*?\1", "", line) for line, outside in _split_outside_fences(body) if outside
+        _re.sub(r"(`+).*?\1", "", line) for line, outside in split_outside_fences(body) if outside
     )
     numbers: list[int] = []
     keyword = _re.compile(
@@ -1532,10 +1623,13 @@ def body_linked_issue_refs(
 _DEPENDS_LINE_RE = re.compile(r"^.*\bdepends on\b.*$", re.IGNORECASE | re.MULTILINE)
 
 #: A dependency ref on a `Depends on` line: a bare `#N` or a qualified
-#: `repo#N` / `owner/repo#N`, as written. The lookbehind keeps the tail
-#: of a word from reading as a ref; a qualified match consumes its
-#: qualifier, so its `#N` tail never double-counts as a bare ref.
-_DEPENDS_REF_RE = re.compile(r"(?<![\w/])([\w.-]+(?:/[\w.-]+)?#\d+|#\d+)\b")
+#: `repo#N` / `owner/repo#N`, as written. Over-qualified shapes such as
+#: `a/b/c#N` ride through as written too, so the gate fails closed on
+#: them as another repository instead of starting the ticket. The
+#: lookbehind keeps the tail of a word from reading as a ref; a
+#: qualified match consumes its qualifier, so its `#N` tail never
+#: double-counts as a bare ref.
+_DEPENDS_REF_RE = re.compile(r"(?<![\w/])([\w.-]+(?:/[\w.-]+)*#\d+|#\d+)\b")
 
 
 def depends_on(body: str | None) -> tuple[str, ...]:
@@ -1544,7 +1638,9 @@ def depends_on(body: str | None) -> tuple[str, ...]:
     Only lines containing "depends on" (case-insensitive) contribute:
     bare `#N` refs plus qualified `repo#N` and `owner/repo#N` refs,
     each as written. A qualified ref stays qualified so the gate fails
-    closed on another repository; `depends_blocked_by` resolves the
+    closed on another repository; an over-qualified ref such as
+    `a/b/c#N` stays as written too, so it blocks the same way instead
+    of reading as no dependency. `depends_blocked_by` resolves the
     bare ones against the tracker's own repo. Duplicates collapse to
     their first appearance; a missing or empty body reads as no
     dependencies.

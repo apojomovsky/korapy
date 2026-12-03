@@ -82,21 +82,21 @@ class DiskCase(unittest.TestCase):
         self.roots = (self.state, self.cache, self.sessions)
 
     def plan(self, **overrides):
-        args = dict(
-            state_dir=self.state,
-            cache_dir=self.cache,
-            sessions_dir=self.sessions,
-            roots=self.roots,
-            min_free_pct=10,
-            min_free_gb=5,
-            session_retention_days=14,
-            usage=roomy,
-            walk=lambda path: 0,
-            now=T0,
-            entries=[],
-            list_fn=lambda: set(),
-            gc_rows=[],
-        )
+        args = {
+            "state_dir": self.state,
+            "cache_dir": self.cache,
+            "sessions_dir": self.sessions,
+            "roots": self.roots,
+            "min_free_pct": 10,
+            "min_free_gb": 5,
+            "session_retention_days": 14,
+            "usage": roomy,
+            "walk": lambda path: 0,
+            "now": T0,
+            "entries": [],
+            "list_fn": lambda: set(),
+            "gc_rows": [],
+        }
         args.update(overrides)
         return disk.plan(**args)
 
@@ -343,7 +343,7 @@ class WorktreeTest(DiskCase):
     def wt_plan(self, **overrides):
         wt = os.path.join(self.tmp.name, "wt")
         os.makedirs(wt, exist_ok=True)
-        args = dict(roots=self.roots + (wt,))
+        args = {"roots": self.roots + (wt,)}
         args.update(overrides)
         return wt, self.plan(**args)
 
@@ -402,14 +402,14 @@ class ApplyTest(DiskCase):
 
     def apply(self, candidates, **overrides):
         removed = []
-        args = dict(
-            remove=removed.append,
-            roots=self.roots,
-            session_retention_days=14,
-            now=T0,
-            entries=[],
-            list_fn=lambda: set(),
-        )
+        args = {
+            "remove": removed.append,
+            "roots": self.roots,
+            "session_retention_days": 14,
+            "now": T0,
+            "entries": [],
+            "list_fn": lambda: set(),
+        }
         args.update(overrides)
         result = disk.apply(candidates, **args)
         return result, removed
@@ -861,6 +861,13 @@ class HygieneWireTest(DiskCase):
                 run=lambda args: SimpleNamespace(returncode=0, stdout="\n", stderr=""),
             )
         )
+
+    def test_production_live_tags_reads_a_bare_tag_as_none(self):
+        def run(args):
+            tag = {"/main": "acme-dev:main", "/wt/1": "aa00001"}[args[1]]
+            return SimpleNamespace(returncode=0, stdout=tag + "\n", stderr="")
+
+        self.assertIsNone(diskcli.production_live_tags("/s", ["/main", "/wt/1"], run=run))
 
     def test_production_live_tags_of_no_checkouts_is_empty(self):
         def fail(args):

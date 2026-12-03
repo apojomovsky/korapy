@@ -48,6 +48,15 @@ class TrackerRejected(TrackerError):
     exit_code = 1
 
 
+class TrackerNotFound(TrackerError):
+    """The tracker answered, but the item is not there: a proven miss.
+
+    A subclass of ``TrackerError`` so callers that do not distinguish it
+    still fail closed with exit code 3. Callers that do (the ticket lint)
+    read it as missing, never as unreachable.
+    """
+
+
 #: Priority names, highest first. The shared vocabulary every adapter
 #: derives the plain priority string from, and the order the dispatch
 #: pass ranks by. A second adapter reuses this order; it never forks it.
@@ -614,7 +623,8 @@ def _spec_error(text: str) -> ValueError:
 
 def _split_spec_repo(repo: str) -> tuple[str, str]:
     """``(owner, name)`` for a tracker repo, else ``ValueError``."""
-    parts = repo.split("/") if isinstance(repo, str) else []
+    # The one caller passes the validated `repo: str`, so no shape check here.
+    parts = repo.split("/")
     if len(parts) != 2 or not all(parts):
         raise _spec_error(f"bad board repo {repo!r}: want 'owner/name'")
     return parts[0], parts[1]

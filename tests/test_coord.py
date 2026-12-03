@@ -271,7 +271,7 @@ class CoordApiTest(unittest.TestCase):
         for name in runtimes.NAMES:
             self.assertEqual(
                 runtimes.get(name).process_names,
-                dict((adapter.name, adapter.process_names) for adapter in coord._ADAPTERS)[name],
+                {adapter.name: adapter.process_names for adapter in coord._ADAPTERS}[name],
             )
 
 

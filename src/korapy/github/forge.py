@@ -300,7 +300,7 @@ def _parse_index_item(item):
     return ref, _pr_state(item)
 
 
-def _check_create_shape(owner, name):
+def _check_create_shape(owner, name) -> tuple[str, str]:
     """``(owner, name)`` for a remote create, else ``ForgeError``.
 
     The name follows the one rule every repo-named path shares

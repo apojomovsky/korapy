@@ -183,8 +183,9 @@ candidates, and entries matching no template are skipped. An image
 rule also declares the project's tag script (a relative path joins
 the ops root): the caller runs it once per live checkout and always
 keeps the tags it resolves, so the image a live checkout would start
-from is never a candidate; an unreadable script keeps every image
-row. Tables are strict: an unknown key, a bad selector, a missing
+from is never a candidate. Each printed tag is `repository:tag`
+(for example `acme-dev:aa00001`, never the bare tag); an unreadable
+script, or a tag line in any other form, keeps every image row. Tables are strict: an unknown key, a bad selector, a missing
 tag script, a prefix that does not start with the rule's repo,
 overlapping image prefixes, and overlapping dir-rule roots are all
 configuration errors (exit 4) that refuse the whole load. Roots must
@@ -210,6 +211,25 @@ store's `etags` table, keyed by repository and request path; the
 v5-to-v6 schema migration writes a backup beside the store first.
 `github.transport` falls back to the `gh` subprocess runner, and
 `korapy doctor` names the transport in use in its `github-transport`
+row.
+
+The shared bucket refills at `github.refill_per_min` points a minute
+(default `60`): a refill slower than a pass spends reads starves the
+later projects, and a value the hourly budget cannot sustain over an
+hour is a configuration error. Each pass divides its
+`drive.rest_max_calls` read allowance between the registered
+projects by `[resources]` weight, with a per-project floor and idle
+projects lending their share, and syncs projects in
+`drive.sync_order` (lower first, default the registration order,
+starved projects first); `drive --plan` prints the order. A board
+poll's GraphQL counts against its project's slice, and so does a
+labels project's spend on the `gh` fallback transport, while a repo
+the shared bucket refuses collapses like a spent slice even with
+slice calls left, so the bucket can no longer fail one project
+silently. Passes that starve the same set rotate who runs first
+instead of repeating the same loser by position.
+A project starved of its share on consecutive passes is recorded
+under the drive dir and announced by the `read-starvation` doctor
 row.
 
 ## Default-branch gate
@@ -269,11 +289,13 @@ what it means. Do not edit this table by hand.
 | `drive.period` | `'5min'` | systemd timespan the installed timer waits after one pass ends before it starts the next |
 | `drive.pulls_max_calls` | `20` | max GitHub calls one pass spends listing open pulls plus recently updated closed pulls (tickets past the cap fail closed) |
 | `drive.rest_max_calls` | `300` | max REST calls one pass spends through its trackers (loop reads and writes; agent and forge-action calls draw the reserved share instead; the rest carries to the next pass) |
+| `drive.sync_order` | `0` | this project's position in the pass's sync order (lower syncs first; ties and the default 0 keep the registration order) |
 | `eligibility.milestone_first` | `False` | order one project's start requests by milestone first (earliest due date, then version title, unmilestoned and closed-milestone last) instead of by priority alone |
 | `freeze.max_age_s` | `86400` | age in seconds after which a standing freeze warns in doctor instead of silently blocking starts |
 | `git.branch` | `'{type}/{issue}-{slug}'` | branch name template |
 | `git.commits.conventional` | `True` | enforce Conventional Commits |
 | `git.worktrees` | `'.worktrees/'` | worktree root, relative to the clone |
+| `github.refill_per_min` | `60` | points a minute the shared GitHub bucket refills (the bucket rate the pass's read allowance spends against; more than the hourly budget sustains over an hour is a configuration error) |
 | `github.retry_max_wait_s` | `1800` | seconds a GitHub call may wait out a rate limit for its reset before giving up (exit 3) |
 | `github.transport` | `'http'` | GitHub API transport for the loop's read paths: stdlib HTTPS or the gh subprocess |
 | `hub.heartbeat_s` | `30` | seconds between hub heartbeats |
@@ -285,6 +307,7 @@ what it means. Do not edit this table by hand.
 | `lanes.wait_s` | `1800.0` | seconds a lane wait holds before the waiter exits 75 |
 | `merge.auto` | `False` | the drive pass merges a pull request that meets every readiness criterion; false only reports readiness, never merges (opt in per project by setting merge.auto = true) |
 | `merge.method` | `'squash'` | how korapy merge lands a PR: a squash, or a merge commit |
+| `pause.max_age_s` | `86400` | age in seconds after which a standing pause warns in doctor instead of silently blocking dispatch |
 | `prompts.coordinator` | `''` | override file for the coordinator prompt (relative to the ops root) |
 | `prompts.research` | `''` | override file for the research prompt (relative to the ops root) |
 | `prompts.reviewer` | `''` | override file for the reviewer prompt (relative to the ops root) |

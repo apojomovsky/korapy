@@ -295,7 +295,7 @@ class DayCapTest(unittest.TestCase):
         store = stored(self.db, [("app", 7, "open")])
         self.addCleanup(store.close)
         drive.write_day_count(
-            self.paths["day_path"], drive._day_string(NOW), self.paths["max_starts"]
+            self.paths["day_path"], drivestate._day_string(NOW), self.paths["max_starts"]
         )
         code, _, _, launcher = self.passing(store, found=[("blue", [("app", 7, "start")])])
         self.assertEqual(code, 1)
@@ -746,17 +746,16 @@ class DriveStatusTest(unittest.TestCase):
             handle.write('{"event": "pass_end", "at": 2, "exit": "zero"}\n')
         with self.assertRaises(drive.JournalError):
             self.status()
-        try:
+        with self.assertRaises(drive.JournalError) as raised:
             self.status()
-        except drive.JournalError as err:
-            doc = snapshot.build(
-                NOW,
-                "host-1",
-                [],
-                {},
-                {"admission.total_cap": 4, "admission.repo_cap": 0},
-                drive_view=err,
-            )
+        doc = snapshot.build(
+            NOW,
+            "host-1",
+            [],
+            {},
+            {"admission.total_cap": 4, "admission.repo_cap": 0},
+            drive_view=raised.exception,
+        )
         self.assertIn("error", doc["drive"])
 
     def test_pause_file_shows_in_status(self):
@@ -926,6 +925,161 @@ class DriveSettingsTest(unittest.TestCase):
         self.assertIn("korapy.drive", settings.PROVIDERS)
         resolved = settings.resolve(host={}, project={}, env={})
         self.assertEqual(resolved["drive.max_starts_per_day"], 50)
+
+
+class HardPauseTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-drive-hard-pause-")
+        self.addCleanup(self.tmp.cleanup)
+        self.db = os.path.join(self.tmp.name, "board.sqlite")
+        self.lock = os.path.join(self.tmp.name, "drive.lock")
+        self.policies = os.path.join(self.tmp.name, "policies")
+        os.makedirs(self.policies)
+        self.paths = safety_paths(self.tmp.name)
+        self.paths["hard_pause_path"] = os.path.join(self.tmp.name, "drive.pause.hard")
+        self.paths["freeze_path"] = os.path.join(self.tmp.name, "drive.freeze")
+
+    def passing(self, store, **fields):
+        out, err = io.StringIO(), io.StringIO()
+        launcher = FakeLauncher()
+        params = dict(self.paths)
+        params.update(fields)
+        code = drive_pass(
+            store,
+            self.lock,
+            out,
+            err,
+            plan=False,
+            policy_dir=self.policies,
+            launcher=launcher,
+            **params,
+        )
+        return code, out.getvalue(), err.getvalue(), launcher
+
+    def test_hard_pause_exits_zero_with_one_line_and_starts_nothing(self):
+        from tests.test_drive import stored
+
+        with open(self.paths["hard_pause_path"], "w", encoding="utf-8") as handle:
+            handle.write("protect the budget\nsecond line\n")
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        code, _, err, launcher = self.passing(store, found=[("blue", [("app", 7, "start")])])
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            err.strip().splitlines(), ["korapy drive: hard paused: protect the budget"]
+        )
+        self.assertEqual(launcher.calls, [])
+        self.assertIsNone(store.claim_of("app", 7))
+        self.assertFalse(os.path.exists(self.paths["journal_path"]))
+
+    def test_hard_pause_also_stops_a_plan(self):
+        from tests.test_drive import stored
+
+        with open(self.paths["hard_pause_path"], "w", encoding="utf-8") as handle:
+            handle.write("protect the budget\n")
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        out, err = io.StringIO(), io.StringIO()
+        params = dict(self.paths)
+        code = drive_pass(
+            store,
+            self.lock,
+            out,
+            err,
+            plan=True,
+            found=[("blue", [("app", 7, "start")])],
+            policy_dir=self.policies,
+            **params,
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("protect the budget", err.getvalue())
+
+    def test_hard_pause_never_touches_the_tracker_or_the_freeze(self):
+        from types import SimpleNamespace
+
+        from korapy import freeze as freeze_mod
+        from tests.test_drive import stored
+
+        freeze_mod.write_freeze(
+            self.paths["freeze_path"],
+            reason="sweep",
+            until=["app#7"],
+            now=1000.0,
+            owned_pause=False,
+        )
+        with open(self.paths["hard_pause_path"], "w", encoding="utf-8") as handle:
+            handle.write("protect the budget\n")
+
+        class ClosedTracker:
+            def __init__(self):
+                self.calls = []
+
+            def item(self, repo, number):
+                self.calls.append((repo, number))
+                return SimpleNamespace(state="closed")
+
+        tracker = ClosedTracker()
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        code, _, err, _ = self.passing(
+            store,
+            found=[("blue", [("app", 7, "start")])],
+            tracker_factory=lambda repo: tracker,
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("hard paused", err)
+        self.assertEqual(tracker.calls, [])
+        self.assertTrue(os.path.exists(self.paths["freeze_path"]))
+
+    def test_hard_pause_takes_no_lock(self):
+        from tests.test_drive import stored
+
+        with open(self.paths["hard_pause_path"], "w", encoding="utf-8") as handle:
+            handle.write("protect the budget\n")
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        with drivestate.drive_lock(self.lock):
+            code, _, err, _ = self.passing(store, found=[("blue", [("app", 7, "start")])])
+        self.assertEqual(code, 0)
+        self.assertIn("hard paused", err)
+
+    def test_both_pauses_report_the_hard_hold(self):
+        from tests.test_drive import stored
+
+        with open(self.paths["pause_path"], "w", encoding="utf-8") as handle:
+            handle.write("operator break\n")
+        with open(self.paths["hard_pause_path"], "w", encoding="utf-8") as handle:
+            handle.write("protect the budget\n")
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        code, _, err, launcher = self.passing(store, found=[("blue", [("app", 7, "start")])])
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            err.strip().splitlines(), ["korapy drive: hard paused: protect the budget"]
+        )
+        self.assertEqual(launcher.calls, [])
+        self.assertIsNone(store.claim_of("app", 7))
+
+    def test_status_names_the_hard_pause_first(self):
+        journal = os.path.join(self.tmp.name, "journal.jsonl")
+        with open(journal, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps({"event": "pass_start", "at": NOW}) + "\n")
+            handle.write(json.dumps({"event": "pass_end", "at": NOW, "exit": 0}) + "\n")
+        with open(self.paths["pause_path"], "w", encoding="utf-8") as handle:
+            handle.write("operator break\n")
+        with open(self.paths["hard_pause_path"], "w", encoding="utf-8") as handle:
+            handle.write("protect the budget\n")
+        status = drive.drive_status(
+            now=NOW,
+            max_starts=50,
+            journal_path=journal,
+            pause_path=self.paths["pause_path"],
+            hard_pause_path=self.paths["hard_pause_path"],
+            day_path=self.paths["day_path"],
+            lock_path=self.lock,
+        )
+        self.assertTrue(status["paused"])
+        self.assertEqual(status["pause_reason"], "protect the budget")
 
 
 if __name__ == "__main__":

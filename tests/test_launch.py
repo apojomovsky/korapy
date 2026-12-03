@@ -2228,7 +2228,7 @@ class HoldResumeTest(OpsCase):
         self.assertIn(launch.HeldError, launchcli.KNOWN)
 
     def test_a_held_ticket_refuses_with_exit_1_and_starts_no_unit(self):
-        labels = lambda kind, repo, number: ["hold"]  # noqa: E731
+        labels = lambda kind, repo, number: ["hold"]  # noqa: E731 - one-line test fake
         code, _, err = self.verb("held", 5, labels)
         self.assertEqual(code, 1)
         self.assertIn(

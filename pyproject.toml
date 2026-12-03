@@ -32,3 +32,285 @@ required-version = ">=0.13.5"
 [tool.ruff]
 line-length = 100
 target-version = "py311"
+
+[tool.ty]
+
+[tool.ty.rules]
+# Every rule is pinned: error-defaults restate the ty default so an
+# upgrade cannot silently weaken the gate; the rest is measured in
+# #1172 (zero findings enabled, small counts fixed, the four
+# held-off rules record their count and follow-up #1184).
+"abstract-and-final-method" = "error"
+"abstract-class-instantiation" = "error"
+"abstract-method-call" = "error"
+"abstract-method-in-final-class" = "error"
+"assert-type-unspellable-subtype" = "error"
+"call-to-function-with-unknown-signature" = "error"
+"conflicting-declarations" = "error"
+"conflicting-metaclass" = "error"
+"cyclic-class-definition" = "error"
+"cyclic-type-alias-definition" = "error"
+"disjoint-type-is-narrowing" = "error"
+"duplicate-base" = "error"
+"duplicate-kw-only" = "error"
+"escape-character-in-forward-annotation" = "error"
+"final-on-non-method" = "error"
+"final-without-value" = "error"
+"implicit-string-concatenation-in-annotation" = "error"
+"import-not-found" = "error"
+"incompatible-attribute-override" = "error"
+"incompatible-method-override" = "error"
+"incompatible-mutable-override" = "error"
+"incompatible-property-override" = "error"
+"inconsistent-mro" = "error"
+"inconsistent-overload-decorator" = "error"
+"inconsistent-overload-implementation" = "error"
+"index-out-of-bounds" = "error"
+"instance-layout-conflict" = "error"
+"invalid-argument-type" = "error"
+"invalid-assignment" = "error"
+"invalid-attribute-access" = "error"
+"invalid-await" = "error"
+"invalid-base" = "error"
+"invalid-context-manager" = "error"
+"invalid-dataclass" = "error"
+"invalid-dataclass-field-order" = "error"
+"invalid-dataclass-override" = "error"
+"invalid-dataclass-post-init" = "error"
+"invalid-declaration" = "error"
+"invalid-exception-caught" = "error"
+"invalid-explicit-override" = "error"
+"invalid-explicit-return" = "error"
+"invalid-frozen-dataclass-subclass" = "error"
+"invalid-generator-return-type" = "error"
+"invalid-generic-class" = "error"
+"invalid-generic-enum" = "error"
+"invalid-implicit-return" = "error"
+"invalid-implicit-return-in-function-with-stub-body" = "error"
+"invalid-init-type-variable" = "error"
+"invalid-legacy-type-variable" = "error"
+"invalid-match-pattern" = "error"
+"invalid-metaclass" = "error"
+"invalid-module-getattr-call" = "error"
+"invalid-named-tuple" = "error"
+"invalid-newtype" = "error"
+"invalid-parameter-default" = "error"
+"invalid-paramspec" = "error"
+"invalid-protocol" = "error"
+"invalid-raise" = "error"
+"invalid-super-argument" = "error"
+"invalid-syntax-in-forward-annotation" = "error"
+"invalid-total-ordering" = "error"
+"invalid-type-alias-type" = "error"
+"invalid-type-arguments" = "error"
+"invalid-type-checking-constant" = "error"
+"invalid-type-form" = "error"
+"invalid-type-guard-definition" = "error"
+"invalid-type-variable-bound" = "error"
+"invalid-type-variable-constraints" = "error"
+"invalid-type-variable-default" = "error"
+"invalid-typed-dict-field" = "error"
+"invalid-typed-dict-header" = "error"
+"invalid-typed-dict-key" = "error"
+"invalid-typed-dict-statement" = "error"
+"invalid-yield" = "error"
+"isinstance-against-protocol" = "error"
+"isinstance-against-typed-dict" = "error"
+"lost-keyword-for-regular-parameter" = "error"
+"misplaced-overload-decorator" = "error"
+"missing-argument" = "error"
+"missing-attribute" = "error"
+"missing-module-member" = "error"
+"missing-overload-implementation" = "error"
+"missing-slot" = "error"
+"missing-typed-dict-key" = "error"
+"missing-union-attribute" = "error"
+"no-matching-overload" = "error"
+"non-callable-init-subclass" = "error"
+"non-literal-typed-dict-key" = "error"
+"not-callable" = "error"
+"not-iterable" = "error"
+"not-subscriptable" = "error"
+"override-of-final-method" = "error"
+"override-of-final-variable" = "error"
+"parameter-already-assigned" = "error"
+"positional-only-parameter-as-kwarg" = "error"
+"raw-string-type-annotation" = "error"
+"shadowed-type-variable" = "error"
+"static-assert-error" = "error"
+"subclass-of-final-class" = "error"
+"super-call-in-named-tuple-method" = "error"
+"too-many-positional-arguments" = "error"
+"type-assertion-failure" = "error"
+"unavailable-implicit-super-arguments" = "error"
+"unbound-type-variable" = "error"
+"unknown-argument" = "error"
+"unknown-typed-dict-constructor-key" = "error"
+"unresolved-reference" = "error"
+"unsupported-bool-conversion" = "error"
+"unsupported-operator" = "error"
+"zero-stepsize-in-slice" = "error"
+# Enabled: no findings at pin time (ty 0.0.115).
+"ambiguous-protocol-member" = "error"  # no findings at pin time; enabled to freeze the gate
+"blanket-ignore-comment" = "error"  # no findings at pin time; enabled to freeze the gate
+"deprecated" = "error"  # no findings at pin time; enabled to freeze the gate
+"division-by-zero" = "error"  # no findings at pin time; enabled to freeze the gate
+"dynamic-function-decorator-return" = "error"  # no findings at pin time; enabled to freeze the gate
+"experimental-syntax" = "error"  # no findings at pin time; enabled to freeze the gate
+"ineffective-final" = "error"  # no findings at pin time; enabled to freeze the gate
+"invalid-enum-member-annotation" = "error"  # no findings at pin time; enabled to freeze the gate
+"invalid-ignore-comment" = "error"  # no findings at pin time; enabled to freeze the gate
+"invalid-legacy-positional-parameter" = "error"  # no findings at pin time; enabled to freeze the gate
+"invalid-named-tuple-override" = "error"  # no findings at pin time; enabled to freeze the gate
+"mismatched-enum-name" = "error"  # no findings at pin time; enabled to freeze the gate
+"mismatched-namedtuple-name" = "error"  # no findings at pin time; enabled to freeze the gate
+"mismatched-newtype-name" = "error"  # no findings at pin time; enabled to freeze the gate
+"mismatched-paramspec-name" = "error"  # no findings at pin time; enabled to freeze the gate
+"mismatched-sentinel-name" = "error"  # no findings at pin time; enabled to freeze the gate
+"mismatched-type-alias-name" = "error"  # no findings at pin time; enabled to freeze the gate
+"mismatched-typeddict-name" = "error"  # no findings at pin time; enabled to freeze the gate
+"mismatched-typevar-name" = "error"  # no findings at pin time; enabled to freeze the gate
+"mismatched-typevartuple-name" = "error"  # no findings at pin time; enabled to freeze the gate
+"missing-direct-dependency" = "error"  # no findings at pin time; enabled to freeze the gate
+"possibly-missing-attribute" = "error"  # no findings at pin time; enabled to freeze the gate
+"possibly-missing-implicit-call" = "error"  # no findings at pin time; enabled to freeze the gate
+"possibly-missing-import" = "error"  # no findings at pin time; enabled to freeze the gate
+"possibly-missing-submodule" = "error"  # no findings at pin time; enabled to freeze the gate
+"pydantic-discarded-extra-argument" = "error"  # no findings at pin time; enabled to freeze the gate
+"redundant-cast" = "error"  # no findings at pin time; enabled to freeze the gate
+"redundant-condition" = "error"  # no findings at pin time; enabled to freeze the gate
+"redundant-final-classvar" = "error"  # no findings at pin time; enabled to freeze the gate
+"renamed-rule-in-ignore-comment" = "error"  # no findings at pin time; enabled to freeze the gate
+"single-overload" = "error"  # no findings at pin time; enabled to freeze the gate
+"subclass-of-dataclass-with-order" = "error"  # no findings at pin time; enabled to freeze the gate
+"suspicious-type-is-narrowing" = "error"  # no findings at pin time; enabled to freeze the gate
+"truthiness-test-of-callable" = "error"  # no findings at pin time; enabled to freeze the gate
+"truthiness-test-of-iterable" = "error"  # no findings at pin time; enabled to freeze the gate
+"undefined-reveal" = "error"  # no findings at pin time; enabled to freeze the gate
+"unknown-rule-in-ignore-comment" = "error"  # no findings at pin time; enabled to freeze the gate
+"unresolved-global" = "error"  # no findings at pin time; enabled to freeze the gate
+"unsound-yield" = "error"  # no findings at pin time; enabled to freeze the gate
+"unsupported-base" = "error"  # no findings at pin time; enabled to freeze the gate
+"unsupported-dynamic-base" = "error"  # no findings at pin time; enabled to freeze the gate
+"unused-awaitable" = "error"  # no findings at pin time; enabled to freeze the gate
+"unused-ignore-comment" = "error"  # no findings at pin time; enabled to freeze the gate
+"unused-type-ignore-comment" = "error"  # no findings at pin time; enabled to freeze the gate
+"useless-overload-body" = "error"  # no findings at pin time; enabled to freeze the gate
+# Fixed in #1172, then enabled.
+"disjoint-cast" = "error"  # 1 findings across the tree; fixed in #1172
+"possibly-unresolved-reference" = "error"  # 2 findings across the tree; fixed in #1172
+"redundant-condition-strict" = "error"  # 29 findings across the tree; fixed in #1172
+"unsound-assignment" = "error"  # 9 findings across the tree; fixed in #1172
+# Held off: counts at pin time; follow-up #1184.
+"missing-override-decorator" = "ignore"  # 429 findings at pin time; follow-up #1184
+"missing-type-argument" = "ignore"  # 420 findings at pin time; follow-up #1184
+"truthiness-test-of-none-union" = "ignore"  # 64 findings at pin time; follow-up #1184
+"unsound-return" = "ignore"  # 122 findings at pin time; follow-up #1184
+
+[tool.ruff.lint]
+# The measured rule set: TID carries no stock findings, so it lands
+# with the seam bans below; C4 lands with its findings fixed in the
+# same PR. Every other candidate family (F, B, UP, SIM, S, T20, PERF,
+# RUF) stays off until its own follow-up ticket lands and extends this.
+select = ["C4", "TID"]
+
+[tool.ruff.lint.flake8-tidy-imports]
+# Every subprocess and network call goes through one injectable seam
+# per tool; destructive calls prove nothing is lost first. The bans
+# land here, once, with their reasons in the message; the seams land
+# in per-file-ignores below, one comment per seam.
+banned-api."subprocess" = { msg = "route through the injectable seam; tests inject fakes" }
+banned-api."socket" = { msg = "route through the seam; hostname reads stay, traffic does not" }
+banned-api."urllib.request" = { msg = "route through the seam; tests inject values" }
+banned-api."http.client" = { msg = "route through the hub/transport seam" }
+banned-api."shutil.rmtree" = { msg = "prove nothing is lost first; removal stays behind --apply" }
+
+[tool.ruff.lint.per-file-ignores]
+# Tests inject fakes at the seams and the suite guard blocks the real
+# calls, so the ban never applies to them.
+"tests/**" = ["TID251"]
+# Operator script: git log through subprocess.
+"scripts/changelog.py" = ["TID251"]
+# Operator script: git through subprocess.
+"scripts/gen_releases_table.py" = ["TID251"]
+# Operator takeoff script: gates through subprocess.
+"scripts/pre_pr_check.py" = ["TID251"]
+# Operator release script: git and tags through subprocess.
+"scripts/release.py" = ["TID251"]
+# Grandfathered local git helper; no injection point yet.
+"src/korapy/budget.py" = ["TID251"]
+# The probe seam: one argv runner, tests inject.
+"src/korapy/deps.py" = ["TID251"]
+# The docker seam, plus proof-checked rmtree under --apply.
+"src/korapy/diskcli.py" = ["TID251"]
+# Probe seam: subprocess and urlopen readers, tests inject values.
+"src/korapy/doctor.py" = ["TID251"]
+# Hostname only, no traffic.
+"src/korapy/drive.py" = ["TID251"]
+# Grandfathered function-level git call.
+"src/korapy/drivestate.py" = ["TID251"]
+# The one git seam: tests inject fakes.
+"src/korapy/gc.py" = ["TID251"]
+# Proof-checked rmtree fallback under --apply.
+"src/korapy/gccli.py" = ["TID251"]
+# The raw gh runner seam: tests build the same args.
+"src/korapy/github/gh.py" = ["TID251"]
+# The paced gh shim: Popen behind the depth guard.
+"src/korapy/github/gh_shim.py" = ["TID251"]
+# The http.client keep-alive seam, one subprocess per read saved.
+"src/korapy/github/transport.py" = ["TID251"]
+# Grandfathered CLI runner use.
+"src/korapy/heavycli.py" = ["TID251"]
+# One subprocess seam per operation, tests inject.
+"src/korapy/heavy.py" = ["TID251"]
+# Grandfathered function-level hub call.
+"src/korapy/hubcli.py" = ["TID251"]
+# One seam for every hub network call.
+"src/korapy/hub.py" = ["TID251"]
+# run_in_lane takes run; tests inject fakes.
+"src/korapy/lane.py" = ["TID251"]
+# Hostname only, no traffic.
+"src/korapy/launch.py" = ["TID251"]
+# Local git helper plus hostname; grandfathered.
+"src/korapy/leakcli.py" = ["TID251"]
+# Local git seam for the origin lookup.
+"src/korapy/mergecli.py" = ["TID251"]
+# Production git runner; only main uses it, tests pass a fake.
+"src/korapy/mergesetup.py" = ["TID251"]
+# The one git seam here.
+"src/korapy/mergeup.py" = ["TID251"]
+# Socket address constants only; a pure helper, no traffic.
+"src/korapy/netbind.py" = ["TID251"]
+# Grandfathered git helper with scrubbed env.
+"src/korapy/prose.py" = ["TID251"]
+# Every git call goes through run.
+"src/korapy/push.py" = ["TID251"]
+# run defaults to subprocess; tests inject.
+"src/korapy/pushenv.py" = ["TID251"]
+# Hostname only, no traffic.
+"src/korapy/registry.py" = ["TID251"]
+# Grandfathered resource probes.
+"src/korapy/resourcedoctor.py" = ["TID251"]
+# Local git seam for the origin lookup.
+"src/korapy/reviewcli.py" = ["TID251"]
+# The dashboard server seam over stdlib http.server.
+"src/korapy/serve.py" = ["TID251"]
+# Hostname and disk usage only, no traffic.
+"src/korapy/snapshot.py" = ["TID251"]
+# Local git seam for the origin lookup.
+"src/korapy/syncli.py" = ["TID251"]
+# Injected run_cmd and ls-remote seams, no defaults.
+"src/korapy/takeoff.py" = ["TID251"]
+# The subprocess seam: list_units and start take run.
+"src/korapy/units.py" = ["TID251"]
+# run injects the git call for tests.
+"src/korapy/version.py" = ["TID251"]
+# The one git seam here.
+"src/korapy/worktrees.py" = ["TID251"]
+
+[dependency-groups]
+dev = [
+    "ruff==0.17.1",
+    # The type checker `uv check` runs; the lockfile pins the version.
+    "ty==0.0.115",
+]

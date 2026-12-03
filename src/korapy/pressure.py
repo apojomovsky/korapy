@@ -23,7 +23,7 @@ DEFAULT_MAX_LOAD_PER_CPU = 2.0
 DEFAULT_MIN_MEM_AVAILABLE_PCT = 10.0
 
 #: The pressure files, read through these seams so tests inject fixtures.
-_read_text: Callable[[str], str] = lambda path: open(path, encoding="utf-8").read()  # noqa: E731
+_read_text: Callable[[str], str] = lambda path: open(path, encoding="utf-8").read()  # noqa: E731 - one-line seam tests replace
 _cpu_count: Callable[[], int | None] = os.cpu_count
 
 

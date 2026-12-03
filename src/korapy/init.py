@@ -384,7 +384,9 @@ def ops_hooks_dir(ops_root, entry_name):
     return os.path.join(os.path.realpath(ops_root), OPS_HOOKS_PARENT, entry_name)
 
 
-def hooks_state(hooks_dir, wanted):
+def hooks_state(
+    hooks_dir, wanted
+) -> tuple[list[tuple[str, str]], list[str], list[tuple[str, str]]]:
     """`(missing, fixable, blocked)` hook files under `hooks_dir`.
 
     Missing wanted hooks are installed by `init`; a wrong mode is repaired;
@@ -718,7 +720,7 @@ def _git_ok(proc):
     return proc is not None and getattr(proc, "returncode", 1) == 0
 
 
-def _read_text(target):
+def _read_text(target) -> str | None:
     """The file's text, None when missing; other `OSError` is `InitError`."""
     try:
         with open(target, encoding="utf-8") as handle:
@@ -1227,10 +1229,9 @@ def _is_board_mapping_block(block):
     `ready`) does not, and stays init's to refuse.
     """
     try:
+        # `tomllib.loads` answers a dict (or raises): no shape check here.
         parsed = tomllib.loads(block)
     except tomllib.TOMLDecodeError:
-        return False
-    if not isinstance(parsed, dict):
         return False
     repo = parsed.get("repo")
     if not isinstance(repo, dict):
@@ -1402,7 +1403,8 @@ def apply(ops_root, clone_root, inputs, opts, git, split, ops_created=False, ops
     if not conventional and not foreign_hooks:
         cm_target = os.path.join(hooks_dir, "commit-msg")
         if os.path.isfile(cm_target) and _file_bytes(cm_target) == hook_template("commit-msg"):
-            kept_commit_msg = cm_target
+            # `join` answers `str`; the untyped roots above read as Unknown.
+            kept_commit_msg = str(cm_target)
     show_chain = foreign_hooks or bool(blocked)
     if split:
         reg_root = os.path.realpath(ops_root)

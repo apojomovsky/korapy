@@ -223,8 +223,10 @@ def validate(declarations, providers) -> dict[str, Profile]:
     return {name: _parse(name, table, providers) for name, table in declarations.items()}
 
 
-def lookup(parsed: dict[str, Profile], name: str) -> Profile:
+def lookup(parsed: object, name: object) -> Profile:
     """The validated profile called `name`; never a silent substitution."""
+    # `object` on purpose: misuse reads as `ProfileError` (exit 4), never a
+    # bare `TypeError`, and the guards below stay live checks, not dead ones.
     if not isinstance(name, str) or not isinstance(parsed, dict) or name not in parsed:
         known = sorted(parsed) if isinstance(parsed, dict) else []
         hint = f"declared profiles: {', '.join(known)}" if known else "no profiles declared"
@@ -735,7 +737,7 @@ def _override_in_scope(scope: str, repo: str, role: str) -> bool:
 
 def explain(
     parsed: dict[str, Profile],
-    selections: Selections,
+    selections: Selections | None,
     *,
     repo: str,
     role: str,
@@ -759,6 +761,7 @@ def explain(
     fails in `resolve`), so the operator verb can print the whole chain.
     """
     moment, defaults = _check_request(repo, role, number, now, committed)
+    # `None` reads as empty (tested): the local file simply selects nothing.
     if selections is None:
         selections = empty_selections()
     values: list[tuple[int, str, str, str | None, str]] = []
@@ -842,7 +845,7 @@ def explain(
     for index, (layer, name, source, profile, kind) in enumerate(values):
         if index == winner:
             state = "selected"
-        elif kind == "value" and (not isinstance(parsed, dict) or profile not in parsed):
+        elif kind == "value" and profile not in parsed:
             state = "unknown"
         elif kind == "value":
             state = "shadowed"
@@ -856,7 +859,7 @@ def explain(
 
 def resolve(
     parsed: dict[str, Profile],
-    selections: Selections,
+    selections: Selections | None,
     *,
     repo: str,
     role: str,

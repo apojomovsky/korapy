@@ -20,7 +20,7 @@ korapy is public. Nothing in it identifies a person, a host or an account, and t
 
 Use generic stand-ins: `example.com`, `suite@korapy.invalid`, `~/.config/korapy/`, "a project", `host-1`. The only named person in the repository is the copyright holder in `LICENSE`; everything else stays generic. A commit that slips is not fixed by a later commit; tell the maintainer before you push.
 
-One exception: the repository's own owner and name may appear in the README's CI status badge and clone URL, and nowhere else. An account that is not the repository owner never appears.
+One exception: the repository's own owner and name may appear in the README's CI status badge and clone URL, and nowhere else. An account that is not the repository owner never appears. Lint ticket bodies against [`docs/ticketing.md`](docs/ticketing.md) before filing.
 
 ## Layout
 
@@ -36,7 +36,7 @@ One exception: the repository's own owner and name may appear in the README's CI
 
 ## Code
 
-Python 3.11+, standard library only, at runtime and in tests. uv runs everything: it provides the Python (`.python-version`), the locked environment (`uv.lock`), ruff (`uv format`) and ty (`uv check`). Never call a system `python3` or `pip`. Use `unittest`, never pytest.
+Python 3.11+, standard library only, at runtime and in tests. uv runs everything: it provides the Python (`.python-version`), the locked environment (`uv.lock`), ruff (format through `uv format`, the pinned `ruff check` in `make lint`) and ty (`uv check`). Never call a system `python3` or `pip`. Use `unittest`, never pytest.
 
 ```bash
 make bootstrap     # first run; needs only uv

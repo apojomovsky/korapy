@@ -473,8 +473,6 @@ class RunVerb(unittest.TestCase):
         return code, out.getvalue(), err.getvalue()
 
     def test_list_reports_declared_profiles_with_sources(self):
-        from korapy import profilecli  # noqa: F401
-
         with tempfile.TemporaryDirectory() as tmp:
             code, out, _ = self.run_cli(["profile", "list"], tmp)
         self.assertEqual(code, 0)

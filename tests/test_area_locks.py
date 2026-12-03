@@ -12,7 +12,7 @@ from typing import Any
 from unittest import mock
 
 from korapy import admission, board, drive, drivehub, eligibility, settings
-from korapy.eligibility import LinkedPull, StartRequest, TicketRow
+from korapy.eligibility import LinkedPull, StartRequest
 from tests.test_drive import policy_source, stored
 from tests.test_drive_hub import FakeHub
 from tests.test_tracker import FakeTracker, reading
@@ -765,6 +765,51 @@ class InPassAreaTest(unittest.TestCase):
         self.assertIsNotNone(store.claim_of("app", 12))
         self.assertIsNone(store.claim_of("app", 34))
 
+    def test_a_post_release_reread_failure_keeps_its_synthetic_holder(self):
+        store = stored(self.db, [("app", 12, "open"), ("app", 34, "open")])
+        self.addCleanup(store.close)
+        labels = ("area:ci",)
+        area_rows = {
+            ("blue", "app", 12): row(number=12, labels=labels),
+            ("blue", "app", 34): row(number=34, labels=labels),
+        }
+        real_claim_of = store.claim_of
+        calls = []
+
+        def flaky_claim_of(repo, number):
+            if (repo, number) == ("app", 12):
+                calls.append(1)
+                if len(calls) == 2:
+                    raise board.StoreError("re-read refused")
+            return real_claim_of(repo, number)
+
+        store.claim_of = flaky_claim_of
+
+        class FlakyLauncher(FakeLauncher):
+            def __call__(
+                self, project, repo, number, kind, agent, title, *, now, author=None, idle=()
+            ):
+                self.calls.append((project, repo, number, kind, agent, title, author))
+                if number == 12:
+                    raise RuntimeError("launch refused")
+                return (f"{agent}-unit", "")
+
+        launcher = FlakyLauncher()
+        rows, started, _ = claim_loop(
+            store,
+            [gated_start(number=12), gated_start(number=34)],
+            area_rows,
+            launcher=launcher,
+        )
+        self.assertEqual(started, 0)
+        self.assertEqual((rows[0].verdict, rows[0].code), ("skip", "launch"))
+        self.assertIn("fresh claim released", rows[0].reason)
+        self.assertEqual((rows[1].verdict, rows[1].code), ("skip", "area"))
+        self.assertIn("app#12", rows[1].reason)
+        self.assertEqual([call[2] for call in launcher.calls], [12])
+        self.assertIsNone(store.claim_of("app", 12))
+        self.assertIsNone(store.claim_of("app", 34))
+
     def test_removing_one_synthetic_keeps_another_holder(self):
         store = stored(self.db, [("app", 12, "open"), ("app", 34, "open"), ("app", 56, "open")])
         self.addCleanup(store.close)
@@ -806,7 +851,7 @@ class InPassAreaTest(unittest.TestCase):
         self.assertEqual(started, 0)
         self.assertEqual((rows[0].verdict, rows[0].code), ("skip", "area"))
         self.assertEqual(rows[0].kind, "start")
-        self.assertEqual([call for call in launcher.calls], [])
+        self.assertEqual(list(launcher.calls), [])
         self.assertIsNone(store.claim_of("app", 12))
 
 

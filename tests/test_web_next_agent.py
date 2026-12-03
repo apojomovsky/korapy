@@ -165,24 +165,36 @@ class NextAgentSourceDiscipline(unittest.TestCase):
         self.assertTrue(imports, "agent.js imports from ./words.js")
         self.assertIn("AGENT_STATUSES", " ".join(imports))
 
-    def test_live_row_with_a_command_reads_running_past_the_quiet_bound(self):
+    def test_no_client_side_classifier(self):
         agent = next_text("agent.js")
-        body = js_body(agent, "export function agentStatus(")
-        self.assertIn("row.command", body)
-        self.assertIn('"running"', body)
+        # The status word is decided on the server: no classifier, no
+        # quiet bound and no fallback constant may live in this module.
+        self.assertNotIn("agentStatus", agent)
+        self.assertNotIn("quietBound", agent)
+        self.assertNotIn("QUIET_AFTER_S", agent)
 
-    def test_pane_status_reads_the_shared_quiet_bound(self):
+    def test_status_reader_keys_on_nothing_but_the_server_word(self):
         agent = next_text("agent.js")
-        # The classifier and the bound live once, in this module; the
-        # pane renders both the shell and the Home views agree on.
-        self.assertIn("export function quietBound(", agent)
-        self.assertIn("export function agentStatus(", agent)
+        # The one shared reader passes the server word through: it may
+        # read row.status, never the snapshot facts the server decided
+        # from, so no second classifier can hide behind it.
+        self.assertIn("export function rowStatus(", agent)
+        body = js_body(agent, "export function rowStatus(")
+        self.assertIn("row.status", body)
+        for key in ("row.state", "row.derived", "row.idle_s", "row.command", "stale_s"):
+            self.assertNotIn(key, body, key)
+
+    def test_pane_status_reads_the_server_word(self):
+        agent = next_text("agent.js")
+        # The pane renders what the server sent; the shell and the Home
+        # view agree because they share this one reader.
         for signature in (
             "export function buildAgentPane(",
             "export function updateAgentPane(",
         ):
             body = js_body(agent, signature)
-            self.assertIn("quietBound(ctx.doc)", body, signature)
+            self.assertIn("rowStatus(", body, signature)
+            self.assertNotIn("quietBound", body, signature)
 
     def test_peek_text_lands_as_text_nodes_only(self):
         body = js_body(next_text("agent.js"), "export function renderPeekLines(")
@@ -345,6 +357,7 @@ class NextAgentFixtureContract(NextAgentCase):
             "project",
             "doing",
             "state",
+            "status",
             "started_at",
             "last_seen",
             "title",

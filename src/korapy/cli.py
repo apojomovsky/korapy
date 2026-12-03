@@ -29,6 +29,7 @@ from korapy import (
     mirrorcli,
     new,
     paths,
+    pausecli,
     profilecli,
     projects,
     promptscli,
@@ -41,6 +42,7 @@ from korapy import (
     snapshot,
     syncli,
     takeoffcli,
+    ticketlint,
     units,
     verbs,
     why,
@@ -381,6 +383,7 @@ def build_parser() -> argparse.ArgumentParser:
     reviewcli.add_parser(sub)
     mergecli.add_parser(sub)
     agentcli.add_parser(sub)
+    pausecli.add_parser(sub)
     boardcli.add_parser(sub)
     ghcli.add_parser(sub)
     githubcli.add_parser(sub)
@@ -392,6 +395,7 @@ def build_parser() -> argparse.ArgumentParser:
     syncli.add_parser(sub)
     lanecli.add_parser(sub)
     leakcli.add_parser(sub)
+    ticketlint.add_parser(sub)
     takeoffcli.add_parser(sub)
     mirrorcli.add_parser(sub)
     why.add_parser(sub, why.production_seams())

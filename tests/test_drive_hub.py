@@ -1197,7 +1197,7 @@ class CmdDriveHubBuildTest(unittest.TestCase):
             drive,
             "branch_green_map",
             side_effect=lambda repos, forge=None, cache=None: (
-                {repo: True for repo in repos},
+                dict.fromkeys(repos, True),
                 0,
             ),
         )
@@ -1264,7 +1264,7 @@ class CmdDriveHubBuildTest(unittest.TestCase):
             code, logged, errors = self.run_plan()
         self.assertEqual(code, 0)
         self.assertIn("acme/app#7", logged)
-        self.assertEqual(errors, "")
+        self.assertEqual(errors, "korapy drive: sync order: blue\n")
 
     def test_plan_with_hub_configured_makes_zero_hub_calls(self):
         with open(os.path.join(self.config, "config.toml"), "w", encoding="utf-8") as handle:
@@ -1281,7 +1281,7 @@ class CmdDriveHubBuildTest(unittest.TestCase):
             code, logged, errors = self.run_plan()
         self.assertEqual(code, 0)
         self.assertIn("acme/app#7", logged)
-        self.assertEqual(errors, "")
+        self.assertEqual(errors, "korapy drive: sync order: blue\n")
         self.assertEqual(FakeHubClient.built, [])
 
     def test_plan_with_unreachable_units_treats_finished_rows_as_released(self):
@@ -1619,7 +1619,10 @@ class CmdDriveHubBuildTest(unittest.TestCase):
         ):
             code = drivehub.cmd_drive(argparse.Namespace(plan=False, drive_verb=None))
         self.assertEqual(code, 0)
-        self.assertEqual(err.getvalue(), "korapy drive: REST spend 0 call(s) (cap 300)\n")
+        self.assertEqual(
+            err.getvalue(),
+            "korapy drive: sync order: blue\nkorapy drive: REST spend 0 call(s) (cap 300)\n",
+        )
         self.assertEqual(
             RecordingHub.built, [(url, host_id, os.path.join(self.config, "hub-token"))]
         )
@@ -1692,7 +1695,15 @@ class CmdDriveHubBuildTest(unittest.TestCase):
         self.assertIs(seen.get("carried"), built[0])
         built[0].close.assert_called_once_with()
 
-    def test_non_plan_threads_one_rest_budget_into_trackers_and_pass(self):
+    def test_non_plan_threads_read_slices_into_trackers_and_pass(self):
+        red_ops = os.path.join(self.tmp.name, "red-ops")
+        os.makedirs(red_ops)
+        with open(os.path.join(red_ops, "korapy.toml"), "w", encoding="utf-8") as handle:
+            handle.write("")
+        with open(
+            os.path.join(self.config, "projects.d", "red.toml"), "w", encoding="utf-8"
+        ) as handle:
+            handle.write(f"name = 'red'\nunit_prefix = 'red-agent-'\nroot = {red_ops!r}\n")
         fake_tracker = FakeTracker(
             [reading(repo="acme/app", number=7, author="operator", updated_at=1900.0)]
         )
@@ -1707,7 +1718,7 @@ class CmdDriveHubBuildTest(unittest.TestCase):
         seen_run: dict = {}
 
         def recording_trackers(*args, **kwargs):
-            seen_trackers.update(kwargs)
+            seen_trackers[args[0]] = kwargs.get("rest_budget")
             return ({"acme/app": entry}, None)
 
         def spy_run_pass(*args, **kwargs):
@@ -1723,14 +1734,24 @@ class CmdDriveHubBuildTest(unittest.TestCase):
         ):
             code = drivehub.cmd_drive(argparse.Namespace(plan=False, drive_verb=None))
         self.assertEqual(code, 0)
-        # One budget for the whole pass: dropping `rest_budget=` at
-        # either call site leaves the spend at zero and the cap dead,
-        # so both hand-offs are pinned to the same object.
-        budget = seen_trackers.get("rest_budget")
+        # The pass allowance is divided between the active projects
+        # only: the idle red project lends its share, so blue's slice
+        # is the whole allowance, and the pass takes the slices, the
+        # order and the starvation path instead of one shared budget.
+        budget = seen_trackers.get(self.ops)
+        self.assertIsNone(seen_trackers.get(red_ops))
         self.assertIsInstance(budget, trackers.RestBudget)
         assert isinstance(budget, trackers.RestBudget)
         self.assertEqual(budget.max_calls, 300)
-        self.assertIs(seen_run.get("rest_budget"), budget)
+        self.assertEqual(budget.project, "blue")
+        budgets = seen_run.get("project_budgets")
+        self.assertIsNotNone(budgets)
+        assert isinstance(budgets, dict)
+        self.assertEqual(set(budgets), {"blue"})
+        self.assertIs(budgets["blue"], budget)
+        self.assertIsNone(seen_run.get("rest_budget"))
+        self.assertEqual(seen_run.get("project_order"), ["blue", "red"])
+        self.assertEqual(seen_run.get("read_starvation_path"), drive.read_starvation_path())
 
     def test_non_plan_with_hub_url_but_no_host_id_is_a_usage_error(self):
         with open(os.path.join(self.config, "config.toml"), "w", encoding="utf-8") as handle:
@@ -1749,6 +1770,82 @@ class CmdDriveHubBuildTest(unittest.TestCase):
             code = drivehub.cmd_drive(argparse.Namespace(plan=False, drive_verb=None))
         self.assertEqual(code, 4)
         self.assertIn("host_id", err.getvalue())
+
+
+class CmdDriveHardGateTest(unittest.TestCase):
+    """The `cmd_drive` hard-pause gate stands before the store opens. Fakes only.
+
+    The hard file lives in the temporary state dir; `board.open_store`
+    is a bomb, so any open (even a read) fails the test. One held
+    test pins the exit code and the single line; a path-error and an
+    unreadable-file test pin the two failure branches to exit 4.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-drive-hard-gate-")
+        self.addCleanup(self.tmp.cleanup)
+        self.state = os.path.join(self.tmp.name, "state")
+        self.config = os.path.join(self.tmp.name, "config")
+        os.makedirs(os.path.join(self.config, "projects.d"))
+        env = {"KORAPY_STATE": self.state, "KORAPY_CONFIG": self.config}
+        self._env_patch = mock.patch.dict(os.environ, env)
+        self._env_patch.start()
+        self.addCleanup(self._env_patch.stop)
+
+    def run_drive(self, **over):
+        args = argparse.Namespace(plan=False, drive_verb=None)
+        for key, value in over.items():
+            setattr(args, key, value)
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.object(
+                board,
+                "open_store",
+                side_effect=AssertionError("hard pause must not open the store"),
+            ) as opened,
+            mock.patch.object(drive.sys, "stdout", out),
+            mock.patch.object(drive.sys, "stderr", err),
+        ):
+            code = drivehub.cmd_drive(args)
+        return code, out.getvalue(), err.getvalue(), opened
+
+    def test_hard_pause_stops_before_the_store_opens(self):
+        from korapy import drivestate
+
+        hard_path = drivestate.hard_pause_path()
+        os.makedirs(os.path.dirname(hard_path), exist_ok=True)
+        with open(hard_path, "w", encoding="utf-8") as handle:
+            handle.write("protect the budget\n")
+        for plan in (False, True):
+            code, logged, errors, opened = self.run_drive(plan=plan)
+            self.assertEqual(code, 0)
+            self.assertEqual(
+                errors.strip().splitlines(), ["korapy drive: hard paused: protect the budget"]
+            )
+            self.assertEqual(logged, "")
+            opened.assert_not_called()
+
+    def test_hard_pause_path_error_is_a_usage_error(self):
+        from korapy import drivestate
+
+        problem = paths.PathError("state dir misconfigured")
+        with mock.patch.object(drivestate, "hard_pause_path", side_effect=problem):
+            code, logged, errors, opened = self.run_drive()
+        self.assertEqual(code, 4)
+        self.assertIn("korapy drive: state dir misconfigured", errors)
+        self.assertEqual(logged, "")
+        opened.assert_not_called()
+
+    def test_unreadable_hard_pause_is_a_usage_error(self):
+        from korapy import drivestate
+
+        hard_path = drivestate.hard_pause_path()
+        os.makedirs(hard_path, exist_ok=True)
+        code, logged, errors, opened = self.run_drive()
+        self.assertEqual(code, 4)
+        self.assertIn("korapy drive: cannot read the hard pause file", errors)
+        self.assertEqual(logged, "")
+        opened.assert_not_called()
 
 
 class HubVersionMappingTest(unittest.TestCase):

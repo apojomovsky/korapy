@@ -242,6 +242,16 @@ def _weight_of(table: dict) -> float:
     return table.get("weight", 1)
 
 
+def weight_of(project: Project) -> float:
+    """The project's `[resources]` weight for every share division. Pure.
+
+    The one resolver for the weight: the fleet share, the dashboard
+    panel and the pass's read allowance all read through here, so one
+    project's weight never means two things in one pass.
+    """
+    return _weight_of(dict(project.resources or {}))
+
+
 def _percent(part: float, whole: float) -> float | None:
     """`part` of `whole` as a percentage, None when the whole is zero."""
     if whole <= 0:
@@ -305,12 +315,12 @@ def share_rows(found: list[Project], *, total_cap: int) -> list[dict]:
     `projects` verb and the dashboard panel both read this one
     resolver.
     """
-    configured_total = math.fsum(_weight_of(dict(project.resources or {})) for project in found)
+    configured_total = math.fsum(weight_of(project) for project in found)
     live = budget_shares(found, total_cap=total_cap)
     effective_total = math.fsum(_weight_of(table) for table in live.values())
     rows = []
     for project in sorted(found, key=lambda project: project.name):
-        weight = _weight_of(dict(project.resources or {}))
+        weight = weight_of(project)
         rows.append(
             {
                 "name": project.name,

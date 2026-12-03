@@ -307,7 +307,7 @@ class TicketsWords(unittest.TestCase):
         self.assertIsNotNone(match, "words.js names the stuck thresholds")
         assert match is not None
         found = dict(re.findall(r'"([^"]+)"\s*:\s*(\d+)', match.group(1)))
-        want = {stage: seconds for stage, seconds in tickets.STUCK_AFTER_S.items()}
+        want = dict(tickets.STUCK_AFTER_S.items())
         self.assertEqual({stage: int(found[stage]) for stage in want}, want)
 
     def test_project_modes_match_the_tracker_variants(self):
@@ -409,11 +409,13 @@ class TicketsSource(unittest.TestCase):
         app = next_text("app.js")
         self.assertIn("data-status", app)
         self.assertIn("setAttribute", app)
-        # Status words reach cards through the shared classifier in the
-        # agent pane module, which itself reads the AGENT_STATUSES
-        # table: one owner, no per-view copies.
-        self.assertIn("agentStatus", app)
-        self.assertNotIn("function agentStatus(", app)
+        # Status words reach cards through the shared server-word
+        # reader in the agent pane module, which passes the snapshot
+        # word through untouched: one owner, no per-view copies and
+        # no client-side classifier.
+        self.assertIn("rowStatus", app)
+        self.assertNotIn("agentStatus", app)
+        self.assertNotIn("function rowStatus(", app)
         self.assertIn("AGENT_STATUSES", next_text("agent.js"))
 
     def test_views_keep_landmarks_and_headings(self):
