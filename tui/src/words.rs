@@ -63,6 +63,8 @@ pub const PANES_WORD: &str = "panes";
 pub const JUMP_WORD: &str = "jump";
 pub const FOLD_WORD: &str = "fold";
 pub const FOLLOW_WORD: &str = "follow";
+/// The hint-bar word for the open peek pane: `p` closes it now.
+pub const PEEK_WORD: &str = "peek";
 
 /// The pre-first-success footer: the sentence plus the address the
 /// TUI is trying (design 2.4).

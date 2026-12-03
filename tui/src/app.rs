@@ -424,6 +424,7 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
                 vec![Effect::Quit(0)]
             } else {
                 app.screen = Screen::Home;
+                app.peek.open = app.peek.open_before_agent;
                 Vec::new()
             }
         }
@@ -433,13 +434,15 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
         }
         Some(Action::Close) => {
             // Esc closes the help overlay first and never quits;
-            // with no overlay open it closes the agent view, and on
-            // the peek pane it returns focus to the list (the spec:
-            // Esc back to the list). The pane stays open.
+            // with no overlay open it closes the agent view (restoring
+            // the pane's prior openness), and on the peek pane it
+            // returns focus to the list (the spec: Esc back to the
+            // list). The pane stays open on Home.
             if app.home.show_help {
                 app.home.show_help = false;
             } else if app.screen == Screen::Agent {
                 app.screen = Screen::Home;
+                app.peek.open = app.peek.open_before_agent;
             } else if app.home.focus == crate::layout::Pane::Peek {
                 app.home.focus = crate::layout::Pane::Agents;
             }
@@ -477,6 +480,7 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
                     .is_some_and(|id| peek::row_for_id(app.snapshot.as_ref(), id).is_some())
             {
                 app.screen = Screen::Agent;
+                app.peek.open_before_agent = app.peek.open;
                 app.peek.open = true;
             }
             Vec::new()
@@ -1561,6 +1565,128 @@ mod tests {
         assert!(app.peek.open, "`p` stays quiet on the agent view");
         assert_eq!(press(&mut app, "Esc"), Vec::new());
         assert_eq!(app.screen, Screen::Home, "Esc closes the agent view");
+    }
+
+    #[test]
+    fn the_open_pane_follows_the_selection_without_peek_focus() {
+        // `p` opens the pane, Esc returns focus to Running now, and
+        // moving the selection with `j` retargets the poll: polling
+        // depends only on the pane being open, never on its focus.
+        use crate::layout::Pane;
+        use crate::model::{AgentRow, Section};
+        let rows = vec![
+            AgentRow {
+                id: Some("agent-a1".to_string()),
+                repo: Some("repo-a".to_string()),
+                number: Some(41),
+                role: Some("worker".to_string()),
+                status: Some("running".to_string()),
+                ..Default::default()
+            },
+            AgentRow {
+                id: Some("agent-a2".to_string()),
+                repo: Some("repo-b".to_string()),
+                number: Some(7),
+                role: Some("worker".to_string()),
+                status: Some("running".to_string()),
+                ..Default::default()
+            },
+        ];
+        let mut app = App {
+            snapshot: Some(Snapshot {
+                agents: Some(Section::Data(rows)),
+                ..Default::default()
+            }),
+            footer: Some(Footer::Ok { age_s: 0 }),
+            selected: Some("agent-a1".to_string()),
+            ..Default::default()
+        };
+        app.home.focus = Pane::Agents;
+        app.home.fold_ended = false;
+        assert_eq!(press(&mut app, "p"), Vec::new());
+        assert!(app.peek.open);
+        assert_eq!(press(&mut app, "Esc"), Vec::new());
+        assert_eq!(app.home.focus, Pane::Agents);
+        assert_eq!(press(&mut app, "j"), Vec::new());
+        assert_eq!(app.selected.as_deref(), Some("agent-a2"));
+        let ask = crate::peek::ask_for(&app);
+        assert_eq!(
+            ask,
+            Some(crate::peek::PeekTarget {
+                repo: "repo-b".to_string(),
+                number: 7,
+                role: Some("worker".to_string()),
+            }),
+            "the open pane polls the moved selection"
+        );
+        let title = crate::peek::title_for(
+            ask.as_ref(),
+            app.peek.following,
+            crate::peek::row_for_target(app.snapshot.as_ref(), ask.as_ref().unwrap()),
+        );
+        assert!(
+            title.contains("repo-b#7"),
+            "the title follows the selection, got {title:?}"
+        );
+    }
+
+    #[test]
+    fn esc_from_the_agent_view_restores_the_prior_open_state() {
+        // Entering with the pane closed forces it open for the view;
+        // Esc restores the closed state instead of leaving it open.
+        // Entering with it open keeps it open on return.
+        use crate::layout::Pane;
+        let mut app = app_with_snapshot();
+        app.snapshot = Some(snapshot_with_agent("agent-a9", "repo-a", 41, "worker"));
+        app.selected = Some("agent-a9".to_string());
+        app.home.focus = Pane::Agents;
+        assert!(!app.peek.open);
+        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert_eq!(app.screen, Screen::Agent);
+        assert!(app.peek.open, "the view forces the pane open");
+        assert_eq!(press(&mut app, "Esc"), Vec::new());
+        assert_eq!(app.screen, Screen::Home);
+        assert!(!app.peek.open, "Esc restores the prior closed pane");
+        assert_eq!(press(&mut app, "p"), Vec::new());
+        assert!(app.peek.open);
+        assert_eq!(press(&mut app, "Tab"), Vec::new());
+        app.home.focus = Pane::Agents;
+        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert_eq!(press(&mut app, "Esc"), Vec::new());
+        assert!(app.peek.open, "Esc keeps a prior open pane");
+    }
+
+    #[test]
+    fn running_now_keeps_its_mark_while_peek_holds_focus() {
+        // The selection mark stays on the selected Running-now row
+        // while the Peek pane holds focus, so the open peek still
+        // reads as following the marked row.
+        use crate::layout::Pane;
+        use crate::model::{AgentRow, Section};
+        let rows = vec![AgentRow {
+            id: Some("agent-a9".to_string()),
+            repo: Some("repo-a".to_string()),
+            number: Some(41),
+            role: Some("worker".to_string()),
+            status: Some("running".to_string()),
+            ..Default::default()
+        }];
+        let doc = Snapshot {
+            agents: Some(Section::Data(rows)),
+            ..Default::default()
+        };
+        for focus in [Pane::Agents, Pane::Peek] {
+            let state = crate::home::HomeState {
+                focus,
+                ..crate::home::HomeState::default()
+            };
+            let block =
+                crate::home::home_agents_block(&state, &doc, Some("agent-a9"), None, false, false);
+            assert!(
+                block.iter().any(|line| line.starts_with('>')),
+                "{focus:?} keeps the selection mark, got {block:?}"
+            );
+        }
     }
 
     #[test]

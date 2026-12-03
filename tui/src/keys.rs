@@ -356,12 +356,15 @@ pub fn hint_bar(focus: crate::layout::Pane) -> String {
         }
         Pane::Agents => format!("{back}  {panes}  {moves}  {open}  {fold}  {refetch}  {help}"),
         Pane::Peek => {
-            let follow = format!(
+            // `p` closes the open pane now, and Esc returns focus
+            // to the list: both ride the bar while Peek holds focus.
+            let peek = format!(
                 "{} {}",
                 first_key_for(Action::PeekFollow),
-                crate::words::FOLLOW_WORD
+                crate::words::PEEK_WORD
             );
-            format!("{back}  {panes}  {follow}  {refetch}  {help}")
+            let close = format!("{} close", first_key_for(Action::Close));
+            format!("{back}  {panes}  {peek}  {close}  {refetch}  {help}")
         }
         Pane::Limits => format!("{back}  {panes}  {refetch}  {help}"),
     }
@@ -387,7 +390,10 @@ pub fn hint_bar_compact(focus: crate::layout::Pane) -> String {
             keys.push(first_key_for(Open).to_string());
             keys.push(first_key_for(FoldEnded).to_string());
         }
-        crate::layout::Pane::Peek => keys.push(first_key_for(PeekFollow).to_string()),
+        crate::layout::Pane::Peek => {
+            keys.push(first_key_for(PeekFollow).to_string());
+            keys.push(first_key_for(Close).to_string());
+        }
         crate::layout::Pane::Limits => {}
     }
     keys.push(first_key_for(Refetch).to_string());
@@ -599,6 +605,28 @@ mod tests {
             hint_bar_compact(Pane::NeedsYou)
         );
         assert_eq!(hint_text(Pane::NeedsYou, 80), hint_bar(Pane::NeedsYou));
+    }
+
+    #[test]
+    fn the_peek_bar_names_p_peek_and_esc() {
+        // `p` closes the open pane now (not follow), and Esc returns
+        // focus to the list: both ride the Peek bar.
+        use crate::layout::Pane;
+        let bar = hint_bar(Pane::Peek);
+        assert!(
+            bar.contains("p peek"),
+            "the peek bar names the closer, got {bar:?}"
+        );
+        assert!(
+            bar.contains("Esc"),
+            "the peek bar names the way back, got {bar:?}"
+        );
+        let compact = hint_bar_compact(Pane::Peek);
+        assert!(compact.contains("p"), "compact keeps `p`, got {compact:?}");
+        assert!(
+            compact.contains("Esc"),
+            "compact keeps Esc, got {compact:?}"
+        );
     }
 
     #[test]

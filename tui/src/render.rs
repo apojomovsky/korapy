@@ -161,19 +161,40 @@ pub fn render_footer(app: &App) -> String {
     footer_line(app)
 }
 
-/// Truncate a line to a column width, marking the cut with an
-/// ellipsis (`~` in ASCII) so a cut line never passes as whole.
-pub fn truncate_line(line: &str, width: u16, ascii: bool) -> String {
-    if line.chars().count() <= width as usize {
-        return line.to_string();
+/// The cut marker for a truncated line: the shared ellipsis
+/// (`~` in ASCII), so a cut line never passes as whole.
+pub fn truncation_mark(ascii: bool) -> char {
+    if ascii {
+        '~'
+    } else {
+        '\u{2026}'
     }
+}
+
+/// Truncate a line to a column width, marking the cut with the shared
+/// marker. Widths count display columns, not characters: wide text is
+/// cut by what the terminal shows, so two CJK columns count two.
+pub fn truncate_line(line: &str, width: u16, ascii: bool) -> String {
+    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
     if width == 0 {
         return String::new();
     }
-    let mark = if ascii { '~' } else { '\u{2026}' };
-    let mut cut: String = line.chars().take(width as usize - 1).collect();
-    cut.push(mark);
-    cut
+    if UnicodeWidthStr::width(line) <= width as usize {
+        return line.to_string();
+    }
+    let mark = truncation_mark(ascii);
+    let mut out = String::new();
+    let mut taken = 0usize;
+    for ch in line.chars() {
+        let char_width = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if taken + char_width > width as usize - 1 {
+            break;
+        }
+        out.push(ch);
+        taken += char_width;
+    }
+    out.push(mark);
+    out
 }
 
 /// One loop iteration: fold the event through the pure transition,
@@ -1053,12 +1074,14 @@ mod tests {
         let mut terminal = backend(width, height);
         draw_home(&mut terminal, &app, ascii).unwrap();
         let out = rendered(&terminal);
+        // The lists size first: their markers and the peek title hold
+        // at every width. The peek body shows where the lists leave
+        // rows for it (80x24 and 120x40); at 60x20 the lists fill the
+        // body and the title carries the pane alone.
         for marker in [
             "7 things need you (2 running, 1 waiting, 1 held).",
             "data as of 19:42:16, 3 s old",
             "Peek: repo-b#7 worker running m1 (following)",
-            "19:40:00 curve summary written",
-            "Older lines are in the session file.",
         ] {
             let head = truncate_line(marker, width, ascii);
             assert!(
@@ -1067,6 +1090,16 @@ mod tests {
             );
         }
         if width >= 80 {
+            for marker in [
+                "19:40:00 curve summary written",
+                "Older lines are in the session file.",
+            ] {
+                let head = truncate_line(marker, width, ascii);
+                assert!(
+                    out.contains(&head),
+                    "{name}: the buffer keeps {head:?}, got {out:?}"
+                );
+            }
             // The open pane takes what is left: Needs you and Running
             // now keep their rows beside and above it.
             for marker in ["Needs you", "Running now"] {
@@ -1081,6 +1114,55 @@ mod tests {
             "{name}: the hint bar stays fixed on the bottom row, got {out:?}"
         );
         check_screen(name, &out);
+    }
+
+    /// One Home screen with a long peek tail through the real draw
+    /// path: a 40-line answer at 80x24. The lists size first, so
+    /// Needs you and Running now keep every row and the peek takes
+    /// only what is left.
+    fn home_peek_long_screen(width: u16, height: u16, ascii: bool, name: &str) {
+        use crate::home::HomeState;
+        use crate::model::{PeekDoc, PeekLine};
+        let mut app = App::default();
+        app.snapshot = Some(fixture_snapshot());
+        app.footer = Some(Footer::Ok { age_s: 3 });
+        app.selected = Some("agent-b2".to_string());
+        app.peek.open = true;
+        app.home = HomeState {
+            focus: crate::layout::Pane::Peek,
+            ..HomeState::default()
+        };
+        app.peek.shown = Some(crate::peek::PeekTarget {
+            repo: "repo-b".to_string(),
+            number: 7,
+            role: Some("worker".to_string()),
+        });
+        app.peek.doc = Some(PeekDoc {
+            state: "ready".to_string(),
+            lines: (0..40)
+                .map(|n| PeekLine {
+                    at: format!("19:40:{n:02}"),
+                    text: format!("tail line {n}"),
+                })
+                .collect(),
+            truncated: true,
+        });
+        let mut terminal = backend(width, height);
+        draw_home(&mut terminal, &app, ascii).unwrap();
+        let out = rendered(&terminal);
+        for marker in ["Needs you", "Running now", "Peek: repo-b#7"] {
+            assert!(
+                out.contains(marker),
+                "{name}: the lists keep their rows beside the long peek, got {out:?}"
+            );
+        }
+        check_screen(name, &out);
+    }
+
+    #[test]
+    fn home_peek_long_screen_pins_the_lists_first_order() {
+        home_peek_long_screen(80, 24, false, "home-peek-long-80x24-unicode.txt");
+        home_peek_long_screen(80, 24, true, "home-peek-long-80x24-ascii.txt");
     }
 
     /// The T3 Home matrix with the peek pane open: the three spec

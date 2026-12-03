@@ -9,10 +9,9 @@
 
 use std::time::{Duration, Instant};
 
-use crate::app::{App, Effect, Screen};
+use crate::app::{App, Effect};
 use crate::client::ClientError;
 use crate::keys::Action;
-use crate::layout::Pane;
 use crate::model::{AgentRow, PeekDoc, Snapshot};
 
 /// Debounce: a new selection must rest this long before a follow
@@ -48,6 +47,11 @@ pub struct PeekState {
     /// The worker polls only while the pane is on screen, so a
     /// closed pane costs zero calls.
     pub open: bool,
+    /// The pane's openness before Enter opened the full-screen agent
+    /// view (which forces the pane open while it lasts). Esc
+    /// restores this value, so entering with the pane closed leaves
+    /// it closed on return.
+    pub open_before_agent: bool,
     /// Whether peek follows the selection (`G` re-pins; scrolling
     /// up pauses too). Paused keeps the held target and still
     /// refreshes it; it only stops retargeting on selection change.
@@ -93,6 +97,7 @@ impl Default for PeekState {
             // too); with no selection that resolves to no target and
             // costs zero calls. `G` re-pins an open pane.
             open: false,
+            open_before_agent: false,
             following: true,
             scroll: 0,
             shown: None,
@@ -330,9 +335,8 @@ pub fn sync_shown(snapshot: Option<&Snapshot>, selected: Option<&str>, state: &m
 
 /// The worker's ask for one tick: the target to keep fresh, or `None`
 /// for zero calls. The pane polls only while it is on screen: on
-/// Home it is live only while open with peek focus, and the
-/// full-screen agent view is live only while open too (a closed pane
-/// makes zero calls on either screen). No snapshot means no calls on
+/// either screen it is live while open with a resolved target, and a
+/// closed pane costs zero calls. No snapshot means no calls on
 /// either screen: an API refusal drops the snapshot, so a refused
 /// server stays quiet here even while the pane is paused on a held
 /// target.
@@ -341,15 +345,7 @@ pub fn ask_for(app: &App) -> Option<PeekTarget> {
     if !app.peek.open {
         return None;
     }
-    match app.screen {
-        Screen::Home => {
-            if app.home.focus != Pane::Peek {
-                return None;
-            }
-            resolve_target(app.snapshot.as_ref(), app.selected.as_deref(), &app.peek)
-        }
-        Screen::Agent => resolve_target(app.snapshot.as_ref(), app.selected.as_deref(), &app.peek),
-    }
+    resolve_target(app.snapshot.as_ref(), app.selected.as_deref(), &app.peek)
 }
 
 /// Whether an action scrolls the peek pane when it holds focus.
@@ -595,33 +591,11 @@ pub fn render(
     out
 }
 
-/// Cut one line to the visible display width, marking the cut with
-/// the shared truncation marker (`…`, `~` in ASCII) so a cut line
-/// never passes as whole. A zero width keeps nothing. Widths count
-/// columns, not characters, so wide text is cut by what the terminal
-/// shows: two CJK columns count two.
+/// Cut one line to the visible display width through the shared
+/// truncation marker, so a cut line never passes as whole. A zero
+/// width keeps nothing.
 fn truncate(line: &str, width: usize, ascii: bool) -> String {
-    use unicode_width::UnicodeWidthChar;
-    use unicode_width::UnicodeWidthStr;
-    if width == 0 {
-        return String::new();
-    }
-    if UnicodeWidthStr::width(line) <= width {
-        return line.to_string();
-    }
-    let mark = if ascii { "~" } else { "…" };
-    let mut out = String::new();
-    let mut taken = 0;
-    for ch in line.chars() {
-        let char_width = UnicodeWidthChar::width(ch).unwrap_or(0);
-        if taken + char_width > width - 1 {
-            break;
-        }
-        out.push(ch);
-        taken += char_width;
-    }
-    out.push_str(mark);
-    out
+    crate::render::truncate_line(line, width.min(u16::MAX as usize) as u16, ascii)
 }
 
 /// Scroll by a signed line count: negative climbs, positive
@@ -713,6 +687,7 @@ pub fn on_action(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::Screen;
     use crate::model::{PeekLine, Section};
 
     fn target() -> PeekTarget {
@@ -913,16 +888,23 @@ mod tests {
     }
 
     #[test]
-    fn ask_on_home_needs_peek_focus() {
-        // The pane polls only while it is on screen: on Home with
-        // another pane focused the hidden peek costs zero calls.
+    fn ask_on_home_needs_only_the_open_pane() {
+        // The pane polls while it is open, whatever holds focus: with
+        // the pane open and focus on Running now (after Esc, or back
+        // from the agent view) the selection still polls. A closed
+        // pane costs zero calls on either screen.
         let mut unfocused = app_with_selection_on(Screen::Home);
         unfocused.home.focus = crate::layout::Pane::NeedsYou;
-        assert_eq!(ask_for(&unfocused), None);
-        assert_eq!(
-            ask_for(&app_with_selection_on(Screen::Home)),
-            Some(target())
-        );
+        assert_eq!(ask_for(&unfocused), Some(target()));
+        let mut agents = app_with_selection_on(Screen::Home);
+        agents.home.focus = crate::layout::Pane::Agents;
+        assert_eq!(ask_for(&agents), Some(target()));
+        let mut closed = app_with_selection_on(Screen::Home);
+        closed.peek.open = false;
+        assert_eq!(ask_for(&closed), None);
+        let mut closed_agent = app_with_selection_on(Screen::Agent);
+        closed_agent.peek.open = false;
+        assert_eq!(ask_for(&closed_agent), None);
     }
 
     #[test]

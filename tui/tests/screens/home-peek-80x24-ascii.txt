@@ -11,7 +11,7 @@ Needs you (7)
   ! Doctor deps:example-tool (not reported)
 Running now (4)
   x lost repo-a#41 worker 50m
-  * running repo-b#7 worker 20m
+> * running repo-b#7 worker 20m
   * running repo-a#42 reviewer 30m
   x failed repo-a#40 worker 1h
 1 ended
@@ -21,4 +21,4 @@ Peek: repo-b#7 worker running m1 (following)
 19:40:01 review pass started
 19:40:02 waiting on the checks
 Older lines are in the session file.
-q quit  Tab panes  p follow  r refetch  ? this help
+q quit  Tab panes  p peek  Esc close  r refetch  ? this help

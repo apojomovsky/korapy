@@ -3,7 +3,7 @@ host-1  data as of 19:42:16, 3 s old
 [Loop running, next pass in 3 min]
 Needs you (7)                                                            Running now (4)
   ! Decision repo-a#38 Choose a cache layout (not reported)                x lost repo-a#41 worker 50m
-    why: An Options block asks for a decision: 3 options, one recommend~   * running repo-b#7 worker 20m
+    why: An Options block asks for a decision: 3 options, one recommend~ > * running repo-b#7 worker 20m
     do: Answer on the ticket.                                              * running repo-a#42 reviewer 30m
   ! Agent lost repo-a#41 Sync the board twice (16m ago)                    x failed repo-a#40 worker 1h
     why: The process is gone and no exit was recorded.                   1 ended
@@ -37,4 +37,4 @@ Older lines are in the session file.
 
 
 
-q quit  Tab panes  p follow  r refetch  ? this help
+q quit  Tab panes  p peek  Esc close  r refetch  ? this help

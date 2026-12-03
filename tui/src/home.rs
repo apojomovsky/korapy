@@ -370,7 +370,11 @@ pub fn home_agents_block(
     let rows = agent_rows(snapshot, state.fold_ended);
     let mut lines = vec![format!("{} ({})", words::AGENTS_TITLE, rows.len())];
     for row in &rows {
-        let mark = if state.focus == Pane::Agents
+        // The selection mark stays on the selected row while either
+        // list-adjacent pane holds focus: Esc returns focus to Running
+        // now but the open peek still follows the same row, so the
+        // mark must survive the Peek focus too.
+        let mark = if matches!(state.focus, Pane::Agents | Pane::Peek)
             && selected.is_some_and(|id| Some(id) == row.id.as_deref())
         {
             ">"
@@ -791,9 +795,9 @@ fn cursor_line(rows: &[String]) -> Option<usize> {
 /// Lay out the Home screen at a size. Panes share the rows between
 /// the fixed header and the fixed hint bar: side by side from 100
 /// columns up (each column gets the full body height), stacked below
-/// that with a four-row minimum for Needs you and a three-row
-/// minimum for Running now. The open peek pane takes what is left
-/// under the lists (the whole body on narrow terminals while
+/// that. The lists size first at their natural height (compacted as
+/// T2 built when the full detail would overflow); the open peek pane
+/// takes only what is left (the whole body on narrow terminals while
 /// focused), so the lists keep their rows and scroll under the
 /// cursor. Detail that would overflow compacts first (only the
 /// cursor item keeps its why/do lines) and scrolls after that. The
@@ -867,20 +871,71 @@ pub fn home_frame(
     header.extend(data_problems(doc));
     let narrow = breakpoint(width, height) == Breakpoint::Narrow;
     let body = (height as usize).saturating_sub(header.len() + 1);
-    // The open peek pane takes what is left after the lists keep
-    // their minimum rows; on narrow terminals it takes the whole
-    // body while focused (the one `Areas` fullscreen rule). The
-    // focused rule rides inside the peek share, so the marker and
+    // The stacked minimum heights: four rows for Needs you, four
+    // for Running now (each counting its title, its focused rule
+    // and its rows, so a narrow row never splits).
+    const NEEDS_MIN: usize = 4;
+    const AGENTS_MIN: usize = 4;
+    const LISTS_MIN: usize = NEEDS_MIN + AGENTS_MIN;
+    // One pane block is its title, its focus rule (the focused
+    // pane only: an unfocused title carries no rule) and its rows.
+    let needs_rule_h = usize::from(state.focus == Pane::NeedsYou);
+    let agents_rule_h = usize::from(state.focus == Pane::Agents);
+    let block_h = |rows: &[String], rule_h: usize| rows.len() + 1 + rule_h;
+    let full_needs: Vec<String> = {
+        let block = home_needs_block(state, doc, now, ascii, false);
+        block.into_iter().skip(1).collect()
+    };
+    let compact_needs: Vec<String> = {
+        let block = home_needs_block(state, doc, now, ascii, true);
+        block.into_iter().skip(1).collect()
+    };
+    let agents_rows: Vec<String> = {
+        let block = home_agents_block(state, doc, selected, now, ascii, narrow);
+        block.into_iter().skip(1).collect()
+    };
+    // The lists size first at their natural height (compacted as T2
+    // built when the full detail would overflow), and the open peek
+    // pane takes only what is left. On narrow terminals the focused
+    // peek takes the whole body (the one `Areas` fullscreen rule).
+    // The focused rule rides inside the peek share, so the marker and
     // body lines never lose their last row to it. A focused peek is
     // always drawn, so focus never parks on an invisible rule.
     let fullscreen = Areas::layout(width, height, state.focus).peek_fullscreen && !peek.is_empty();
     let peek_rule_h = usize::from(state.focus == Pane::Peek && !peek.is_empty());
+    // The natural lists height: the taller column side by side, the
+    // stacked sum below that. Overflow reads past the body so the
+    // fallback below (the old minimums) owns that case alone.
+    let lists_natural = if wide {
+        let full_col = block_h(&full_needs, needs_rule_h).max(block_h(&agents_rows, agents_rule_h));
+        let compact_col =
+            block_h(&compact_needs, needs_rule_h).max(block_h(&agents_rows, agents_rule_h));
+        if full_col <= body {
+            full_col
+        } else if compact_col <= body {
+            compact_col
+        } else {
+            body.saturating_add(1)
+        }
+    } else {
+        let full_h = block_h(&full_needs, needs_rule_h) + block_h(&agents_rows, agents_rule_h);
+        let compact_h =
+            block_h(&compact_needs, needs_rule_h) + block_h(&agents_rows, agents_rule_h);
+        if full_h <= body {
+            full_h
+        } else if compact_h <= body {
+            compact_h
+        } else {
+            body.saturating_add(1)
+        }
+    };
     let peek_h = if peek.is_empty() {
         0
     } else if fullscreen {
         (peek.len() + peek_rule_h).min(body)
+    } else if lists_natural <= body {
+        (peek.len() + peek_rule_h).min(body.saturating_sub(lists_natural))
     } else {
-        const LISTS_MIN: usize = NEEDS_MIN + AGENTS_MIN;
         let mut take = (peek.len() + peek_rule_h).min(body.saturating_sub(LISTS_MIN));
         if take == 0 && state.focus == Pane::Peek && body > 0 {
             take = (peek.len() + peek_rule_h).min(body);
@@ -906,18 +961,6 @@ pub fn home_frame(
             rows,
         )
     };
-    let full_needs: Vec<String> = {
-        let block = home_needs_block(state, doc, now, ascii, false);
-        block.into_iter().skip(1).collect()
-    };
-    let compact_needs: Vec<String> = {
-        let block = home_needs_block(state, doc, now, ascii, true);
-        block.into_iter().skip(1).collect()
-    };
-    let agents_rows: Vec<String> = {
-        let block = home_agents_block(state, doc, selected, now, ascii, narrow);
-        block.into_iter().skip(1).collect()
-    };
     let needs_title = format!("{} ({})", words::NEEDS_YOU_TITLE, needs_items(doc).len());
     let agents_title = format!(
         "{} ({})",
@@ -932,19 +975,9 @@ pub fn home_frame(
     let fit = |rows: &[String], cap: usize, row_lines: usize| {
         window(rows, cursor_line(rows), cap, row_lines)
     };
-    // The stacked minimum heights: four rows for Needs you, four
-    // for Running now (each counting its title, its focused rule
-    // and its rows, so a narrow row never splits).
-    const NEEDS_MIN: usize = 4;
-    const AGENTS_MIN: usize = 4;
-    // One pane block is its title, its focus rule (the focused
-    // pane only: an unfocused title carries no rule) and its rows.
-    let needs_rule_h = usize::from(state.focus == Pane::NeedsYou);
-    let agents_rule_h = usize::from(state.focus == Pane::Agents);
-    let block_h = |rows: &[String], rule_h: usize| rows.len() + 1 + rule_h;
-    // The lists lay out in the rows the peek pane leaves: the pane
-    // takes what is left, never the other way round. Nothing left
-    // hides the lists entirely (the focused peek owns the body).
+    // The lists lay out in the rows the peek pane leaves after the
+    // natural-first sizing above: nothing left hides the lists
+    // entirely (the focused peek owns the body).
     let hide_lists = lists_body == 0;
     let (needs_title, needs_rows, agents_title, agents_rows) = if hide_lists {
         (String::new(), Vec::new(), String::new(), Vec::new())
@@ -2223,6 +2256,51 @@ mod tests {
                 !shown.contains(banned),
                 "{shown:?} carries banned {banned:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_long_peek_leaves_every_list_row_drawn() {
+        // The lists size first: with a 40-line peek open at 80x24 and
+        // at 120x40 every Needs-you head and every Running-now row is
+        // still drawn, the peek taking only what is left.
+        let doc = fixture_doc();
+        let mut peek = vec!["Peek: repo-b#7 worker running (following)".to_string()];
+        peek.extend((0..40).map(|n| format!("19:40:{n:02} tail line {n}")));
+        for (width, height) in [(80u16, 24u16), (120, 40)] {
+            let state = HomeState {
+                focus: Pane::Peek,
+                ..HomeState::default()
+            };
+            let frame = home_frame(
+                &state,
+                Some(&doc),
+                Some("agent-b2"),
+                3,
+                width,
+                height,
+                false,
+                &peek,
+            );
+            let lists = format!(
+                "{}\n{}",
+                frame.needs_block().join("\n"),
+                frame.agents_block().join("\n")
+            );
+            for item in needs_items(&doc) {
+                let head = item.title.as_deref().unwrap_or("");
+                assert!(
+                    lists.contains(head),
+                    "{width}x{height}: the needs-you row {head:?} stays drawn, got {lists:?}"
+                );
+            }
+            for row in agent_rows(&doc, state.fold_ended) {
+                let reference = ticket_ref(row);
+                assert!(
+                    lists.contains(&reference),
+                    "{width}x{height}: the running-now row {reference:?} stays drawn, got {lists:?}"
+                );
+            }
         }
     }
 }
