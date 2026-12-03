@@ -1251,6 +1251,30 @@ class DecisionAdapterTest(unittest.TestCase):
             self.adapter.add_label("acme/app", 7, "needs-decision")
         self.assertEqual(ctx.exception.retry_after, 62.0)
 
+    def test_loop_share_exhausted_maps_to_plain_tracker_error(self):
+        message = (
+            "loop share exhausted (1 points would dip into the "
+            "30-point reserve kept for agent calls); retry next pass"
+        )
+        self.assertFalse(ghmod.is_rate_limited(message))
+        self.error = ghmod.GhError("unavailable", message)
+        with self.assertRaises(tracker.TrackerError) as ctx:
+            self.adapter.add_label("acme/app", 7, "needs-decision")
+        self.assertNotIsInstance(ctx.exception, tracker.TrackerRateLimited)
+        self.assertEqual(ctx.exception.exit_code, 3)
+
+    def test_loop_share_exhausted_comment_maps_to_plain_tracker_error(self):
+        message = (
+            "loop share exhausted (1 points would dip into the "
+            "30-point reserve kept for agent calls); retry next pass"
+        )
+        self.assertFalse(ghmod.is_rate_limited(message))
+        self.error = ghmod.GhError("unavailable", message)
+        with self.assertRaises(tracker.TrackerError) as ctx:
+            self.adapter.comment("acme/app", 7, "body")
+        self.assertNotIsInstance(ctx.exception, tracker.TrackerRateLimited)
+        self.assertEqual(ctx.exception.exit_code, 3)
+
     def test_comment_rate_limit_maps_to_tracker_rate_limited(self):
         self.error = ghmod.GhError("unavailable", "API rate limit exceeded, retry after 62s")
         with self.assertRaises(tracker.TrackerRateLimited) as ctx:
