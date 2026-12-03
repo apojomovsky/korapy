@@ -1,8 +1,10 @@
 //! Layout: breakpoints mapping size and peek state to areas.
 //!
-//! Breakpoints: under 40x12, under 60 columns, under 120 columns,
-//! 120 columns and over. Under 40x12 the TUI shows only the
+//! Breakpoints: under 40x12, under 60 columns, under 100 columns,
+//! 100 columns and over. Under 40x12 the TUI shows only the
 //! too-small line and still quits cleanly on `q` and `Ctrl-C`.
+//! Needs you and Running now sit side by side from 100 columns up
+//! and stack below that.
 
 /// The size class for a terminal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -11,9 +13,9 @@ pub enum Breakpoint {
     TooSmall,
     /// Under 60 columns: two-line rows, peek full screen on focus.
     Narrow,
-    /// The 80x24 Home: peek stacked under the list.
+    /// Under 100 columns: the stacked Home.
     Home,
-    /// 120 columns and over: agent detail beside the list.
+    /// 100 columns and over: Needs you beside Running now.
     Wide,
 }
 
@@ -23,7 +25,7 @@ pub fn breakpoint(width: u16, height: u16) -> Breakpoint {
         Breakpoint::TooSmall
     } else if width < 60 {
         Breakpoint::Narrow
-    } else if width < 120 {
+    } else if width < 100 {
         Breakpoint::Home
     } else {
         Breakpoint::Wide
@@ -74,6 +76,7 @@ mod tests {
         assert_eq!(breakpoint(30, 10), Breakpoint::TooSmall);
         assert_eq!(breakpoint(50, 20), Breakpoint::Narrow);
         assert_eq!(breakpoint(80, 24), Breakpoint::Home);
+        assert_eq!(breakpoint(100, 24), Breakpoint::Wide);
         assert_eq!(breakpoint(120, 40), Breakpoint::Wide);
     }
 
