@@ -224,23 +224,26 @@ class ActivityRoute(ServeCase):
 
     def test_nameless_project_falls_back_to_str(self):
         sentinel = object()
+        named = canned_projects()[0]
+        listed = [sentinel, named]
         seen = []
 
         def journals(project):
             seen.append(project)
-            return [journal_at("hello", "2026-01-01T10:00:00+00:00")]
+            return [journal_at(f"hello-{project}", "2026-01-01T10:00:00+00:00")]
 
         server, _ = self.start_server(
             FakeBuilder(healthy_doc()),
-            projects_fn=lambda: [sentinel],
+            projects_fn=lambda: list(listed),
             journal_fn=journals,
             events_fn=lambda project: [],
             shipped_fn=lambda: [],
         )
         payload = self.get_json(server, "/v1/activity")
-        self.assertEqual(seen, [str(sentinel)])
-        self.assertEqual(payload["total"], 1)
-        self.assertEqual(payload["entries"][0]["project"], str(sentinel))
+        self.assertIs(listed[0], sentinel)
+        self.assertEqual(seen, [str(sentinel), "proj-a"])
+        self.assertEqual(payload["total"], 2)
+        self.assertEqual([row["project"] for row in payload["entries"]], [str(sentinel), "proj-a"])
 
     def test_reader_failure_is_a_generic_500(self):
         def boom(project):
@@ -577,6 +580,15 @@ class ActivityFixtureContract(ServeCase):
                     "refs": [],
                     "text": "kept",
                 },
+                {
+                    "project": "proj-a",
+                    "source": "journal",
+                    "holder": "agent-1",
+                    "generation": 1,
+                    "kind": "note",
+                    "refs": [],
+                    "text": "timeless",
+                },
             ],
             "shipped": ["not-a-row"],
         }
@@ -592,7 +604,7 @@ class ActivityFixtureContract(ServeCase):
             status, _, body = self.fetch(server, "GET", f"/v1/activity?since={since}")
             self.assertEqual(status, 200)
             payload = json.loads(body)
-            self.assertEqual([row["text"] for row in payload["entries"]], ["kept"])
+            self.assertEqual([row["text"] for row in payload["entries"]], ["kept", "timeless"])
             self.assertEqual(payload["shipped"], [])
         finally:
             os.unlink(path)
