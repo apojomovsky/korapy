@@ -63,20 +63,15 @@ ROLE_FILE = "role"
 SCRATCH_ENV_VARS = ("TMPDIR", "TEMP", "TMP")
 
 
-def scratch_dir(repo, number, env=None):
-    """One ticket's scratch directory. The one resolver: every launch
-    and every prompt names the ticket's scratch through
-    `paths.ticket_scratch_dir`, never a second join."""
-    return paths.ticket_scratch_dir(repo, number, env=env)
-
-
 def ensure_scratch_dir(repo, number, env=None):
     """Create the ticket's scratch dir (owner-only) and return it.
 
-    Raises LaunchError when the directory cannot be made: a launch
-    without scratch would scatter temp files no rule reclaims.
+    The path resolves through `paths.ticket_scratch_dir`, the one
+    resolver: no second join lives here. Raises LaunchError when the
+    directory cannot be made: a launch without scratch would scatter
+    temp files no rule reclaims.
     """
-    scratch = scratch_dir(repo, number, env=env)
+    scratch = paths.ticket_scratch_dir(repo, number, env=env)
     try:
         paths.ensure_dir(scratch)
     except OSError as err:

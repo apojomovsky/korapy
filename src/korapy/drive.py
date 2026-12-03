@@ -6629,6 +6629,10 @@ def _worker_prompt(root, tgt, number, title, role="worker"):
     """
     if role not in ("worker", "research"):
         raise launch.LaunchError(f"{tgt.repo}#{number}: unknown worker-like role {role!r}")
+    try:
+        scratch = paths.ticket_scratch_dir(tgt.repo, number)
+    except paths.PathError as err:
+        raise launch.LaunchError(str(err)) from None
     agents_md = os.path.join(tgt.clone, "AGENTS.md")
     base = {
         "issue": str(number),
@@ -6636,6 +6640,7 @@ def _worker_prompt(root, tgt, number, title, role="worker"):
         "checks.test": tgt.resolved["checks.test"],
         "overlay": _overlay_text(root),
         "project_agents_md": (agents_md if os.path.isfile(agents_md) else "AGENTS.md (none found)"),
+        "scratch": scratch,
     }
     try:
         prompts.render(role, {**base, "worktree": "-", "branch": "-"}, ops_root=root)
@@ -6769,6 +6774,10 @@ def _reviewer_prompt(root, tgt, number, title, author):
             f"{tgt.repo}#{number}: a reviewer launch needs the pre-takeover worker id as author"
         )
     block = reviewer_author_block(worker)
+    try:
+        scratch = paths.ticket_scratch_dir(tgt.repo, number)
+    except paths.PathError as err:
+        raise launch.LaunchError(str(err)) from None
     agents_md = os.path.join(tgt.clone, "AGENTS.md")
     base = {
         "issue": str(number),
@@ -6776,6 +6785,7 @@ def _reviewer_prompt(root, tgt, number, title, author):
         "checks.test": tgt.resolved["checks.test"],
         "overlay": _overlay_text(root),
         "project_agents_md": (agents_md if os.path.isfile(agents_md) else "AGENTS.md (none found)"),
+        "scratch": scratch,
     }
     try:
         prompts.render(

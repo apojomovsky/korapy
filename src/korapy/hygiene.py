@@ -1445,16 +1445,23 @@ def find_root_owned(rules, roots, *, stat=os.stat, euid=None):
     """`["rule <name> (project <repo>): <path>", ...]` for unremovable entries.
 
     `roots` is `{rule name: realpath}` from `declared_roots`, and the
-    project is each rule's repo. An immediate entry whose owner differs
-    from the effective uid cannot be removed by the sweep's remover, so
-    the doctor names it instead of letting the sweep discover it. Only
-    the top level is read: a full walk is too heavy for a health
-    report. `stat` and `euid` are seams; tests inject fakes, so no test
-    depends on who owns the checkout.
+    project is each rule's repo. Removal needs write permission on the
+    parent directory, not ownership of the entry itself, so a
+    foreign-owned file directly under a writable root unlinks fine and
+    is not flagged; a foreign-owned directory usually fails the
+    sweep's tree removal, so it is flagged. A user-owned directory
+    holding a foreign-owned entry one level down fails the same way
+    (the observed root-owned log inside a build directory), so the
+    nested entry is flagged too. Only two levels are read: a full
+    walk is too heavy for a health report. `stat` and `euid` are
+    seams; tests inject fakes, so no test depends on who owns the
+    checkout.
     """
     try:
         me = os.geteuid() if euid is None else euid
     except (AttributeError, OSError):
+        return []
+    if me == 0:
         return []
     found = []
     for name, root in sorted(roots.items()):
@@ -1471,7 +1478,22 @@ def find_root_owned(rules, roots, *, stat=os.stat, euid=None):
             except OSError:
                 continue
             if not owned:
-                found.append(f"rule {name} (project {repo}): {path}")
+                if os.path.isdir(path):
+                    found.append(f"rule {name} (project {repo}): {path}")
+                continue
+            if not os.path.isdir(path):
+                continue
+            try:
+                children = sorted(os.listdir(path))
+            except OSError:
+                continue
+            for child in children:
+                nested = os.path.join(path, child)
+                try:
+                    if stat(nested).st_uid != me:
+                        found.append(f"rule {name} (project {repo}): {nested}")
+                except OSError:
+                    continue
     return found
 
 

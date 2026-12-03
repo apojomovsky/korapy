@@ -97,6 +97,34 @@ class ScratchLaunchTest(unittest.TestCase):
     def test_prompts_allow_the_scratch_placeholder(self):
         self.assertIn("scratch", prompts.ALLOWED)
 
+    def test_worker_and_reviewer_overrides_render_the_scratch_path(self):
+        import types
+
+        with tempfile.TemporaryDirectory(prefix="korapy-scratch-prompt-") as tmp:
+            ops = os.path.join(tmp, "ops")
+            os.makedirs(os.path.join(ops, ".korapy", "prompts"))
+            for role in ("worker", "reviewer"):
+                with open(
+                    os.path.join(ops, ".korapy", "prompts", f"{role}.md"),
+                    "w",
+                    encoding="utf-8",
+                ) as handle:
+                    handle.write("work under {scratch} for {issue}\n")
+            tgt = types.SimpleNamespace(
+                repo="acme",
+                clone=os.path.join(tmp, "clone"),
+                resolved={"checks.test": "make test"},
+            )
+            expected = paths.ticket_scratch_dir("acme", 1102)
+            worker_text = drive._worker_prompt(ops, tgt, 1102, "Add the thing")(
+                "/tmp/wt", "feat/1102-slug"
+            )
+            self.assertIn(expected, worker_text)
+            reviewer_text = drive._reviewer_prompt(ops, tgt, 1102, "Add the thing", "worker-1")(
+                "/tmp/wt", "feat/1102-slug"
+            )
+            self.assertIn(expected, reviewer_text)
+
 
 class RootOwnedTest(unittest.TestCase):
     def test_permission_failure_keeps_the_row_with_the_root_owned_reason(self):
@@ -191,6 +219,66 @@ class RootOwnedTest(unittest.TestCase):
             self.assertEqual(found, [f"rule acme-builds (project acme): {target}"])
             self.assertEqual(
                 hygiene.find_root_owned(rules, {"acme-builds": tmp}, stat=fake_stat, euid=0),
+                [],
+            )
+
+    def test_find_root_owned_flags_a_nested_foreign_owned_file(self):
+        import argparse
+
+        rules = {
+            "acme-builds": hygiene.Rule(
+                name="acme-builds",
+                repo="acme",
+                kind="dir",
+                base="cache",
+                path="builds",
+                selector="worktree",
+                owner="worktree",
+                template="build-{worktree}",
+                grace_hours=1,
+            )
+        }
+        with tempfile.TemporaryDirectory(prefix="korapy-rootowned-") as tmp:
+            target = os.path.join(tmp, "build-9")
+            os.makedirs(target)
+            nested = os.path.join(target, "LastTest.log")
+            with open(nested, "w", encoding="utf-8") as handle:
+                handle.write("root-owned log\n")
+
+            def fake_stat(path):
+                if path == target:
+                    return argparse.Namespace(st_uid=1000)
+                return argparse.Namespace(st_uid=0)
+
+            found = hygiene.find_root_owned(rules, {"acme-builds": tmp}, stat=fake_stat, euid=1000)
+            self.assertEqual(found, [f"rule acme-builds (project acme): {nested}"])
+
+    def test_find_root_owned_ignores_a_foreign_owned_file_under_a_writable_root(self):
+        import argparse
+
+        rules = {
+            "acme-builds": hygiene.Rule(
+                name="acme-builds",
+                repo="acme",
+                kind="dir",
+                base="cache",
+                path="builds",
+                selector="worktree",
+                owner="worktree",
+                template="build-{worktree}",
+                grace_hours=1,
+            )
+        }
+        with tempfile.TemporaryDirectory(prefix="korapy-rootowned-") as tmp:
+            stray = os.path.join(tmp, "stray.log")
+            with open(stray, "w", encoding="utf-8") as handle:
+                handle.write("unlinks with the parent write bit\n")
+
+            def fake_stat(path):
+                return argparse.Namespace(st_uid=0)
+
+            self.assertEqual(
+                hygiene.find_root_owned(rules, {"acme-builds": tmp}, stat=fake_stat, euid=1000),
                 [],
             )
 
@@ -329,6 +417,83 @@ class WorktreeSweepTest(unittest.TestCase):
         )
         self.assertEqual(removed, [])
         self.assertTrue(any(path == kept for kept, _reason in outcome.kept))
+
+    def test_open_pr_worktree_stays_silent(self):
+        ops = self.write_ops()
+        path = self.wt_path(ops)
+        plan = gc.Plan(
+            repo="clone",
+            base="main",
+            base_ok=True,
+            root=os.path.dirname(path),
+            audits=[],
+            registered=[
+                gc.RegisteredRow(
+                    path=path,
+                    branch="feat/1102-slug",
+                    category=gc.LIVE_REMOTE,
+                    planned=False,
+                    reason="branch is live-remote",
+                )
+            ],
+        )
+        outcome, removed = self.sweep(
+            ops,
+            gc_plan=lambda clone, **kwargs: plan,
+            pr_index_fn=lambda clone: ({"feat/1102-slug": "open"}, None),
+            git_run=lambda args, cwd: None,
+        )
+        self.assertEqual(removed, [])
+        self.assertFalse(any(path == kept for kept, _reason in outcome.kept))
+
+    def test_unpushed_merged_worktree_is_kept_with_its_reason(self):
+        ops = self.write_ops()
+        path = self.wt_path(ops)
+        plan = gc.Plan(
+            repo="clone",
+            base="main",
+            base_ok=True,
+            root=os.path.dirname(path),
+            audits=[],
+            registered=[
+                gc.RegisteredRow(
+                    path=path,
+                    branch="feat/1102-slug",
+                    category=gc.MERGED_PR,
+                    planned=False,
+                    reason="1 unpushed commit(s) outside the base",
+                )
+            ],
+        )
+        outcome, removed = self.sweep(
+            ops,
+            gc_plan=lambda clone, **kwargs: plan,
+            pr_index_fn=lambda clone: ({"feat/1102-slug": "merged"}, None),
+            git_run=lambda args, cwd: None,
+        )
+        self.assertEqual(removed, [])
+        self.assertIn((path, "1 unpushed commit(s) outside the base"), outcome.kept)
+
+    def test_merged_sweep_removes_the_worktree_never_the_branch(self):
+        ops = self.write_ops()
+        path = self.wt_path(ops)
+        git_calls = []
+
+        def git_run(args, cwd):
+            git_calls.append(list(args))
+            if "branch" in list(args):
+                raise AssertionError(f"the sweep never deletes a branch: {args!r}")
+            return None
+
+        outcome, removed = self.sweep(
+            ops,
+            gc_plan=lambda clone, **kwargs: self.merged_plan(path),
+            pr_index_fn=lambda clone: ({"feat/1102-slug": "merged"}, None),
+            git_run=git_run,
+        )
+        self.assertTrue(outcome.swept)
+        self.assertEqual(removed, [path])
+        self.assertFalse(any("branch" in call for call in git_calls))
 
     def test_worktrees_go_before_images(self):
         ops_toml = OPS_TOML + (
