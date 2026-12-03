@@ -3143,7 +3143,7 @@ def load_day_cap_view(resolved=None) -> dict | None:
     if isinstance(status, dict):
         skipped = status.get("skipped_by_reason")
         if isinstance(skipped, dict):
-            count = skipped.get("cap", 0)
+            count = skipped.get(drivestate.DAY_CAP_CODE, 0)
             if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
                 held = count
     return {"used": used, "cap": cap, "held": held}
