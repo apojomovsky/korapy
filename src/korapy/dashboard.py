@@ -47,8 +47,10 @@ def _has(signal, text):
     return _SIGNAL[signal].search(text) is not None
 
 
-#: Seconds between drive passes (the `korapy-drive.timer` gap): the one
-#: source for the plan band's "next pass in N".
+#: Fallback seconds between drive passes (the shipped
+#: `korapy-drive.timer` gap): the plan band counts down
+#: `pass_gap_s` from the drive section when it carries the resolved
+#: `drive.period`, and this when it does not.
 PLAN_PASS_S = 300
 
 
@@ -565,11 +567,26 @@ def plan_projection(drive_view, now):
         ended = None
     last = drive_view.get("last_pass_at")
     base = ended if ended is not None else last
+    raw_gap = drive_view.get("pass_gap_s")
+    if (
+        isinstance(raw_gap, bool)
+        or not isinstance(raw_gap, (int, float))
+        or not _math.isfinite(raw_gap)
+        or raw_gap < 0
+    ):
+        # No (or no usable) resolved gap: the section predates the
+        # configured `drive.period`, so the band assumes the shipped
+        # gap instead of pinning or over-reporting the wait. A zero
+        # gap stays usable: a sub-second cadence has an imminent next
+        # pass, so the band pins it at 0 instead of the fallback.
+        gap = PLAN_PASS_S
+    else:
+        gap = raw_gap
     if isinstance(base, bool) or not isinstance(base, (int, float)):
         countdown = None
     else:
         try:
-            gap_left = base + PLAN_PASS_S - float(now)
+            gap_left = base + gap - float(now)
         except (TypeError, ValueError, OverflowError):
             countdown = None
         else:

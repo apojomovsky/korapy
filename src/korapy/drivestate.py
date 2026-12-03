@@ -15,6 +15,7 @@ import errno
 import fcntl
 import json
 import os
+import re
 import time
 from collections.abc import Callable
 
@@ -363,6 +364,7 @@ def drive_status(
     freeze_path=None,
     day_path,
     lock_path,
+    period_s=None,
 ):
     """The `snapshot` drive section from host state (pure reads).
 
@@ -376,7 +378,9 @@ def drive_status(
     `starts_remaining` None), a negative one raises ValueError.
     `pause_kind` names the standing operator pause file (`"hard"` or
     `"soft"`, None when neither stands, even while a freeze holds,
-    which the `frozen` flag reports instead).
+    which the `frozen` flag reports instead). `period_s` is the
+    resolved `drive.period` in seconds, carried for the plan
+    countdown; None (the default) reads the shipped gap.
     """
     try:
         with open(journal_path, encoding="utf-8") as handle:
@@ -476,6 +480,7 @@ def drive_status(
         "waits": waits,
         "released": orphan_release_count(tail),
         "gave_up": sum(1 for item in tail if item["event"] == "give_up"),
+        "pass_gap_s": period_s,
     }
 
 
@@ -531,6 +536,87 @@ TIMER_TIMEOUT_S = 30
 #: freezing dispatch silently. The doctor names the same bound for its
 #: stale-pass row.
 SERVICE_TIMEOUT_START_SEC = 900
+
+#: One systemd timespan token: a number with an optional unit, the
+#: grammar `OnUnitInactiveSec=` parses. A bare number reads as seconds.
+#: The one home of this grammar: the install step validates through it
+#: and `period_s` converts through it, so the two can never disagree.
+#: Public so the install layer reads the same rule without a
+#: cross-module private reach.
+TIMESPAN_TOKEN = re.compile(
+    r"\d+(?:\.\d+)?"
+    r"(?:us|usec|µs|ms|msec|s|sec|secs|second|seconds"
+    r"|m|min|mins|minute|minutes"
+    r"|h|hr|hrs|hour|hours|d|day|days|w|week|weeks"
+    r"|M|month|months|y|year|years)?"
+)
+
+#: Seconds per systemd timespan unit, for `period_s`: the same units
+#: `TIMESPAN_TOKEN` accepts, so a gap the install step takes converts
+#: here too. Months and years follow the resource reader's calendar
+#: (30 and 365 days); the timer layer never schedules those, but the
+#: grammar names them, so they convert instead of failing.
+_PERIOD_S = {
+    "us": 0.000001,
+    "usec": 0.000001,
+    "µs": 0.000001,
+    "ms": 0.001,
+    "msec": 0.001,
+    "s": 1,
+    "sec": 1,
+    "secs": 1,
+    "second": 1,
+    "seconds": 1,
+    "m": 60,
+    "min": 60,
+    "mins": 60,
+    "minute": 60,
+    "minutes": 60,
+    "h": 3600,
+    "hr": 3600,
+    "hrs": 3600,
+    "hour": 3600,
+    "hours": 3600,
+    "d": 86400,
+    "day": 86400,
+    "days": 86400,
+    "w": 604800,
+    "week": 604800,
+    "weeks": 604800,
+    "M": 2592000,
+    "month": 2592000,
+    "months": 2592000,
+    "y": 31536000,
+    "year": 31536000,
+    "years": 31536000,
+}
+
+
+def period_s(period) -> int:
+    """Seconds in a `drive.period` gap, for the plan countdown (pure).
+
+    Every whitespace-separated token converts through `_PERIOD_S` and
+    the tokens sum, so `"1h 30min"` reads 5400 and a bare number reads
+    seconds. A sub-second gap truncates to 0, which the plan band
+    reads as an imminent next pass. A token outside the
+    `TIMESPAN_TOKEN` grammar raises `ValueError`: the snapshot falls
+    back to the shipped gap instead of counting down a gap it cannot
+    name.
+    """
+    if not isinstance(period, str) or not period.strip():
+        raise ValueError(f"must be a non-blank timer gap, not {period!r}")
+    total = 0.0
+    for token in period.split():
+        if TIMESPAN_TOKEN.fullmatch(token) is None:
+            raise ValueError(f"must be a systemd timespan gap like '5min', not {period!r}")
+        match = re.match(r"(\d+(?:\.\d+)?)(.*)$", token)
+        if match is None:
+            raise ValueError(f"must be a systemd timespan gap like '5min', not {period!r}")
+        factor = _PERIOD_S.get(match.group(2) or "s")
+        if factor is None:
+            raise ValueError(f"must be a systemd timespan gap like '5min', not {period!r}")
+        total += float(match.group(1)) * factor
+    return int(total)
 
 
 def timer_state(run=units.default_run) -> str:

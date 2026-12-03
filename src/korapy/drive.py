@@ -1061,16 +1061,6 @@ def _release_freeze(freeze_path, pause_path, tracker_factory, out):
 #: unit keeps working until one overwrites it.
 TIMER_GAP = "5min"
 
-#: One systemd timespan token: a number with an optional unit, the
-#: grammar `OnUnitInactiveSec=` parses. A bare number reads as seconds.
-_TIMESPAN_TOKEN = re.compile(
-    r"\d+(?:\.\d+)?"
-    r"(?:us|usec|µs|ms|msec|s|sec|secs|second|seconds"
-    r"|m|min|mins|minute|minutes"
-    r"|h|hr|hrs|hour|hours|d|day|days|w|week|weeks"
-    r"|M|month|months|y|year|years)?"
-)
-
 
 def _nonblank_period(value):
     """One timer gap's shape, for the settings layer: a non-blank string.
@@ -1094,7 +1084,7 @@ def _nonblank_period(value):
             f"must be a systemd timespan gap like '5min', not {value!r} "
             "(OnCalendar cadences such as '*:0/5' are no longer accepted)"
         )
-    if any(_TIMESPAN_TOKEN.fullmatch(token) is None for token in value.split()):
+    if any(drivestate.TIMESPAN_TOKEN.fullmatch(token) is None for token in value.split()):
         raise ValueError(
             f"must be a systemd timespan gap like '5min', not {value!r} "
             "(OnCalendar cadences such as '*:0/5' are no longer accepted)"
