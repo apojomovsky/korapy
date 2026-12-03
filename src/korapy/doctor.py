@@ -338,6 +338,11 @@ class Env(NamedTuple):
     #: rule's template (planning never makes them candidates), or None
     #: for no reading. Named separately in the `hygiene` row detail.
     hygiene_shadowed: Sequence[str] | None = None
+    #: Declared-root entries the sweep cannot delete (owned by another
+    #: user, for example a container build that ran as root), or None
+    #: for no reading. The `hygiene` row warns naming the rule and the
+    #: project, with the fix.
+    hygiene_root_owned: Sequence[str] | None = None
 
 
 def _check_deps(results: Sequence[deps.Result], error: str | None = None) -> list[Check]:
@@ -944,7 +949,7 @@ def _shadowed_suffix(shadowed) -> str:
     return f"; {_SHADOWED_SUFFIX}: {', '.join(shadowed)}"
 
 
-def check_hygiene(error, uncovered, shadowed=()) -> list[Check]:
+def check_hygiene(error, uncovered, shadowed=(), root_owned=()) -> list[Check]:
     """The hygiene row: fail on unusable rules, warn on uncovered artifacts.
 
     `error` names rules that cannot run (bad shape): fail loudly,
@@ -952,8 +957,9 @@ def check_hygiene(error, uncovered, shadowed=()) -> list[Check]:
     lists per-ticket artifact paths under a base no rule covers: warn
     naming them. `shadowed` lists token-carrying paths under a
     ticket-keyed root that match no rule's template: named separately
-    in the detail, never as covered. `(None, None)` carries no reading
-    and no row.
+    in the detail, never as covered. `root_owned` lists declared-root
+    entries the sweep cannot delete, each naming its rule and project:
+    warned with the fix. `(None, None)` carries no reading and no row.
     """
     if error is not None:
         return [
@@ -966,8 +972,9 @@ def check_hygiene(error, uncovered, shadowed=()) -> list[Check]:
         ]
     if uncovered is None:
         return []
+    rows = []
     if uncovered:
-        return [
+        rows.append(
             Check(
                 "hygiene",
                 "warn",
@@ -976,7 +983,18 @@ def check_hygiene(error, uncovered, shadowed=()) -> list[Check]:
                 'declare a [hygiene.<name>] dir rule with selector "worktree" '
                 "in korapy.toml, then run `korapy doctor` again",
             )
-        ]
+        )
+    if root_owned:
+        rows.append(
+            Check(
+                "hygiene",
+                "warn",
+                f"root-owned files the sweep cannot delete: {', '.join(root_owned)}",
+                "run the build container as the invoking user, then run `korapy doctor` again",
+            )
+        )
+    if rows:
+        return rows
     return [
         Check(
             "hygiene",
@@ -2121,7 +2139,12 @@ def run_checks(env: Env, *, now: float | None = None) -> list[Check]:
         *_check_repos(env.repo_sites),
         *_check_merge_setup(env.merge_setup),
         *_check_disk(env.disk),
-        *check_hygiene(env.hygiene_error, env.hygiene_uncovered, env.hygiene_shadowed),
+        *check_hygiene(
+            env.hygiene_error,
+            env.hygiene_uncovered,
+            env.hygiene_shadowed,
+            env.hygiene_root_owned or (),
+        ),
         *_check_lane(env),
         *_check_resources(env),
         *_check_hub_auth(env.hub_url, env.hub_auth),
@@ -2834,6 +2857,42 @@ def load_hygiene_view(settings_error, *, root=None, env=None, run=None):
         uncovered.extend(found)
         shadowed.extend(hid)
     return (None, sorted(set(uncovered)), sorted(set(shadowed)))
+
+
+def load_root_owned_view(settings_error, *, root=None, env=None):
+    """`["rule <name> (project <repo>): <path>", ...]`, `[]` or None.
+
+    The declared-root entries the sweep cannot delete, each naming its
+    rule and project. None when there is no reading (a settings error,
+    no root, bad rules or unreadable roots): the hygiene row already
+    covers broken ground. Only production calls this; tests inject the
+    list into `Env` directly.
+    """
+    if settings_error is not None:
+        return None
+    if root is None:
+        try:
+            root = settings.find_root(os.getcwd())
+        except (OSError, settings.SettingsError):
+            return None
+    if not root:
+        return None
+    try:
+        hrules = hygiene.rules(root)
+    except settings.SettingsError:
+        return None
+    if not hrules:
+        return []
+    try:
+        resolved = settings.load(root=root, env=env)
+        wt_setting = resolved["git.worktrees"]
+    except (settings.SettingsError, KeyError):
+        wt_setting = None
+    try:
+        hroots = hygiene.declared_roots(hrules, root=root, env=env, worktrees_setting=wt_setting)
+    except settings.SettingsError:
+        return None
+    return sorted(hygiene.find_root_owned(hrules, hroots))
 
 
 def _load_heavy_lane():
@@ -3857,6 +3916,7 @@ def production_env() -> Env:
     hub_auth = load_hub_auth(hub_url)
     hub_probe = load_hub_probe(hub_url, hub_token)
     hygiene_error, hygiene_uncovered, hygiene_shadowed = load_hygiene_view(settings_error)
+    hygiene_root_owned = load_root_owned_view(settings_error)
     profile_state = load_profile_state(resolved, settings_error)
     try:
         from korapy.github import transport as ghtransport
@@ -3920,6 +3980,7 @@ def production_env() -> Env:
         hygiene_error=hygiene_error,
         hygiene_uncovered=hygiene_uncovered,
         hygiene_shadowed=hygiene_shadowed,
+        hygiene_root_owned=hygiene_root_owned,
     )
 
 
