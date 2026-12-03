@@ -1425,7 +1425,7 @@ def plan(
 
 #: Errnos that read as somebody else's files: container builds that
 #: ran as root leave files the invoking user cannot delete.
-ROOT_OWNED_ERRNOS = frozenset({errno.EACCES, errno.EPERM, errno.EROFS})
+ROOT_OWNED_ERRNOS = frozenset({errno.EACCES, errno.EPERM})
 
 
 def removal_reason(size, err):
@@ -1433,9 +1433,13 @@ def removal_reason(size, err):
 
     Permission failures read as root-owned files with the fix (run the
     build container as the invoking user), so one unremovable entry is
-    reported, never fatal; anything else keeps the error text. The
-    sweep continues either way.
+    reported, never fatal. A read-only mount reads as read-only with
+    its own fix: rerunning the container as the invoking user cannot
+    help there. Anything else keeps the error text. The sweep
+    continues either way.
     """
+    if isinstance(err, OSError) and err.errno == errno.EROFS:
+        return f"read-only filesystem ({size} bytes), remount read-write or drop the rule"
     if isinstance(err, OSError) and err.errno in ROOT_OWNED_ERRNOS:
         return f"root-owned files ({size} bytes), run the build container as the invoking user"
     return str(err) or "removal failed"
@@ -1453,9 +1457,11 @@ def find_root_owned(rules, roots, *, stat=os.stat, euid=None):
     holding a foreign-owned entry one level down fails the same way
     (the observed root-owned log inside a build directory), so the
     nested entry is flagged too. Only two levels are read: a full
-    walk is too heavy for a health report. `stat` and `euid` are
-    seams; tests inject fakes, so no test depends on who owns the
-    checkout.
+    walk is too heavy for a health report. Symlinks are never flagged
+    and never followed: unlinking the link itself always succeeds, and
+    descending through one would audit trees outside the declared
+    root. `stat` and `euid` are seams; tests inject fakes, so no test
+    depends on who owns the checkout.
     """
     try:
         me = os.geteuid() if euid is None else euid
@@ -1473,6 +1479,8 @@ def find_root_owned(rules, roots, *, stat=os.stat, euid=None):
             continue
         for entry in names:
             path = os.path.join(root, entry)
+            if os.path.islink(path):
+                continue
             try:
                 owned = stat(path).st_uid == me
             except OSError:
@@ -1489,6 +1497,8 @@ def find_root_owned(rules, roots, *, stat=os.stat, euid=None):
                 continue
             for child in children:
                 nested = os.path.join(path, child)
+                if os.path.islink(nested):
+                    continue
                 try:
                     if stat(nested).st_uid != me:
                         found.append(f"rule {name} (project {repo}): {nested}")

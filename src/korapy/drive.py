@@ -7320,20 +7320,20 @@ def sweep_worktree_rows(
         try:
             wt_root = worktrees.root(os.path.realpath(clone), setting)
         except worktrees.WorktreeError as err:
-            notes.append(f"reclaim skipped {ops_root} repo {name}: {err}")
+            notes.append(f"reclaim note {ops_root} repo {name}: {err}")
             continue
         wt_roots.append(wt_root)
         try:
             index, note = pr_index_fn(clone)
         except Exception as err:  # noqa: BLE001 - an unreadable forge keeps worktrees
-            notes.append(f"reclaim skipped {ops_root} repo {name}: {err}")
+            notes.append(f"reclaim note {ops_root} repo {name}: {err}")
             continue
         if note:
             notes.append(f"repo {name}: {note}")
         try:
             plan = gc_plan(clone, pr_index=index, root=setting, run=git_run, managed=managed)
         except Exception as err:  # noqa: BLE001 - an unreadable clone keeps worktrees
-            notes.append(f"reclaim skipped {ops_root} repo {name}: {err}")
+            notes.append(f"reclaim note {ops_root} repo {name}: {err}")
             continue
         for row in plan.registered:
             if row.planned:
@@ -7787,7 +7787,10 @@ def manual_reclaim(
     it was skipped (disabled, no roots, or an unreadable registry:
     nothing is proven). When every root was skipped and nothing was
     removed, the verb refuses with `USAGE`: a manual run against only
-    broken rules must not read as success. A stamp that cannot be
+    broken rules must not read as success. Per-repo transient notes
+    (`reclaim note ...`: an unreadable forge index, clone, or worktree
+    root) never refuse on their own: only unusable rules do, so one
+    unmounted clone reads as a note, not a usage error. A stamp that cannot be
     written warns and keeps `OK`: the sweep already happened. Human
     output names each removal, keep and note; `--json` prints the
     outcome document instead. Nothing is journaled: the journal

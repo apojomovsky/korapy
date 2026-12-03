@@ -7,6 +7,7 @@ docker, no network, no real state dirs.
 """
 
 import errno
+import io
 import os
 import tempfile
 import unittest
@@ -179,6 +180,57 @@ class RootOwnedTest(unittest.TestCase):
             self.assertIn("root-owned files (6000 bytes)", reason)
             self.assertIn("invoking user", reason)
 
+    def test_readonly_mount_keeps_the_row_with_the_remount_reason(self):
+        rule = hygiene.Rule(
+            name="r",
+            repo="acme",
+            kind="dir",
+            base="cache",
+            path="builds",
+            selector="worktree",
+            owner="worktree",
+            template="build-{worktree}",
+            grace_hours=1,
+        )
+        with tempfile.TemporaryDirectory(prefix="korapy-readonly-") as tmp:
+            target = os.path.join(tmp, "build-1102-slug")
+            os.makedirs(target)
+            candidate = hygiene.Candidate(hygiene.HYGIENE_DIR, target, 6000, "safe", True)
+
+            def scan(root):
+                return [
+                    hygiene.DirEntry(
+                        path=target,
+                        mtime=NOW - 9 * HOUR,
+                        size=6000,
+                        is_symlink=False,
+                        realpath=target,
+                    )
+                ]
+
+            def fail_remove(path):
+                raise OSError(errno.EROFS, "Read-only file system")
+
+            result = hygiene.apply(
+                [candidate],
+                rules={"r": rule},
+                roots={"r": tmp},
+                now=NOW,
+                scan=scan,
+                entries=[finished_entry("acme", 1102)],
+                live=set(),
+                worktrees=[],
+                mains=[],
+                remove=fail_remove,
+                remove_image=lambda image_id: None,
+            )
+            self.assertEqual(result.removed, [])
+            [(kept_path, reason)] = result.kept
+            self.assertEqual(kept_path, target)
+            self.assertIn("read-only filesystem (6000 bytes)", reason)
+            self.assertNotIn("root-owned", reason)
+            self.assertNotIn("invoking user", reason)
+
     def test_doctor_warns_naming_the_rule_and_the_project(self):
         rows = doctor.check_hygiene(
             None,
@@ -252,6 +304,68 @@ class RootOwnedTest(unittest.TestCase):
 
             found = hygiene.find_root_owned(rules, {"acme-builds": tmp}, stat=fake_stat, euid=1000)
             self.assertEqual(found, [f"rule acme-builds (project acme): {nested}"])
+
+    def test_find_root_owned_skips_a_symlink_to_an_outside_dir(self):
+        import argparse
+
+        rules = {
+            "acme-builds": hygiene.Rule(
+                name="acme-builds",
+                repo="acme",
+                kind="dir",
+                base="cache",
+                path="builds",
+                selector="worktree",
+                owner="worktree",
+                template="build-{worktree}",
+                grace_hours=1,
+            )
+        }
+        with tempfile.TemporaryDirectory(prefix="korapy-rootowned-") as tmp:
+            with tempfile.TemporaryDirectory(prefix="korapy-outside-") as outer:
+                target = os.path.join(tmp, "build-9")
+                os.makedirs(target)
+                link = os.path.join(target, "toolchains")
+                os.symlink(outer, link)
+
+                def fake_stat(path):
+                    if path == target:
+                        return argparse.Namespace(st_uid=1000)
+                    return argparse.Namespace(st_uid=0)
+
+                self.assertEqual(
+                    hygiene.find_root_owned(rules, {"acme-builds": tmp}, stat=fake_stat, euid=1000),
+                    [],
+                )
+
+    def test_find_root_owned_skips_a_foreign_owned_symlink_under_a_writable_root(self):
+        import argparse
+
+        rules = {
+            "acme-builds": hygiene.Rule(
+                name="acme-builds",
+                repo="acme",
+                kind="dir",
+                base="cache",
+                path="builds",
+                selector="worktree",
+                owner="worktree",
+                template="build-{worktree}",
+                grace_hours=1,
+            )
+        }
+        with tempfile.TemporaryDirectory(prefix="korapy-rootowned-") as tmp:
+            with tempfile.TemporaryDirectory(prefix="korapy-outside-") as outer:
+                link = os.path.join(tmp, "linked-build")
+                os.symlink(outer, link)
+
+                def fake_stat(path):
+                    return argparse.Namespace(st_uid=0)
+
+                self.assertEqual(
+                    hygiene.find_root_owned(rules, {"acme-builds": tmp}, stat=fake_stat, euid=1000),
+                    [],
+                )
 
     def test_find_root_owned_ignores_a_foreign_owned_file_under_a_writable_root(self):
         import argparse
@@ -494,6 +608,43 @@ class WorktreeSweepTest(unittest.TestCase):
         self.assertTrue(outcome.swept)
         self.assertEqual(removed, [path])
         self.assertFalse(any("branch" in call for call in git_calls))
+
+    def test_transient_worktree_blip_notes_without_refusing(self):
+        ops = self.write_ops()
+        out, err = io.StringIO(), io.StringIO()
+
+        def forge_down(clone):
+            raise OSError("forge index unreadable")
+
+        def no_plan(*args, **kwargs):
+            raise AssertionError("an unreadable forge never reaches gc planning")
+
+        code = drive.manual_reclaim(
+            [ops],
+            now=NOW,
+            out=out,
+            err=err,
+            max_paths=25,
+            make_remove=lambda roots: lambda path: None,
+            remove_image=lambda image_id: None,
+            scan=lambda root: [],
+            list_images=lambda prefix: [],
+            list_containers=lambda: [],
+            resolve_tags=lambda script, checkouts: set(),
+            entries=[finished_entry("acme", 1102)],
+            live=set(),
+            list_worktrees=lambda root, setting: empty_listing(),
+            worktrees_setting=".worktrees/",
+            state_path=os.path.join(self.state, "drive-reclaim.json"),
+            env=self.env,
+            gc_plan=no_plan,
+            pr_index_fn=forge_down,
+            git_run=no_plan,
+        )
+        self.assertEqual(code, drive.OK)
+        self.assertNotIn("reclaim skipped", out.getvalue())
+        self.assertIn("reclaim note", out.getvalue())
+        self.assertIn("forge index unreadable", out.getvalue())
 
     def test_worktrees_go_before_images(self):
         ops_toml = OPS_TOML + (
