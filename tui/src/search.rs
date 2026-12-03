@@ -205,12 +205,21 @@ pub fn parse_command(input: &str) -> Command {
     if text == "help" {
         return Command::Help;
     }
-    if let Some(name) = text.strip_prefix("theme") {
-        let name = name.trim();
-        if ["dark", "light", "auto"].contains(&name) {
-            return Command::Theme(name.to_string());
-        }
+    // The theme switch takes only a word-boundary `theme` plus a
+    // valid name: `:theme-9` or `:themes` names a visible row and
+    // must stay a go-to query, and `:theme neon` falls through to
+    // the go-to path so the no-match line answers instead of
+    // silence.
+    if text == "theme" {
         return Command::Unknown(text.to_string());
+    }
+    if let Some(rest) = text.strip_prefix("theme") {
+        if rest.starts_with(char::is_whitespace) {
+            let name = rest.trim();
+            if !name.contains(char::is_whitespace) && ["dark", "light", "auto"].contains(&name) {
+                return Command::Theme(name.to_string());
+            }
+        }
     }
     if text.is_empty() {
         return Command::Unknown(text.to_string());
@@ -570,9 +579,38 @@ mod tests {
             "an empty submit stays quiet"
         );
         assert_eq!(
+            parse_command("theme"),
+            Command::Unknown("theme".to_string()),
+            "a bare theme with no name stays quiet"
+        );
+    }
+
+    #[test]
+    fn theme_needs_a_word_boundary_and_a_valid_name() {
+        assert_eq!(
+            parse_command("theme-9"),
+            Command::GoTo("theme-9".to_string()),
+            "an agent id starting with theme stays a go-to query"
+        );
+        assert_eq!(
+            parse_command("themes"),
+            Command::GoTo("themes".to_string()),
+            "a longer word starting with theme stays a go-to query"
+        );
+        assert_eq!(
             parse_command("theme neon"),
-            Command::Unknown("theme neon".to_string()),
-            "an unknown theme stays quiet"
+            Command::GoTo("theme neon".to_string()),
+            "an unknown theme name answers with the no-match line, never silence"
+        );
+        assert_eq!(
+            parse_command("theme dark extra"),
+            Command::GoTo("theme dark extra".to_string()),
+            "extra words stay a go-to query instead of a silent theme"
+        );
+        assert_eq!(
+            parse_command("theme  dark"),
+            Command::Theme("dark".to_string()),
+            "extra space still switches the theme"
         );
     }
 
