@@ -14,7 +14,7 @@ use std::thread;
 use std::time::Duration;
 
 use korapy_tui::app::{self, App, Effect, Event, Footer};
-use korapy_tui::client::{Client, SnapshotFetch};
+use korapy_tui::client::{Client, ClientError, SnapshotFetch};
 use korapy_tui::constants::{self, BUILT_API_VERSION, POLL_BACKOFF_MAX_S, POLL_S_DEFAULT};
 use korapy_tui::render::footer_line;
 use korapy_tui::terminal::{self, TerminalGuard};
@@ -120,6 +120,9 @@ enum Startup {
     Go,
     /// The API major mismatches: the refusal line, also in the footer.
     Refused(String),
+    /// The version route answered 401: the wrong-token sentence is
+    /// now in the footer, on both paths.
+    WrongToken,
     /// The server did not answer.
     Down,
 }
@@ -127,8 +130,9 @@ enum Startup {
 /// Run the startup version check, on both the plain and the
 /// interactive path: read `GET /v1/version` once and compare
 /// against the built-for pair. A match (or a schema warning) folds
-/// into the footer; an API mismatch refuses fleet data; a down
-/// server stays up in the interactive loop and exits 3 in `--plain`.
+/// into the footer; an API mismatch refuses fleet data; a 401 keeps
+/// its own footer instead of the down state; a down server stays up
+/// in the interactive loop and exits 3 in `--plain`.
 fn startup_version(client: &Client, app: &mut App) -> Startup {
     match client.version() {
         Ok(doc) => match app::check_version(&doc) {
@@ -142,6 +146,10 @@ fn startup_version(client: &Client, app: &mut App) -> Startup {
                 Startup::Go
             }
         },
+        Err(ClientError::Unauthorized) => {
+            app.footer = Some(Footer::WrongToken);
+            Startup::WrongToken
+        }
         Err(_) => Startup::Down,
     }
 }
@@ -257,6 +265,25 @@ fn run_plain_poll(client: &Client, app: &mut App) {
     }
 }
 
+/// The `--plain` line and exit code for a finished app state:
+/// the refusal line on an API mismatch (exit 0, like the startup
+/// refusal), the wrong-token sentence when the snapshot poll said
+/// 401 (exit 3), the as-of line with data (exit 0), else the
+/// down/never line (exit 3). The wrong-token check sits before the
+/// empty-screen fallthrough so a 401 never prints as down.
+fn plain_result(app: &App) -> (String, i32) {
+    if matches!(app.footer, Some(Footer::ApiMismatch { .. })) {
+        return (footer_line(app), 0);
+    }
+    if app.snapshot.is_some() {
+        return (footer_line(app), 0);
+    }
+    if matches!(app.footer, Some(Footer::WrongToken)) {
+        return (words::WRONG_TOKEN.to_string(), 3);
+    }
+    (words::down_line(words::NEVER), 3)
+}
+
 fn run_plain(client: &Client) -> i32 {
     let mut app = App {
         footer: Some(Footer::Waiting {
@@ -269,6 +296,10 @@ fn run_plain(client: &Client) -> i32 {
             println!("{line}");
             return 0;
         }
+        Startup::WrongToken => {
+            println!("{}", words::WRONG_TOKEN);
+            return 3;
+        }
         Startup::Down => {
             println!("{}", words::down_line(words::NEVER));
             return 3;
@@ -279,17 +310,9 @@ fn run_plain(client: &Client) -> i32 {
     // (`note_fetch` keeps it); a schema that moved between the two
     // reads re-checks the version route now, like the loop does.
     run_plain_poll(client, &mut app);
-    if matches!(app.footer, Some(Footer::ApiMismatch { .. })) {
-        println!("{}", footer_line(&app));
-        return 0;
-    }
-    if app.snapshot.is_some() {
-        println!("{}", footer_line(&app));
-        0
-    } else {
-        println!("{}", words::down_line(words::NEVER));
-        3
-    }
+    let (line, code) = plain_result(&app);
+    println!("{line}");
+    code
 }
 
 fn main() {
@@ -339,10 +362,10 @@ fn main() {
         ..Default::default()
     };
     // The startup version check runs here too (design 2.4): a
-    // refusal or warning lands in the footer, a down server keeps
-    // the waiting state while the loop below retries. A refusal
-    // skips the snapshot poll exactly like `run_plain` does and
-    // keeps the refusal footer: the sticky guard in `note_fetch`
+    // refusal, a 401 or a warning lands in the footer, a down
+    // server keeps the waiting state while the loop below retries.
+    // A refusal skips the snapshot poll exactly like `run_plain`
+    // does and keeps the refusal footer: the sticky guard in `note_fetch`
     // and `update` drops every later snapshot answer, so refused
     // fleet data is never rendered. The worker starts in version-only
     // mode on this path and returns to snapshot polls once the server
@@ -357,7 +380,7 @@ fn main() {
     let refused = Arc::new(AtomicBool::new(matches!(startup, Startup::Refused(_))));
     match startup {
         Startup::Refused(_) => {}
-        Startup::Go | Startup::Down => {
+        Startup::Go | Startup::Down | Startup::WrongToken => {
             // The startup warning survives this poll (note_fetch
             // keeps it at the same schema); a schema that moved
             // between the two reads re-checks the version route now.
@@ -560,6 +583,61 @@ mod tests {
         (addr, handle)
     }
 
+    /// A fake server answering fixed statuses per route: the
+    /// version route reports `version_status` (a 200 carries the
+    /// built schema), the snapshot route reports `snapshot_status`
+    /// (a 200 carries the built schema). A 401 on either route
+    /// exercises the wrong-token wiring.
+    fn fake_statuses(
+        version_status: &str,
+        snapshot_status: &str,
+        calls: usize,
+    ) -> (String, thread::JoinHandle<()>) {
+        let built = constants::BUILT_SCHEMA_VERSION;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap().to_string();
+        let version_status = version_status.to_string();
+        let snapshot_status = snapshot_status.to_string();
+        let handle = thread::spawn(move || {
+            for _ in 0..calls {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                if reader.read_line(&mut first).unwrap_or(0) == 0 {
+                    return;
+                }
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    if line.trim_end().is_empty() {
+                        break;
+                    }
+                }
+                let answer = if first.starts_with("GET /v1/version ") {
+                    if version_status == "200 OK" {
+                        response(
+                            "200 OK",
+                            &format!("{{\"api\":1,\"schema_version\":{built}}}"),
+                        )
+                    } else {
+                        response(&version_status, "{}")
+                    }
+                } else if snapshot_status == "200 OK" {
+                    response("200 OK", &format!("{{\"schema_version\":{built}}}"))
+                } else {
+                    response(&snapshot_status, "{}")
+                };
+                stream.write_all(&answer).unwrap();
+            }
+        });
+        (addr, handle)
+    }
+
     /// The `--plain` wiring short of printing: startup check, then
     /// the one poll with its version re-check folded in.
     fn plain_app(client: &Client) -> App {
@@ -664,5 +742,95 @@ mod tests {
             app.footer
         );
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn startup_401_keeps_wrong_token_not_down() {
+        // A 401 on the version route is the wrong token, not a down
+        // server: the footer keeps its own sentence on both paths
+        // instead of degrading to the down state.
+        let (addr, handle) = fake_statuses("401 Unauthorized", "401 Unauthorized", 1);
+        let client = Client::loopback(&addr).unwrap();
+        let mut app = App {
+            footer: Some(Footer::Waiting {
+                addr: client.addr().to_string(),
+            }),
+            ..Default::default()
+        };
+        assert!(
+            matches!(startup_version(&client, &mut app), Startup::WrongToken),
+            "a version-route 401 is WrongToken, got {:?}",
+            app.footer
+        );
+        assert_eq!(app.footer, Some(Footer::WrongToken));
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn plain_401_at_startup_prints_wrong_token() {
+        // The version route 401s, so `--plain` never polls the
+        // snapshot: the line is the wrong-token sentence (exit 3),
+        // never the down/never line.
+        let (addr, handle) = fake_statuses("401 Unauthorized", "401 Unauthorized", 1);
+        let client = Client::loopback(&addr).unwrap();
+        let mut app = App {
+            footer: Some(Footer::Waiting {
+                addr: client.addr().to_string(),
+            }),
+            ..Default::default()
+        };
+        assert!(matches!(
+            startup_version(&client, &mut app),
+            Startup::WrongToken
+        ));
+        let (line, code) = plain_result(&app);
+        assert_eq!(line, words::WRONG_TOKEN);
+        assert_eq!(code, 3);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn plain_401_on_the_snapshot_poll_prints_wrong_token() {
+        // Startup succeeds but the snapshot poll 401s: the plain
+        // line is still the wrong-token sentence (exit 3), never the
+        // down/never line the two paths disagreed on.
+        let (addr, handle) = fake_statuses("200 OK", "401 Unauthorized", 2);
+        let client = Client::loopback(&addr).unwrap();
+        let mut app = App {
+            footer: Some(Footer::Waiting {
+                addr: client.addr().to_string(),
+            }),
+            ..Default::default()
+        };
+        assert!(matches!(startup_version(&client, &mut app), Startup::Go));
+        run_plain_poll(&client, &mut app);
+        assert_eq!(app.footer, Some(Footer::WrongToken));
+        assert!(app.snapshot.is_none());
+        let (line, code) = plain_result(&app);
+        assert_eq!(line, words::WRONG_TOKEN);
+        assert_eq!(code, 3);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn plain_result_pins_each_empty_screen_line() {
+        // The finished-state table behind `--plain` with no data:
+        // refusal keeps its line with exit 0, waiting reads down
+        // with exit 3, and a 401 reads the wrong-token sentence
+        // with exit 3.
+        let mut waiting = App {
+            footer: Some(Footer::Waiting {
+                addr: "127.0.0.1:8420".to_string(),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(plain_result(&waiting), (words::down_line(words::NEVER), 3));
+        waiting.footer = Some(Footer::WrongToken);
+        assert_eq!(plain_result(&waiting), (words::WRONG_TOKEN.to_string(), 3));
+        let refusal = words::api_mismatch_line(1, 2);
+        waiting.footer = Some(Footer::ApiMismatch {
+            line: refusal.clone(),
+        });
+        assert_eq!(plain_result(&waiting), (refusal, 0));
     }
 }
