@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use korapy_tui::app::{self, App, Effect, Event, Footer};
 use korapy_tui::client::{Client, ClientError, SnapshotFetch};
 use korapy_tui::constants::{self, BUILT_API_VERSION, POLL_BACKOFF_MAX_S, POLL_S_DEFAULT};
+use korapy_tui::model::VersionDoc;
 use korapy_tui::render::footer_line;
 use korapy_tui::terminal::{self, TerminalGuard};
 use korapy_tui::words;
@@ -181,16 +182,69 @@ fn spawn_ticker(tx: Sender<Event>) -> thread::JoinHandle<()> {
     })
 }
 
-/// Whether the refused worker polls `GET /v1/version` on this tick.
-/// Pure: version re-reads ride the snapshot cadence, not the debounce
-/// tick, so a refused server costs one version call per poll interval
-/// instead of one per 150 ms. The first refused tick polls at once.
-fn version_due(due: &mut Instant, now: Instant, poll_s: u64) -> bool {
-    if now < *due {
-        return false;
+/// The cap for the refused version re-check backoff: while the
+/// server's version answer stays the same the re-check interval
+/// doubles from the poll interval up to one minute, then holds.
+const VERSION_BACKOFF_MAX_S: u64 = 60;
+
+/// The refused worker's version re-check state. The 150 ms debounce
+/// applies only to a selection change; the version re-check on the
+/// refused branch runs at most once per poll interval and backs off
+/// while the server's answer stays the same, resetting when the
+/// server changes its answer.
+#[derive(Debug)]
+struct VersionBackoff {
+    /// When the next version re-check may go out. The first refused
+    /// tick polls at once.
+    next: Instant,
+    /// The current interval: the poll interval after a changed answer,
+    /// doubling per unchanged answer up to the cap.
+    interval_s: u64,
+    /// A stable fingerprint of the last version answer, so a changed
+    /// server answer resets the interval.
+    last: Option<String>,
+}
+
+/// Whether the refused worker re-checks `GET /v1/version` now. Pure:
+/// the re-check rides its own backing-off timer, never the debounce
+/// slice and never the selection, so a refused server costs one
+/// version call per interval decaying to one per minute. The timer
+/// advances only when the answer is folded (see `note_version_seen`),
+/// so repeated checks inside the interval stay quiet.
+fn version_backoff_due(state: &mut VersionBackoff, now: Instant) -> bool {
+    now >= state.next
+}
+
+/// A stable fingerprint of one version answer: the pair on success,
+/// the failure kind otherwise. Ephemeral error text stays out, so a
+/// flapping message with the same meaning keeps backing off instead
+/// of resetting the interval.
+fn version_fingerprint(answer: &Result<VersionDoc, ClientError>) -> String {
+    match answer {
+        Ok(doc) => format!("ok {} {}", doc.api, doc.schema_version),
+        Err(ClientError::Down(_)) => "down".to_string(),
+        Err(ClientError::Unauthorized) => "unauthorized".to_string(),
+        Err(ClientError::Misdirected) => "misdirected".to_string(),
+        Err(ClientError::UnexpectedNotModified) => "unexpected-304".to_string(),
     }
-    *due = now + Duration::from_secs(poll_s);
-    true
+}
+
+/// Fold one version answer into the backoff. Pure: an unchanged answer
+/// doubles the interval up to the cap; a changed answer resets to the
+/// poll interval. The next re-check waits out the new interval from
+/// the fetch's completion, so a slow server cannot compress the
+/// cadence.
+fn note_version_seen(state: &mut VersionBackoff, done: Instant, fingerprint: &str, poll_s: u64) {
+    if state.last.as_deref() == Some(fingerprint) {
+        state.interval_s = state
+            .interval_s
+            .saturating_mul(2)
+            .min(VERSION_BACKOFF_MAX_S);
+    } else {
+        state.interval_s = poll_s;
+    }
+    state.last = Some(fingerprint.to_string());
+    state.next = done + Duration::from_secs(state.interval_s);
 }
 
 /// The fetch worker: owns the poll timer and feeds answers into the
@@ -205,38 +259,75 @@ fn version_due(due: &mut Instant, now: Instant, poll_s: u64) -> bool {
 /// every poll, so a manual refetch never leaves the worker sending
 /// a stale tag. The refusal flag has one owner too: the main loop
 /// mirrors `App`'s sticky footer into it after every event.
+/// The worker's peek inputs: the mirrored ask slot, the explicit
+/// refresh parking slot, and the wake channel the main loop pings
+/// when either changes.
+struct PeekInputs {
+    slot: Arc<Mutex<Option<korapy_tui::peek::PeekTarget>>>,
+    refresh: Arc<Mutex<Option<korapy_tui::peek::PeekTarget>>>,
+    wake: Receiver<()>,
+}
+
 fn spawn_fetcher(
     tx: Sender<Event>,
     client: Client,
     poll_s: u64,
     etag_slot: Arc<Mutex<Option<String>>>,
     refused: Arc<AtomicBool>,
-    peek_slot: Arc<Mutex<Option<korapy_tui::peek::PeekTarget>>>,
-    peek_refresh: Arc<Mutex<Option<korapy_tui::peek::PeekTarget>>>,
+    peek: PeekInputs,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         // T3: the peek cadence lives here, beside the snapshot poll:
-        // the loop ticks in debounce slices so a selection change
-        // costs one peek call after it rests, a live pane refreshes
-        // on its own cadence, and no ask costs zero calls.
+        // the loop wakes on a selection change or an explicit refresh
+        // and otherwise re-evaluates after the debounce slice, so a
+        // selection change costs one peek call after it rests, a live
+        // pane refreshes on its own cadence, and no ask costs zero
+        // calls. Every fetch stays gated by its pure due decision, so
+        // an early wake never costs an extra call.
         let mut peek_poll = korapy_tui::peek::PeekPoll::default();
         // The first snapshot poll keeps its old cadence (one interval
         // after spawn: the main loop already polled once directly).
         let mut snapshot_due = std::time::Instant::now() + Duration::from_secs(poll_s);
-        // The refused version re-read rides the poll cadence, not the
-        // debounce tick: without this gate a refused server costs a
-        // version GET per 150 ms instead of one per `poll_s`.
-        let mut version_next = std::time::Instant::now();
+        // The refused version re-check rides its own backing-off
+        // timer, never the debounce tick: without this gate a refused
+        // server costs a version GET per wake instead of one per
+        // interval decaying to one per minute. The first refused tick
+        // polls at once.
+        let mut version_backoff = VersionBackoff {
+            next: std::time::Instant::now(),
+            interval_s: poll_s,
+            last: None,
+        };
         let mut wait_s = poll_s;
         loop {
-            thread::sleep(korapy_tui::peek::DEBOUNCE);
+            // The loop sleeps on a channel wait with a timeout, never
+            // a fixed sleep per tick: the main loop wakes it when the
+            // peek ask changes or an explicit refresh parks, and the
+            // timeout bounds every other re-evaluation to the debounce
+            // slice.
+            let _ = peek.wake.recv_timeout(korapy_tui::peek::DEBOUNCE);
+            // The snapshot-clock anchor for this pass: stamping the
+            // next snapshot deadline from here (not from after the
+            // peek fetches below) keeps a slow peek from pushing the
+            // snapshot poll back.
+            let cycle_start = std::time::Instant::now();
             if refused.load(Ordering::SeqCst) {
                 wait_s = poll_s;
-                snapshot_due = std::time::Instant::now() + Duration::from_secs(wait_s);
-                if !version_due(&mut version_next, std::time::Instant::now(), poll_s) {
+                snapshot_due = cycle_start + Duration::from_secs(wait_s);
+                if !version_backoff_due(&mut version_backoff, std::time::Instant::now()) {
                     continue;
                 }
-                let version = client.version().ok();
+                let answer = client.version();
+                let fingerprint = version_fingerprint(&answer);
+                // The backoff counts the fetch from its completion, so
+                // a slow version route cannot compress the cadence.
+                note_version_seen(
+                    &mut version_backoff,
+                    std::time::Instant::now(),
+                    &fingerprint,
+                    poll_s,
+                );
+                let version = answer.ok();
                 if tx.send(Event::Version { version }).is_err() {
                     return;
                 }
@@ -252,21 +343,28 @@ fn spawn_fetcher(
             // event loop and its ticker. The explicit fetch counts
             // toward the refresh cadence, so it never fires
             // back-to-back with the worker's own refresh.
-            if let Some(target) = peek_refresh.lock().unwrap().take() {
+            if let Some(target) = peek.refresh.lock().unwrap().take() {
                 let result = client.peek(&target.repo, target.number, target.role.as_deref(), None);
-                // The cadence counts the fetch from its completion, not
-                // its start: stamping before a slow fetch would let the
-                // next tick fire back-to-back with no idle gap.
-                korapy_tui::peek::note_fetched(
-                    &mut peek_poll,
-                    target.clone(),
-                    std::time::Instant::now(),
-                );
+                // Re-check the ask after the fetch: a selection that
+                // moved mid-fetch leaves the poll state alone, so the
+                // pending arm for the new target survives instead of
+                // re-entering the debounce. Only a still-current
+                // target counts toward the refresh cadence, stamped
+                // from its completion so a slow server still leaves an
+                // idle gap before the next refresh.
+                let current = peek.slot.lock().unwrap().clone();
+                if current.as_ref() == Some(&target) {
+                    korapy_tui::peek::note_fetched(
+                        &mut peek_poll,
+                        target.clone(),
+                        std::time::Instant::now(),
+                    );
+                }
                 if tx.send(Event::PeekFetched { target, result }).is_err() {
                     return;
                 }
             }
-            let ask = peek_slot.lock().unwrap().clone();
+            let ask = peek.slot.lock().unwrap().clone();
             if let Some(target) =
                 korapy_tui::peek::peek_due(&mut peek_poll, ask, std::time::Instant::now())
             {
@@ -303,7 +401,10 @@ fn spawn_fetcher(
                     wait_s = wait_s.saturating_mul(2).min(POLL_BACKOFF_MAX_S);
                 }
             }
-            snapshot_due = std::time::Instant::now() + Duration::from_secs(wait_s);
+            // Stamped from the pass anchor, not from after the peek
+            // fetches above: a slow peek cannot push the snapshot poll
+            // back, and an overrun pass simply fires again at once.
+            snapshot_due = cycle_start + Duration::from_secs(wait_s);
             if tx.send(Event::Fetched(answer)).is_err() {
                 return;
             }
@@ -483,6 +584,11 @@ fn main() {
     println!("{}", footer_line(&app));
 
     let (tx, rx): (Sender<Event>, Receiver<Event>) = mpsc::channel();
+    // T3: the worker's wake channel. The main loop pings it when the
+    // peek ask changes or an explicit refresh parks, so the worker
+    // re-evaluates at once; otherwise it sleeps on the receive with a
+    // debounce timeout (never a fixed sleep per tick).
+    let (wake_tx, wake_rx): (Sender<()>, Receiver<()>) = mpsc::channel();
     let _ticker = spawn_ticker(tx.clone());
     let _fetcher = spawn_fetcher(
         tx.clone(),
@@ -490,8 +596,11 @@ fn main() {
         config.poll_s,
         Arc::clone(&etag_slot),
         Arc::clone(&refused),
-        Arc::clone(&peek_slot),
-        Arc::clone(&peek_refresh),
+        PeekInputs {
+            slot: Arc::clone(&peek_slot),
+            refresh: Arc::clone(&peek_refresh),
+            wake: wake_rx,
+        },
     );
     let _input = spawn_input(tx.clone());
     // Quits break out of the loop so `TerminalGuard` drops (restoring
@@ -505,7 +614,18 @@ fn main() {
         // resolved peek target into the worker's ask slot.
         *etag_slot.lock().unwrap() = app.etag.clone();
         refused.store(is_refused(&app), Ordering::SeqCst);
-        *peek_slot.lock().unwrap() = korapy_tui::peek::ask_for(&app);
+        // Wake the worker only when its ask actually changed: the
+        // debounce still gates the fetch, so rapid motion costs one
+        // call after it rests while an unchanged selection costs
+        // nothing extra.
+        let ask = korapy_tui::peek::ask_for(&app);
+        {
+            let mut slot = peek_slot.lock().unwrap();
+            if *slot != ask {
+                *slot = ask;
+                let _ = wake_tx.send(());
+            }
+        }
         let mut i = 0;
         while i < pending.len() {
             match &pending[i] {
@@ -542,6 +662,9 @@ fn main() {
                         number: *number,
                         role: role.clone(),
                     });
+                    // Wake the worker so the parked refresh is picked
+                    // up at once instead of waiting out the slice.
+                    let _ = wake_tx.send(());
                 }
             }
             i += 1;
@@ -947,23 +1070,154 @@ mod tests {
         assert_eq!(plain_result(&waiting), (refusal, 0));
     }
 
+    fn backoff_at(now: Instant, poll_s: u64) -> VersionBackoff {
+        VersionBackoff {
+            next: now,
+            interval_s: poll_s,
+            last: None,
+        }
+    }
+
+    fn ok_answer() -> Result<VersionDoc, ClientError> {
+        Ok(VersionDoc {
+            api: 1,
+            schema_version: 11,
+        })
+    }
+
     #[test]
     fn refused_version_polls_ride_the_poll_cadence() {
-        // The refused worker ticks every debounce slice: the version
-        // re-read must go out once per poll interval, not once per tick.
+        // The refused worker wakes every debounce slice (and early on
+        // a selection change): the version re-check must go out once
+        // per poll interval, not once per wake. The timer advances
+        // only when the answer folds, so repeated checks inside the
+        // interval stay quiet with no extra GET.
         let poll_s = 5;
         let first = Instant::now();
-        let mut due = first;
-        assert!(version_due(&mut due, first, poll_s));
-        assert_eq!(due, first + Duration::from_secs(poll_s));
+        let mut state = backoff_at(first, poll_s);
         assert!(
-            !version_due(&mut due, first + korapy_tui::peek::DEBOUNCE, poll_s),
+            version_backoff_due(&mut state, first),
+            "the first refused tick polls at once"
+        );
+        // The worker fetches once, then folds the answer: the timer
+        // advances only on the fold, so every later wake inside the
+        // interval stays quiet with no extra GET.
+        let done = first + Duration::from_millis(20);
+        let seen = version_fingerprint(&ok_answer());
+        note_version_seen(&mut state, done, &seen, poll_s);
+        assert!(
+            !version_backoff_due(&mut state, done),
+            "the fold re-arms the timer"
+        );
+        assert!(
+            !version_backoff_due(&mut state, done + korapy_tui::peek::DEBOUNCE),
             "a debounce tick later stays quiet"
         );
-        assert!(version_due(
-            &mut due,
-            first + Duration::from_secs(poll_s) + Duration::from_millis(1),
-            poll_s
+        assert!(
+            !version_backoff_due(
+                &mut state,
+                done + Duration::from_secs(poll_s) - Duration::from_millis(1)
+            ),
+            "no re-check inside the interval"
+        );
+        assert!(version_backoff_due(
+            &mut state,
+            done + Duration::from_secs(poll_s) + Duration::from_millis(1)
         ));
+    }
+
+    #[test]
+    fn an_unchanged_version_answer_backs_off_to_one_per_minute() {
+        // A refused server whose answer never changes decays: 5 s,
+        // 10 s, 20 s, 40 s, then the 60 s cap holds.
+        let poll_s = 5;
+        let first = Instant::now();
+        let mut state = backoff_at(first, poll_s);
+        let seen = version_fingerprint(&ok_answer());
+        // The first refused tick polls at once and folds the poll
+        // interval; every unchanged answer after doubles it.
+        let mut done = first;
+        assert!(version_backoff_due(&mut state, done));
+        note_version_seen(&mut state, done, &seen, poll_s);
+        assert_eq!(state.interval_s, poll_s);
+        for next_interval in [10, 20, 40, 60, 60] {
+            let wait = state.interval_s;
+            assert!(
+                !version_backoff_due(
+                    &mut state,
+                    done + Duration::from_secs(wait) - Duration::from_millis(1)
+                ),
+                "quiet inside the {wait} s step"
+            );
+            done += Duration::from_secs(wait);
+            assert!(
+                version_backoff_due(&mut state, done),
+                "due at the backed-off deadline"
+            );
+            note_version_seen(&mut state, done, &seen, poll_s);
+            assert_eq!(state.interval_s, next_interval);
+        }
+        assert_eq!(state.interval_s, VERSION_BACKOFF_MAX_S);
+        assert_eq!(
+            state.next,
+            done + Duration::from_secs(VERSION_BACKOFF_MAX_S)
+        );
+    }
+
+    #[test]
+    fn a_changed_version_answer_resets_the_backoff() {
+        // The server moves mid-refusal (a rolling upgrade answers a
+        // new pair): the interval resets to the poll interval instead
+        // of holding the backed-off minute.
+        let poll_s = 5;
+        let first = Instant::now();
+        let mut state = backoff_at(first, poll_s);
+        let old = version_fingerprint(&ok_answer());
+        note_version_seen(&mut state, first, &old, poll_s);
+        let backed = first + Duration::from_secs(poll_s);
+        note_version_seen(&mut state, backed, &old, poll_s);
+        assert_eq!(state.interval_s, 10);
+        let moved = version_fingerprint(&Ok(VersionDoc {
+            api: 1,
+            schema_version: 12,
+        }));
+        let done = backed + Duration::from_secs(10);
+        note_version_seen(&mut state, done, &moved, poll_s);
+        assert_eq!(state.interval_s, poll_s, "a changed answer resets");
+        assert_eq!(state.next, done + Duration::from_secs(poll_s));
+        // A repeated failure keeps its own lane too: identical errors
+        // back off together, and a new failure kind resets.
+        let down = version_fingerprint(&Err(ClientError::Down("reset".to_string())));
+        note_version_seen(&mut state, done, &down, poll_s);
+        assert_eq!(state.interval_s, poll_s);
+        note_version_seen(
+            &mut state,
+            done + Duration::from_secs(poll_s),
+            &down,
+            poll_s,
+        );
+        assert_eq!(state.interval_s, 10, "the same failure backs off");
+    }
+
+    #[test]
+    fn no_version_recheck_while_the_interval_holds() {
+        // The backoff takes no selection and no ask: a whole interval
+        // of debounce-slice wakes stays quiet, so an unchanged
+        // selection costs zero version GETs between re-checks.
+        let poll_s = 5;
+        let first = Instant::now();
+        let mut state = backoff_at(first, poll_s);
+        note_version_seen(
+            &mut state,
+            first,
+            &version_fingerprint(&ok_answer()),
+            poll_s,
+        );
+        let mut tick = first;
+        let end = first + Duration::from_secs(poll_s);
+        while tick < end {
+            assert!(!version_backoff_due(&mut state, tick), "quiet at {tick:?}");
+            tick += korapy_tui::peek::DEBOUNCE;
+        }
     }
 }
