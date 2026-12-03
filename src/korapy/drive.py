@@ -3484,6 +3484,21 @@ def _summed_budget(project_budgets) -> _SummedBudget:
     )
 
 
+def _pass_budget_spent(rest_budget, project_budgets) -> bool:
+    """Whether the pass spent its REST budget, whole or sliced. Pure.
+
+    A fully-skipped pass (nothing synced) then exits 1 like the pulls
+    cap, instead of reading as a healthy pass: the `rest budget
+    spent` stderr line names the carry-over, and the exit names the
+    stall. A mid-pass spend that still synced rows stays a success.
+    """
+    if rest_budget is not None and bool(rest_budget.exhausted):
+        return True
+    if project_budgets is not None and bool(_summed_budget(project_budgets).exhausted):
+        return True
+    return False
+
+
 def sync_all(
     store,
     tracker_factory,
@@ -7856,7 +7871,8 @@ def _launching_pass_body(
     counts the listing calls. `rest_budget` (None spends uncapped and
     prints nothing) caps the pass's REST calls through its trackers;
     the pass prints its spend, and a pass past its budget stops its
-    loop reads early while the rest carries to the next pass.
+    loop reads early while the rest carries to the next pass; a pass
+    that syncs nothing past its budget exits 1, like the pulls cap.
     `project_budgets` (None syncs uncapped exactly as before) is
     `{project name: RestBudget}` slicing that allowance between
     projects in `project_order` (None reads name order): a project
@@ -8582,6 +8598,8 @@ def _launching_pass_body(
         return finish(NO, started=started, skipped=skipped)
     if capped:
         return finish(NO, started=started, skipped=skipped)
+    if seen == 0 and _pass_budget_spent(rest_budget, project_budgets):
+        return finish(NO, started=started, skipped=skipped)
     return finish(OK, started=started, skipped=skipped)
 
 
@@ -8745,7 +8763,8 @@ def run_pass(
     the unchecked starts. `rest_budget` (None spends uncapped and
     prints nothing) caps the pass's REST calls through its trackers;
     the pass prints its spend, and a pass past its budget stops its
-    loop reads early while the rest carries to the next pass.
+    loop reads early while the rest carries to the next pass; a pass
+    that syncs nothing past its budget exits 1, like the pulls cap.
     `comments_for` reads one finished research
     ticket's comment bodies for the research finish (None settles no
     research row); `record_event` reports each answered finding as

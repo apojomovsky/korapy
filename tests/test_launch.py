@@ -4088,6 +4088,35 @@ class NoSliceStopgap(unittest.TestCase):
             self.assertNotIn("--slice", options, verb)
 
 
+class ProductionTrackerPriorityTest(unittest.TestCase):
+    """The launch tracker draws the agent share.
+
+    The re-reads are productive, so one public tracker call into a
+    recording bucket asserts ``AGENT_PRIORITY`` reaches ``acquire``.
+    """
+
+    def test_production_tracker_draws_the_agent_share(self):
+        from korapy import launchcli
+        from korapy.github import gh
+        from tests.test_tracker import item_payload
+
+        priorities = []
+
+        class RecordingPacer:
+            def acquire(self, cost=gh.GRAPHQL_CALL_COST, resource=None, priority=None):
+                priorities.append(priority)
+
+            def cooldown(self, seconds):
+                return None
+
+        pacer = RecordingPacer()
+        with mock.patch.object(gh, "_pacer", return_value=pacer):
+            with mock.patch.object(gh, "run", return_value=json.dumps(item_payload(7))):
+                with mock.patch.object(gh, "_default_budget_s", return_value=0):
+                    launchcli._production_tracker().item("acme/app", 7)
+        self.assertEqual(priorities, [gh.AGENT_PRIORITY])
+
+
 class ProductionTrackerCallerTest(unittest.TestCase):
     """The launch tracker tags its calls `launch`.
 
