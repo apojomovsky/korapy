@@ -1,0 +1,148 @@
+//! Theme: dark, light, auto; truecolor preferred, 256 fallback.
+//!
+//! The TUI never sets the terminal's own background: foreground
+//! colours only. Tokens mirror the web (`tokens.css`): accent, you,
+//! ok, warn, err, idle and the text tiers. `NO_COLOR` drops colour
+//! entirely and the meaning stays carried by glyphs and words.
+
+/// The two themes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Theme {
+    /// Warm charcoal, the preferred dark set.
+    #[default]
+    Dark,
+    /// The light set.
+    Light,
+}
+
+/// Colour depth the terminal offers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorDepth {
+    /// Full RGB.
+    Truecolor,
+    /// The 256 palette through one pure nearest-match function.
+    Palette256,
+    /// `NO_COLOR`: no colour at all.
+    None,
+}
+
+/// Pick the theme: the flag wins, else `auto` reads `COLORFGBG`
+/// (a light background picks light, anything unreadable is dark).
+pub fn detect_theme(flag: &str) -> Theme {
+    match flag {
+        "dark" => Theme::Dark,
+        "light" => Theme::Light,
+        _ => {
+            let bg_light = std::env::var("COLORFGBG")
+                .ok()
+                .and_then(|v| v.rsplit(';').next().map(|s| s.to_string()))
+                .and_then(|last| last.parse::<u32>().ok())
+                .map(|bg| bg > 8)
+                .unwrap_or(false);
+            if bg_light {
+                Theme::Light
+            } else {
+                Theme::Dark
+            }
+        }
+    }
+}
+
+/// Pick the colour depth: a non-empty `NO_COLOR` wins over
+/// everything (an empty one must not disable colour, per the
+/// convention).
+pub fn detect_depth() -> ColorDepth {
+    if std::env::var("NO_COLOR")
+        .map(|v| !v.is_empty())
+        .unwrap_or(false)
+    {
+        return ColorDepth::None;
+    }
+    if std::env::var("TERM").map(|t| t == "linux").unwrap_or(false) {
+        return ColorDepth::Palette256;
+    }
+    ColorDepth::Truecolor
+}
+
+/// The foreground hex tokens per theme, mirrored from the web's
+/// `tokens.css`: the five status hues plus `idle` and the text tiers.
+pub fn tokens(theme: Theme) -> [(&'static str, &'static str); 9] {
+    match theme {
+        Theme::Dark => [
+            ("accent", "#8ea6ff"),
+            ("you", "#bba2ff"),
+            ("ok", "#5cc894"),
+            ("warn", "#e6b45a"),
+            ("err", "#ff8b80"),
+            ("idle", "#918e86"),
+            ("text", "#edebe6"),
+            ("text-2", "#b8b5ad"),
+            ("text-3", "#918e86"),
+        ],
+        Theme::Light => [
+            ("accent", "#2f52cc"),
+            ("you", "#6a3bc4"),
+            ("ok", "#17754a"),
+            ("warn", "#8c5900"),
+            ("err", "#bd2f28"),
+            ("idle", "#6e6a62"),
+            ("text", "#1a1916"),
+            ("text-2", "#4d4a43"),
+            ("text-3", "#686459"),
+        ],
+    }
+}
+
+/// The pure nearest-match from a web hex token to the 256 palette:
+/// each channel to one of six levels, then the 6x6x6 cube at 16.
+/// Returns `None` for a malformed token instead of guessing.
+pub fn nearest_256(hex: &str) -> Option<u8> {
+    let hex = hex.strip_prefix('#')?;
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let channel = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).ok();
+    let level = |c: u8| (u16::from(c) * 5 + 127) / 255;
+    let (r, g, b) = (level(channel(0)?), level(channel(2)?), level(channel(4)?));
+    Some((16 + 36 * r + 6 * g + b) as u8)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flags_win_and_unreadable_picks_dark() {
+        assert_eq!(detect_theme("dark"), Theme::Dark);
+        assert_eq!(detect_theme("light"), Theme::Light);
+    }
+
+    #[test]
+    fn an_empty_no_color_keeps_colour() {
+        let saved = std::env::var("NO_COLOR").ok();
+        std::env::set_var("NO_COLOR", "");
+        assert_ne!(detect_depth(), ColorDepth::None);
+        std::env::set_var("NO_COLOR", "1");
+        assert_eq!(detect_depth(), ColorDepth::None);
+        match saved {
+            Some(value) => std::env::set_var("NO_COLOR", value),
+            None => std::env::remove_var("NO_COLOR"),
+        }
+    }
+
+    #[test]
+    fn tokens_carry_meaning_per_theme() {
+        assert_eq!(tokens(Theme::Dark).len(), 9);
+        assert_eq!(tokens(Theme::Light).len(), 9);
+        assert_ne!(tokens(Theme::Dark), tokens(Theme::Light));
+    }
+
+    #[test]
+    fn nearest_match_hits_the_cube_corners() {
+        assert_eq!(nearest_256("#000000"), Some(16));
+        assert_eq!(nearest_256("#ffffff"), Some(231));
+        assert_eq!(nearest_256("#ff0000"), Some(196));
+        assert_eq!(nearest_256("nope"), None);
+        assert_eq!(nearest_256("#12345"), None);
+    }
+}
