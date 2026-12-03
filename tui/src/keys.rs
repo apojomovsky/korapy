@@ -363,8 +363,12 @@ pub fn hint_bar(focus: crate::layout::Pane) -> String {
                 first_key_for(Action::PeekFollow),
                 crate::words::PEEK_WORD
             );
-            let close = format!("{} close", first_key_for(Action::Close));
-            format!("{back}  {panes}  {peek}  {close}  {refetch}  {help}")
+            let back_to_list = format!(
+                "{} {}",
+                first_key_for(Action::Close),
+                crate::words::BACK_TO_LIST_WORD
+            );
+            format!("{back}  {panes}  {peek}  {back_to_list}  {refetch}  {help}")
         }
         Pane::Limits => format!("{back}  {panes}  {refetch}  {help}"),
     }
@@ -618,8 +622,12 @@ mod tests {
             "the peek bar names the closer, got {bar:?}"
         );
         assert!(
-            bar.contains("Esc"),
+            bar.contains("Esc back to list"),
             "the peek bar names the way back, got {bar:?}"
+        );
+        assert!(
+            !bar.contains("close"),
+            "Esc on Home only returns focus, never closes, got {bar:?}"
         );
         let compact = hint_bar_compact(Pane::Peek);
         assert!(compact.contains("p"), "compact keeps `p`, got {compact:?}");

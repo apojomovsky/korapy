@@ -1163,6 +1163,8 @@ mod tests {
     fn home_peek_long_screen_pins_the_lists_first_order() {
         home_peek_long_screen(80, 24, false, "home-peek-long-80x24-unicode.txt");
         home_peek_long_screen(80, 24, true, "home-peek-long-80x24-ascii.txt");
+        home_peek_long_screen(120, 40, false, "home-peek-long-120x40-unicode.txt");
+        home_peek_long_screen(120, 40, true, "home-peek-long-120x40-ascii.txt");
     }
 
     /// The T3 Home matrix with the peek pane open: the three spec

@@ -21,4 +21,4 @@ Peek: repo-b#7 worker running m1 (following)
 19:40:01 tail line 1
 19:40:02 tail line 2
 19:40:03 tail line 3
-q quit  Tab panes  p peek  Esc close  r refetch  ? this help
+q quit  Tab panes  p peek  Esc back to list  r refetch  ? this help

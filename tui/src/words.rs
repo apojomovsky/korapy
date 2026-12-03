@@ -65,6 +65,10 @@ pub const FOLD_WORD: &str = "fold";
 pub const FOLLOW_WORD: &str = "follow";
 /// The hint-bar word for the open peek pane: `p` closes it now.
 pub const PEEK_WORD: &str = "peek";
+/// The hint-bar word for Esc on the open peek pane: Esc only moves
+/// focus back to the list, so the bar names the way back, never a
+/// close. The agent view's Esc really closes, and keeps `close`.
+pub const BACK_TO_LIST_WORD: &str = "back to list";
 
 /// The pre-first-success footer: the sentence plus the address the
 /// TUI is trying (design 2.4).
@@ -357,6 +361,7 @@ mod tests {
             WRONG_TOKEN,
             FOLLOWING,
             PEEK_HELD,
+            BACK_TO_LIST_WORD,
             TERMINAL_TOO_SMALL,
             MOVE_WORD,
         ];

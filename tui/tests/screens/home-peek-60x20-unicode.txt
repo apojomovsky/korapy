@@ -7,14 +7,14 @@ Needs you (7)
   ◆ Agent failed repo-a#40 Land the dashboard fix (5m ago)
   ◆ Stuck repo-a#44 Board says review, no pull open (30h ag…
   ◆ CI failed repo-b#5 Ship the quota tile (50m ago)
-  ◆ Limit blocked repo-a#41 Sync the board twice (not repor…
-  ◆ Doctor deps:example-tool (not reported)
 Running now (4)
   ✕ lost repo-a#41 worker 50m
 > ● running repo-b#7 worker 20m
   ● running repo-a#42 reviewer 30m
-  ✕ failed repo-a#40 worker 1h
-1 ended
 Peek: repo-b#7 worker running m1 (following)
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+19:40:00 curve summary written
+19:40:01 review pass started
+19:40:02 waiting on the checks
+Older lines are in the session file.
 q Tab p Esc r ?

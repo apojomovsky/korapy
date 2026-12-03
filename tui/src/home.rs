@@ -929,11 +929,18 @@ pub fn home_frame(
             body.saturating_add(1)
         }
     };
+    // The open peek pane keeps a minimum of its title, its focus
+    // rule and one body line once drawn, so an exact-fit body never
+    // sizes it to zero rows while it still polls. When the lists
+    // leave less than that, the old minimums own the frame instead
+    // and the lists scroll under the cursor.
+    const PEEK_MIN_BASE: usize = 2;
+    let peek_min = PEEK_MIN_BASE + peek_rule_h;
     let peek_h = if peek.is_empty() {
         0
     } else if fullscreen {
         (peek.len() + peek_rule_h).min(body)
-    } else if lists_natural <= body {
+    } else if lists_natural + peek_min <= body {
         (peek.len() + peek_rule_h).min(body.saturating_sub(lists_natural))
     } else {
         let mut take = (peek.len() + peek_rule_h).min(body.saturating_sub(LISTS_MIN));
@@ -2299,6 +2306,108 @@ mod tests {
                 assert!(
                     lists.contains(&reference),
                     "{width}x{height}: the running-now row {reference:?} stays drawn, got {lists:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn exact_fit_heights_keep_the_focused_peek_drawn_and_polled() {
+        // At exact-fit heights the lists' natural height equals the
+        // body, which once sized the open peek to zero rows while it
+        // still polled. The frame now reserves the title, the focus
+        // rule and one body line, falling through to the scrolling
+        // minimums when the lists leave less than that.
+        use crate::app::App;
+        use crate::model::{PeekDoc, PeekLine};
+        fn open_app() -> App {
+            let mut app = App::default();
+            app.snapshot = Some(fixture_doc());
+            app.footer = Some(crate::app::Footer::Ok { age_s: 3 });
+            app.selected = Some("agent-b2".to_string());
+            app.peek.open = true;
+            app.home = HomeState {
+                focus: Pane::Peek,
+                ..HomeState::default()
+            };
+            app.peek.shown = Some(crate::peek::PeekTarget {
+                repo: "repo-b".to_string(),
+                number: 7,
+                role: Some("worker".to_string()),
+            });
+            app.peek.doc = Some(PeekDoc {
+                state: "ready".to_string(),
+                lines: (0..3)
+                    .map(|n| PeekLine {
+                        at: format!("19:40:0{n}"),
+                        text: format!("tail line {n}"),
+                    })
+                    .collect(),
+                truncated: false,
+            });
+            app
+        }
+        for width in [60u16, 80] {
+            for height in 17u16..=21 {
+                // Open and focused: exactly one focus rule, a title and
+                // at least one body line, and the worker still polls.
+                let app = open_app();
+                let peek =
+                    crate::peek::render(&app.peek, app.snapshot.as_ref(), width as usize, false);
+                let frame = home_frame(
+                    &app.home,
+                    app.snapshot.as_ref(),
+                    app.selected.as_deref(),
+                    3,
+                    width,
+                    height,
+                    false,
+                    &peek,
+                );
+                let rules = [
+                    frame.needs_rule.is_some(),
+                    frame.agents_rule.is_some(),
+                    frame.peek_rule.is_some(),
+                ]
+                .into_iter()
+                .filter(|on| *on)
+                .count();
+                assert_eq!(
+                    rules, 1,
+                    "{width}x{height}: Peek focus draws its own rule only"
+                );
+                assert!(
+                    !frame.peek_title.is_empty(),
+                    "{width}x{height}: the open pane draws a title"
+                );
+                assert!(
+                    !frame.peek_rows.is_empty(),
+                    "{width}x{height}: the open pane draws at least one line"
+                );
+                assert!(
+                    crate::peek::ask_for(&app).is_some(),
+                    "{width}x{height}: the open pane polls"
+                );
+                // Closed: nothing drawn, zero calls.
+                let mut closed = open_app();
+                closed.peek.open = false;
+                let frame = home_frame(
+                    &closed.home,
+                    closed.snapshot.as_ref(),
+                    closed.selected.as_deref(),
+                    3,
+                    width,
+                    height,
+                    false,
+                    &[],
+                );
+                assert!(
+                    frame.peek_title.is_empty() && frame.peek_rows.is_empty(),
+                    "{width}x{height}: the closed pane draws nothing"
+                );
+                assert!(
+                    crate::peek::ask_for(&closed).is_none(),
+                    "{width}x{height}: the closed pane makes zero peek calls"
                 );
             }
         }
