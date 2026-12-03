@@ -1302,13 +1302,14 @@ class PullsIndexMapTest(unittest.TestCase):
 
 
 class MergedSinceTest(unittest.TestCase):
-    """Each repo's closed-pull listing cutoff is the bounded older of.
+    """Each repo's closed-pull listing is cut at its oldest live claim.
 
     The map builder derives the cutoff from the claim starts, per
-    repo: the older of the oldest live claim start and the horizon
-    behind the pass, capped at the hard maximum; a repo with no live
-    claim falls back to the horizon, so a recently merged unclaimed
-    pull still lists.
+    repo: the older of the oldest claim start and the horizon behind
+    the pass bounds the listing (never past the hard maximum), and a
+    repo with no live claim falls back to the horizon, so a recently
+    merged pull still lists instead of starting a fresh round on
+    landed work.
     """
 
     def listing(self, seen):
@@ -1318,33 +1319,32 @@ class MergedSinceTest(unittest.TestCase):
 
         return index_for
 
-    def test_the_oldest_live_claim_beats_a_newer_claim(self):
+    def test_recent_claims_fall_back_to_the_horizon(self):
         seen: dict = {}
         now = 9_000_000.0
         found, calls, limited = drive.linked_pulls_map(
             [("app", 7), ("app", 8)],
             self.listing(seen),
             max_calls=20,
-            claims_by_key={("app", 7): now - 5 * 86400, ("app", 8): now - 60 * 86400},
+            claims_by_key={("app", 7): now - 86400, ("app", 8): now - 2 * 86400},
             now=now,
         )
-        self.assertEqual(seen, {"app": now - 60 * 86400})
+        self.assertEqual(seen, {"app": now - drive.MERGED_SINCE_HORIZON_DAYS * 86400})
         self.assertEqual(found[("app", 7)], ())
         self.assertEqual(calls, 1)
         self.assertFalse(limited)
 
-    def test_each_repo_reads_its_own_cutoff(self):
+    def test_each_repo_reads_its_own_oldest_claim(self):
         seen: dict = {}
         now = 9_000_000.0
         drive.linked_pulls_map(
             [("app", 7), ("api", 2)],
             self.listing(seen),
             max_calls=20,
-            claims_by_key={("app", 7): now - 5 * 86400, ("api", 2): now - 60 * 86400},
+            claims_by_key={("app", 7): now - 60 * 86400, ("api", 2): now - 90 * 86400},
             now=now,
         )
-        horizon = now - drive.MERGED_SINCE_HORIZON_DAYS * 86400
-        self.assertEqual(seen, {"app": horizon, "api": now - 60 * 86400})
+        self.assertEqual(seen, {"app": now - 60 * 86400, "api": now - 90 * 86400})
 
     def test_a_repo_with_no_live_claim_falls_back_to_the_horizon(self):
         seen: dict = {}
@@ -1364,7 +1364,7 @@ class MergedSinceTest(unittest.TestCase):
         drive.linked_pulls_map([("app", 7)], self.listing(seen), max_calls=20, now=now)
         self.assertEqual(seen, {"app": now - drive.MERGED_SINCE_HORIZON_DAYS * 86400})
 
-    def test_a_merge_older_than_the_horizon_but_newer_than_the_claim_lists(self):
+    def test_a_claim_older_than_the_horizon_extends_the_cutoff(self):
         seen: dict = {}
         now = 9_000_000.0
         drive.linked_pulls_map(
@@ -1376,47 +1376,7 @@ class MergedSinceTest(unittest.TestCase):
         )
         self.assertEqual(seen, {"app": now - 60 * 86400})
 
-    def test_an_old_claim_lists_its_in_scope_merge_end_to_end(self):
-        now = 9_000_000.0
-        claim_at = now - 60 * 86400
-        merge_at = now - 40 * 86400
-        pull = LinkedPull(number=9, state="merged", updated_at=merge_at, merged_at=merge_at)
-
-        def index_for(repo, budget, *, merged_since=None):
-            assert merged_since is not None
-            kept = tuple(item for item in (pull,) if item.updated_at >= merged_since)
-            return {7: kept}, 2, True
-
-        found, _, _ = drive.linked_pulls_map(
-            [("app", 7)],
-            index_for,
-            max_calls=20,
-            claims_by_key={("app", 7): claim_at},
-            now=now,
-        )
-        self.assertEqual(found[("app", 7)], (pull,))
-        (row_,) = eligibility.rows_from_items(
-            [board_item(number=7, agent="drive-host-1-x")],
-            pulls_by_key=found,
-            claims_by_key={("app", 7): claim_at},
-        )
-        gated = gate(entry(number=7, kind="fix", row_=row_))
-        self.assertEqual((gated.verdict, gated.code), ("skip", "row"))
-        self.assertIn("merged", gated.reason)
-
-    def test_a_recent_claim_lists_the_horizon(self):
-        seen: dict = {}
-        now = 9_000_000.0
-        drive.linked_pulls_map(
-            [("app", 7)],
-            self.listing(seen),
-            max_calls=20,
-            claims_by_key={("app", 7): now - 86400},
-            now=now,
-        )
-        self.assertEqual(seen, {"app": now - drive.MERGED_SINCE_HORIZON_DAYS * 86400})
-
-    def test_a_claim_older_than_the_maximum_is_capped(self):
+    def test_a_claim_older_than_the_hard_maximum_is_capped(self):
         seen: dict = {}
         now = 9_000_000.0
         drive.linked_pulls_map(
@@ -1427,6 +1387,18 @@ class MergedSinceTest(unittest.TestCase):
             now=now,
         )
         self.assertEqual(seen, {"app": now - drive.MERGED_SINCE_MAX_DAYS * 86400})
+
+    def test_a_recent_claim_falls_back_to_the_horizon(self):
+        seen: dict = {}
+        now = 9_000_000.0
+        drive.linked_pulls_map(
+            [("app", 7)],
+            self.listing(seen),
+            max_calls=20,
+            claims_by_key={("app", 7): now - 86400},
+            now=now,
+        )
+        self.assertEqual(seen, {"app": now - drive.MERGED_SINCE_HORIZON_DAYS * 86400})
 
     def test_the_pass_time_is_a_required_keyword(self):
         for func in (drive.merged_since_for, drive.linked_pulls_map):
@@ -1737,6 +1709,44 @@ class MergedScopeTest(unittest.TestCase):
         gated = gate(entry(number=7, row_=row_))
         self.assertEqual((gated.verdict, gated.code), ("skip", "row"))
         self.assertIn("merged", gated.reason)
+
+    def test_a_merge_older_than_the_horizon_but_newer_than_the_claim_withdraws(self):
+        # The listing cutoff is the older of the oldest live claim and
+        # the horizon behind the pass, so a merge newer than an older
+        # claim lists even when the claim is older than the horizon:
+        # the row carries the pull and the gate withdraws instead of
+        # starting a fresh round on landed work. The listing double
+        # drops merged pulls older than the cutoff the way the real
+        # adapter does.
+        now = 9_000_000.0
+        claim_at = now - 60 * 86400
+        merge_at = now - 40 * 86400
+        pull = LinkedPull(number=9, state="merged", updated_at=merge_at, merged_at=merge_at)
+
+        def index_for(repo, budget, *, merged_since=None):
+            self.assertEqual(merged_since, claim_at)
+            assert merged_since is not None
+            kept = tuple(item for item in (pull,) if item.updated_at >= merged_since)
+            return {7: kept}, 2, True
+
+        found, _, _ = drive.linked_pulls_map(
+            [("app", 7)],
+            index_for,
+            max_calls=20,
+            claims_by_key={("app", 7): claim_at},
+            now=now,
+        )
+        self.assertEqual(found[("app", 7)], (pull,))
+        (row_,) = eligibility.rows_from_items(
+            [board_item(number=7, agent="drive-host-1-x")],
+            pulls_by_key=found,
+            claims_by_key={("app", 7): claim_at},
+        )
+        self.assertEqual(policies.basic([row_], now=1000.0), [])
+        gated = gate(entry(number=7, kind="fix", row_=row_))
+        self.assertEqual((gated.verdict, gated.code), ("skip", "row"))
+        self.assertIn("merged", gated.reason)
+        self.assertIn("pull #9", gated.reason)
 
     def test_the_pull_times_reach_the_row(self):
         (row_,) = self.scoped_rows(self.MERGE_AT)
