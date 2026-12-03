@@ -17,4 +17,4 @@ Running now (5)
   ● running repo-a#42 reviewer 30m
 Limits
 provider-a ████░░░░|░ 42% of cap
-q Tab j/k Enter za r ?
+q Tab j/k Enter za / : r ?

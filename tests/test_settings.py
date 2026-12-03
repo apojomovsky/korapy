@@ -377,6 +377,20 @@ class CoveringRepo(unittest.TestCase):
         self.assertEqual(S.covering_repo(self.ops, self.clone), "app")
 
 
+class AbsClone(unittest.TestCase):
+    """`settings.abs_clone`: the one relative clone-path resolver."""
+
+    def test_relative_resolves_against_the_root(self):
+        self.assertEqual(S.abs_clone("/ops", "main"), "/ops/main")
+
+    def test_relative_dotdot_is_normalized(self):
+        self.assertEqual(S.abs_clone("/ops", "sub/../main"), os.path.normpath("/ops/main"))
+
+    def test_absolute_paths_are_normalized(self):
+        self.assertEqual(S.abs_clone("/ops", "/abs/main"), "/abs/main")
+        self.assertEqual(S.abs_clone("/ops", "/x/../y"), os.path.normpath("/y"))
+
+
 class TomlScalar(unittest.TestCase):
     """The TOML scalar writer lives in one place: `settings.toml_scalar`.
 

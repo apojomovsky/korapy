@@ -1155,30 +1155,50 @@ def check_drive_pass(
 
 
 def check_branch_unknown(view: Mapping[str, object] | None) -> list[Check]:
-    """The `drive-branches` row: warn while a repo has no CI signal.
+    """The `drive-branches` row: warn while a repo has no settled CI signal.
 
     No reading, or the last pass finding every repository with a
-    default-branch signal, carries no row. Otherwise one warn row
-    names the repositories the last pass read as unknown (no posted
-    status and no check run on the default branch head), through the
-    same `no signal on the default branch` wording the pass prints.
-    Warn-only, so the row never flips the exit code on its own:
-    unknown never pauses fresh starts or auto-merge.
+    settled default-branch signal, carries no row. Otherwise one warn
+    row names the repositories the last pass read as unknown (no
+    posted status and no check run on the default branch head),
+    through the same `no signal on the default branch` wording the
+    pass prints, plus the repositories read as still running (runs in
+    flight, no completed failure), through the pass's `still running`
+    wording. Warn-only, so the row never flips the exit code on its
+    own: neither unknown nor running ever pauses fresh starts or
+    auto-merge.
     """
     if view is None or not isinstance(view, dict):
         return []
     repos = view.get("unknown_branches")
-    if not repos:
+    running = view.get("running_branches")
+    if repos is None:
+        repos = []
+    if running is None:
+        running = []
+    if not repos and not running:
         return []
     if not isinstance(repos, list) or not all(isinstance(repo, str) and repo for repo in repos):
         return []
+    if not isinstance(running, list) or not all(isinstance(repo, str) and repo for repo in running):
+        return []
+    parts = []
+    if repos:
+        parts.append(
+            f"no signal on the default branch: {', '.join(repos)} "
+            "(unknown never pauses fresh starts or auto-merge)"
+        )
+    if running:
+        parts.append(
+            f"default branch checks still running: {', '.join(running)} "
+            "(running never pauses fresh starts or auto-merge)"
+        )
     return [
         Check(
             "drive-branches",
             "warn",
-            f"no signal on the default branch: {', '.join(repos)} "
-            "(unknown never pauses fresh starts or auto-merge)",
-            "add CI checks to the default branch, or ignore: unknown never pauses",
+            "; ".join(parts),
+            "add CI checks to the default branch, or ignore: neither unknown nor running pauses",
         )
     ]
 
@@ -2526,7 +2546,7 @@ def _repo_site(
     if not clone:
         repo, problem = syncli.tracker_repo(root, name, resolved, git)
         return repodoctor.RepoSite(name, None, cause=problem, tracker_repo=repo)
-    path = clone if os.path.isabs(clone) else os.path.join(root, clone)
+    path = settings.abs_clone(root, clone)
     try:
         proc = git(["remote", "get-url", "origin"], path)
     except Exception as err:  # noqa: BLE001 - a failed git read is report data
@@ -3145,11 +3165,13 @@ def load_merge_auto_report() -> list[MergeAutoSite] | None:
 def load_pass_view() -> dict | None:
     """The drive pass reading for the live report, or None.
 
-    `{"pending_since": at, "unknown_branches": [...]}` names the last
-    `pass_start` with no `pass_end` after it (`{"pending_since":
-    None}` when every pass finished) plus the repositories the last
-    pass found with no default-branch signal at all (the last
-    `branch_unknown` event's repo list). A missing or unreadable
+    `{"pending_since": at, "unknown_branches": [...],
+    "running_branches": [...]}` names the last `pass_start` with no
+    `pass_end` after it (`{"pending_since": None}` when every pass
+    finished) plus the repositories the last pass found with no
+    default-branch signal at all (the last `branch_unknown` event's
+    repo list) and the repositories found still running (the last
+    `branch_running` event's repo list). A missing or unreadable
     journal is None (no row: with no reading the row cannot judge).
     Blank and corrupt lines are skipped, the way the area report
     reads the same journal. Only the live journal is read: a
@@ -3165,6 +3187,7 @@ def load_pass_view() -> dict | None:
         return None
     pending: float | None = None
     unknown: list = []
+    running: list = []
     for line in raw:
         if not line.strip():
             continue
@@ -3186,7 +3209,11 @@ def load_pass_view() -> dict | None:
             repos = entry.get("repos")
             if isinstance(repos, list) and all(isinstance(repo, str) and repo for repo in repos):
                 unknown = list(repos)
-    return {"pending_since": pending, "unknown_branches": unknown}
+        elif event == "branch_running":
+            repos = entry.get("repos")
+            if isinstance(repos, list) and all(isinstance(repo, str) and repo for repo in repos):
+                running = list(repos)
+    return {"pending_since": pending, "unknown_branches": unknown, "running_branches": running}
 
 
 def load_day_cap_view(resolved=None) -> dict | None:
@@ -3397,8 +3424,8 @@ def load_operator_problems(*, git) -> list[str] | None:
         entries, problem = syncli.repo_operators(project.root, names, git)
         if problem is not None or entries is None:
             return None
-        for _name, (tracker_repo, ops) in entries.items():
-            claims.append((project.name, tracker_repo, ops))
+        for entry_name, (tracker_repo, ops) in entries.items():
+            claims.append((project.name, entry_name, tracker_repo, ops))
     problem = syncli.operator_disagreement(claims)
     return [problem] if problem is not None else []
 

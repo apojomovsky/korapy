@@ -228,7 +228,9 @@ class NextDocumentServing(NextCase):
 
 class NextSourceDiscipline(unittest.TestCase):
     def test_no_dangerous_sinks_or_external_references_in_next_sources(self):
-        for name in ("app.js", "home.js", "words.js", "theme.js", "index.html"):
+        # Every shipped file: a later view ticket must trip this guard,
+        # not slip an innerHTML or style= past it.
+        for name in NEXT_FILES:
             text = next_bytes(name).decode("utf-8")
             if name == "home.js":
                 # The one allowed URL-shaped literal: the SVG element
@@ -254,7 +256,9 @@ class NextSourceDiscipline(unittest.TestCase):
         self.assertTrue("now_iso" in app or '"now"' in app, "freshness reads the snapshot now")
 
     def test_no_inline_style_vector_in_next_sources(self):
-        for name in ("app.js", "home.js", "words.js", "theme.js", "index.html"):
+        # Every shipped file, index.html included: CSP style-src 'self'
+        # silently drops a style= attribute, so the suite must catch it.
+        for name in NEXT_FILES:
             text = next_bytes(name).decode("utf-8")
             self.assertNotIn(".style", text, name)
             self.assertNotIn("style=", text, name)
@@ -326,6 +330,7 @@ class NextSourceDiscipline(unittest.TestCase):
         for match in re.finditer(r"<script\b[^>]*>(.*?)</script>", text, re.S):
             self.assertEqual(match.group(1).strip(), "")
         self.assertNotIn("<style", text)
+        self.assertNotIn("style=", text)
         self.assertIsNone(re.search(r"\son\w+\s*=", text))
 
     def test_stylesheets_load_before_the_theme_script(self):
@@ -379,6 +384,24 @@ class NextSourceDiscipline(unittest.TestCase):
         )
         self.assertIn("formatSpan(state.ageS)", branch)
         self.assertIn("Choose Token to paste it.", body)
+
+    def test_freshness_clock_is_utc_and_names_the_zone(self):
+        app = next_bytes("app.js").decode("utf-8")
+        body = function_body(app, "formatTime")
+        for getter in (".getUTCHours()", ".getUTCMinutes()", ".getUTCSeconds()"):
+            self.assertIn(getter, body)
+        for local in (".getHours()", ".getMinutes()", ".getSeconds()"):
+            self.assertNotIn(local, body)
+        freshness = function_body(app, "renderFreshness")
+        self.assertIn("UTC", freshness)
+
+    def test_agent_route_keeps_the_last_nav_tab_marked(self):
+        app = next_bytes("app.js").decode("utf-8")
+        self.assertIn("lastNavTab", app)
+        body = function_body(app, "renderNav")
+        self.assertIn('"agent"', body)
+        self.assertIn("lastNavTab", body)
+        self.assertIn("aria-current", body)
 
     def test_freshness_uses_the_fixture_time_not_just_now(self):
         shell = next_bytes("index.html").decode("utf-8")

@@ -1624,7 +1624,8 @@ class CmdDriveHubBuildTest(unittest.TestCase):
             "korapy drive: bucket start graphql unknown/330 core unknown/330\n"
             "korapy drive: sync order: blue\n"
             "korapy drive: REST spend 0 call(s) (cap 300)\n"
-            "korapy drive: bucket end graphql unknown/330 core unknown/330\n",
+            "korapy drive: bucket end graphql unknown/330 core unknown/330\n"
+            "korapy drive: revalidated 0 call(s) (304, served from cache)\n",
         )
         self.assertEqual(
             RecordingHub.built, [(url, host_id, os.path.join(self.config, "hub-token"))]
@@ -1697,6 +1698,11 @@ class CmdDriveHubBuildTest(unittest.TestCase):
         self.assertEqual(len(built), 1)
         self.assertIs(seen.get("carried"), built[0])
         built[0].close.assert_called_once_with()
+        # The 304-vs-spent split prints with the pass summary.
+        self.assertIn(
+            "korapy drive: revalidated 0 call(s) (304, served from cache)\n",
+            err.getvalue(),
+        )
 
     def test_non_plan_threads_read_slices_into_trackers_and_pass(self):
         red_ops = os.path.join(self.tmp.name, "red-ops")
@@ -1938,15 +1944,14 @@ class InPassForgePriorityTest(unittest.TestCase):
 
 
 class InPassForgeBranchCacheTest(unittest.TestCase):
-    """`in_pass_forge` hands the pass's branch-name cache to the forge."""
+    """`in_pass_forge` keeps no branch-name cache on the forge."""
 
-    def test_threads_the_within_pass_cache(self):
+    def test_builds_a_forge_with_no_branch_name_cache(self):
         from korapy.github import forge as ghforge
 
-        cache: dict = {}
-        forged = drivehub.in_pass_forge(resolved={"github.transport": "gh"}, branch_cache=cache)
+        forged = drivehub.in_pass_forge(resolved={"github.transport": "gh"})
         self.assertIsInstance(forged, ghforge.GithubForge)
-        self.assertIs(forged._branch_cache, cache)
+        self.assertFalse(hasattr(forged, "_branch_cache"))
 
 
 class DriveReclaimVerbTest(unittest.TestCase):

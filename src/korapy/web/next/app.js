@@ -378,7 +378,9 @@ function bindToken() {
 function formatTime(nowS) {
   const date = new Date(nowS * 1000);
   const pad = (n) => String(n).padStart(2, "0");
-  return pad(date.getHours()) + ":" + pad(date.getMinutes()) + ":" + pad(date.getSeconds());
+  return (
+    pad(date.getUTCHours()) + ":" + pad(date.getUTCMinutes()) + ":" + pad(date.getUTCSeconds())
+  );
 }
 
 // An optional epoch-seconds stamp as a stage age in words, or null
@@ -397,6 +399,7 @@ function stageAge(nowS, stamp) {
 function renderFreshness() {
   // The clock time is bold, as the mockups draw it (`.freshness b`):
   // text nodes only, so the shipped content-security-policy holds.
+  // The clock is UTC so every timezone reads the same fixture time.
   const node = document.getElementById("freshness");
   node.replaceChildren();
   if (state.snapshotNowS === null) {
@@ -405,7 +408,7 @@ function renderFreshness() {
   }
   node.appendChild(document.createTextNode("data as of "));
   const time = document.createElement("b");
-  time.textContent = formatTime(state.snapshotNowS);
+  time.textContent = formatTime(state.snapshotNowS) + " UTC";
   node.appendChild(time);
   node.appendChild(document.createTextNode(", " + formatSpan(state.ageS) + " old"));
 }
@@ -439,8 +442,22 @@ function renderOffline() {
   }
 }
 
+// The last main tab, kept marked while the agent pane is open: the
+// agent route has no tab of its own, so it borrows this one. Home is
+// the default for a direct load on #/a/<id> with no prior tab.
+let lastNavTab = "home";
+
 function renderNav(route) {
-  const tab = route.view === "ticket" ? "tickets" : route.view;
+  let tab;
+  if (route.view === "ticket") {
+    tab = "tickets";
+    lastNavTab = tab;
+  } else if (route.view === "agent") {
+    tab = lastNavTab;
+  } else {
+    tab = route.view;
+    lastNavTab = tab;
+  }
   for (const link of document.querySelectorAll("[data-view]")) {
     if (link.getAttribute("data-view") === tab) {
       link.setAttribute("aria-current", "page");
