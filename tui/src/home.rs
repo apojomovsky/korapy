@@ -1045,6 +1045,12 @@ pub fn home_frame(
         if take == 0 && state.focus == Pane::Peek && body > 0 {
             take = (peek.len() + peek_rule_h).min(body);
         }
+        // The overflow branch keeps the same minimum as the
+        // natural branch: the lists shrink, scroll or hide instead
+        // of the open pane vanishing while it still polls.
+        if take < peek_min {
+            take = peek_min.min(body);
+        }
         take
     };
     // The lists hide entirely when nothing is left (the focused
@@ -2567,11 +2573,24 @@ mod tests {
             });
             app
         }
-        for width in [60u16, 80] {
-            for height in 17u16..=21 {
-                // Open and focused: exactly one focus rule, a title and
-                // at least one body line, and the worker still polls.
-                let app = open_app();
+        // The small heights overflow the lists, so the wide sizes
+        // only sweep the lower half where the overflow branch runs.
+        let sizes: Vec<(u16, u16)> = [60u16, 80]
+            .into_iter()
+            .flat_map(|width| (12u16..=21).map(move |height| (width, height)))
+            .chain(
+                [100u16, 120]
+                    .into_iter()
+                    .flat_map(|width| (12u16..=16).map(move |height| (width, height))),
+            )
+            .collect();
+        for (width, height) in sizes {
+            // Open, focus on the pane and on a list: exactly one
+            // focus rule, a title and at least one body line, and
+            // the worker still polls while the pane is drawn.
+            for focus in [Pane::Peek, Pane::Agents] {
+                let mut app = open_app();
+                app.home.focus = focus;
                 let peek =
                     crate::peek::render(&app.peek, app.snapshot.as_ref(), width as usize, false);
                 let frame = home_frame(
@@ -2593,45 +2612,42 @@ mod tests {
                 .into_iter()
                 .filter(|on| *on)
                 .count();
-                assert_eq!(
-                    rules, 1,
-                    "{width}x{height}: Peek focus draws its own rule only"
-                );
+                assert_eq!(rules, 1, "{width}x{height} {focus:?}: one focus rule only");
                 assert!(
                     !frame.peek_title.is_empty(),
-                    "{width}x{height}: the open pane draws a title"
+                    "{width}x{height} {focus:?}: the open pane draws a title"
                 );
                 assert!(
                     !frame.peek_rows.is_empty(),
-                    "{width}x{height}: the open pane draws at least one line"
+                    "{width}x{height} {focus:?}: the open pane draws at least one line"
                 );
                 assert!(
                     crate::peek::ask_for(&app).is_some(),
-                    "{width}x{height}: the open pane polls"
-                );
-                // Closed: nothing drawn, zero calls.
-                let mut closed = open_app();
-                closed.peek.open = false;
-                let frame = home_frame(
-                    &closed.home,
-                    closed.snapshot.as_ref(),
-                    closed.selected.as_deref(),
-                    3,
-                    width,
-                    height,
-                    false,
-                    &[],
-                    "",
-                );
-                assert!(
-                    frame.peek_title.is_empty() && frame.peek_rows.is_empty(),
-                    "{width}x{height}: the closed pane draws nothing"
-                );
-                assert!(
-                    crate::peek::ask_for(&closed).is_none(),
-                    "{width}x{height}: the closed pane makes zero peek calls"
+                    "{width}x{height} {focus:?}: the open pane polls"
                 );
             }
+            // Closed: nothing drawn, zero calls.
+            let mut closed = open_app();
+            closed.peek.open = false;
+            let frame = home_frame(
+                &closed.home,
+                closed.snapshot.as_ref(),
+                closed.selected.as_deref(),
+                3,
+                width,
+                height,
+                false,
+                &[],
+                "",
+            );
+            assert!(
+                frame.peek_title.is_empty() && frame.peek_rows.is_empty(),
+                "{width}x{height}: the closed pane draws nothing"
+            );
+            assert!(
+                crate::peek::ask_for(&closed).is_none(),
+                "{width}x{height}: the closed pane makes zero peek calls"
+            );
         }
     }
 }

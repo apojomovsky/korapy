@@ -1701,38 +1701,51 @@ mod tests {
         // so focus is never lost and never parks on a hidden peek.
         // The frame mirrors the draw path (peek lines ride along
         // while open, the lists alone while closed).
-        let mut app = app_with_snapshot();
-        app.snapshot = Some(snapshot_with_agent("agent-a9", "repo-a", 41, "worker"));
-        app.selected = Some("agent-a9".to_string());
-        for key in ["p", "Tab", "Tab", "Tab", "g", "p", "Esc", "p", "Shift-Tab"] {
-            press(&mut app, key);
-            let peek = if app.peek.open {
-                peek::render(&app.peek, app.snapshot.as_ref(), 80, false)
-            } else {
-                Vec::new()
-            };
-            let frame = home::home_frame(
-                &app.home,
-                app.snapshot.as_ref(),
-                app.selected.as_deref(),
-                0,
-                80,
-                24,
-                false,
-                &peek,
-                "",
-            );
-            let rules = usize::from(frame.needs_rule.is_some())
-                + usize::from(frame.agents_rule.is_some())
-                + usize::from(frame.peek_rule.is_some());
-            assert_eq!(
-                rules, 1,
-                "after {key:?}: one rule, focus {:?} open {}, got {frame:?}",
-                app.home.focus, app.peek.open,
-            );
+        // The walk repeats at every swept size, so the small
+        // heights that overflow the lists keep the same promise.
+        let sizes: Vec<(u16, u16)> = [60u16, 80]
+            .into_iter()
+            .flat_map(|width| (12u16..=21).map(move |height| (width, height)))
+            .chain(
+                [100u16, 120]
+                    .into_iter()
+                    .flat_map(|width| (12u16..=16).map(move |height| (width, height))),
+            )
+            .collect();
+        for (width, height) in sizes {
+            let mut app = app_with_snapshot();
+            app.snapshot = Some(snapshot_with_agent("agent-a9", "repo-a", 41, "worker"));
+            app.selected = Some("agent-a9".to_string());
+            for key in ["p", "Tab", "Tab", "Tab", "g", "p", "Esc", "p", "Shift-Tab"] {
+                press(&mut app, key);
+                let peek = if app.peek.open {
+                    peek::render(&app.peek, app.snapshot.as_ref(), width as usize, false)
+                } else {
+                    Vec::new()
+                };
+                let frame = home::home_frame(
+                    &app.home,
+                    app.snapshot.as_ref(),
+                    app.selected.as_deref(),
+                    0,
+                    width,
+                    height,
+                    false,
+                    &peek,
+                    "",
+                );
+                let rules = usize::from(frame.needs_rule.is_some())
+                    + usize::from(frame.agents_rule.is_some())
+                    + usize::from(frame.peek_rule.is_some());
+                assert_eq!(
+                    rules, 1,
+                    "{width}x{height} after {key:?}: one rule, focus {:?} open {}, got {frame:?}",
+                    app.home.focus, app.peek.open,
+                );
+            }
+            assert!(!app.peek.open, "the walk ends with the pane closed");
+            assert_eq!(app.home.focus, crate::layout::Pane::NeedsYou);
         }
-        assert!(!app.peek.open, "the walk ends with the pane closed");
-        assert_eq!(app.home.focus, crate::layout::Pane::NeedsYou);
     }
 
     #[test]
