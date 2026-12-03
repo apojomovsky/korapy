@@ -349,12 +349,40 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
             vec![Effect::Quit(0)]
         }
         Some(Action::Close) => {
-            app.screen = Screen::Home;
+            // Esc closes the help overlay first and never quits; with
+            // no overlay open it closes the agent view, like before.
+            if app.home.show_help {
+                app.home.show_help = false;
+            } else {
+                app.screen = Screen::Home;
+            }
             Vec::new()
         }
         Some(Action::Open) => {
-            if app.screen == Screen::Home && app.selected.is_some() {
-                app.screen = Screen::Agent;
+            // Enter on a needs-you item jumps to its agent row first
+            // (doctor and limit items, which name no ticket, open the
+            // Limits pane instead); Enter on an agent row opens the
+            // full-screen agent view. T3 owns peek fetching, so a peek
+            // focus stays quiet here.
+            if app.screen == Screen::Home {
+                if app.home.focus == crate::layout::Pane::NeedsYou {
+                    match home::need_enter_target(
+                        app.snapshot.as_ref(),
+                        app.home.need_cursor,
+                        app.home.fold_ended,
+                    ) {
+                        home::NeedTarget::Agent(id) => {
+                            app.selected = Some(id);
+                            app.home.focus = crate::layout::Pane::Agents;
+                        }
+                        home::NeedTarget::Limits => {
+                            app.home.focus = crate::layout::Pane::Limits;
+                        }
+                        home::NeedTarget::None => {}
+                    }
+                } else if app.home.focus == crate::layout::Pane::Agents && app.selected.is_some() {
+                    app.screen = Screen::Agent;
+                }
             }
             Vec::new()
         }
@@ -362,21 +390,32 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
         Some(action @ (Action::PeekFollow | Action::JumpPeek)) => {
             peek::on_action(&mut app.peek, action)
         }
-        // T5 owns the help overlay and the `:` command line: it
-        // replaces this arm with its dispatcher. Unmapped keys stay
-        // quiet.
-        Some(Action::Help) | Some(Action::CommandLine) | None => Vec::new(),
+        // T5 owns the `:` command line: it replaces that arm with
+        // its dispatcher. Unmapped keys stay quiet.
+        Some(Action::CommandLine) | None => Vec::new(),
         Some(home_action @ (Action::MoveUp | Action::MoveDown)) => {
-            // A count rides along into the motion: `5j` reaches the
-            // Home slot as one counted motion, so T2 moves five rows
-            // without editing this arm.
-            let home_action = match count {
-                Some(n) => Action::MoveCount(n),
-                None => home_action,
+            // A count rides along into the motion with its direction:
+            // `5j` reaches the Home slot as down five, `5k` as up
+            // five. Any other action spends the pending count by
+            // resolving alone.
+            let home_action = match (home_action, count) {
+                (Action::MoveUp, Some(n)) => Action::MoveCount(-(n as i32)),
+                (Action::MoveDown, Some(n)) => Action::MoveCount(n as i32),
+                (action, _) => action,
             };
-            home::on_action(&mut app.home, home_action)
+            home::on_action(
+                &mut app.home,
+                &mut app.selected,
+                app.snapshot.as_ref(),
+                home_action,
+            )
         }
-        Some(home_action) => home::on_action(&mut app.home, home_action),
+        Some(home_action) => home::on_action(
+            &mut app.home,
+            &mut app.selected,
+            app.snapshot.as_ref(),
+            home_action,
+        ),
     }
 }
 
@@ -463,6 +502,11 @@ impl App {
                 self.snapshot = Some(*snapshot);
                 self.etag = etag;
                 self.missed = 0;
+                // A fresh snapshot reclamps the Home selection: an id
+                // that is still visible survives, anything else falls
+                // back to the first visible row, so the cursor never
+                // points past the list.
+                home::ensure_selection(&mut self.home, &mut self.selected, self.snapshot.as_ref());
                 if changed || !matches!(self.footer, Some(Footer::SchemaWarning { .. })) {
                     self.footer = Some(Footer::Ok { age_s: 0 });
                 }
@@ -541,8 +585,66 @@ mod tests {
     }
 
     #[test]
-    fn enter_opens_the_agent_view_and_a_miss_keeps_the_screen() {
+    fn esc_closes_the_help_overlay_first_and_never_quits() {
         let mut app = app_with_snapshot();
+        assert_eq!(press(&mut app, "?"), Vec::new());
+        assert!(app.home.show_help);
+        assert_eq!(press(&mut app, "Esc"), Vec::new());
+        assert!(!app.home.show_help);
+        assert!(!app.quit);
+        assert_eq!(app.screen, Screen::Home);
+    }
+
+    #[test]
+    fn enter_on_needs_you_jumps_to_the_agent_row_first() {
+        use crate::layout::Pane;
+        use crate::model::Section;
+        let mut app = app_with_snapshot();
+        app.snapshot = Some(crate::model::Snapshot {
+            agents: Some(Section::Data(vec![crate::model::AgentRow {
+                id: Some("agent-a9".to_string()),
+                repo: Some("repo-a".to_string()),
+                number: Some(41),
+                ..Default::default()
+            }])),
+            needs_you: Some(Section::Data(crate::model::NeedsYou {
+                items: vec![crate::model::NeedsYouItem {
+                    kind: Some("agent-lost".to_string()),
+                    ref_: Some("repo-a#41".to_string()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        app.selected = None;
+        assert_eq!(app.home.focus, Pane::NeedsYou);
+        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert_eq!(app.selected.as_deref(), Some("agent-a9"));
+        assert_eq!(app.home.focus, Pane::Agents);
+        assert_eq!(app.screen, Screen::Home, "the first Enter jumps, not opens");
+        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert_eq!(
+            app.screen,
+            Screen::Agent,
+            "the second Enter opens the agent view"
+        );
+    }
+
+    #[test]
+    fn enter_opens_the_agent_view_and_a_miss_keeps_the_screen() {
+        use crate::layout::Pane;
+        let mut app = app_with_snapshot();
+        // Enter on the Needs-you pane jumps first: with no items it
+        // stays Home instead of opening the agent view.
+        update(
+            &mut app,
+            Event::Key {
+                key: "Enter".into(),
+            },
+        );
+        assert_eq!(app.screen, Screen::Home);
+        app.home.focus = Pane::Agents;
         update(
             &mut app,
             Event::Key {
@@ -681,18 +783,59 @@ mod tests {
         )
     }
 
+    fn app_with_agents() -> App {
+        use crate::layout::Pane;
+        use crate::model::{AgentRow, Section};
+        let rows = ["agent-a1", "agent-a2", "agent-a3"]
+            .iter()
+            .map(|id| AgentRow {
+                id: Some(id.to_string()),
+                status: Some("running".to_string()),
+                ..Default::default()
+            })
+            .collect();
+        let mut app = App {
+            snapshot: Some(Snapshot {
+                agents: Some(Section::Data(rows)),
+                ..Default::default()
+            }),
+            footer: Some(Footer::Ok { age_s: 0 }),
+            selected: Some("agent-a1".to_string()),
+            ..Default::default()
+        };
+        app.home.focus = Pane::Agents;
+        app.home.fold_ended = false;
+        app
+    }
+
     #[test]
     fn a_count_turns_a_step_motion_into_a_counted_one() {
         // `5j` parks the count, then resolves through the key table
         // as one counted motion: the 5 rides along into the Home
-        // slot instead of evaporating.
-        let mut app = app_with_snapshot();
+        // slot instead of evaporating, clamped to the last row.
+        let mut app = app_with_agents();
         assert_eq!(press(&mut app, "5"), Vec::new());
         assert_eq!(app.keys.count, Some(5));
         assert_eq!(press(&mut app, "j"), Vec::new());
         assert_eq!(app.keys.count, None, "the count clears once used");
         assert_eq!(app.keys.prefix, None);
-        assert_eq!(app.home.last_count, Some(5), "the count reaches the motion");
+        assert_eq!(
+            app.selected.as_deref(),
+            Some("agent-a3"),
+            "the count reaches the motion"
+        );
+        assert!(!app.quit);
+    }
+
+    #[test]
+    fn a_count_carries_its_direction() {
+        // `5k` from the last row moves up five, clamped to the first
+        // row: counts keep the direction of their motion.
+        let mut app = app_with_agents();
+        app.selected = Some("agent-a3".to_string());
+        assert_eq!(press(&mut app, "5"), Vec::new());
+        assert_eq!(press(&mut app, "k"), Vec::new());
+        assert_eq!(app.selected.as_deref(), Some("agent-a1"));
         assert!(!app.quit);
     }
 
@@ -701,14 +844,16 @@ mod tests {
         // Section 3 allows counts on `j`/`k` only: `5G` jumps to the
         // last row and spends the count doing it, so a later `j`
         // moves one row instead of five.
-        let mut app = app_with_snapshot();
+        let mut app = app_with_agents();
         assert_eq!(press(&mut app, "5"), Vec::new());
         assert_eq!(press(&mut app, "G"), Vec::new());
         assert_eq!(app.keys.count, None, "a non-step action clears the count");
-        assert_eq!(press(&mut app, "j"), Vec::new());
+        assert_eq!(app.selected.as_deref(), Some("agent-a3"));
+        assert_eq!(press(&mut app, "k"), Vec::new());
         assert_eq!(
-            app.home.last_count, None,
-            "`5G` then `j` moves one row, not five"
+            app.selected.as_deref(),
+            Some("agent-a2"),
+            "`5G` then `k` moves one row, not five"
         );
         assert!(!app.quit);
     }
@@ -717,17 +862,21 @@ mod tests {
     fn a_lone_zero_starts_no_count() {
         // `0` alone carries no count: `0j` is one single step, while
         // the `0` in `10j` still extends the pending count to ten.
-        let mut app = app_with_snapshot();
+        let mut app = app_with_agents();
         assert_eq!(press(&mut app, "0"), Vec::new());
         assert_eq!(app.keys.count, None, "a lone `0` parks no count");
         assert_eq!(press(&mut app, "j"), Vec::new());
-        assert_eq!(app.home.last_count, None);
-        let mut app = app_with_snapshot();
+        assert_eq!(app.selected.as_deref(), Some("agent-a2"));
+        let mut app = app_with_agents();
         assert_eq!(press(&mut app, "1"), Vec::new());
         assert_eq!(press(&mut app, "0"), Vec::new());
         assert_eq!(app.keys.count, Some(10));
         assert_eq!(press(&mut app, "j"), Vec::new());
-        assert_eq!(app.home.last_count, Some(10));
+        assert_eq!(
+            app.selected.as_deref(),
+            Some("agent-a3"),
+            "ten steps clamp to the last row"
+        );
         assert!(!app.quit);
     }
 
@@ -758,11 +907,17 @@ mod tests {
 
     #[test]
     fn za_folds_through_the_home_slot_and_p_pins_peek() {
+        // Ended rows fold by default; `za` unfolds them, `za` again
+        // folds them back.
         let mut app = app_with_snapshot();
+        assert!(app.home.fold_ended, "ended rows fold by default");
         assert_eq!(press(&mut app, "z"), Vec::new());
         assert_eq!(app.keys.prefix, Some('z'));
         assert_eq!(press(&mut app, "a"), Vec::new());
-        assert!(app.home.fold_ended, "`za` toggles the home fold");
+        assert!(!app.home.fold_ended, "`za` unfolds the ended rows");
+        assert_eq!(press(&mut app, "z"), Vec::new());
+        assert_eq!(press(&mut app, "a"), Vec::new());
+        assert!(app.home.fold_ended, "`za` folds them again");
         assert_eq!(press(&mut app, "p"), Vec::new());
         assert!(app.peek.following, "`p` pins peek to the selection");
     }

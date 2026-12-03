@@ -15,6 +15,7 @@ use ratatui::Terminal;
 
 use crate::app::{App, Footer};
 use crate::layout::{breakpoint, Breakpoint};
+use crate::model::Snapshot;
 use crate::theme::Theme;
 use crate::words;
 
@@ -31,8 +32,14 @@ pub fn clean(text: &str) -> String {
 /// The as-of line from the snapshot's own `now`, with the age the
 /// 1 Hz ticker keeps in the footer.
 fn as_of_line(app: &App) -> String {
-    let age_s = app.footer_age().unwrap_or(0);
-    match &app.snapshot {
+    title_for(app.snapshot.as_ref(), app.footer_age().unwrap_or(0))
+}
+
+/// The title line for a snapshot and an as-of age: the host plus
+/// the freshness the ticker keeps. T2's Home title shares this one
+/// function with the footer, so the two can never disagree.
+pub(crate) fn title_for(snapshot: Option<&Snapshot>, age_s: u64) -> String {
+    match snapshot {
         Some(doc) => match &doc.fleet_header {
             Some(header) => {
                 let host = clean(header.host.as_deref().unwrap_or(words::UNKNOWN_HOST));
@@ -77,22 +84,51 @@ pub fn footer_line(app: &App) -> String {
     }
 }
 
-/// Stub: the header area renders the host and freshness.
+/// The header area: the host and freshness, shared with the title
+/// line T2's Home builders print.
 pub fn render_header(app: &App, _theme: Theme) -> String {
-    // T2 formats its rows through `clean`, like the footer does.
     footer_line(app)
 }
 
-/// Stub: the Needs-you pane (T2 owns the rows).
-pub fn render_needs_you(_app: &App) -> String {
-    // T2 formats its rows through `clean`, like the footer does.
-    words::NEEDS_YOU_TITLE.to_string()
+/// The Needs-you pane lines joined for the buffer T5 draws: every
+/// row formats only what the snapshot sent.
+pub fn render_needs_you(app: &App) -> String {
+    let now = app
+        .snapshot
+        .as_ref()
+        .and_then(|doc| doc.fleet_header.as_ref())
+        .and_then(|header| header.now);
+    match &app.snapshot {
+        Some(doc) => {
+            let block = crate::home::home_needs_block(&app.home, doc, now, false);
+            block.join("\n")
+        }
+        None => words::NEEDS_YOU_TITLE.to_string(),
+    }
 }
 
-/// Stub: the Running-now pane (T2 owns the rows).
-pub fn render_agents(_app: &App) -> String {
-    // T2 formats its rows through `clean`, like the footer does.
-    words::AGENTS_TITLE.to_string()
+/// The Running-now pane lines joined for the buffer T5 draws:
+/// snapshot order with the server-sent status word per row.
+pub fn render_agents(app: &App) -> String {
+    let now = app
+        .snapshot
+        .as_ref()
+        .and_then(|doc| doc.fleet_header.as_ref())
+        .and_then(|header| header.now);
+    match &app.snapshot {
+        Some(doc) => {
+            let block = crate::home::home_agents_block(
+                &app.home,
+                doc,
+                app.selected.as_deref(),
+                now,
+                false,
+                false,
+            );
+            block.join("\n")
+        }
+        None => words::AGENTS_TITLE.to_string(),
+    }
 }
 
 /// Stub: the peek pane (T3 owns the text, cleaned through `clean`).

@@ -83,6 +83,42 @@ pub const SKELETON_TITLE: &str = "korapy-tui skeleton";
 pub const NEEDS_YOU_TITLE: &str = "Needs you";
 pub const AGENTS_TITLE: &str = "Running now";
 pub const PEEK_TITLE: &str = "Peek";
+/// The verdict fallback when the snapshot carries no sentence (the
+/// web's `verdictSection` fallback, reused verbatim).
+pub const VERDICT_UNAVAILABLE: &str = "The verdict is unavailable.";
+/// The age fallback when the snapshot names no timestamp (the web's
+/// `formatAge`/`formatDuration` fallback, reused verbatim).
+pub const NOT_REPORTED: &str = "not reported";
+/// The ticket fallback when a row names no repo and number (the
+/// web's `ticketRef` fallback, reused verbatim).
+pub const NO_TICKET: &str = "no ticket";
+/// The role fallback when a row names none (the web's running-row
+/// fallback, reused verbatim).
+pub const ROLE_NOT_RECORDED: &str = "role not recorded";
+/// The needs-you fallback when the section failed to build (the
+/// web's needs-section fallback, reused verbatim).
+pub const LIST_FAILED: &str = "The list failed to build.";
+/// The running-now fallback when the section failed to build (the
+/// web's running-section fallback, reused verbatim).
+pub const AGENTS_FAILED: &str = "The agent list failed to build.";
+/// The data-problem lead word (the web's `problemNotices` lead).
+pub const DATA_PROBLEM: &str = "Data problem";
+
+/// One data-problem line per unreadable source behind the verdict
+/// and limits cards (the web's `problemNotices` sentence).
+pub fn data_problem_line(section: &str) -> String {
+    format!("{DATA_PROBLEM}: the {section} section failed to build; its numbers are missing below.")
+}
+
+/// The folded ended-rows line: one line for every ended row (`za`
+/// unfolds them).
+pub fn ended_line(count: usize) -> String {
+    if count == 1 {
+        "1 ended".to_string()
+    } else {
+        format!("{count} ended")
+    }
+}
 
 /// The down line for an age phrase (`never`, `3 s ago`).
 pub fn down_line(age: &str) -> String {
@@ -208,6 +244,34 @@ mod tests {
                 assert!(!line.contains(banned), "{line:?} carries banned {banned:?}");
             }
         }
+    }
+
+    #[test]
+    fn t2_fallbacks_carry_no_banned_word() {
+        let table = [
+            VERDICT_UNAVAILABLE,
+            NOT_REPORTED,
+            NO_TICKET,
+            ROLE_NOT_RECORDED,
+            LIST_FAILED,
+            AGENTS_FAILED,
+            DATA_PROBLEM,
+        ];
+        for word in table {
+            for banned in BANNED {
+                assert!(!word.contains(banned), "{word:?} carries banned {banned:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn t2_composed_lines_read_exactly() {
+        assert_eq!(
+            data_problem_line("agents"),
+            "Data problem: the agents section failed to build; its numbers are missing below."
+        );
+        assert_eq!(ended_line(1), "1 ended");
+        assert_eq!(ended_line(2), "2 ended");
     }
 
     #[test]

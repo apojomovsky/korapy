@@ -236,15 +236,51 @@ fn spawn_fetcher(
     })
 }
 
-/// The input thread: keypresses into the one channel. T2 owns key
-/// decoding; the skeleton parks the thread so the three-thread
-/// shape (input, fetch worker, ticker) exists over one channel.
+/// Decode one terminal keypress to the key-table string the pure
+/// core resolves (`j`, `gg`, `Ctrl-d`, `Enter`, ...). Anything the
+/// version 1 table never names (Alt chords, function keys, `Left`)
+/// reads as no key, so the core never sees it.
+fn decode_key(key: crossterm::event::KeyEvent) -> Option<String> {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    if key.modifiers.intersects(
+        KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::HYPER | KeyModifiers::META,
+    ) {
+        return None;
+    }
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    match key.code {
+        KeyCode::Enter if !ctrl => Some("Enter".to_string()),
+        KeyCode::Esc if !ctrl => Some("Esc".to_string()),
+        KeyCode::Tab if !ctrl => Some("Tab".to_string()),
+        KeyCode::BackTab => Some("Shift-Tab".to_string()),
+        KeyCode::Up if !ctrl => Some("Up".to_string()),
+        KeyCode::Down if !ctrl => Some("Down".to_string()),
+        KeyCode::PageUp => Some("PgUp".to_string()),
+        KeyCode::PageDown => Some("PgDn".to_string()),
+        KeyCode::Char('c' | 'C') if ctrl => Some("Ctrl-C".to_string()),
+        KeyCode::Char('d' | 'D') if ctrl => Some("Ctrl-d".to_string()),
+        KeyCode::Char('u' | 'U') if ctrl => Some("Ctrl-u".to_string()),
+        KeyCode::Char(c) if !ctrl => Some(c.to_string()),
+        _ => None,
+    }
+}
+
+/// The input thread: keypresses into the one channel. Raw mode (held
+/// by the terminal guard) turns `Ctrl-C` into a key event instead of
+/// a signal, so the core's `QuitNow` arm always quits at once.
 fn spawn_input(tx: Sender<Event>) -> thread::JoinHandle<()> {
-    thread::spawn(move || {
-        let _held = tx;
-        // Park until the process exits: T2 replaces this with the
-        // key reader sending Key and Quit events.
-        thread::park();
+    thread::spawn(move || loop {
+        match crossterm::event::read() {
+            Ok(crossterm::event::Event::Key(key)) => {
+                if let Some(name) = decode_key(key) {
+                    if tx.send(Event::Key { key: name }).is_err() {
+                        return;
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(_) => return,
+        }
     })
 }
 
@@ -462,9 +498,61 @@ fn is_refused(app: &App) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
     use std::thread;
+
+    fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, modifiers)
+    }
+
+    #[test]
+    fn every_version_1_key_decodes_and_nothing_else_reaches_the_core() {
+        use KeyCode::*;
+        let plain = KeyModifiers::NONE;
+        for (code, modifiers, want) in [
+            (Char('j'), plain, "j"),
+            (Char('k'), plain, "k"),
+            (Char('q'), plain, "q"),
+            (Char('G'), plain, "G"),
+            (Char('?'), plain, "?"),
+            (Char('/'), plain, "/"),
+            (Char(':'), plain, ":"),
+            (Char('5'), plain, "5"),
+            (Enter, plain, "Enter"),
+            (Esc, plain, "Esc"),
+            (Tab, plain, "Tab"),
+            (Up, plain, "Up"),
+            (Down, plain, "Down"),
+            (PageUp, plain, "PgUp"),
+            (PageDown, plain, "PgDn"),
+        ] {
+            assert_eq!(decode_key(key(code, modifiers)).as_deref(), Some(want));
+        }
+        assert_eq!(
+            decode_key(key(KeyCode::BackTab, plain)).as_deref(),
+            Some("Shift-Tab")
+        );
+        let ctrl = KeyModifiers::CONTROL;
+        assert_eq!(
+            decode_key(key(KeyCode::Char('c'), ctrl)).as_deref(),
+            Some("Ctrl-C")
+        );
+        assert_eq!(
+            decode_key(key(KeyCode::Char('d'), ctrl)).as_deref(),
+            Some("Ctrl-d")
+        );
+        assert_eq!(
+            decode_key(key(KeyCode::Char('u'), ctrl)).as_deref(),
+            Some("Ctrl-u")
+        );
+        // Kept out of version 1: Alt chords, function keys and the
+        // arrow the table never names never reach the core.
+        assert_eq!(decode_key(key(Char('j'), KeyModifiers::ALT)), None);
+        assert_eq!(decode_key(key(KeyCode::F(1), plain)), None);
+        assert_eq!(decode_key(key(KeyCode::Left, plain)), None);
+    }
 
     fn response(status: &str, body: &str) -> Vec<u8> {
         format!(
