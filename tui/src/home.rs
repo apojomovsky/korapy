@@ -148,10 +148,9 @@ pub fn loop_chip(snapshot: &Snapshot) -> Option<String> {
     None
 }
 
-/// The error-capable sections in `snapshot.ERROR_SECTIONS` order
-/// (the web reads the same set through its own `HOME_SECTIONS`
-/// list): one data-problem line per unreadable source behind the
-/// verdict and limits cards.
+/// The error-capable sections (the `snapshot.ERROR_SECTIONS` set):
+/// one data-problem line per unreadable source behind the verdict
+/// and limits cards.
 const PROBLEM_ORDER: [&str; 9] = [
     "agents",
     "tickets",
@@ -1005,6 +1004,12 @@ mod tests {
         assert!(lines[1].contains("needs_you"), "got {lines:?}");
         let needs = home_needs_block(&HomeState::default(), &broken, None, false).join("\n");
         assert!(needs.contains(words::LIST_FAILED), "got {needs:?}");
+        let agents =
+            home_agents_block(&HomeState::default(), &broken, None, None, false, false).join("\n");
+        assert!(
+            agents.contains(words::AGENTS_FAILED),
+            "an agents error reads as the agents fallback, got {agents:?}"
+        );
     }
 
     #[test]
