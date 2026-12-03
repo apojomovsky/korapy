@@ -198,6 +198,16 @@ pub fn on_fetched(
     }
 }
 
+/// Record an out-of-band fetch for one target (the explicit `r`
+/// refresh the worker performs off the event loop): the cadence
+/// counts it exactly like a worker fetch, so the next tick does not
+/// fire back-to-back for the same target. Pure, like `peek_due`.
+pub fn note_fetched(poll: &mut PeekPoll, target: PeekTarget, now: Instant) {
+    poll.sent = Some(target);
+    poll.pending_since = None;
+    poll.fetched_at = Some(now);
+}
+
 /// Decide whether the worker fetches on this tick. Pure: the worker
 /// passes its bookkeeping, the mirrored ask, and `Instant::now`.
 /// A changed target waits out the debounce; an unchanged one
@@ -268,15 +278,21 @@ pub fn title_for(target: Option<&PeekTarget>, following: bool) -> String {
 pub fn body_for(state: &PeekState) -> Vec<String> {
     if state.miss {
         let target = state.shown.as_ref().map(label);
-        return vec![crate::words::peek_miss(target.as_deref())];
+        // The label carries server-supplied repo and role text, so
+        // the miss line runs through the same clean as every other
+        // line: control bytes in a ticket address can never reach the
+        // terminal through it.
+        return vec![crate::render::clean(&crate::words::peek_miss(
+            target.as_deref(),
+        ))];
     }
     match state.doc.as_ref() {
         Some(doc) => doc.lines.iter().map(render_line).collect(),
         None if state.shown.is_some() => {
             let target = state.shown.as_ref().map(label);
-            vec![crate::words::peek_unavailable(
+            vec![crate::render::clean(&crate::words::peek_unavailable(
                 target.as_deref().unwrap_or(""),
-            )]
+            ))]
         }
         None => Vec::new(),
     }
@@ -753,6 +769,80 @@ mod tests {
             peek_due(&mut poll, Some(other.clone()), settled),
             Some(other)
         );
+    }
+
+    #[test]
+    fn the_miss_line_never_carries_control_bytes() {
+        // A repo name with escape bytes plus a failed fetch writes
+        // through the miss line: it must come out clean.
+        let mut state = PeekState::default();
+        let dirty = PeekTarget {
+            repo: "repo\u{1b}[2J-a".to_string(),
+            number: 41,
+            role: Some("work\u{0}er".to_string()),
+        };
+        on_fetched(
+            &mut state,
+            &dirty,
+            Err(ClientError::Down("refused".to_string())),
+            Some(&dirty),
+        );
+        let body = body_for(&state);
+        assert_eq!(body.len(), 1);
+        assert!(
+            body[0].chars().all(|c| !c.is_control()),
+            "the miss line is cleaned, got {body:?}"
+        );
+        assert!(body[0].contains("cannot reach the server"));
+    }
+
+    #[test]
+    fn the_unavailable_line_never_carries_control_bytes() {
+        let mut state = PeekState::default();
+        let dirty = PeekTarget {
+            repo: "repo\u{7}-a".to_string(),
+            number: 41,
+            role: None,
+        };
+        on_fetched(
+            &mut state,
+            &dirty,
+            Ok(PeekDoc {
+                state: "not-available".to_string(),
+                lines: Vec::new(),
+                truncated: false,
+            }),
+            Some(&dirty),
+        );
+        let body = body_for(&state);
+        assert_eq!(body.len(), 1);
+        assert!(
+            body[0].chars().all(|c| !c.is_control()),
+            "the unavailable line is cleaned, got {body:?}"
+        );
+        assert!(body[0].contains("not available"));
+    }
+
+    #[test]
+    fn an_explicit_refresh_counts_toward_the_cadence() {
+        // An explicit `r` fetch recorded through `note_fetched`
+        // holds the worker quiet for the refresh window: the next
+        // tick for the same target fires nothing.
+        let mut poll = PeekPoll::default();
+        let first = Instant::now();
+        assert_eq!(peek_due(&mut poll, Some(target()), first), None);
+        let fetched = first + DEBOUNCE + Duration::from_millis(1);
+        assert_eq!(peek_due(&mut poll, Some(target()), fetched), Some(target()));
+        let explicit = fetched + Duration::from_secs(1);
+        note_fetched(&mut poll, target(), explicit);
+        let tick = explicit + REFRESH - Duration::from_millis(50);
+        assert_eq!(
+            peek_due(&mut poll, Some(target()), tick),
+            None,
+            "the explicit refresh resets the window"
+        );
+        let due = explicit + REFRESH + Duration::from_millis(1);
+        assert_eq!(peek_due(&mut poll, Some(target()), due), Some(target()));
     }
 
     #[test]

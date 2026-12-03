@@ -200,6 +200,7 @@ fn spawn_fetcher(
     etag_slot: Arc<Mutex<Option<String>>>,
     refused: Arc<AtomicBool>,
     peek_slot: Arc<Mutex<Option<korapy_tui::peek::PeekTarget>>>,
+    peek_refresh: Arc<Mutex<Option<korapy_tui::peek::PeekTarget>>>,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         // T3: the peek cadence lives here, beside the snapshot poll:
@@ -226,6 +227,20 @@ fn spawn_fetcher(
             // the slot in step after every event, like the ETag slot.
             // A failed peek fetch degrades only its own pane, so the
             // worker never touches the snapshot backoff for it.
+            // An explicit `r` refresh waits here too: the main loop
+            // only parks the target, and this thread performs the
+            // fetch, so a silent server blocks the worker, never the
+            // event loop and its ticker. The explicit fetch counts
+            // toward the refresh cadence, so it never fires
+            // back-to-back with the worker's own refresh.
+            if let Some(target) = peek_refresh.lock().unwrap().take() {
+                let now = std::time::Instant::now();
+                korapy_tui::peek::note_fetched(&mut peek_poll, target.clone(), now);
+                let result = client.peek(&target.repo, target.number, target.role.as_deref(), None);
+                if tx.send(Event::PeekFetched { target, result }).is_err() {
+                    return;
+                }
+            }
             let ask = peek_slot.lock().unwrap().clone();
             if let Some(target) =
                 korapy_tui::peek::peek_due(&mut peek_poll, ask, std::time::Instant::now())
@@ -411,6 +426,11 @@ fn main() {
     // or a refused server costs zero peek calls.
     let peek_slot: Arc<Mutex<Option<korapy_tui::peek::PeekTarget>>> =
         Arc::new(Mutex::new(korapy_tui::peek::ask_for(&app)));
+    // T3: the explicit-refresh parking slot the worker drains. The
+    // main loop only parks the `r` target here and never fetches
+    // itself, so a silent server blocks the worker thread, never
+    // the event loop and its ticker.
+    let peek_refresh: Arc<Mutex<Option<korapy_tui::peek::PeekTarget>>> = Arc::new(Mutex::new(None));
     match startup {
         Startup::Refused(_) => {}
         Startup::Go | Startup::Down | Startup::WrongToken => {
@@ -438,6 +458,7 @@ fn main() {
         Arc::clone(&etag_slot),
         Arc::clone(&refused),
         Arc::clone(&peek_slot),
+        Arc::clone(&peek_refresh),
     );
     let _input = spawn_input(tx.clone());
     // Quits break out of the loop so `TerminalGuard` drops (restoring
@@ -476,19 +497,18 @@ fn main() {
                     quit_code = Some(*code);
                     break 'events;
                 }
-                // T3: an explicit refresh fetches peek now; the
-                // worker owns the follow cadence. The answer folds
-                // through the pure transition like a worker answer,
-                // so the explicit and worker polls share the one
-                // fold. A failed fetch degrades only its own pane.
+                // T3: an explicit refresh parks its target for the
+                // worker; the fetch happens off the event loop and
+                // the answer folds back through the existing
+                // `PeekFetched` path, so a silent server never
+                // freezes the input and ticker. The worker owns the
+                // follow cadence otherwise.
                 Effect::FetchPeek { repo, number, role } => {
-                    let target = korapy_tui::peek::PeekTarget {
+                    *peek_refresh.lock().unwrap() = Some(korapy_tui::peek::PeekTarget {
                         repo: repo.clone(),
                         number: *number,
                         role: role.clone(),
-                    };
-                    let result = client.peek(repo, *number, role.as_deref(), None);
-                    let _ = tx.send(Event::PeekFetched { target, result });
+                    });
                 }
             }
             i += 1;
