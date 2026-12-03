@@ -319,12 +319,13 @@ GRAPHQL_CALL_COST = 3.0
 #: conservative on both scales).
 GRAPHQL_MUTATION_COST = 5.0
 #: Sustained use caps at 3600 points per hour (72% of the primary
-#: budget), leaving the rest for traffic outside the bucket. Capacity
-#: 120 covers the largest measured single-pass burst (a cold pass at 74
-#: points plus a full archived-inclusive read at 36) with headroom,
-#: while bounding the machine-wide burst to a small fraction of the
-#: secondary cap even when every call is a mutation.
-GRAPHQL_CAPACITY = 120.0
+#: budget), leaving the rest for traffic outside the bucket. The one
+#: capacity literal lives here: `DEFAULT_BUCKET_CAPACITY` below names
+#: the same points for the settings layer (a test pins the two
+#: together with the pass allowance), so a pass that spent its whole
+#: allowance still fits the bucket, while a smaller bucket fails loop
+#: reads at the reserve and starves the later steps.
+GRAPHQL_CAPACITY = 330.0
 GRAPHQL_REFILL_PER_MIN = 60.0
 GRAPHQL_MAX_WAIT_S = 120.0
 GRAPHQL_COOLDOWN_S = 60.0
@@ -351,6 +352,19 @@ REST_WRITE_COST = 5.0
 REPORTED_LIMIT = 5000.0
 #: The pacer state key per reported resource ("rest" is the REST word).
 _RESOURCE_KEYS = {"core": "core_tokens", "rest": "core_tokens", "graphql": "graphql_tokens"}
+#: The bucket-capacity setting: points the shared bucket holds. The
+#: default fits one full pass's read allowance plus the reserve, so a
+#: normal pass never fails at the reserve on a full bucket; the
+#: drive pass refuses to start (exit 4) when the configured capacity
+#: cannot hold the pass allowance plus the reserve.
+BUCKET_CAPACITY_SETTING = "github.bucket_capacity"
+#: The default capacity: the default pass allowance (300) plus the
+#: loop reserve (30), naming `GRAPHQL_CAPACITY` above instead of
+#: repeating its literal. It duplicates `drive.DEFAULT_REST_MAX_CALLS`
+#: because the settings layer owns each default beside its check and
+#: `gh` cannot import the drive; `tests/test_github_bucket.py` pins
+#: all three together, so change them at once.
+DEFAULT_BUCKET_CAPACITY = int(GRAPHQL_CAPACITY)
 #: The refill-rate setting: points a minute the shared bucket refills.
 #: The pass's read allowance spends against this bucket rate, so a
 #: refill slower than a pass spends reads starves the later projects.
@@ -377,6 +391,37 @@ def _check_refill_per_min(value):
             f"({REPORTED_LIMIT:g} points an hour allows at most {most}/min)"
         )
     return value
+
+
+def _check_bucket_capacity(value) -> int:
+    """One configured bucket capacity for the settings layer.
+
+    A positive integer, and larger than the reserve kept for agent
+    and forge-action calls: a bucket at or below the reserve could
+    never serve a loop read, so it is a configuration error, not a
+    bucket. The drive pass additionally refuses a capacity below its
+    own allowance plus the reserve, where both settings meet.
+    """
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"must be an integer, not {value!r}")
+    if value <= int(LOOP_RESERVE_POINTS):
+        raise ValueError(
+            f"must hold more than the {LOOP_RESERVE_POINTS:g}-point reserve "
+            f"kept for agent calls, not {value!r} "
+            f"(one normal pass needs {DEFAULT_BUCKET_CAPACITY})"
+        )
+    return value
+
+
+settings.register(
+    BUCKET_CAPACITY_SETTING,
+    int,
+    DEFAULT_BUCKET_CAPACITY,
+    "points the shared GitHub bucket holds (at least one pass's "
+    "drive.rest_max_calls plus the agent reserve; smaller fails the "
+    "pass at the reserve, so the pass refuses to start instead)",
+    check=_check_bucket_capacity,
+)
 
 
 settings.register(
@@ -431,6 +476,63 @@ def reset_default_refill_per_min() -> None:
     """Forget the cached refill rate (tests only)."""
     global _process_refill_per_min
     _process_refill_per_min = None
+
+
+def bucket_capacity(resolved=None) -> int:
+    """The effective bucket capacity: the one reader of `github.bucket_capacity`.
+
+    `resolved` is a settings `Resolved` when the caller already has
+    one. Without one the value is resolved live through the settings
+    layers, like the refill rate, so a configured capacity reaches
+    every paced caller. A settings file that cannot be read falls
+    back to the built-in default, the way the refill rate does: the
+    seam must never break a `gh` call over a settings read, and the
+    caller's own settings load reports the same file's error at its
+    own gate. A configured value at or below the reserve is a
+    configuration error, so it raises instead of handing back a
+    bucket that could never serve a loop read.
+    """
+    if resolved is None:
+        return _default_bucket_capacity()
+    return _check_bucket_capacity(int(resolved[BUCKET_CAPACITY_SETTING]))
+
+
+#: The capacity resolved once per process, beside the refill rate:
+#: every paced call otherwise pays a live settings load. Callers
+#: that already hold a `Resolved` keep passing it to
+#: `bucket_capacity` instead. Tests reset the cache through
+#: `reset_default_bucket_capacity`.
+_process_bucket_capacity: int | None = None
+
+
+def _default_bucket_capacity() -> int:
+    """The bucket capacity when the caller threads none: resolved once."""
+    global _process_bucket_capacity
+    if _process_bucket_capacity is None:
+        try:
+            resolved = settings.load(root=settings.find_root(os.getcwd()))
+        except settings.SettingsError:
+            return DEFAULT_BUCKET_CAPACITY
+        try:
+            _process_bucket_capacity = _check_bucket_capacity(
+                int(resolved[BUCKET_CAPACITY_SETTING])
+            )
+        except (KeyError, TypeError, ValueError):
+            # No usable reading (a sparse test double, a hand-made
+            # mapping): the seam must never break a `gh` call over a
+            # settings read, so it falls back to the default, the way
+            # an unreadable file does. A genuinely misconfigured value
+            # still fails where settings load: the check runs in the
+            # settings layer, and the drive pass gates the cross-key
+            # fit before syncing.
+            return DEFAULT_BUCKET_CAPACITY
+    return _process_bucket_capacity
+
+
+def reset_default_bucket_capacity() -> None:
+    """Forget the cached bucket capacity (tests only)."""
+    global _process_bucket_capacity
+    _process_bucket_capacity = None
 
 
 #: A paced wait naps in slices this long, so a stop request ends it within
@@ -592,12 +694,17 @@ class GraphqlPacer:
             # The loop's share is spent: fail fast instead of napping,
             # so the step stops early and the reserved remainder stays
             # for agent and forge-action calls. An agent-class acquire
-            # of the same points succeeds below.
+            # of the same points succeeds below. The message names the
+            # shortfall and the refill wait, so the pass summary can
+            # say how long the next pass must wait.
+            shortfall = cost - (state[key] - LOOP_RESERVE_POINTS)
+            refill_s = max(0.0, shortfall) * 60.0 / self.refill_per_min
             raise GhError(
                 "unavailable",
                 f"loop share exhausted ({cost:g} points would dip into the "
-                f"{LOOP_RESERVE_POINTS:g}-point reserve kept for agent calls); "
-                "retry next pass",
+                f"{LOOP_RESERVE_POINTS:g}-point reserve kept for agent calls; "
+                f"shortfall {max(0.0, shortfall):g} points, "
+                f"refill needs {refill_s:.0f}s); retry next pass",
             )
         short = max(cost - state[key], 0.0)
         if short > 0.0:
@@ -687,8 +794,12 @@ def pacing_path() -> str:
 
 
 def _pacer() -> GraphqlPacer:
-    """The machine-wide pacer, in korapy's state dir, at the configured refill."""
-    return GraphqlPacer(pacing_path(), refill_per_min=refill_per_min())
+    """The machine-wide pacer, in korapy's state dir, at the configured capacity and refill."""
+    return GraphqlPacer(
+        pacing_path(),
+        capacity=float(bucket_capacity()),
+        refill_per_min=refill_per_min(),
+    )
 
 
 def _variable_flags(key: str, value) -> list[str]:

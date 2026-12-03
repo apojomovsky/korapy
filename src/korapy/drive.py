@@ -108,6 +108,7 @@ day_path = drivestate.day_path
 starve_path = drivestate.starve_path
 starve_state_path = drivestate.starve_state_path
 read_starvation_path = drivestate.read_starvation_path
+pacer_starvation_path = drivestate.pacer_starvation_path
 log_event = drivestate.log_event
 pause_reason = drivestate.pause_reason
 read_day_count = drivestate.read_day_count
@@ -3684,6 +3685,12 @@ def _pass_budget_spent(rest_budget, project_budgets) -> bool:
     return False
 
 
+def _note_pacer_hit(pacer_starved, repo) -> None:
+    """Record one repo the shared bucket refused, when recorded."""
+    if pacer_starved is not None and repo not in pacer_starved:
+        pacer_starved.append(repo)
+
+
 def sync_all(
     store,
     tracker_factory,
@@ -3697,6 +3704,7 @@ def sync_all(
     project_order=None,
     project_budgets=None,
     starved=None,
+    pacer_starved=None,
 ):
     """Sync every repo with cached rows, each through its own tracker.
 
@@ -3736,7 +3744,10 @@ def sync_all(
     even with slice calls left, and both refusals record the project
     as starved. ``starved`` (None records nothing) gathers
     ``{project name: repos carried}`` for the pass summary and the
-    read-starvation record. Returns
+    read-starvation record. ``pacer_starved`` (None records nothing)
+    gathers the repos the shared bucket itself refused this pass, so
+    the caller can fold the machine-wide pacer stall into its own
+    record beside the per-project shares. Returns
     (seen, errors, store_errors, refused, adopt_errors, status_errors,
     adopted, written, audit_errors): the rows the feed and board steps
     applied (audit re-reads never count, so an idle pass over a seeded
@@ -3844,6 +3855,11 @@ def sync_all(
         errors.extend(fed_errors)
         refused.extend(result.refused)
         store_errors.extend(result.store_errors)
+        if any(LOOP_SHARE_MARKER in line for line in result.errors):
+            # The bucket refused this repo even when its own slice
+            # holds calls: a machine-wide pacer stall, recorded for
+            # the pacer-starvation row beside the per-project share.
+            _note_pacer_hit(pacer_starved, repo)
         if fed_spent:
             _note_starved(starved, project)
         if fed_errors or result.read_refused:
@@ -3881,6 +3897,8 @@ def sync_all(
         except iface.TrackerError as err:
             schema_kept, schema_spent = _without_share_spent([f"{repo}: {err}"], slice_budget)
             errors.extend(schema_kept)
+            if LOOP_SHARE_MARKER in str(err):
+                _note_pacer_hit(pacer_starved, repo)
             if schema_spent:
                 _note_starved(starved, project)
             if schema_kept:
@@ -3898,6 +3916,8 @@ def sync_all(
         )
         seen += board_result.items_seen
         board_kept, board_spent = _without_share_spent(board_result.errors, slice_budget)
+        if any(LOOP_SHARE_MARKER in line for line in board_result.errors):
+            _note_pacer_hit(pacer_starved, repo)
         errors.extend(board_kept)
         refused.extend(board_result.refused)
         store_errors.extend(board_result.store_errors)
@@ -7664,6 +7684,72 @@ def _record_read_starvation(path, read_starved, *, now, passes, err) -> None:
         print(f"korapy drive: cannot record read starvation: {problem}", file=err)
 
 
+def _record_pacer_starvation(path, pacer_hit, *, now, passes, err) -> None:
+    """Fold this pass's bucket stall into the pacer record. Impure.
+
+    None path records nothing. The consecutive count survives across
+    passes, so the doctor names the bucket only after `passes`
+    consecutive stalled passes; a clean pass clears the record, so
+    recovery is quiet. A missing file reads as no prior stall. A
+    present-but-unreadable file warns and starts over, while the
+    doctor fails closed on the same file; a write failure warns and
+    the pass continues.
+    """
+    if path is None:
+        return
+    try:
+        with open(path, encoding="utf-8") as handle:
+            previous = json.load(handle)
+    except FileNotFoundError:
+        previous = None
+    except (OSError, ValueError) as problem:
+        print(f"korapy drive: cannot read pacer-starvation state: {problem}", file=err)
+        previous = None
+    state = starve.update_pacer_starvation(previous, pacer_hit, passes=passes, at=now)
+    try:
+        if state["starved"]:
+            starve.save_state(path, state)
+        else:
+            starve.clear_state(path)
+    except OSError as problem:
+        print(f"korapy drive: cannot record pacer starvation: {problem}", file=err)
+
+
+def check_bucket_fits_allowance(*, capacity, allowance, reserve) -> str | None:
+    """The fix line when the bucket cannot hold one pass, else None. Pure.
+
+    A bucket smaller than one pass's allowance plus the agent reserve
+    fails loop reads at the reserve, so the pass refuses to start
+    instead of starving its later steps. The line names both settings
+    and the minimum that fits, so the operator fixes it in one edit.
+    """
+    required = allowance + reserve
+    if capacity >= required:
+        return None
+    return (
+        f"github.bucket_capacity is {capacity:g} points, smaller than one pass needs "
+        f"({allowance:g} drive.rest_max_calls plus the {reserve:g}-point agent reserve): "
+        f"raise github.bucket_capacity to at least {required:g} "
+        "or lower drive.rest_max_calls, then run `korapy drive` again"
+    )
+
+
+def _format_bucket_line(when, levels, capacity) -> str:
+    """One pass-summary bucket line from plain data. Pure."""
+    if isinstance(capacity, bool) or not isinstance(capacity, (int, float)):
+        cap = "unknown"
+    else:
+        cap = f"{capacity:g}"
+    parts = []
+    for name in ("graphql", "core"):
+        value = (levels or {}).get(name) if isinstance(levels, dict) else None
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            parts.append(f"{name} unknown/{cap}")
+        else:
+            parts.append(f"{name} {value:g}/{cap}")
+    return f"korapy drive: bucket {when} " + " ".join(parts)
+
+
 def _record_paused_starvation(*, log_path, state_path, reason, now, passes, renotify_s, send, err):
     """Append one paused pass line and fold it into the episode. Impure.
 
@@ -7778,6 +7864,7 @@ def _launching_pass(
     project_order=None,
     project_budgets=None,
     read_starvation_path=None,
+    pacer_starvation_path=None,
 ) -> int:
     """One claiming pass: sync, release, gate, claim, launch, merge, mirror, print.
 
@@ -7877,6 +7964,7 @@ def _launching_pass(
             project_order=project_order,
             project_budgets=project_budgets,
             read_starvation_path=read_starvation_path,
+            pacer_starvation_path=pacer_starvation_path,
         )
     except Exception as problem:
         print(f"korapy drive: pass failed: {problem}", file=err)
@@ -7987,6 +8075,7 @@ def _launching_pass_body(
     project_order=None,
     project_budgets=None,
     read_starvation_path=None,
+    pacer_starvation_path=None,
 ) -> int:
     """One claiming pass: sync, release, gate, claim, launch, merge, mirror, print.
 
@@ -8076,7 +8165,13 @@ def _launching_pass_body(
     way, and the pass prints one line per starved project.
     `read_starvation_path` (None records nothing and boosts nothing)
     persists the per-project read-starvation record the next pass
-    serves first and the doctor reads.
+    serves first and the doctor reads; `pacer_starvation_path` (None
+    records nothing) persists the machine-wide pacer-starvation
+    record the doctor's `pacer-starvation` row reads, judged over
+    `starve_passes` consecutive passes. The pass prints the bucket
+    level before and after the sync, and refuses to start (exit 4)
+    when `github.bucket_capacity` cannot hold the pass allowance
+    plus the agent reserve.
     `merge_run` (None merges nothing) feeds
     the auto-merge step: after the mirror drain, the pass attempts at
     most one merge for the first candidate the gate's rows already
@@ -8120,6 +8215,9 @@ def _launching_pass_body(
             journal.append(entry)
 
     def finish(code, started=0, skipped=None):
+        from korapy.github import budget as ghbudget
+        from korapy.github import gh as ghmod
+
         if project_budgets:
             summed = _summed_budget(project_budgets)
             print(
@@ -8138,6 +8236,11 @@ def _launching_pass_body(
                     "the rest carries to the next pass",
                     file=err,
                 )
+        try:
+            end_capacity = ghmod.bucket_capacity()
+        except (settings.SettingsError, ValueError):
+            end_capacity = None
+        print(_format_bucket_line("end", ghbudget.bucket_levels(), end_capacity), file=err)
         if journal is not None:
             journal.append(
                 _pass_end_entry(
@@ -8195,7 +8298,40 @@ def _launching_pass_body(
             for name, (ok, detail) in quota_results.items():
                 if not ok:
                     print(f"korapy drive: quota {name}: {detail}", file=err)
+    from korapy.github import budget as ghbudget
+    from korapy.github import gh as ghmod
+
+    try:
+        bucket_capacity = ghmod.bucket_capacity()
+    except (settings.SettingsError, ValueError) as problem:
+        print(f"korapy drive: {problem}", file=err)
+        return finish(USAGE)
+    if project_budgets is not None:
+        read_allowance = _summed_budget(project_budgets).max_calls
+    elif rest_budget is not None:
+        read_allowance = rest_budget.max_calls
+    else:
+        try:
+            read_allowance = settings.load(root=None)["drive.rest_max_calls"]
+        except (settings.SettingsError, KeyError, TypeError):
+            # Unreadable or sparse settings (a test double carrying
+            # only the keys it fakes): the gate falls back to the
+            # default instead of breaking the pass, the way the
+            # pulls cap does; the settings layer itself reports a
+            # genuinely broken file at its own gate.
+            read_allowance = DEFAULT_REST_MAX_CALLS
+    gate_fix = check_bucket_fits_allowance(
+        capacity=bucket_capacity,
+        allowance=read_allowance,
+        reserve=ghmod.LOOP_RESERVE_POINTS,
+    )
+    if gate_fix is not None:
+        print(f"korapy drive: {gate_fix}", file=err)
+        return finish(USAGE)
+    bucket_start = ghbudget.bucket_levels()
+    print(_format_bucket_line("start", bucket_start, bucket_capacity), file=err)
     read_starved: dict = {}
+    pacer_hits: list = []
     sync_order = None
     if project_budgets is not None:
         starred = (
@@ -8228,6 +8364,7 @@ def _launching_pass_body(
             project_order=sync_order,
             project_budgets=project_budgets,
             starved=read_starved if project_budgets is not None else None,
+            pacer_starved=pacer_hits,
         )
     except board.StoreError as problem:
         print(f"korapy drive: {problem}", file=err)
@@ -8259,6 +8396,21 @@ def _launching_pass_body(
                     f"({read_starved[name]} repos carry to the next pass)",
                     file=err,
                 )
+    _record_pacer_starvation(
+        pacer_starvation_path,
+        bool(pacer_hits),
+        now=now,
+        passes=starve.resolve_passes(starve_passes),
+        err=err,
+    )
+    if pacer_hits:
+        print(
+            "korapy drive: "
+            f"{len(pacer_hits)} repo(s) ended early at the shared bucket "
+            f"({', '.join(sorted(pacer_hits))}); "
+            "the rest carries to the next pass",
+            file=err,
+        )
     failed_repos = frozenset(sync_failed or ())
     try:
         drift_remaining = len(store.drift_flags())
@@ -8922,6 +9074,7 @@ def run_pass(
     project_order=None,
     project_budgets=None,
     read_starvation_path=None,
+    pacer_starvation_path=None,
 ) -> int:
     """One pass: gate and print, or sync, claim, launch, merge, mirror and print.
 
@@ -9070,7 +9223,10 @@ def run_pass(
     share instead of a line per repo; `read_starvation_path` (None
     records nothing and boosts nothing) persists the per-project
     read-starvation record the next pass serves first and the doctor
-    reads, judged over `starve_passes` consecutive passes. Returns
+    reads, judged over `starve_passes` consecutive passes;
+    `pacer_starvation_path` (None records nothing) persists the
+    machine-wide pacer-starvation record the doctor's
+    `pacer-starvation` row reads. Returns
     the exit code.
     """
     moment = time.time() if now is None else now
@@ -9225,6 +9381,7 @@ def run_pass(
                 project_order=project_order,
                 project_budgets=project_budgets,
                 read_starvation_path=read_starvation_path,
+                pacer_starvation_path=pacer_starvation_path,
                 **args,
             )
     except LockHeld as held:

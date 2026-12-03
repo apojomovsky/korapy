@@ -593,6 +593,7 @@ def cmd_drive(args: argparse.Namespace) -> int:
                     orders=drive.sync_order_for(registered),
                 ),
                 read_starvation_path=drive.read_starvation_path(),
+                pacer_starvation_path=drive.pacer_starvation_path(),
             )
         try:
             registered = projects.load_all()
@@ -794,6 +795,7 @@ def cmd_drive(args: argparse.Namespace) -> int:
             project_order=project_order,
             project_budgets=project_budgets,
             read_starvation_path=drive.read_starvation_path(),
+            pacer_starvation_path=drive.pacer_starvation_path(),
             reclaim_make_remove=diskcli.production_remove,
             reclaim_remove_image=diskcli.production_remove_image,
             reclaim_scan=diskcli.production_scan,

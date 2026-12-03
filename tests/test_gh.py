@@ -812,7 +812,7 @@ class NoteReportedTest(unittest.TestCase):
             pacer.note_reported("core", 2500, 2000.0)
             state = self.read_state(tmp)
             # 2500 of 5000 reported points maps to half the bucket.
-            self.assertEqual(state["core_tokens"], 60.0)
+            self.assertEqual(state["core_tokens"], gh.GRAPHQL_CAPACITY / 2)
             self.assertEqual(state["graphql_tokens"], gh.GRAPHQL_CAPACITY)
             self.assertEqual(state["cooldown_until"], 0.0)
 
@@ -821,7 +821,7 @@ class NoteReportedTest(unittest.TestCase):
             pacer = self.make_pacer(tmp)
             pacer.note_reported("graphql", 2500, 2000.0)
             pacer.note_reported("graphql", 5000, 2000.0)
-            self.assertEqual(self.read_state(tmp)["graphql_tokens"], 60.0)
+            self.assertEqual(self.read_state(tmp)["graphql_tokens"], gh.GRAPHQL_CAPACITY / 2)
 
     def test_zero_remaining_pushes_the_cooldown_to_the_reset(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -968,7 +968,7 @@ class HeaderCaptureTest(unittest.TestCase):
                 state = json.load(handle)
             # A resource the bucket never heard of folds into the
             # default instead of raising out of a successful call.
-            self.assertEqual(state["core_tokens"], 60.0)
+            self.assertEqual(state["core_tokens"], gh.GRAPHQL_CAPACITY / 2)
             self.assertEqual(state["graphql_tokens"], gh.GRAPHQL_CAPACITY)
 
     def test_the_subprocess_seam_shares_the_same_unknown_resource_fallback(self):

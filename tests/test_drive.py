@@ -112,6 +112,15 @@ def driven_for(found, store):
     return {name: frozenset(repos) for name in names}
 
 
+def assert_quiet_except_bucket(testcase, err_text):
+    """stderr holds only the pass-summary bucket lines (start and end)."""
+    lines = err_text.splitlines()
+    testcase.assertTrue(
+        all(line.startswith("korapy drive: bucket ") for line in lines),
+        err_text,
+    )
+
+
 def hermetic_pass(store, lock_path, out, err, plan=True, found=(), policy_dir=None, **fields):
     """`run_pass` with every host read injected: no outside world."""
     fallback_driven = driven_for(found, store)
@@ -958,7 +967,13 @@ class PlanTest(unittest.TestCase):
         self.addCleanup(store.close)
         code, out, err = self.run_pass(store, plan=False, found=[("blue", [("app", 7, "start")])])
         self.assertEqual(code, 0)
-        self.assertEqual(err, "")
+        # The only stderr is the bucket summary (start and end levels).
+        lines = err.splitlines()
+        self.assertTrue(lines)
+        self.assertTrue(
+            all(line.startswith("korapy drive: bucket ") for line in lines),
+            err,
+        )
         self.assertIn("app#7: start", out)
         with open(self.lock, "r") as handle:
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)

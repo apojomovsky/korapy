@@ -25,7 +25,7 @@ from unittest import mock
 
 from korapy import board, drive, registry, settings
 from korapy import projects as projects_mod
-from tests.test_drive import stored
+from tests.test_drive import assert_quiet_except_bucket, stored
 from tests.test_drive_claims import FakeLauncher, drive_pass
 from tests.test_drive_review import review_pass
 from tests.test_drive_stuck import FakeStop
@@ -247,7 +247,7 @@ class OneMapPerPassTest(RepoKeyCase):
                 driven={"blue": frozenset({TRACKER})},
             )
         self.assertEqual(code, 0, err.getvalue())
-        self.assertEqual(err.getvalue(), "")
+        assert_quiet_except_bucket(self, err.getvalue())
 
     def test_a_claiming_pass_threads_its_map_into_orphan_recovery(self):
         store = self.claimed_tracker_store()
