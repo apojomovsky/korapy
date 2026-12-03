@@ -130,6 +130,7 @@ tui: ## Build the TUI binary in Docker (docs/20)
 		if [ "$$code" = "0" ]; then mv tui/target/korapy-tui.tmp tui/target/korapy-tui; \
 		else rm -f tui/target/korapy-tui.tmp; fi; exit $$code
 
-tui-check: ## The Rust gate: fmt, clippy as errors, tests, and the image test stage when Docker is available
+tui-check: ## The Rust gate: fmt, clippy as errors, tests, the image test stage when Docker is available, and the pty smoke test
 	uv run --locked $(LANE_TESTS) sh -c 'cd tui && cargo fmt --check && CARGO_BUILD_JOBS=2 cargo clippy --locked --offline -- -D warnings && CARGO_BUILD_JOBS=2 cargo test --locked --offline'
 	uv run --locked $(LANE_TESTS) sh -c 'command -v docker >/dev/null || { echo "tui-check: no docker on this host, image stage skipped"; exit 0; }; docker buildx build -f tui/Dockerfile $(TUI_BUILD_CONTEXTS) --target build tui'
+	uv run --locked $(LANE_TESTS) python -m unittest tests.test_tui_smoke -v

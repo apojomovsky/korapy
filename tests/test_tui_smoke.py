@@ -1,0 +1,154 @@
+"""Real-terminal smoke test for the TUI (docs/20).
+
+Spawns the built ``tui/target/korapy-tui`` binary on an 80x24 pty
+against a loopback stub server serving the committed dashboard
+fixture, then proves the binary really takes the terminal: the
+alternate-screen escape is emitted, ``j``/``p``/``q`` act without
+Enter, ``q`` exits 0, and raw mode is off with the cursor shown
+after exit. Standard library only (``pty``, ``os`` and friends).
+
+Skips with a message when the binary is missing (``make tui``
+builds it); ``make tui-check`` runs this after the build.
+"""
+
+import fcntl
+import http.server
+import os
+import pty
+import select
+import struct
+import subprocess
+import termios
+import threading
+import time
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+BINARY = ROOT / "tui" / "target" / "korapy-tui"
+FIXTURE = ROOT / "docs" / "assets" / "dashboard-fixture.json"
+
+ENTER_ALTERNATE = b"\x1b[?1049h"
+LEAVE_ALTERNATE = b"\x1b[?1049l"
+SHOW_CURSOR = b"\x1b[?25h"
+
+
+class StubHandler(http.server.BaseHTTPRequestHandler):
+    """Serve the version, snapshot and peek routes from memory."""
+
+    server_version = "stub"
+    snapshot_body = FIXTURE.read_bytes()
+    version_body = b'{"api":1,"schema_version":11}'
+    peek_body = (
+        b'{"peek": {"state": "ready", "lines": [{"at": "t", "text": "x"}], "truncated": false}}'
+    )
+
+    def _send_json(self, data):
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        if self.path == "/v1/version":
+            self._send_json(self.version_body)
+        elif self.path == "/v1/snapshot":
+            self._send_json(self.snapshot_body)
+        elif self.path.startswith("/v1/peek"):
+            self._send_json(self.peek_body)
+        else:
+            self.send_error(404)
+
+    def log_message(self, format, *args):  # noqa: A002 - stdlib override keeps the name
+        pass
+
+
+def read_until(master, needle, timeout_s=20.0):
+    """Read from the pty until ``needle`` appears or time runs out."""
+    seen = b""
+    deadline = time.monotonic() + timeout_s
+    while needle not in seen:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise AssertionError(f"timed out waiting for {needle!r}; saw {seen[-200:]!r}")
+        ready, _, _ = select.select([master], [], [], remaining)
+        if not ready:
+            raise AssertionError(f"timed out waiting for {needle!r}; saw {seen[-200:]!r}")
+        try:
+            chunk = os.read(master, 65536)
+        except OSError:
+            raise AssertionError(f"pty closed before {needle!r}; saw {seen[-200:]!r}")
+        if not chunk:
+            raise AssertionError(f"pty EOF before {needle!r}; saw {seen[-200:]!r}")
+        seen += chunk
+    return seen
+
+
+@unittest.skipUnless(
+    BINARY.is_file(), f"{BINARY} missing: run `make tui` first, smoke test skipped"
+)
+class TuiSmoke(unittest.TestCase):
+    def test_q_quits_from_a_real_terminal(self):
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), StubHandler)
+        server.daemon_threads = True
+        port = server.server_address[1]
+        runner = threading.Thread(target=server.serve_forever, daemon=True)
+        runner.start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+
+        master, slave = pty.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+        self.addCleanup(os.close, master)
+        env = dict(os.environ, TERM="xterm-256color")
+        try:
+            proc = subprocess.Popen(
+                [str(BINARY), "--addr", f"127.0.0.1:{port}"],
+                stdin=slave,
+                stdout=slave,
+                stderr=slave,
+                env=env,
+                start_new_session=True,
+            )
+        finally:
+            os.close(slave)
+        self.addCleanup(proc.kill)
+
+        try:
+            seen = read_until(master, ENTER_ALTERNATE)
+            for key in (b"j", b"p", b"q"):
+                os.write(master, key)
+                time.sleep(0.5)
+            code = proc.wait(timeout=10)
+            time.sleep(0.2)
+            while True:
+                ready, _, _ = select.select([master], [], [], 0.2)
+                if not ready:
+                    break
+                try:
+                    chunk = os.read(master, 65536)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                seen += chunk
+        finally:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+        self.assertEqual(code, 0, "q quits with exit 0 without needing Enter")
+        self.assertIn(LEAVE_ALTERNATE, seen, "exit leaves the alternate screen")
+        self.assertIn(SHOW_CURSOR, seen, "exit shows the cursor again")
+        lflag = termios.tcgetattr(master)[3]
+        self.assertTrue(
+            lflag & termios.ECHO and lflag & termios.ICANON,
+            "raw mode is off after exit: echo and canonical mode are back",
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
