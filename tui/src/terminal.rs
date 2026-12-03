@@ -188,7 +188,7 @@ pub fn is_restore_signal(signum: std::os::raw::c_int) -> bool {
 /// number and return. Anything else never arrives: only the watched
 /// signals are registered, and the filter keeps that decision pure
 /// and testable. The production `on_signal` restores the terminal
-/// and dies by the signal; tests inject a recorder.
+/// and exits with 128 plus the signal number; tests inject a recorder.
 pub fn wait_for_restore_signal(
     signals: &mut signal_hook::iterator::Signals,
     on_signal: impl FnOnce(std::os::raw::c_int),
@@ -201,21 +201,33 @@ pub fn wait_for_restore_signal(
     }
 }
 
-/// Restore the terminal after a caught signal, then die by that same
-/// signal: the default disposition is emulated (reset and re-raised),
-/// so supervisors still see a signal death, not an exit. Only when
-/// the emulation itself fails does the process exit instead, with the
-/// conventional 128-plus-signal code.
+/// The conventional exit status after a caught terminal signal:
+/// 128 plus the signal number. Pure, so the watcher and its tests
+/// share the mapping.
+pub fn signal_exit_code(signum: std::os::raw::c_int) -> i32 {
+    128 + signum
+}
+
+/// Restore through `restore`, then leave with `signal_exit_code`
+/// through `exit`. The production `exit` never returns
+/// (`std::process::exit`), so the guard's later `Drop` is a no-op
+/// and the restore runs exactly once; tests inject recorders for
+/// both steps to pin that.
+fn restore_then_exit(signum: std::os::raw::c_int, restore: impl FnOnce(), exit: impl FnOnce(i32)) {
+    restore();
+    exit(signal_exit_code(signum));
+}
+
+/// Restore the terminal after a caught signal, then exit with the
+/// conventional 128-plus-signal status. The exit never returns, so
+/// the guard's `Drop` cannot restore a second time.
 fn restore_and_die(signum: std::os::raw::c_int) {
-    restore_terminal();
-    if signal_hook::low_level::emulate_default_handler(signum).is_err() {
-        std::process::exit(128 + signum);
-    }
+    restore_then_exit(signum, restore_terminal, |code| std::process::exit(code));
 }
 
 /// Spawn the thread restoring the terminal on SIGTERM, SIGHUP and
 /// SIGINT: the first of the three restores through the real backend
-/// and the process dies by that signal. The handler runs off the
+/// and the process exits with 128 plus the signal number. The handler runs off the
 /// event loop (signals deliver to this thread's pipe, never to a
 /// signal-unsafe hook), so a blocked UI thread cannot delay the
 /// restore. The returned handle pins the watcher to the terminal
@@ -504,11 +516,93 @@ mod tests {
         }
     }
 
+    /// Signal dispositions are process-wide, so the tests raising
+    /// real signals hold this lock: an outside SIGTERM sent to the
+    /// test runner mid-test is never mistaken for a test signal.
+    #[cfg(test)]
+    static SIGNAL_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn signal_exit_code_is_128_plus_the_signal() {
+        use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+        assert_eq!(signal_exit_code(SIGTERM), 128 + SIGTERM);
+        assert_eq!(signal_exit_code(SIGHUP), 128 + SIGHUP);
+        assert_eq!(signal_exit_code(SIGINT), 128 + SIGINT);
+    }
+
+    #[test]
+    fn signal_restore_then_drop_restores_exactly_once() {
+        // The simulated signal path restores through the guard, then
+        // the guard drops: the shared recorder pins that the two
+        // together restore once, and that the exit carries 128 plus
+        // the signal number. The production exit never returns, so
+        // the drop stays a no-op there too.
+        for signum in RESTORE_SIGNALS {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let mut seen_code = None;
+            {
+                let mut guard =
+                    TerminalGuard::with_backend(Box::new(SharedRecording::with_calls(&calls)));
+                restore_then_exit(
+                    signum,
+                    || guard.restore(),
+                    |code| {
+                        seen_code = Some(code);
+                    },
+                );
+            }
+            assert_eq!(
+                *calls.lock().unwrap(),
+                ["raw", "screen", "cursor"],
+                "signal {signum} plus drop restores exactly once",
+            );
+            assert_eq!(
+                seen_code,
+                Some(128 + signum),
+                "signal {signum} exits with 128 plus the signal number",
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_restore_then_signal_restore_restores_exactly_once() {
+        // The guard's explicit restore already ran before the signal
+        // arrived: the simulated signal path restores through the
+        // same guard, so the recorder still sees exactly one restore.
+        for signum in RESTORE_SIGNALS {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let mut seen_code = None;
+            {
+                let mut guard =
+                    TerminalGuard::with_backend(Box::new(SharedRecording::with_calls(&calls)));
+                guard.restore();
+                restore_then_exit(
+                    signum,
+                    || guard.restore(),
+                    |code| {
+                        seen_code = Some(code);
+                    },
+                );
+            }
+            assert_eq!(
+                *calls.lock().unwrap(),
+                ["raw", "screen", "cursor"],
+                "explicit restore plus signal {signum} restores exactly once",
+            );
+            assert_eq!(
+                seen_code,
+                Some(128 + signum),
+                "signal {signum} exits with 128 plus the signal number",
+            );
+        }
+    }
+
     #[test]
     fn the_watcher_restores_the_terminal_for_each_watched_signal() {
         // Each watched signal is really delivered to the watcher: the
         // recorder (not the dying production action) runs, so the
         // test process survives its own signals.
+        let _lock = SIGNAL_TEST_LOCK.lock().unwrap();
         use signal_hook::iterator::Signals;
         use std::os::raw::c_int;
         use std::sync::mpsc;

@@ -166,9 +166,8 @@ class TuiSmoke(unittest.TestCase):
         """SIGTERM, SIGHUP and SIGINT restore the terminal first.
 
         Each signal kills the binary without running `Drop`, so the
-        watcher restores first and the process still dies by that
-        signal (negative return code), with the terminal cooked
-        again afterwards.
+        watcher restores first and the process exits with 128 plus
+        the signal number, with the terminal cooked again afterwards.
         """
         port = self._stub_port()
         for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
@@ -185,7 +184,9 @@ class TuiSmoke(unittest.TestCase):
                     except OSError:
                         pass
 
-                self.assertEqual(code, -signum, f"signal {signum} still kills the process")
+                self.assertEqual(
+                    code, 128 + signum, f"signal {signum} exits with 128 plus the signal number"
+                )
                 self.assertIn(LEAVE_ALTERNATE, seen, f"signal {signum} leaves the alternate screen")
                 self.assertIn(SHOW_CURSOR, seen, f"signal {signum} shows the cursor again")
                 lflag = termios.tcgetattr(master)[3]

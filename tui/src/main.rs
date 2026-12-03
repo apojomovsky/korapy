@@ -621,14 +621,14 @@ fn main() {
 
     terminal::install_panic_hook();
     // SIGTERM, SIGHUP and SIGINT kill without running `Drop`, so the
-    // watcher restores the terminal first and the process still dies
-    // by the signal. A failed watch only warns: every other exit path
-    // still restores through the guard and the panic hook.
+    // watcher restores the terminal first and the process exits with
+    // 128 plus the signal number. A failed watch leaves that exact
+    // reported bug in place, so it exits like a failed take below.
     let _signal_restore = match terminal::spawn_signal_restore() {
-        Ok(handle) => Some(handle),
+        Ok(handle) => handle,
         Err(e) => {
             eprintln!("korapy-tui: cannot watch for signals: {e}");
-            None
+            std::process::exit(3);
         }
     };
     let _guard = match TerminalGuard::take() {
