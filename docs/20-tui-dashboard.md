@@ -554,14 +554,16 @@ last-good as-of time.
 real pull), `tui/.dockerignore`, the Makefile targets and
 `tui/target/` in `.gitignore`, with `target` added to the dist
 test's copy-ignore; the build context is `tui/` with the fixture
-and the web words file brought in as named build contexts; the
-Rust build runs under the host test lane with at most two jobs,
-with BuildKit cache mounts for the registry and `target`;
+plus the web words and home files brought in as named build
+contexts; the Rust build runs under the host test lane with at most
+two jobs, with BuildKit cache mounts for the registry and `target`;
 `cargo test --offline --locked` after the first fetch;
 `make tui-check` also runs `cargo fmt --check` and clippy with
-warnings as errors, and each TUI ticket pastes its
-`make tui-check` output in its `## Review`; the wheel and the
-sdist contain no `tui/` member (a test). The reference-copy rule
+warnings as errors, plus the image's own test stage when Docker is
+available, so the container suite gates TUI work, and each TUI
+ticket pastes its `make tui-check` output in its `## Review`; the
+wheel and the sdist contain no `tui/` member (a test).
+The reference-copy rule
 (section 9) stays an explicit review check; never copy any
 private project's code or text.
 
@@ -589,10 +591,16 @@ Gating, stated plainly so a reviewer can hold the line:
   green-matrix proof is unaffected. The TUI is not part of the
   Python package: the implementing tickets must prove the wheel
   korapy builds contains no `tui/` files.
-- `make tui-check` is the Rust gate (tests plus `cargo fmt
-  --check` plus clippy, warnings as errors), run by whoever
-  touches `tui/`, named in the sub-project README section and in
-  each TUI ticket's acceptance. CI may add it as a separate
+- `make tui-check` is the Rust gate, run by whoever touches
+  `tui/`, named in the sub-project README section and in each
+  TUI ticket's acceptance. In order it runs `cargo fmt --check`,
+  clippy with warnings as errors, and the host test suite (all
+  offline and locked), then the image's own test stage
+  (`docker buildx build --target build`, under the host test
+  lane) so the container suite gates TUI work. Without Docker on
+  the host the image stage prints a skip note and the gate passes
+  on the host suite; with Docker installed but its daemon
+  unreachable the image stage fails. CI may add it as a separate
   opt-in job; it must not join the default matrix until a
   maintainer decides the TUI is load-bearing.
 - `docs/commands.md` and `docs/configuration.md` do not change:

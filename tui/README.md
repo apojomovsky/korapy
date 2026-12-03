@@ -91,10 +91,16 @@ Whoever touches `tui/` runs the Rust gate from the repository root:
 make tui-check
 ```
 
-That is `cargo fmt --check` plus clippy with warnings as errors plus
-the test suite, all offline and locked. `make check` (the Python
-gate) neither builds nor tests the TUI, and the korapy wheel and
-sdist contain no `tui/` member (pinned by `tests/test_dist.py`).
+That runs, in order: `cargo fmt --check`, clippy with warnings
+as errors, and the test suite (all offline and locked), then the
+image's own test stage (`docker buildx build --target build`,
+under the host test lane) so the container suite gates TUI work.
+Without Docker on the host, the image stage prints a skip note
+and the gate passes on the host suite; with Docker installed but
+its daemon unreachable, the image stage fails. `make check` (the
+Python gate) neither builds nor tests the TUI, and the korapy
+wheel and sdist contain no `tui/` member (pinned by
+`tests/test_dist.py`).
 
 ## Version
 
