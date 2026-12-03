@@ -482,13 +482,15 @@ pub fn title_line(snapshot: Option<&Snapshot>, age_s: u64) -> String {
 }
 
 /// Where `Enter` on a needs-you item goes: the first agent row on
-/// the item's ticket, the Limits pane for doctor and limit items
-/// (which name no ticket of their own), or nowhere with no target.
+/// the item's ticket, the Limits pane for limit items (which name no
+/// ticket of their own but read their sentence there), or nowhere
+/// with no target. A doctor finding stays on Needs you: its why and
+/// do live there, and the Limits pane shows no doctor text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NeedTarget {
     /// Jump to this agent row first.
     Agent(String),
-    /// Doctor and limit items, kept quiet until T4 draws Limits.
+    /// Limit items, which open the Limits pane.
     Limits,
     /// No target: stay quiet.
     None,
@@ -512,7 +514,7 @@ pub fn need_enter_target(
     let Some(item) = items.get(cursor) else {
         return NeedTarget::None;
     };
-    if matches!(item.kind.as_deref(), Some("doctor") | Some("limit-blocked")) {
+    if matches!(item.kind.as_deref(), Some("limit-blocked")) {
         return NeedTarget::Limits;
     }
     let Some(reference) = item.ref_.as_deref() else {
@@ -564,8 +566,10 @@ fn focus_prev(pane: Pane) -> Pane {
 /// change text, never lines), so the probe fixes those and varies
 /// only the focus. `Peek` draws no pane until T3 and never takes
 /// focus; Needs you and Running now always draw at least a title
-/// (their fallback rows with no snapshot), while Limits hides when
-/// the body leaves it zero rows.
+/// (their fallback rows with no snapshot). Limits takes focus only
+/// when it can show its title, the focus rule and at least one row:
+/// a title-only pane names its focus in bold with no rule, against
+/// the exactly-one-rule screen.
 fn pane_draws(
     pane: Pane,
     state: &HomeState,
@@ -590,9 +594,24 @@ fn pane_draws(
     match pane {
         Pane::NeedsYou => !frame.needs_title.is_empty(),
         Pane::Agents => !frame.agents_title.is_empty(),
-        Pane::Limits => !frame.limits_title.is_empty(),
+        Pane::Limits => {
+            !frame.limits_title.is_empty()
+                && frame.limits_rule.is_some()
+                && !frame.limits_rows.is_empty()
+        }
         Pane::Peek => false,
     }
+}
+
+/// Whether `Enter` may park focus on the Limits pane: the one Tab
+/// predicate, so both keys agree on where Limits can show its title,
+/// its rule and a row.
+pub fn limits_takes_focus(
+    state: &HomeState,
+    snapshot: Option<&Snapshot>,
+    selected: Option<&str>,
+) -> bool {
+    pane_draws(Pane::Limits, state, snapshot, selected)
 }
 
 /// Step focus along the Tab cycle, skipping a pane that draws no
@@ -1024,13 +1043,22 @@ pub fn home_frame(
     // and its rows, so a narrow row never splits). Limits keeps its
     // title and one row whenever the body fits all three minimums
     // (a title-only row when it fits those plus one); a smaller body
-    // leaves it the true remainder, which can hide it. Tab never
-    // reflows: only the focus rule moves.
+    // leaves it the true remainder, which can hide it. While Limits
+    // holds focus its minimum grows by the rule row, taken from the
+    // scrolled panes, so a focused Limits always keeps its title,
+    // its rule and at least one row: Tab only parks where all three
+    // can show.
     const NEEDS_MIN: usize = 4;
     const AGENTS_MIN: usize = 4;
     const LIMITS_MIN: usize = 2;
-    let reserve = if body >= NEEDS_MIN + AGENTS_MIN + LIMITS_MIN {
+    const LIMITS_FOCUSED_MIN: usize = 3;
+    let limits_min = if state.focus == Pane::Limits {
+        LIMITS_FOCUSED_MIN
+    } else {
         LIMITS_MIN
+    };
+    let reserve = if body >= NEEDS_MIN + AGENTS_MIN + limits_min {
+        limits_min
     } else if body > NEEDS_MIN + AGENTS_MIN {
         1
     } else {
@@ -1439,25 +1467,28 @@ mod tests {
 
     #[test]
     fn tab_always_leaves_exactly_one_focus_rule_on_screen() {
-        // The N1 rule: after any Tab or Shift-Tab at most one pane
-        // carries the heavy rule, and exactly one wherever the
-        // focused pane fits its rule. Only a title-only Limits pane
-        // (one leftover row at the smallest sizes) names its focus
-        // in bold with no rule.
+        // The N2 rule: after any Tab or Shift-Tab exactly one pane
+        // carries the heavy rule, at every size. Limits joins the
+        // cycle only where it can show its title, its rule and a
+        // row, so the focused pane always marks one rule. The probe
+        // reads the mirrored terminal size, so each size Tabs at
+        // its own size.
         let doc = fixture_doc();
-        let mut state = HomeState::default();
-        let mut selected = Some("agent-b2".to_string());
-        for action in [
-            Action::FocusNext,
-            Action::JumpPeek,
-            Action::FocusNext,
-            Action::FocusPrev,
-            Action::FocusPrev,
-            Action::JumpPeek,
-            Action::FocusNext,
-        ] {
-            on_action(&mut state, &mut selected, Some(&doc), action);
-            for (width, height) in [(80u16, 24u16), (120, 40), (60, 20), (40, 12)] {
+        for (width, height) in [(80u16, 24u16), (120, 40), (60, 20), (40, 12)] {
+            let mut state = HomeState::default();
+            state.view_width = width as usize;
+            state.view_height = height as usize;
+            let mut selected = Some("agent-b2".to_string());
+            for action in [
+                Action::FocusNext,
+                Action::JumpPeek,
+                Action::FocusNext,
+                Action::FocusPrev,
+                Action::FocusPrev,
+                Action::JumpPeek,
+                Action::FocusNext,
+            ] {
+                on_action(&mut state, &mut selected, Some(&doc), action);
                 let frame = home_frame(
                     &state,
                     Some(&doc),
@@ -1470,19 +1501,10 @@ mod tests {
                 let rules = usize::from(frame.needs_rule.is_some())
                     + usize::from(frame.agents_rule.is_some())
                     + usize::from(frame.limits_rule.is_some());
-                assert!(
-                    rules <= 1,
-                    "{width}x{height} after {action:?}: at most one rule, got {frame:?}"
+                assert_eq!(
+                    rules, 1,
+                    "{width}x{height} after {action:?}: one rule, got {frame:?}"
                 );
-                let title_only_limits = state.focus == Pane::Limits
-                    && !frame.limits_title.is_empty()
-                    && frame.limits_rule.is_none();
-                if !title_only_limits {
-                    assert_eq!(
-                        rules, 1,
-                        "{width}x{height} after {action:?}: one rule, got {frame:?}"
-                    );
-                }
             }
         }
     }
@@ -1531,6 +1553,61 @@ mod tests {
                 + usize::from(frame.limits_rule.is_some());
             assert_eq!(rules, 1, "{pane:?} still marks one rule");
         }
+    }
+
+    #[test]
+    fn the_chip_line_shows_once_and_limits_keeps_a_meter_row() {
+        // The N1 screen pins: the loop and verdict chips read in the
+        // header only, never again inside Limits, while a meter row
+        // still reaches the small stacked screen.
+        let doc = fixture_doc();
+        let state = HomeState::default();
+        for (width, height) in [(80u16, 24u16), (60, 20)] {
+            let text = home_lines(
+                &state,
+                Some(&doc),
+                Some("agent-b2"),
+                3,
+                width,
+                height,
+                false,
+            )
+            .join("\n");
+            assert_eq!(
+                text.matches("[Loop running").count(),
+                1,
+                "{width}x{height}: the chip text shows once, got {text:?}"
+            );
+            assert!(
+                text.lines().any(|line| line.contains("of cap")),
+                "{width}x{height}: a meter row shows, got {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn limits_takes_focus_only_where_it_can_show_title_rule_and_row() {
+        // The one Tab/Enter predicate: the fixture draws Limits at
+        // 80x24, hides it at 40x12, and draws nothing with no
+        // snapshot at all.
+        let doc = fixture_doc();
+        let mut state = HomeState::default();
+        state.view_width = 80;
+        state.view_height = 24;
+        assert!(
+            limits_takes_focus(&state, Some(&doc), Some("agent-b2")),
+            "the fixture draws Limits at 80x24"
+        );
+        state.view_width = 40;
+        state.view_height = 12;
+        assert!(
+            !limits_takes_focus(&state, Some(&doc), Some("agent-b2")),
+            "40x12 leaves Limits a title only"
+        );
+        assert!(
+            !limits_takes_focus(&state, None, None),
+            "no snapshot draws no Limits"
+        );
     }
 
     #[test]
@@ -1592,10 +1669,11 @@ mod tests {
         // Cursors 3 and 4 name tickets with no agent row: no jump.
         assert_eq!(need_enter_target(Some(&doc), 3, folded), NeedTarget::None);
         assert_eq!(need_enter_target(Some(&doc), 4, folded), NeedTarget::None);
-        // Cursor 5 is limit-blocked and 6 is the doctor finding:
-        // both name no ticket of their own and open Limits instead.
+        // Cursor 5 is limit-blocked: it names no ticket of its own
+        // and opens Limits instead. Cursor 6 is the doctor finding:
+        // it stays on Needs you, where its why and do live.
         assert_eq!(need_enter_target(Some(&doc), 5, folded), NeedTarget::Limits);
-        assert_eq!(need_enter_target(Some(&doc), 6, folded), NeedTarget::Limits);
+        assert_eq!(need_enter_target(Some(&doc), 6, folded), NeedTarget::None);
         assert_eq!(need_enter_target(Some(&doc), 99, folded), NeedTarget::None);
         assert_eq!(need_enter_target(None, 0, folded), NeedTarget::None);
     }

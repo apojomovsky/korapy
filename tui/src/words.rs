@@ -118,13 +118,14 @@ pub const CARD_DISK: &str = "disk";
 pub const PIPELINE_LABEL: &str = "pipeline";
 
 /// One card data-problem note: an unreadable source reads as its
-/// note, never an error and never a guessed number.
+/// note, never an error and never a guessed number. Built on the
+/// `data_problem_line` stem, so the header list and the cards share
+/// one wording; the card only adds the server's detail.
 pub fn data_problem_card_line(section: &str, error: Option<&str>) -> String {
+    let stem = data_problem_line(section);
     match error {
-        Some(text) if !text.is_empty() => {
-            format!("{DATA_PROBLEM}: The {section} section could not be read: {text}")
-        }
-        _ => format!("{DATA_PROBLEM}: The {section} section could not be read."),
+        Some(text) if !text.is_empty() => format!("{stem} Detail: {text}"),
+        _ => stem,
     }
 }
 /// The verdict fallback when the snapshot carries no sentence (the
@@ -147,6 +148,9 @@ pub const LIST_FAILED: &str = "The list failed to build.";
 pub const AGENTS_FAILED: &str = "The agent list failed to build.";
 /// The data-problem lead word (the web's `problemNotices` lead).
 pub const DATA_PROBLEM: &str = "Data problem";
+/// The stale-reading mark (the web's `tightestAllowance` word): a
+/// meter whose reading the server marks stale carries it.
+pub const OLD_DATA: &str = "old data";
 
 /// One data-problem line per unreadable source behind the verdict
 /// and limits cards (the web's `problemNotices` sentence).
@@ -297,6 +301,7 @@ mod tests {
             PIPELINE_LABEL,
             NOT_REPORTED,
             DATA_PROBLEM,
+            OLD_DATA,
             CARD_PROVIDER,
             CARD_GITHUB,
             CARD_SLOTS,
@@ -360,11 +365,17 @@ mod tests {
     fn t4_card_notes_name_the_section_and_the_detail() {
         assert_eq!(
             data_problem_card_line("quota", Some("boom")),
-            "Data problem: The quota section could not be read: boom"
+            "Data problem: the quota section failed to build; its numbers are missing below. Detail: boom"
         );
         assert_eq!(
             data_problem_card_line("quota", None),
-            "Data problem: The quota section could not be read."
+            data_problem_line("quota"),
+            "no detail reads exactly as the header list line"
+        );
+        assert_eq!(
+            data_problem_card_line("quota", Some("")),
+            data_problem_line("quota"),
+            "an empty detail adds nothing"
         );
     }
 

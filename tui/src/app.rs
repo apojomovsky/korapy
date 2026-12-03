@@ -384,10 +384,11 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
         }
         Some(Action::Open) => {
             // Enter on a needs-you item jumps to its agent row first
-            // (doctor and limit items, which name no ticket, focus
-            // the Limits pane instead); Enter on an agent row stays
-            // quiet until T3 draws the agent view. T3 owns peek
-            // fetching, so a peek focus stays quiet here.
+            // (a limit item, which names no ticket, focuses Limits
+            // instead; a doctor finding stays put, its why and do
+            // live on Needs you); Enter on an agent row stays quiet
+            // until T3 draws the agent view. T3 owns peek fetching,
+            // so a peek focus stays quiet here.
             if app.screen == Screen::Home && app.home.focus == crate::layout::Pane::NeedsYou {
                 match home::need_enter_target(
                     app.snapshot.as_ref(),
@@ -398,13 +399,21 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
                         app.selected = Some(id);
                         app.home.focus = crate::layout::Pane::Agents;
                     }
-                    // Doctor and limit items name no ticket: Enter
-                    // focuses the Limits pane that shows their
-                    // sentences. Enter on Running now stays quiet
-                    // until T3 draws the agent view, so a following
-                    // `q` still quits instead of backing out.
+                    // Limit items name no ticket: Enter focuses the
+                    // Limits pane that shows their sentence, but only
+                    // through the one Tab predicate, so focus never
+                    // parks where no title, rule and row can show.
+                    // Enter on Running now stays quiet until T3 draws
+                    // the agent view, so a following `q` still quits
+                    // instead of backing out.
                     home::NeedTarget::Limits => {
-                        app.home.focus = crate::layout::Pane::Limits;
+                        if home::limits_takes_focus(
+                            &app.home,
+                            app.snapshot.as_ref(),
+                            app.selected.as_deref(),
+                        ) {
+                            app.home.focus = crate::layout::Pane::Limits;
+                        }
                     }
                     home::NeedTarget::None => {}
                 }
@@ -662,9 +671,10 @@ mod tests {
     }
 
     #[test]
-    fn enter_on_a_doctor_item_focuses_limits() {
-        // Doctor and limit items name no ticket: Enter resolves a
-        // Limits target and moves focus to the Limits pane.
+    fn enter_on_a_doctor_item_stays_on_needs_you() {
+        // A doctor finding names no ticket, but its why and do live
+        // on Needs you and the Limits pane shows no doctor text, so
+        // Enter stays put instead of parking focus elsewhere.
         use crate::layout::Pane;
         use crate::model::Section;
         let mut app = app_with_snapshot();
@@ -680,8 +690,92 @@ mod tests {
         });
         assert_eq!(app.home.focus, Pane::NeedsYou);
         assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert_eq!(app.home.focus, Pane::NeedsYou);
+        assert_eq!(app.screen, Screen::Home);
+    }
+
+    fn limit_snapshot() -> crate::model::Snapshot {
+        use crate::model::{NeedsYou, NeedsYouItem, Quota, QuotaProvider, QuotaWindow, Section};
+        use std::collections::BTreeMap;
+        crate::model::Snapshot {
+            quota: Some(Section::Data(Quota {
+                providers: BTreeMap::from([(
+                    "provider-a".to_string(),
+                    QuotaProvider {
+                        state: Some("ok".to_string()),
+                        windows: BTreeMap::from([(
+                            "weekly".to_string(),
+                            QuotaWindow {
+                                used_pct: Some(42.0),
+                            },
+                        )]),
+                        stale: None,
+                        ..Default::default()
+                    },
+                )]),
+            })),
+            needs_you: Some(Section::Data(NeedsYou {
+                items: vec![NeedsYouItem {
+                    kind: Some("limit-blocked".to_string()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn enter_on_a_limit_item_focuses_limits_while_it_draws() {
+        // A limit item names no ticket but reads its sentence in the
+        // Limits pane, so Enter parks focus there through the one
+        // Tab predicate.
+        use crate::layout::Pane;
+        let mut app = app_with_snapshot();
+        app.snapshot = Some(limit_snapshot());
+        assert!(crate::home::limits_takes_focus(
+            &app.home,
+            app.snapshot.as_ref(),
+            app.selected.as_deref()
+        ));
+        assert_eq!(press(&mut app, "Enter"), Vec::new());
         assert_eq!(app.home.focus, Pane::Limits);
         assert_eq!(app.screen, Screen::Home);
+    }
+
+    #[test]
+    fn enter_on_a_limit_item_stays_put_when_limits_draws_nothing() {
+        // The overflow mirror of the Tab skip: thirty extra agent
+        // rows at 100x10 leave the body no Limits rows, so Enter
+        // stays on Needs you instead of parking focus where no
+        // title, rule and row can show.
+        use crate::layout::Pane;
+        use crate::model::{AgentRow, Section};
+        let mut app = app_with_snapshot();
+        let mut doc = limit_snapshot();
+        let mut agents = vec![AgentRow {
+            id: Some("agent-a9".to_string()),
+            status: Some("running".to_string()),
+            ..Default::default()
+        }];
+        for n in 0..30 {
+            agents.push(AgentRow {
+                id: Some(format!("agent-overflow-{n}")),
+                status: Some("running".to_string()),
+                ..Default::default()
+            });
+        }
+        doc.agents = Some(Section::Data(agents));
+        app.snapshot = Some(doc);
+        app.home.view_width = 100;
+        app.home.view_height = 10;
+        assert!(!crate::home::limits_takes_focus(
+            &app.home,
+            app.snapshot.as_ref(),
+            app.selected.as_deref()
+        ));
+        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert_eq!(app.home.focus, Pane::NeedsYou);
     }
 
     #[test]

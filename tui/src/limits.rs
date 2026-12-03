@@ -215,11 +215,12 @@ fn pct_text(pct: f64) -> String {
 
 /// One provider meter row per sent window reading: the provider
 /// name, its bar, its percent of cap and the tick, toned only by the
-/// provider's sent state. Providers sort by name and windows by id,
-/// so the rows render deterministically. A provider with no usable
-/// window draws no meter: no reading, no invented number. The tick
-/// is the provider card's `low_pct`; with none sent the bar draws
-/// without it.
+/// provider's sent state and marked with the server's `old data`
+/// word when the server marks the reading stale. Providers sort by
+/// name and windows by id, so the rows render deterministically. A
+/// provider with no usable window draws no meter: no reading, no
+/// invented number. The tick is the provider card's `low_pct`; with
+/// none sent the bar draws without it.
 fn provider_meters(snapshot: &Snapshot, ascii: bool) -> Vec<String> {
     let quota = match snapshot.quota.as_ref() {
         Some(Section::Data(quota)) => quota,
@@ -249,6 +250,13 @@ fn provider_meters(snapshot: &Snapshot, ascii: bool) -> Vec<String> {
         let tone = meter_tone(provider.state.as_deref())
             .map(|tone| format!(" ({tone})"))
             .unwrap_or_default();
+        // The server's stale word, never a TUI threshold: only a
+        // reading the server marks stale carries it.
+        let old = if provider.stale == Some(true) {
+            format!(", {}", words::OLD_DATA)
+        } else {
+            String::new()
+        };
         for (window, used) in &usable {
             let label = if usable.len() == 1 {
                 clean(name)
@@ -256,7 +264,7 @@ fn provider_meters(snapshot: &Snapshot, ascii: bool) -> Vec<String> {
                 format!("{} ({})", clean(name), clean(window))
             };
             rows.push(format!(
-                "{label} {} {} of cap{tone}",
+                "{label} {} {} of cap{tone}{old}",
                 meter_bar(*used, tick, ascii),
                 pct_text(*used)
             ));
@@ -316,14 +324,13 @@ pub fn pipeline_line(snapshot: &Snapshot) -> String {
     format!("{}: {}", words::PIPELINE_LABEL, parts.join(" "))
 }
 
-/// The Limits pane content rows (the Home frame adds the title): the
-/// verdict chips, the provider meters, one sentence per metered
-/// card, the starts line and the pipeline counts.
+/// The Limits pane content rows (the Home frame adds the title):
+/// the provider meters, one sentence per metered card, the starts
+/// line and the pipeline counts. The verdict chips stay out: the
+/// header chip line already carries them, so the screen names each
+/// chip once.
 pub fn home_limits_block(snapshot: &Snapshot, ascii: bool) -> Vec<String> {
     let mut rows = Vec::new();
-    if let Some(chips) = crate::home::chip_line(snapshot) {
-        rows.push(chips);
-    }
     let meters = provider_meters(snapshot, ascii);
     rows.extend(meters.iter().cloned());
     let [provider, github, slots, disk] = limit_lines(snapshot, !meters.is_empty());
@@ -463,7 +470,7 @@ mod t4_tests {
             rows,
             vec![
                 "provider-a ████░░░░|░ 42% of cap".to_string(),
-                "provider-b ████████|░ 88% of cap (low)".to_string(),
+                "provider-b ████████|░ 88% of cap (low), old data".to_string(),
             ],
             "unicode meters, got {rows:?}"
         );
@@ -472,9 +479,44 @@ mod t4_tests {
             rows,
             vec![
                 "provider-a [####----|-] 42% of cap".to_string(),
-                "provider-b [########|-] 88% of cap (low)".to_string(),
+                "provider-b [########|-] 88% of cap (low), old data".to_string(),
             ],
             "ascii meters, got {rows:?}"
+        );
+    }
+
+    #[test]
+    fn a_stale_reading_carries_the_server_word_and_a_fresh_one_does_not() {
+        let doc = fixture_snapshot();
+        let rows = provider_meters(&doc, false);
+        assert!(
+            rows[1].ends_with(", old data"),
+            "the stale provider-b reading is marked, got {rows:?}"
+        );
+        assert!(
+            !rows[0].contains("old data"),
+            "the fresh provider-a reading stays unmarked, got {rows:?}"
+        );
+        let mut fresh = fixture_value();
+        fresh["quota"]["providers"]["provider-b"]["stale"] = serde_json::json!(false);
+        let fresh: Snapshot = serde_json::from_value(fresh).expect("fresh parses");
+        assert!(
+            provider_meters(&fresh, false)
+                .iter()
+                .all(|row| !row.contains("old data")),
+            "a cleared stale flag clears the mark"
+        );
+        let mut missing = fixture_value();
+        missing["quota"]["providers"]["provider-b"]
+            .as_object_mut()
+            .unwrap()
+            .remove("stale");
+        let missing: Snapshot = serde_json::from_value(missing).expect("missing parses");
+        assert!(
+            provider_meters(&missing, false)
+                .iter()
+                .all(|row| !row.contains("old data")),
+            "a missing stale flag reads as fresh"
         );
     }
 
@@ -550,9 +592,13 @@ mod t4_tests {
             limits.provider.so_what = None;
         }
         let [provider, _, _, _] = limit_lines(&doc, false);
-        assert!(
-            provider.starts_with("provider: Data problem: The quota section"),
-            "provider card names its note, got {provider:?}"
+        assert_eq!(
+            provider,
+            format!(
+                "provider: {}",
+                words::data_problem_card_line("quota", Some("boom"))
+            ),
+            "provider card names its note on the shared stem, got {provider:?}"
         );
         assert!(
             provider_meters(&doc, false).is_empty(),
@@ -571,8 +617,12 @@ mod t4_tests {
         }
         let [_, github, _, _] = limit_lines(&doc, false);
         assert_eq!(
-            github, "github: Data problem: The github section could not be read: boom",
-            "github card names its note, got {github:?}"
+            github,
+            format!(
+                "github: {}",
+                words::data_problem_card_line("github", Some("boom"))
+            ),
+            "github card names its note on the shared stem, got {github:?}"
         );
         let mut unstringed = fixture_with("github", serde_json::json!({"error": 500}));
         if let Some(limits) = unstringed.limits.as_mut() {
@@ -580,7 +630,8 @@ mod t4_tests {
         }
         let [_, github, _, _] = limit_lines(&unstringed, false);
         assert_eq!(
-            github, "github: Data problem: The github section could not be read.",
+            github,
+            format!("github: {}", words::data_problem_card_line("github", None)),
             "a non-string body names no detail, got {github:?}"
         );
     }
@@ -671,13 +722,19 @@ mod t4_tests {
     }
 
     #[test]
-    fn the_limits_block_orders_chips_meters_sentences_starts_pipeline() {
+    fn the_limits_block_orders_meters_sentences_starts_pipeline_with_no_chips() {
         let doc = fixture_snapshot();
         let rows = home_limits_block(&doc, false);
         let text = rows.join("\n");
+        // The N1 rule: the header chip line already carries the
+        // chips, so the block names each chip nowhere.
+        assert!(
+            !text.contains('['),
+            "no chip brackets reach the Limits block, got {text:?}"
+        );
         for marker in [
-            "[Loop running, next pass in 3 min]",
             "provider-a ████░░░░|░ 42% of cap",
+            "provider-b ████████|░ 88% of cap (low), old data",
             "provider: New starts use provider-a.",
             "github: Pacing is normal.",
             "slots: Room for 4 more agents.",
@@ -691,8 +748,8 @@ mod t4_tests {
             );
         }
         let positions: Vec<usize> = [
-            "[Loop running",
             "provider-a █",
+            "provider-b █",
             "provider: New starts",
             "github: Pacing",
             "slots: Room",
@@ -706,6 +763,36 @@ mod t4_tests {
         let mut ordered = positions.clone();
         ordered.sort();
         assert_eq!(positions, ordered, "block order, got {text:?}");
+    }
+
+    #[test]
+    fn every_errored_backing_section_reads_as_its_card_note() {
+        // The slots card reads the first unreadable backing section
+        // in card order (capacity, then drive, then resources); the
+        // disk card reads disk. Each note shares the header list's
+        // wording with the card's detail added.
+        for (errored, card, section) in [
+            ("capacity", "slots", "capacity"),
+            ("drive", "slots", "drive"),
+            ("resources", "slots", "resources"),
+            ("disk", "disk", "disk"),
+        ] {
+            let mut doc = fixture_with(errored, serde_json::json!({"error": "boom"}));
+            if let Some(limits) = doc.limits.as_mut() {
+                limits.slots.so_what = None;
+                limits.disk.so_what = None;
+            }
+            let [_, _, slots, disk] = limit_lines(&doc, false);
+            let line = if card == "slots" { slots } else { disk };
+            assert_eq!(
+                line,
+                format!(
+                    "{card}: {}",
+                    words::data_problem_card_line(section, Some("boom"))
+                ),
+                "an errored {errored} reads as the {card} note"
+            );
+        }
     }
 
     #[test]

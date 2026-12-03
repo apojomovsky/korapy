@@ -16,5 +16,5 @@ Running now (5)
   * running repo-b#7 worker 20m
   * running repo-a#42 reviewer 30m
 Limits
-[Loop running, next pass in 3 min] [2 tickets wait on a lim~
+provider-a [####----|-] 42% of cap
 q Tab j/k Enter za r ?

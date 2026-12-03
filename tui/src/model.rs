@@ -348,12 +348,16 @@ pub struct QuotaWindow {
 /// One provider's allowance state and windows, as the server sends
 /// them. The meter tones only from this `state` (`low` and
 /// `exhausted` name a tone); the TUI keeps no threshold of its own.
+/// `stale` marks a reading too old to trust (the web's `old data`
+/// mark); a missing flag reads as fresh.
 #[derive(Debug, Clone, Deserialize, PartialEq, Default)]
 pub struct QuotaProvider {
     #[serde(default)]
     pub state: Option<String>,
     #[serde(default)]
     pub windows: BTreeMap<String, QuotaWindow>,
+    #[serde(default)]
+    pub stale: Option<bool>,
 }
 
 /// The `quota` section: providers keyed by name in sorted order, so

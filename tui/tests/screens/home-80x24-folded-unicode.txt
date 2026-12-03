@@ -19,6 +19,6 @@ Running now (4)
   ✕ failed repo-a#40 worker 1h
 1 ended
 Limits
-[Loop running, next pass in 3 min] [2 tickets wait on a limit] [1 reading too o…
 provider-a ████░░░░|░ 42% of cap
+provider-b ████████|░ 88% of cap (low), old data
 q quit  Tab panes  j/k move  Enter jump  za fold  r refetch  ? this help

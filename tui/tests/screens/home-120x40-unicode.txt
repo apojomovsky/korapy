@@ -25,15 +25,15 @@ Needs you (7)                                                            Running
     why: example-tool is not installed
     do: install example-tool, then run `korapy doctor` again
 Limits
-[Loop running, next pass in 3 min] [2 tickets wait on a limit] [1 reading too old to trust] [1 ticket held]
 provider-a ████░░░░|░ 42% of cap
-provider-b ████████|░ 88% of cap (low)
+provider-b ████████|░ 88% of cap (low), old data
 provider: New starts use provider-a. The tick marks the 90% line where a provider reads low.
 github: Pacing is normal.
 slots: Room for 4 more agents.
 4 of 50 starts today
 disk: The /state disk is 45% full.
 pipeline: queued 2 blocked 1 working 2 in review 1 fixing 1 shipping 1 merged 1
+
 
 
 
