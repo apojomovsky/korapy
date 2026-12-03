@@ -1043,19 +1043,22 @@ def _api_write(words):
     return (method, f"{method} with a request body")
 
 
-def pace_before(cost, resource="graphql"):
+def pace_before(*, cost, resource="graphql"):
     """Take `cost` points from the shared bucket; (waited_s, capped).
 
     `resource` is the `resource_for` word for the same argv, threaded
     through to `acquire` (and to `charge` on the cap path), so shimmed
     REST traffic spends the core sub-balance, never GraphQL headroom.
-    Agent traffic draws the agent class, so it spends the reserve the
-    loop's own reads stop at. Waits rather than fails, like
-    `GraphqlPacer.acquire`. When the wait would exceed the pacer's cap
-    the call goes through anyway, `capped` is true, and the cost is
-    still charged (the balance may go negative), so later callers wait
-    for it and the shim never blocks forever. A charge that cannot be
-    written (an unwritable state file) still counts as capped.
+    Cost and resource are keyword-only, like the pacer seam: one
+    spelling, so a positional second argument cannot bind to the
+    wrong parameter. Agent traffic draws the agent class, so it spends
+    the reserve the loop's own reads stop at. Waits rather than fails,
+    like `GraphqlPacer.acquire`. When the wait would exceed the
+    pacer's cap the call goes through anyway, `capped` is true, and
+    the cost is still charged (the balance may go negative), so later
+    callers wait for it and the shim never blocks forever. A charge
+    that cannot be written (an unwritable state file) still counts as
+    capped.
     """
     pacer = gh._pacer()
     start = time.monotonic()
@@ -1064,7 +1067,7 @@ def pace_before(cost, resource="graphql"):
         return time.monotonic() - start, False
     except gh.GhError:
         try:
-            pacer.charge(cost, resource=resource)
+            pacer.charge(cost=cost, resource=resource)
         except gh.GhError:
             pass
         return time.monotonic() - start, True
