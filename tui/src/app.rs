@@ -2917,6 +2917,36 @@ mod tests {
     }
 
     #[test]
+    fn the_cold_first_wait_meets_the_capped_first_deadline() {
+        use crate::client::ClientError;
+        use crate::constants::retry_interval_s;
+        // A slow interval must not part the header from the
+        // worker's very first wait: that deadline rides step 0 of
+        // the shared backoff, so the first cold miss shows that
+        // same capped step for every interval, 60 included.
+        for (poll_s, shown) in [(1u64, 1u64), (5, 5), (30, 30), (60, 30)] {
+            let mut app = App {
+                footer: Some(Footer::Waiting {
+                    addr: "127.0.0.1:8420".to_string(),
+                }),
+                poll_s,
+                ..Default::default()
+            };
+            app.note_fetch(Err(ClientError::Down("refused".to_string())));
+            assert_eq!(app.missed, 1);
+            assert_eq!(
+                app.retry_in_s,
+                retry_interval_s(poll_s, 0),
+                "the first cold miss shows step 0 of the shared backoff at poll {poll_s}"
+            );
+            assert_eq!(
+                app.retry_in_s, shown,
+                "the cap holds the first cold wait at poll {poll_s}"
+            );
+        }
+    }
+
+    #[test]
     fn the_warm_outage_counts_without_the_direct_poll_step() {
         use crate::client::ClientError;
         // A live dashboard carries no direct-poll step in its

@@ -328,9 +328,14 @@ fn spawn_fetcher(
         // calls. Every fetch stays gated by its pure due decision, so
         // an early wake never costs an extra call.
         let mut peek_poll = korapy_tui::peek::PeekPoll::default();
-        // The first snapshot poll keeps its old cadence (one interval
-        // after spawn: the main loop already polled once directly).
-        let mut snapshot_due = std::time::Instant::now() + Duration::from_secs(poll_s);
+        // The first snapshot poll rides step 0 of the shared
+        // backoff: the main loop already polled once directly, so
+        // the worker waits out one capped interval before its own
+        // first poll. The cap matters: with a slow interval the
+        // header counts from the capped step, and the worker must
+        // wait that same step, never the bare interval.
+        let mut snapshot_due =
+            std::time::Instant::now() + Duration::from_secs(constants::retry_interval_s(poll_s, 0));
         // Consecutive snapshot failures: the backoff step the
         // header mirrors, so the two count the same misses.
         let mut fails: u32 = 0;
