@@ -69,6 +69,13 @@ STARVE_NAME = "starve.jsonl"
 STARVE_STATE_NAME = "starve-state.json"
 READ_STARVATION_NAME = "read-starvation.json"
 
+#: Skip codes the drive writes for its own limits: the daily start
+#: cap and the provider allowance gate. Stable strings: callers branch
+#: on them. The one owner of this vocabulary; the pass, the needs-you
+#: list and the watchdog read through here, never a re-spelled literal.
+DAY_CAP_CODE = "cap"
+QUOTA_CODE = "quota"
+
 
 class JournalError(Exception):
     """Drive safety state is missing or unreadable (exit 4 at the loop)."""
