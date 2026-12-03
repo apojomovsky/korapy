@@ -283,6 +283,13 @@ class CoreTest(MergeCase):
             os.path.join(os.environ["KORAPY_STATE"], "merges", "acme+lib.lock"),
         )
 
+    def test_lock_path_folds_case_so_variants_share_one_lock(self):
+        self.assertEqual(merge.lock_path("Acme/Lib"), merge.lock_path("acme/lib"))
+        self.assertEqual(
+            merge.lock_path("ACME/LIB"),
+            os.path.join(os.environ["KORAPY_STATE"], "merges", "acme+lib.lock"),
+        )
+
     def test_success_merges_and_verifies(self):
         fake = self.fake()
         result = self.do_merge(fake)

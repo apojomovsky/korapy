@@ -43,6 +43,10 @@ OK, NOTHING, RACE, UNREACHABLE, USAGE = 0, 1, 2, 3, 4
 
 
 def _err(text, err):
+    print(text, file=err)
+
+
+def _setup_err(text, err):
     print(f"korapy github setup: {text}", file=err)
 
 
@@ -86,14 +90,14 @@ def setup_root(
     try:
         wanted = settings.repo_names(root)
     except settings.SettingsError as problem:
-        _err(str(problem), err)
+        _setup_err(str(problem), err)
         return USAGE
     if not wanted:
-        _err(f"{root}: no [[repo]] entries to set up", err)
+        _setup_err(f"{root}: no [[repo]] entries to set up", err)
         return USAGE
     unknown = [name for name in names if name not in wanted]
     if unknown:
-        _err(f"unknown repo {unknown[0]!r} (not a [[repo]] entry in {root})", err)
+        _setup_err(f"unknown repo {unknown[0]!r} (not a [[repo]] entry in {root})", err)
         return USAGE
     made = 0
     failed = 0
@@ -103,7 +107,7 @@ def setup_root(
         try:
             resolved = entry_factory(name)
         except ValueError as problem:
-            _err(f"[[repo]] {name}: {problem}", err)
+            _setup_err(f"[[repo]] {name}: {problem}", err)
             usage += 1
             continue
         outcome = _setup_entry(
@@ -158,7 +162,7 @@ def _setup_entry(
     try:
         repo_tracker = tracker_factory(resolved)
     except ValueError as problem:
-        _err(f"[[repo]] {resolved.name}: {problem}", err)
+        _setup_err(f"[[repo]] {resolved.name}: {problem}", err)
         return (0, 0, 0, 1)
     made, failed, refused, usage = _setup_labels(
         resolved, repo_tracker, out, err, plan=plan, cache=cache
@@ -213,13 +217,13 @@ def _setup_labels(resolved, repo_tracker, out, err, *, plan, cache=None):
             return (len(missing), 0, 0, 0)
         report = repo_tracker.ensure_labels(repo, hold_label=hold_label)
     except ValueError as problem:
-        _err(f"[[repo]] {resolved.name}: {problem}", err)
+        _setup_err(f"[[repo]] {resolved.name}: {problem}", err)
         return (0, 0, 0, 1)
     except iface.TrackerRejected as problem:
-        _err(f"{repo}: {problem}", err)
+        _setup_err(f"{repo}: {problem}", err)
         return (0, 0, 1, 0)
     except iface.TrackerError as problem:
-        _err(f"{repo}: {problem}", err)
+        _setup_err(f"{repo}: {problem}", err)
         return (0, 1, 0, 0)
     if cache is not None:
         cache.invalidate_repo_labels(repo)
@@ -232,11 +236,11 @@ def _board_provisioner(resolved, provisioner_factory, err):
     try:
         provisioner = provisioner_factory()
     except ValueError as problem:
-        _err(f"[[repo]] {resolved.name}: {problem}", err)
+        _setup_err(f"[[repo]] {resolved.name}: {problem}", err)
         return None
     ensure = getattr(provisioner, "ensure_board", None)
     if not callable(ensure):
-        _err(
+        _setup_err(
             f"[[repo]] {resolved.name}: this tracker does not provision boards",
             err,
         )
@@ -275,13 +279,13 @@ def _setup_board(
             pools=pools,
         )
     except ValueError as problem:
-        _err(f"[[repo]] {resolved.name}: {problem}", err)
+        _setup_err(f"[[repo]] {resolved.name}: {problem}", err)
         return (made, failed, refused, usage + 1)
     try:
         if plan:
             preview = getattr(provisioner, "dry_run", None)
             if not callable(preview):
-                _err(
+                _setup_err(
                     f"[[repo]] {resolved.name}: this tracker does not preview boards",
                     err,
                 )
@@ -290,10 +294,10 @@ def _setup_board(
         else:
             provision = provisioner.ensure_board(spec)
     except ValueError as problem:
-        _err(f"[[repo]] {resolved.name}: {problem}", err)
+        _setup_err(f"[[repo]] {resolved.name}: {problem}", err)
         return (made, failed, refused, usage + 1)
     except iface.TrackerError as problem:
-        _err(f"{resolved.tracker_repo}: {problem}", err)
+        _setup_err(f"{resolved.tracker_repo}: {problem}", err)
         return (made, failed + 1, refused, usage)
     if plan:
         for name in provision.created:
@@ -337,7 +341,7 @@ def _setup_mapping(root, resolved, spec, provision, out, err, *, plan):
     try:
         new_text, noop = init.board_table_change(toml_target, resolved.name, spec, provision)
     except init.InitError as problem:
-        _err(str(problem), err)
+        _setup_err(str(problem), err)
         return None
     if plan:
         if not noop:
@@ -351,7 +355,7 @@ def _setup_mapping(root, resolved, spec, provision, out, err, *, plan):
         with open(toml_target, "w", encoding="utf-8") as handle:
             handle.write(new_text)
     except OSError as problem:
-        _err(f"{toml_target}: cannot write the board table: {problem}", err)
+        _setup_err(f"{toml_target}: cannot write the board table: {problem}", err)
         return None
     out.write(f"wrote [repo.board] for {resolved.name}\n")
     return True
@@ -386,7 +390,7 @@ def _setup_populate(resolved, provisioner, provision, out, err, *, plan, board_r
         if plan:
             out.write(f"would populate {resolved.tracker_repo} once the board exists\n")
             return (made, failed, refused, usage)
-        _err(
+        _setup_err(
             f"[[repo]] {resolved.name}: cannot populate {resolved.tracker_repo}"
             " with no board node id: pass --board to ensure the board first",
             err,
@@ -394,7 +398,7 @@ def _setup_populate(resolved, provisioner, provision, out, err, *, plan, board_r
         return (made, failed, refused, usage + 1)
     populate_call = getattr(provisioner, "populate" if not plan else "preview_populate", None)
     if not callable(populate_call):
-        _err(
+        _setup_err(
             f"[[repo]] {resolved.name}: this tracker does not populate boards",
             err,
         )
@@ -402,10 +406,10 @@ def _setup_populate(resolved, provisioner, provision, out, err, *, plan, board_r
     try:
         report = populate_call(project_id, resolved.tracker_repo)
     except ValueError as problem:
-        _err(f"[[repo]] {resolved.name}: {problem}", err)
+        _setup_err(f"[[repo]] {resolved.name}: {problem}", err)
         return (made, failed, refused, usage + 1)
     except iface.TrackerError as problem:
-        _err(f"{resolved.tracker_repo}: {problem}", err)
+        _setup_err(f"{resolved.tracker_repo}: {problem}", err)
         return (made, failed + 1, refused, usage)
     if plan:
         for name in report.added:
@@ -770,8 +774,10 @@ def comment(repo, number, *, body=None, body_file=None, expect=None, tracker, ou
     ``--expect`` line matches a whole line of a listed comment: then it
     prints ``already posted`` and posts nothing, so a re-run after a
     timeout converges instead of posting twice. A substring of a longer
-    line does not match. 0 posted or already posted; 1 refused;
-    3 unreachable; 4 a bad repo, a bad body, or a blank ``--expect``.
+    line does not match. ``--expect`` holds one line: anything spanning
+    lines never matches and is refused. 0 posted or already posted;
+    1 refused; 3 unreachable; 4 a bad repo, a bad body, or a blank or
+    multi-line ``--expect``.
     Costs the listing (usually one page) plus one post, or the listing
     alone when the expect line hits.
     """
@@ -792,6 +798,9 @@ def comment(repo, number, *, body=None, body_file=None, expect=None, tracker, ou
         return USAGE
     if expect is not None and not expect.strip():
         _err("comment: --expect names no line when it is blank", err)
+        return USAGE
+    if expect is not None and expect.splitlines() != [expect]:
+        _err("comment: --expect must be one line, got a newline", err)
         return USAGE
     try:
         bodies = tracker.comments(repo, number)
@@ -869,7 +878,7 @@ def cmd_setup(args: argparse.Namespace) -> int:
 
     root = settings.find_root(os.getcwd())
     if root is None:
-        _err("no korapy.toml above here", sys.stderr)
+        _setup_err("no korapy.toml above here", sys.stderr)
         return USAGE
     return setup_root(
         root,
