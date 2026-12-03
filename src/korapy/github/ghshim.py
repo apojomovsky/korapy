@@ -448,8 +448,12 @@ _PLAIN_WORD = re.compile(r"[A-Za-z][\w-]*")
 
 
 def short_argv(argv):
-    """The first argv word verbatim, and the second only when it is a plain word."""
-    words = [str(word) for word in list(argv or [])[:2]]
+    """The first argv word verbatim, and the second only when it is a plain word.
+
+    Leading root globals (`--repo o/r`, `-R o/r`) are skipped first,
+    so the log names the dispatched command, like `cost_for`.
+    """
+    words = _strip_leading_globals([str(word) for word in (argv or [])])[:2]
     if len(words) > 1 and not _PLAIN_WORD.fullmatch(words[1]):
         words[1] = "<arg>"
     return words
@@ -703,9 +707,10 @@ def shape_for(argv):
     The token names the operation's root selections (`user`,
     `repository+user`, `node`, `mutation:addProjectV2ItemById`), so a day
     of calls splits board reads from item reads at a glance. Roots are
-    schema names, never query text, variables or secrets.
+    schema names, never query text, variables or secrets. Leading root
+    globals (`--repo o/r`, `-R o/r`) are skipped first, like `cost_for`.
     """
-    words = [str(word) for word in (argv or [])]
+    words = _strip_leading_globals([str(word) for word in (argv or [])])
     if not _is_graphql(words):
         return None
     query = _query_text(words)
