@@ -360,10 +360,10 @@ def reject_destructive_docker(text):
 
     `text` is either the TUI_PRUNE_POST value or a fully expanded
     recipe. The `--force` blanket is safe because no recipe today
-    passes it anywhere; the short `-f` check stays scoped to each
-    image removal's own arguments, since `docker buildx build -f`
-    names the Dockerfile with the same letter. Each rejection names
-    its own reason so a mutant cannot pass by accident.
+    passes it anywhere; the short `-f` check runs on every docker
+    invocation's own arguments, exempting only the `-f <Dockerfile>`
+    flag the image build takes. Each rejection names its own
+    reason so a mutant cannot pass by accident.
     """
     if "--force" in text:
         raise AssertionError("the removal must never be forced (--force)")
@@ -371,10 +371,15 @@ def reject_destructive_docker(text):
         raise AssertionError("the removal must use docker image rm, never rmi")
     if re.search(r"docker\s+([a-z][a-z-]*\s+)?prune\b", text):
         raise AssertionError("the prune step must never prune; only the prior ID is removed")
-    for match in re.finditer(r"docker\s+image\s+rm\b([^\n|]*)", text):
-        args = match.group(1).split("||")[0]
-        if SHORT_FORCE_FLAG.search(args):
-            raise AssertionError("the removal must never be forced (-f)")
+    for chunk in re.split(r"[;\n]+|\|\||&&", text):
+        match = re.search(r"docker\s+[a-z].*", chunk)
+        if match is None:
+            continue
+        cmd = match.group(0)
+        if re.match(r"docker\s+buildx?\s+build\b", cmd):
+            cmd = re.sub(r"(?:^|\s)-f\s+\S+", "", cmd, count=1)
+        if SHORT_FORCE_FLAG.search(cmd):
+            raise AssertionError("docker must never be forced (-f)")
 
 
 def validate_tui_prune(expanded, post):
@@ -389,18 +394,27 @@ def validate_tui_prune(expanded, post):
     """
     reject_destructive_docker(post)
     reject_destructive_docker(expanded)
-    rms = list(re.finditer(r"docker\s+image\s+rm\b([^\n]*)", post))
-    if len(rms) != 1:
+    if len(re.findall(r"docker\s+image\s+rm\b", post)) != 1:
         raise AssertionError("the prune step must remove exactly one image")
-    rm = rms[0]
+    rm = re.search(r"docker\s+image\s+rm\b([^\n]*)", post)
+    assert rm is not None
     if len(re.findall(r"docker\s+image\s+rm\b", expanded)) != 1:
         raise AssertionError("the recipe must hold exactly one image removal")
-    if "$$prev" not in rm.group(0):
-        raise AssertionError("the removal must name the ID captured before the build")
+    tail = rm.group(1)
     if "korapy-tui:local" in rm.group(0):
         raise AssertionError("the removal must name the ID, never the tag")
     if re.search(r"docker\s+rm\b[^\n]*\$\$prev", post):
         raise AssertionError("the removal must use docker image rm, never a bare docker rm")
+    if re.search(r"(?<!\|)\|(?!\|)", tail):
+        raise AssertionError("the removal must not pipe the captured ID anywhere")
+    if "xargs" in tail:
+        raise AssertionError("the removal must not hand the captured ID to xargs")
+    main = tail.split("||")[0]
+    args = re.sub(r"\d*>\S+", "", main).split()
+    if args != ['"$$prev"']:
+        raise AssertionError(
+            'the removal must name exactly "$$prev", the ID captured before the build'
+        )
     if "|| echo" not in rm.group(0):
         raise AssertionError("a refused removal must print a note, never fail the build")
     guards = ('$$code" = "0"', '[ -n "$$prev" ]', '[ -n "$$new" ]')
@@ -467,6 +481,41 @@ class TuiImagePrune(unittest.TestCase):
                 post + "; docker image prune",
                 r"never prune",
             ),
+            "wildcard removal": (
+                post.replace(
+                    'docker image rm "$$prev"',
+                    'docker image rm "$$(docker images -q)"',
+                ),
+                r"exactly.*\$\$prev",
+            ),
+            "backtick removal": (
+                post.replace(
+                    'docker image rm "$$prev"',
+                    'docker image rm "`docker images -q`"',
+                ),
+                r"exactly.*\$\$prev",
+            ),
+            "two-ID removal": (
+                post.replace(
+                    'docker image rm "$$prev"',
+                    'docker image rm "$$prev" "$$new"',
+                ),
+                r"exactly.*\$\$prev",
+            ),
+            "unquoted glob removal": (
+                post.replace(
+                    'docker image rm "$$prev"',
+                    "docker image rm $$prev*",
+                ),
+                r"exactly.*\$\$prev",
+            ),
+            "second removal": (
+                post.replace(
+                    'docker image rm "$$prev"',
+                    'docker image rm "$$prev"; docker image rm "$$prev"',
+                ),
+                r"exactly one",
+            ),
         }
         for name, (mutant, reason) in post_mutants.items():
             with self.subTest(mutant=name):
@@ -487,6 +536,11 @@ class TuiImagePrune(unittest.TestCase):
         with self.subTest(mutant="prune in the recipe"):
             with self.assertRaisesRegex(AssertionError, r"never prune"):
                 validate_tui_prune(pruned, post)
+        forced_rm = expanded.replace('docker rm "$$id"', 'docker rm -f "$$id"')
+        with self.subTest(mutant="forced temporary-container removal"):
+            self.assertNotEqual(forced_rm, expanded)
+            with self.assertRaisesRegex(AssertionError, r"never be forced"):
+                validate_tui_prune(forced_rm, post)
 
     def test_the_doc_states_only_the_latest_image_is_kept(self):
         self.assertIn(
