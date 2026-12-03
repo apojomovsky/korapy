@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use korapy_tui::app::{self, App, Effect, Event, Footer};
 use korapy_tui::client::{Client, ClientError, SnapshotFetch};
-use korapy_tui::constants::{self, BUILT_API_VERSION, POLL_BACKOFF_MAX_S, POLL_S_DEFAULT};
+use korapy_tui::constants::{self, BUILT_API_VERSION, POLL_S_DEFAULT};
 use korapy_tui::model::VersionDoc;
 use korapy_tui::render::{self, footer_line};
 use korapy_tui::terminal::{self, TerminalGuard};
@@ -293,7 +293,8 @@ fn note_version_seen(state: &mut VersionBackoff, done: Instant, fingerprint: &st
 /// version route and never on the snapshot route. A failed snapshot
 /// poll retries with a capped backoff (the poll interval doubling
 /// to at most the design ceiling, reset on the first success) and
-/// never exits the loop. The ETag has one owner: the slot the main
+/// never exits the loop. The step comes from the shared helper, so
+/// the header counts to the same wait. The ETag has one owner: the slot the main
 /// loop mirrors `App.etag` into, which the worker re-reads before
 /// every poll, so a manual refetch never leaves the worker sending
 /// a stale tag. The refusal flag has one owner too: the main loop
@@ -327,9 +328,17 @@ fn spawn_fetcher(
         // calls. Every fetch stays gated by its pure due decision, so
         // an early wake never costs an extra call.
         let mut peek_poll = korapy_tui::peek::PeekPoll::default();
-        // The first snapshot poll keeps its old cadence (one interval
-        // after spawn: the main loop already polled once directly).
-        let mut snapshot_due = std::time::Instant::now() + Duration::from_secs(poll_s);
+        // The first snapshot poll rides step 0 of the shared
+        // backoff: the main loop already polled once directly, so
+        // the worker waits out one capped interval before its own
+        // first poll. The cap matters: with a slow interval the
+        // header counts from the capped step, and the worker must
+        // wait that same step, never the bare interval.
+        let mut snapshot_due =
+            std::time::Instant::now() + Duration::from_secs(constants::retry_interval_s(poll_s, 0));
+        // Consecutive snapshot failures: the backoff step the
+        // header mirrors, so the two count the same misses.
+        let mut fails: u32 = 0;
         // The refused version re-check rides its own backing-off
         // timer, never the debounce tick: without this gate a refused
         // server costs a version GET per wake instead of one per
@@ -340,7 +349,10 @@ fn spawn_fetcher(
             interval_s: poll_s,
             last: None,
         };
-        let mut wait_s = poll_s;
+        // No initializer: every pass assigns the wait (the refused
+        // branch or the snapshot match below) before the deadline
+        // stamp reads it.
+        let mut wait_s: u64;
         loop {
             // The loop sleeps on a channel wait with a timeout, never
             // a fixed sleep per tick: the main loop wakes it when the
@@ -446,13 +458,19 @@ fn spawn_fetcher(
             match &answer {
                 Ok(SnapshotFetch::Fresh { etag: next, .. }) => {
                     *etag_slot.lock().unwrap() = next.clone();
+                    fails = 0;
                     wait_s = poll_s;
                 }
                 Ok(SnapshotFetch::NotModified) => {
+                    fails = 0;
                     wait_s = poll_s;
                 }
                 Err(_) => {
-                    wait_s = wait_s.saturating_mul(2).min(POLL_BACKOFF_MAX_S);
+                    // The capped doubling lives in the shared helper,
+                    // so the header counts to this same wait instead
+                    // of the bare interval.
+                    fails = fails.saturating_add(1);
+                    wait_s = constants::retry_interval_s(poll_s, fails);
                 }
             }
             // Stamped from the pass anchor, not from after the peek
@@ -554,18 +572,26 @@ fn plain_result(app: &App, ascii: bool) -> (String, i32) {
     if matches!(app.footer, Some(Footer::WrongToken)) {
         return (words::WRONG_TOKEN.to_string(), 3);
     }
+    // No snapshot: the cold down footer names the tried address
+    // when a poll failed; waiting (no poll answered yet) falls
+    // back to the never line.
+    if matches!(app.footer, Some(Footer::Down { .. })) {
+        return (footer_line(app), 3);
+    }
     (words::down_line(words::NEVER), 3)
 }
 
-fn run_plain(client: &Client, ascii: bool, theme: Theme, auto_theme: Theme) -> i32 {
+fn run_plain(client: &Client, ascii: bool, theme: Theme, auto_theme: Theme, poll_s: u64) -> i32 {
     // The startup triple resolves once here: the flag, the theme
     // and the colour depth all land in `App`, and the draw paths
-    // read the stored facts instead of the environment.
+    // read the stored facts instead of the environment. The poll
+    // interval rides along too for the cold down header.
     let depth = theme::detect_depth();
     let mut app = App {
         footer: Some(Footer::Waiting {
             addr: client.addr().to_string(),
         }),
+        poll_s,
         ascii,
         auto_ascii: theme::auto_ascii(),
         auto_theme,
@@ -582,7 +608,14 @@ fn run_plain(client: &Client, ascii: bool, theme: Theme, auto_theme: Theme) -> i
             return 3;
         }
         Startup::Down => {
-            println!("{}", words::down_line(words::NEVER));
+            // The version route never answered: name the tried
+            // address and the poll interval like the cold footer
+            // does, through the same sanitiser.
+            let addr = client.addr().to_string();
+            println!(
+                "{}",
+                words::cannot_reach_at_line(&render::clean(&addr), poll_s.max(1))
+            );
             return 3;
         }
         Startup::Go => {}
@@ -631,7 +664,13 @@ fn main() {
     let auto_ascii = theme::auto_ascii();
     let plain = config.plain || !std::io::stdout().is_terminal();
     if plain {
-        std::process::exit(run_plain(&client, config.ascii, theme, auto_theme));
+        std::process::exit(run_plain(
+            &client,
+            config.ascii,
+            theme,
+            auto_theme,
+            config.poll_s,
+        ));
     }
 
     terminal::install_panic_hook();
@@ -661,6 +700,7 @@ fn main() {
         footer: Some(Footer::Waiting {
             addr: client.addr().to_string(),
         }),
+        poll_s: config.poll_s,
         ascii: config.ascii,
         auto_ascii,
         auto_theme,
@@ -675,7 +715,9 @@ fn main() {
     }
     // The startup version check runs here too (design 2.4): a
     // refusal, a 401 or a warning lands in the footer, a down
-    // server keeps the waiting state while the loop below retries.
+    // server keeps the waiting footer until the first snapshot
+    // poll fails, which flips it to the cold down state naming
+    // the tried address while the loop below retries.
     // A refusal skips the snapshot poll exactly like `run_plain`
     // does and keeps the refusal footer: the sticky guard in `note_fetch`
     // and `update` drops every later snapshot answer, so refused
@@ -1081,6 +1123,7 @@ mod tests {
             footer: Some(Footer::Waiting {
                 addr: client.addr().to_string(),
             }),
+            poll_s: constants::POLL_S_DEFAULT,
             ..Default::default()
         };
         assert!(matches!(startup_version(client, &mut app), Startup::Go));
@@ -1157,7 +1200,16 @@ mod tests {
         let addr = listener.local_addr().unwrap().to_string();
         drop(listener);
         let client = Client::loopback(&addr).expect("loopback client");
-        assert_eq!(run_plain(&client, false, Theme::Dark, Theme::Dark), 3);
+        assert_eq!(
+            run_plain(
+                &client,
+                false,
+                Theme::Dark,
+                Theme::Dark,
+                constants::POLL_S_DEFAULT
+            ),
+            3
+        );
     }
 
     #[test]
@@ -1377,12 +1429,20 @@ mod tests {
         );
         handle.join().unwrap();
         let mut stale = app_with_stale_read();
-        stale.footer = Some(Footer::Down { age_s: 40 });
+        stale.footer = Some(Footer::Down {
+            age_s: 40,
+            addr: None,
+        });
         let (text, code) = plain_result(&stale, false);
         assert_eq!(code, 0);
         assert!(
             text.contains("Cannot reach the server") && text.contains("Running now"),
             "a stale read keeps the panes and names the down age, got {text:?}"
+        );
+        assert_eq!(
+            text.matches("Cannot reach the server").count(),
+            1,
+            "the down sentence reads once, in the title, got {text:?}"
         );
     }
 

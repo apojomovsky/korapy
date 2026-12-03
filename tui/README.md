@@ -79,7 +79,10 @@ pinned by digest, recorded after a real pull) and copies the
 release binary out to `tui/target/korapy-tui` on the host. The
 Rust build runs with at most two jobs, in Docker and in
 `make tui-check` alike; the first build fetches the pinned
-crates, later builds run `cargo test --offline --locked`. The
+crates, later builds run `cargo test --offline --locked`. Only the
+crate registry is cached between builds: compiled artifacts are
+rebuilt from the image's own sources, so one worktree can never
+reuse another's. The
 export is a glibc binary (the slim image carries no musl target
 toolchain); on a host with an older glibc, rebuild it there.
 

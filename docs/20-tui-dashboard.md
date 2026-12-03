@@ -62,7 +62,11 @@ what the snapshot sent:
   HH:MM:SS, N s old` from the snapshot's own `now`, ticked by the
   1 Hz ticker between polls so old data reads as old instead of
   passing for current. Freshness counts on a monotonic clock,
-  never the wall clock.
+  never the wall clock. Down, the title bar keeps the host and
+  reads `Cannot reach the server; showing data from N ago.`
+  instead, so a frozen dashboard names the outage; the agent view
+  header names the same sentence once, and the help overlay
+  inherits it from the title.
 - **Verdict line.** `needs_you.verdict.sentence` verbatim
   (`Nothing needs you (N running, N waiting, N held).` when the
   list is empty, through `needsyou.build_section` on the server).
@@ -280,15 +284,20 @@ The never-derive rule, enforced there:
 ### 2.4 When the API is down, and when the schema changes
 
 API down (connection refused, timeout, `5xx`, or a body that is
-not JSON): the TUI keeps its last good screen, writes `Cannot
-reach the server; showing data from N ago.` in the footer with
-the snapshot's own `now`, and retries on the poll timer with a
+not JSON): the TUI keeps its last good screen, names the outage
+in the Home title bar (and once in the agent view header) with
+the last-good age, and retries on the poll timer with a
 capped backoff (the poll interval doubling to at most 30 s,
 reset on the first success). It never blanks the panes, never
 shows a zero fleet as truth, and never exits on a failed poll:
 `korapy serve` being restarted is a normal event. Before the
-first success the screen reads no snapshot yet and names the
-address it is trying. A failed `/v1/peek` degrades only its own
+first success there are no panes to keep, so the screen reads
+an honest empty instead: the header says the server cannot be
+reached at the tried address with the live retry countdown (the
+same doubling backoff the scheduler waits: one interval after
+the first miss, doubling to at most 30 s), the body
+says what to do in one line, and the list-fallback lines stay
+out; `--plain` prints the same sentence and exits 3. A failed `/v1/peek` degrades only its own
 pane (section 1.1); the Home panes keep their as-of time. The
 footer always distinguishes three states in words: ok (with the
 as-of age), down (with the last-good as-of time), and schema
@@ -362,7 +371,10 @@ from the web, unchanged:
 - `data as of HH:MM:SS, N s old` for freshness, and `old data`
   beside a card whose reading the server marked old.
 - `Cannot reach the server; showing data from N ago.` for the
-  down state.
+  down state with data, and `Cannot reach the server at ADDR;
+  retrying in N s.` with the tunnel hint below it for the down
+  state before the first read, where N counts down to the next
+  retry instead of naming the bare interval.
 - `Wrong token: this server answered 401.` for a 401 answer.
 
 Ban on screen: `stale`, `stalled`, `active`, `live`, `unheld`,
@@ -521,9 +533,10 @@ starts the plan section names, so an empty fleet still tells the
 operator what comes next.
 
 Degraded state: after three missed polls the panes dim (amber)
-but nothing blanks and no row is dropped; the footer reads
-`Cannot reach the server; showing data from N ago.` beside the
-last-good as-of time.
+but nothing blanks and no row is dropped; the title bar reads
+`Cannot reach the server; showing data from N ago.` with the
+last-good host, and the first successful poll restores the
+as-of title with no residue.
 
 ## 6. Architecture rules (for implementers)
 
@@ -560,7 +573,26 @@ real pull), `tui/.dockerignore`, the Makefile targets and
 test's copy-ignore; the build context is `tui/` with the fixture
 plus the web words and home files brought in as named build
 contexts; the Rust build runs under the host test lane with at most
-two jobs, with BuildKit cache mounts for the registry and `target`;
+two jobs, with a BuildKit cache mount for the registry only;
+the crate target dir is deliberately not cached, so a build can
+never reuse compiled artifacts (or test binaries) from another
+worktree's sources: every image build compiles its own COPY'd
+sources from scratch, and cargo's mtime freshness has no foreign
+artifacts to trip on. An earlier keyed-cache design was dropped
+because every source change added a full new target directory to
+the builder cache with nothing scoped to reclaim it, while the
+cache bought almost nothing: a cold `make tui` compiles
+everything (measured 84s end to end), a source change costs that
+once, and an unchanged tree is a layer-cache hit (measured about
+6s end to end). A cross-tree check (an image built from this tree,
+whose Dockerfile carries no target mount, while other worktrees'
+cache entries sat in the builder cache) ran the same test count as
+host `cargo test` for this tree (332 lib plus 20 bin, 352 total);
+the build-stage image is 2.05GB (toolchain plus its own target
+dir; only the release binary leaves the image via `make tui`); the registry mount stays shared because crates are
+content-addressed downloads; `make tui` and the image stage of
+`make tui-check` pass the same build contexts through one shared
+Makefile variable;
 `cargo test --offline --locked` after the first fetch;
 `make tui-check` also runs `cargo fmt --check` and clippy with
 warnings as errors, plus the image's own test stage when Docker is

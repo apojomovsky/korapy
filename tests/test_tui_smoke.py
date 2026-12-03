@@ -7,7 +7,15 @@ alternate-screen escape is emitted, ``j``/``p``/``q`` act without
 Enter, ``q`` exits 0, and raw mode is off with the cursor shown
 after exit. A second case presses ``r`` with a long poll interval
 and proves a snapshot GET reaches the stub within one second.
-Standard library only (``pty``, ``os`` and friends).
+A further case stops the stub and proves the Home header names
+the outage within two poll intervals, then clears it when the
+stub returns. A cold-start case launches against a dead port and
+proves the honest empty screen names the sentence and the tried
+address within two poll intervals, then shows Home with no
+residue once the stub appears. A further cold-start case proves
+the header number walks the backoff (2 s, then 4 s) instead of
+repeating the bare interval. Standard library only (``pty``,
+``os`` and friends).
 
 Skips with a message when the binary is missing (``make tui``
 builds it); ``make tui-check`` runs this after the build.
@@ -47,12 +55,17 @@ class StubHandler(http.server.BaseHTTPRequestHandler):
     )
 
     def _send_json(self, data):
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Connection", "close")
-        self.end_headers()
-        self.wfile.write(data)
+        # A killed TUI may drop the socket mid-write; that race is
+        # the test ending, never a stub failure.
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def do_GET(self):
         if self.path == "/v1/version":
@@ -82,7 +95,12 @@ class RefetchStubHandler(StubHandler):
 
 
 def read_until(master, needle, timeout_s=20.0):
-    """Read from the pty until ``needle`` appears or time runs out."""
+    """Read from the pty until ``needle`` appears or time runs out.
+
+    Returns only the bytes read by this call, so a test can prove
+    a sentence disappeared after a point instead of matching
+    output from before it.
+    """
     seen = b""
     deadline = time.monotonic() + timeout_s
     while needle not in seen:
@@ -102,6 +120,18 @@ def read_until(master, needle, timeout_s=20.0):
     return seen
 
 
+def read_until_redrawn_digit(master, digit, timeout_s=20.0):
+    """Read until the header countdown repaints to ``digit``.
+
+    ratatui repaints only the changed digit cell on a tick, so the
+    full sentence never re-emits after the first draw: the evidence
+    is the styled digit write itself (an SGR sequence, the digit,
+    then the reset).
+    """
+    needle = b"m" + str(digit).encode() + b"\x1b["
+    return read_until(master, needle, timeout_s=timeout_s)
+
+
 @unittest.skipUnless(
     BINARY.is_file(), f"{BINARY} missing: run `make tui` first, smoke test skipped"
 )
@@ -115,15 +145,28 @@ class TuiSmoke(unittest.TestCase):
         self.addCleanup(server.server_close)
         return server.server_address[1]
 
-    def _spawn_tui(self, port):
+    def _serve_on(self, port):
+        """Serve the stub routes on a fixed port; the caller stops it."""
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", port), StubHandler)
+        server.daemon_threads = True
+        runner = threading.Thread(target=server.serve_forever, daemon=True)
+        runner.start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        return server
+
+    def _spawn_tui(self, port, poll_s=None):
         """Spawn the binary on an 80x24 pty against the stub server."""
         master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
         self.addCleanup(os.close, master)
         env = dict(os.environ, TERM="xterm-256color")
+        argv = [str(BINARY), "--addr", f"127.0.0.1:{port}"]
+        if poll_s is not None:
+            argv += ["--poll-s", str(poll_s)]
         try:
             proc = subprocess.Popen(
-                [str(BINARY), "--addr", f"127.0.0.1:{port}"],
+                argv,
                 stdin=slave,
                 stdout=slave,
                 stderr=slave,
@@ -176,6 +219,165 @@ class TuiSmoke(unittest.TestCase):
             lflag & termios.ECHO and lflag & termios.ICANON,
             "raw mode is off after exit: echo and canonical mode are back",
         )
+
+    def test_header_names_a_dead_server_and_recovers(self):
+        """The Home header tells the outage, then clears on recovery.
+
+        With the stub stopped, the first failed poll flips the Home
+        header to the cannot-reach sentence within two poll
+        intervals (plus scheduling slack); when the stub returns,
+        the next good poll restores the as-of header, and two more
+        ticks of fresh output never repeat the sentence.
+        """
+        poll_s = 2
+        server = self._serve_on(0)
+        port = server.server_address[1]
+        proc, master = self._spawn_tui(port, poll_s=poll_s)
+        try:
+            read_until(master, ENTER_ALTERNATE)
+            read_until(master, b"data as of", timeout_s=30)
+            stopped_at = time.monotonic()
+            server.shutdown()
+            server.server_close()
+            read_until(master, b"Cannot reach the server", timeout_s=30)
+            elapsed = time.monotonic() - stopped_at
+            self.assertLessEqual(
+                elapsed,
+                2 * poll_s + 10,
+                "the header names the outage within two poll intervals "
+                f"({poll_s}s each) plus scheduling slack, took {elapsed:.1f}s",
+            )
+            self._serve_on(port)
+            fresh = read_until(master, b"data as of", timeout_s=60)
+            deadline = time.monotonic() + 4.0
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                ready, _, _ = select.select([master], [], [], remaining)
+                if not ready:
+                    break
+                try:
+                    chunk = os.read(master, 65536)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                fresh += chunk
+            self.assertNotIn(
+                b"Cannot reach the server",
+                fresh,
+                "the recovered header never repeats the sentence",
+            )
+            os.write(master, b"q")
+            code = proc.wait(timeout=10)
+        finally:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        self.assertEqual(code, 0, "q still quits after recovery")
+
+    def test_cold_start_names_the_outage_then_recovers(self):
+        """Down from the very first poll: the honest empty screen.
+
+        With nothing listening, the first failed poll flips the
+        header to the cannot-reach sentence with the tried address
+        within two poll intervals; when the stub appears, the next
+        good poll replaces it with Home and the sentence is gone.
+        """
+        import socket
+
+        poll_s = 2
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+        probe.close()
+        proc, master = self._spawn_tui(port, poll_s=poll_s)
+        try:
+            seen = read_until(master, ENTER_ALTERNATE)
+            stopped_at = time.monotonic()
+            if b"Cannot reach the server" not in seen:
+                seen += read_until(master, b"Cannot reach the server", timeout_s=30)
+            if str(port).encode() not in seen:
+                seen += read_until(master, str(port).encode(), timeout_s=10)
+            elapsed = time.monotonic() - stopped_at
+            self.assertLessEqual(
+                elapsed,
+                2 * poll_s + 10,
+                "the header names the outage and the address within two poll "
+                f"intervals ({poll_s}s each) plus scheduling slack, took {elapsed:.1f}s",
+            )
+            self._serve_on(port)
+            fresh = read_until(master, b"data as of", timeout_s=60)
+            deadline = time.monotonic() + 4.0
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                ready, _, _ = select.select([master], [], [], remaining)
+                if not ready:
+                    break
+                try:
+                    chunk = os.read(master, 65536)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                fresh += chunk
+            self.assertNotIn(
+                b"Cannot reach the server",
+                fresh,
+                "the recovered header never repeats the sentence",
+            )
+            os.write(master, b"q")
+            code = proc.wait(timeout=10)
+        finally:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        self.assertEqual(code, 0, "q still quits after recovery")
+
+    def test_cold_header_counts_down_the_backoff(self):
+        """The cold header names the growing backoff, not the interval.
+
+        Down from the very first poll with a 2 s interval, the first
+        failed poll names a 2 s retry and the second names 4 s: the
+        header walks the same doubling backoff the scheduler waits
+        instead of repeating the bare interval. Later ticks repaint
+        only the digit cell, so the second step is matched as the
+        redrawn digit, not the whole sentence.
+        """
+        import socket
+
+        poll_s = 2
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+        probe.close()
+        proc, master = self._spawn_tui(port, poll_s=poll_s)
+        try:
+            seen = read_until(master, ENTER_ALTERNATE)
+            started_at = time.monotonic()
+            if b"retrying in 2 s" not in seen:
+                seen += read_until(master, b"retrying in 2 s", timeout_s=30)
+            read_until_redrawn_digit(master, 4, timeout_s=30)
+            elapsed = time.monotonic() - started_at
+            self.assertLessEqual(
+                elapsed,
+                2 * poll_s + 10,
+                "the header names the next backoff step within two poll "
+                f"intervals ({poll_s}s each) plus scheduling slack, took {elapsed:.1f}s",
+            )
+            os.write(master, b"q")
+            code = proc.wait(timeout=10)
+        finally:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        self.assertEqual(code, 0, "q still quits after the outage count")
 
     def test_r_refetches_within_one_second(self):
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), RefetchStubHandler)
