@@ -129,13 +129,13 @@ JOURNAL_LIMIT_DEFAULT = 100
 JOURNAL_LIMIT_MAX = 1000
 
 #: Activity entries one listing returns unless `?limit=` says otherwise.
-#: The same bounds style as the board route: the default and the max
-#: agree with `BOARD_LIMIT_DEFAULT` and `BOARD_LIMIT_MAX` on purpose,
-#: so one rule paces every list view.
-ACTIVITY_LIMIT_DEFAULT = 100
+#: The board route's default: one rule paces every list view, so the
+#: agreement is derived, never repeated.
+ACTIVITY_LIMIT_DEFAULT = BOARD_LIMIT_DEFAULT
 
 #: Activity entries one listing never returns more than; a larger `?limit=` clamps.
-ACTIVITY_LIMIT_MAX = 1000
+#: The board route's max, derived for the same reason.
+ACTIVITY_LIMIT_MAX = BOARD_LIMIT_MAX
 
 #: Stream topics: the snapshot digest, one project's event queue, and
 #: one project's logbook. `?topics=` names a comma-separated subset.
@@ -418,6 +418,23 @@ def _activity_epoch(value) -> float | None:
     return coordevents.resolved_at_epoch(value)
 
 
+def _activity_kept(row, since) -> bool:
+    """Whether one activity row survives `?since=`. Pure.
+
+    The one served-filter rule, read by both the merged feed and
+    fixture mode so a boundary change can never split them: rows
+    that are not dicts never survive, timeless rows (absent or
+    unparseable `at`) always do, and dated rows stay at or after
+    the cutoff.
+    """
+    if not isinstance(row, dict):
+        return False
+    if since is None:
+        return True
+    epoch = _activity_epoch(row.get("at"))
+    return epoch is None or epoch >= since
+
+
 def _journal_activity_row(project: str, entry: dict) -> dict:
     """One logbook entry as the merged feed shows it: the entry plus its project."""
     return {
@@ -490,14 +507,7 @@ def merge_activity(
             if not row.get("resolved_at"):
                 continue
             rows.append(_event_activity_row(project, row))
-    if since is not None:
-        kept = []
-        for row in rows:
-            epoch = _activity_epoch(row.get("at"))
-            if epoch is not None and epoch < since:
-                continue
-            kept.append(row)
-        rows = kept
+    rows = [row for row in rows if _activity_kept(row, since)]
     return sorted(rows, key=_activity_sort_key)
 
 
@@ -520,11 +530,12 @@ def count_review_rounds(repo: str, number: int, sessions_root=None) -> int:
     record validity, so the shipped count and the merge gate grade the
     same files. This is the valid-record count, not the ticket attempt
     `round` (`tickets._round`: 1 plus the fix rounds the reviews asked
-    for). An unreadable or missing reviews dir reads as zero rounds.
+    for). An unreadable or missing reviews dir, or a mistyped ticket
+    identity, reads as zero rounds.
     """
     try:
         return len(reviewrecord.all_records(repo, number, sessions_root))
-    except (ValueError, OSError):
+    except (TypeError, ValueError, OSError):
         return 0
 
 
@@ -538,11 +549,9 @@ def read_shipped() -> list:
     dashboard that polls forever never touches the GitHub budget.
     """
     with board.open_store() as store:
-        items = store.items()
+        items = store.items(state="closed")
     rows = []
     for item in items or ():
-        if getattr(item, "state", None) != "closed":
-            continue
         merged_at = getattr(item, "tracker_updated_at", 0.0)
         if not isinstance(merged_at, (int, float)) or merged_at <= 0:
             merged_at = getattr(item, "fetched_at", 0.0)
@@ -1399,14 +1408,7 @@ class _Handler(BaseHTTPRequestHandler):
                 print(f"korapy serve: {snapshot.error_text(exc)}", file=sys.stderr)
                 self._send_json(500, {"error": "activity unavailable"})
                 return
-            rows = []
-            for row in raw_entries:
-                if not isinstance(row, dict):
-                    continue
-                epoch = _activity_epoch(row.get("at"))
-                if since is not None and epoch is not None and epoch < since:
-                    continue
-                rows.append(row)
+            rows = [row for row in raw_entries if _activity_kept(row, since)]
             merged = sorted(rows, key=_activity_sort_key)
             shipped = _sort_shipped(raw_shipped)[:limit]
             self._send_json(
