@@ -48,6 +48,20 @@ class PathClasses(unittest.TestCase):
         self.assertFalse(affected.is_hook("src/korapy/push.py"))
         self.assertFalse(affected.is_hook("docs/guide.md"))
 
+    def test_test_assets_are_the_files_tests_read(self):
+        for path in (
+            "tests/golden/capacity-report.json",
+            "src/korapy/templates/blank/Makefile",
+            "src/korapy/templates/python-uv/pyproject.toml",
+            "src/korapy/prompts/worker.md",
+            "src/korapy/web/next/app.js",
+            "src/korapy/overlay_template.md",
+        ):
+            self.assertTrue(affected.is_test_asset(path), path)
+        self.assertFalse(affected.is_test_asset("docs/guide.md"))
+        self.assertFalse(affected.is_test_asset("README.md"))
+        self.assertFalse(affected.is_test_asset("src/korapy/push.py"))
+
     def test_module_names(self):
         self.assertEqual(affected.module_name("src/korapy/push.py"), "korapy.push")
         self.assertEqual(affected.module_name("src/korapy/github/board.py"), "korapy.github.board")
@@ -152,6 +166,30 @@ class Plan(unittest.TestCase):
         for path in ("tests/__init__.py", "src/korapy/settings.py", ".githooks/pre-push"):
             plan = affected.plan([path], MODULES, reader(FILES))
             self.assertEqual(plan.kind, affected.PLAN_FULL, path)
+
+    def test_test_asset_runs_everything(self):
+        for path in (
+            "tests/golden/capacity-report.json",
+            "src/korapy/templates/blank/Makefile",
+            "src/korapy/prompts/worker.md",
+            "src/korapy/web/next/app.js",
+            "src/korapy/overlay_template.md",
+        ):
+            plan = affected.plan([path], MODULES, reader(FILES))
+            self.assertEqual(plan.kind, affected.PLAN_FULL, path)
+            self.assertEqual(plan.modules, ())
+
+    def test_mixed_push_with_an_asset_runs_everything(self):
+        plan = affected.plan(
+            ["docs/guide.md", "tests/golden/capacity-report.json"], MODULES, reader(FILES)
+        )
+        self.assertEqual(plan.kind, affected.PLAN_FULL)
+        plan = affected.plan(
+            ["src/korapy/checkstamp.py", "src/korapy/prompts/worker.md"],
+            MODULES,
+            reader(FILES),
+        )
+        self.assertEqual(plan.kind, affected.PLAN_FULL)
 
     def test_one_source_module_selects_its_tests(self):
         plan = affected.plan(["src/korapy/checkstamp.py"], MODULES, reader(FILES))
