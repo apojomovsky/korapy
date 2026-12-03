@@ -58,13 +58,13 @@ def item(
     )
 
 
-def pr(number=7, state="open", updated_at=T0, body="Closes #1"):
+def pr(number=7, state="open", updated_at=T0, body="Closes #1", title="Change"):
     """One stored pull-request row linking to ticket #1 of REPO."""
     return board.Item(
         repo=REPO,
         number=number,
         kind="pr",
-        title="Change",
+        title=title,
         body=body,
         state=state,
         author="op",
@@ -307,6 +307,30 @@ class StageTransitions(unittest.TestCase):
         self.assertEqual(row["stage"], "blocked")
         self.assertEqual(row["blocked_by"], ["5"])
 
+    def test_mixed_blocked_by_list_blocks_and_shows_every_entry(self):
+        row = decide(
+            issues=[
+                item(extra={"blocked_by": [f"{REPO}#2", 5]}),
+                item(number=2, state="closed", updated_at=T0),
+            ],
+        )
+        self.assertEqual(row["stage"], "blocked")
+        self.assertEqual(row["blocked_by"], [f"{REPO}#2", "5"])
+
+    def test_mixed_blocked_by_list_matches_the_gate_refusal(self):
+        from korapy import drive
+
+        candidate = item(extra={"blocked_by": [f"{REPO}#2", 5]})
+        states = {(REPO, 2): "closed"}
+        self.assertIsNotNone(drive.blocked_refusal(candidate, states))
+        row = decide(
+            issues=[
+                item(extra={"blocked_by": [f"{REPO}#2", 5]}),
+                item(number=2, state="closed", updated_at=T0),
+            ],
+        )
+        self.assertEqual(row["stage"], "blocked")
+
     def test_empty_blocked_by_string_is_queued(self):
         row = decide(issues=[item(extra={"blocked_by": ""})])
         self.assertEqual(row["stage"], "queued")
@@ -529,6 +553,99 @@ class LinkPulls(unittest.TestCase):
 
         prs = [pr(body="Closes owner/repo-b#3")]
         self.assertEqual(tickets.link_pulls(prs), {})
+
+
+class LinkPullsAgreement(unittest.TestCase):
+    """`link_pulls` files stored rows the way `pulls_index` files live ones.
+
+    The snapshot section relinks pulls offline from the board store
+    instead of listing them, so both paths parse the same bodies with
+    the same rule (close keywords plus `Refs` lines, same repo only,
+    open and merged only, a pull closed without merging filed
+    nowhere). The inputs differ in shape (a pulls-endpoint payload
+    versus a stored board row) but name the same pulls; the filed
+    ticket-to-pull mapping must agree on every shared case, so a later
+    tracker link-rule change cannot silently split the dashboard stage
+    from the drive verdict.
+    """
+
+    OPEN = f"repos/{REPO}/pulls?state=open&sort=updated&direction=asc&per_page=100"
+    CLOSED = f"repos/{REPO}/pulls?state=closed&sort=updated&direction=desc&per_page=100"
+
+    def adapter_numbers(self, open_payloads, closed_payloads=(), merged_since=None):
+        from tests import test_tracker
+        from korapy.github import tracker as ghtracker
+
+        gh = test_tracker.FakeRun()
+        gh.add(self.OPEN, list(open_payloads))
+        if list(closed_payloads) or merged_since is not None:
+            gh.add(self.CLOSED, list(closed_payloads))
+        found = ghtracker.GithubTracker(gh).pulls_index(REPO, 10, merged_since=merged_since)
+        return {
+            number: sorted(item.number for item in pulls)
+            for number, pulls in found.by_issue.items()
+        }
+
+    def stored_numbers(self, rows):
+        from korapy import tickets
+
+        return {
+            number: sorted(pull["number"] for pull in pulls)
+            for (repo, number), pulls in tickets.link_pulls(rows).items()
+            if repo == REPO
+        }
+
+    def test_close_keyword_agrees(self):
+        from tests import test_tracker
+
+        payloads = [test_tracker.pr_payload(7, "Fixes things.\n\nCloses #1")]
+        rows = [pr(number=7, state="open", body="Fixes things.\n\nCloses #1")]
+        self.assertEqual(self.adapter_numbers(payloads), {1: [7]})
+        self.assertEqual(self.stored_numbers(rows), {1: [7]})
+
+    def test_refs_line_agrees(self):
+        from tests import test_tracker
+
+        payloads = [test_tracker.pr_payload(7, "Partial win.\n\nRefs #1")]
+        rows = [pr(number=7, state="open", body="Partial win.\n\nRefs #1")]
+        self.assertEqual(self.adapter_numbers(payloads), {1: [7]})
+        self.assertEqual(self.stored_numbers(rows), {1: [7]})
+
+    def test_close_keyword_in_the_title_agrees(self):
+        from tests import test_tracker
+
+        payloads = [test_tracker.pr_payload(7, "unrelated body", title="Fixes #1")]
+        rows = [pr(number=7, state="open", body="unrelated body", title="Fixes #1")]
+        self.assertEqual(self.adapter_numbers(payloads), {1: [7]})
+        self.assertEqual(self.stored_numbers(rows), {1: [7]})
+
+    def test_cross_repo_ref_links_nowhere_in_both(self):
+        from tests import test_tracker
+
+        payloads = [test_tracker.pr_payload(7, "Closes owner/repo-b#3")]
+        rows = [pr(number=7, state="open", body="Closes owner/repo-b#3")]
+        self.assertEqual(self.adapter_numbers(payloads), {})
+        self.assertEqual(self.stored_numbers(rows), {})
+
+    def test_closed_without_merge_invisible_in_both(self):
+        from tests import test_tracker
+
+        payloads = [test_tracker.pr_payload(7, "Closes #1", state="closed")]
+        rows = [pr(number=7, state="closed", body="Closes #1")]
+        self.assertEqual(self.adapter_numbers([], payloads, merged_since=1.0), {})
+        self.assertEqual(self.stored_numbers(rows), {})
+
+    def test_merged_pull_files_in_both(self):
+        from tests import test_tracker
+
+        payloads = [
+            test_tracker.pr_payload(7, "Closes #1", state="closed", merged_at=test_tracker.ISO1)
+        ]
+        rows = [pr(number=7, state="merged", body="Closes #1")]
+        self.assertEqual(
+            self.adapter_numbers([], payloads, merged_since=test_tracker.T0 - DAY), {1: [7]}
+        )
+        self.assertEqual(self.stored_numbers(rows), {1: [7]})
 
 
 class LiveWorkerTickets(unittest.TestCase):
