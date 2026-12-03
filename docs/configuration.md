@@ -179,11 +179,18 @@ with one `{worktree}` placeholder naming one entry (for example
 matching entry is a candidate when its worktree no longer exists, or
 its ticket is done with no live unit, and nothing wrote to it within
 the grace; open tickets and the main clone's entry are never
-candidates, and entries matching no template are skipped. An image
+candidates, and entries matching no template are skipped. Every
+launch writes its probe scratch to the per-ticket scratch dir
+`<cache>/<repo>/scratch/<number>` (exported as `TMPDIR`, named in
+the launch overlay), so a `worktree` rule with `path`
+`<repo>/scratch` and `template` `{worktree}` reclaims it by
+template. An image
 rule also declares the project's tag script (a relative path joins
-the ops root): the caller runs it once per live checkout and always
-keeps the tags it resolves, so the image a live checkout would start
-from is never a candidate. Each printed tag is `repository:tag`
+the ops root): the caller runs `tag_script <checkout>` once per
+live checkout, passing the checkout path as the first argument,
+and always keeps the tags it resolves, so the image a live
+checkout would start from is never a candidate. Each printed tag
+is `repository:tag`
 (for example `acme-dev:aa00001`, never the bare tag); an unreadable
 script, or a tag line in any other form, keeps every image row. Tables are strict: an unknown key, a bad selector, a missing
 tag script, a prefix that does not start with the rule's repo,
@@ -196,7 +203,9 @@ sweep: one tree never sweeps under two owners. `korapy disk` plans
 every rule and `--apply` removes the safe rows after re-verifying
 each proof, never silently doing nothing (a bad rule refuses with
 exit 4, and the `hygiene` doctor row fails loudly on it).
-`drive reclaim` runs the same bounded sweep on demand.
+`drive reclaim` runs the same bounded sweep on demand, in order:
+merged tickets' worktrees first, then ticket-keyed directories,
+then images.
 Details: [`15-project-hygiene.md`](15-project-hygiene.md).
 
 ## GitHub transport
