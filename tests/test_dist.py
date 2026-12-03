@@ -36,7 +36,7 @@ from .test_hooks import clean_env
 ROOT = Path(__file__).resolve().parent.parent
 MAKEFILE = (ROOT / "Makefile").read_text(encoding="utf-8")
 
-COPY_IGNORE = (".venv", ".git", ".worktrees", "dist", ".cache", "__pycache__")
+COPY_IGNORE = (".venv", ".git", ".worktrees", "dist", ".cache", "__pycache__", "target")
 
 #: Package data the wheel must carry for the installed tool to work.
 WHEEL_DATA = (

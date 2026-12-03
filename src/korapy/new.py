@@ -414,12 +414,16 @@ def _production_forge():
 
     The call log tag is `new`, apart from the drive loop's own
     `drive`, so `gh-calls` attributes the setup calls on their own.
+    Setup writes are productive calls, so they draw the agent class,
+    spending the reserve the loop's own reads stop at.
     """
     from korapy.github import forge as ghforge
     from korapy.github import gh
 
     return ghforge.GithubForge(
-        lambda args, **kwargs: gh.paced_run_with_reset_wait(args, caller="new", **kwargs),
+        lambda args, **kwargs: gh.paced_run_with_reset_wait(
+            args, caller="new", priority=gh.AGENT_PRIORITY, **kwargs
+        ),
         caller="new",
     )
 
@@ -429,12 +433,16 @@ def _production_tracker():
 
     The call log tag is `new`, apart from the drive loop's own
     `drive`, so `gh-calls` attributes the setup calls on their own.
+    Setup calls are productive, so they draw the agent class,
+    spending the reserve the loop's own reads stop at.
     """
     from korapy.github import tracker as ghtracker
     from korapy.github import gh
 
     return ghtracker.GithubTracker(
-        lambda args, **kwargs: gh.paced_run_with_reset_wait(args, caller="new", **kwargs)
+        lambda args, **kwargs: gh.paced_run_with_reset_wait(
+            args, caller="new", priority=gh.AGENT_PRIORITY, **kwargs
+        )
     )
 
 

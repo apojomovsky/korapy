@@ -1918,6 +1918,66 @@ class TemplateDir(unittest.TestCase):
             self.assertIn("# demo", handle.read())
 
 
+class ProductionPriorityTest(unittest.TestCase):
+    """The setup forge and tracker draw the agent share.
+
+    Setup writes and reads are productive calls, so one public call
+    on each into a recording bucket asserts ``AGENT_PRIORITY``
+    reaches ``acquire``.
+    """
+
+    def drive(self, make_call):
+        from korapy.github import gh
+
+        priorities = []
+
+        class RecordingPacer:
+            def acquire(self, cost=gh.GRAPHQL_CALL_COST, resource=None, priority=None):
+                priorities.append(priority)
+
+            def cooldown(self, seconds):
+                return None
+
+        pacer = RecordingPacer()
+        with mock.patch.object(gh, "_pacer", return_value=pacer):
+            with mock.patch.object(gh, "run", return_value="{}"):
+                with mock.patch.object(gh, "_default_budget_s", return_value=0):
+                    make_call()
+        return priorities
+
+    def test_production_forge_draws_the_agent_share(self):
+        from korapy import new
+        from korapy.github import gh
+
+        self.assertEqual(
+            self.drive(lambda: new._production_forge().repo_exists("acme/app")),
+            [gh.AGENT_PRIORITY],
+        )
+
+    def test_production_tracker_draws_the_agent_share(self):
+        import json
+
+        from korapy import new
+        from korapy.github import gh
+        from tests.test_tracker import item_payload
+
+        priorities = []
+
+        class RecordingPacer:
+            def acquire(self, cost=gh.GRAPHQL_CALL_COST, resource=None, priority=None):
+                priorities.append(priority)
+
+            def cooldown(self, seconds):
+                return None
+
+        pacer = RecordingPacer()
+        with mock.patch.object(gh, "_pacer", return_value=pacer):
+            with mock.patch.object(gh, "run", return_value=json.dumps(item_payload(7))):
+                with mock.patch.object(gh, "_default_budget_s", return_value=0):
+                    new._production_tracker().item("acme/app", 7)
+        self.assertEqual(priorities, [gh.AGENT_PRIORITY])
+
+
 class ProductionCallerTagTest(unittest.TestCase):
     """The setup forge and tracker tag their calls `new`.
 
