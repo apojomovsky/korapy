@@ -278,6 +278,48 @@ class RunWithResetWaitTest(unittest.TestCase):
         self.assertEqual(clock.sleeps, [])
         self.assertEqual(len(run.calls), 2)
 
+    def test_reported_wait_counts_reset_sleep_only(self):
+        # The bound is wall-clock around every call and sleep, so pacer
+        # naps inside the retried call consume it too; the stderr total
+        # still counts the reset naps only, never the inner naps.
+        clock = Clock()
+        run = ScriptedRun(clock, [limited(), rate_limit_payload(clock), "ok"], advance=80.0)
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(self.run_retry(run, clock), "ok")
+        self.assertIn(f"waited {sum(clock.sleeps):g}s", err.getvalue())
+        self.assertGreater(clock.t - 1000.0, sum(clock.sleeps))
+
+    def test_a_preset_custom_stop_never_interrupts_an_inner_pacer_wait(self):
+        # The documented split: a caller-supplied stop governs the
+        # reset naps; naps inside the retried call consult only the
+        # global seam flag, so a preset custom stop never interrupts
+        # them. The inner take drains a spent bucket through fake naps.
+        clock = Clock()
+        with tempfile.TemporaryDirectory() as tmp:
+            pacer = gh.GraphqlPacer(
+                os.path.join(tmp, "pacing.json"),
+                capacity=4.0,
+                refill_per_min=60.0,
+                max_wait_s=120.0,
+                now=clock.now,
+                sleep=clock.sleep,
+            )
+            pacer.charge(cost=4.0, resource="core")
+
+            def attempt(args):
+                pacer.acquire(cost=1.0, resource="core", priority=gh.AGENT_PRIORITY)
+                return "ok"
+
+            out = retry.run_with_reset_wait(
+                attempt,
+                ["api", "repos/acme/lib/pulls/7"],
+                budget_s=1800.0,
+                now=clock.now,
+                sleep=clock.sleep,
+                stop=lambda: True,
+            )
+        self.assertEqual(out, "ok")
+
     def test_an_out_of_range_reset_gives_up_without_crashing(self):
         clock = Clock()
         payload = json.dumps({"resources": {"core": {"reset": 10**1000}, "graphql": {"reset": 0}}})
