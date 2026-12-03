@@ -62,6 +62,7 @@ class FakeForge:
         race=(),
         threads=None,
         files=None,
+        branch_green=None,
         commits=None,
     ):
         self.pulls = {(pr.repo, pr.number): pr for pr in pulls}
@@ -71,12 +72,14 @@ class FakeForge:
         self.pending_requested = []
         self.threads_requested = []
         self.files_requested = []
+        self.branch_requested = []
         self.user = user
         self.repos = dict(repos or {})
         self.fail = set(fail)
         self.race = set(race)
         self.threads = dict(threads or {})
         self.files = {key: tuple(value) for key, value in dict(files or {}).items()}
+        self.branch_green = dict(branch_green or {})
         self.created = []
         self.calls = []
 
@@ -215,6 +218,28 @@ class FakeForge:
     def pr_index(self, repo):
         self.requested.append((repo,))
         return dict(self.index)
+
+    def default_branch_green(self, repo):
+        """The canned default-branch state, counting every read.
+
+        Staged through ``branch_green={repo: bool | None}``; None
+        stages no signal at all (unknown, like the adapter when the
+        status carries nothing and no check runs exist). A missing
+        repo or ``fail={"default_branch_green"}`` raises
+        ``ForgeError`` so callers fail closed, like the adapter on an
+        unreadable read.
+        """
+        self.branch_requested.append(repo)
+        self._fail("default_branch_green")
+        if not ghforge.is_repo_name(repo):
+            raise forge.ForgeError(f"unusable forge repo {repo!r}")
+        try:
+            staged = self.branch_green[repo]
+        except KeyError:
+            raise forge.ForgeError(f"no branch status for {repo}") from None
+        if staged is None:
+            return None
+        return bool(staged)
 
     def _fail(self, name):
         if name in self.fail:

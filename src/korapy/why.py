@@ -355,7 +355,7 @@ def _production_setup():
 def _production_plan_row(setup, trackers, number):
     inputs = setup.inputs
     out, err = io.StringIO(), io.StringIO()
-    table, _problems, _calls, _limited, fatal = drive.plan_rows(
+    table, _problems, _calls, _limited, _branch, fatal = drive.plan_rows(
         setup.store,
         out,
         err,
