@@ -35,10 +35,17 @@ class TuiReleaseExport(unittest.TestCase):
     def test_the_image_export_and_its_proof_agree(self):
         """The `cp` destination is the path the `--version` proof runs."""
         text = DOCKERFILE.read_text(encoding="utf-8")
-        match = re.search(r"cp target/release/korapy-tui (\S+)", text)
+        match = re.search(r"cp\s+target/release/korapy-tui\s+(\S*korapy-tui)", text)
         self.assertIsNotNone(match)
         assert match is not None
+        self.assertEqual(match.group(1), "/repo/korapy-tui")
         self.assertIn(match.group(1) + " --version", text)
+
+    def test_the_version_proof_pins_the_built_pair(self):
+        """The image proof greps the literal pair from constants.rs."""
+        built_api, built_schema = read_built_pair(CONSTANTS.read_text(encoding="utf-8"))
+        text = DOCKERFILE.read_text(encoding="utf-8")
+        self.assertIn(f"(api {built_api} schema {built_schema})", text)
 
     def test_make_tui_extracts_the_image_binary_to_the_host_target(self):
         """`make tui` copies the in-image path out to `tui/target/`."""
@@ -49,6 +56,16 @@ class TuiReleaseExport(unittest.TestCase):
         recipe = match.group(1)
         self.assertIn(":/repo/korapy-tui", recipe)
         self.assertIn("tui/target/korapy-tui", recipe)
+
+    def test_make_tui_extraction_leaves_no_partial_binary(self):
+        """A failed `docker cp` never leaves a truncated host binary."""
+        text = MAKEFILE.read_text(encoding="utf-8")
+        match = re.search(r"^tui:.*\n((?:\t.*\n)+)", text, re.MULTILINE)
+        self.assertIsNotNone(match)
+        assert match is not None
+        recipe = match.group(1)
+        self.assertIn("korapy-tui.tmp", recipe)
+        self.assertIn("mv ", recipe)
 
     def test_the_readme_installs_the_host_target(self):
         """The documented install copies the file `make tui` leaves."""
