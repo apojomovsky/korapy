@@ -61,7 +61,7 @@ def in_pass_gh_run(
     )
 
 
-def in_pass_forge(resolved=None, carried=None):
+def in_pass_forge(resolved=None, carried=None, branch_cache=None):
     """The pass's own forge: merges through `in_pass_gh_run`.
 
     The one forge the dispatch pass merges with, so a rate-limited
@@ -71,6 +71,9 @@ def in_pass_forge(resolved=None, carried=None):
     never costs the pass a second settings load. `carried` is the
     pass's shared transport; with one, the forge shares the entries'
     token subprocess and keep-alive set instead of building its own.
+    `branch_cache` is the pass's within-pass default-branch-name
+    cache: the pass builds one dict and hands it over, so repeated
+    gate reads for one repository cost one repo-object call.
     """
     from korapy.github import transport as ghtransport
 
@@ -80,9 +83,10 @@ def in_pass_forge(resolved=None, carried=None):
         return ghforge.GithubForge(
             lambda args: in_pass_gh_run(args, run=carried),
             graphql_run=carried,
+            branch_cache=branch_cache,
             caller="drive-merge",
         )
-    return ghforge.GithubForge(in_pass_gh_run, caller="drive-merge")
+    return ghforge.GithubForge(in_pass_gh_run, branch_cache=branch_cache, caller="drive-merge")
 
 
 class HubMode:
@@ -574,6 +578,7 @@ def cmd_drive(args: argparse.Namespace) -> int:
                 review_reader=inputs["review_reader"],
                 driven=inputs["driven"],
                 as_json=getattr(args, "json", False),
+                forge=in_pass_forge(resolved=host_settings, branch_cache={}),
                 held_worktrees=inputs["held_worktrees"],
                 load_per_cpu=load_per_cpu,
                 max_load_factor=max_load_factor,
@@ -688,7 +693,7 @@ def cmd_drive(args: argparse.Namespace) -> int:
             quota_pool,
             override=quota_refresh_override,
         )
-        forge = in_pass_forge(resolved=host_settings, carried=pass_transport)
+        forge = in_pass_forge(resolved=host_settings, carried=pass_transport, branch_cache={})
         hold_labels, hold_disagreements = drive.hold_labels_for(registered)
 
         # Board-backed item reads target issues. PR labels always live on the repository.
@@ -769,6 +774,7 @@ def cmd_drive(args: argparse.Namespace) -> int:
             pool=quota_pool,
             quota_refresh_after_s=quota_refresh_after_s,
             merge_run=lambda candidate: merge_candidate_run(candidate, forge),
+            forge=forge,
             reprompt_resume=drive.production_reprompt_resume(
                 registered,
                 store=store,

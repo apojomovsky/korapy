@@ -516,7 +516,7 @@ class SetupErrorTest(unittest.TestCase):
     def test_plan_failure_reports_without_a_doubled_prefix(self):
         def fatal(_store, _out, err, **_kwargs):
             err.write("korapy drive: cannot read Status records: gone\n")
-            return None, None, None, None, "gone"
+            return None, None, None, None, 0, "gone"
 
         setup = why.Setup(
             store=None,
@@ -558,6 +558,7 @@ class SetupErrorTest(unittest.TestCase):
                 [],
                 0,
                 False,
+                0,
                 None,
             )
 
