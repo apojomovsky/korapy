@@ -465,7 +465,6 @@ class GithubForge:
         pacer=None,
         graphql_run=None,
         caller="drive",
-        branch_cache=None,
         priority=gh.LOOP_PRIORITY,
     ):
         """``run(args)`` returns stdout and raises when ``gh`` fails.
@@ -474,10 +473,6 @@ class GithubForge:
         None reads the machine-wide bucket. ``graphql_run`` runs that
         read (``gh.run`` by default, so the host shim paces it by its
         arguments); tests inject a fake alongside the pacer.
-        ``branch_cache`` is the within-pass ``{owner/repo: branch}``
-        dict the default-branch read stores into (None owns a fresh
-        one): a repeated read for one repository costs no second
-        repo-object call.
         ``caller`` names the call-log tag the review-threads read
         logs, so ``gh-calls`` attributes the verb that spent it.
         ``priority`` is the bucket class the review-threads read
@@ -487,7 +482,6 @@ class GithubForge:
         self._run = run
         self._pacer = pacer
         self._graphql_run = gh.run if graphql_run is None else graphql_run
-        self._branch_cache = {} if branch_cache is None else branch_cache
         self._caller = caller
         self._priority = priority
 
@@ -790,8 +784,8 @@ class GithubForge:
     def default_branch_green(self, repo: str) -> bool | str | None:
         """The default-branch reading for ``repo``: green, red, running, or unknown.
 
-        Resolves the default branch through the repo object (a name
-        this forge already resolved costs no second read), then reads
+        Resolves the default branch through the repo object (one
+        repo-object read per repository per pass), then reads
         its combined commit status and its check runs. The status
         ``failure`` and ``error`` read as red, as does a ``pending``
         or ``expected`` answer with a posted status that already
@@ -805,9 +799,12 @@ class GithubForge:
         green check runs too. A head with no signal at all (a status
         with no posted statuses, and no check runs) reads as unknown
         (None): neither green nor red, so the gate stays open while
-        reporting it. Only the head is read: earlier commits are never
-        consulted. The check-runs listing pages to a short page, so a
-        head with more runs than one page holds never reads settled
+        reporting it; a ``success`` status with no posted statuses and
+        no check runs carries no signal either, so silent CI removal
+        cannot reopen the gate unnoticed. Only the head is read:
+        earlier commits are never consulted. The check-runs listing
+        pages to a short page, so a head with more runs than one page
+        holds never reads settled
         off a truncated prefix. A missing branch, an empty answer, an
         unknown state or an unusable page is ``ForgeError``, never a
         guess.
@@ -816,7 +813,7 @@ class GithubForge:
             raise forge.ForgeError(f"unusable forge repo {repo!r}")
         owner, name = repo.split("/", 1)
         try:
-            branch = gh.default_branch(owner, name, gh_run=self._run, cache=self._branch_cache)
+            branch = gh.default_branch(owner, name, gh_run=self._run)
         except Exception as err:
             raise forge.ForgeError(f"forge unreachable for {repo}: {err}") from err
         if not branch:
@@ -835,7 +832,7 @@ class GithubForge:
         runs_green = self._branch_runs_green(repo, ref)
         if runs_green is not None:
             return runs_green
-        if payload.get("state") == "success":
+        if payload.get("state") == "success" and _posted_statuses(payload, repo) > 0:
             return True
         return None
 
