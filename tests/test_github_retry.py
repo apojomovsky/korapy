@@ -225,6 +225,24 @@ class RunWithResetWaitTest(unittest.TestCase):
         self.assertEqual(len(run.calls), 4)
         self.assertEqual(clock.sleeps, [])
 
+    def test_a_past_reset_with_a_spent_budget_gives_up_without_retrying(self):
+        clock = Clock()
+        payload = json.dumps(
+            {"resources": {"core": {"reset": int(clock.t - 5)}, "graphql": {"reset": 0}}}
+        )
+        # Each call burns 80s of the 100s budget, so the reset is
+        # already past and the bound already spent: no retry.
+        run = ScriptedRun(clock, [limited(), payload], advance=80.0)
+        with self.assertRaises(gh.GhError) as caught:
+            self.run_retry(run, clock, budget=100.0)
+        self.assertEqual(caught.exception.kind, "unavailable")
+        self.assertIn("giving up after 100s", str(caught.exception))
+        # The reset already passed, so the kept wait is zero, never a guess.
+        self.assertIn("retry after 0s", str(caught.exception))
+        self.assertEqual(gh.retry_after_s(str(caught.exception)), 0.0)
+        self.assertEqual(len(run.calls), 2)
+        self.assertEqual(clock.sleeps, [])
+
     def test_a_stop_request_ends_the_reset_wait_within_one_nap(self):
         clock = Clock()
         run = ScriptedRun(clock, [limited(), rate_limit_payload(clock)])
