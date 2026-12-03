@@ -580,6 +580,13 @@ class LeafTicket(unittest.TestCase):
         self.assertIsNone(prompts.leaf_ticket(os.path.join(root, "lib-5", "reviews")))
         self.assertIsNone(prompts.leaf_ticket(os.path.join(root, "nonsense")))
 
+    def test_a_nested_leaf_with_an_unknown_role_prefix_is_its_own_ticket(self):
+        root = os.path.join(self.tmp, "sessions")
+        self.assertEqual(
+            prompts.leaf_ticket(os.path.join(root, "lib-5", "auditor-1")), ("auditor", 1)
+        )
+        self.assertEqual(prompts.leaf_ticket(os.path.join(root, "lib-5", "lib-9")), ("lib", 9))
+
 
 if __name__ == "__main__":
     unittest.main()
