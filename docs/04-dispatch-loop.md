@@ -419,7 +419,10 @@ Per-candidate gate order, cheapest first:
    on a linked pull hold-skips it. `--plan` builds rows with no pulls
    and reads the board's recorded Status verdict instead: a card the
    sync shows in review at last sync still refuses the fresh start,
-   with no new GitHub calls. The summary line counts the listing calls
+   with no new GitHub calls. The other way round, an unclaimed ticket
+   with an open linked pull still prints `start` in plan output: the
+   plan never lists pulls, so only the claiming pass refuses it. The
+   summary line counts the listing calls
    (`pulls calls`), so a regression is visible at once.
 4. Area lock: one lane per label path. A project opts in with the
    `drive.area_prefix` setting (default in [`configuration.md`](configuration.md)).
