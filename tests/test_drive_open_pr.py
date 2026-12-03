@@ -122,6 +122,19 @@ class FinishedWorkerOpenPrTest(unittest.TestCase):
         self.assertNotIn("unclaimed, fresh start", out)
         self.assertIn("pulls calls 1", out)
 
+    def test_plan_prints_start_with_no_pulls_calls_for_unclaimed_ticket(self):
+        # The plan half of the symptom-2 divergence: plan rows carry no
+        # pulls by design, so this prints start; the claiming pass on
+        # the same ticket shape refuses, pinned by
+        # test_released_claim_with_open_pr_is_refused_never_a_fresh_start.
+        store = stored(self.db, [(REPO, 7, "open")])
+        self.addCleanup(store.close)
+        out, err = io.StringIO(), io.StringIO()
+        code = drive_pass(store, self.lock, out, err, plan=True, found=[basic_project()])
+        self.assertEqual(code, 0)
+        self.assertIn("unclaimed, fresh start", out.getvalue())
+        self.assertIn("pulls calls 0", out.getvalue())
+
     def test_approving_record_with_green_checks_reaches_the_merge(self):
         store = stored(self.db, [(REPO, 7, "open")])
         self.addCleanup(store.close)

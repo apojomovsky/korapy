@@ -228,7 +228,9 @@ class NextDocumentServing(NextCase):
 
 class NextSourceDiscipline(unittest.TestCase):
     def test_no_dangerous_sinks_or_external_references_in_next_sources(self):
-        for name in ("app.js", "home.js", "words.js", "theme.js", "index.html"):
+        # Every shipped file: a later view ticket must trip this guard,
+        # not slip an innerHTML or style= past it.
+        for name in NEXT_FILES:
             text = next_bytes(name).decode("utf-8")
             if name == "home.js":
                 # The one allowed URL-shaped literal: the SVG element
@@ -254,7 +256,9 @@ class NextSourceDiscipline(unittest.TestCase):
         self.assertTrue("now_iso" in app or '"now"' in app, "freshness reads the snapshot now")
 
     def test_no_inline_style_vector_in_next_sources(self):
-        for name in ("app.js", "home.js", "words.js", "theme.js", "index.html"):
+        # Every shipped file, index.html included: CSP style-src 'self'
+        # silently drops a style= attribute, so the suite must catch it.
+        for name in NEXT_FILES:
             text = next_bytes(name).decode("utf-8")
             self.assertNotIn(".style", text, name)
             self.assertNotIn("style=", text, name)

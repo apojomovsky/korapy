@@ -696,8 +696,8 @@ def _page_float(raw: str | None, name: str) -> tuple[float | None, str | None]:
     its filter is not what it asked, and an infinity would echo into
     the 200 body as bare `Infinity`, which strict JSON parsers reject.
     A present-but-blank value is not a number, so it errors instead of
-    folding to absent. `max_age` and `resolved_since` both read through
-    this one validator.
+    folding to absent. `max_age`, `resolved_since`, and the activity
+    `since` all read through this one validator.
     """
     if raw is None:
         return None, None
