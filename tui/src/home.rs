@@ -1,7 +1,8 @@
 //! The Home slot: verdict, needs-you, running now, motions, focus, help.
 //!
 //! T2 owns the Home rows, the full motion set, pane focus, the `za`
-//! fold, the `gn`/`ga`/`gp` jumps and the `?` help overlay. Every
+//! fold, the `gn`/`ga` jumps (`gp` stays quiet until T3 draws Peek)
+//! and the `?` help overlay. Every
 //! builder here formats only what the snapshot sent: the verdict
 //! sentence verbatim, the server-sent status word per row, ages as
 //! `now` minus a sent timestamp. The hint bar and the help overlay
@@ -597,7 +598,9 @@ pub fn on_action(
         Action::FocusPrev => state.focus = focus_prev(state.focus),
         Action::JumpNeeds => state.focus = Pane::NeedsYou,
         Action::JumpAgents => state.focus = Pane::Agents,
-        Action::JumpPeek => state.focus = Pane::Peek,
+        // Peek draws no pane until T3: the `gp` jump stays quiet
+        // so focus never parks where no rule or cursor can show.
+        Action::JumpPeek => {}
         Action::Help => state.show_help = !state.show_help,
         _ => {}
     }
@@ -1197,8 +1200,9 @@ mod tests {
         assert_eq!(state.focus, Pane::NeedsYou);
         on_action(&mut state, &mut selected, Some(&doc), Action::JumpAgents);
         assert_eq!(state.focus, Pane::Agents);
+        // Peek draws no pane until T3: `gp` stays quiet.
         on_action(&mut state, &mut selected, Some(&doc), Action::JumpPeek);
-        assert_eq!(state.focus, Pane::Peek);
+        assert_eq!(state.focus, Pane::Agents, "`gp` moves no focus until T3");
         // Even from an undrawn pane Tab recovers to a drawn one.
         on_action(&mut state, &mut selected, Some(&doc), Action::FocusNext);
         assert_eq!(state.focus, Pane::NeedsYou);
@@ -1213,9 +1217,11 @@ mod tests {
         let mut selected = Some("agent-b2".to_string());
         for action in [
             Action::FocusNext,
+            Action::JumpPeek,
             Action::FocusNext,
             Action::FocusPrev,
             Action::FocusPrev,
+            Action::JumpPeek,
             Action::FocusNext,
         ] {
             on_action(&mut state, &mut selected, Some(&doc), action);
@@ -1592,9 +1598,15 @@ mod tests {
             20,
             "no blank row above the hint, got {lines:?}"
         );
-        let text = lines.join("\n");
+        // Assert on the Running-now section's own rows: the same
+        // ticket text also appears in Needs you, so the joined
+        // screen cannot prove every agent row fits.
+        let agents_text = frame.agents_rows.join("\n");
         for repo in ["repo-a#41", "repo-b#7", "repo-a#42", "repo-a#40"] {
-            assert!(text.contains(repo), "agents keep {repo}, got {text:?}");
+            assert!(
+                agents_text.contains(repo),
+                "agents keep {repo}, got {agents_text:?}"
+            );
         }
     }
 

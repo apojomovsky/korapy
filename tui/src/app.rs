@@ -409,12 +409,9 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
         }
         Some(Action::Refetch) => vec![Effect::FetchSnapshot],
         Some(Action::PeekFollow) => peek::on_action(&mut app.peek, Action::PeekFollow),
-        Some(Action::JumpPeek) => home::on_action(
-            &mut app.home,
-            &mut app.selected,
-            app.snapshot.as_ref(),
-            Action::JumpPeek,
-        ),
+        // Peek draws no pane until T3: `gp` stays quiet instead
+        // of focusing a pane the screen never shows.
+        Some(Action::JumpPeek) => Vec::new(),
         // T5 owns the `:` command line: it replaces that arm with
         // its dispatcher. Unmapped keys stay quiet.
         Some(Action::CommandLine) | None => Vec::new(),
@@ -1008,10 +1005,10 @@ mod tests {
     }
 
     #[test]
-    fn gp_jumps_to_peek_without_touching_the_follow_pin() {
-        // `g` then `p` resolves through the key table and lands
-        // focus on Peek, while bare `p` still pins the follow flag
-        // instead of moving focus.
+    fn gp_stays_quiet_until_peek_draws() {
+        // Peek draws no pane until T3: `g` then `p` resolves
+        // through the key table but moves no focus, while bare
+        // `p` still pins the follow flag instead of moving focus.
         use crate::layout::Pane;
         let mut app = app_with_snapshot();
         assert_eq!(app.home.focus, Pane::NeedsYou);
@@ -1019,11 +1016,15 @@ mod tests {
         assert_eq!(app.keys.prefix, Some('g'));
         assert_eq!(press(&mut app, "p"), Vec::new());
         assert_eq!(app.keys.prefix, None, "the prefix clears once used");
-        assert_eq!(app.home.focus, Pane::Peek, "`gp` jumps to Peek");
-        assert!(!app.peek.following, "the jump never toggles follow");
+        assert_eq!(
+            app.home.focus,
+            Pane::NeedsYou,
+            "`gp` moves no focus until T3"
+        );
+        assert!(!app.peek.following, "the quiet jump never toggles follow");
         assert_eq!(press(&mut app, "p"), Vec::new());
         assert!(app.peek.following, "bare `p` still pins follow");
-        assert_eq!(app.home.focus, Pane::Peek, "`p` moves no focus");
+        assert_eq!(app.home.focus, Pane::NeedsYou, "`p` moves no focus");
     }
 
     #[test]
