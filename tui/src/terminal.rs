@@ -1,9 +1,10 @@
 //! The terminal guard: raw mode and the alternate screen leave
-//! with the program on every exit path, including a panic hook.
+//! with the program on every exit path, including a panic hook and
+//! a signal watcher for SIGTERM, SIGHUP and SIGINT.
 //!
 //! One `restore_terminal` runs every step (raw mode off, alternate
-//! screen left, cursor shown); `Drop` and the panic hook both call
-//! it, so the two paths can never disagree.
+//! screen left, cursor shown); `Drop`, the panic hook and the signal
+//! watcher all call it, so the paths can never disagree.
 
 /// The guard: restores the terminal when dropped. It holds the
 /// backend it restores through, so `Drop` and the panic hook call
@@ -121,6 +122,68 @@ pub fn install_panic_hook() {
     install_panic_hook_with(Box::new(CrosstermBackend));
 }
 
+/// The signals the watcher owns: termination, hangup and interrupt.
+/// A plain `kill`, a terminal hangup and `Ctrl-C` from another
+/// process all kill without running `Drop`, so the watcher restores
+/// first on exactly these three. (`Ctrl-C` from our own terminal
+/// never reaches us as a signal: raw mode turns it into a key event
+/// the core quits on.)
+pub const RESTORE_SIGNALS: [std::os::raw::c_int; 3] = [
+    signal_hook::consts::SIGTERM,
+    signal_hook::consts::SIGHUP,
+    signal_hook::consts::SIGINT,
+];
+
+/// Whether `signum` is one of the terminal-restoring signals. Pure:
+/// the watcher and its tests share this decision.
+pub fn is_restore_signal(signum: std::os::raw::c_int) -> bool {
+    RESTORE_SIGNALS.contains(&signum)
+}
+
+/// Wait for the first watched signal, then run `on_signal` with its
+/// number and return. Anything else never arrives: only the watched
+/// signals are registered, and the filter keeps that decision pure
+/// and testable. The production `on_signal` restores the terminal
+/// and dies by the signal; tests inject a recorder.
+pub fn wait_for_restore_signal(
+    signals: &mut signal_hook::iterator::Signals,
+    on_signal: impl FnOnce(std::os::raw::c_int),
+) {
+    for signum in signals.forever() {
+        if is_restore_signal(signum) {
+            on_signal(signum);
+            return;
+        }
+    }
+}
+
+/// Restore the terminal after a caught signal, then die by that same
+/// signal: the default disposition is emulated (reset and re-raised),
+/// so supervisors still see a signal death, not an exit. Only when
+/// the emulation itself fails does the process exit instead, with the
+/// conventional 128-plus-signal code.
+fn restore_and_die(signum: std::os::raw::c_int) {
+    restore_terminal();
+    if signal_hook::low_level::emulate_default_handler(signum).is_err() {
+        std::process::exit(128 + signum);
+    }
+}
+
+/// Spawn the thread restoring the terminal on SIGTERM, SIGHUP and
+/// SIGINT: the first of the three restores through the real backend
+/// and the process dies by that signal. The handler runs off the
+/// event loop (signals deliver to this thread's pipe, never to a
+/// signal-unsafe hook), so a blocked UI thread cannot delay the
+/// restore. The returned handle pins the watcher to the terminal
+/// guard's lifetime: dropping it never stops the watch, the process
+/// dying does.
+pub fn spawn_signal_restore() -> std::io::Result<std::thread::JoinHandle<()>> {
+    let mut signals = signal_hook::iterator::Signals::new(RESTORE_SIGNALS)?;
+    Ok(std::thread::spawn(move || {
+        wait_for_restore_signal(&mut signals, restore_and_die);
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -231,6 +294,71 @@ mod tests {
     /// this lock: parallel tests never see each other's hook.
     #[cfg(test)]
     static PANIC_HOOK_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn restore_signals_are_term_hup_and_int() {
+        use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+        assert_eq!(
+            RESTORE_SIGNALS,
+            [SIGTERM, SIGHUP, SIGINT],
+            "the watcher owns exactly termination, hangup and interrupt"
+        );
+    }
+
+    #[test]
+    fn is_restore_signal_matches_only_the_watched_three() {
+        use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM, SIGUSR1, SIGWINCH};
+        for signum in [SIGTERM, SIGHUP, SIGINT] {
+            assert!(
+                is_restore_signal(signum),
+                "signal {signum} must restore the terminal"
+            );
+        }
+        for signum in [SIGUSR1, SIGWINCH, 0] {
+            assert!(
+                !is_restore_signal(signum),
+                "signal {signum} must not restore the terminal"
+            );
+        }
+    }
+
+    #[test]
+    fn the_watcher_restores_the_terminal_for_each_watched_signal() {
+        // Each watched signal is really delivered to the watcher: the
+        // recorder (not the dying production action) runs, so the
+        // test process survives its own signals.
+        use signal_hook::iterator::Signals;
+        use std::os::raw::c_int;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        for signum in RESTORE_SIGNALS {
+            let mut signals = Signals::new([signum]).expect("register one watched signal");
+            let calls: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+            let (tx, rx) = mpsc::channel::<c_int>();
+            let worker_calls = Arc::clone(&calls);
+            let handle = std::thread::spawn(move || {
+                wait_for_restore_signal(&mut signals, |sig| {
+                    let mut backend = SharedRecording {
+                        calls: worker_calls,
+                    };
+                    restore_with(&mut backend);
+                    let _ = tx.send(sig);
+                });
+            });
+            signal_hook::low_level::raise(signum).expect("raise the watched signal");
+            let got = rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the watcher answers the raised signal");
+            handle.join().expect("the watcher returns after one signal");
+            assert_eq!(got, signum, "the watcher reports which signal fired");
+            assert_eq!(
+                *calls.lock().unwrap(),
+                ["raw", "screen", "cursor"],
+                "signal {signum} runs raw mode off, alternate screen left, cursor shown"
+            );
+        }
+    }
 
     #[test]
     fn the_panic_hook_restores_through_the_injected_backend() {

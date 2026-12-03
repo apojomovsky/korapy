@@ -322,8 +322,9 @@ Schema change, detected two ways and handled before rendering:
 Exit behavior of the TUI process itself: `q` on Home and
 `Ctrl-C` anywhere exit 0 with the terminal restored (raw mode
 and the alternate screen are torn down on every exit path,
-including a panic hook, so a crash never leaves a broken
-terminal). A usage error (an unknown flag or a non-numeric
+including a panic hook and a SIGTERM/SIGHUP/SIGINT watcher, so
+a crash or a kill never leaves a broken terminal). A usage
+error (an unknown flag or a non-numeric
 `--poll-s`, or a non-loopback `--addr`) exits 4 at startup
 before the UI loop starts, matching the korapy exit code
 convention that 4 is configuration or usage. An unreachable
@@ -537,8 +538,9 @@ last-good as-of time.
    `role`).
 5. Rendering is pure functions over `&App`, `&Theme`, `&Glyphs`,
    with one `layout` module mapping size and peek state to areas.
-6. A guard and a panic hook restore raw mode, the alternate
-   screen and the cursor on every exit path.
+6. A guard, a panic hook and a SIGTERM/SIGHUP/SIGINT watcher
+   restore raw mode, the alternate screen and the cursor on every
+   exit path.
 7. All screen words live in one module, and a test compares its
    keys with the web's words table.
 8. Rendered-buffer snapshot tests at 80x24, 120x40, 60x20 and
