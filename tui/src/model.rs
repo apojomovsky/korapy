@@ -10,14 +10,19 @@
 //! as absent and render as the no-reading wording.
 
 use serde::Deserialize;
+use std::collections::BTreeMap;
 
 /// A section that may arrive as the server's bare failure body.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Section<T> {
     /// The ready shape.
     Data(T),
-    /// Exactly `{"error": ...}`.
-    Error { error: String },
+    /// Exactly `{"error": ...}`: the string detail when the body
+    /// carries one, else no detail. Any value type reads as the
+    /// error shape (never as a parse failure), exactly like the
+    /// server's `is_error_section` and the web's `isErrorSection`;
+    /// only a string body names a detail.
+    Error { error: Option<String> },
 }
 
 impl<'de, T> Deserialize<'de> for Section<T>
@@ -30,12 +35,12 @@ where
     {
         let value = serde_json::Value::deserialize(de)?;
         if let Some(obj) = value.as_object() {
-            if obj.len() == 1 {
-                if let Some(text) = obj.get("error").and_then(|v| v.as_str()) {
-                    return Ok(Section::Error {
-                        error: text.to_string(),
-                    });
-                }
+            if obj.len() == 1 && obj.contains_key("error") {
+                let detail = obj
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                return Ok(Section::Error { error: detail });
             }
         }
         T::deserialize(value)
@@ -318,11 +323,49 @@ pub struct VerdictChip {
     pub text: Option<String>,
 }
 
-/// One metered card: its `so_what` sentence plus card extras.
+/// One metered card: its `so_what` sentence plus card extras. The
+/// provider card also carries the allowance tick (`low_pct`): the
+/// meter the Limits pane draws reads the tick back from here. Other
+/// cards send no denominator, so they read as `None` and render
+/// their sentence only, never an invented number.
 #[derive(Debug, Clone, Deserialize, PartialEq, Default)]
 pub struct LimitCard {
     #[serde(default)]
     pub so_what: Option<String>,
+    #[serde(default)]
+    pub low_pct: Option<f64>,
+}
+
+/// One provider window's used share: the sent percent behind the
+/// provider meter. A missing or unreadable share reads as no
+/// reading, never a guessed zero.
+#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+pub struct QuotaWindow {
+    #[serde(default, deserialize_with = "de_opt_f64")]
+    pub used_pct: Option<f64>,
+}
+
+/// One provider's allowance state and windows, as the server sends
+/// them. The meter tones only from this `state` (`low` and
+/// `exhausted` name a tone); the TUI keeps no threshold of its own.
+/// `stale` marks a reading too old to trust (the web's `old data`
+/// mark); a missing flag reads as fresh.
+#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+pub struct QuotaProvider {
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub windows: BTreeMap<String, QuotaWindow>,
+    #[serde(default)]
+    pub stale: Option<bool>,
+}
+
+/// The `quota` section: providers keyed by name in sorted order, so
+/// the provider meters render deterministically.
+#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+pub struct Quota {
+    #[serde(default)]
+    pub providers: BTreeMap<String, QuotaProvider>,
 }
 
 /// The `limits` panel: verdict chips plus one sentence per card.
@@ -434,7 +477,7 @@ pub struct Snapshot {
     #[serde(default)]
     pub agents: Option<Section<Vec<AgentRow>>>,
     #[serde(default)]
-    pub quota: Option<Section<serde_json::Value>>,
+    pub quota: Option<Section<Quota>>,
     #[serde(default)]
     pub capacity: Option<Section<serde_json::Value>>,
     #[serde(default)]
@@ -483,6 +526,37 @@ impl Snapshot {
             "needs_you" => matches!(self.needs_you, Some(Section::Error { .. })),
             _ => false,
         }
+    }
+
+    /// The `github` panel's bare failure body, when it carries one:
+    /// the string detail when the body names one, else no detail.
+    /// Panel sections never error, so `github` has no `Error`
+    /// variant; the web still checks it for an `{"error"}` body, and
+    /// this mirrors that untyped check (any value type counts,
+    /// exactly like the web's `isErrorSection`). The one reader for
+    /// this fact: `github_is_error` and the Limits card note both go
+    /// through it.
+    pub fn github_error_detail(&self) -> Option<Option<String>> {
+        match self.github.as_ref() {
+            Some(value) => value.as_object().and_then(|body| {
+                if body.len() == 1 && body.contains_key("error") {
+                    Some(
+                        body.get("error")
+                            .and_then(|error| error.as_str())
+                            .map(str::to_string),
+                    )
+                } else {
+                    None
+                }
+            }),
+            None => None,
+        }
+    }
+
+    /// Whether the `github` panel carries the server's bare failure
+    /// body (any value type counts).
+    pub fn github_is_error(&self) -> bool {
+        self.github_error_detail().is_some()
     }
 }
 
@@ -626,6 +700,63 @@ mod tests {
         let plain: Snapshot = serde_json::from_str(&fixture_text()).expect("fixture parses");
         assert!(!plain.section_is_error("agents"));
         assert!(!plain.section_is_error("limits"));
+    }
+
+    #[test]
+    fn a_non_string_error_body_reads_as_the_error_shape_with_no_detail() {
+        // The web's `isErrorSection` counts any `{"error": ...}` body;
+        // only a string body names a detail, and a non-string body
+        // must never fail the whole snapshot parse.
+        for body in [
+            serde_json::json!({"error": 500}),
+            serde_json::json!({"error": null}),
+            serde_json::json!({"error": {"code": 500}}),
+            serde_json::json!({"error": ["boom"]}),
+        ] {
+            let mut value: serde_json::Value =
+                serde_json::from_str(&fixture_text()).expect("fixture parses");
+            value["agents"] = body;
+            let doc: Snapshot = serde_json::from_value(value).expect("non-string error parses");
+            assert!(
+                doc.section_is_error("agents"),
+                "non-string error reads as the error variant"
+            );
+            assert_eq!(
+                doc.agents,
+                Some(Section::Error { error: None }),
+                "a non-string body names no detail"
+            );
+        }
+        let mut value: serde_json::Value =
+            serde_json::from_str(&fixture_text()).expect("fixture parses");
+        value["agents"] = serde_json::json!({"error": "boom"});
+        let doc: Snapshot = serde_json::from_value(value).expect("string error parses");
+        assert_eq!(
+            doc.agents,
+            Some(Section::Error {
+                error: Some("boom".to_string())
+            }),
+            "a string body still names its detail"
+        );
+    }
+
+    #[test]
+    fn github_error_detail_names_the_body_once_for_every_reader() {
+        let plain: Snapshot = serde_json::from_str(&fixture_text()).expect("fixture parses");
+        assert_eq!(plain.github_error_detail(), None);
+        assert!(!plain.github_is_error());
+        let mut value: serde_json::Value =
+            serde_json::from_str(&fixture_text()).expect("fixture parses");
+        value["github"] = serde_json::json!({"error": "boom"});
+        let doc: Snapshot = serde_json::from_value(value).expect("string error parses");
+        assert_eq!(doc.github_error_detail(), Some(Some("boom".to_string())));
+        assert!(doc.github_is_error());
+        let mut value: serde_json::Value =
+            serde_json::from_str(&fixture_text()).expect("fixture parses");
+        value["github"] = serde_json::json!({"error": 500});
+        let doc: Snapshot = serde_json::from_value(value).expect("non-string error parses");
+        assert_eq!(doc.github_error_detail(), Some(None));
+        assert!(doc.github_is_error());
     }
 
     #[test]

@@ -452,10 +452,43 @@ pub fn draw_home<B: Backend>(
                 );
                 y += 1;
             }
+            for (index, line) in fr.limits_block().iter().enumerate() {
+                if y + 1 >= height {
+                    break;
+                }
+                let style = if index == 0 {
+                    if fr.focus == Pane::Limits {
+                        title_focused
+                    } else {
+                        title_rest
+                    }
+                } else if index == 1 && fr.focus == Pane::Limits {
+                    rule
+                } else {
+                    text
+                };
+                put_row(
+                    buffer,
+                    0,
+                    y,
+                    line,
+                    width,
+                    style,
+                    &fr.highlight,
+                    ascii,
+                    height,
+                );
+                y += 1;
+            }
         } else {
             for (block, tones, pane) in [
                 (fr.needs_block(), fr.needs_tones.clone(), Pane::NeedsYou),
                 (fr.agents_block(), fr.agents_tones.clone(), Pane::Agents),
+                (
+                    fr.limits_block(),
+                    vec![Tone::Text; fr.limits_block().len()],
+                    Pane::Limits,
+                ),
             ] {
                 if block.is_empty() || (block.len() == 1 && block[0].is_empty()) {
                     continue;
@@ -1065,9 +1098,9 @@ mod tests {
             );
         }
         assert!(
-            lines
-                .last()
-                .is_some_and(|last| last.contains("ended") || last.contains("repo-")),
+            lines.last().is_some_and(|last| last.contains("ended")
+                || last.contains("repo-")
+                || last.contains("pipeline:")),
             "the panes close the print, got {:?}",
             lines.last()
         );
