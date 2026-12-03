@@ -3561,8 +3561,10 @@ def production_operators(registered, git, *, resolved=None):
     tracker repo with different operator lists (judged through the
     shared `syncli.operator_disagreement`, the same judge the doctor
     report reads). A shared tracker repo with the same operators
-    everywhere keeps the first list; a disagreement names both projects
-    and the repo, so the second registration never silently loses.
+    everywhere keeps the first list; a disagreement across projects
+    names both projects and the repo, while two entries inside one
+    project name both entry names, so the second registration never
+    silently loses.
     """
     mapping = {}
     claims = []
@@ -3577,8 +3579,8 @@ def production_operators(registered, git, *, resolved=None):
                 return None, problem
         else:
             entries = resolved[project.root]
-        for _name, (tracker_repo, ops) in entries.items():
-            claims.append((project.name, tracker_repo, ops))
+        for name, (tracker_repo, ops) in entries.items():
+            claims.append((project.name, name, tracker_repo, ops))
             if tracker_repo not in mapping:
                 mapping[tracker_repo] = ops
     problem = syncli.operator_disagreement(claims)
