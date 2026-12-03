@@ -277,6 +277,25 @@ class ProvingLeafTest(unittest.TestCase):
         roles = {leaf.role for leaf in prompts.ticket_sessions(REPO, 1, root=self.root)}
         self.assertIn(reviewrecord.REVIEWER_ROLE, roles)
 
+    def test_drive_spells_the_reviewer_role_through_the_constant(self):
+        lines = [
+            line
+            for line in inspect.getsource(drive).splitlines()
+            if '"reviewer"' in line or "'reviewer'" in line
+        ]
+        compact = [line.replace(" ", "") for line in lines]
+        others = [
+            line
+            for line, nospace in zip(lines, compact)
+            if '{"reviewer":' not in nospace and "{'reviewer':" not in nospace
+        ]
+        self.assertEqual(
+            others,
+            [],
+            "drive must spell the reviewer role as reviewrecord.REVIEWER_ROLE; "
+            "only the record field key {'reviewer': ...} keeps its literal",
+        )
+
     def test_a_record_without_a_session_is_unproven(self):
         prove_reviewer(REPO, 1, "reviewer-1", self.root)
         self.assertIsNone(

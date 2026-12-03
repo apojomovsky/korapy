@@ -145,6 +145,12 @@ class FreezeStartTest(unittest.TestCase):
         self.assertEqual(mode & 0o111, 0)
         self.assertEqual(mode & 0o600, 0o600)
 
+    def test_start_freeze_file_keeps_owner_only_mode(self):
+        code, _, _, _ = self.run_start(start_args(), [0])
+        self.assertEqual(code, 0)
+        mode = os.stat(self.paths["freeze_file"]).st_mode
+        self.assertEqual(mode & 0o777, 0o600)
+
     def test_pause_write_failure_leaves_no_orphan_pause(self):
         from unittest import mock
 
@@ -213,6 +219,85 @@ class FreezeStartTest(unittest.TestCase):
         self.assertGreaterEqual(attempts["pause"], 2)
         self.assertFalse(os.path.exists(self.paths["freeze_file"]))
         self.assertFalse(os.path.exists(self.paths["pause_file"]))
+
+    def test_pause_partial_write_still_rolls_back(self):
+        from unittest import mock
+
+        real_fdopen = os.fdopen
+        real_remove = os.remove
+        attempts = {"pause": 0}
+
+        class PartialHandle:
+            def __init__(self, fd):
+                self._fd = fd
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                try:
+                    os.close(self._fd)
+                except OSError:
+                    pass
+                return False
+
+            def write(self, text):
+                os.write(self._fd, text[:-1].encode("utf-8"))
+                raise OSError("disk full")
+
+        def partial_fdopen(fd, *args, **kwargs):
+            if kwargs.get("encoding") == "utf-8":
+                return PartialHandle(fd)
+            return real_fdopen(fd, *args, **kwargs)
+
+        def flaky_remove(path, *args, **kwargs):
+            if path == self.paths["pause_file"]:
+                attempts["pause"] += 1
+                if attempts["pause"] == 1:
+                    raise OSError("pause busy")
+            return real_remove(path, *args, **kwargs)
+
+        with (
+            mock.patch("os.fdopen", partial_fdopen),
+            mock.patch("os.remove", flaky_remove),
+        ):
+            code, _, err, _ = self.run_start(start_args(), [0])
+        self.assertEqual(code, 4)
+        self.assertIn("disk full", err)
+        self.assertGreaterEqual(attempts["pause"], 2)
+        self.assertFalse(os.path.exists(self.paths["freeze_file"]))
+        self.assertFalse(os.path.exists(self.paths["pause_file"]))
+
+    def test_pause_fdopen_failure_closes_fd_and_leaves_no_orphan(self):
+        from unittest import mock
+
+        real_fdopen = os.fdopen
+        real_open = os.open
+        opened = []
+
+        def tracking_open(path, flags, *args, **kwargs):
+            fd = real_open(path, flags, *args, **kwargs)
+            if path == self.paths["pause_file"]:
+                opened.append(fd)
+            return fd
+
+        def raising_fdopen(fd, *args, **kwargs):
+            if kwargs.get("encoding") == "utf-8":
+                raise OSError("fd table full")
+            return real_fdopen(fd, *args, **kwargs)
+
+        with (
+            mock.patch("os.open", tracking_open),
+            mock.patch("os.fdopen", raising_fdopen),
+        ):
+            code, _, err, _ = self.run_start(start_args(), [0])
+        self.assertEqual(code, 4)
+        self.assertIn("fd table full", err)
+        self.assertFalse(os.path.exists(self.paths["freeze_file"]))
+        self.assertFalse(os.path.exists(self.paths["pause_file"]))
+        self.assertEqual(len(opened), 1)
+        with self.assertRaises(OSError):
+            os.fstat(opened[0])
 
     def test_adoption_rewrite_failure_rolls_back_and_keeps_operator_pause(self):
         from unittest import mock
@@ -343,6 +428,32 @@ class FreezeStartTest(unittest.TestCase):
         self.assertFalse(os.path.exists(self.paths["freeze_file"]))
         with open(self.paths["pause_file"], encoding="utf-8") as handle:
             self.assertEqual(handle.read(), "operator break\n")
+
+    def test_rollback_keeps_a_prefix_colliding_operator_pause(self):
+        from unittest import mock
+
+        from korapy import freeze, units
+
+        def intervening(live_total, *, sleep, out):
+            with open(self.paths["pause_file"], "w", encoding="utf-8") as handle:
+                handle.write("frozen")
+            raise units.Unreachable("cannot list units: boom")
+
+        with mock.patch.object(freeze, "drain", intervening):
+            out, err = io.StringIO(), io.StringIO()
+            code = freezecli.cmd_freeze(
+                start_args(),
+                live_total=lambda: 0,
+                sleep=lambda seconds: None,
+                now=2000.0,
+                out=out,
+                err=err,
+                **self.paths,
+            )
+        self.assertEqual(code, 3)
+        self.assertFalse(os.path.exists(self.paths["freeze_file"]))
+        with open(self.paths["pause_file"], encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), "frozen")
 
 
 class FreezeEndTest(unittest.TestCase):
