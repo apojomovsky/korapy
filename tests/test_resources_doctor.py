@@ -1065,8 +1065,10 @@ class Wiring(unittest.TestCase):
     def test_warnings_alone_still_exit_zero(self):
         from tests.test_doctor import env
 
-        checks = doctor.run_checks(env(resource_readings=readings(host=None)))
-        self.assertTrue(any(c.name == "resources" for c in checks))
+        shares = {"web": R.Share(weight=1.0), "other": R.Share(weight=1.0)}
+        checks = doctor.run_checks(env(resource_readings=readings(host=None, shares=shares)))
+        by_status = {c.name: c.status for c in checks}
+        self.assertEqual(by_status.get("resources"), "warn")
         self.assertEqual(doctor.exit_code(checks), 0)
 
 
