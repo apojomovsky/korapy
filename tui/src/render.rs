@@ -514,14 +514,20 @@ mod tests {
                 "\u{25c6} Decision",
             ]
         };
+        let mut pinned = 0;
         for cell in cells {
             if shown.contains(cell) {
                 assert!(
                     out.contains(cell),
                     "{name}: the buffer keeps the {cell:?} cell, got {out:?}"
                 );
+                pinned += 1;
             }
         }
+        assert!(
+            pinned > 0,
+            "{name}: no status cell visible in the buffer, got {out:?}"
+        );
         assert!(
             text.contains("7 things need you (2 running, 1 waiting, 1 held)."),
             "{name}: the verdict sentence is verbatim, got {text:?}"
@@ -546,7 +552,10 @@ mod tests {
     }
 
     /// The T2 Home matrix: 80x24, 120x40, 60x20 and 40x12, each
-    /// in unicode, ASCII and `NO_COLOR`.
+    /// in unicode, ASCII and `NO_COLOR`. The text buffer carries
+    /// no colour, so each nocolor screen matches its unicode twin
+    /// byte for byte by construction; the committed pair pins that
+    /// words and glyphs carry the meaning without colour.
     #[test]
     fn home_screens_pin_the_matrix() {
         for (width, height) in [(80u16, 24u16), (120, 40), (60, 20), (40, 12)] {

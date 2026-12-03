@@ -42,12 +42,14 @@ impl Default for HomeState {
     }
 }
 
-/// The status word for one agent row, mirroring the web's
-/// `rowStatus`: the server-sent word when it names a known status,
-/// else `unknown`, never a guess.
+/// The status word for one agent row: the server-sent word
+/// verbatim when the row names one (even a word the glyph table
+/// never saw, which then renders as bare text with no borrowed
+/// glyph), else `unknown` with no reading. A missing or empty
+/// status reads `unknown`, never a guess.
 pub fn row_status(row: &AgentRow) -> &str {
     match row.status.as_deref() {
-        Some(word) if crate::words::AGENT_STATUSES.iter().any(|(s, _)| *s == word) => word,
+        Some(word) if !word.is_empty() => word,
         _ => "unknown",
     }
 }
@@ -727,14 +729,13 @@ mod tests {
     }
 
     #[test]
-    fn status_words_mirror_the_web_reader() {
-        // The `agents[].status` chain, mirroring the web's
-        // `rowStatus`: a sent word that names a known status reads
-        // through, an unknown word reads as the no-reading word
-        // (never a guess, so a new server word cannot split the
-        // views), and a missing field reads the same way. The cell
-        // below keeps an unknown word's own text verbatim instead
-        // of borrowing a glyph.
+    fn status_words_read_the_sent_word_verbatim() {
+        // The `agents[].status` chain: a fixture value reads
+        // through, an unknown word keeps its own text verbatim
+        // (never a guess, so a new server word reaches the row
+        // instead of vanishing into `unknown`), and a missing
+        // field reads `unknown`. The cell keeps an unknown word's
+        // own text instead of borrowing a glyph.
         let doc = fixture_doc();
         let rows = agent_rows(&doc, false);
         assert!(!rows.is_empty());
@@ -750,17 +751,47 @@ mod tests {
             status: Some("paused".to_string()),
             ..Default::default()
         };
-        assert_eq!(row_status(&wild), "unknown");
+        assert_eq!(row_status(&wild), "paused");
         let missing = AgentRow {
             ..Default::default()
         };
         assert_eq!(row_status(&missing), "unknown");
+        let empty = AgentRow {
+            status: Some(String::new()),
+            ..Default::default()
+        };
+        assert_eq!(row_status(&empty), "unknown");
+        for ascii in [false, true] {
+            let rendered = crate::home::home_agents_block(
+                &state_on_agents(),
+                &{
+                    let mut doc = fixture_doc();
+                    if let Some(crate::model::Section::Data(rows)) = doc.agents.as_mut() {
+                        rows.push(AgentRow {
+                            id: Some("agent-wild".to_string()),
+                            status: Some("paused".to_string()),
+                            ..Default::default()
+                        });
+                    }
+                    doc
+                },
+                None,
+                None,
+                ascii,
+                false,
+            )
+            .join("\n");
+            assert!(
+                rendered.contains("paused"),
+                "the sent word reaches the row, got {rendered:?}"
+            );
+        }
         assert_eq!(crate::glyphs::cell("paused", false), "paused");
         assert_eq!(crate::glyphs::cell("paused", true), "paused");
     }
 
     #[test]
-    fn an_unknown_status_reads_unknown_never_a_guess() {
+    fn a_missing_status_reads_unknown_never_a_guess() {
         let row = AgentRow {
             id: Some("agent-x".to_string()),
             ..Default::default()
@@ -770,7 +801,7 @@ mod tests {
             status: Some("flying".to_string()),
             ..Default::default()
         };
-        assert_eq!(row_status(&wild), "unknown");
+        assert_eq!(row_status(&wild), "flying");
     }
 
     #[test]
