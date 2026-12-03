@@ -104,6 +104,59 @@ class PeekFile(unittest.TestCase):
         self.assertTrue(got["lines"][-1]["text"].startswith("line 9 "))
         self.assertLessEqual(len(got["lines"][-1]["text"]), peek.LINE_WIDTH)
 
+    def test_stale_size_still_returns_the_tail_marked_truncated(self):
+        from unittest import mock
+
+        target = self.path(*[omp_line(f"line {n} " + "y" * 200) for n in range(10)])
+        with mock.patch("os.path.getsize", return_value=10):
+            got = peek.read_peek_file(target, max_bytes=400)
+        self.assertTrue(got["truncated"])
+        self.assertTrue(got["lines"][-1]["text"].startswith("line 9 "))
+
+    def test_growth_during_read_marks_truncated(self):
+        from unittest import mock
+
+        target = self.path(omp_line("hello"))
+        late = (omp_line("late") + "\n").encode("utf-8")
+
+        class GrowingHandle:
+            """A session file gaining a line between read and re-measure."""
+
+            def __init__(self, real):
+                self._real = real
+
+            def seek(self, *args):
+                return self._real.seek(*args)
+
+            def tell(self):
+                return self._real.tell()
+
+            def read(self, size=-1):
+                data = self._real.read(size)
+                pos = self._real.tell()
+                self._real.seek(0, os.SEEK_END)
+                self._real.write(late)
+                self._real.flush()
+                self._real.seek(pos)
+                return data
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self._real.close()
+                return False
+
+        real_open = open
+
+        def fake_open(path, mode="rb"):
+            return GrowingHandle(real_open(path, "r+b"))
+
+        with mock.patch.object(peek, "open", fake_open):
+            got = peek.read_peek_file(target, max_bytes=400)
+        self.assertTrue(got["truncated"])
+        self.assertEqual([row["text"] for row in got["lines"]], ["hello"])
+
     def test_partial_last_line_is_never_shown(self):
         target = self.path(omp_line("complete"), tail_text=omp_line("half"))
         got = peek.read_peek_file(target)
@@ -159,6 +212,84 @@ class DoctorRecord(unittest.TestCase):
             with mock.patch.dict("os.environ", {"KORAPY_STATE": tmp}):
                 with self.assertRaises(ValueError):
                     doctorrecord.load_last_checks()
+
+    def test_record_without_status_raises_instead_of_reading_healthy(self):
+        import json
+        import tempfile
+
+        from korapy import doctorrecord
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target = os.path.join(tmp, "doctor-last.json")
+            with open(target, "w", encoding="utf-8") as handle:
+                json.dump(
+                    {"schema_version": 1, "at": 1_800_000_000.0, "checks": [{"name": "deps:x"}]},
+                    handle,
+                )
+            with self.assertRaises(ValueError):
+                doctorrecord.load_last_checks(target)
+
+    def test_record_with_non_string_status_raises(self):
+        import json
+        import tempfile
+
+        from korapy import doctorrecord
+
+        for bad in (5, None, ["fail"], True):
+            with tempfile.TemporaryDirectory() as tmp:
+                target = os.path.join(tmp, "doctor-last.json")
+                with open(target, "w", encoding="utf-8") as handle:
+                    json.dump(
+                        {
+                            "schema_version": 1,
+                            "at": 1_800_000_000.0,
+                            "checks": [{"name": "deps:x", "status": bad}],
+                        },
+                        handle,
+                    )
+                with self.assertRaises(ValueError, msg=f"status={bad!r}"):
+                    doctorrecord.load_last_checks(target)
+
+    def test_record_with_unknown_status_string_raises(self):
+        import json
+        import tempfile
+
+        from korapy import doctorrecord
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target = os.path.join(tmp, "doctor-last.json")
+            with open(target, "w", encoding="utf-8") as handle:
+                json.dump(
+                    {
+                        "schema_version": 1,
+                        "at": 1_800_000_000.0,
+                        "checks": [{"name": "deps:x", "status": "bogus"}],
+                    },
+                    handle,
+                )
+            with self.assertRaises(ValueError):
+                doctorrecord.load_last_checks(target)
+
+    def test_ok_and_warn_statuses_round_trip(self):
+        import tempfile
+        from unittest import mock
+
+        from korapy import doctorrecord
+
+        rows = [
+            {"name": "a", "status": "ok", "detail": "fine", "fix": ""},
+            {"name": "b", "status": "warn", "detail": "hot", "fix": "wait"},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict("os.environ", {"KORAPY_STATE": tmp}):
+                doctorrecord.record_last_result(rows, at=1_800_000_000.0)
+                got = doctorrecord.load_last_checks()
+        self.assertEqual(got, rows)
+
+    def test_known_statuses_agree_with_the_doctor_vocabulary(self):
+        from korapy import doctor, doctorrecord
+
+        self.assertEqual(set(doctorrecord.CHECK_STATUSES), set(doctor._SYMBOLS))
 
 
 class PeekTicket(unittest.TestCase):
