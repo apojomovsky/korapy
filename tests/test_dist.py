@@ -195,6 +195,18 @@ class MakeDist(unittest.TestCase):
             with self.subTest(member=member):
                 self.assertIn(member, names)
 
+    def test_the_wheel_contains_no_tui_member(self):
+        """The TUI ships separately (docs/20, T6): no `tui/` in the wheel."""
+        with zipfile.ZipFile(self.wheel) as archive:
+            stray = [name for name in archive.namelist() if "tui" in name.split("/")]
+        self.assertEqual(stray, [])
+
+    def test_the_sdist_contains_no_tui_member(self):
+        """The TUI ships separately (docs/20, T6): no `tui/` in the sdist."""
+        with tarfile.open(self.sdist, "r:gz") as archive:
+            stray = [name for name in archive.getnames() if "tui" in name.split("/")]
+        self.assertEqual(stray, [])
+
     def test_the_wheel_carries_the_build_commit(self):
         with zipfile.ZipFile(self.wheel) as archive:
             baked = archive.read("korapy/_build_info.py").decode("utf-8")
