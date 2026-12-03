@@ -534,6 +534,60 @@ class WiringTest(SyncRootCase):
         self.assertTrue(doc["repos"]["app"]["errors"])
 
 
+class OperatorDisagreementTest(unittest.TestCase):
+    """The shared-tracker operator judge names both sides.
+
+    Pure over plain claims: two entries mapping one tracker repo
+    with different operator sets disagree, and the problem names
+    the repo and both sides. Order, case and repeats never count.
+    Two entries in one project name the entries, not the project
+    twice; entries across projects name both projects.
+    """
+
+    def test_no_claims_agree(self):
+        self.assertIsNone(syncli.operator_disagreement([]))
+
+    def test_a_single_claim_is_unaffected(self):
+        self.assertIsNone(syncli.operator_disagreement([("blue", "app", REPO, ["bot"])]))
+
+    def test_matching_operators_on_one_tracker_agree(self):
+        claims = [("blue", "app", REPO, ["bot"]), ("green", "app", REPO, ["bot"])]
+        self.assertIsNone(syncli.operator_disagreement(claims))
+
+    def test_order_case_and_repeats_do_not_count_as_a_disagreement(self):
+        claims = [
+            ("blue", "app", REPO, ["Bot", "alice"]),
+            ("green", "app", REPO, ["alice", "bot", "bot"]),
+        ]
+        self.assertIsNone(syncli.operator_disagreement(claims))
+
+    def test_different_repos_never_share_operators(self):
+        claims = [("blue", "app", REPO, ["bot"]), ("green", "app", "acme/other", ["bot"])]
+        self.assertIsNone(syncli.operator_disagreement(claims))
+
+    def test_clashing_operators_across_projects_name_both_projects(self):
+        problem = syncli.operator_disagreement(
+            [("blue", "app", REPO, ["bot"]), ("green", "app", REPO, ["other"])]
+        )
+        self.assertIsNotNone(problem)
+        assert problem is not None
+        self.assertIn("blue", problem)
+        self.assertIn("green", problem)
+        self.assertIn(REPO, problem)
+
+    def test_clashing_operators_inside_one_project_name_both_entries(self):
+        problem = syncli.operator_disagreement(
+            [("blue", "app", REPO, ["bot"]), ("blue", "other", REPO, ["other"])]
+        )
+        self.assertIsNotNone(problem)
+        assert problem is not None
+        self.assertIn("blue", problem)
+        self.assertIn("app", problem)
+        self.assertIn("other", problem)
+        self.assertIn(REPO, problem)
+        self.assertNotIn('"blue" and "blue"', problem)
+
+
 class HoldLabelDisagreementTest(unittest.TestCase):
     """The shared-tracker hold-label judge names both sides.
 

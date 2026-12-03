@@ -490,6 +490,27 @@ class OperatorsAgreementTest(unittest.TestCase):
         self.assertIsNone(problem)
         self.assertEqual(mapping, {"acme/app": ["Bot", "alice"]})
 
+    def test_one_project_with_two_entries_on_one_tracker_names_both_entries(self):
+        root = os.path.join(self.tmp.name, "ops-blue-two")
+        os.makedirs(root, exist_ok=True)
+        with open(os.path.join(root, "korapy.toml"), "w", encoding="utf-8") as handle:
+            handle.write(
+                '[[repo]]\nname = "app"\ntracker.repo = "acme/app"\n'
+                'tracker.operators = ["bot"]\n'
+                '[[repo]]\nname = "other"\ntracker.repo = "acme/app"\n'
+                'tracker.operators = ["other"]\n'
+            )
+        project = projects_mod.Project(name="blue", unit_prefix="blue-agent", root=root)
+        mapping, problem = drive.production_operators([project], git_ok())
+        self.assertIsNone(mapping)
+        self.assertIsNotNone(problem)
+        assert problem is not None
+        self.assertIn("blue", problem)
+        self.assertIn("app", problem)
+        self.assertIn("other", problem)
+        self.assertIn("acme/app", problem)
+        self.assertNotIn('"blue" and "blue"', problem)
+
 
 class RaceTest(unittest.TestCase):
     def setUp(self):

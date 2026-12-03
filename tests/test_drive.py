@@ -1481,6 +1481,66 @@ class HoldLabelWiringTest(unittest.TestCase):
         self.assertEqual(code, drive.USAGE)
 
 
+class OperatorWiringTest(unittest.TestCase):
+    """Both drive entry points refuse clashing operators on one tracker.
+
+    Two registered projects share one tracker repo with different
+    `tracker.operators`: the plan pre-check and the live-path
+    disagreement branch each return `drive.USAGE`, naming both
+    projects and the repo, instead of proceeding with `operators`
+    unset. Real registry and project files; explicit `tracker.repo`
+    entries so no git spawn is needed.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-drive-ops-")
+        self.addCleanup(self.tmp.cleanup)
+        self.state = os.path.join(self.tmp.name, "state")
+        self.config = os.path.join(self.tmp.name, "config")
+        os.makedirs(os.path.join(self.config, "projects.d"))
+        os.makedirs(self.state)
+        self._write_project("blue", ["bot"])
+        self._write_project("green", ["other"])
+        self.out, self.err = io.StringIO(), io.StringIO()
+
+    def _write_project(self, name, operators):
+        root = os.path.join(self.tmp.name, f"ops-{name}")
+        os.makedirs(root, exist_ok=True)
+        rendered = "[" + ", ".join(f'"{login}"' for login in operators) + "]"
+        with open(os.path.join(root, "korapy.toml"), "w", encoding="utf-8") as handle:
+            handle.write(
+                '[[repo]]\nname = "app"\ntracker.repo = "acme/app"\n'
+                f"tracker.operators = {rendered}\n"
+            )
+        with open(
+            os.path.join(self.config, "projects.d", f"{name}.toml"), "w", encoding="utf-8"
+        ) as handle:
+            handle.write(f"name = {name!r}\nunit_prefix = {name + '-agent-'!r}\nroot = {root!r}\n")
+
+    def run_cmd(self, plan):
+        env = {"KORAPY_STATE": self.state, "KORAPY_CONFIG": self.config}
+        with (
+            mock.patch.dict(os.environ, env, clear=False),
+            mock.patch.object(drivehub.sys, "stdout", self.out),
+            mock.patch.object(drivehub.sys, "stderr", self.err),
+        ):
+            return drivehub.cmd_drive(argparse.Namespace(plan=plan, drive_verb=None))
+
+    def test_a_plan_refuses_clashing_operators_on_one_tracker(self):
+        self.assertEqual(self.run_cmd(plan=True), drive.USAGE)
+        message = self.err.getvalue()
+        self.assertIn("blue", message)
+        self.assertIn("green", message)
+        self.assertIn("acme/app", message)
+
+    def test_a_claiming_pass_refuses_clashing_operators_on_one_tracker(self):
+        self.assertEqual(self.run_cmd(plan=False), drive.USAGE)
+        message = self.err.getvalue()
+        self.assertIn("blue", message)
+        self.assertIn("green", message)
+        self.assertIn("acme/app", message)
+
+
 class ClaimingPassResolvesOnceTest(unittest.TestCase):
     """The claiming pass resolves short-to-tracker once per root and shares it.
 
