@@ -554,14 +554,16 @@ last-good as-of time.
 real pull), `tui/.dockerignore`, the Makefile targets and
 `tui/target/` in `.gitignore`, with `target` added to the dist
 test's copy-ignore; the build context is `tui/` with the fixture
-and the web words file brought in as named build contexts; the
-Rust build runs under the host test lane with at most two jobs,
-with BuildKit cache mounts for the registry and `target`;
+plus the web words and home files brought in as named build
+contexts; the Rust build runs under the host test lane with at most
+two jobs, with BuildKit cache mounts for the registry and `target`;
 `cargo test --offline --locked` after the first fetch;
 `make tui-check` also runs `cargo fmt --check` and clippy with
-warnings as errors, and each TUI ticket pastes its
-`make tui-check` output in its `## Review`; the wheel and the
-sdist contain no `tui/` member (a test). The reference-copy rule
+warnings as errors, plus the image's own test stage when Docker is
+available, so the container suite gates TUI work, and each TUI
+ticket pastes its `make tui-check` output in its `## Review`; the
+wheel and the sdist contain no `tui/` member (a test).
+The reference-copy rule
 (section 9) stays an explicit review check; never copy any
 private project's code or text.
 

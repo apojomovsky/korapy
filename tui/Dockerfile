@@ -6,16 +6,18 @@
 FROM rust@sha256:8e8cf8f7fd54a2d23d5a743b3a03f56e26b6c774276c33fa0595111704ebb15c AS build
 
 # The build context is tui/; the crate lives at /repo/tui so the
-# repo-relative test paths (fixture, web words table) resolve as on
-# the host. Those two files arrive as named build contexts (see the
-# `tui` Makefile target), so the contract tests read the same files
-# as on the host.
+# repo-relative test paths (fixture, web words table, web home view,
+# crate README) resolve as on the host. The web files arrive as a
+# named build context (see the `tui` Makefile target), so the
+# contract tests read the same files as on the host.
 WORKDIR /repo/tui
 COPY Cargo.toml Cargo.lock ./
+COPY README.md ./
 COPY src ./src
 COPY tests ./tests
 COPY --from=fixture dashboard-fixture.json /repo/docs/assets/dashboard-fixture.json
 COPY --from=words words.js /repo/src/korapy/web/next/words.js
+COPY --from=words home.js /repo/src/korapy/web/next/home.js
 
 ENV CARGO_BUILD_JOBS=2
 # The target dir is a cache mount, so the release binary would not

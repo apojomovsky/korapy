@@ -8,6 +8,7 @@ fails here first.
 """
 
 import re
+import shlex
 import unittest
 from pathlib import Path
 
@@ -19,6 +20,7 @@ CONSTANTS = ROOT / "tui" / "src" / "constants.rs"
 DOCKERFILE = ROOT / "tui" / "Dockerfile"
 MAKEFILE = ROOT / "Makefile"
 TUI_README = ROOT / "tui" / "README.md"
+TUI = ROOT / "tui"
 
 
 def read_built_pair(text):
@@ -158,6 +160,166 @@ class TuiDocSchema(unittest.TestCase):
         )
         with self.assertRaises(AssertionError):
             stated_schema_versions(without)
+
+
+#: Repo files the image deliberately does not carry, each with the
+#: reason its Rust test only runs on the host. Empty today: every
+#: repo file the Rust tests read ships in the image. The map exists
+#: so the next host-only read lands here with a reason instead of
+#: silently passing the host suite and failing `make tui`.
+HOST_ONLY_READS: dict[str, str] = {}
+
+#: `.join("...")` arguments that are formatting, not paths. Any
+#: other argument must map below, so a new path read fails here
+#: until the Dockerfile carries it or it lands in `HOST_ONLY_READS`.
+KNOWN_FORMAT_JOINS = {" ", ". ", "\\n"}
+
+JOIN_ARG = re.compile(r'\.join\("([^"]+)"\)')
+REPO_PATH_LITERAL = re.compile(r'"((?:src|docs)/[^"\s]+)"')
+MAKE_RECIPE = re.compile(r"^(tui(?:-check)?):.*\n((?:\t.*\n)+)", re.MULTILINE)
+
+
+def repo_reads_in_text(text):
+    """Repo-relative paths one Rust source reads from outside `tui/src`.
+
+    Maps each `.join("...")` argument: `src/` and `docs/` literals
+    are repo-relative, `README.md` is the crate README read through
+    `CARGO_MANIFEST_DIR`, and the `tests`/`snapshots`/`screens`
+    chain marks the committed render fixtures. Anything else that is
+    not plain formatting fails closed, so a new read cannot slip
+    past the coverage test below.
+    """
+    reads = set()
+    for arg in JOIN_ARG.findall(text):
+        if arg.startswith("src/") or arg.startswith("docs/"):
+            reads.add(arg)
+        elif arg == "README.md":
+            reads.add("tui/README.md")
+        elif arg in ("tests", "snapshots", "screens"):
+            reads.add("tui/tests")
+        elif arg in KNOWN_FORMAT_JOINS:
+            continue
+        else:
+            raise AssertionError(f"unmapped .join({arg!r}): carry it or allowlist it")
+    for literal in REPO_PATH_LITERAL.findall(text):
+        reads.add(literal)
+    return reads
+
+
+def rust_repo_reads(tui_dir=TUI):
+    """Every repo-relative path the Rust suite reads at test time."""
+    reads = set()
+    for base in (tui_dir / "src", tui_dir / "tests"):
+        for path in sorted(base.rglob("*.rs")):
+            reads |= repo_reads_in_text(path.read_text(encoding="utf-8"))
+    return reads
+
+
+def dockerfile_carried(text):
+    """Repo-relative paths the image carries for the container tests.
+
+    A `COPY --from=` destination under `/repo/` names its repo path
+    directly; a plain in-context `COPY` names a member of `tui/`.
+    """
+    carried = set()
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("COPY "):
+            continue
+        parts = shlex.split(stripped[len("COPY ") :])
+        args = [part for part in parts if not part.startswith("--")]
+        *sources, dest = args
+        if any(part.startswith("--from=") for part in parts):
+            if dest.startswith("/repo/"):
+                carried.add(dest[len("/repo/") :])
+        else:
+            carried.update(f"tui/{source}" for source in sources)
+    return carried
+
+
+def uncovered_reads(reads, carried):
+    """Reads neither carried by the image nor excused as host-only."""
+    missing = set()
+    for read in reads:
+        if read in HOST_ONLY_READS:
+            continue
+        if any(read == path or read.startswith(path + "/") for path in carried):
+            continue
+        missing.add(read)
+    return missing
+
+
+def make_recipe(name):
+    """The recipe lines of one Makefile target."""
+    text = MAKEFILE.read_text(encoding="utf-8")
+    for target, recipe in MAKE_RECIPE.findall(text):
+        if target == name:
+            return recipe
+    raise AssertionError(f"Makefile has no {name} target")
+
+
+class TuiImageReads(unittest.TestCase):
+    """Every repo file a Rust test reads ships in the image.
+
+    The host suite passes with the whole tree checked out, so a new
+    repo read fails here until the Dockerfile carries it or it lands
+    in `HOST_ONLY_READS` with a reason.
+    """
+
+    def test_every_repo_file_a_rust_test_reads_ships_in_the_image(self):
+        reads = rust_repo_reads()
+        carried = dockerfile_carried(DOCKERFILE.read_text(encoding="utf-8"))
+        self.assertEqual(uncovered_reads(reads, carried), set())
+
+    def test_host_only_reads_each_carry_a_reason_and_stay_read(self):
+        for path, reason in HOST_ONLY_READS.items():
+            with self.subTest(path=path):
+                self.assertTrue(reason.strip(), "a host-only read needs its reason")
+        self.assertLessEqual(set(HOST_ONLY_READS), rust_repo_reads())
+
+    def test_a_dropped_copy_fails_instead_of_passing_on_the_host(self):
+        """The ticket's failing scenario: `home.js` leaves the image."""
+        text = DOCKERFILE.read_text(encoding="utf-8")
+        without = "\n".join(line for line in text.splitlines() if "home.js" not in line)
+        reads = rust_repo_reads()
+        self.assertIn("src/korapy/web/next/home.js", reads)
+        self.assertEqual(
+            uncovered_reads(reads, dockerfile_carried(without)),
+            {"src/korapy/web/next/home.js"},
+        )
+
+    def test_an_unmapped_join_arg_fails_closed(self):
+        """A new path-shaped `.join` cannot slip past the coverage."""
+        with self.assertRaises(AssertionError):
+            repo_reads_in_text('root.join("data/peek.json")')
+
+
+class TuiImageGate(unittest.TestCase):
+    """The real build gates TUI work: `tui-check` runs the image stage."""
+
+    def test_make_tui_check_runs_the_image_test_stage(self):
+        """`tui-check` builds the image target that runs `cargo test`."""
+        recipe = make_recipe("tui-check")
+        self.assertIn("docker buildx build", recipe)
+        self.assertIn("--target build", recipe)
+        self.assertIn("$(TUI_BUILD_CONTEXTS)", recipe)
+
+    def test_make_tui_and_tui_check_share_one_context_list(self):
+        """Both Docker recipes take the same named build contexts."""
+        text = MAKEFILE.read_text(encoding="utf-8")
+        match = re.search(r"^TUI_BUILD_CONTEXTS\s*=\s*(.+)$", text, re.MULTILINE)
+        self.assertIsNotNone(match)
+        assert match is not None
+        contexts = match.group(1)
+        self.assertIn("fixture=docs/assets", contexts)
+        self.assertIn("words=src/korapy/web/next", contexts)
+        for target in ("tui", "tui-check"):
+            with self.subTest(target=target):
+                self.assertIn("$(TUI_BUILD_CONTEXTS)", make_recipe(target))
+
+    def test_make_tui_check_skips_gracefully_without_docker(self):
+        """Hosts without Docker still gate on the host Rust suite."""
+        self.assertIn("command -v docker", make_recipe("tui-check"))
 
 
 class TuiBuiltFor(unittest.TestCase):
