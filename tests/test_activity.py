@@ -222,6 +222,26 @@ class ActivityRoute(ServeCase):
                 self.assertIn("error", json.loads(body))
         self.assertEqual(seen, [])
 
+    def test_nameless_project_falls_back_to_str(self):
+        sentinel = object()
+        seen = []
+
+        def journals(project):
+            seen.append(project)
+            return [journal_at("hello", "2026-01-01T10:00:00+00:00")]
+
+        server, _ = self.start_server(
+            FakeBuilder(healthy_doc()),
+            projects_fn=lambda: [sentinel],
+            journal_fn=journals,
+            events_fn=lambda project: [],
+            shipped_fn=lambda: [],
+        )
+        payload = self.get_json(server, "/v1/activity")
+        self.assertEqual(seen, [str(sentinel)])
+        self.assertEqual(payload["total"], 1)
+        self.assertEqual(payload["entries"][0]["project"], str(sentinel))
+
     def test_reader_failure_is_a_generic_500(self):
         def boom(project):
             raise OSError("gone")
@@ -515,6 +535,67 @@ class ActivityFixtureContract(ServeCase):
             path = handle.name
         with self.assertRaises(serve.ServeError):
             serve.fixture_activity(path)
+
+    def test_fixture_activity_without_activity_key_reads_empty(self):
+        import os
+
+        for doc in ({"other": 1}, {"activity": None}, {"activity": {"entries": "nope"}}):
+            with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as handle:
+                json.dump(doc, handle)
+                path = handle.name
+            try:
+                fixture = serve.fixture_activity(path)
+            finally:
+                os.unlink(path)
+            self.assertEqual(fixture, {"entries": [], "shipped": []})
+            server, _ = self.start_server(
+                FakeBuilder(healthy_doc()),
+                activity_fixture=fixture,
+            )
+            status, _, body = self.fetch(server, "GET", "/v1/activity")
+            self.assertEqual(status, 200)
+            payload = json.loads(body)
+            self.assertEqual(payload["entries"], [])
+            self.assertEqual(payload["shipped"], [])
+            self.assertEqual(payload["total"], 0)
+
+    def test_fixture_mode_drops_non_dict_rows(self):
+        import datetime
+        import os
+
+        since = datetime.datetime(2026, 1, 1, 12, 0, tzinfo=datetime.timezone.utc).timestamp()
+        activity = {
+            "entries": [
+                "not-a-row",
+                {
+                    "project": "proj-a",
+                    "source": "journal",
+                    "at": "2026-01-01T12:00:00+00:00",
+                    "holder": "agent-1",
+                    "generation": 1,
+                    "kind": "note",
+                    "refs": [],
+                    "text": "kept",
+                },
+            ],
+            "shipped": ["not-a-row"],
+        }
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as handle:
+            json.dump({"activity": activity}, handle)
+            path = handle.name
+        try:
+            fixture = serve.fixture_activity(path)
+            server, _ = self.start_server(
+                FakeBuilder(healthy_doc()),
+                activity_fixture=fixture,
+            )
+            status, _, body = self.fetch(server, "GET", f"/v1/activity?since={since}")
+            self.assertEqual(status, 200)
+            payload = json.loads(body)
+            self.assertEqual([row["text"] for row in payload["entries"]], ["kept"])
+            self.assertEqual(payload["shipped"], [])
+        finally:
+            os.unlink(path)
 
 
 if __name__ == "__main__":
