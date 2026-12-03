@@ -115,10 +115,13 @@ release: ## Cut a release: VERSION=X.Y.Z required, DRY=1 prints without changing
 changelog: ## Regenerate only the Unreleased section of CHANGELOG.md from the history
 	uv run --script scripts/changelog.py update --relative-links
 
+# The named build contexts the TUI image needs beyond tui/ itself,
+# shared by `tui` and `tui-check` so the two Docker recipes agree.
+TUI_BUILD_CONTEXTS = --build-context fixture=docs/assets --build-context words=src/korapy/web/next
+
 tui: ## Build the TUI binary in Docker (docs/20)
 	uv run --locked $(LANE_TESTS) docker buildx build -f tui/Dockerfile --load \
-		--build-context fixture=docs/assets \
-		--build-context words=src/korapy/web/next \
+		$(TUI_BUILD_CONTEXTS) \
 		--target build -t korapy-tui:local tui
 	mkdir -p tui/target
 	id=$$(docker create korapy-tui:local) && \
@@ -127,5 +130,6 @@ tui: ## Build the TUI binary in Docker (docs/20)
 		if [ "$$code" = "0" ]; then mv tui/target/korapy-tui.tmp tui/target/korapy-tui; \
 		else rm -f tui/target/korapy-tui.tmp; fi; exit $$code
 
-tui-check: ## The Rust gate: fmt, clippy as errors, tests
+tui-check: ## The Rust gate: fmt, clippy as errors, tests, and the image test stage when Docker is available
 	uv run --locked $(LANE_TESTS) sh -c 'cd tui && cargo fmt --check && CARGO_BUILD_JOBS=2 cargo clippy --locked --offline -- -D warnings && CARGO_BUILD_JOBS=2 cargo test --locked --offline'
+	uv run --locked $(LANE_TESTS) sh -c 'command -v docker >/dev/null || { echo "tui-check: no docker on this host, image stage skipped"; exit 0; }; docker buildx build -f tui/Dockerfile $(TUI_BUILD_CONTEXTS) --target build tui'
