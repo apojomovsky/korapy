@@ -96,13 +96,15 @@ pub fn glyph(status: &str) -> Option<Glyph> {
 }
 
 /// Render one status cell: glyph plus word, never the glyph alone.
+/// An unknown word renders as its own cleaned text, never with a
+/// borrowed glyph and never with a control byte.
 pub fn cell(status: &str, ascii: bool) -> String {
     match glyph(status) {
         Some(g) => {
             let mark = if ascii { g.ascii } else { g.unicode };
             format!("{mark} {}", g.word)
         }
-        None => status.to_string(),
+        None => crate::render::clean(status),
     }
 }
 
