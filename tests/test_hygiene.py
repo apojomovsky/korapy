@@ -1103,6 +1103,33 @@ class SessionPlanRoleLeafCase(unittest.TestCase):
         self.assertIn("belongs to repo 'other'", notes[0])
         self.assertIn("acme", notes[0])
 
+    def test_unknown_role_leaf_under_a_done_ticket_is_dropped_as_foreign(self):
+        candidates, notes = session_plan(
+            {"acme-old": session_rule()},
+            {"/sessions/acme-7": [leaf("/sessions/acme-7", "auditor-1", mtime=NOW - 40 * DAY)]},
+            entries=[finished_entry("acme", 7)],
+            live=set(),
+            roots={"acme-old": "/sessions/acme-7"},
+        )
+        self.assertEqual(candidates, ())
+        self.assertEqual(len(notes), 1)
+        self.assertIn("belongs to repo 'auditor'", notes[0])
+        self.assertIn("acme", notes[0])
+
+    def test_ticket_shaped_leaf_under_a_done_ticket_is_unproven(self):
+        candidates, _notes = session_plan(
+            {"acme-old": session_rule()},
+            {"/sessions/acme-7": [leaf("/sessions/acme-7", "acme-99", mtime=NOW - 40 * DAY)]},
+            entries=[finished_entry("acme", 7)],
+            live=set(),
+            roots={"acme-old": "/sessions/acme-7"},
+        )
+        (found,) = candidates
+        self.assertEqual(found.kind, "unproven")
+        self.assertFalse(found.safe)
+        self.assertIn("acme-99", found.proof)
+        self.assertIn("has no registry entry", found.proof)
+
 
 class SessionPlanScopeCase(unittest.TestCase):
     def test_other_repo_leaf_is_skipped_with_a_note(self):
