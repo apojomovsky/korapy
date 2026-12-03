@@ -185,6 +185,27 @@ class TwoAliasFailureTest(unittest.TestCase):
         self.assertEqual(found.project_id, "PVT_1")
         self.assertEqual(pacer.cooldowns, [])
 
+    def test_rate_limited_body_on_a_failed_run_retries(self):
+        pacer = FakePacer()
+        body = {"data": None, "errors": [{"type": "RATE_LIMITED", "message": "slow down"}]}
+        run = BoardFakeRun().script(
+            "BoardSchemaByNumber",
+            [
+                gh.GhError("other", "generic failure", output=json.dumps(body)),
+                noisy_schema_body(),
+            ],
+        )
+        run.add_rest(
+            "rate_limit",
+            {"resources": {"core": {"reset": 0}, "graphql": {"reset": 1000}}},
+        )
+        found = reader_for(run, pacer=pacer).schema()
+        # The failure's body carries the rate limit while its message
+        # names nothing, so the read waits out the reported reset and
+        # resolves on the retry, with no guessed cooldown.
+        self.assertEqual(found.project_id, "PVT_1")
+        self.assertEqual(pacer.cooldowns, [])
+
     def test_two_alias_read_waits_out_a_future_reset(self):
         class Clock:
             def __init__(self):
