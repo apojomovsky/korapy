@@ -205,7 +205,7 @@ def tracker_repo(root, name, resolved, git, *, origin=_UNSET):
     clone = resolved["clone.path"]
     if not clone:
         return None, f"[[repo]] {name} sets neither tracker.repo nor clone.path"
-    path = clone if os.path.isabs(clone) else os.path.join(root, clone)
+    path = settings.abs_clone(root, clone)
     if origin is not _UNSET:
         return _parse_origin(origin, name=name, path=path)
     repo = ghforge.origin_repo(path, git)
