@@ -407,7 +407,7 @@ from the one key table in section 6, rule 3):
 | `gn`, `ga`, `gp` | jump to Needs you, Running now, Peek (`n` stays `next match` as in vim) |
 | `/` | incremental search, highlights and jumps, never hides rows; `n` / `N` next / previous match |
 | `:` | command line: `:q`, `:theme dark|light|auto`, `:ascii`, `:help`, and a go-to query such as `:42` with fuzzy candidates |
-| `r` | refetch the snapshot and the peek now |
+| `r` | refetch the snapshot and the peek now: the next snapshot poll goes out at once ahead of the interval, the header's data-as-of refreshes on the answer, and the selection, the peek and the focus stay where they are |
 | `?` | help overlay, generated from the same key table as the hint bar |
 
 Later, each with its own ticket when a user asks for it (none is

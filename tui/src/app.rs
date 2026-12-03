@@ -1751,6 +1751,26 @@ mod tests {
     }
 
     #[test]
+    fn r_keeps_the_selection_the_peek_and_the_focus() {
+        // `r` refetches through the worker effect only: the
+        // selection, the peek pane state and the focus stay where
+        // the operator left them, on both screens.
+        let mut app = app_with_snapshot();
+        app.snapshot = Some(snapshot_with_agent("agent-a9", "repo-a", 41, "worker"));
+        app.peek.open = true;
+        app.peek.following = false;
+        app.home.focus = Pane::Peek;
+        let selected = app.selected.clone();
+        let effects = press(&mut app, "r");
+        assert!(effects.contains(&Effect::FetchSnapshot));
+        assert_eq!(app.selected, selected, "`r` keeps the selection");
+        assert!(app.peek.open, "`r` keeps the pane open");
+        assert!(!app.peek.following, "`r` keeps the follow pin");
+        assert_eq!(app.home.focus, Pane::Peek, "`r` keeps the focus");
+        assert_eq!(app.screen, Screen::Home);
+    }
+
+    #[test]
     fn a_peek_answer_folds_into_the_pane() {
         use crate::model::{PeekDoc, PeekLine};
         let mut app = app_with_snapshot();

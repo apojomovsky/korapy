@@ -5,10 +5,11 @@ against a loopback stub server serving the committed dashboard
 fixture, then proves the binary really takes the terminal: the
 alternate-screen escape is emitted, ``j``/``p``/``q`` act without
 Enter, ``q`` exits 0, and raw mode is off with the cursor shown
-after exit. A further case stops the stub and proves the Home
-header names the outage within two poll intervals, then clears
-it when the stub returns. Standard library only (``pty``, ``os``
-and friends).
+after exit. A second case presses ``r`` with a long poll interval
+and proves a snapshot GET reaches the stub within one second.
+A further case stops the stub and proves the Home header names
+the outage within two poll intervals, then clears it when the
+stub returns. Standard library only (``pty``, ``os`` and friends).
 
 Skips with a message when the binary is missing (``make tui``
 builds it); ``make tui-check`` runs this after the build.
@@ -72,6 +73,19 @@ class StubHandler(http.server.BaseHTTPRequestHandler):
 
     def log_message(self, format, *args):  # noqa: A002 - stdlib override keeps the name
         pass
+
+
+class RefetchStubHandler(StubHandler):
+    """The same fixture routes, logging snapshot GET arrival times."""
+
+    log_lock = threading.Lock()
+    snapshot_gets: list = []
+
+    def do_GET(self):
+        if self.path == "/v1/snapshot":
+            with RefetchStubHandler.log_lock:
+                RefetchStubHandler.snapshot_gets.append(time.monotonic())
+        super().do_GET()
 
 
 def read_until(master, needle, timeout_s=20.0):
@@ -245,6 +259,73 @@ class TuiSmoke(unittest.TestCase):
             except OSError:
                 pass
         self.assertEqual(code, 0, "q still quits after recovery")
+
+    def test_r_refetches_within_one_second(self):
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), RefetchStubHandler)
+        server.daemon_threads = True
+        RefetchStubHandler.snapshot_gets = []
+        port = server.server_address[1]
+        runner = threading.Thread(target=server.serve_forever, daemon=True)
+        runner.start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+
+        def snapshot_count():
+            with RefetchStubHandler.log_lock:
+                return len(RefetchStubHandler.snapshot_gets)
+
+        master, slave = pty.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+        self.addCleanup(os.close, master)
+        env = dict(os.environ, TERM="xterm-256color")
+        try:
+            proc = subprocess.Popen(
+                [str(BINARY), "--addr", f"127.0.0.1:{port}", "--poll-s", "60"],
+                stdin=slave,
+                stdout=slave,
+                stderr=slave,
+                env=env,
+                start_new_session=True,
+            )
+        finally:
+            os.close(slave)
+
+        def _stop():
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=10)
+            except Exception:
+                pass
+
+        self.addCleanup(_stop)
+
+        try:
+            # The startup poll reads once directly: wait for it, so the
+            # count below measures only what `r` causes. The long
+            # interval sends nothing on its own afterwards.
+            deadline = time.monotonic() + 10
+            while snapshot_count() < 1 and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertGreaterEqual(snapshot_count(), 1, "the stub saw the startup poll")
+            before = snapshot_count()
+            pressed = time.monotonic()
+            os.write(master, b"r")
+            deadline = pressed + 1.0
+            while snapshot_count() <= before and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertGreater(
+                snapshot_count(),
+                before,
+                "no snapshot GET reached the stub within one second of `r`",
+            )
+            with RefetchStubHandler.log_lock:
+                delay = RefetchStubHandler.snapshot_gets[-1] - pressed
+            self.assertLess(delay, 1.0, "`r` refetches within one second")
+        finally:
+            _stop()
 
     def test_signals_restore_the_terminal(self):
         """SIGTERM, SIGHUP and SIGINT restore the terminal first.

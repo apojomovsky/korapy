@@ -247,6 +247,13 @@ fn version_backoff_due(state: &mut VersionBackoff, now: Instant) -> bool {
     now >= state.next
 }
 
+/// Whether a snapshot poll goes out now. Pure: the regular deadline
+/// or a manual `r` refetch, so an early wake from any other cause
+/// never costs an extra call while the refetch effect always does.
+fn snapshot_poll_due(due: Instant, now: Instant, forced: bool) -> bool {
+    forced || now >= due
+}
+
 /// A stable fingerprint of one version answer: the pair on success,
 /// the failure kind otherwise. Ephemeral error text stays out, so a
 /// flapping message with the same meaning keeps backing off instead
@@ -308,6 +315,7 @@ fn spawn_fetcher(
     etag_slot: Arc<Mutex<Option<String>>>,
     refused: Arc<AtomicBool>,
     peek: PeekInputs,
+    refetch: Arc<AtomicBool>,
 ) -> thread::JoinHandle<()> {
     use std::sync::mpsc::RecvTimeoutError;
     thread::spawn(move || {
@@ -350,10 +358,17 @@ fn spawn_fetcher(
             // peek fetches below) keeps a slow peek from pushing the
             // snapshot poll back.
             let cycle_start = std::time::Instant::now();
+            // A manual `r` refetch parks here: the main loop sets
+            // the flag with the `FetchSnapshot` effect, and this
+            // pass consumes it, so the next snapshot poll (or the
+            // version re-check while refused) goes out at once
+            // instead of waiting out the interval.
+            let forced = refetch.swap(false, Ordering::SeqCst);
             if refused.load(Ordering::SeqCst) {
                 wait_s = poll_s;
                 snapshot_due = cycle_start + Duration::from_secs(wait_s);
-                if !version_backoff_due(&mut version_backoff, std::time::Instant::now()) {
+                if !forced && !version_backoff_due(&mut version_backoff, std::time::Instant::now())
+                {
                     continue;
                 }
                 let answer = client.version();
@@ -420,7 +435,7 @@ fn spawn_fetcher(
                     return;
                 }
             }
-            if std::time::Instant::now() < snapshot_due {
+            if !snapshot_poll_due(snapshot_due, std::time::Instant::now(), forced) {
                 continue;
             }
             let etag = etag_slot.lock().unwrap().clone();
@@ -720,6 +735,12 @@ fn main() {
     // re-evaluates at once; otherwise it sleeps on the receive with a
     // debounce timeout (never a fixed sleep per tick).
     let (wake_tx, wake_rx): (Sender<()>, Receiver<()>) = mpsc::channel();
+    // The manual-refetch flag the worker consumes: `r` emits
+    // `Effect::FetchSnapshot`, and the loop below parks it here so
+    // the next worker pass polls at once instead of waiting out
+    // the interval. The worker owns the poll timer; the flag only
+    // makes one pass due.
+    let snapshot_refetch = Arc::new(AtomicBool::new(false));
     let _ticker = spawn_ticker(tx.clone());
     let _fetcher = spawn_fetcher(
         tx.clone(),
@@ -732,6 +753,7 @@ fn main() {
             refresh: Arc::clone(&peek_refresh),
             wake: wake_rx,
         },
+        Arc::clone(&snapshot_refetch),
     );
     let _input = spawn_input(tx.clone());
     // Quits break out of the loop so `TerminalGuard` drops (restoring
@@ -761,9 +783,14 @@ fn main() {
         while i < pending.len() {
             match &pending[i] {
                 Effect::FetchSnapshot => {
-                    // A manual refetch wakes the fetch worker: the
-                    // worker re-reads the mirrored tag and polls, so
-                    // no HTTP ever runs on the UI thread.
+                    // A manual refetch parks the flag and wakes the
+                    // fetch worker: the worker consumes the flag and
+                    // polls at once with the mirrored tag, so no HTTP
+                    // ever runs on the UI thread. The answered poll
+                    // folds through `note_fetch`, whose ok footer
+                    // refreshes the header's data-as-of line; the
+                    // selection, the peek and the focus never move.
+                    snapshot_refetch.store(true, Ordering::SeqCst);
                     let _ = wake_tx.send(());
                 }
                 Effect::FetchVersion => {
@@ -1507,6 +1534,223 @@ mod tests {
             poll_s,
         );
         assert_eq!(state.interval_s, 10, "the same failure backs off");
+    }
+
+    #[test]
+    fn manual_refetch_makes_the_next_snapshot_poll_due_at_once() {
+        // `r` emits `Effect::FetchSnapshot`; the worker must treat
+        // that wake as due at once, while any other wake stays on
+        // the regular cadence. Pure: a forced poll is due even when
+        // the deadline lies ahead.
+        let now = Instant::now();
+        let due = now + Duration::from_secs(60);
+        assert!(
+            !snapshot_poll_due(due, now, false),
+            "a plain wake never polls early"
+        );
+        assert!(
+            snapshot_poll_due(due, now, true),
+            "`r` makes the next poll due at once"
+        );
+        assert!(snapshot_poll_due(now, now, false));
+    }
+
+    #[test]
+    fn a_manual_refetch_polls_the_snapshot_within_one_second() {
+        // The ticket's failing scenario: with a long poll interval
+        // the worker sends no snapshot GET until `r` parks a
+        // refetch; after it, one snapshot GET reaches the stub
+        // within one second.
+        use std::sync::Mutex as StdMutex;
+        let seen: Arc<StdMutex<Vec<std::time::Instant>>> = Arc::new(StdMutex::new(Vec::new()));
+        let seen_server = Arc::clone(&seen);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap().to_string();
+        let server = thread::spawn(move || {
+            // Exactly one snapshot GET is due on this pass: the
+            // forced refetch. A second accept would block forever,
+            // hanging the suite on the join below.
+            for _ in 0..1 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                if reader.read_line(&mut first).unwrap_or(0) == 0 {
+                    return;
+                }
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    if line.trim_end().is_empty() {
+                        break;
+                    }
+                }
+                if first.starts_with("GET /v1/snapshot ") {
+                    seen_server.lock().unwrap().push(std::time::Instant::now());
+                }
+                let body = "{\"schema_version\":11}";
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                if stream.write_all(reply.as_bytes()).is_err() {
+                    return;
+                }
+            }
+        });
+        let client = Client::loopback(&addr).expect("loopback client");
+        let (tx, rx) = mpsc::channel();
+        let (wake_tx, wake_rx) = mpsc::channel();
+        let refetch = Arc::new(AtomicBool::new(false));
+        let _worker = spawn_fetcher(
+            tx,
+            client,
+            60,
+            Arc::new(Mutex::new(None)),
+            Arc::new(AtomicBool::new(false)),
+            PeekInputs {
+                slot: Arc::new(Mutex::new(None)),
+                refresh: Arc::new(Mutex::new(None)),
+                wake: wake_rx,
+            },
+            Arc::clone(&refetch),
+        );
+        // The long interval sends nothing on its own: the debounce
+        // wakes fire, but the snapshot deadline lies ahead.
+        thread::sleep(Duration::from_millis(350));
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "no snapshot GET before `r` on a long interval"
+        );
+        let pressed = std::time::Instant::now();
+        refetch.store(true, Ordering::SeqCst);
+        let _ = wake_tx.send(());
+        let event = rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the forced poll answers within one second");
+        assert!(
+            matches!(event, Event::Fetched(_)),
+            "the forced poll is a snapshot fetch, got {event:?}"
+        );
+        let gets = seen.lock().unwrap();
+        assert_eq!(gets.len(), 1, "one snapshot GET reaches the stub");
+        assert!(
+            gets[0].duration_since(pressed) < Duration::from_secs(1),
+            "`r` reaches the stub within one second"
+        );
+        drop(wake_tx);
+        let _ = server.join();
+    }
+
+    #[test]
+    fn a_manual_refetch_forces_a_version_poll_while_refused() {
+        // While an API refusal holds the worker polls the version
+        // route only: `r` bypasses the version backoff and re-checks
+        // at once instead of polling the snapshot.
+        use std::sync::Mutex as StdMutex;
+        let versions: Arc<StdMutex<Vec<std::time::Instant>>> = Arc::new(StdMutex::new(Vec::new()));
+        let snapshots: Arc<StdMutex<Vec<std::time::Instant>>> = Arc::new(StdMutex::new(Vec::new()));
+        let seen_versions = Arc::clone(&versions);
+        let seen_snapshots = Arc::clone(&snapshots);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap().to_string();
+        let server = thread::spawn(move || {
+            // One immediate version re-check plus the forced one;
+            // no snapshot GET is ever due while refused.
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                if reader.read_line(&mut first).unwrap_or(0) == 0 {
+                    return;
+                }
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    if line.trim_end().is_empty() {
+                        break;
+                    }
+                }
+                let body = if first.starts_with("GET /v1/version ") {
+                    seen_versions
+                        .lock()
+                        .unwrap()
+                        .push(std::time::Instant::now());
+                    "{\"api\":1,\"schema_version\":11}".to_string()
+                } else {
+                    seen_snapshots
+                        .lock()
+                        .unwrap()
+                        .push(std::time::Instant::now());
+                    "{\"schema_version\":11}".to_string()
+                };
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                if stream.write_all(reply.as_bytes()).is_err() {
+                    return;
+                }
+            }
+        });
+        let client = Client::loopback(&addr).expect("loopback client");
+        let (tx, rx) = mpsc::channel();
+        let (wake_tx, wake_rx) = mpsc::channel();
+        let refetch = Arc::new(AtomicBool::new(false));
+        let _worker = spawn_fetcher(
+            tx,
+            client,
+            60,
+            Arc::new(Mutex::new(None)),
+            Arc::new(AtomicBool::new(true)),
+            PeekInputs {
+                slot: Arc::new(Mutex::new(None)),
+                refresh: Arc::new(Mutex::new(None)),
+                wake: wake_rx,
+            },
+            Arc::clone(&refetch),
+        );
+        // The refused worker re-checks at once on its first pass,
+        // then backs off: the debounce wakes after it stay quiet
+        // with no extra version GET.
+        let first = rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the first refused re-check answers");
+        assert!(matches!(first, Event::Version { .. }));
+        thread::sleep(Duration::from_millis(350));
+        assert_eq!(versions.lock().unwrap().len(), 1);
+        let pressed = std::time::Instant::now();
+        refetch.store(true, Ordering::SeqCst);
+        let _ = wake_tx.send(());
+        let event = rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the forced re-check answers within one second");
+        assert!(
+            matches!(event, Event::Version { .. }),
+            "the forced poll is a version re-check, got {event:?}"
+        );
+        assert_eq!(versions.lock().unwrap().len(), 2);
+        let checked = versions.lock().unwrap();
+        assert!(
+            checked[1].duration_since(pressed) < Duration::from_secs(1),
+            "`r` re-checks within one second while refused"
+        );
+        drop(checked);
+        assert!(
+            snapshots.lock().unwrap().is_empty(),
+            "no snapshot GET while refused, even on `r`"
+        );
+        drop(wake_tx);
+        let _ = server.join();
     }
 
     #[test]
