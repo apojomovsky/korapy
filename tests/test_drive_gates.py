@@ -127,6 +127,32 @@ class PriorityRankTest(unittest.TestCase):
         self.assertIn("tracker.priority_rank", inspect.getsource(ordering._section3_key))
 
 
+class OrderingReexportsTest(unittest.TestCase):
+    """`drive` re-exports exactly the ordering names readers still use.
+
+    `KIND_GROUP`, `row_milestone` and `milestone_sort_key` live in
+    `ordering` only; the module docstring names the three re-exported
+    names instead of promising every public name.
+    """
+
+    def test_drive_reexports_the_consumed_order_names(self):
+        self.assertIs(drive.GateInput, ordering.GateInput)
+        self.assertIs(drive.milestone_suffix, ordering.milestone_suffix)
+        self.assertIs(drive.order, ordering.order)
+
+    def test_drive_leaves_the_rest_in_ordering(self):
+        self.assertFalse(hasattr(drive, "KIND_GROUP"))
+        self.assertFalse(hasattr(drive, "row_milestone"))
+        self.assertFalse(hasattr(drive, "milestone_sort_key"))
+
+    def test_ordering_doc_names_the_reexports(self):
+        doc = ordering.__doc__ or ""
+        self.assertIn("GateInput", doc)
+        self.assertIn("milestone_suffix", doc)
+        self.assertIn("order", doc)
+        self.assertNotIn("public names", doc)
+
+
 class RouteKindTest(unittest.TestCase):
     def test_unclaimed_resume_and_fix_reclassify_as_start(self):
         self.assertEqual(drive.route_kind("resume", ""), "start")
