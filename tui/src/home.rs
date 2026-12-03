@@ -1,112 +1,1873 @@
-//! The Home slot: T2 owns the rows, motions and search.
+//! The Home slot: verdict, needs-you, running now, motions, focus, help.
 //!
-//! The stub handlers below own the Home action group so T2 never
-//! edits `app`'s match arm: focus moves and the ended-fold toggle
-//! already work, and every motion row resolves through the key
-//! table with its count.
+//! T2 owns the Home rows, the full motion set, pane focus, the `za`
+//! fold, the `gn`/`ga` jumps (`gp` stays quiet until T3 draws Peek)
+//! and the `?` help overlay. Every
+//! builder here formats only what the snapshot sent: the verdict
+//! sentence verbatim, the server-sent status word per row, ages as
+//! `now` minus a sent timestamp. The hint bar and the help overlay
+//! both come from the one key table, so they can never disagree.
 
 use crate::app::Effect;
-use crate::keys::Action;
-use crate::layout::Pane;
+use crate::keys::{help_text, hint_text, Action};
+use crate::layout::{breakpoint, Breakpoint, Pane};
+use crate::model::{AgentRow, NeedsYouItem, Section, Snapshot};
+use crate::words;
 
-/// The Home pane state: pane focus and the ended-rows fold.
-#[derive(Debug, Default)]
+/// The Home pane state: focus, the ended-rows fold, the needs-you
+/// cursor, the help overlay and the viewport height motions use.
+#[derive(Debug, Clone)]
 pub struct HomeState {
-    /// Whether ended rows fold into one line (`za`).
+    /// Whether ended rows fold into one line (`za` unfolds them).
     pub fold_ended: bool,
     /// Which pane holds focus.
     pub focus: Pane,
-    /// The count the last motion carried (`5j` records 5, a plain
-    /// `j` clears it). T2 replaces this stub bookkeeping with the
-    /// real row motion; until then it pins the count handoff.
-    pub last_count: Option<u32>,
+    /// The needs-you cursor, an index into the sent item order.
+    pub need_cursor: usize,
+    /// The viewport height a half-screen motion covers, mirrored
+    /// from the terminal size through `Event::Resize`.
+    pub view_height: usize,
+    /// Whether the `?` help overlay is open.
+    pub show_help: bool,
+}
+
+impl Default for HomeState {
+    fn default() -> Self {
+        HomeState {
+            fold_ended: true,
+            focus: Pane::NeedsYou,
+            need_cursor: 0,
+            view_height: 20,
+            show_help: false,
+        }
+    }
+}
+
+/// The status word for one agent row: the server-sent word
+/// verbatim when the row names one (even a word the glyph table
+/// never saw, which then renders as bare text with no borrowed
+/// glyph), else `unknown` with no reading. A missing or empty
+/// status reads `unknown`, never a guess.
+pub fn row_status(row: &AgentRow) -> &str {
+    match row.status.as_deref() {
+        Some(word) if !word.is_empty() => word,
+        _ => "unknown",
+    }
+}
+
+/// The needs-you items in the order sent. A kind the words table
+/// never saw still renders under its raw kind text (even an empty
+/// one), so a new server kind never vanishes silently.
+pub fn needs_items(snapshot: &Snapshot) -> Vec<&NeedsYouItem> {
+    match &snapshot.needs_you {
+        Some(Section::Data(needs)) => needs.items.iter().collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The agent rows in snapshot order, with ended rows folded into one
+/// line while `fold_ended` holds. Snapshot order is the urgency
+/// order: the TUI never re-sorts, so the default view never
+/// disagrees with the snapshot.
+pub fn agent_rows(snapshot: &Snapshot, fold_ended: bool) -> Vec<&AgentRow> {
+    match &snapshot.agents {
+        Some(Section::Data(rows)) => rows
+            .iter()
+            .filter(|row| !fold_ended || row_status(row) != "ended")
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// How many ended rows the fold hides.
+pub fn ended_count(snapshot: &Snapshot) -> usize {
+    match &snapshot.agents {
+        Some(Section::Data(rows)) => rows.iter().filter(|row| row_status(row) == "ended").count(),
+        _ => 0,
+    }
+}
+
+/// The visible agent ids in row order: selection keys on these, so a
+/// worker and a reviewer on one ticket stay two rows.
+pub fn visible_ids(snapshot: &Snapshot, fold_ended: bool) -> Vec<String> {
+    agent_rows(snapshot, fold_ended)
+        .iter()
+        .filter_map(|row| row.id.clone())
+        .filter(|id| !id.is_empty())
+        .collect()
+}
+
+/// Clamp the selection and the needs-you cursor to what the snapshot
+/// shows: a selected id that is still visible survives a refetch,
+/// anything else falls back to the first visible row, and the cursor
+/// stays inside the sent item order.
+pub fn ensure_selection(
+    state: &mut HomeState,
+    selected: &mut Option<String>,
+    snapshot: Option<&Snapshot>,
+) {
+    let Some(doc) = snapshot else {
+        *selected = None;
+        state.need_cursor = 0;
+        return;
+    };
+    let ids = visible_ids(doc, state.fold_ended);
+    let keep = selected
+        .as_deref()
+        .is_some_and(|id| ids.iter().any(|v| v == id));
+    if !keep {
+        *selected = ids.first().cloned();
+    }
+    let len = needs_items(doc).len();
+    state.need_cursor = if len == 0 {
+        0
+    } else {
+        state.need_cursor.min(len - 1)
+    };
+}
+
+/// The loop chip from the snapshot's own records, mirroring the
+/// web's `loopChip`: paused reads paused, else the plan countdown in
+/// whole minutes, else no chip. Limits chips arrive with T4.
+pub fn loop_chip(snapshot: &Snapshot) -> Option<String> {
+    if let Some(holds) = &snapshot.holds {
+        let loop_state = &holds.loop_state;
+        if loop_state.paused == Some(true) || loop_state.frozen == Some(true) {
+            return Some(words::LOOP_PAUSED.to_string());
+        }
+    }
+    if let Some(Section::Data(drive)) = snapshot.drive.as_ref() {
+        if drive.get("paused").and_then(|v| v.as_bool()) == Some(true) {
+            return Some(words::LOOP_PAUSED.to_string());
+        }
+    }
+    if let Some(plan) = snapshot.plan.as_ref() {
+        if let Some(next_s) = plan.next_pass_in_s {
+            if next_s.is_finite() {
+                let mins = (next_s / 60.0).round().max(1.0) as u64;
+                return Some(format!("{}{} min", words::LOOP_RUNNING_PREFIX, mins));
+            }
+        }
+    }
+    None
+}
+
+/// The error-capable sections (the `snapshot.ERROR_SECTIONS` set):
+/// one data-problem line per unreadable source behind the verdict
+/// and limits cards.
+const PROBLEM_ORDER: [&str; 9] = [
+    "agents",
+    "tickets",
+    "needs_you",
+    "quota",
+    "capacity",
+    "resources",
+    "disk",
+    "drive",
+    "projects",
+];
+
+/// One data-problem line per unreadable section, never hidden.
+pub fn data_problems(snapshot: &Snapshot) -> Vec<String> {
+    PROBLEM_ORDER
+        .iter()
+        .filter(|name| snapshot.section_is_error(name))
+        .map(|name| words::data_problem_line(name))
+        .collect()
+}
+
+/// An age from a sent timestamp against the snapshot's own `now`,
+/// mirroring the web's `formatAge`: `just now`, `Ns ago`, `Nm ago`,
+/// `Nh ago`, `Nd ago`, or `not reported` with no reading.
+pub fn format_age(since: Option<f64>, now: Option<f64>) -> String {
+    let (Some(stamp), Some(at)) = (since, now) else {
+        return words::NOT_REPORTED.to_string();
+    };
+    if !stamp.is_finite() || !at.is_finite() {
+        return words::NOT_REPORTED.to_string();
+    }
+    let secs = (at - stamp).max(0.0).round() as u64;
+    if secs < 5 {
+        words::JUST_NOW.to_string()
+    } else if secs < 60 {
+        words::age_phrase(secs, words::AGE_SECONDS)
+    } else if secs / 60 < 60 {
+        words::age_phrase(secs / 60, words::AGE_MINUTES)
+    } else if secs / 3600 < 48 {
+        words::age_phrase(secs / 3600, words::AGE_HOURS)
+    } else {
+        words::age_phrase(secs / 86_400, words::AGE_DAYS)
+    }
+}
+
+/// A run time from a sent start against the snapshot's own `now`,
+/// mirroring the web's `formatDuration`: `just now`, `Ns`, `Nm`,
+/// `Nh`, `Nd`, or `not reported` with no reading.
+pub fn format_duration(start: Option<f64>, now: Option<f64>) -> String {
+    let (Some(first), Some(at)) = (start, now) else {
+        return words::NOT_REPORTED.to_string();
+    };
+    if !first.is_finite() || !at.is_finite() {
+        return words::NOT_REPORTED.to_string();
+    }
+    let secs = (at - first).max(0.0).round() as u64;
+    if secs < 5 {
+        words::JUST_NOW.to_string()
+    } else if secs < 60 {
+        words::duration_phrase(secs, words::AGE_SECONDS)
+    } else if secs / 60 < 60 {
+        words::duration_phrase(secs / 60, words::AGE_MINUTES)
+    } else if secs / 3600 < 48 {
+        words::duration_phrase(secs / 3600, words::AGE_HOURS)
+    } else {
+        words::duration_phrase(secs / 86_400, words::AGE_DAYS)
+    }
+}
+
+/// The ticket ref for one agent row, or `no ticket` with no reading.
+pub fn ticket_ref(row: &AgentRow) -> String {
+    match (row.repo.as_deref(), row.number) {
+        (Some(repo), Some(number)) if !repo.is_empty() => format!("{repo}#{number}"),
+        _ => words::NO_TICKET.to_string(),
+    }
+}
+
+/// The head line for one needs-you item: glyph, kind title in title
+/// words, ref, title and age, every part cleaned. An unknown kind
+/// renders under its own cleaned text, never an invented word and
+/// never a control byte.
+fn need_head(item: &NeedsYouItem, now: Option<f64>, ascii: bool) -> String {
+    let kind = item.kind.as_deref().unwrap_or("");
+    let title = crate::render::clean(words::kind_title(kind));
+    // The diamond glyph beside the kind title: the glyph never
+    // stands alone, and the kind title is the word it stands with.
+    let diamond = match crate::glyphs::glyph("needs-you") {
+        Some(g) if ascii => g.ascii,
+        Some(g) => g.unicode,
+        None => '!',
+    };
+    let reference = crate::render::clean(item.ref_.as_deref().unwrap_or(""));
+    let name = crate::render::clean(item.title.as_deref().unwrap_or(""));
+    let age = format_age(item.since, now);
+    let mut head = format!("{diamond} {title} {reference}");
+    if !name.is_empty() && name != reference {
+        head.push(' ');
+        head.push_str(&name);
+    }
+    head.push_str(&format!(" ({age})"));
+    head
+}
+
+/// The Needs-you pane lines over the snapshot's own items. The
+/// buffer renderer T5 draws calls this; `home_lines` below is the
+/// same content with the rest of the Home screen around it. The
+/// cursor mark shows only while the pane holds focus, so focus is
+/// never read from a stray mark. When `compact` holds, only the
+/// cursor item keeps its why/do lines; the frame sets it when the
+/// full detail would overflow the visible rows.
+pub fn home_needs_block(
+    state: &HomeState,
+    snapshot: &Snapshot,
+    now: Option<f64>,
+    ascii: bool,
+    compact: bool,
+) -> Vec<String> {
+    let items = needs_items(snapshot);
+    let mut lines = vec![format!("{} ({})", words::NEEDS_YOU_TITLE, items.len())];
+    if snapshot.needs_you.is_none() || snapshot.section_is_error("needs_you") {
+        lines.push(words::LIST_FAILED.to_string());
+        return lines;
+    }
+    if items.is_empty() {
+        let rest = match &snapshot.needs_you {
+            Some(Section::Data(needs)) => needs
+                .verdict
+                .sentence
+                .as_deref()
+                .map(|sentence| {
+                    crate::render::clean(words::verdict_rest(sentence))
+                        .trim()
+                        .to_string()
+                })
+                .unwrap_or_default(),
+            _ => String::new(),
+        };
+        let mut line = words::NOTHING_NEEDS_YOU.to_string();
+        if !rest.is_empty() {
+            line.push(' ');
+            line.push_str(&rest);
+        }
+        lines.push(line);
+        return lines;
+    }
+    for (index, item) in items.iter().enumerate() {
+        let mark = if state.focus == Pane::NeedsYou && index == state.need_cursor {
+            "> "
+        } else {
+            "  "
+        };
+        lines.push(format!("{mark}{}", need_head(item, now, ascii)));
+        // Compact detail belongs to the cursor item of the focused
+        // pane: an unfocused pane compacts to heads only, so a
+        // second item's why line never crowds a small screen.
+        if compact && (index != state.need_cursor || state.focus != Pane::NeedsYou) {
+            continue;
+        }
+        let why = crate::render::clean(item.why.as_deref().unwrap_or(""));
+        if !why.is_empty() {
+            lines.push(format!("    {}{why}", words::WHY_LABEL));
+        }
+        let task = crate::render::clean(item.do_.as_deref().unwrap_or(""));
+        if !task.is_empty() {
+            lines.push(format!("    {}{task}", words::DO_LABEL));
+        }
+    }
+    lines
+}
+
+/// One Running-now row: glyph plus status word, ticket ref, role and
+/// run time, every part cleaned. A worker and a reviewer on one
+/// ticket are two rows because each carries its own role.
+fn agent_line(row: &AgentRow, now: Option<f64>, ascii: bool, mark: &str) -> String {
+    let cell = crate::glyphs::cell(row_status(row), ascii);
+    let reference = crate::render::clean(&ticket_ref(row));
+    let role = crate::render::clean(row.role.as_deref().unwrap_or(words::ROLE_NOT_RECORDED));
+    let run = format_duration(row.started_at, now);
+    format!("{mark} {cell} {reference} {role} {run}")
+}
+
+/// One Running-now row over two lines for narrow terminals.
+fn agent_lines_narrow(row: &AgentRow, now: Option<f64>, ascii: bool, mark: &str) -> Vec<String> {
+    let cell = crate::glyphs::cell(row_status(row), ascii);
+    let reference = crate::render::clean(&ticket_ref(row));
+    let role = crate::render::clean(row.role.as_deref().unwrap_or(words::ROLE_NOT_RECORDED));
+    let run = format_duration(row.started_at, now);
+    vec![
+        format!("{mark} {cell} {reference}"),
+        format!("    {role} {run}"),
+    ]
+}
+
+/// The Running-now pane lines in snapshot order. The buffer
+/// renderer T5 draws calls this; `home_lines` below is the same
+/// content with the rest of the Home screen around it. The selected
+/// mark shows only while the pane holds focus, so focus is never
+/// read from a stray mark.
+pub fn home_agents_block(
+    state: &HomeState,
+    snapshot: &Snapshot,
+    selected: Option<&str>,
+    now: Option<f64>,
+    ascii: bool,
+    narrow: bool,
+) -> Vec<String> {
+    if snapshot.agents.is_none() || snapshot.section_is_error("agents") {
+        return vec![
+            words::AGENTS_TITLE.to_string(),
+            words::AGENTS_FAILED.to_string(),
+        ];
+    }
+    let rows = agent_rows(snapshot, state.fold_ended);
+    let mut lines = vec![format!("{} ({})", words::AGENTS_TITLE, rows.len())];
+    for row in &rows {
+        let mark = if state.focus == Pane::Agents
+            && selected.is_some_and(|id| Some(id) == row.id.as_deref())
+        {
+            ">"
+        } else {
+            " "
+        };
+        if narrow {
+            lines.extend(agent_lines_narrow(row, now, ascii, mark));
+        } else {
+            lines.push(agent_line(row, now, ascii, mark));
+        }
+    }
+    let hidden = ended_count(snapshot);
+    if state.fold_ended && hidden > 0 {
+        lines.push(words::ended_line(hidden));
+    }
+    lines
+}
+
+/// The verdict line: the server's sentence verbatim (cleaned, so a
+/// control byte in server text can never move the cursor), or the
+/// no-reading wording with no sentence to repeat.
+pub fn verdict_line(snapshot: Option<&Snapshot>) -> String {
+    match snapshot.and_then(|doc| doc.needs_you.as_ref()) {
+        Some(Section::Data(needs)) => needs
+            .verdict
+            .sentence
+            .as_deref()
+            .map(crate::render::clean)
+            .unwrap_or_else(|| words::VERDICT_UNAVAILABLE.to_string()),
+        _ => words::VERDICT_UNAVAILABLE.to_string(),
+    }
+}
+
+/// The chip line: the loop chip in brackets. T4 appends the
+/// `limits.verdict[]` chips to this line.
+pub fn chip_line(snapshot: &Snapshot) -> Option<String> {
+    loop_chip(snapshot).map(|chip| format!("[{chip}]"))
+}
+
+/// The title line: the host plus the as-of freshness the ticker
+/// keeps, or the no-snapshot wording before the first read.
+pub fn title_line(snapshot: Option<&Snapshot>, age_s: u64) -> String {
+    match snapshot {
+        Some(_) => crate::render::title_for(snapshot, age_s),
+        None => words::NO_SNAPSHOT_YET.to_string(),
+    }
+}
+
+/// Where `Enter` on a needs-you item goes: the first agent row on
+/// the item's ticket, the Limits pane for doctor and limit items
+/// (which name no ticket of their own), or nowhere with no target.
+/// Limits draws no pane until T4, so the app layer keeps a Limits
+/// target quiet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NeedTarget {
+    /// Jump to this agent row first.
+    Agent(String),
+    /// Doctor and limit items, kept quiet until T4 draws Limits.
+    Limits,
+    /// No target: stay quiet.
+    None,
+}
+
+/// Resolve the `Enter` target for the cursor item. The jump lands
+/// on a visible row only: a ticket whose rows all fold away (or that
+/// names no row at all) stays quiet instead of selecting an
+/// invisible row no `>` mark can show. When a worker and a reviewer
+/// share one ticket the first visible row in snapshot order wins;
+/// selection keys on the id from there.
+pub fn need_enter_target(
+    snapshot: Option<&Snapshot>,
+    cursor: usize,
+    fold_ended: bool,
+) -> NeedTarget {
+    let Some(doc) = snapshot else {
+        return NeedTarget::None;
+    };
+    let items = needs_items(doc);
+    let Some(item) = items.get(cursor) else {
+        return NeedTarget::None;
+    };
+    if matches!(item.kind.as_deref(), Some("doctor") | Some("limit-blocked")) {
+        return NeedTarget::Limits;
+    }
+    let Some(reference) = item.ref_.as_deref() else {
+        return NeedTarget::None;
+    };
+    let Some((repo, number)) = reference.split_once('#') else {
+        return NeedTarget::None;
+    };
+    let Ok(number) = number.parse::<u64>() else {
+        return NeedTarget::None;
+    };
+    for row in agent_rows(doc, fold_ended) {
+        if row.repo.as_deref() == Some(repo) && row.number == Some(number) {
+            if let Some(id) = row.id.clone() {
+                if !id.is_empty() {
+                    return NeedTarget::Agent(id);
+                }
+            }
+        }
+    }
+    NeedTarget::None
 }
 
 fn focus_next(pane: Pane) -> Pane {
+    // Only Needs you and Running now draw panes until T3 and T4
+    // draw Peek and Limits: Tab toggles between the two drawn
+    // panes, so focus always lands on a visible rule and cursor.
     match pane {
         Pane::NeedsYou => Pane::Agents,
-        Pane::Agents => Pane::Peek,
-        Pane::Peek => Pane::Limits,
-        Pane::Limits => Pane::NeedsYou,
+        _ => Pane::NeedsYou,
     }
 }
 
 fn focus_prev(pane: Pane) -> Pane {
+    // Mirrors `focus_next`: the drawn panes only, until T3 and T4
+    // draw theirs.
     match pane {
-        Pane::NeedsYou => Pane::Limits,
         Pane::Agents => Pane::NeedsYou,
-        Pane::Peek => Pane::Agents,
-        Pane::Limits => Pane::Peek,
+        _ => Pane::Agents,
     }
 }
 
-/// Handle one Home-group action. T2 owns the motions, jumps and
-/// search rows; until then they resolve and stay quiet.
-pub fn on_action(state: &mut HomeState, action: Action) -> Vec<Effect> {
-    match action {
-        Action::MoveCount(n) => {
-            state.last_count = Some(n);
-            Vec::new()
+/// Move the focused list by `delta` rows, clamped to its ends. The
+/// agent selection keys on ids, never row indexes; the needs-you
+/// cursor keys on the sent item order. Peek and Limits scrolling
+/// belong to their own slots, so motions stay quiet there.
+fn step(
+    state: &mut HomeState,
+    selected: &mut Option<String>,
+    snapshot: Option<&Snapshot>,
+    delta: isize,
+) {
+    let Some(doc) = snapshot else {
+        return;
+    };
+    match state.focus {
+        Pane::Agents => {
+            let ids = visible_ids(doc, state.fold_ended);
+            if ids.is_empty() {
+                *selected = None;
+                return;
+            }
+            let at = selected
+                .as_deref()
+                .and_then(|id| ids.iter().position(|v| v == id))
+                .unwrap_or(0);
+            let next = (at as isize + delta).clamp(0, ids.len() as isize - 1) as usize;
+            *selected = ids.get(next).cloned();
         }
-        Action::MoveUp | Action::MoveDown => {
-            state.last_count = None;
-            Vec::new()
+        Pane::NeedsYou => {
+            let len = needs_items(doc).len();
+            if len == 0 {
+                state.need_cursor = 0;
+                return;
+            }
+            state.need_cursor =
+                (state.need_cursor as isize + delta).clamp(0, len as isize - 1) as usize;
+        }
+        Pane::Peek | Pane::Limits => {}
+    }
+}
+
+/// Jump the focused list to its first or last row.
+fn edge(
+    state: &mut HomeState,
+    selected: &mut Option<String>,
+    snapshot: Option<&Snapshot>,
+    last: bool,
+) {
+    let Some(doc) = snapshot else {
+        return;
+    };
+    match state.focus {
+        Pane::Agents => {
+            let ids = visible_ids(doc, state.fold_ended);
+            if ids.is_empty() {
+                *selected = None;
+                return;
+            }
+            *selected = if last {
+                ids.last().cloned()
+            } else {
+                ids.first().cloned()
+            };
+        }
+        Pane::NeedsYou => {
+            let len = needs_items(doc).len();
+            state.need_cursor = if len == 0 || !last { 0 } else { len - 1 };
+        }
+        Pane::Peek | Pane::Limits => {}
+    }
+}
+
+/// Handle one Home-group action. Counts arrive as signed steps from
+/// the app layer (`5j` is down five, `5k` up five); every other
+/// action spends the pending count by resolving alone.
+pub fn on_action(
+    state: &mut HomeState,
+    selected: &mut Option<String>,
+    snapshot: Option<&Snapshot>,
+    action: Action,
+) -> Vec<Effect> {
+    match action {
+        Action::MoveUp => step(state, selected, snapshot, -1),
+        Action::MoveDown => step(state, selected, snapshot, 1),
+        Action::MoveCount(n) => step(state, selected, snapshot, n as isize),
+        Action::FirstRow => edge(state, selected, snapshot, false),
+        Action::LastRow => edge(state, selected, snapshot, true),
+        Action::HalfDown => {
+            let half = (state.view_height / 2).max(1) as isize;
+            step(state, selected, snapshot, half);
+        }
+        Action::HalfUp => {
+            let half = (state.view_height / 2).max(1) as isize;
+            step(state, selected, snapshot, -half);
         }
         Action::FoldEnded => {
             state.fold_ended = !state.fold_ended;
-            Vec::new()
+            ensure_selection(state, selected, snapshot);
         }
-        Action::FocusNext => {
-            state.focus = focus_next(state.focus);
-            Vec::new()
+        Action::FocusNext => state.focus = focus_next(state.focus),
+        Action::FocusPrev => state.focus = focus_prev(state.focus),
+        Action::JumpNeeds => state.focus = Pane::NeedsYou,
+        Action::JumpAgents => state.focus = Pane::Agents,
+        // The `gp` jump stays quiet so focus never jumps where
+        // the peek pane is hidden.
+        Action::JumpPeek => {
+            // `gp` never reaches this arm: `dispatch` routes the peek
+            // group through `peek::on_action`, which stays quiet, so
+            // focus arrives through `Tab` instead.
         }
-        Action::FocusPrev => {
-            state.focus = focus_prev(state.focus);
-            Vec::new()
-        }
-        _ => Vec::new(),
+        Action::Help => state.show_help = !state.show_help,
+        _ => {}
     }
+    Vec::new()
+}
+
+/// The heavy rule marking the focused pane's title: a full-width
+/// run under the title, never colour alone. ASCII mirrors it with
+/// `=`.
+fn focus_rule(width: usize, ascii: bool) -> String {
+    let mark = if ascii { '=' } else { '\u{2501}' };
+    std::iter::repeat_n(mark, width).collect()
+}
+
+/// One laid-out Home screen: the header rows (title, verdict, chips
+/// and data problems), the two pane blocks with their focus rules,
+/// the hint bar, and the side-by-side geometry. Rows are already
+/// windowed to the visible height: the cursor row is always inside
+/// the window, and the header and hint rows stay fixed while the
+/// cursor moves. `draw_home` renders this; `home_lines` flattens it
+/// for the text screens, so both paths show the same rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HomeFrame {
+    /// Title, verdict, chips and data-problem lines.
+    pub header: Vec<String>,
+    /// The Needs-you title line.
+    pub needs_title: String,
+    /// The heavy rule under the title, when the pane holds focus.
+    pub needs_rule: Option<String>,
+    /// The visible Needs-you rows (scrolled to the cursor).
+    pub needs_rows: Vec<String>,
+    /// The Running-now title line.
+    pub agents_title: String,
+    /// The heavy rule under the title, when the pane holds focus.
+    pub agents_rule: Option<String>,
+    /// The visible Running-now rows (scrolled to the selection).
+    pub agents_rows: Vec<String>,
+    /// The hint bar for the focused pane.
+    pub hint: String,
+    /// Which pane holds focus.
+    pub focus: Pane,
+    /// Whether the panes sit side by side (100 columns and over).
+    pub side_by_side: bool,
+    /// The left column width in side-by-side mode.
+    pub left_width: usize,
+}
+
+impl HomeFrame {
+    /// The Needs-you block: title, rule and rows.
+    pub fn needs_block(&self) -> Vec<String> {
+        let mut block = vec![self.needs_title.clone()];
+        if let Some(rule) = &self.needs_rule {
+            block.push(rule.clone());
+        }
+        block.extend(self.needs_rows.iter().cloned());
+        block
+    }
+
+    /// The Running-now block: title, rule and rows.
+    pub fn agents_block(&self) -> Vec<String> {
+        let mut block = vec![self.agents_title.clone()];
+        if let Some(rule) = &self.agents_rule {
+            block.push(rule.clone());
+        }
+        block.extend(self.agents_rows.iter().cloned());
+        block
+    }
+
+    /// Flatten the frame to full-width screen lines: the header, the
+    /// panes (zipped side by side, or stacked with minimum heights),
+    /// and the fixed bottom hint row. Empty blocks stay out, so the
+    /// help overlay is the help text plus the hint bar only.
+    pub fn flatten(&self) -> Vec<String> {
+        let mut lines = self.header.clone();
+        if self.side_by_side {
+            let left = self.needs_block();
+            let right = self.agents_block();
+            let rows = left.len().max(right.len());
+            for index in 0..rows {
+                let l = left.get(index).map(String::as_str).unwrap_or("");
+                let r = right.get(index).map(String::as_str).unwrap_or("");
+                let mut line = pad_to(l, self.left_width);
+                line.push(' ');
+                line.push_str(r);
+                lines.push(line);
+            }
+        } else {
+            if !self.needs_title.is_empty() {
+                lines.extend(self.needs_block());
+            }
+            if !self.agents_title.is_empty() {
+                lines.extend(self.agents_block());
+            }
+        }
+        lines.push(self.hint.clone());
+        lines
+    }
+}
+
+/// Pad a line with spaces to a column width (never cuts: the
+/// renderer truncates to the real width with its marker).
+fn pad_to(line: &str, width: usize) -> String {
+    let len = line.chars().count();
+    if len >= width {
+        line.to_string()
+    } else {
+        let mut out = line.to_string();
+        out.extend(std::iter::repeat_n(' ', width - len));
+        out
+    }
+}
+
+/// The window of rows keeping the cursor line visible: from the top
+/// while the cursor fits, then sliding so the cursor stays visible.
+/// `cursor` is the display-line index of the cursor (the `>` mark),
+/// or `None` with no mark to keep. Rows span `row_lines` display
+/// lines (two on narrow terminals): the cap snaps to whole rows and
+/// the window never splits a row, so a half row never reaches the
+/// screen.
+fn window(rows: &[String], cursor: Option<usize>, cap: usize, row_lines: usize) -> Vec<String> {
+    let row_lines = row_lines.max(1);
+    let cap = (cap / row_lines).max(1) * row_lines;
+    if rows.len() <= cap {
+        return rows.to_vec();
+    }
+    let first = match cursor {
+        Some(at) => {
+            // The cursor occupies a whole row: keep its last line
+            // visible, then snap back to a row start.
+            let mut first = (at + row_lines).saturating_sub(cap);
+            first -= first % row_lines;
+            while first + cap <= at {
+                first += row_lines;
+            }
+            first
+        }
+        None => 0,
+    };
+    rows.iter().skip(first).take(cap).cloned().collect()
+}
+
+/// The display-line index of the cursor mark, when the pane shows
+/// one. Only a focused pane carries a mark, so an unfocused pane
+/// always windows from the top.
+fn cursor_line(rows: &[String]) -> Option<usize> {
+    rows.iter().position(|line| line.starts_with('>'))
+}
+
+/// Lay out the Home screen at a size. Panes share the rows between
+/// the fixed header and the fixed hint bar: side by side from 100
+/// columns up (each column gets the full body height), stacked below
+/// that with a four-row minimum for Needs you and a three-row
+/// minimum for Running now. Detail that would overflow compacts
+/// first (only the cursor item keeps its why/do lines) and scrolls
+/// after that.
+#[allow(clippy::too_many_arguments)]
+pub fn home_frame(
+    state: &HomeState,
+    snapshot: Option<&Snapshot>,
+    selected: Option<&str>,
+    age_s: u64,
+    width: u16,
+    height: u16,
+    ascii: bool,
+) -> HomeFrame {
+    let wide = breakpoint(width, height) == Breakpoint::Wide;
+    // Side by side splits 60/40 for Needs you: its why lines stop
+    // cutting at the column edge on wide screens.
+    let left_width = (width as usize) * 3 / 5;
+    let hint = hint_text(state.focus, width);
+    let mut header = vec![title_line(snapshot, age_s)];
+    let Some(doc) = snapshot else {
+        return HomeFrame {
+            header: {
+                header.push(words::VERDICT_UNAVAILABLE.to_string());
+                header
+            },
+            needs_title: words::NEEDS_YOU_TITLE.to_string(),
+            needs_rule: None,
+            needs_rows: vec![words::LIST_FAILED.to_string()],
+            agents_title: words::AGENTS_TITLE.to_string(),
+            agents_rule: None,
+            agents_rows: vec![words::AGENTS_FAILED.to_string()],
+            hint,
+            focus: state.focus,
+            side_by_side: wide,
+            left_width,
+        };
+    };
+    if state.show_help {
+        header.extend(help_text().lines().map(str::to_string));
+        return HomeFrame {
+            header,
+            needs_title: String::new(),
+            needs_rule: None,
+            needs_rows: Vec::new(),
+            agents_title: String::new(),
+            agents_rule: None,
+            agents_rows: Vec::new(),
+            hint,
+            focus: state.focus,
+            side_by_side: false,
+            left_width,
+        };
+    }
+    let now = doc.fleet_header.as_ref().and_then(|h| h.now);
+    header.push(verdict_line(Some(doc)));
+    if let Some(chips) = chip_line(doc) {
+        header.push(chips);
+    }
+    header.extend(data_problems(doc));
+    let narrow = breakpoint(width, height) == Breakpoint::Narrow;
+    let body = (height as usize).saturating_sub(header.len() + 1);
+    let full_needs: Vec<String> = {
+        let block = home_needs_block(state, doc, now, ascii, false);
+        block.into_iter().skip(1).collect()
+    };
+    let compact_needs: Vec<String> = {
+        let block = home_needs_block(state, doc, now, ascii, true);
+        block.into_iter().skip(1).collect()
+    };
+    let agents_rows: Vec<String> = {
+        let block = home_agents_block(state, doc, selected, now, ascii, narrow);
+        block.into_iter().skip(1).collect()
+    };
+    let needs_title = format!("{} ({})", words::NEEDS_YOU_TITLE, needs_items(doc).len());
+    let agents_title = format!(
+        "{} ({})",
+        words::AGENTS_TITLE,
+        agent_rows(doc, state.fold_ended).len()
+    );
+    // Window one pane's rows into a row cap, keeping the cursor
+    // visible. The title and the focus rule ride above the window.
+    // Agent rows span two display lines on narrow terminals, so the
+    // window snaps to whole rows there.
+    let row_lines: usize = if narrow { 2 } else { 1 };
+    let fit = |rows: &[String], cap: usize, row_lines: usize| {
+        window(rows, cursor_line(rows), cap, row_lines)
+    };
+    // The stacked minimum heights: four rows for Needs you, four
+    // for Running now (each counting its title, its focused rule
+    // and its rows, so a narrow row never splits).
+    const NEEDS_MIN: usize = 4;
+    const AGENTS_MIN: usize = 4;
+    // One pane block is its title, its focus rule (the focused
+    // pane only: an unfocused title carries no rule) and its rows.
+    let needs_rule_h = usize::from(state.focus == Pane::NeedsYou);
+    let agents_rule_h = usize::from(state.focus == Pane::Agents);
+    let block_h = |rows: &[String], rule_h: usize| rows.len() + 1 + rule_h;
+    if wide {
+        let col = body;
+        let mut needs_rows = full_needs;
+        if block_h(&needs_rows, needs_rule_h) > col {
+            needs_rows = compact_needs;
+        }
+        let cap = col.saturating_sub(1 + needs_rule_h);
+        let needs_rows = fit(&needs_rows, cap, 1);
+        let cap = col.saturating_sub(1 + agents_rule_h);
+        let agents_rows = fit(&agents_rows, cap, row_lines);
+        let right_width = (width as usize).saturating_sub(left_width + 1);
+        return HomeFrame {
+            header,
+            needs_title,
+            needs_rule: (state.focus == Pane::NeedsYou).then(|| focus_rule(left_width, ascii)),
+            needs_rows,
+            agents_title,
+            agents_rule: (state.focus == Pane::Agents).then(|| focus_rule(right_width, ascii)),
+            agents_rows,
+            hint,
+            focus: state.focus,
+            side_by_side: true,
+            left_width,
+        };
+    }
+    let full_h = block_h(&full_needs, needs_rule_h) + block_h(&agents_rows, agents_rule_h);
+    let compact_h = block_h(&compact_needs, needs_rule_h) + block_h(&agents_rows, agents_rule_h);
+    // The Needs-you cap in stacked mode: everything when it fits,
+    // the compact detail when that fits, else the minimum share.
+    let needs_cap = if full_h <= body {
+        block_h(&full_needs, needs_rule_h)
+    } else if compact_h <= body {
+        block_h(&compact_needs, needs_rule_h)
+    } else {
+        NEEDS_MIN.max(body.saturating_sub(AGENTS_MIN))
+    };
+    let chosen = if full_h <= body {
+        &full_needs
+    } else {
+        &compact_needs
+    };
+    let needs_rows = fit(chosen, needs_cap.saturating_sub(1 + needs_rule_h), 1);
+    // Running now takes the body minus what Needs you actually
+    // fills after windowing, so unused needs rows hand down to the
+    // agents instead of blanking above the hint bar.
+    let needs_actual = 1 + needs_rule_h + needs_rows.len();
+    let agents_cap = body.saturating_sub(needs_actual);
+    let agents_rows = fit(
+        &agents_rows,
+        agents_cap.saturating_sub(1 + agents_rule_h),
+        row_lines,
+    );
+    HomeFrame {
+        header,
+        needs_title,
+        needs_rule: (state.focus == Pane::NeedsYou).then(|| focus_rule(width as usize, ascii)),
+        needs_rows,
+        agents_title,
+        agents_rule: (state.focus == Pane::Agents).then(|| focus_rule(width as usize, ascii)),
+        agents_rows,
+        hint,
+        focus: state.focus,
+        side_by_side: false,
+        left_width,
+    }
+}
+
+/// The Home screen lines at a size: title, verdict, chips,
+/// data-problem lines, Needs-you, Running-now and the hint bar. The
+/// help overlay replaces the panes while open. The bar and the
+/// overlay both come from the one key table, so they can never
+/// disagree. Panes sit side by side from 100 columns up and stack
+/// below that; the header rows and the hint bar stay fixed while a
+/// pane scrolls under its cursor.
+#[allow(clippy::too_many_arguments)]
+pub fn home_lines(
+    state: &HomeState,
+    snapshot: Option<&Snapshot>,
+    selected: Option<&str>,
+    age_s: u64,
+    width: u16,
+    height: u16,
+    ascii: bool,
+) -> Vec<String> {
+    if breakpoint(width, height) == Breakpoint::TooSmall {
+        return vec![words::too_small_line(width, height)];
+    }
+    home_frame(state, snapshot, selected, age_s, width, height, ascii).flatten()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keys::hint_bar;
+    use crate::layout::Pane;
+    use std::path::PathBuf;
+
+    fn repo_root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .to_path_buf()
+    }
+
+    fn fixture_doc() -> Snapshot {
+        let text = std::fs::read_to_string(repo_root().join("docs/assets/dashboard-fixture.json"))
+            .expect("fixture reads");
+        serde_json::from_str(&text).expect("fixture deserializes")
+    }
+
+    fn fixture_now(doc: &Snapshot) -> Option<f64> {
+        doc.fleet_header.as_ref().and_then(|h| h.now)
+    }
+
+    fn state_on_agents() -> HomeState {
+        HomeState {
+            focus: Pane::Agents,
+            ..HomeState::default()
+        }
+    }
 
     #[test]
-    fn za_folds_and_tab_cycles_focus() {
+    fn the_verdict_sentence_is_verbatim() {
+        let doc = fixture_doc();
+        assert_eq!(
+            verdict_line(Some(&doc)),
+            "7 things need you (2 running, 1 waiting, 1 held)."
+        );
+    }
+
+    #[test]
+    fn a_missing_sentence_reads_as_no_reading() {
+        let mut doc = fixture_doc();
+        if let Some(Section::Data(needs)) = doc.needs_you.as_mut() {
+            needs.verdict.sentence = None;
+        }
+        assert_eq!(verdict_line(Some(&doc)), words::VERDICT_UNAVAILABLE);
+        assert_eq!(verdict_line(None), words::VERDICT_UNAVAILABLE);
+    }
+
+    #[test]
+    fn agent_rows_keep_snapshot_order_with_ended_folded() {
+        let doc = fixture_doc();
+        let folded: Vec<_> = agent_rows(&doc, true)
+            .iter()
+            .filter_map(|row| row.id.clone())
+            .collect();
+        assert_eq!(folded, vec!["agent-a9", "agent-b2", "agent-a1", "agent-a8"]);
+        assert_eq!(ended_count(&doc), 1);
+        let open: Vec<_> = agent_rows(&doc, false)
+            .iter()
+            .filter_map(|row| row.id.clone())
+            .collect();
+        assert_eq!(
+            open,
+            vec!["agent-a9", "agent-b2", "agent-a1", "agent-a0", "agent-a8"]
+        );
+    }
+
+    #[test]
+    fn every_status_cell_pairs_its_glyph_and_word() {
+        let doc = fixture_doc();
+        let now = fixture_now(&doc);
+        let mut state = state_on_agents();
+        state.fold_ended = false;
+        let block = home_agents_block(&state, &doc, None, now, false, false);
+        let rows = block.join("\n");
+        assert!(
+            rows.contains("\u{25cf} running repo-b#7 worker 20m"),
+            "got {rows:?}"
+        );
+        assert!(
+            rows.contains("\u{2715} lost repo-a#41 worker 50m"),
+            "got {rows:?}"
+        );
+        assert!(
+            rows.contains("\u{2715} failed repo-a#40 worker 1h"),
+            "got {rows:?}"
+        );
+        assert!(
+            rows.contains("\u{25cb} ended repo-a#40 worker 1h"),
+            "got {rows:?}"
+        );
+        let ascii = home_agents_block(&state, &doc, None, now, true, false).join("\n");
+        assert!(
+            ascii.contains("* running repo-b#7 worker 20m"),
+            "got {ascii:?}"
+        );
+        assert!(
+            ascii.contains("x lost repo-a#41 worker 50m"),
+            "got {ascii:?}"
+        );
+    }
+
+    #[test]
+    fn status_words_read_the_sent_word_verbatim() {
+        // The `agents[].status` chain: a fixture value reads
+        // through, an unknown word keeps its own text verbatim
+        // (never a guess, so a new server word reaches the row
+        // instead of vanishing into `unknown`), and a missing
+        // field reads `unknown`. The cell keeps an unknown word's
+        // own text instead of borrowing a glyph.
+        let doc = fixture_doc();
+        let rows = agent_rows(&doc, false);
+        assert!(!rows.is_empty());
+        for row in &rows {
+            let sent = row.status.as_deref().unwrap_or("");
+            assert!(
+                crate::words::AGENT_STATUSES.iter().any(|(s, _)| *s == sent),
+                "fixture status {sent:?} is a known word"
+            );
+            assert_eq!(row_status(row), sent);
+        }
+        let wild = AgentRow {
+            status: Some("paused".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(row_status(&wild), "paused");
+        let missing = AgentRow {
+            ..Default::default()
+        };
+        assert_eq!(row_status(&missing), "unknown");
+        let empty = AgentRow {
+            status: Some(String::new()),
+            ..Default::default()
+        };
+        assert_eq!(row_status(&empty), "unknown");
+        for ascii in [false, true] {
+            let rendered = crate::home::home_agents_block(
+                &state_on_agents(),
+                &{
+                    let mut doc = fixture_doc();
+                    if let Some(crate::model::Section::Data(rows)) = doc.agents.as_mut() {
+                        rows.push(AgentRow {
+                            id: Some("agent-wild".to_string()),
+                            status: Some("paused".to_string()),
+                            ..Default::default()
+                        });
+                    }
+                    doc
+                },
+                None,
+                None,
+                ascii,
+                false,
+            )
+            .join("\n");
+            assert!(
+                rendered.contains("paused"),
+                "the sent word reaches the row, got {rendered:?}"
+            );
+        }
+        assert_eq!(crate::glyphs::cell("paused", false), "paused");
+        assert_eq!(crate::glyphs::cell("paused", true), "paused");
+    }
+
+    #[test]
+    fn a_missing_status_reads_unknown_never_a_guess() {
+        let row = AgentRow {
+            id: Some("agent-x".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(row_status(&row), "unknown");
+        let wild = AgentRow {
+            status: Some("flying".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(row_status(&wild), "flying");
+    }
+
+    #[test]
+    fn motions_move_the_selection_by_agent_id() {
+        let doc = fixture_doc();
+        let mut state = state_on_agents();
+        let mut selected = Some("agent-a9".to_string());
+        on_action(&mut state, &mut selected, Some(&doc), Action::MoveDown);
+        assert_eq!(selected.as_deref(), Some("agent-b2"));
+        on_action(&mut state, &mut selected, Some(&doc), Action::MoveUp);
+        assert_eq!(selected.as_deref(), Some("agent-a9"));
+        on_action(&mut state, &mut selected, Some(&doc), Action::MoveUp);
+        assert_eq!(
+            selected.as_deref(),
+            Some("agent-a9"),
+            "motions clamp at the first row"
+        );
+        on_action(&mut state, &mut selected, Some(&doc), Action::LastRow);
+        assert_eq!(
+            selected.as_deref(),
+            Some("agent-a8"),
+            "ended rows stay folded"
+        );
+        on_action(&mut state, &mut selected, Some(&doc), Action::FirstRow);
+        assert_eq!(selected.as_deref(), Some("agent-a9"));
+    }
+
+    #[test]
+    fn counts_and_half_screens_move_by_rows() {
+        let doc = fixture_doc();
+        let mut state = state_on_agents();
+        let mut selected = Some("agent-a9".to_string());
+        on_action(&mut state, &mut selected, Some(&doc), Action::MoveCount(2));
+        assert_eq!(selected.as_deref(), Some("agent-a1"));
+        on_action(&mut state, &mut selected, Some(&doc), Action::MoveCount(-2));
+        assert_eq!(selected.as_deref(), Some("agent-a9"));
+        state.view_height = 4;
+        on_action(&mut state, &mut selected, Some(&doc), Action::HalfDown);
+        assert_eq!(
+            selected.as_deref(),
+            Some("agent-a1"),
+            "half of 4 rows is two"
+        );
+        on_action(&mut state, &mut selected, Some(&doc), Action::HalfUp);
+        assert_eq!(selected.as_deref(), Some("agent-a9"));
+    }
+
+    #[test]
+    fn motions_follow_the_focused_pane() {
+        let doc = fixture_doc();
         let mut state = HomeState::default();
-        assert!(!state.fold_ended);
-        on_action(&mut state, Action::FoldEnded);
-        assert!(state.fold_ended);
-        on_action(&mut state, Action::FoldEnded);
-        assert!(!state.fold_ended);
         assert_eq!(state.focus, Pane::NeedsYou);
-        on_action(&mut state, Action::FocusNext);
+        let mut selected = Some("agent-a9".to_string());
+        on_action(&mut state, &mut selected, Some(&doc), Action::MoveDown);
+        assert_eq!(state.need_cursor, 1, "needs-you moves on its pane");
+        assert_eq!(selected.as_deref(), Some("agent-a9"), "agents stay put");
+        state.focus = Pane::Peek;
+        on_action(&mut state, &mut selected, Some(&doc), Action::MoveDown);
+        assert_eq!(state.need_cursor, 1, "peek scrolling belongs to T3");
+    }
+
+    #[test]
+    fn tab_cycles_focus_and_jumps_land() {
+        // Tab toggles between the two drawn panes only: Peek and
+        // Limits draw no pane until T3 and T4, so Tab never parks
+        // focus where no rule or cursor can show.
+        let doc = fixture_doc();
+        let mut state = HomeState::default();
+        let mut selected = None;
+        assert_eq!(state.focus, Pane::NeedsYou);
+        on_action(&mut state, &mut selected, Some(&doc), Action::FocusNext);
         assert_eq!(state.focus, Pane::Agents);
-        on_action(&mut state, Action::FocusPrev);
+        on_action(&mut state, &mut selected, Some(&doc), Action::FocusNext);
+        assert_eq!(state.focus, Pane::NeedsYou);
+        on_action(&mut state, &mut selected, Some(&doc), Action::FocusPrev);
+        assert_eq!(state.focus, Pane::Agents);
+        on_action(&mut state, &mut selected, Some(&doc), Action::FocusPrev);
+        assert_eq!(state.focus, Pane::NeedsYou, "`h` steps focus back");
+        on_action(&mut state, &mut selected, Some(&doc), Action::JumpNeeds);
+        assert_eq!(state.focus, Pane::NeedsYou);
+        on_action(&mut state, &mut selected, Some(&doc), Action::JumpAgents);
+        assert_eq!(state.focus, Pane::Agents);
+        // Peek draws no pane until T3: `gp` stays quiet.
+        on_action(&mut state, &mut selected, Some(&doc), Action::JumpPeek);
+        assert_eq!(state.focus, Pane::Agents, "`gp` moves no focus until T3");
+        // Even from an undrawn pane Tab recovers to a drawn one.
+        on_action(&mut state, &mut selected, Some(&doc), Action::FocusNext);
         assert_eq!(state.focus, Pane::NeedsYou);
     }
 
     #[test]
-    fn motion_rows_resolve_and_stay_quiet() {
+    fn tab_always_leaves_exactly_one_focus_rule_on_screen() {
+        // The N1 rule: after any Tab or Shift-Tab exactly one
+        // pane carries the heavy rule, so focus is never lost.
+        let doc = fixture_doc();
         let mut state = HomeState::default();
+        let mut selected = Some("agent-b2".to_string());
         for action in [
-            Action::MoveUp,
-            Action::MoveDown,
-            Action::MoveCount(5),
-            Action::FirstRow,
-            Action::LastRow,
-            Action::HalfDown,
-            Action::HalfUp,
-            Action::JumpNeeds,
-            Action::JumpAgents,
-            Action::Search,
-            Action::NextMatch,
-            Action::PrevMatch,
+            Action::FocusNext,
+            Action::JumpPeek,
+            Action::FocusNext,
+            Action::FocusPrev,
+            Action::FocusPrev,
+            Action::JumpPeek,
+            Action::FocusNext,
         ] {
-            assert_eq!(on_action(&mut state, action), Vec::new());
+            on_action(&mut state, &mut selected, Some(&doc), action);
+            for (width, height) in [(80u16, 24u16), (120, 40), (60, 20), (40, 12)] {
+                let frame = home_frame(
+                    &state,
+                    Some(&doc),
+                    selected.as_deref(),
+                    3,
+                    width,
+                    height,
+                    false,
+                );
+                let rules = usize::from(frame.needs_rule.is_some())
+                    + usize::from(frame.agents_rule.is_some());
+                assert_eq!(
+                    rules, 1,
+                    "{width}x{height} after {action:?}: one rule, got {frame:?}"
+                );
+            }
         }
-        assert!(!state.fold_ended);
+    }
+
+    #[test]
+    fn za_unfolds_and_folds_the_ended_rows() {
+        let doc = fixture_doc();
+        let mut state = state_on_agents();
+        let mut selected = None;
+        assert!(state.fold_ended);
+        let folded = home_agents_block(&state, &doc, None, fixture_now(&doc), false, false);
+        assert!(folded.join("\n").contains("1 ended"), "got {folded:?}");
+        on_action(&mut state, &mut selected, Some(&doc), Action::FoldEnded);
+        let open = home_agents_block(&state, &doc, None, fixture_now(&doc), false, false);
+        assert!(open.join("\n").contains("ended repo-a#40"), "got {open:?}");
+        assert!(!open.join("\n").contains("1 ended"));
+    }
+
+    #[test]
+    fn a_refetch_keeps_a_visible_id_and_reclamps_a_gone_one() {
+        let doc = fixture_doc();
+        let mut state = state_on_agents();
+        let mut selected = Some("agent-b2".to_string());
+        ensure_selection(&mut state, &mut selected, Some(&doc));
+        assert_eq!(selected.as_deref(), Some("agent-b2"));
+        selected = Some("agent-gone".to_string());
+        ensure_selection(&mut state, &mut selected, Some(&doc));
+        assert_eq!(selected.as_deref(), Some("agent-a9"));
+        selected = Some("agent-a0".to_string());
+        ensure_selection(&mut state, &mut selected, Some(&doc));
+        assert_eq!(
+            selected.as_deref(),
+            Some("agent-a9"),
+            "a folded ended id falls back to the first visible row"
+        );
+    }
+
+    #[test]
+    fn enter_targets_resolve_through_the_ticket() {
+        let doc = fixture_doc();
+        let folded = true;
+        // Cursor 0 is the decision on repo-a#38: no agent row, no jump.
+        assert_eq!(need_enter_target(Some(&doc), 0, folded), NeedTarget::None);
+        // Cursor 1 is the lost agent on repo-a#41: jump to its row.
+        assert_eq!(
+            need_enter_target(Some(&doc), 1, folded),
+            NeedTarget::Agent("agent-a9".to_string())
+        );
+        // Cursor 2 is the failed agent on repo-a#40, which carries
+        // two rows: the jump lands on the visible failed row, never
+        // the folded-away ended one.
+        assert_eq!(
+            need_enter_target(Some(&doc), 2, folded),
+            NeedTarget::Agent("agent-a8".to_string())
+        );
+        assert_eq!(
+            need_enter_target(Some(&doc), 2, false),
+            NeedTarget::Agent("agent-a0".to_string()),
+            "unfolded, the first row in snapshot order wins"
+        );
+        // Cursors 3 and 4 name tickets with no agent row: no jump.
+        assert_eq!(need_enter_target(Some(&doc), 3, folded), NeedTarget::None);
+        assert_eq!(need_enter_target(Some(&doc), 4, folded), NeedTarget::None);
+        // Cursor 5 is limit-blocked and 6 is the doctor finding:
+        // both name no ticket of their own and open Limits instead.
+        assert_eq!(need_enter_target(Some(&doc), 5, folded), NeedTarget::Limits);
+        assert_eq!(need_enter_target(Some(&doc), 6, folded), NeedTarget::Limits);
+        assert_eq!(need_enter_target(Some(&doc), 99, folded), NeedTarget::None);
+        assert_eq!(need_enter_target(None, 0, folded), NeedTarget::None);
+    }
+
+    #[test]
+    fn a_worker_and_a_reviewer_on_one_ticket_jump_in_snapshot_order() {
+        use crate::model::{NeedsYou, NeedsYouItem};
+        let rows = ["worker", "reviewer"]
+            .iter()
+            .map(|role| AgentRow {
+                id: Some(format!("agent-{role}")),
+                repo: Some("repo-a".to_string()),
+                number: Some(41),
+                role: Some(role.to_string()),
+                status: Some("running".to_string()),
+                ..Default::default()
+            })
+            .collect();
+        let doc = Snapshot {
+            agents: Some(Section::Data(rows)),
+            needs_you: Some(Section::Data(NeedsYou {
+                items: vec![NeedsYouItem {
+                    kind: Some("agent-lost".to_string()),
+                    ref_: Some("repo-a#41".to_string()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        assert_eq!(
+            need_enter_target(Some(&doc), 0, true),
+            NeedTarget::Agent("agent-worker".to_string())
+        );
+    }
+
+    #[test]
+    fn a_second_row_sharing_an_id_stays_on_the_first_match() {
+        // Selection keys on the agent id, so two rows carrying one
+        // id resolve to the first: the rule is pinned here rather
+        // than left to guess.
+        use crate::model::NeedsYou;
+        let rows = ["agent-same", "agent-same"]
+            .iter()
+            .map(|id| AgentRow {
+                id: Some(id.to_string()),
+                repo: Some("repo-a".to_string()),
+                number: Some(41),
+                status: Some("running".to_string()),
+                ..Default::default()
+            })
+            .collect();
+        let doc = Snapshot {
+            agents: Some(Section::Data(rows)),
+            needs_you: Some(Section::Data(NeedsYou::default())),
+            ..Default::default()
+        };
+        let mut state = state_on_agents();
+        state.fold_ended = false;
+        let mut selected = Some("agent-same".to_string());
+        on_action(&mut state, &mut selected, Some(&doc), Action::MoveDown);
+        assert_eq!(selected.as_deref(), Some("agent-same"));
+        assert_eq!(
+            need_enter_target(Some(&doc), 0, false),
+            NeedTarget::None,
+            "no needs-you item, no jump"
+        );
+    }
+
+    #[test]
+    fn help_comes_from_the_same_key_table_as_the_hint_bar() {
+        let doc = fixture_doc();
+        let mut state = HomeState::default();
+        let mut selected = None;
+        on_action(&mut state, &mut selected, Some(&doc), Action::Help);
+        assert!(state.show_help);
+        let shown = home_lines(&state, Some(&doc), None, 0, 80, 24, false).join("\n");
+        assert!(shown.contains("every version 1 key"), "got {shown:?}");
+        assert!(shown.contains("refetch"), "got {shown:?}");
+        assert!(shown.contains(&hint_bar(state.focus)));
+        on_action(&mut state, &mut selected, Some(&doc), Action::Help);
+        assert!(!state.show_help);
+    }
+
+    #[test]
+    fn the_chip_line_names_the_loop_pause_or_countdown() {
+        let doc = fixture_doc();
+        assert_eq!(
+            loop_chip(&doc),
+            Some("Loop running, next pass in 3 min".to_string())
+        );
+        assert_eq!(
+            chip_line(&doc),
+            Some("[Loop running, next pass in 3 min]".to_string())
+        );
+        let mut paused = fixture_doc();
+        paused.holds.as_mut().unwrap().loop_state.paused = Some(true);
+        assert_eq!(loop_chip(&paused), Some(words::LOOP_PAUSED.to_string()));
+        let mut bare = Snapshot::default();
+        bare.plan = None;
+        bare.holds = None;
+        assert_eq!(loop_chip(&bare), None);
+        assert_eq!(chip_line(&bare), None);
+    }
+
+    #[test]
+    fn data_problems_name_each_unreadable_section() {
+        let doc = fixture_doc();
+        assert!(data_problems(&doc).is_empty());
+        let mut broken = fixture_doc();
+        broken.agents = Some(Section::Error {
+            error: "boom".to_string(),
+        });
+        broken.needs_you = Some(Section::Error {
+            error: "boom".to_string(),
+        });
+        let lines = data_problems(&broken);
+        assert_eq!(lines.len(), 2, "got {lines:?}");
+        assert!(lines[0].contains("agents"), "got {lines:?}");
+        assert!(lines[1].contains("needs_you"), "got {lines:?}");
+        let needs = home_needs_block(&HomeState::default(), &broken, None, false, false).join("\n");
+        assert!(needs.contains(words::LIST_FAILED), "got {needs:?}");
+        let agents =
+            home_agents_block(&HomeState::default(), &broken, None, None, false, false).join("\n");
+        assert!(
+            agents.contains(words::AGENTS_FAILED),
+            "an agents error reads as the agents fallback, got {agents:?}"
+        );
+    }
+
+    #[test]
+    fn home_lines_pin_the_verdict_order_and_hint_at_both_widths() {
+        let doc = fixture_doc();
+        for width in [80u16, 120u16] {
+            let mut state = HomeState::default();
+            state.focus = Pane::Agents;
+            let shown = home_lines(&state, Some(&doc), Some("agent-b2"), 3, width, 24, false);
+            let text = shown.join("\n");
+            assert!(
+                text.contains("7 things need you (2 running, 1 waiting, 1 held)."),
+                "width {width}: verdict sentence verbatim, got {text:?}"
+            );
+            assert!(
+                text.contains("data as of 19:42:16, 3 s old"),
+                "width {width}: freshness from the snapshot now, got {text:?}"
+            );
+            // Scope to the Running-now block: the same refs appear
+            // in the Needs-you items, and the wide layout zips both
+            // columns onto shared lines.
+            let now = doc.fleet_header.as_ref().and_then(|h| h.now);
+            let running =
+                home_agents_block(&state, &doc, Some("agent-b2"), now, false, false).join("\n");
+            let positions = ["repo-a#41", "repo-b#7", "repo-a#42", "repo-a#40"]
+                .iter()
+                .map(|r| running.find(r).unwrap_or(usize::MAX))
+                .collect::<Vec<_>>();
+            let mut ordered = positions.clone();
+            ordered.sort();
+            assert_eq!(
+                positions, ordered,
+                "width {width}: snapshot order, got {running:?}"
+            );
+            assert!(
+                text.contains(&hint_bar(state.focus)),
+                "width {width}: hint bar, got {text:?}"
+            );
+            assert!(
+                text.contains("> \u{25cf} running repo-b#7"),
+                "width {width}: selected row marked on its focused pane, got {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_cursor_mark_shows_only_in_the_focused_pane() {
+        // Focus is never colour alone and never a stray mark: the
+        // cursor shows in the focused pane only, beside the heavy
+        // rule under its title.
+        let doc = fixture_doc();
+        let state = HomeState::default();
         assert_eq!(state.focus, Pane::NeedsYou);
+        let text = home_lines(&state, Some(&doc), Some("agent-b2"), 3, 80, 24, false).join("\n");
+        assert!(
+            text.contains("> \u{25c6} Decision"),
+            "needs-you marks its cursor, got {text:?}"
+        );
+        assert!(
+            !text.contains("> \u{25cf}"),
+            "agents stays unmarked while needs-you holds focus, got {text:?}"
+        );
+        let frame = home_frame(&state, Some(&doc), Some("agent-b2"), 3, 80, 24, false);
+        assert!(frame.needs_rule.is_some());
+        assert!(frame.agents_rule.is_none());
+        assert!(
+            frame
+                .needs_rule
+                .as_deref()
+                .unwrap()
+                .chars()
+                .all(|c| c == '\u{2501}'),
+            "unicode rule is the heavy run, got {:?}",
+            frame.needs_rule
+        );
+        let mut agents = HomeState::default();
+        agents.focus = Pane::Agents;
+        let frame = home_frame(&agents, Some(&doc), Some("agent-b2"), 3, 80, 24, false);
+        assert!(frame.agents_rule.is_some());
+        assert!(frame.needs_rule.is_none());
+        let ascii = home_frame(&agents, Some(&doc), Some("agent-b2"), 3, 80, 24, true);
+        assert!(
+            ascii
+                .agents_rule
+                .as_deref()
+                .unwrap()
+                .chars()
+                .all(|c| c == '='),
+            "ASCII rule mirrors the heavy run, got {:?}",
+            ascii.agents_rule
+        );
+        let text = home_lines(&agents, Some(&doc), Some("agent-b2"), 3, 80, 24, false).join("\n");
+        assert!(
+            text.contains("> \u{25cf} running repo-b#7"),
+            "agents marks the selection on its focused pane, got {text:?}"
+        );
+        assert!(
+            !text.contains("> \u{25c6}"),
+            "needs-you stays unmarked while agents holds focus, got {text:?}"
+        );
+    }
+
+    #[test]
+    fn the_pane_scrolls_to_follow_the_cursor() {
+        // At 80x12 the Needs-you rows overflow: the header stays and
+        // the window slides so the cursor row is always visible.
+        let doc = fixture_doc();
+        let mut state = HomeState::default();
+        let mut selected = None;
+        let text = home_lines(&state, Some(&doc), selected.as_deref(), 3, 80, 12, false).join("\n");
+        assert!(
+            text.contains("host-1  data as of"),
+            "the title row stays fixed, got {text:?}"
+        );
+        assert!(
+            text.contains("> \u{25c6} Decision"),
+            "cursor 0 shows at the top, got {text:?}"
+        );
+        for _ in 0..6 {
+            on_action(&mut state, &mut selected, Some(&doc), Action::MoveDown);
+        }
+        assert_eq!(state.need_cursor, 6);
+        let scrolled =
+            home_lines(&state, Some(&doc), selected.as_deref(), 3, 80, 12, false).join("\n");
+        assert!(
+            scrolled.contains("host-1  data as of"),
+            "the title row stays fixed while scrolling, got {scrolled:?}"
+        );
+        assert!(
+            !scrolled.contains("Decision repo-a#38"),
+            "the top rows scroll away, got {scrolled:?}"
+        );
+        assert!(
+            scrolled.contains("> \u{25c6}"),
+            "the cursor row stays visible, got {scrolled:?}"
+        );
+        assert!(
+            scrolled
+                .lines()
+                .last()
+                .is_some_and(|hint| hint.contains("Tab")),
+            "the hint bar stays on the bottom row, got {scrolled:?}"
+        );
+    }
+
+    #[test]
+    fn stacked_layout_hands_unused_needs_rows_to_the_agents() {
+        // The N3 rule: at 60x20 every agent row fits and no blank
+        // row sits above the hint bar, because the agents' cap is
+        // the body minus what Needs you actually fills after
+        // windowing (the unfocused pane carries no rule row).
+        let doc = fixture_doc();
+        let mut state = HomeState::default();
+        state.fold_ended = false;
+        let frame = home_frame(&state, Some(&doc), None, 3, 60, 20, false);
+        assert!(!frame.side_by_side);
+        let lines = frame.flatten();
+        assert_eq!(
+            lines.len(),
+            20,
+            "no blank row above the hint, got {lines:?}"
+        );
+        // Assert on the Running-now section's own rows: the same
+        // ticket text also appears in Needs you, so the joined
+        // screen cannot prove every agent row fits.
+        let agents_text = frame.agents_rows.join("\n");
+        for repo in ["repo-a#41", "repo-b#7", "repo-a#42", "repo-a#40"] {
+            assert!(
+                agents_text.contains(repo),
+                "agents keep {repo}, got {agents_text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unfocused_compact_needs_shows_heads_only() {
+        // When space is short an unfocused Needs-you pane compacts
+        // to head lines: even the cursor item drops its why/do
+        // lines while another pane holds focus.
+        let doc = fixture_doc();
+        let focused = HomeState::default();
+        assert_eq!(focused.focus, Pane::NeedsYou);
+        let full = home_needs_block(&focused, &doc, fixture_now(&doc), false, true).join("\n");
+        assert!(full.contains(words::WHY_LABEL), "got {full:?}");
+        let mut agents = HomeState::default();
+        agents.focus = Pane::Agents;
+        let shown = home_needs_block(&agents, &doc, fixture_now(&doc), false, true).join("\n");
+        assert!(
+            !shown.contains(words::WHY_LABEL),
+            "heads only, got {shown:?}"
+        );
+        assert!(
+            !shown.contains(words::DO_LABEL),
+            "heads only, got {shown:?}"
+        );
+        assert!(shown.contains("Decision"), "heads stay, got {shown:?}");
+    }
+
+    #[test]
+    fn narrow_terminals_stack_two_line_rows() {
+        let doc = fixture_doc();
+        let mut state = state_on_agents();
+        let mut selected = None;
+        let shown = home_lines(&state, Some(&doc), None, 0, 50, 20, false).join("\n");
+        assert!(
+            shown.contains("  \u{2715} lost repo-a#41"),
+            "the first row keeps its head line, got {shown:?}"
+        );
+        assert!(
+            shown.contains("    worker 50m"),
+            "role and run time ride the second line, got {shown:?}"
+        );
+        // The window never splits a row: moving the selection down
+        // brings the next whole row into view.
+        on_action(&mut state, &mut selected, Some(&doc), Action::MoveDown);
+        assert_eq!(selected.as_deref(), Some("agent-b2"));
+        let scrolled =
+            home_lines(&state, Some(&doc), selected.as_deref(), 0, 50, 20, false).join("\n");
+        assert!(scrolled.contains("repo-b#7"), "got {scrolled:?}");
+        assert!(
+            scrolled.contains("    worker 20m"),
+            "the selected row arrives whole, got {scrolled:?}"
+        );
+    }
+
+    #[test]
+    fn under_40x12_names_the_real_size() {
+        let doc = fixture_doc();
+        let shown = home_lines(&HomeState::default(), Some(&doc), None, 0, 39, 12, false);
+        assert_eq!(
+            shown,
+            vec!["terminal too small: needs 40x12, has 39x12".to_string()]
+        );
+    }
+
+    #[test]
+    fn ages_mirror_the_web_words() {
+        let now = Some(1_000_000.0);
+        assert_eq!(format_age(None, now), "not reported");
+        assert_eq!(format_age(Some(999_999.0), now), "just now");
+        assert_eq!(format_age(Some(999_960.0), now), "40s ago");
+        assert_eq!(format_age(Some(999_000.0), now), "16m ago");
+        assert_eq!(format_age(Some(900_000.0), now), "27h ago");
+        assert_eq!(format_age(Some(100_000.0), now), "10d ago");
+        assert_eq!(format_duration(None, now), "not reported");
+        assert_eq!(format_duration(Some(999_999.0), now), "just now");
+        assert_eq!(format_duration(Some(999_960.0), now), "40s");
+        assert_eq!(format_duration(Some(999_000.0), now), "16m");
+        assert_eq!(format_duration(Some(900_000.0), now), "27h");
+        assert_eq!(format_duration(Some(100_000.0), now), "10d");
+    }
+
+    #[test]
+    fn a_kind_less_item_stays_in_snapshot_order() {
+        // The pane shows the items list in order sent: a kind-less
+        // item renders under its raw kind instead of vanishing, and
+        // the header counts it.
+        use crate::model::{NeedsYou, NeedsYouItem};
+        let doc = Snapshot {
+            needs_you: Some(Section::Data(NeedsYou {
+                items: vec![
+                    NeedsYouItem {
+                        kind: None,
+                        ref_: Some("repo-a#1".to_string()),
+                        title: Some("First".to_string()),
+                        ..Default::default()
+                    },
+                    NeedsYouItem {
+                        kind: Some(String::new()),
+                        ref_: Some("repo-a#2".to_string()),
+                        title: Some("Second".to_string()),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        assert_eq!(needs_items(&doc).len(), 2);
+        let shown = home_needs_block(&HomeState::default(), &doc, None, false, false).join("\n");
+        assert!(shown.contains("Needs you (2)"), "got {shown:?}");
+        assert!(shown.contains("repo-a#1"), "got {shown:?}");
+        assert!(shown.contains("repo-a#2"), "got {shown:?}");
+    }
+
+    #[test]
+    fn the_empty_needs_rest_mirrors_the_web_cut_rule() {
+        // Mirrors the web's `sentence.replace(/^Nothing needs you\.?\s*/, "")`.
+        assert_eq!(
+            words::verdict_rest("Nothing needs you. (2 running)"),
+            "(2 running)"
+        );
+        assert_eq!(
+            words::verdict_rest("Nothing needs you (2 running)"),
+            "(2 running)"
+        );
+        assert_eq!(words::verdict_rest("Nothing needs you."), "");
+        assert_eq!(
+            words::verdict_rest("7 things need you (1 running)."),
+            "7 things need you (1 running)."
+        );
+        assert_eq!(
+            words::verdict_rest("  degraded  "),
+            "  degraded  ",
+            "a sentence without the lead stays verbatim, spaces included"
+        );
+    }
+
+    #[test]
+    fn an_empty_fleet_reads_calm_not_blank() {
+        let mut doc = fixture_doc();
+        if let Some(Section::Data(needs)) = doc.needs_you.as_mut() {
+            needs.items.clear();
+        }
+        let shown = home_needs_block(&HomeState::default(), &doc, fixture_now(&doc), false, false)
+            .join("\n");
+        assert!(shown.contains("Nothing needs you."), "got {shown:?}");
+        assert!(
+            shown.contains("(2 running, 1 waiting, 1 held)"),
+            "the rest of the sentence stays, got {shown:?}"
+        );
+    }
+
+    #[test]
+    fn control_bytes_never_reach_a_home_line() {
+        // Every external string on the path is cleaned: the `why`
+        // detail, the verdict sentence, its empty-list rest, an
+        // unknown status word and an unknown kind.
+        let mut doc = fixture_doc();
+        if let Some(Section::Data(needs)) = doc.needs_you.as_mut() {
+            needs.verdict.sentence = Some("7 things need you\x1b (2 running).".to_string());
+            if let Some(first) = needs.items.first_mut() {
+                first.why = Some("pick\x1boption\x07".to_string());
+                first.kind = Some("weird-\x07kind".to_string());
+            }
+        }
+        if let Some(Section::Data(rows)) = doc.agents.as_mut() {
+            if let Some(first) = rows.first_mut() {
+                first.status = Some("restless\x1b".to_string());
+            }
+        }
+        let shown =
+            home_lines(&HomeState::default(), Some(&doc), None, 0, 120, 40, false).join("\n");
+        assert!(shown.contains("pickoption"), "got {shown:?}");
+        assert!(
+            shown.contains("7 things need you (2 running)."),
+            "got {shown:?}"
+        );
+        assert!(
+            shown.contains("restless"),
+            "the unknown status word keeps its text, got {shown:?}"
+        );
+        assert!(
+            shown.contains("weird-kind"),
+            "the unknown kind keeps its text, got {shown:?}"
+        );
+        assert!(
+            shown.chars().all(|c| !c.is_control() || c == '\n'),
+            "no control byte reaches a Home line, got {shown:?}"
+        );
+        // The empty-list rest is cleaned too: an escape in the
+        // verdict tail never reaches the calm line.
+        let mut calm = fixture_doc();
+        if let Some(Section::Data(needs)) = calm.needs_you.as_mut() {
+            needs.items.clear();
+            needs.verdict.sentence = Some("Nothing needs you. (\x1b2 running)".to_string());
+        }
+        let calm = home_needs_block(
+            &HomeState::default(),
+            &calm,
+            fixture_now(&calm),
+            false,
+            false,
+        )
+        .join("\n");
+        assert!(calm.contains("(2 running)"), "got {calm:?}");
+        assert!(
+            calm.chars().all(|c| !c.is_control() || c == '\n'),
+            "got {calm:?}"
+        );
+    }
+
+    #[test]
+    fn home_lines_carry_no_banned_word() {
+        // The ban covers words the TUI prints, never verbatim server
+        // text: the fixture's own `why` says "installed", which the
+        // TUI repeats word for word instead of rewording, so this
+        // builds a neutral snapshot and checks the TUI's own lines.
+        use crate::model::{AgentRow, FleetHeader, NeedsYou, NeedsYouItem, Verdict};
+        let doc = Snapshot {
+            fleet_header: Some(FleetHeader {
+                host: Some("host-1".to_string()),
+                now: Some(1_000_000.0),
+                ..Default::default()
+            }),
+            agents: Some(Section::Data(vec![AgentRow {
+                id: Some("agent-a1".to_string()),
+                repo: Some("repo-a".to_string()),
+                number: Some(1),
+                role: Some("worker".to_string()),
+                status: Some("running".to_string()),
+                started_at: Some(999_000.0),
+                ..Default::default()
+            }])),
+            needs_you: Some(Section::Data(NeedsYou {
+                verdict: Verdict {
+                    sentence: Some("1 thing needs you (1 running, 0 waiting, 0 held).".to_string()),
+                    ..Default::default()
+                },
+                items: vec![NeedsYouItem {
+                    kind: Some("decision".to_string()),
+                    ref_: Some("repo-a#1".to_string()),
+                    title: Some("Pick one".to_string()),
+                    why: Some("Two options wait.".to_string()),
+                    do_: Some("Answer now.".to_string()),
+                    since: Some(999_000.0),
+                    ..Default::default()
+                }],
+            })),
+            ..Default::default()
+        };
+        let shown =
+            home_lines(&HomeState::default(), Some(&doc), None, 0, 80, 24, false).join("\n");
+        for banned in words::BANNED {
+            assert!(
+                !shown.contains(banned),
+                "{shown:?} carries banned {banned:?}"
+            );
+        }
     }
 }

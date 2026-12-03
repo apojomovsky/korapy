@@ -188,6 +188,29 @@ pub fn sync_shown(snapshot: Option<&Snapshot>, selected: Option<&str>, state: &m
             }
         }
     }
+    if state.following {
+        // A fresh snapshot reclamps the selection to a visible row,
+        // so the resolved target can name a new agent while the
+        // shown one is gone: judge the shown text by the rows too,
+        // or it lingers under a title the snapshot no longer names.
+        if let Some(ref shown) = state.shown {
+            let listed = match snapshot.and_then(|doc| doc.agents.as_ref()) {
+                Some(crate::model::Section::Data(_)) => row_for_target(snapshot, shown).is_some(),
+                // With no rows to judge by (no snapshot, an error
+                // section), never claim the agent left.
+                _ => true,
+            };
+            if !listed {
+                state.shown = None;
+                state.doc = None;
+                state.miss = false;
+                state.fail = None;
+                state.scroll = 0;
+                state.unknown = true;
+                return;
+            }
+        }
+    }
     if current.is_some() {
         state.unknown = false;
         return;

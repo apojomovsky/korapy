@@ -415,24 +415,70 @@ class TomlScalar(unittest.TestCase):
         self.assertIn("settings.toml_scalar", inspect.getsource(projects))
 
 
-def _register_spans(tree):
-    """Line spans of every `settings.register(...)` call in `tree`.
+def _register_spans(tree, keys):
+    """Line spans of every settings `register(...)` call in `tree`.
 
     One fact, one place: the register call declares a setting; it never
     counts as reading it, even across the multi-line calls the provider
-    modules use.
+    modules use. Both spellings count: `settings.register(...)` in the
+    provider modules and bare `register(...)` in `settings.py` itself,
+    where the name is already in scope. A bare call only counts when its
+    key argument, positional or `key=`, names a registered key, so an
+    unrelated `register(` never hides a reader.
     """
     spans = []
     for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
         if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "register"
-            and isinstance(node.func.value, ast.Name)
-            and node.func.value.id == "settings"
+            isinstance(func, ast.Attribute)
+            and func.attr == "register"
+            and isinstance(func.value, ast.Name)
+            and func.value.id == "settings"
         ):
             spans.append((node.lineno, node.end_lineno))
+        elif isinstance(func, ast.Name) and func.id == "register" and _declares_key(node, keys):
+            spans.append((node.lineno, node.end_lineno))
     return spans
+
+
+def _declares_key(node, keys):
+    """Whether a bare `register(...)` call declares a registered key.
+
+    The key arrives positionally today; the `key=` spelling counts too,
+    so a keyword-form declaration never reads itself.
+    """
+    candidates = list(node.args[:1])
+    candidates.extend(kw.value for kw in node.keywords if kw.arg == "key")
+    return any(
+        isinstance(arg, ast.Constant) and isinstance(arg.value, str) and arg.value in keys
+        for arg in candidates
+    )
+
+
+def _read_parents(tree):
+    """Map from node id to parent for every node in `tree`."""
+    parents = {}
+    for parent in ast.walk(tree):
+        for child in ast.iter_child_nodes(parent):
+            parents[id(child)] = parent
+    return parents
+
+
+def _is_reader_literal(node, parents):
+    """Whether a key literal `node` sits in a read position.
+
+    Only a literal consumed as a lookup key (`resolved["a.key"]`), a
+    call argument (`settings.get("a.key", ...)`), or a return value
+    counts: a key named in a `==`/`in` check or parked in a
+    tuple/list/dict/set container names the setting without reading
+    its resolved value.
+    """
+    parent = parents.get(id(node))
+    if isinstance(parent, ast.keyword):
+        parent = parents.get(id(parent))
+    return isinstance(parent, (ast.Subscript, ast.Call, ast.Return))
 
 
 def _subscript_templates(tree):
@@ -462,22 +508,24 @@ def find_unread_keys(keys, root):
     """Registered keys with no reader under `root`, as a set.
 
     A key counts as read when its quoted literal appears in `src/korapy`
-    outside its `settings.register` call in a read position (a direct
-    subscript, a call argument, a return, a default lookup), or when an
-    alias name bound to the key (`KEY = "a.key"`) is loaded there, or
-    when a subscript f-string template covers its namespace. A bare
-    alias assignment with no load of the name does not count. Comments
-    and docstrings never match: only string constants, name loads, and
-    subscript shapes are walked. The walk is a cheap gate, not a
-    dataflow proof: a name reused for another value in the same file
-    still counts for every key it was bound to there.
+    outside its register call consumed as a lookup key (a subscript
+    slice), a call argument, or a return value, or when an alias name
+    bound to the key (`KEY = "a.key"`) is loaded there, or when a
+    subscript f-string template covers its namespace. A literal parked
+    in a tuple/list/dict/set container or named in a `==`/`in` check
+    does not count, and neither does a bare alias assignment with no
+    load of the name. Comments and docstrings never match: only string
+    constants, name loads, and subscript shapes are walked. The walk is
+    a cheap gate, not a dataflow proof: a name reused for another value
+    in the same file still counts for every key it was bound to there.
     """
     wanted = set(keys)
     read = set()
     templates = set()
     for path in sorted(root.rglob("*.py")):
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        spans = _register_spans(tree)
+        spans = _register_spans(tree, wanted)
+        parents = _read_parents(tree)
 
         def inside_register(node):
             return any(start <= node.lineno <= end for start, end in spans)
@@ -517,7 +565,8 @@ def find_unread_keys(keys, root):
                 and not inside_register(node)
             ):
                 if (node.lineno, node.col_offset) not in alias_values:
-                    read.add(node.value)
+                    if _is_reader_literal(node, parents):
+                        read.add(node.value)
             elif (
                 isinstance(node, ast.Name)
                 and isinstance(node.ctx, ast.Load)
@@ -642,6 +691,74 @@ class SettingReaderWalk(unittest.TestCase):
             "b.py": 'if f"a.{key}" in REGISTRY:\n    pass\n',
         }
         self.assertEqual(self.find(files, ["a.key"]), {"a.key"})
+
+    def test_a_key_in_a_tuple_container_is_unread(self):
+        files = {
+            "a.py": 'settings.register("a.key", str, "", "help")\n',
+            "b.py": 'KNOWN_KEYS = ("a.key",)\n',
+        }
+        self.assertEqual(self.find(files, ["a.key"]), {"a.key"})
+
+    def test_a_key_in_a_dict_container_is_unread(self):
+        files = {
+            "a.py": 'settings.register("a.key", str, "", "help")\n',
+            "b.py": 'KNOWN_DEFAULTS = {"a.key": 1}\n',
+        }
+        self.assertEqual(self.find(files, ["a.key"]), {"a.key"})
+
+    def test_a_key_in_an_equality_check_is_unread(self):
+        files = {
+            "a.py": 'settings.register("a.key", str, "", "help")\n',
+            "b.py": 'if key == "a.key":\n    pass\n',
+        }
+        self.assertEqual(self.find(files, ["a.key"]), {"a.key"})
+
+    def test_a_key_in_a_membership_check_is_unread(self):
+        files = {
+            "a.py": 'settings.register("a.key", str, "", "help")\n',
+            "b.py": 'if "a.key" in resolved:\n    pass\n',
+        }
+        self.assertEqual(self.find(files, ["a.key"]), {"a.key"})
+
+    def test_a_bare_register_call_never_counts(self):
+        files = {
+            "a.py": ('register(\n    "a.key",\n    str,\n    "",\n    "help",\n)\n'),
+        }
+        self.assertEqual(self.find(files, ["a.key"]), {"a.key"})
+
+    def test_a_keyword_register_call_never_counts(self):
+        files = {
+            "a.py": ('register(key="a.key", type=str, default="", help="help")\n'),
+        }
+        self.assertEqual(self.find(files, ["a.key"]), {"a.key"})
+
+    def test_an_unrelated_bare_register_call_hides_nothing(self):
+        files = {
+            "a.py": 'settings.register("a.key", str, "", "help")\n',
+            "b.py": 'register("other", str, "", "help")\nvalue = resolved["a.key"]\n',
+        }
+        self.assertEqual(self.find(files, ["a.key"]), set())
+
+    def test_a_call_argument_read_counts(self):
+        files = {
+            "a.py": 'settings.register("a.key", str, "", "help")\n',
+            "b.py": 'value = settings.get("a.key")\n',
+        }
+        self.assertEqual(self.find(files, ["a.key"]), set())
+
+    def test_a_keyword_argument_read_counts(self):
+        files = {
+            "a.py": 'settings.register("a.key", str, "", "help")\n',
+            "b.py": 'value = render(key="a.key")\n',
+        }
+        self.assertEqual(self.find(files, ["a.key"]), set())
+
+    def test_a_returned_literal_counts(self):
+        files = {
+            "a.py": 'settings.register("a.key", str, "", "help")\n',
+            "b.py": 'def key():\n    return "a.key"\n',
+        }
+        self.assertEqual(self.find(files, ["a.key"]), set())
 
 
 if __name__ == "__main__":

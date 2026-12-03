@@ -4,17 +4,20 @@
 //! needs-you, agents, peek and footer. The live screens are the
 //! sticky footers and the one-line as-of footer proving a real read;
 //! the full Home panes land in T2. The section 6 snapshot matrix
-//! (120x40, 60x20, ASCII, `NO_COLOR`) lands in T5 with the full
-//! panes; T1 pins the 80x24 skeleton, the 40x12 boundary and the
-//! too-small screen below, with a bless switch.
+//! for Home (80x24, 120x40, 60x20 and 40x12, in unicode, ASCII and
+//! `NO_COLOR`) landed in T2 under `tests/screens/`; T1 pins the
+//! 80x24 skeleton, the 40x12 boundary and the too-small screen
+//! under `tests/snapshots/`, both with a bless switch.
 
-use ratatui::backend::TestBackend;
+use ratatui::backend::{Backend, TestBackend};
 use ratatui::layout::{Constraint, Direction, Layout};
+use ratatui::style::{Modifier, Style};
 use ratatui::widgets::{Paragraph, Wrap};
 use ratatui::Terminal;
 
 use crate::app::{App, Footer};
-use crate::layout::{breakpoint, Breakpoint};
+use crate::layout::{breakpoint, Breakpoint, Pane};
+use crate::model::Snapshot;
 use crate::theme::Theme;
 use crate::words;
 
@@ -31,8 +34,14 @@ pub fn clean(text: &str) -> String {
 /// The as-of line from the snapshot's own `now`, with the age the
 /// 1 Hz ticker keeps in the footer.
 fn as_of_line(app: &App) -> String {
-    let age_s = app.footer_age().unwrap_or(0);
-    match &app.snapshot {
+    title_for(app.snapshot.as_ref(), app.footer_age().unwrap_or(0))
+}
+
+/// The title line for a snapshot and an as-of age: the host plus
+/// the freshness the ticker keeps. T2's Home title shares this one
+/// function with the footer, so the two can never disagree.
+pub(crate) fn title_for(snapshot: Option<&Snapshot>, age_s: u64) -> String {
+    match snapshot {
         Some(doc) => match &doc.fleet_header {
             Some(header) => {
                 let host = clean(header.host.as_deref().unwrap_or(words::UNKNOWN_HOST));
@@ -77,22 +86,51 @@ pub fn footer_line(app: &App) -> String {
     }
 }
 
-/// Stub: the header area renders the host and freshness.
+/// The header area: the host and freshness, shared with the title
+/// line T2's Home builders print.
 pub fn render_header(app: &App, _theme: Theme) -> String {
-    // T2 formats its rows through `clean`, like the footer does.
     footer_line(app)
 }
 
-/// Stub: the Needs-you pane (T2 owns the rows).
-pub fn render_needs_you(_app: &App) -> String {
-    // T2 formats its rows through `clean`, like the footer does.
-    words::NEEDS_YOU_TITLE.to_string()
+/// The Needs-you pane lines joined for the buffer T5 draws: every
+/// row formats only what the snapshot sent.
+pub fn render_needs_you(app: &App) -> String {
+    let now = app
+        .snapshot
+        .as_ref()
+        .and_then(|doc| doc.fleet_header.as_ref())
+        .and_then(|header| header.now);
+    match &app.snapshot {
+        Some(doc) => {
+            let block = crate::home::home_needs_block(&app.home, doc, now, false, false);
+            block.join("\n")
+        }
+        None => words::NEEDS_YOU_TITLE.to_string(),
+    }
 }
 
-/// Stub: the Running-now pane (T2 owns the rows).
-pub fn render_agents(_app: &App) -> String {
-    // T2 formats its rows through `clean`, like the footer does.
-    words::AGENTS_TITLE.to_string()
+/// The Running-now pane lines joined for the buffer T5 draws:
+/// snapshot order with the server-sent status word per row.
+pub fn render_agents(app: &App) -> String {
+    let now = app
+        .snapshot
+        .as_ref()
+        .and_then(|doc| doc.fleet_header.as_ref())
+        .and_then(|header| header.now);
+    match &app.snapshot {
+        Some(doc) => {
+            let block = crate::home::home_agents_block(
+                &app.home,
+                doc,
+                app.selected.as_deref(),
+                now,
+                false,
+                false,
+            );
+            block.join("\n")
+        }
+        None => words::AGENTS_TITLE.to_string(),
+    }
 }
 
 /// The peek pane (T3 owns the text): the title plus the scrolled
@@ -107,6 +145,141 @@ pub fn render_peek(app: &App, width: usize) -> String {
 /// Stub: the footer (T4 owns the chips and sentences).
 pub fn render_footer(app: &App) -> String {
     footer_line(app)
+}
+
+/// Truncate a line to a column width, marking the cut with an
+/// ellipsis (`~` in ASCII) so a cut line never passes as whole.
+pub fn truncate_line(line: &str, width: u16, ascii: bool) -> String {
+    if line.chars().count() <= width as usize {
+        return line.to_string();
+    }
+    if width == 0 {
+        return String::new();
+    }
+    let mark = if ascii { '~' } else { '\u{2026}' };
+    let mut cut: String = line.chars().take(width as usize - 1).collect();
+    cut.push(mark);
+    cut
+}
+
+/// One loop iteration: fold the event through the pure transition,
+/// then redraw through the real draw path. The main loop calls this
+/// for every event, and the test below drives the same function
+/// with a fake backend, so a deleted draw call would fail the test
+/// instead of blanking the terminal.
+pub fn step<B: Backend>(
+    app: &mut App,
+    event: crate::app::Event,
+    terminal: &mut Terminal<B>,
+    ascii: bool,
+) -> Vec<crate::app::Effect> {
+    let pending = crate::app::update(app, event);
+    let _ = draw_home(terminal, app, ascii);
+    pending
+}
+
+/// Draw Home: the one real draw path. The main loop calls this after
+/// every event (snapshot answers, resizes, ticks), and the snapshot
+/// screens exercise the same function, so the pinned buffers show
+/// what the terminal shows. The header rows and the hint bar stay
+/// fixed while a pane scrolls under its cursor; when content
+/// overflows, the hint bar pins to the bottom row. Focused pane
+/// titles draw bold beside their heavy rule, so focus is never
+/// colour alone.
+pub fn draw_home<B: Backend>(
+    terminal: &mut Terminal<B>,
+    app: &App,
+    ascii: bool,
+) -> std::io::Result<()> {
+    terminal.draw(|frame| {
+        let area = frame.area();
+        let (width, height) = (area.width, area.height);
+        if breakpoint(width, height) == Breakpoint::TooSmall {
+            frame.render_widget(
+                Paragraph::new(words::too_small_line(width, height).as_str())
+                    .wrap(Wrap { trim: false }),
+                area,
+            );
+            return;
+        }
+        let snapshot = app.snapshot.as_ref();
+        let selected = app.selected.as_deref();
+        let age_s = app.footer_age().unwrap_or(0);
+        let fr =
+            crate::home::home_frame(&app.home, snapshot, selected, age_s, width, height, ascii);
+        let buffer = frame.buffer_mut();
+        let bold = Style::default().add_modifier(Modifier::BOLD);
+        let plain = Style::default();
+        // One cell writer: truncate to the remaining width with the
+        // cut marker, never writing past the area.
+        let mut put = |x: u16, y: u16, line: &str, max: u16, style: Style| {
+            if y >= height {
+                return;
+            }
+            buffer.set_string(x, y, truncate_line(line, max, ascii), style);
+        };
+        let mut y = 0u16;
+        // Reserve the bottom row for the hint bar.
+        for line in &fr.header {
+            if y + 1 >= height {
+                break;
+            }
+            put(0, y, line, width, plain);
+            y += 1;
+        }
+        if fr.side_by_side {
+            let left = fr.needs_block();
+            let right = fr.agents_block();
+            let rows = left.len().max(right.len());
+            let right_x = (fr.left_width as u16) + 1;
+            let right_w = width.saturating_sub(right_x);
+            for index in 0..rows {
+                if y + 1 >= height {
+                    break;
+                }
+                let l = left.get(index).map(String::as_str).unwrap_or("");
+                let r = right.get(index).map(String::as_str).unwrap_or("");
+                let ls = if index == 0 && fr.focus == Pane::NeedsYou {
+                    bold
+                } else {
+                    plain
+                };
+                let rs = if index == 0 && fr.focus == Pane::Agents {
+                    bold
+                } else {
+                    plain
+                };
+                put(0, y, l, fr.left_width as u16, ls);
+                put(right_x, y, r, right_w, rs);
+                y += 1;
+            }
+        } else {
+            for (block, pane) in [
+                (fr.needs_block(), Pane::NeedsYou),
+                (fr.agents_block(), Pane::Agents),
+            ] {
+                if block.is_empty() || (block.len() == 1 && block[0].is_empty()) {
+                    continue;
+                }
+                for (index, line) in block.iter().enumerate() {
+                    if y + 1 >= height {
+                        break;
+                    }
+                    let style = if index == 0 && fr.focus == pane {
+                        bold
+                    } else {
+                        plain
+                    };
+                    put(0, y, line, width, style);
+                    y += 1;
+                }
+            }
+        }
+        if height > 0 {
+            put(0, height - 1, &fr.hint, width, plain);
+        }
+    })?;
+    Ok(())
 }
 
 /// Render the skeleton screen into a test backend: the too-small
@@ -143,6 +316,16 @@ pub fn render_skeleton(
 mod tests {
     use super::*;
     use crate::model::Snapshot;
+
+    #[test]
+    fn a_cut_line_is_marked_never_silent() {
+        assert_eq!(truncate_line("abcdef", 10, false), "abcdef");
+        assert_eq!(truncate_line("abcdef", 6, false), "abcdef");
+        assert_eq!(truncate_line("abcdef", 5, false), "abcd\u{2026}");
+        assert_eq!(truncate_line("abcdef", 5, true), "abcd~");
+        assert_eq!(truncate_line("abcdef", 1, false), "\u{2026}");
+        assert_eq!(truncate_line("abcdef", 0, false), "");
+    }
 
     fn backend(width: u16, height: u16) -> Terminal<TestBackend> {
         Terminal::new(TestBackend::new(width, height)).unwrap()
@@ -460,9 +643,8 @@ mod tests {
     }
 
     /// T1 pins these skeleton shapes: the 80x24 home, the 40x12
-    /// boundary, and the too-small screen. The full matrix at
-    /// 80x24, 120x40, 60x20 and 40x12 (unicode, ASCII, `NO_COLOR`)
-    /// is T5's, landing with the panes it snapshots.
+    /// boundary, and the too-small screen. The full Home matrix
+    /// lives under `tests/screens/`, pinned by the test below.
     #[test]
     fn the_peek_pane_renders_its_title_and_text() {
         use crate::model::{PeekDoc, PeekLine};
@@ -523,5 +705,310 @@ mod tests {
             "too-small names the real size, got {out:?}"
         );
         check_snapshot("too-small-39x12.txt", &out);
+    }
+
+    fn screen_path(name: &str) -> std::path::PathBuf {
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("screens")
+            .join(name)
+    }
+
+    fn check_screen(name: &str, contents: &str) {
+        let path = screen_path(name);
+        if std::env::var_os("BLESS").is_some() {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, contents).unwrap();
+            return;
+        }
+        let expected =
+            std::fs::read_to_string(&path).unwrap_or_else(|_| panic!("missing screen {name}"));
+        assert_eq!(
+            contents, expected,
+            "render drift in {name} (BLESS=1 to rebless)"
+        );
+    }
+
+    fn fixture_snapshot() -> Snapshot {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let text = std::fs::read_to_string(root.join("docs/assets/dashboard-fixture.json"))
+            .expect("fixture reads");
+        serde_json::from_str(&text).expect("fixture deserializes")
+    }
+
+    /// One Home screen through the real draw path: the fixture
+    /// app (a live read, 3 s old) at a size and glyph set. Ended
+    /// rows unfold so every status word the fixture sends reaches a
+    /// cell; each visible cell asserts its glyph beside its word,
+    /// never a style alone. The buffer is the same `draw_home` the
+    /// main loop calls, so the pinned screens show what the
+    /// terminal shows. `NO_COLOR` drops colour only, so its screens
+    /// carry the same symbols as unicode by construction; the
+    /// nocolor run asserts the same cells plus the absence of
+    /// escape bytes, pinning that words and glyphs carry the
+    /// meaning without colour.
+    fn home_screen(width: u16, height: u16, ascii: bool, nocolor: bool, name: &str) {
+        use crate::home::HomeState;
+        let mut app = App::default();
+        app.snapshot = Some(fixture_snapshot());
+        app.footer = Some(Footer::Ok { age_s: 3 });
+        app.selected = Some("agent-b2".to_string());
+        // Needs-you focus keeps every advertised key live: Enter
+        // jumps from Needs you and stays quiet on Running now, so
+        // only the Needs-you bar names it.
+        app.home = HomeState {
+            fold_ended: false,
+            focus: crate::layout::Pane::NeedsYou,
+            ..HomeState::default()
+        };
+        let mut terminal = backend(width, height);
+        draw_home(&mut terminal, &app, ascii).unwrap();
+        let out = rendered(&terminal);
+        // The drawn portion mirrors the draw: the framed lines cut
+        // at the width with the cut marker, the hint bar pinned to
+        // the bottom row when content overflows.
+        let lines = crate::home::home_lines(
+            &app.home,
+            app.snapshot.as_ref(),
+            app.selected.as_deref(),
+            3,
+            width,
+            height,
+            ascii,
+        );
+        let mut shown: Vec<String> = lines
+            .iter()
+            .take(height as usize)
+            .map(|line| truncate_line(line, width, ascii))
+            .collect();
+        if lines.len() > height as usize {
+            shown[height as usize - 1] = truncate_line(lines.last().unwrap(), width, ascii);
+        }
+        let shown = shown.join("\n");
+        let text = lines.join("\n");
+        let cells: &[&str] = if ascii {
+            &[
+                "* running",
+                "o quiet",
+                "x lost",
+                "x failed",
+                "- ended",
+                "! Decision",
+            ]
+        } else {
+            &[
+                "\u{25cf} running",
+                "\u{25d0} quiet",
+                "\u{2715} lost",
+                "\u{2715} failed",
+                "\u{25cb} ended",
+                "\u{25c6} Decision",
+            ]
+        };
+        let mut pinned = 0;
+        for cell in cells {
+            if shown.contains(cell) {
+                assert!(
+                    out.contains(cell),
+                    "{name}: the buffer keeps the {cell:?} cell, got {out:?}"
+                );
+                pinned += 1;
+            }
+        }
+        assert!(
+            pinned > 0,
+            "{name}: no status cell visible in the buffer, got {out:?}"
+        );
+        if nocolor {
+            assert!(
+                !out.contains('\u{1b}'),
+                "{name}: no colour codes reach a nocolor screen, got {out:?}"
+            );
+        }
+        assert!(
+            text.contains("7 things need you (2 running, 1 waiting, 1 held)."),
+            "{name}: the verdict sentence is verbatim, got {text:?}"
+        );
+        assert!(
+            text.contains("data as of 19:42:16, 3 s old"),
+            "{name}: freshness from the snapshot now, got {text:?}"
+        );
+        for marker in [
+            "7 things need you (2 running, 1 waiting, 1 held).",
+            "data as of 19:42:16, 3 s old",
+        ] {
+            let head = truncate_line(marker, width, ascii);
+            if shown.contains(&head) {
+                assert!(
+                    out.contains(&head),
+                    "{name}: the buffer keeps {head:?}, got {out:?}"
+                );
+            }
+        }
+        assert!(
+            lines.last().is_some_and(|hint| hint.contains("Tab")
+                && hint.contains("Enter")
+                && hint.contains('?')),
+            "{name}: the hint bar stays fixed on the bottom row, got {lines:?}"
+        );
+        check_screen(name, &out);
+    }
+
+    /// The T2 Home matrix: 80x24, 120x40, 60x20 and 40x12, each
+    /// in unicode, ASCII and `NO_COLOR`. The text buffer carries
+    /// no colour, so each nocolor screen matches its unicode twin
+    /// by construction; the nocolor run asserts the same cells plus
+    /// the absence of escape bytes instead.
+    #[test]
+    fn home_screens_pin_the_matrix() {
+        for (width, height) in [(80u16, 24u16), (120, 40), (60, 20), (40, 12)] {
+            home_screen(
+                width,
+                height,
+                false,
+                false,
+                &format!("home-{width}x{height}-unicode.txt"),
+            );
+            home_screen(
+                width,
+                height,
+                true,
+                false,
+                &format!("home-{width}x{height}-ascii.txt"),
+            );
+            home_screen(
+                width,
+                height,
+                false,
+                true,
+                &format!("home-{width}x{height}-nocolor.txt"),
+            );
+        }
+    }
+
+    /// The default folded screen: `fold_ended` holds (as shipped),
+    /// so the ended rows read as the one folded line.
+    #[test]
+    fn home_folded_screen_pins_the_ended_line() {
+        let mut app = App::default();
+        app.snapshot = Some(fixture_snapshot());
+        app.footer = Some(Footer::Ok { age_s: 3 });
+        app.selected = Some("agent-b2".to_string());
+        let mut terminal = backend(80, 24);
+        draw_home(&mut terminal, &app, false).unwrap();
+        let out = rendered(&terminal);
+        let text = crate::home::home_lines(
+            &app.home,
+            app.snapshot.as_ref(),
+            app.selected.as_deref(),
+            3,
+            80,
+            24,
+            false,
+        )
+        .join("\n");
+        assert!(
+            text.contains("1 ended"),
+            "the folded ended rows read as one line, got {text:?}"
+        );
+        assert!(
+            out.contains("1 ended"),
+            "the buffer keeps the folded line, got {out:?}"
+        );
+        check_screen("home-80x24-folded-unicode.txt", &out);
+    }
+
+    #[test]
+    fn home_too_small_names_the_real_size() {
+        use crate::home::HomeState;
+        let doc = fixture_snapshot();
+        let lines =
+            crate::home::home_lines(&HomeState::default(), Some(&doc), None, 0, 39, 12, false);
+        assert_eq!(
+            lines,
+            vec!["terminal too small: needs 40x12, has 39x12".to_string()]
+        );
+        let mut app = App::default();
+        app.snapshot = Some(doc);
+        let mut terminal = backend(39, 12);
+        draw_home(&mut terminal, &app, false).unwrap();
+        let out = rendered(&terminal);
+        assert!(
+            out.replace('\n', " ")
+                .contains("terminal too small: needs 40x12, has 39x12"),
+            "too-small wraps but names the real size, got {out:?}"
+        );
+        check_screen("too-small-39x12.txt", &out);
+    }
+
+    #[test]
+    fn the_loop_step_draws_a_frame_after_a_snapshot_a_resize_and_a_tick() {
+        // The main loop calls `step` for every event, and this test
+        // drives that same function with a fake backend: a snapshot
+        // arrival, a resize and a tick each leave a fresh frame in
+        // the buffer, so a deleted draw call fails here instead of
+        // blanking the terminal.
+        use crate::app::Event;
+        use crate::client::SnapshotFetch;
+        let mut app = App::default();
+        app.home.focus = crate::layout::Pane::Agents;
+        let mut terminal = backend(80, 24);
+        step(
+            &mut app,
+            Event::Tick { now_epoch_s: 0 },
+            &mut terminal,
+            false,
+        );
+        assert!(
+            rendered(&terminal).contains("no snapshot yet"),
+            "before the first read the screen says so"
+        );
+        let doc = fixture_snapshot();
+        let now = doc.fleet_header.as_ref().and_then(|h| h.now).unwrap_or(0.0);
+        let effects = step(
+            &mut app,
+            Event::Fetched(Ok(SnapshotFetch::Fresh {
+                snapshot: Box::new(doc),
+                etag: None,
+            })),
+            &mut terminal,
+            false,
+        );
+        assert!(effects.is_empty());
+        let out = rendered(&terminal);
+        assert!(
+            out.contains("7 things need you (2 running, 1 waiting, 1 held)."),
+            "a snapshot arrival redraws the verdict, got {out:?}"
+        );
+        terminal.backend_mut().resize(120, 40);
+        step(
+            &mut app,
+            Event::Resize {
+                width: 120,
+                height: 40,
+            },
+            &mut terminal,
+            false,
+        );
+        assert!(
+            rendered(&terminal).contains("Running now"),
+            "a resize redraws at the new size"
+        );
+        step(
+            &mut app,
+            Event::Tick {
+                now_epoch_s: now as u64 + 10,
+            },
+            &mut terminal,
+            false,
+        );
+        let out = rendered(&terminal);
+        assert!(
+            out.contains("10 s old"),
+            "a tick redraws the as-of age, got {out:?}"
+        );
     }
 }

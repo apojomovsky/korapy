@@ -17,7 +17,7 @@ use korapy_tui::app::{self, App, Effect, Event, Footer};
 use korapy_tui::client::{Client, ClientError, SnapshotFetch};
 use korapy_tui::constants::{self, BUILT_API_VERSION, POLL_BACKOFF_MAX_S, POLL_S_DEFAULT};
 use korapy_tui::model::VersionDoc;
-use korapy_tui::render::footer_line;
+use korapy_tui::render::{self, footer_line};
 use korapy_tui::terminal::{self, TerminalGuard};
 use korapy_tui::words;
 
@@ -258,7 +258,8 @@ fn note_version_seen(state: &mut VersionBackoff, done: Instant, fingerprint: &st
 /// loop mirrors `App.etag` into, which the worker re-reads before
 /// every poll, so a manual refetch never leaves the worker sending
 /// a stale tag. The refusal flag has one owner too: the main loop
-/// mirrors `App`'s sticky footer into it after every event.
+/// mirrors `App`'s sticky footer into it after every event. When the
+/// main loop drops the wake sender, the worker exits with it.
 /// The worker's peek inputs: the mirrored ask slot, the explicit
 /// refresh parking slot, and the wake channel the main loop pings
 /// when either changes.
@@ -276,6 +277,7 @@ fn spawn_fetcher(
     refused: Arc<AtomicBool>,
     peek: PeekInputs,
 ) -> thread::JoinHandle<()> {
+    use std::sync::mpsc::RecvTimeoutError;
     thread::spawn(move || {
         // T3: the peek cadence lives here, beside the snapshot poll:
         // the loop wakes on a selection change or an explicit refresh
@@ -304,8 +306,13 @@ fn spawn_fetcher(
             // a fixed sleep per tick: the main loop wakes it when the
             // peek ask changes or an explicit refresh parks, and the
             // timeout bounds every other re-evaluation to the debounce
-            // slice.
-            let _ = peek.wake.recv_timeout(korapy_tui::peek::DEBOUNCE);
+            // slice. When the main loop drops the wake sender, the
+            // worker exits with it.
+            match peek.wake.recv_timeout(korapy_tui::peek::DEBOUNCE) {
+                Ok(()) => {}
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
             // The snapshot-clock anchor for this pass: stamping the
             // next snapshot deadline from here (not from after the
             // peek fetches below) keeps a slow peek from pushing the
@@ -412,15 +419,56 @@ fn spawn_fetcher(
     })
 }
 
-/// The input thread: keypresses into the one channel. T2 owns key
-/// decoding; the skeleton parks the thread so the three-thread
-/// shape (input, fetch worker, ticker) exists over one channel.
+/// Decode one terminal keypress to the key-table string the pure
+/// core resolves (`j`, `gg`, `Ctrl-d`, `Enter`, ...). Anything the
+/// version 1 table never names (Alt chords, function keys, `Left`)
+/// reads as no key, so the core never sees it.
+fn decode_key(key: crossterm::event::KeyEvent) -> Option<String> {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    if key.modifiers.intersects(
+        KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::HYPER | KeyModifiers::META,
+    ) {
+        return None;
+    }
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    match key.code {
+        KeyCode::Enter if !ctrl => Some("Enter".to_string()),
+        KeyCode::Esc if !ctrl => Some("Esc".to_string()),
+        KeyCode::Tab if !ctrl => Some("Tab".to_string()),
+        KeyCode::BackTab => Some("Shift-Tab".to_string()),
+        KeyCode::Up if !ctrl => Some("Up".to_string()),
+        KeyCode::Down if !ctrl => Some("Down".to_string()),
+        KeyCode::PageUp => Some("PgUp".to_string()),
+        KeyCode::PageDown => Some("PgDn".to_string()),
+        KeyCode::Char('c' | 'C') if ctrl => Some("Ctrl-C".to_string()),
+        KeyCode::Char('d' | 'D') if ctrl => Some("Ctrl-d".to_string()),
+        KeyCode::Char('u' | 'U') if ctrl => Some("Ctrl-u".to_string()),
+        KeyCode::Char(c) if !ctrl => Some(c.to_string()),
+        _ => None,
+    }
+}
+
+/// The input thread: keypresses into the one channel. Raw mode (held
+/// by the terminal guard) turns `Ctrl-C` into a key event instead of
+/// a signal, so the core's `QuitNow` arm always quits at once.
 fn spawn_input(tx: Sender<Event>) -> thread::JoinHandle<()> {
-    thread::spawn(move || {
-        let _held = tx;
-        // Park until the process exits: T2 replaces this with the
-        // key reader sending Key and Quit events.
-        thread::park();
+    thread::spawn(move || loop {
+        match crossterm::event::read() {
+            Ok(crossterm::event::Event::Key(key)) => {
+                if let Some(name) = decode_key(key) {
+                    if tx.send(Event::Key { key: name }).is_err() {
+                        return;
+                    }
+                }
+            }
+            Ok(crossterm::event::Event::Resize(width, height)) => {
+                if tx.send(Event::Resize { width, height }).is_err() {
+                    return;
+                }
+            }
+            Ok(_) => {}
+            Err(_) => return,
+        }
     })
 }
 
@@ -511,8 +559,7 @@ fn main() {
             std::process::exit(4);
         }
     };
-    // --ascii and --theme are parsed now and honored in T5.
-    let _ = config.ascii;
+    // --theme is parsed now and honored in T5.
     let _ = config.theme;
     let plain = config.plain || !std::io::stdout().is_terminal();
     if plain {
@@ -537,6 +584,12 @@ fn main() {
         }),
         ..Default::default()
     };
+    // Seed the half-screen height from the real terminal size: the
+    // renderer learns the same size each frame, and the state
+    // mirrors it here so motions match the screen from the start.
+    if let Ok((width, height)) = crossterm::terminal::size() {
+        let _ = app::update(&mut app, Event::Resize { width, height });
+    }
     // The startup version check runs here too (design 2.4): a
     // refusal, a 401 or a warning lands in the footer, a down
     // server keeps the waiting state while the loop below retries.
@@ -581,7 +634,17 @@ fn main() {
             *etag_slot.lock().unwrap() = app.etag.clone();
         }
     }
-    println!("{}", footer_line(&app));
+    // The terminal the loop draws: every event below redraws
+    // through `draw_home`, the same path the snapshot screens pin.
+    let mut terminal =
+        match ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(std::io::stdout())) {
+            Ok(terminal) => terminal,
+            Err(e) => {
+                eprintln!("korapy-tui: cannot take the terminal: {e}");
+                std::process::exit(3);
+            }
+        };
+    let _ = render::draw_home(&mut terminal, &app, config.ascii);
 
     let (tx, rx): (Sender<Event>, Receiver<Event>) = mpsc::channel();
     // T3: the worker's wake channel. The main loop pings it when the
@@ -607,7 +670,7 @@ fn main() {
     // the terminal) before the process exits with the quit code.
     let mut quit_code: Option<i32> = None;
     'events: for event in rx {
-        let mut pending = app::update(&mut app, event);
+        let pending = render::step(&mut app, event, &mut terminal, config.ascii);
         // Mirror the authoritative tag into the worker's slot, so a
         // manual refetch is visible to the next worker poll, the
         // sticky refusal into the worker's mode flag, and the
@@ -630,12 +693,10 @@ fn main() {
         while i < pending.len() {
             match &pending[i] {
                 Effect::FetchSnapshot => {
-                    let etag = app.etag.clone();
-                    // A manual refetch is a direct poll: its schema
-                    // change, if any, joins this batch as a re-check
-                    // instead of absorbing silently.
-                    pending.extend(poll_once(&client, &mut app, etag.as_deref()));
-                    *etag_slot.lock().unwrap() = app.etag.clone();
+                    // A manual refetch wakes the fetch worker: the
+                    // worker re-reads the mirrored tag and polls, so
+                    // no HTTP ever runs on the UI thread.
+                    let _ = wake_tx.send(());
                 }
                 Effect::FetchVersion => {
                     // A snapshot carried a new schema: re-read the
@@ -669,6 +730,10 @@ fn main() {
             }
             i += 1;
         }
+        // Follow-up effects land synchronously above (a version
+        // re-check rewrites the footer), so the frame redraws with
+        // them before the next event.
+        let _ = render::draw_home(&mut terminal, &app, config.ascii);
     }
     drop(_guard);
     if let Some(code) = quit_code {
@@ -685,9 +750,61 @@ fn is_refused(app: &App) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
     use std::thread;
+
+    fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, modifiers)
+    }
+
+    #[test]
+    fn every_version_1_key_decodes_and_nothing_else_reaches_the_core() {
+        use KeyCode::*;
+        let plain = KeyModifiers::NONE;
+        for (code, modifiers, want) in [
+            (Char('j'), plain, "j"),
+            (Char('k'), plain, "k"),
+            (Char('q'), plain, "q"),
+            (Char('G'), plain, "G"),
+            (Char('?'), plain, "?"),
+            (Char('/'), plain, "/"),
+            (Char(':'), plain, ":"),
+            (Char('5'), plain, "5"),
+            (Enter, plain, "Enter"),
+            (Esc, plain, "Esc"),
+            (Tab, plain, "Tab"),
+            (Up, plain, "Up"),
+            (Down, plain, "Down"),
+            (PageUp, plain, "PgUp"),
+            (PageDown, plain, "PgDn"),
+        ] {
+            assert_eq!(decode_key(key(code, modifiers)).as_deref(), Some(want));
+        }
+        assert_eq!(
+            decode_key(key(KeyCode::BackTab, plain)).as_deref(),
+            Some("Shift-Tab")
+        );
+        let ctrl = KeyModifiers::CONTROL;
+        assert_eq!(
+            decode_key(key(KeyCode::Char('c'), ctrl)).as_deref(),
+            Some("Ctrl-C")
+        );
+        assert_eq!(
+            decode_key(key(KeyCode::Char('d'), ctrl)).as_deref(),
+            Some("Ctrl-d")
+        );
+        assert_eq!(
+            decode_key(key(KeyCode::Char('u'), ctrl)).as_deref(),
+            Some("Ctrl-u")
+        );
+        // Kept out of version 1: Alt chords, function keys and the
+        // arrow the table never names never reach the core.
+        assert_eq!(decode_key(key(Char('j'), KeyModifiers::ALT)), None);
+        assert_eq!(decode_key(key(KeyCode::F(1), plain)), None);
+        assert_eq!(decode_key(key(KeyCode::Left, plain)), None);
+    }
 
     fn response(status: &str, body: &str) -> Vec<u8> {
         format!(

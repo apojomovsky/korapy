@@ -59,8 +59,6 @@ CSP = (
     "frame-ancestors 'none'"
 )
 
-STAGES = ["queued", "blocked", "working", "in review", "fixing", "shipping", "merged"]
-AGENT_STATUSES = ["running", "quiet", "lost", "failed", "ended"]
 RETIRED_WORDS = ["stale", "stalled", "active", "live", "unheld", "confirmed", "claimed"]
 
 
@@ -407,8 +405,6 @@ class NextSourceDiscipline(unittest.TestCase):
         # The stages are the server's vocabulary, not a copy of it: a
         # new server stage fails here until the word table learns it.
         self.assertEqual(stages, list(tickets.STAGES))
-        self.assertEqual(STAGES, list(tickets.STAGES))
-        self.assertEqual(keys_of("AGENT_STATUSES"), AGENT_STATUSES)
         self.assertEqual(keys_of("AGENT_STATUSES"), list(dashboard.STATUSES))
         # The kinds are the server's vocabulary, not a copy of it: a new
         # server kind fails here until the word table learns its meaning.

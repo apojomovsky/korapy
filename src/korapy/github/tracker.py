@@ -411,28 +411,21 @@ class GithubTracker:
                 return
             page += 1
 
-    def _feed(self, repo, since):
-        """Every issues-feed payload for ``repo`` since ``since`` (or all).
-
-        Pages until a short page ends the list. A missing or malformed
-        page is a ``TrackerError``, never a partial feed: a truncated
-        feed would read deleted items as still open.
-        """
-        for entries in self._feed_pages(repo, since):
-            for entry in entries:
-                yield entry
-
     def _walk(self, repo, since):
         """One feed walk as ``(items, multi_page)``, else ``TrackerError``.
 
         ``multi_page`` is True when the walk needed more than one page:
         offset paging shifts the later pages when an item updates
-        mid-walk, so the caller re-walks on the settled order.
+        mid-walk, so the caller re-walks on the settled order. Only
+        pages that returned entries count: a listing whose total is an
+        exact multiple of the page size ends in a terminal empty page,
+        which proves nothing shifted.
         """
         found: list[iface.TrackerItem] = []
         pages = 0
         for entries in self._feed_pages(repo, since):
-            pages += 1
+            if entries:
+                pages += 1
             found.extend(self._parse(repo, entry) for entry in entries)
         return found, pages > 1
 

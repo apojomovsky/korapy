@@ -167,6 +167,23 @@ class LimitCodes(unittest.TestCase):
             {"cap", "quota", admission.PROJECT_CEILING, admission.REPO_CAP, admission.TOTAL_FULL},
         )
 
+    def test_limit_codes_agree_with_the_drive_skip_codes(self):
+        from korapy import admission, drivestate
+        from korapy import drive
+
+        self.assertEqual(
+            needsyou.LIMIT_CODES,
+            {
+                drivestate.DAY_CAP_CODE,
+                drivestate.QUOTA_CODE,
+                admission.PROJECT_CEILING,
+                admission.REPO_CAP,
+                admission.TOTAL_FULL,
+            },
+        )
+        self.assertEqual(drive.DAY_CAP_CODE, drivestate.DAY_CAP_CODE)
+        self.assertEqual(drive.QUOTA_CODE, drivestate.QUOTA_CODE)
+
     def test_every_limit_code_names_its_limit(self):
         for code in needsyou.LIMIT_CODES:
             self.assertIsInstance(needsyou.LIMIT_WORDS[code], str)
