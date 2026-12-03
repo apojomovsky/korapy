@@ -232,6 +232,21 @@ A project starved of its share on consecutive passes is recorded
 under the drive dir and announced by the `read-starvation` doctor
 row.
 
+## Default-branch gate
+
+Each dispatch pass reads every driven repository's default-branch
+status once (the branch name, the combined commit status and the
+check runs, cached within the pass) and pauses fresh starts and
+auto-merge for a repository while its default branch is red. An
+unreadable status fails closed for fresh starts and merges and open
+for resumes. A repository with no signal at all (no posted statuses
+and no check runs on the head) reads as unknown: unknown never
+pauses, so a repository without CI never freezes the fleet, and the
+pass reports it as `no signal on the default branch` in `drive
+--plan` while `korapy doctor` carries it in its `drive-branches` row
+until CI posts a signal. There is no setting for this gate: red
+always pauses, unknown never does.
+
 ## Settings
 
 One row per registered setting: the key, its built-in default, and

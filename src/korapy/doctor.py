@@ -1147,6 +1147,35 @@ def check_drive_pass(
     ]
 
 
+def check_branch_unknown(view: Mapping[str, object] | None) -> list[Check]:
+    """The `drive-branches` row: warn while a repo has no CI signal.
+
+    No reading, or the last pass finding every repository with a
+    default-branch signal, carries no row. Otherwise one warn row
+    names the repositories the last pass read as unknown (no posted
+    status and no check run on the default branch head), through the
+    same `no signal on the default branch` wording the pass prints.
+    Warn-only, so the row never flips the exit code on its own:
+    unknown never pauses fresh starts or auto-merge.
+    """
+    if view is None or not isinstance(view, dict):
+        return []
+    repos = view.get("unknown_branches")
+    if not repos:
+        return []
+    if not isinstance(repos, list) or not all(isinstance(repo, str) and repo for repo in repos):
+        return []
+    return [
+        Check(
+            "drive-branches",
+            "warn",
+            f"no signal on the default branch: {', '.join(repos)} "
+            "(unknown never pauses fresh starts or auto-merge)",
+            "add CI checks to the default branch, or ignore: unknown never pauses",
+        )
+    ]
+
+
 def check_day_cap(view: Mapping[str, object] | None, *, now=None) -> list[Check]:
     """The `drive-cap` attention row: fail while the cap is blocking.
 
@@ -1954,6 +1983,7 @@ def run_checks(env: Env, *, now: float | None = None) -> list[Check]:
             now=moment,
             timeout_s=drivestate.SERVICE_TIMEOUT_START_SEC,
         ),
+        *check_branch_unknown(env.pass_view),
         *check_day_cap(env.day_cap_view),
         *check_starvation(env.starvation_view),
         *check_read_starvation(env.read_starvation_view),
@@ -3023,15 +3053,18 @@ def load_merge_auto_report() -> list[MergeAutoSite] | None:
 def load_pass_view() -> dict | None:
     """The drive pass reading for the live report, or None.
 
-    `{"pending_since": at}` names the last `pass_start` with no
-    `pass_end` after it; `{"pending_since": None}` when every pass
-    finished. A missing or unreadable journal is None (no row: with no
-    reading the row cannot judge). Blank and corrupt lines are
-    skipped, the way the area report reads the same journal. Only the
-    live journal is read: a `pass_start` rotated into an archive with
-    no later `pass_end` in range goes quiet, so the row judges the
-    recent window, not the whole history. Only the
-    CLI calls this; tests inject the view directly.
+    `{"pending_since": at, "unknown_branches": [...]}` names the last
+    `pass_start` with no `pass_end` after it (`{"pending_since":
+    None}` when every pass finished) plus the repositories the last
+    pass found with no default-branch signal at all (the last
+    `branch_unknown` event's repo list). A missing or unreadable
+    journal is None (no row: with no reading the row cannot judge).
+    Blank and corrupt lines are skipped, the way the area report
+    reads the same journal. Only the live journal is read: a
+    `pass_start` rotated into an archive with no later `pass_end` in
+    range goes quiet, so the row judges the recent window, not the
+    whole history. Only the CLI calls this; tests inject the view
+    directly.
     """
     try:
         with open(drivestate.journal_path(), encoding="utf-8") as handle:
@@ -3039,6 +3072,7 @@ def load_pass_view() -> dict | None:
     except OSError:
         return None
     pending: float | None = None
+    unknown: list = []
     for line in raw:
         if not line.strip():
             continue
@@ -3056,7 +3090,11 @@ def load_pass_view() -> dict | None:
             pending = float(at)
         elif event == "pass_end":
             pending = None
-    return {"pending_since": pending}
+        elif event == "branch_unknown":
+            repos = entry.get("repos")
+            if isinstance(repos, list) and all(isinstance(repo, str) and repo for repo in repos):
+                unknown = list(repos)
+    return {"pending_since": pending, "unknown_branches": unknown}
 
 
 def load_day_cap_view(resolved=None) -> dict | None:
