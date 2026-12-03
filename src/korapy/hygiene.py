@@ -38,6 +38,7 @@ never a tag, so a tag that moves between plan and apply is still
 removed.
 """
 
+import errno
 import os
 import re
 from dataclasses import dataclass
@@ -1422,6 +1423,90 @@ def plan(
     return tuple(candidates), tuple(notes)
 
 
+#: Errnos that read as somebody else's files: container builds that
+#: ran as root leave files the invoking user cannot delete.
+ROOT_OWNED_ERRNOS = frozenset({errno.EACCES, errno.EPERM})
+
+
+def removal_reason(size, err):
+    """The kept reason for a failed path removal.
+
+    Permission failures read as root-owned files with the fix (run the
+    build container as the invoking user), so one unremovable entry is
+    reported, never fatal. A read-only mount reads as read-only with
+    its own fix: rerunning the container as the invoking user cannot
+    help there. Anything else keeps the error text. The sweep
+    continues either way.
+    """
+    if isinstance(err, OSError) and err.errno == errno.EROFS:
+        return f"read-only filesystem ({size} bytes), remount read-write or drop the rule"
+    if isinstance(err, OSError) and err.errno in ROOT_OWNED_ERRNOS:
+        return f"root-owned files ({size} bytes), run the build container as the invoking user"
+    return str(err) or "removal failed"
+
+
+def find_root_owned(rules, roots, *, stat=os.stat, euid=None):
+    """`["rule <name> (project <repo>): <path>", ...]` for unremovable entries.
+
+    `roots` is `{rule name: realpath}` from `declared_roots`, and the
+    project is each rule's repo. Removal needs write permission on the
+    parent directory, not ownership of the entry itself, so a
+    foreign-owned file directly under a writable root unlinks fine and
+    is not flagged; a foreign-owned directory usually fails the
+    sweep's tree removal, so it is flagged. A user-owned directory
+    holding a foreign-owned entry one level down fails the same way
+    (the observed root-owned log inside a build directory), so the
+    nested entry is flagged too. Only two levels are read: a full
+    walk is too heavy for a health report. Symlinks are never flagged
+    and never followed: unlinking the link itself always succeeds, and
+    descending through one would audit trees outside the declared
+    root. `stat` and `euid` are seams; tests inject fakes, so no test
+    depends on who owns the checkout.
+    """
+    try:
+        me = os.geteuid() if euid is None else euid
+    except (AttributeError, OSError):
+        return []
+    if me == 0:
+        return []
+    found = []
+    for name, root in sorted(roots.items()):
+        rule = rules.get(name)
+        repo = rule.repo if rule is not None else "?"
+        try:
+            names = sorted(os.listdir(root))
+        except OSError:
+            continue
+        for entry in names:
+            path = os.path.join(root, entry)
+            if os.path.islink(path):
+                continue
+            try:
+                owned = stat(path).st_uid == me
+            except OSError:
+                continue
+            if not owned:
+                if os.path.isdir(path):
+                    found.append(f"rule {name} (project {repo}): {path}")
+                continue
+            if not os.path.isdir(path):
+                continue
+            try:
+                children = sorted(os.listdir(path))
+            except OSError:
+                continue
+            for child in children:
+                nested = os.path.join(path, child)
+                if os.path.islink(nested):
+                    continue
+                try:
+                    if stat(nested).st_uid != me:
+                        found.append(f"rule {name} (project {repo}): {nested}")
+                except OSError:
+                    continue
+    return found
+
+
 def _apply_image(candidate, fresh_by_path, *, remove_image, result):
     """Remove one safe image row still safe on a fresh plan, else keep it.
 
@@ -1518,7 +1603,7 @@ def apply(
         try:
             remove(candidate.path)
         except Exception as err:  # noqa: BLE001 - one failure must not stop the rest
-            result.kept.append((candidate.path, str(err) or "removal failed"))
+            result.kept.append((candidate.path, removal_reason(candidate.bytes, err)))
         else:
             result.removed.append(candidate.path)
     return result

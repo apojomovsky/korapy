@@ -408,6 +408,40 @@ class MaxTimeTest(OpsCase):
         self.assertEqual(self.entry(unit)["outcome"], "timed-out")
 
 
+class ScratchTest(OpsCase):
+    """Ticket 1353: each launch gets a per-ticket scratch directory.
+
+    The scratch dir lives under the project's cache base, is exported
+    as the unit's temp directory, and is named in the launched prompt,
+    so probe scratch stays reclaimable by a ticket-keyed hygiene rule.
+    """
+
+    def start(self, number=5, **kwargs):
+        unit, workdir, _ = launch.launch(
+            self.target("lib"),
+            number,
+            "do the thing",
+            title="feat: add the thing",
+            list_fn=self.system.list_fn,
+            run=self.system.run,
+            usage=roomy,
+            host_ledger_fn=self.system.host_ledger_fn,
+            **kwargs,
+        )
+        return unit, workdir
+
+    def test_launch_creates_exports_and_names_the_scratch_dir(self):
+        unit, _workdir = self.start(number=5)
+        scratch = os.path.join(self.tmp, "cache", "lib", "scratch", "5")
+        self.assertTrue(os.path.isdir(scratch))
+        argv = self.system.started[-1]
+        self.assertIn(f"--setenv=TMPDIR={scratch}", argv)
+        self.assertIn(f"--setenv=TEMP={scratch}", argv)
+        self.assertIn(f"--setenv=TMP={scratch}", argv)
+        with open(os.path.join(self.leaf("lib", 5), "prompt.md"), encoding="utf-8") as handle:
+            self.assertIn(scratch, handle.read())
+
+
 class ModelAndRoleTest(OpsCase):
     """Ticket 847: agent rows always carry model, role and title.
 

@@ -40,6 +40,7 @@ ALLOWED = frozenset(
         "title",
         "branch",
         "worktree",
+        "scratch",
         "checks.test",
         "overlay",
         "project_agents_md",
