@@ -248,11 +248,13 @@ row.
 
 Each dispatch pass reads every driven repository's default-branch
 status once (the branch name, the combined commit status and the
-check runs, cached within the pass) and pauses fresh starts and
-auto-merge for a repository while its default branch is red. An
-unreadable status fails closed for fresh starts and merges and open
-for resumes. A repository with no signal at all (no posted statuses
-and no check runs on the head) reads as unknown: unknown never
+check-runs pages: one repo-object read, one combined-status read,
+and one check-runs page per 100 runs on the head) and pauses fresh
+starts and auto-merge for a repository while its default branch is
+red. An unreadable status fails closed for fresh starts and merges
+and open for resumes. A repository with no signal at all (no posted
+statuses and no check runs on the head, including a `success`
+combined status with neither) reads as unknown: unknown never
 pauses, so a repository without CI never freezes the fleet, and the
 pass reports it as `no signal on the default branch` in `drive
 --plan` while `korapy doctor` carries it in its `drive-branches` row

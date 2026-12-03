@@ -732,9 +732,10 @@ class DefaultBranchGreenAdapterTest(unittest.TestCase):
                 green, _ = self.run_branch(state="pending", posted=0, runs=runs)
                 self.assertIs(green, want)
 
-    def test_success_without_runs_stays_green(self):
-        green, _ = self.run_branch(state="success", posted=0, runs=())
-        self.assertTrue(green)
+    def test_success_without_runs_is_unknown(self):
+        green, calls = self.run_branch(state="success", posted=0, runs=())
+        self.assertIsNone(green)
+        self.assertEqual(len(calls), 3)
 
     def test_expected_without_statuses_defers_to_runs(self):
         green, _ = self.run_branch(state="expected", posted=0, runs=[("completed", "success")])
@@ -774,7 +775,7 @@ class DefaultBranchGreenAdapterTest(unittest.TestCase):
         self.assertFalse(green)
         self.assertEqual(len(calls), 3)
 
-    def test_branch_name_is_cached_within_the_forge(self):
+    def test_branch_name_is_read_fresh_each_gate_read(self):
         calls = []
 
         def run(args):
@@ -797,8 +798,8 @@ class DefaultBranchGreenAdapterTest(unittest.TestCase):
         branch_reads = [
             call for call in calls if call == ["api", "repos/acme/app", "--jq", ".default_branch"]
         ]
-        self.assertEqual(len(branch_reads), 1)
-        self.assertEqual(len(calls), 5)
+        self.assertEqual(len(branch_reads), 2)
+        self.assertEqual(len(calls), 6)
 
     def test_bad_check_runs_shape_is_forge_error(self):
         def run(args):

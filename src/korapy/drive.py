@@ -501,10 +501,10 @@ def branch_green_map(repos, forge, cache=None) -> tuple:
     and merges on red and unreadable, and open for resumes and for
     unknown. Never raises. ``calls`` counts the gate reads this call
     spent (one per repository), so the pass summary can show them;
-    each read fans out to up to three GitHub API calls (the repo
-    object for the default-branch name, the combined status, the
-    check runs), with the branch-name read cached on the forge within
-    the pass. With ``forge`` None no reads happen and the
+    each read fans out to one repo-object read for the
+    default-branch name, one combined-status read, and one
+    check-runs page per 100 runs on the head. With ``forge`` None
+    no reads happen and the
     result is empty; both passes only call this when a forge is
     present, so an empty result here never reaches the gate (the
     gate's disabled state is ``branch_green=None``, never ``{}``).
@@ -2452,8 +2452,9 @@ def render(rows, *, label, plan=True, pulls_calls=0, pulls_limited=False, branch
     separately, and skipped rows count toward no kind. The summary
     also names the GitHub calls the pulls lookup spent (`pulls
     calls`) and the default-branch gate reads spent (`branch-green
-    calls`, one gate read per repository, each fanning out to up to
-    three API calls), so a listing regression is visible at once,
+    calls`, one gate read per repository, each fanning out to one
+    repo-object read, one combined-status read, and one check-runs
+    page per 100 runs), so a listing regression is visible at once,
     and flags a lookup that hit its cap (`pulls lookup limited`).
     """
     lines = []

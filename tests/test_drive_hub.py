@@ -1938,15 +1938,14 @@ class InPassForgePriorityTest(unittest.TestCase):
 
 
 class InPassForgeBranchCacheTest(unittest.TestCase):
-    """`in_pass_forge` hands the pass's branch-name cache to the forge."""
+    """`in_pass_forge` keeps no branch-name cache on the forge."""
 
-    def test_threads_the_within_pass_cache(self):
+    def test_builds_a_forge_with_no_branch_name_cache(self):
         from korapy.github import forge as ghforge
 
-        cache: dict = {}
-        forged = drivehub.in_pass_forge(resolved={"github.transport": "gh"}, branch_cache=cache)
+        forged = drivehub.in_pass_forge(resolved={"github.transport": "gh"})
         self.assertIsInstance(forged, ghforge.GithubForge)
-        self.assertIs(forged._branch_cache, cache)
+        self.assertFalse(hasattr(forged, "_branch_cache"))
 
 
 class DriveReclaimVerbTest(unittest.TestCase):
