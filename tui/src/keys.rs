@@ -1,10 +1,10 @@
 //! The one key table: every version 1 key mapped to an action.
 //!
 //! The hint bar and the help overlay are generated from this table,
-//! so the two can never disagree. The bar lists only keys that work
-//! now (the `:` line and `/` search belong to T5, so the table rows
-//! stay mapped but out of the bar until then). Handlers live in
-//! `app`: this module only names the mapping.
+//! so the two can never disagree. The bar lists the movement set;
+//! the `/` search and `:` command line live in the help overlay and
+//! on the prompt row while open. Handlers live in `app`: this
+//! module only names the mapping.
 
 /// Where a keypress applies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -262,7 +262,7 @@ pub const KEY_TABLE: &[KeyBinding] = &[
     KeyBinding {
         mode: Mode::Home,
         key: "?",
-        help: "this help",
+        help: "help",
         action: Action::Help,
     },
 ];
@@ -307,11 +307,11 @@ fn first_key_for(action: Action) -> &'static str {
 /// The hint bar line for one focused pane, generated from the key
 /// table: one `key words` pair per pinned row, so the bar and the
 /// help overlay can never disagree. The move pair reads its keys
-/// from the table's own move rows; the verbs are the shared words
-/// (T5 renames the bar when its `:q :theme :ascii :help` line
-/// lands). Every bar names Tab and `?`; Needs you names Enter for
-/// the jump, Running now for the agent view (T4 names its own
-/// Enter when Limits draws).
+/// from the table's own move rows; the verbs are the shared words.
+/// Every bar names `/` search and the `:` command line at 80
+/// columns and up (the design lists the keys), plus Tab and `?`;
+/// Needs you names Enter for the jump, Running now for the agent
+/// view (T4 names its own Enter when Limits draws).
 pub fn hint_bar(focus: crate::layout::Pane) -> String {
     use crate::layout::Pane;
     let back = format!(
@@ -348,13 +348,20 @@ pub fn hint_bar(focus: crate::layout::Pane) -> String {
         first_key_for(Action::FoldEnded),
         crate::words::FOLD_WORD
     );
+    let search = format!("{} {}", first_key_for(Action::Search), help_for("/"));
+    let command = format!("{} {}", first_key_for(Action::CommandLine), help_for(":"));
     let refetch = format!("{} {}", first_key_for(Action::Refetch), help_for("r"));
     let help = format!("{} {}", first_key_for(Action::Help), help_for("?"));
+    // Single spaces between pairs: the ten pairs must still fit at
+    // 80 columns, where double spaces would cut the trailing keys.
     match focus {
         Pane::NeedsYou => {
-            format!("{back}  {panes}  {moves}  {jump}  {fold}  {refetch}  {help}")
+            format!("{back} {panes} {moves} {jump} {fold} {search} {command} {refetch} {help}")
         }
-        Pane::Agents => format!("{back}  {panes}  {moves}  {open}  {fold}  {refetch}  {help}"),
+        Pane::Agents => {
+            format!("{back} {panes} {moves} {open} {fold} {search} {command} {refetch} {help}")
+        }
+
         Pane::Peek => {
             // `p` closes the open pane now, and Esc returns focus
             // to the list: both ride the bar while Peek holds focus.
@@ -368,14 +375,17 @@ pub fn hint_bar(focus: crate::layout::Pane) -> String {
                 first_key_for(Action::Close),
                 crate::words::BACK_TO_LIST_WORD
             );
-            format!("{back}  {panes}  {peek}  {back_to_list}  {refetch}  {help}")
+            format!("{back} {panes} {peek} {back_to_list} {search} {command} {refetch} {help}")
         }
-        Pane::Limits => format!("{back}  {panes}  {refetch}  {help}"),
+        Pane::Limits => {
+            format!("{back} {panes} {search} {command} {refetch} {help}")
+        }
     }
 }
 
 /// The compact hint bar for narrow terminals (under 80 columns):
-/// the same table keys with no words, so `?` survives the cut.
+/// the same table keys with no words, so `?` survives the cut. The
+/// words drop before the keys: `/` and `:` stay listed.
 pub fn hint_bar_compact(focus: crate::layout::Pane) -> String {
     use Action::*;
     let moves = format!("{}/{}", first_key_for(MoveDown), first_key_for(MoveUp));
@@ -400,6 +410,8 @@ pub fn hint_bar_compact(focus: crate::layout::Pane) -> String {
         }
         crate::layout::Pane::Limits => {}
     }
+    keys.push(first_key_for(Search).to_string());
+    keys.push(first_key_for(CommandLine).to_string());
     keys.push(first_key_for(Refetch).to_string());
     keys.push(first_key_for(Help).to_string());
     keys.join(" ")
@@ -518,12 +530,27 @@ mod tests {
             "the move pair comes from the table, got {bar:?}"
         );
         assert!(
+            bar.contains("/ search"),
+            "the bar lists search at 80 columns and up, got {bar:?}"
+        );
+        assert!(
+            bar.contains(": command"),
+            "the bar lists the command line at 80 columns and up, got {bar:?}"
+        );
+        assert!(
             !bar.contains(":q")
                 && !bar.contains(":theme")
                 && !bar.contains(":ascii")
                 && !bar.contains(":help"),
             "the T5 command preview stays out of the bar, got {bar:?}"
         );
+        for focus in [Pane::Agents, Pane::Peek, Pane::Limits] {
+            let bar = hint_bar(focus);
+            assert!(
+                bar.contains("/ search") && bar.contains(": command"),
+                "{focus:?}: every bar lists search and command, got {bar:?}"
+            );
+        }
     }
 
     #[test]
@@ -570,7 +597,7 @@ mod tests {
         // The full-screen agent view backs out on `q` and closes on
         // Esc, refetches on `r` and names `?`: all from the table.
         let bar = hint_bar_agent();
-        for key in ["q back", "Esc close", "r refetch", "? this help"] {
+        for key in ["q back", "Esc close", "r refetch", "? help"] {
             assert!(bar.contains(key), "the agent bar names {key}, got {bar:?}");
         }
         assert_eq!(hint_text_agent(80), bar);
@@ -604,6 +631,15 @@ mod tests {
         }
         assert!(hint_bar_compact(Pane::NeedsYou).contains("Enter"));
         assert!(hint_bar_compact(Pane::Agents).contains("Enter"));
+        // Words drop before keys below 80 columns, but `/` and `:`
+        // stay listed.
+        for focus in [Pane::NeedsYou, Pane::Agents, Pane::Peek, Pane::Limits] {
+            let bar = hint_bar_compact(focus);
+            assert!(
+                bar.contains('/') && bar.contains(':'),
+                "{focus:?}: the compact bar keeps / and :, got {bar:?}"
+            );
+        }
         assert_eq!(
             hint_text(Pane::NeedsYou, 79),
             hint_bar_compact(Pane::NeedsYou)

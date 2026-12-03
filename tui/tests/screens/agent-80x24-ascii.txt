@@ -21,4 +21,4 @@ Peek: repo-b#7 worker running m1 (following)
 
 
 
-q back  Esc close  r refetch  ? this help
+q back  Esc close  r refetch  ? help
