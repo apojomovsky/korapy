@@ -295,9 +295,10 @@ class TuiSmoke(unittest.TestCase):
         probe.close()
         proc, master = self._spawn_tui(port, poll_s=poll_s)
         try:
-            read_until(master, ENTER_ALTERNATE)
+            seen = read_until(master, ENTER_ALTERNATE)
             stopped_at = time.monotonic()
-            seen = read_until(master, b"Cannot reach the server", timeout_s=30)
+            if b"Cannot reach the server" not in seen:
+                seen += read_until(master, b"Cannot reach the server", timeout_s=30)
             if str(port).encode() not in seen:
                 seen += read_until(master, str(port).encode(), timeout_s=10)
             elapsed = time.monotonic() - stopped_at
@@ -357,9 +358,10 @@ class TuiSmoke(unittest.TestCase):
         probe.close()
         proc, master = self._spawn_tui(port, poll_s=poll_s)
         try:
-            read_until(master, ENTER_ALTERNATE)
+            seen = read_until(master, ENTER_ALTERNATE)
             started_at = time.monotonic()
-            read_until(master, b"retrying in 2 s", timeout_s=30)
+            if b"retrying in 2 s" not in seen:
+                seen += read_until(master, b"retrying in 2 s", timeout_s=30)
             read_until_redrawn_digit(master, 4, timeout_s=30)
             elapsed = time.monotonic() - started_at
             self.assertLessEqual(

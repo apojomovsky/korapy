@@ -1570,6 +1570,24 @@ mod tests {
             &first_miss,
             5,
         );
+        cold_screen(
+            80,
+            24,
+            true,
+            false,
+            "home-cold-80x24-ascii.txt",
+            &first_miss,
+            5,
+        );
+        cold_screen(
+            80,
+            24,
+            false,
+            true,
+            "home-cold-80x24-nocolor.txt",
+            &first_miss,
+            5,
+        );
     }
 
     /// One cold down screen after three missed polls: the header
