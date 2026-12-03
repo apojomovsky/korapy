@@ -9,7 +9,11 @@ after exit. A second case presses ``r`` with a long poll interval
 and proves a snapshot GET reaches the stub within one second.
 A further case stops the stub and proves the Home header names
 the outage within two poll intervals, then clears it when the
-stub returns. Standard library only (``pty``, ``os`` and friends).
+stub returns. A cold-start case launches against a dead port and
+proves the honest empty screen names the sentence and the tried
+address within two poll intervals, then shows Home with no
+residue once the stub appears. Standard library only (``pty``,
+``os`` and friends).
 
 Skips with a message when the binary is missing (``make tui``
 builds it); ``make tui-check`` runs this after the build.
@@ -228,6 +232,66 @@ class TuiSmoke(unittest.TestCase):
                 2 * poll_s + 10,
                 "the header names the outage within two poll intervals "
                 f"({poll_s}s each) plus scheduling slack, took {elapsed:.1f}s",
+            )
+            self._serve_on(port)
+            fresh = read_until(master, b"data as of", timeout_s=60)
+            deadline = time.monotonic() + 4.0
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                ready, _, _ = select.select([master], [], [], remaining)
+                if not ready:
+                    break
+                try:
+                    chunk = os.read(master, 65536)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                fresh += chunk
+            self.assertNotIn(
+                b"Cannot reach the server",
+                fresh,
+                "the recovered header never repeats the sentence",
+            )
+            os.write(master, b"q")
+            code = proc.wait(timeout=10)
+        finally:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        self.assertEqual(code, 0, "q still quits after recovery")
+
+    def test_cold_start_names_the_outage_then_recovers(self):
+        """Down from the very first poll: the honest empty screen.
+
+        With nothing listening, the first failed poll flips the
+        header to the cannot-reach sentence with the tried address
+        within two poll intervals; when the stub appears, the next
+        good poll replaces it with Home and the sentence is gone.
+        """
+        import socket
+
+        poll_s = 2
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+        probe.close()
+        proc, master = self._spawn_tui(port, poll_s=poll_s)
+        try:
+            read_until(master, ENTER_ALTERNATE)
+            stopped_at = time.monotonic()
+            seen = read_until(master, b"Cannot reach the server", timeout_s=30)
+            if str(port).encode() not in seen:
+                seen += read_until(master, str(port).encode(), timeout_s=10)
+            elapsed = time.monotonic() - stopped_at
+            self.assertLessEqual(
+                elapsed,
+                2 * poll_s + 10,
+                "the header names the outage and the address within two poll "
+                f"intervals ({poll_s}s each) plus scheduling slack, took {elapsed:.1f}s",
             )
             self._serve_on(port)
             fresh = read_until(master, b"data as of", timeout_s=60)

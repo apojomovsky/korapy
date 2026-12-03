@@ -554,18 +554,26 @@ fn plain_result(app: &App, ascii: bool) -> (String, i32) {
     if matches!(app.footer, Some(Footer::WrongToken)) {
         return (words::WRONG_TOKEN.to_string(), 3);
     }
+    // No snapshot: the cold down footer names the tried address
+    // when a poll failed; waiting (no poll answered yet) falls
+    // back to the never line.
+    if matches!(app.footer, Some(Footer::Down { .. })) {
+        return (footer_line(app), 3);
+    }
     (words::down_line(words::NEVER), 3)
 }
 
-fn run_plain(client: &Client, ascii: bool, theme: Theme, auto_theme: Theme) -> i32 {
+fn run_plain(client: &Client, ascii: bool, theme: Theme, auto_theme: Theme, poll_s: u64) -> i32 {
     // The startup triple resolves once here: the flag, the theme
     // and the colour depth all land in `App`, and the draw paths
-    // read the stored facts instead of the environment.
+    // read the stored facts instead of the environment. The poll
+    // interval rides along too for the cold down header.
     let depth = theme::detect_depth();
     let mut app = App {
         footer: Some(Footer::Waiting {
             addr: client.addr().to_string(),
         }),
+        poll_s,
         ascii,
         auto_ascii: theme::auto_ascii(),
         auto_theme,
@@ -582,7 +590,14 @@ fn run_plain(client: &Client, ascii: bool, theme: Theme, auto_theme: Theme) -> i
             return 3;
         }
         Startup::Down => {
-            println!("{}", words::down_line(words::NEVER));
+            // The version route never answered: name the tried
+            // address and the poll interval like the cold footer
+            // does, through the same sanitiser.
+            let addr = client.addr().to_string();
+            println!(
+                "{}",
+                words::cannot_reach_at_line(&render::clean(&addr), poll_s.max(1))
+            );
             return 3;
         }
         Startup::Go => {}
@@ -631,7 +646,13 @@ fn main() {
     let auto_ascii = theme::auto_ascii();
     let plain = config.plain || !std::io::stdout().is_terminal();
     if plain {
-        std::process::exit(run_plain(&client, config.ascii, theme, auto_theme));
+        std::process::exit(run_plain(
+            &client,
+            config.ascii,
+            theme,
+            auto_theme,
+            config.poll_s,
+        ));
     }
 
     terminal::install_panic_hook();
@@ -661,6 +682,7 @@ fn main() {
         footer: Some(Footer::Waiting {
             addr: client.addr().to_string(),
         }),
+        poll_s: config.poll_s,
         ascii: config.ascii,
         auto_ascii,
         auto_theme,
@@ -675,7 +697,9 @@ fn main() {
     }
     // The startup version check runs here too (design 2.4): a
     // refusal, a 401 or a warning lands in the footer, a down
-    // server keeps the waiting state while the loop below retries.
+    // server keeps the waiting footer until the first snapshot
+    // poll fails, which flips it to the cold down state naming
+    // the tried address while the loop below retries.
     // A refusal skips the snapshot poll exactly like `run_plain`
     // does and keeps the refusal footer: the sticky guard in `note_fetch`
     // and `update` drops every later snapshot answer, so refused
@@ -1081,6 +1105,7 @@ mod tests {
             footer: Some(Footer::Waiting {
                 addr: client.addr().to_string(),
             }),
+            poll_s: constants::POLL_S_DEFAULT,
             ..Default::default()
         };
         assert!(matches!(startup_version(client, &mut app), Startup::Go));
@@ -1157,7 +1182,16 @@ mod tests {
         let addr = listener.local_addr().unwrap().to_string();
         drop(listener);
         let client = Client::loopback(&addr).expect("loopback client");
-        assert_eq!(run_plain(&client, false, Theme::Dark, Theme::Dark), 3);
+        assert_eq!(
+            run_plain(
+                &client,
+                false,
+                Theme::Dark,
+                Theme::Dark,
+                constants::POLL_S_DEFAULT
+            ),
+            3
+        );
     }
 
     #[test]
@@ -1377,7 +1411,10 @@ mod tests {
         );
         handle.join().unwrap();
         let mut stale = app_with_stale_read();
-        stale.footer = Some(Footer::Down { age_s: 40 });
+        stale.footer = Some(Footer::Down {
+            age_s: 40,
+            addr: None,
+        });
         let (text, code) = plain_result(&stale, false);
         assert_eq!(code, 0);
         assert!(

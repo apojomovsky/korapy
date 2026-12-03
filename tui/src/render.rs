@@ -34,17 +34,28 @@ pub fn clean(text: &str) -> String {
 /// The as-of line from the snapshot's own `now`, with the age the
 /// 1 Hz ticker keeps in the footer.
 fn as_of_line(app: &App) -> String {
-    title_for(app.snapshot.as_ref(), app.footer_age().unwrap_or(0), false)
+    title_for(
+        app.snapshot.as_ref(),
+        app.footer_age().unwrap_or(0),
+        false,
+        None,
+    )
 }
 
 /// The down sentence for the app state, if the server is down: the
 /// one sentence every surface names, so Home, the agent view and
-/// `--plain` can never disagree. Before the first read it reads
-/// `never`; after that it names the last-good age.
+/// `--plain` can never disagree. Before the first read it names the
+/// tried address and the poll interval; after that it names the
+/// last-good age.
 fn down_sentence(app: &App) -> Option<String> {
     match &app.footer {
+        Some(Footer::Down {
+            addr: Some(addr), ..
+        }) if app.snapshot.is_none() => {
+            Some(words::cannot_reach_at_line(&clean(addr), app.poll_s.max(1)))
+        }
         Some(Footer::Down { .. }) if app.snapshot.is_none() => Some(words::down_line(words::NEVER)),
-        Some(Footer::Down { age_s }) => Some(words::down_line(&words::age_ago(*age_s))),
+        Some(Footer::Down { age_s, .. }) => Some(words::down_line(&words::age_ago(*age_s))),
         _ => None,
     }
 }
@@ -55,7 +66,14 @@ fn down_sentence(app: &App) -> Option<String> {
 /// the title keeps the host beside the down sentence: the last good
 /// read stays named while the sentence says how long ago it read,
 /// so a frozen dashboard reads as down, never as merely old.
-pub(crate) fn title_for(snapshot: Option<&Snapshot>, age_s: u64, down: bool) -> String {
+/// Before the first read the cold address rides along instead: the
+/// header names the tried address and the poll interval.
+pub(crate) fn title_for(
+    snapshot: Option<&Snapshot>,
+    age_s: u64,
+    down: bool,
+    cold: Option<(&str, u64)>,
+) -> String {
     match snapshot {
         Some(doc) => {
             if down {
@@ -87,7 +105,14 @@ pub(crate) fn title_for(snapshot: Option<&Snapshot>, age_s: u64, down: bool) -> 
                 None => format!("{}  {}--", words::UNKNOWN_HOST, words::DATA_AS_OF),
             }
         }
-        None => words::NO_SNAPSHOT_YET.to_string(),
+        None => {
+            if down {
+                if let Some((addr, retry_s)) = cold {
+                    return words::cannot_reach_at_line(&clean(addr), retry_s.max(1));
+                }
+            }
+            words::NO_SNAPSHOT_YET.to_string()
+        }
     }
 }
 
@@ -299,6 +324,19 @@ fn draw_agent(frame: &mut ratatui::Frame<'_>, app: &App, ascii: bool, width: u16
 /// when the read is not live (down, warning, wrong token). With no
 /// snapshot at all the footer line stands alone, like the waiting
 /// screen does.
+/// The cold down address for the Home frame, when the server is
+/// down before the first read: the tried address and the poll
+/// interval. Warm outages carry no address; live and waiting
+/// states carry none either.
+fn cold_info(app: &App) -> Option<(&str, u64)> {
+    match &app.footer {
+        Some(Footer::Down {
+            addr: Some(addr), ..
+        }) if app.snapshot.is_none() => Some((addr.as_str(), app.poll_s.max(1))),
+        _ => None,
+    }
+}
+
 pub fn plain_lines(app: &App, ascii: bool) -> Vec<String> {
     let ascii = theme::resolve_ascii(ascii, app.ascii, app.auto_ascii);
     let Some(snapshot) = app.snapshot.as_ref() else {
@@ -312,6 +350,7 @@ pub fn plain_lines(app: &App, ascii: bool) -> Vec<String> {
         app.selected.as_deref(),
         age_s,
         down,
+        None,
         ascii,
     );
     match &app.footer {
@@ -459,6 +498,7 @@ pub fn draw_home<B: Backend>(
         let selected = app.selected.as_deref();
         let age_s = app.footer_age().unwrap_or(0);
         let down = matches!(app.footer, Some(crate::app::Footer::Down { .. }));
+        let cold = cold_info(app);
         let peek = peek_lines(app, width as usize, ascii);
         let fr = crate::home::home_frame(
             &app.home,
@@ -466,6 +506,7 @@ pub fn draw_home<B: Backend>(
             selected,
             age_s,
             down,
+            cold,
             width,
             height,
             ascii,
@@ -836,7 +877,10 @@ mod tests {
     #[test]
     fn the_down_footer_names_the_last_good_age() {
         let mut app = app_with_read();
-        app.footer = Some(Footer::Down { age_s: 40 });
+        app.footer = Some(Footer::Down {
+            age_s: 40,
+            addr: None,
+        });
         let line = footer_line(&app);
         assert!(
             line.contains("Cannot reach the server") && line.contains("40 s ago"),
@@ -847,7 +891,10 @@ mod tests {
     #[test]
     fn the_down_footer_before_the_first_read_names_never() {
         let mut app = App::default();
-        app.footer = Some(Footer::Down { age_s: 0 });
+        app.footer = Some(Footer::Down {
+            age_s: 0,
+            addr: None,
+        });
         assert_eq!(
             footer_line(&app),
             "Cannot reach the server; showing data from never."
@@ -1192,6 +1239,7 @@ mod tests {
             app.selected.as_deref(),
             3,
             false,
+            None,
             width,
             height,
             ascii,
@@ -1313,7 +1361,10 @@ mod tests {
     fn down_app() -> App {
         let mut app = App::default();
         app.snapshot = Some(fixture_snapshot());
-        app.footer = Some(Footer::Down { age_s: 40 });
+        app.footer = Some(Footer::Down {
+            age_s: 40,
+            addr: None,
+        });
         app.selected = Some("agent-b2".to_string());
         app.home = crate::home::HomeState {
             fold_ended: false,
@@ -1339,6 +1390,7 @@ mod tests {
             app.selected.as_deref(),
             40,
             true,
+            None,
             width,
             height,
             ascii,
@@ -1391,6 +1443,147 @@ mod tests {
         down_screen(80, 24, true, false, "home-down-80x24-ascii.txt");
         down_screen(80, 24, false, true, "home-down-80x24-nocolor.txt");
         down_screen(120, 40, false, false, "home-down-120x40-unicode.txt");
+    }
+
+    /// A cold down app: no snapshot yet, the first poll failed, so
+    /// the footer carries the tried address and the poll interval.
+    /// The outage screens read what the terminal reads.
+    fn cold_app() -> App {
+        let mut app = App::default();
+        app.poll_s = 5;
+        app.footer = Some(Footer::Down {
+            age_s: 0,
+            addr: Some("127.0.0.1:8420".to_string()),
+        });
+        app
+    }
+
+    /// One cold down Home screen through the real draw path: the
+    /// header names the tried address and the retry once, the body
+    /// says what to do in one line, the list fallbacks stay out,
+    /// and the buffer keeps the header cell (truncated with the
+    /// shared marker at narrow widths). Stored under
+    /// `tests/screens/` beside the warm down matrix.
+    fn cold_screen(width: u16, height: u16, ascii: bool, nocolor: bool, name: &str) {
+        let app = cold_app();
+        let mut terminal = backend(width, height);
+        draw_home(&mut terminal, &app, ascii).unwrap();
+        let out = rendered(&terminal);
+        let cold = Some(("127.0.0.1:8420", 5));
+        let text = crate::home::home_lines(
+            &app.home,
+            app.snapshot.as_ref(),
+            app.selected.as_deref(),
+            0,
+            true,
+            cold,
+            width,
+            height,
+            ascii,
+            &[],
+            "",
+        )
+        .join("\n");
+        let sentence = "Cannot reach the server at 127.0.0.1:8420; retrying in 5 s.";
+        assert!(
+            text.contains(sentence),
+            "{name}: the header names the address and the retry, got {text:?}"
+        );
+        assert_eq!(
+            text.matches("Cannot reach the server").count(),
+            1,
+            "{name}: the outage reads once, got {text:?}"
+        );
+        assert!(
+            text.contains(words::TUNNEL_HINT),
+            "{name}: the body says what to do, got {text:?}"
+        );
+        assert!(
+            !text.contains(words::LIST_FAILED),
+            "{name}: no list-failed line, got {text:?}"
+        );
+        assert!(
+            !text.contains(words::AGENTS_FAILED),
+            "{name}: no agent-list-failed line, got {text:?}"
+        );
+        let head = truncate_line(sentence, width, ascii);
+        assert!(
+            out.contains(&head),
+            "{name}: the buffer keeps the header, got {out:?}"
+        );
+        if ascii {
+            assert!(
+                out.is_ascii(),
+                "{name}: the ascii screen stays ascii, got {out:?}"
+            );
+        }
+        if nocolor {
+            assert!(
+                !out.contains('\u{1b}'),
+                "{name}: no colour codes reach a nocolor screen, got {out:?}"
+            );
+        }
+        check_screen(name, &out);
+    }
+
+    /// The cold down matrix: 80x24, 120x40 and 60x20. The author
+    /// reads each stored screen.
+    #[test]
+    fn cold_screens_pin_the_honest_empty_screen() {
+        cold_screen(80, 24, false, false, "home-cold-80x24-unicode.txt");
+        cold_screen(120, 40, false, false, "home-cold-120x40-unicode.txt");
+        cold_screen(60, 20, false, false, "home-cold-60x20-unicode.txt");
+    }
+
+    #[test]
+    fn the_cold_agent_view_names_the_outage_once() {
+        use crate::app::Screen;
+        let mut app = cold_app();
+        app.screen = Screen::Agent;
+        let mut terminal = backend(80, 24);
+        draw_home(&mut terminal, &app, false).unwrap();
+        let out = rendered(&terminal);
+        assert_eq!(
+            out.matches("Cannot reach the server").count(),
+            1,
+            "the cold agent view names the outage once, got {out:?}"
+        );
+        assert!(
+            out.contains("127.0.0.1:8420"),
+            "the cold agent view keeps the address, got {out:?}"
+        );
+        app.snapshot = Some(fixture_snapshot());
+        app.footer = Some(Footer::Ok { age_s: 3 });
+        let mut live = backend(80, 24);
+        draw_home(&mut live, &app, false).unwrap();
+        let live_out = rendered(&live);
+        assert!(
+            !live_out.contains("Cannot reach the server"),
+            "a recovered agent view names no outage, got {live_out:?}"
+        );
+    }
+
+    #[test]
+    fn the_cold_title_leaves_no_down_tail_on_recovery() {
+        // The cold title runs longer than the as-of title; drawing
+        // live over cold on one backend must clear the old tail
+        // cells, so the first success replaces it with no residue.
+        let mut app = cold_app();
+        let mut terminal = backend(80, 24);
+        draw_home(&mut terminal, &app, false).unwrap();
+        app.snapshot = Some(fixture_snapshot());
+        app.footer = Some(Footer::Ok { age_s: 3 });
+        draw_home(&mut terminal, &app, false).unwrap();
+        let first = rendered(&terminal)
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        assert_eq!(
+            first.trim_end(),
+            "host-1  data as of 19:42:16, 3 s old",
+            "no cold tail survives recovery, got {first:?}"
+        );
     }
 
     #[test]
@@ -1469,6 +1662,7 @@ mod tests {
             app.selected.as_deref(),
             3,
             false,
+            None,
             80,
             24,
             false,
@@ -1722,6 +1916,7 @@ mod tests {
             None,
             0,
             false,
+            None,
             39,
             12,
             false,
@@ -1894,6 +2089,7 @@ mod tests {
             app.selected.as_deref(),
             0,
             false,
+            None,
             80,
             24,
             false,
@@ -1907,6 +2103,7 @@ mod tests {
             app.selected.as_deref(),
             0,
             false,
+            None,
             80,
             24,
             false,
@@ -1919,6 +2116,7 @@ mod tests {
             app.selected.as_deref(),
             0,
             false,
+            None,
             80,
             24,
             false,

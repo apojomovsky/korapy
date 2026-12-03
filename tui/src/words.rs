@@ -48,6 +48,14 @@ pub const LOOP_PAUSED: &str = "Loop paused";
 pub const DATA_AS_OF: &str = "data as of ";
 /// The down-state sentence.
 pub const CANNOT_REACH: &str = "Cannot reach the server; showing data from ";
+/// The cold down-state stem: no snapshot yet, so the header names
+/// the address it is trying and the poll interval before the next
+/// try. The address rides through `render::clean` at the call site,
+/// never raw.
+pub const CANNOT_REACH_AT: &str = "Cannot reach the server at";
+/// The cold down-state body: one line saying what to do. Names no
+/// host, only the local server and its tunnel.
+pub const TUNNEL_HINT: &str = "Is the dashboard server running, or the SSH tunnel up?";
 /// The age word before any read.
 pub const NEVER: &str = "never";
 /// The no-snapshot-yet screen state (design 2.4).
@@ -219,6 +227,14 @@ pub fn ended_line(count: usize) -> String {
 /// The down line for an age phrase (`never`, `3 s ago`).
 pub fn down_line(age: &str) -> String {
     format!("{CANNOT_REACH}{age}.")
+}
+
+/// The cold down line: no snapshot yet, so the header names the
+/// address and the poll interval (`Cannot reach the server at
+/// 127.0.0.1:8420; retrying in 5 s.`). The caller cleans the
+/// address first; this only formats.
+pub fn cannot_reach_at_line(addr: &str, retry_s: u64) -> String {
+    format!("{CANNOT_REACH_AT} {addr}; retrying in {retry_s} s.")
 }
 
 /// The fresh-stamp age word, mirroring the web's `formatAge` and

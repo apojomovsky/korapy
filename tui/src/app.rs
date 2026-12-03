@@ -30,7 +30,8 @@ pub enum Screen {
 }
 
 /// Footer state: ok (with the as-of age), down (with the last-good
-/// as-of time), or a schema warning.
+/// as-of time, or the tried address before the first read), or a
+/// schema warning.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Footer {
     /// No snapshot yet; names the address it is trying.
@@ -43,10 +44,13 @@ pub enum Footer {
         /// Seconds since the snapshot's own `now`.
         age_s: u64,
     },
-    /// Down, retrying with backoff; keeps the last-good as-of time.
+    /// Down, retrying with backoff; keeps the last-good as-of time,
+    /// or the tried address before the first read.
     Down {
         /// Seconds since the last good snapshot's `now`.
         age_s: u64,
+        /// The address being tried; set before the first read.
+        addr: Option<String>,
     },
     /// The schema moved under this binary, with the as-of age the
     /// ticker keeps fresh.
@@ -122,6 +126,10 @@ pub struct App {
     pub auto_ascii: bool,
     /// The limits slot: a later ticket owns its pane.
     pub limits: LimitsState,
+    /// The snapshot poll interval in seconds, carried for the cold
+    /// down header (`retrying in N s`). Set once at startup from the
+    /// parsed config alongside the address in the waiting footer.
+    pub poll_s: u64,
     /// The footer state.
     pub footer: Option<Footer>,
     /// Whether the program asked to quit.
@@ -224,7 +232,7 @@ fn update_event(app: &mut App, event: Event) -> Vec<Effect> {
             let age_s = app.as_of_age(now_epoch_s);
             match &mut app.footer {
                 Some(Footer::Ok { age_s: slot })
-                | Some(Footer::Down { age_s: slot })
+                | Some(Footer::Down { age_s: slot, .. })
                 | Some(Footer::SchemaWarning { age_s: slot, .. }) => *slot = age_s,
                 _ => {}
             }
@@ -912,7 +920,7 @@ impl App {
     pub fn footer_age(&self) -> Option<u64> {
         match &self.footer {
             Some(Footer::Ok { age_s })
-            | Some(Footer::Down { age_s })
+            | Some(Footer::Down { age_s, .. })
             | Some(Footer::SchemaWarning { age_s, .. }) => Some(*age_s),
             _ => None,
         }
@@ -1030,18 +1038,34 @@ impl App {
                 // poll must not flip it back to the down state. A
                 // schema warning survives a miss the same way, or the
                 // next same-schema success would settle on ok with no
-                // re-check and the warning would be lost. And before
-                // the first read the waiting line stays: a failed
-                // first poll must not flip waiting to down.
-                let waiting_for_first =
-                    self.snapshot.is_none() && matches!(self.footer, Some(Footer::Waiting { .. }));
+                // re-check and the warning would be lost. Before the
+                // first read the waiting line flips to the cold down
+                // state, carrying the tried address so the honest
+                // empty screen names it; the first success replaces
+                // the whole footer with ok, leaving no residue.
+                if self.snapshot.is_none() {
+                    if let Some(Footer::Waiting { addr }) = self.footer.clone() {
+                        self.footer = Some(Footer::Down {
+                            age_s: 0,
+                            addr: Some(addr),
+                        });
+                        return Vec::new();
+                    }
+                }
                 let sticky = matches!(
                     self.footer,
                     Some(Footer::WrongToken) | Some(Footer::SchemaWarning { .. })
                 );
-                if !sticky && !waiting_for_first {
+                if !sticky {
+                    // Before the first read the tried address rides
+                    // along across further misses, so the empty
+                    // screen keeps naming it until the first success.
+                    let addr = match &self.footer {
+                        Some(Footer::Down { addr, .. }) if self.snapshot.is_none() => addr.clone(),
+                        _ => None,
+                    };
                     let age_s = self.footer_age().unwrap_or(0);
-                    self.footer = Some(Footer::Down { age_s });
+                    self.footer = Some(Footer::Down { age_s, addr });
                 }
             }
         }
@@ -1318,7 +1342,13 @@ mod tests {
         update(&mut app, Event::Tick { now_epoch_s: 1040 });
         assert_eq!(app.footer, Some(Footer::Ok { age_s: 40 }));
         app.note_fetch(Err(ClientError::Down("refused".to_string())));
-        assert_eq!(app.footer, Some(Footer::Down { age_s: 40 }));
+        assert_eq!(
+            app.footer,
+            Some(Footer::Down {
+                age_s: 40,
+                addr: None
+            })
+        );
         assert_eq!(app.missed, 1);
         assert!(
             app.snapshot.as_ref().is_some_and(|doc| doc
@@ -1350,9 +1380,21 @@ mod tests {
         update(&mut app, Event::Tick { now_epoch_s: 1040 });
         assert_eq!(app.footer, Some(Footer::Ok { age_s: 40 }));
         app.note_fetch(Err(crate::client::ClientError::Down("refused".to_string())));
-        assert_eq!(app.footer, Some(Footer::Down { age_s: 40 }));
+        assert_eq!(
+            app.footer,
+            Some(Footer::Down {
+                age_s: 40,
+                addr: None
+            })
+        );
         update(&mut app, Event::Tick { now_epoch_s: 1050 });
-        assert_eq!(app.footer, Some(Footer::Down { age_s: 50 }));
+        assert_eq!(
+            app.footer,
+            Some(Footer::Down {
+                age_s: 50,
+                addr: None
+            })
+        );
         assert!(app.snapshot.is_some(), "a tick never blanks the panes");
     }
 
@@ -1904,6 +1946,7 @@ mod tests {
                     app.selected.as_deref(),
                     0,
                     false,
+                    None,
                     width,
                     height,
                     false,
@@ -2308,7 +2351,10 @@ mod tests {
         // warning or a refusal back to ok. Without a snapshot `now`
         // the carried age has nothing to derive from, so it stays.
         for footer in [
-            Footer::Down { age_s: 7 },
+            Footer::Down {
+                age_s: 7,
+                addr: None,
+            },
             Footer::WrongToken,
             Footer::SchemaWarning {
                 line: "schema newer than this TUI".to_string(),
@@ -2688,26 +2734,55 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_first_poll_keeps_waiting() {
-        use crate::client::ClientError;
+    fn a_failed_first_poll_names_the_address_until_recovery() {
+        use crate::client::{ClientError, SnapshotFetch};
         use crate::render::footer_line;
-        // Startup sets the waiting footer; the first poll failing
-        // must not flip it to down before any read happened.
+        // Startup sets the waiting footer with the poll interval;
+        // the first failed poll flips it to the cold down state
+        // carrying the tried address, a second miss keeps it, and
+        // the first success clears it with no residue.
         let mut app = App {
             footer: Some(Footer::Waiting {
                 addr: "127.0.0.1:8420".to_string(),
             }),
+            poll_s: 2,
             ..Default::default()
         };
         app.note_fetch(Err(ClientError::Down("refused".to_string())));
         assert_eq!(app.missed, 1, "the miss still counts");
-        assert!(
-            matches!(app.footer, Some(Footer::Waiting { .. })),
-            "waiting survives the failed first poll"
+        assert_eq!(
+            app.footer,
+            Some(Footer::Down {
+                age_s: 0,
+                addr: Some("127.0.0.1:8420".to_string()),
+            }),
+            "the failed first poll carries the address into down"
         );
+        let line = footer_line(&app);
         assert!(
-            footer_line(&app).contains("no snapshot yet (trying"),
-            "the screen still names the address it tries, got {:?}",
+            line.contains("Cannot reach the server at")
+                && line.contains("127.0.0.1:8420")
+                && line.contains("retrying in 2 s."),
+            "the footer names the address and the retry, got {line:?}"
+        );
+        app.note_fetch(Err(ClientError::Down("refused".to_string())));
+        assert_eq!(
+            app.footer,
+            Some(Footer::Down {
+                age_s: 0,
+                addr: Some("127.0.0.1:8420".to_string()),
+            }),
+            "a second miss keeps the address"
+        );
+        app.note_fetch(Ok(SnapshotFetch::Fresh {
+            snapshot: Box::new(Snapshot::default()),
+            etag: None,
+        }));
+        assert_eq!(app.footer, Some(Footer::Ok { age_s: 0 }));
+        assert_eq!(app.missed, 0);
+        assert!(
+            !footer_line(&app).contains("Cannot reach the server"),
+            "the first success clears the sentence, got {:?}",
             footer_line(&app)
         );
     }

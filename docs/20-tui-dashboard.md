@@ -291,9 +291,11 @@ capped backoff (the poll interval doubling to at most 30 s,
 reset on the first success). It never blanks the panes, never
 shows a zero fleet as truth, and never exits on a failed poll:
 `korapy serve` being restarted is a normal event. Before the
-first success the screen reads no snapshot yet and names the
-address it is trying; `--plain` and the skeleton screen keep the
-sentence in the footer line. A failed `/v1/peek` degrades only its own
+first success there are no panes to keep, so the screen reads
+an honest empty instead: the header says the server cannot be
+reached at the tried address with the poll interval, the body
+says what to do in one line, and the list-fallback lines stay
+out; `--plain` prints the same sentence and exits 3. A failed `/v1/peek` degrades only its own
 pane (section 1.1); the Home panes keep their as-of time. The
 footer always distinguishes three states in words: ok (with the
 as-of age), down (with the last-good as-of time), and schema
@@ -367,7 +369,9 @@ from the web, unchanged:
 - `data as of HH:MM:SS, N s old` for freshness, and `old data`
   beside a card whose reading the server marked old.
 - `Cannot reach the server; showing data from N ago.` for the
-  down state.
+  down state with data, and `Cannot reach the server at ADDR;
+  retrying in N s.` with the tunnel hint below it for the down
+  state before the first read.
 - `Wrong token: this server answered 401.` for a 401 answer.
 
 Ban on screen: `stale`, `stalled`, `active`, `live`, `unheld`,
