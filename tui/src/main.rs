@@ -1357,6 +1357,11 @@ mod tests {
             text.contains("Cannot reach the server") && text.contains("Running now"),
             "a stale read keeps the panes and names the down age, got {text:?}"
         );
+        assert_eq!(
+            text.matches("Cannot reach the server").count(),
+            1,
+            "the down sentence reads once, in the title, got {text:?}"
+        );
     }
 
     fn app_with_stale_read() -> App {

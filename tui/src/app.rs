@@ -1309,6 +1309,39 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_poll_sets_down_and_a_good_poll_clears_it() {
+        // The core contract behind the Home header: the first
+        // failed poll keeps the last good snapshot and names the
+        // outage; the first success clears it with no residue.
+        use crate::client::{ClientError, SnapshotFetch};
+        let mut app = app_with_now(1000.0);
+        update(&mut app, Event::Tick { now_epoch_s: 1040 });
+        assert_eq!(app.footer, Some(Footer::Ok { age_s: 40 }));
+        app.note_fetch(Err(ClientError::Down("refused".to_string())));
+        assert_eq!(app.footer, Some(Footer::Down { age_s: 40 }));
+        assert_eq!(app.missed, 1);
+        assert!(
+            app.snapshot.as_ref().is_some_and(|doc| doc
+                .fleet_header
+                .as_ref()
+                .is_some_and(|header| header.host.as_deref() == Some("host-1"))),
+            "a failed poll keeps the last good data"
+        );
+        app.note_fetch(Ok(SnapshotFetch::Fresh {
+            snapshot: Box::new(Snapshot::default()),
+            etag: None,
+        }));
+        assert_eq!(app.footer, Some(Footer::Ok { age_s: 0 }));
+        assert_eq!(app.missed, 0);
+        assert!(
+            app.snapshot
+                .as_ref()
+                .is_some_and(|doc| doc.fleet_header.is_none()),
+            "a good poll replaces the snapshot, keeping no residue"
+        );
+    }
+
+    #[test]
     fn the_down_footer_keeps_counting_while_data_ages() {
         // Data 40 s old reads 40 s old, and the down age keeps
         // counting across ticks: the age always derives from the
@@ -1850,6 +1883,7 @@ mod tests {
                     app.snapshot.as_ref(),
                     app.selected.as_deref(),
                     0,
+                    false,
                     width,
                     height,
                     false,

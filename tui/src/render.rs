@@ -34,35 +34,59 @@ pub fn clean(text: &str) -> String {
 /// The as-of line from the snapshot's own `now`, with the age the
 /// 1 Hz ticker keeps in the footer.
 fn as_of_line(app: &App) -> String {
-    title_for(app.snapshot.as_ref(), app.footer_age().unwrap_or(0))
+    title_for(app.snapshot.as_ref(), app.footer_age().unwrap_or(0), false)
+}
+
+/// The down sentence for the app state, if the server is down: the
+/// one sentence every surface names, so Home, the agent view and
+/// `--plain` can never disagree. Before the first read it reads
+/// `never`; after that it names the last-good age.
+fn down_sentence(app: &App) -> Option<String> {
+    match &app.footer {
+        Some(Footer::Down { .. }) if app.snapshot.is_none() => Some(words::down_line(words::NEVER)),
+        Some(Footer::Down { age_s }) => Some(words::down_line(&words::age_ago(*age_s))),
+        _ => None,
+    }
 }
 
 /// The title line for a snapshot and an as-of age: the host plus
 /// the freshness the ticker keeps. T2's Home title shares this one
-/// function with the footer, so the two can never disagree.
-pub(crate) fn title_for(snapshot: Option<&Snapshot>, age_s: u64) -> String {
+/// function with the footer, so the two can never disagree. Down,
+/// the title keeps the host beside the down sentence: the last good
+/// read stays named while the sentence says how long ago it read,
+/// so a frozen dashboard reads as down, never as merely old.
+pub(crate) fn title_for(snapshot: Option<&Snapshot>, age_s: u64, down: bool) -> String {
     match snapshot {
-        Some(doc) => match &doc.fleet_header {
-            Some(header) => {
-                let host = clean(header.host.as_deref().unwrap_or(words::UNKNOWN_HOST));
-                // The clock text is server text too: it runs
-                // through the same clean as the host, so an
-                // escape sequence in `now_iso` can never move the
-                // cursor or the terminal state.
-                let when = header
-                    .now_iso
-                    .as_deref()
-                    .and_then(|iso| iso.split('T').nth(1))
-                    .map(|time| clean(time.split('.').next().unwrap_or("--")))
-                    .unwrap_or_else(|| "--".to_string());
-                format!(
-                    "{host}  {}{when}, {}",
-                    words::DATA_AS_OF,
-                    words::age_old(age_s)
-                )
+        Some(doc) => {
+            if down {
+                let host = match &doc.fleet_header {
+                    Some(header) => clean(header.host.as_deref().unwrap_or(words::UNKNOWN_HOST)),
+                    None => words::UNKNOWN_HOST.to_string(),
+                };
+                return format!("{host}  {}", words::down_line(&words::age_ago(age_s)));
             }
-            None => format!("{}  {}--", words::UNKNOWN_HOST, words::DATA_AS_OF),
-        },
+            match &doc.fleet_header {
+                Some(header) => {
+                    let host = clean(header.host.as_deref().unwrap_or(words::UNKNOWN_HOST));
+                    // The clock text is server text too: it runs
+                    // through the same clean as the host, so an
+                    // escape sequence in `now_iso` can never move the
+                    // cursor or the terminal state.
+                    let when = header
+                        .now_iso
+                        .as_deref()
+                        .and_then(|iso| iso.split('T').nth(1))
+                        .map(|time| clean(time.split('.').next().unwrap_or("--")))
+                        .unwrap_or_else(|| "--".to_string());
+                    format!(
+                        "{host}  {}{when}, {}",
+                        words::DATA_AS_OF,
+                        words::age_old(age_s)
+                    )
+                }
+                None => format!("{}  {}--", words::UNKNOWN_HOST, words::DATA_AS_OF),
+            }
+        }
         None => words::NO_SNAPSHOT_YET.to_string(),
     }
 }
@@ -74,9 +98,13 @@ pub(crate) fn title_for(snapshot: Option<&Snapshot>, age_s: u64) -> String {
 /// only, never the refused data.
 pub fn footer_line(app: &App) -> String {
     match &app.footer {
-        Some(Footer::Waiting { addr }) => words::waiting_line(addr),
-        Some(Footer::Down { .. }) if app.snapshot.is_none() => words::down_line(words::NEVER),
-        Some(Footer::Down { age_s }) => words::down_line(&words::age_ago(*age_s)),
+        // The address is operator config, not screen text: it runs
+        // through the same clean as every server string, so a
+        // control byte there can never move the cursor either.
+        Some(Footer::Waiting { addr }) => words::waiting_line(&clean(addr)),
+        Some(Footer::Down { .. }) => {
+            down_sentence(app).unwrap_or_else(|| words::down_line(words::NEVER))
+        }
         Some(Footer::WrongToken) => words::WRONG_TOKEN.to_string(),
         Some(Footer::SchemaWarning { line, .. }) => {
             format!("{}  {line}", as_of_line(app))
@@ -227,10 +255,15 @@ fn draw_agent(frame: &mut ratatui::Frame<'_>, app: &App, ascii: bool, width: u16
         buffer.set_string(x, y, truncate_line(line, max, ascii), style);
     };
     let mut y = 0u16;
-    for (index, line) in crate::peek::agent_header(app.snapshot.as_ref(), app.selected.as_deref())
-        .iter()
-        .enumerate()
-    {
+    // Down, the agent header keeps its rows and names the outage
+    // once below them: the same sentence Home titles, so the two
+    // surfaces can never disagree or double it.
+    let mut agent_header =
+        crate::peek::agent_header(app.snapshot.as_ref(), app.selected.as_deref());
+    if let Some(down) = down_sentence(app) {
+        agent_header.push(down);
+    }
+    for (index, line) in agent_header.iter().enumerate() {
         if y + 1 >= height {
             break;
         }
@@ -272,15 +305,19 @@ pub fn plain_lines(app: &App, ascii: bool) -> Vec<String> {
         return vec![footer_line(app)];
     };
     let age_s = app.footer_age().unwrap_or(0);
+    let down = matches!(app.footer, Some(crate::app::Footer::Down { .. }));
     let mut lines = crate::home::home_plain_lines(
         &app.home,
         Some(snapshot),
         app.selected.as_deref(),
         age_s,
+        down,
         ascii,
     );
     match &app.footer {
-        Some(crate::app::Footer::Ok { .. }) | None => {}
+        // Live reads name no sentence; down rides in the title
+        // already, so the footer must not repeat it.
+        Some(crate::app::Footer::Ok { .. }) | Some(crate::app::Footer::Down { .. }) | None => {}
         _ => lines.push(footer_line(app)),
     }
     lines
@@ -421,12 +458,14 @@ pub fn draw_home<B: Backend>(
         let snapshot = app.snapshot.as_ref();
         let selected = app.selected.as_deref();
         let age_s = app.footer_age().unwrap_or(0);
+        let down = matches!(app.footer, Some(crate::app::Footer::Down { .. }));
         let peek = peek_lines(app, width as usize, ascii);
         let fr = crate::home::home_frame(
             &app.home,
             snapshot,
             selected,
             age_s,
+            down,
             width,
             height,
             ascii,
@@ -1152,6 +1191,7 @@ mod tests {
             app.snapshot.as_ref(),
             app.selected.as_deref(),
             3,
+            false,
             width,
             height,
             ascii,
@@ -1268,6 +1308,150 @@ mod tests {
         }
     }
 
+    /// A down app: the fixture snapshot with the last-good age, so
+    /// the outage screens read what the terminal reads.
+    fn down_app() -> App {
+        let mut app = App::default();
+        app.snapshot = Some(fixture_snapshot());
+        app.footer = Some(Footer::Down { age_s: 40 });
+        app.selected = Some("agent-b2".to_string());
+        app.home = crate::home::HomeState {
+            fold_ended: false,
+            focus: crate::layout::Pane::NeedsYou,
+            ..crate::home::HomeState::default()
+        };
+        app
+    }
+
+    /// One down Home screen through the real draw path: the header
+    /// names the outage once with the last-good age, the verdict
+    /// and panes keep the last good data, and the buffer keeps the
+    /// header cell. Stored under `tests/screens/` beside the live
+    /// matrix.
+    fn down_screen(width: u16, height: u16, ascii: bool, nocolor: bool, name: &str) {
+        let app = down_app();
+        let mut terminal = backend(width, height);
+        draw_home(&mut terminal, &app, ascii).unwrap();
+        let out = rendered(&terminal);
+        let text = crate::home::home_lines(
+            &app.home,
+            app.snapshot.as_ref(),
+            app.selected.as_deref(),
+            40,
+            true,
+            width,
+            height,
+            ascii,
+            &[],
+            "",
+        )
+        .join("\n");
+        assert!(
+            text.contains("Cannot reach the server; showing data from 40 s ago."),
+            "{name}: the header names the outage, got {text:?}"
+        );
+        assert_eq!(
+            text.matches("Cannot reach the server").count(),
+            1,
+            "{name}: the outage reads once, got {text:?}"
+        );
+        assert!(
+            text.contains("7 things need you (2 running, 1 waiting, 1 held)."),
+            "{name}: the verdict keeps the last good data, got {text:?}"
+        );
+        let head = truncate_line(
+            "host-1  Cannot reach the server; showing data from 40 s ago.",
+            width,
+            ascii,
+        );
+        assert!(
+            out.contains(&head),
+            "{name}: the buffer keeps the header, got {out:?}"
+        );
+        if ascii {
+            assert!(
+                out.is_ascii(),
+                "{name}: the ascii screen stays ascii, got {out:?}"
+            );
+        }
+        if nocolor {
+            assert!(
+                !out.contains('\u{1b}'),
+                "{name}: no colour codes reach a nocolor screen, got {out:?}"
+            );
+        }
+        check_screen(name, &out);
+    }
+
+    /// The down matrix: 80x24 and 120x40, in unicode, ASCII and
+    /// `NO_COLOR` at 80x24. The author reads each stored screen.
+    #[test]
+    fn down_screens_pin_the_outage_header() {
+        down_screen(80, 24, false, false, "home-down-80x24-unicode.txt");
+        down_screen(80, 24, true, false, "home-down-80x24-ascii.txt");
+        down_screen(80, 24, false, true, "home-down-80x24-nocolor.txt");
+        down_screen(120, 40, false, false, "home-down-120x40-unicode.txt");
+    }
+
+    #[test]
+    fn the_agent_view_names_the_outage_once() {
+        use crate::app::Screen;
+        let mut app = down_app();
+        app.screen = Screen::Agent;
+        let mut terminal = backend(80, 24);
+        draw_home(&mut terminal, &app, false).unwrap();
+        let out = rendered(&terminal);
+        assert_eq!(
+            out.matches("Cannot reach the server").count(),
+            1,
+            "the agent view names the outage once, got {out:?}"
+        );
+        app.footer = Some(Footer::Ok { age_s: 3 });
+        let mut live = backend(80, 24);
+        draw_home(&mut live, &app, false).unwrap();
+        let live_out = rendered(&live);
+        assert!(
+            !live_out.contains("Cannot reach the server"),
+            "a live agent view names no outage, got {live_out:?}"
+        );
+    }
+
+    #[test]
+    fn a_recovered_title_leaves_no_down_tail() {
+        // The down title runs longer than the as-of title; drawing
+        // live over down on one backend must clear the old tail
+        // cells, so the first success clears with no residue.
+        let mut app = down_app();
+        let mut terminal = backend(80, 24);
+        draw_home(&mut terminal, &app, false).unwrap();
+        app.footer = Some(Footer::Ok { age_s: 3 });
+        draw_home(&mut terminal, &app, false).unwrap();
+        let first = rendered(&terminal)
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        assert_eq!(
+            first.trim_end(),
+            "host-1  data as of 19:42:16, 3 s old",
+            "no down tail survives recovery, got {first:?}"
+        );
+    }
+
+    #[test]
+    fn the_waiting_line_cleans_the_address() {
+        let mut app = App::default();
+        app.footer = Some(Footer::Waiting {
+            addr: "127.0.0.1:84\x1b[2J20".to_string(),
+        });
+        let line = footer_line(&app);
+        assert_eq!(line, "no snapshot yet (trying 127.0.0.1:84[2J20)");
+        assert!(
+            line.chars().all(|c| !c.is_control()),
+            "no control byte reaches the screen, got {line:?}"
+        );
+    }
+
     /// The default folded screen: `fold_ended` holds (as shipped),
     /// so the ended rows read as the one folded line.
     #[test]
@@ -1284,6 +1468,7 @@ mod tests {
             app.snapshot.as_ref(),
             app.selected.as_deref(),
             3,
+            false,
             80,
             24,
             false,
@@ -1536,6 +1721,7 @@ mod tests {
             Some(&doc),
             None,
             0,
+            false,
             39,
             12,
             false,
@@ -1707,6 +1893,7 @@ mod tests {
             app.snapshot.as_ref(),
             app.selected.as_deref(),
             0,
+            false,
             80,
             24,
             false,
@@ -1719,6 +1906,7 @@ mod tests {
             app.snapshot.as_ref(),
             app.selected.as_deref(),
             0,
+            false,
             80,
             24,
             false,
@@ -1730,6 +1918,7 @@ mod tests {
             app.snapshot.as_ref(),
             app.selected.as_deref(),
             0,
+            false,
             80,
             24,
             false,

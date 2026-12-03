@@ -5,7 +5,10 @@ against a loopback stub server serving the committed dashboard
 fixture, then proves the binary really takes the terminal: the
 alternate-screen escape is emitted, ``j``/``p``/``q`` act without
 Enter, ``q`` exits 0, and raw mode is off with the cursor shown
-after exit. Standard library only (``pty``, ``os`` and friends).
+after exit. A further case stops the stub and proves the Home
+header names the outage within two poll intervals, then clears
+it when the stub returns. Standard library only (``pty``, ``os``
+and friends).
 
 Skips with a message when the binary is missing (``make tui``
 builds it); ``make tui-check`` runs this after the build.
@@ -45,12 +48,17 @@ class StubHandler(http.server.BaseHTTPRequestHandler):
     )
 
     def _send_json(self, data):
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Connection", "close")
-        self.end_headers()
-        self.wfile.write(data)
+        # A killed TUI may drop the socket mid-write; that race is
+        # the test ending, never a stub failure.
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def do_GET(self):
         if self.path == "/v1/version":
@@ -67,7 +75,12 @@ class StubHandler(http.server.BaseHTTPRequestHandler):
 
 
 def read_until(master, needle, timeout_s=20.0):
-    """Read from the pty until ``needle`` appears or time runs out."""
+    """Read from the pty until ``needle`` appears or time runs out.
+
+    Returns only the bytes read by this call, so a test can prove
+    a sentence disappeared after a point instead of matching
+    output from before it.
+    """
     seen = b""
     deadline = time.monotonic() + timeout_s
     while needle not in seen:
@@ -100,15 +113,28 @@ class TuiSmoke(unittest.TestCase):
         self.addCleanup(server.server_close)
         return server.server_address[1]
 
-    def _spawn_tui(self, port):
+    def _serve_on(self, port):
+        """Serve the stub routes on a fixed port; the caller stops it."""
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", port), StubHandler)
+        server.daemon_threads = True
+        runner = threading.Thread(target=server.serve_forever, daemon=True)
+        runner.start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        return server
+
+    def _spawn_tui(self, port, poll_s=None):
         """Spawn the binary on an 80x24 pty against the stub server."""
         master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
         self.addCleanup(os.close, master)
         env = dict(os.environ, TERM="xterm-256color")
+        argv = [str(BINARY), "--addr", f"127.0.0.1:{port}"]
+        if poll_s is not None:
+            argv += ["--poll-s", str(poll_s)]
         try:
             proc = subprocess.Popen(
-                [str(BINARY), "--addr", f"127.0.0.1:{port}"],
+                argv,
                 stdin=slave,
                 stdout=slave,
                 stderr=slave,
@@ -161,6 +187,64 @@ class TuiSmoke(unittest.TestCase):
             lflag & termios.ECHO and lflag & termios.ICANON,
             "raw mode is off after exit: echo and canonical mode are back",
         )
+
+    def test_header_names_a_dead_server_and_recovers(self):
+        """The Home header tells the outage, then clears on recovery.
+
+        With the stub stopped, the first failed poll flips the Home
+        header to the cannot-reach sentence within two poll
+        intervals (plus scheduling slack); when the stub returns,
+        the next good poll restores the as-of header, and two more
+        ticks of fresh output never repeat the sentence.
+        """
+        poll_s = 2
+        server = self._serve_on(0)
+        port = server.server_address[1]
+        proc, master = self._spawn_tui(port, poll_s=poll_s)
+        try:
+            read_until(master, ENTER_ALTERNATE)
+            read_until(master, b"data as of", timeout_s=30)
+            stopped_at = time.monotonic()
+            server.shutdown()
+            server.server_close()
+            read_until(master, b"Cannot reach the server", timeout_s=30)
+            elapsed = time.monotonic() - stopped_at
+            self.assertLessEqual(
+                elapsed,
+                2 * poll_s + 10,
+                "the header names the outage within two poll intervals "
+                f"({poll_s}s each) plus scheduling slack, took {elapsed:.1f}s",
+            )
+            self._serve_on(port)
+            fresh = read_until(master, b"data as of", timeout_s=60)
+            deadline = time.monotonic() + 4.0
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                ready, _, _ = select.select([master], [], [], remaining)
+                if not ready:
+                    break
+                try:
+                    chunk = os.read(master, 65536)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                fresh += chunk
+            self.assertNotIn(
+                b"Cannot reach the server",
+                fresh,
+                "the recovered header never repeats the sentence",
+            )
+            os.write(master, b"q")
+            code = proc.wait(timeout=10)
+        finally:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        self.assertEqual(code, 0, "q still quits after recovery")
 
     def test_signals_restore_the_terminal(self):
         """SIGTERM, SIGHUP and SIGINT restore the terminal first.

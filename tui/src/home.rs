@@ -525,10 +525,12 @@ pub fn chip_line(snapshot: &Snapshot) -> Option<String> {
 }
 
 /// The title line: the host plus the as-of freshness the ticker
-/// keeps, or the no-snapshot wording before the first read.
-pub fn title_line(snapshot: Option<&Snapshot>, age_s: u64) -> String {
+/// keeps, or the no-snapshot wording before the first read. Down,
+/// the host stays beside the down sentence with the last-good age,
+/// so the header tells the outage instead of an ever-growing age.
+pub fn title_line(snapshot: Option<&Snapshot>, age_s: u64, down: bool) -> String {
     match snapshot {
-        Some(_) => crate::render::title_for(snapshot, age_s),
+        Some(_) => crate::render::title_for(snapshot, age_s, down),
         None => words::NO_SNAPSHOT_YET.to_string(),
     }
 }
@@ -643,6 +645,7 @@ fn pane_draws(
         snapshot,
         selected,
         0,
+        false,
         state.view_width.min(u16::MAX as usize) as u16,
         height,
         false,
@@ -1085,6 +1088,7 @@ pub fn home_frame(
     snapshot: Option<&Snapshot>,
     selected: Option<&str>,
     age_s: u64,
+    down: bool,
     width: u16,
     height: u16,
     ascii: bool,
@@ -1098,8 +1102,14 @@ pub fn home_frame(
     let hint = hint_text(state.focus, width);
     // The header rows and their tones stay aligned through every
     // push below, so the text path and the draw path show the same
-    // rows.
-    let mut header = vec![(title_line(snapshot, age_s), Tone::Text)];
+    // rows. Down, the title reads in the error tone beside the
+    // unchanged panes: the last good data stays visible, marked.
+    let title_tone = if down && snapshot.is_some() {
+        Tone::Err
+    } else {
+        Tone::Text
+    };
+    let mut header = vec![(title_line(snapshot, age_s, down), title_tone)];
     let empty_peek = || (String::new(), None, Vec::new());
     let Some(doc) = snapshot else {
         header.push((words::VERDICT_UNAVAILABLE.to_string(), Tone::Text));
@@ -1470,6 +1480,7 @@ pub fn home_lines(
     snapshot: Option<&Snapshot>,
     selected: Option<&str>,
     age_s: u64,
+    down: bool,
     width: u16,
     height: u16,
     ascii: bool,
@@ -1483,7 +1494,7 @@ pub fn home_lines(
     // styled in the draw path from the threaded query, so the
     // plain print stays clean while the screen highlights.
     home_frame(
-        state, snapshot, selected, age_s, width, height, ascii, peek, highlight,
+        state, snapshot, selected, age_s, down, width, height, ascii, peek, highlight,
     )
     .flatten()
 }
@@ -1497,6 +1508,7 @@ pub fn home_plain_lines(
     snapshot: Option<&Snapshot>,
     selected: Option<&str>,
     age_s: u64,
+    down: bool,
     ascii: bool,
 ) -> Vec<String> {
     home_frame(
@@ -1504,6 +1516,7 @@ pub fn home_plain_lines(
         snapshot,
         selected,
         age_s,
+        down,
         80,
         u16::MAX,
         ascii,
@@ -1561,6 +1574,132 @@ mod tests {
         }
         assert_eq!(verdict_line(Some(&doc)), words::VERDICT_UNAVAILABLE);
         assert_eq!(verdict_line(None), words::VERDICT_UNAVAILABLE);
+    }
+
+    #[test]
+    fn the_down_title_keeps_the_host_and_names_the_last_good_age() {
+        let doc = fixture_doc();
+        assert_eq!(
+            title_line(Some(&doc), 40, true),
+            "host-1  Cannot reach the server; showing data from 40 s ago."
+        );
+    }
+
+    #[test]
+    fn the_live_title_keeps_the_as_of_freshness() {
+        let doc = fixture_doc();
+        assert_eq!(
+            title_line(Some(&doc), 3, false),
+            "host-1  data as of 19:42:16, 3 s old"
+        );
+    }
+
+    #[test]
+    fn no_snapshot_reads_no_snapshot_yet_even_when_down() {
+        assert_eq!(title_line(None, 0, true), words::NO_SNAPSHOT_YET);
+        assert_eq!(title_line(None, 0, false), words::NO_SNAPSHOT_YET);
+    }
+
+    #[test]
+    fn the_down_header_marks_the_title_and_keeps_every_pane() {
+        // The outage reads once in the title, in the error tone,
+        // beside the unchanged verdict and panes: the last good
+        // data stays visible, marked as last read.
+        let doc = fixture_doc();
+        let state = HomeState {
+            focus: Pane::NeedsYou,
+            fold_ended: false,
+            ..HomeState::default()
+        };
+        let frame = home_frame(
+            &state,
+            Some(&doc),
+            Some("agent-b2"),
+            40,
+            true,
+            80,
+            24,
+            false,
+            &[],
+            "",
+        );
+        assert_eq!(
+            frame.header[0],
+            "host-1  Cannot reach the server; showing data from 40 s ago."
+        );
+        assert_eq!(frame.header_tones[0], Tone::Err);
+        assert_eq!(
+            frame
+                .header
+                .iter()
+                .filter(|line| line.contains(words::CANNOT_REACH))
+                .count(),
+            1,
+            "the outage reads once, got {:?}",
+            frame.header
+        );
+        assert!(
+            frame
+                .header
+                .contains(&"7 things need you (2 running, 1 waiting, 1 held).".to_string()),
+            "the verdict stays, got {:?}",
+            frame.header
+        );
+        assert!(
+            !frame.needs_rows.is_empty() && !frame.agents_rows.is_empty(),
+            "the panes keep their rows, got {frame:?}"
+        );
+        let live = home_frame(
+            &state,
+            Some(&doc),
+            Some("agent-b2"),
+            3,
+            false,
+            80,
+            24,
+            false,
+            &[],
+            "",
+        );
+        assert_eq!(live.header_tones[0], Tone::Text);
+        assert!(
+            !live.header[0].contains(words::CANNOT_REACH),
+            "a live read names no outage, got {:?}",
+            live.header
+        );
+    }
+
+    #[test]
+    fn the_help_overlay_names_the_outage_once() {
+        // The help overlay rides under the title, so it inherits
+        // the down sentence; nothing appends it again.
+        let doc = fixture_doc();
+        let state = HomeState {
+            show_help: true,
+            ..HomeState::default()
+        };
+        let frame = home_frame(
+            &state,
+            Some(&doc),
+            Some("agent-b2"),
+            40,
+            true,
+            80,
+            24,
+            false,
+            &[],
+            "",
+        );
+        let header = frame.header.join("\n");
+        assert_eq!(
+            header.matches(words::CANNOT_REACH).count(),
+            1,
+            "help names the outage once, got {header:?}"
+        );
+        assert!(
+            header.contains("every version 1 key"),
+            "help still shows its keys, got {header:?}"
+        );
     }
 
     #[test]
@@ -1944,6 +2083,7 @@ mod tests {
                         Some(&doc),
                         selected.as_deref(),
                         3,
+                        false,
                         width,
                         height,
                         false,
@@ -1986,7 +2126,7 @@ mod tests {
         // Resize; the Tab probe reads the same mirror.
         state.view_width = 100;
         state.view_height = 10;
-        let hidden = home_frame(&state, Some(&doc), None, 0, 100, 10, false, &[], "");
+        let hidden = home_frame(&state, Some(&doc), None, 0, false, 100, 10, false, &[], "");
         assert!(
             hidden.limits_title.is_empty(),
             "limits really draws nothing here, got {:?}",
@@ -2018,6 +2158,7 @@ mod tests {
                 Some(&doc),
                 selected.as_deref(),
                 0,
+                false,
                 100,
                 10,
                 false,
@@ -2044,6 +2185,7 @@ mod tests {
                 Some(&doc),
                 Some("agent-b2"),
                 3,
+                false,
                 width,
                 height,
                 false,
@@ -2081,6 +2223,7 @@ mod tests {
             Some(&doc),
             Some("agent-b2"),
             3,
+            false,
             120,
             40,
             false,
@@ -2276,7 +2419,8 @@ mod tests {
         let mut selected = None;
         on_action(&mut state, &mut selected, Some(&doc), Action::Help, &[]);
         assert!(state.show_help);
-        let shown = home_lines(&state, Some(&doc), None, 0, 80, 24, false, &[], "").join("\n");
+        let shown =
+            home_lines(&state, Some(&doc), None, 0, false, 80, 24, false, &[], "").join("\n");
         assert!(shown.contains("every version 1 key"), "got {shown:?}");
         assert!(shown.contains("refetch"), "got {shown:?}");
         assert!(shown.contains(&hint_bar(state.focus)));
@@ -2630,6 +2774,7 @@ mod tests {
                 Some(&doc),
                 Some("agent-b2"),
                 3,
+                false,
                 width,
                 24,
                 false,
@@ -2685,6 +2830,7 @@ mod tests {
             Some(&doc),
             Some("agent-b2"),
             3,
+            false,
             80,
             24,
             false,
@@ -2705,6 +2851,7 @@ mod tests {
             Some(&doc),
             Some("agent-b2"),
             3,
+            false,
             80,
             24,
             false,
@@ -2730,6 +2877,7 @@ mod tests {
             Some(&doc),
             Some("agent-b2"),
             3,
+            false,
             80,
             24,
             false,
@@ -2743,6 +2891,7 @@ mod tests {
             Some(&doc),
             Some("agent-b2"),
             3,
+            false,
             80,
             24,
             true,
@@ -2764,6 +2913,7 @@ mod tests {
             Some(&doc),
             Some("agent-b2"),
             3,
+            false,
             80,
             24,
             false,
@@ -2793,6 +2943,7 @@ mod tests {
             Some(&doc),
             selected.as_deref(),
             3,
+            false,
             80,
             12,
             false,
@@ -2817,6 +2968,7 @@ mod tests {
             Some(&doc),
             selected.as_deref(),
             3,
+            false,
             80,
             12,
             false,
@@ -2855,7 +3007,7 @@ mod tests {
         let doc = fixture_doc();
         let mut state = HomeState::default();
         state.fold_ended = false;
-        let frame = home_frame(&state, Some(&doc), None, 3, 80, 24, false, &[], "");
+        let frame = home_frame(&state, Some(&doc), None, 3, false, 80, 24, false, &[], "");
         assert!(!frame.side_by_side);
         let lines = frame.flatten();
         assert_eq!(
@@ -2883,7 +3035,7 @@ mod tests {
             "limits shows rows at 80x24, got {:?}",
             frame.limits_rows
         );
-        let small = home_frame(&state, Some(&doc), None, 3, 60, 20, false, &[], "");
+        let small = home_frame(&state, Some(&doc), None, 3, false, 60, 20, false, &[], "");
         assert_eq!(small.flatten().len(), 20, "no blank row at 60x20");
         assert_eq!(
             small.limits_title,
@@ -2927,7 +3079,8 @@ mod tests {
         let doc = fixture_doc();
         let mut state = state_on_agents();
         let mut selected = None;
-        let shown = home_lines(&state, Some(&doc), None, 0, 50, 20, false, &[], "").join("\n");
+        let shown =
+            home_lines(&state, Some(&doc), None, 0, false, 50, 20, false, &[], "").join("\n");
         assert!(
             shown.contains("  \u{2715} lost repo-a#41"),
             "the first row keeps its head line, got {shown:?}"
@@ -2945,6 +3098,7 @@ mod tests {
             Some(&doc),
             selected.as_deref(),
             0,
+            false,
             50,
             20,
             false,
@@ -2967,6 +3121,7 @@ mod tests {
             Some(&doc),
             None,
             0,
+            false,
             39,
             12,
             false,
@@ -3090,6 +3245,7 @@ mod tests {
             Some(&doc),
             None,
             0,
+            false,
             120,
             40,
             false,
@@ -3180,6 +3336,7 @@ mod tests {
             Some(&doc),
             None,
             0,
+            false,
             80,
             24,
             false,
@@ -3230,6 +3387,7 @@ mod tests {
                             Some(&doc),
                             Some("agent-b2"),
                             3,
+                            false,
                             width,
                             height,
                             false,
@@ -3307,6 +3465,7 @@ mod tests {
                     Some(&doc),
                     Some("agent-b2"),
                     3,
+                    false,
                     60,
                     20,
                     false,
@@ -3390,6 +3549,7 @@ mod tests {
             Some(&doc),
             Some("agent-b2"),
             3,
+            false,
             80,
             24,
             false,
@@ -3414,6 +3574,7 @@ mod tests {
                 Some(&doc),
                 Some("agent-b2"),
                 3,
+                false,
                 80,
                 24,
                 false,
@@ -3478,6 +3639,7 @@ mod tests {
                 Some(&doc),
                 Some("agent-b2"),
                 3,
+                false,
                 60,
                 20,
                 false,
@@ -3576,6 +3738,7 @@ mod tests {
                     app.snapshot.as_ref(),
                     app.selected.as_deref(),
                     3,
+                    false,
                     width,
                     height,
                     false,
@@ -3612,6 +3775,7 @@ mod tests {
                 closed.snapshot.as_ref(),
                 closed.selected.as_deref(),
                 3,
+                false,
                 width,
                 height,
                 false,
