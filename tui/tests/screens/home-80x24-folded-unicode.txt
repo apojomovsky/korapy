@@ -1,6 +1,6 @@
 host-1  data as of 19:42:16, 3 s old
 7 things need you (2 running, 1 waiting, 1 held).
-[Loop running, next pass in 3 min]
+[Loop running, next pass in 3 min] [2 tickets wait on a limit] [1 reading too o…
 Needs you (7)
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 > ◆ Decision repo-a#38 Choose a cache layout (not reported)
@@ -18,7 +18,7 @@ Running now (4)
   ● running repo-a#42 reviewer 30m
   ✕ failed repo-a#40 worker 1h
 1 ended
-
-
-
+Limits
+[Loop running, next pass in 3 min] [2 tickets wait on a limit] [1 reading too o…
+provider-a ████░░░░|░ 42% of cap
 q quit  Tab panes  j/k move  Enter jump  za fold  r refetch  ? this help

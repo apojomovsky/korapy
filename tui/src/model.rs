@@ -10,6 +10,7 @@
 //! as absent and render as the no-reading wording.
 
 use serde::Deserialize;
+use std::collections::BTreeMap;
 
 /// A section that may arrive as the server's bare failure body.
 #[derive(Debug, Clone, PartialEq)]
@@ -318,11 +319,45 @@ pub struct VerdictChip {
     pub text: Option<String>,
 }
 
-/// One metered card: its `so_what` sentence plus card extras.
+/// One metered card: its `so_what` sentence plus card extras. The
+/// provider card also carries the allowance tick (`low_pct`): the
+/// meter the Limits pane draws reads the tick back from here. Other
+/// cards send no denominator, so they read as `None` and render
+/// their sentence only, never an invented number.
 #[derive(Debug, Clone, Deserialize, PartialEq, Default)]
 pub struct LimitCard {
     #[serde(default)]
     pub so_what: Option<String>,
+    #[serde(default)]
+    pub low_pct: Option<f64>,
+}
+
+/// One provider window's used share: the sent percent behind the
+/// provider meter. A missing or unreadable share reads as no
+/// reading, never a guessed zero.
+#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+pub struct QuotaWindow {
+    #[serde(default, deserialize_with = "de_opt_f64")]
+    pub used_pct: Option<f64>,
+}
+
+/// One provider's allowance state and windows, as the server sends
+/// them. The meter tones only from this `state` (`low` and
+/// `exhausted` name a tone); the TUI keeps no threshold of its own.
+#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+pub struct QuotaProvider {
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub windows: BTreeMap<String, QuotaWindow>,
+}
+
+/// The `quota` section: providers keyed by name in sorted order, so
+/// the provider meters render deterministically.
+#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+pub struct Quota {
+    #[serde(default)]
+    pub providers: BTreeMap<String, QuotaProvider>,
 }
 
 /// The `limits` panel: verdict chips plus one sentence per card.
@@ -434,7 +469,7 @@ pub struct Snapshot {
     #[serde(default)]
     pub agents: Option<Section<Vec<AgentRow>>>,
     #[serde(default)]
-    pub quota: Option<Section<serde_json::Value>>,
+    pub quota: Option<Section<Quota>>,
     #[serde(default)]
     pub capacity: Option<Section<serde_json::Value>>,
     #[serde(default)]
@@ -482,6 +517,20 @@ impl Snapshot {
             "projects" => matches!(self.projects, Some(Section::Error { .. })),
             "needs_you" => matches!(self.needs_you, Some(Section::Error { .. })),
             _ => false,
+        }
+    }
+
+    /// Whether the `github` panel carries the server's bare failure
+    /// body. Panel sections never error, so `github` has no `Error`
+    /// variant; the web still checks it for an `{"error"}` body, and
+    /// the data-problem list mirrors that untyped check (any value
+    /// type counts, exactly like the web's `isErrorSection`).
+    pub fn github_is_error(&self) -> bool {
+        match self.github.as_ref() {
+            Some(value) => value
+                .as_object()
+                .is_some_and(|body| body.len() == 1 && body.contains_key("error")),
+            None => false,
         }
     }
 }

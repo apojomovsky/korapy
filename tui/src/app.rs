@@ -382,10 +382,10 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
         }
         Some(Action::Open) => {
             // Enter on a needs-you item jumps to its agent row first
-            // (doctor and limit items, which name no ticket, stay
-            // quiet until T4 draws Limits); Enter on an agent row
-            // stays quiet until T3 draws the agent view. T3 owns
-            // peek fetching, so a peek focus stays quiet here.
+            // (doctor and limit items, which name no ticket, focus
+            // the Limits pane instead); Enter on an agent row stays
+            // quiet until T3 draws the agent view. T3 owns peek
+            // fetching, so a peek focus stays quiet here.
             if app.screen == Screen::Home && app.home.focus == crate::layout::Pane::NeedsYou {
                 match home::need_enter_target(
                     app.snapshot.as_ref(),
@@ -396,13 +396,15 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
                         app.selected = Some(id);
                         app.home.focus = crate::layout::Pane::Agents;
                     }
-                    // Doctor and limit items name no ticket and
-                    // Limits draws no pane until T4: Enter stays
-                    // quiet instead of focusing a pane the screen
-                    // never shows. Enter on Running now stays quiet
+                    // Doctor and limit items name no ticket: Enter
+                    // focuses the Limits pane that shows their
+                    // sentences. Enter on Running now stays quiet
                     // until T3 draws the agent view, so a following
                     // `q` still quits instead of backing out.
-                    home::NeedTarget::Limits | home::NeedTarget::None => {}
+                    home::NeedTarget::Limits => {
+                        app.home.focus = crate::layout::Pane::Limits;
+                    }
+                    home::NeedTarget::None => {}
                 }
             }
             Vec::new()
@@ -658,10 +660,9 @@ mod tests {
     }
 
     #[test]
-    fn enter_on_a_doctor_item_stays_quiet_until_t4() {
+    fn enter_on_a_doctor_item_focuses_limits() {
         // Doctor and limit items name no ticket: Enter resolves a
-        // Limits target, but Limits draws no pane until T4, so the
-        // app layer keeps it quiet instead of moving focus.
+        // Limits target and moves focus to the Limits pane.
         use crate::layout::Pane;
         use crate::model::Section;
         let mut app = app_with_snapshot();
@@ -677,7 +678,7 @@ mod tests {
         });
         assert_eq!(app.home.focus, Pane::NeedsYou);
         assert_eq!(press(&mut app, "Enter"), Vec::new());
-        assert_eq!(app.home.focus, Pane::NeedsYou);
+        assert_eq!(app.home.focus, Pane::Limits);
         assert_eq!(app.screen, Screen::Home);
     }
 

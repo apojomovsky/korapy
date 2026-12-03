@@ -249,10 +249,23 @@ pub fn draw_home<B: Backend>(
                 put(right_x, y, r, right_w, rs);
                 y += 1;
             }
+            for (index, line) in fr.limits_block().iter().enumerate() {
+                if y + 1 >= height {
+                    break;
+                }
+                let style = if index == 0 && fr.focus == Pane::Limits {
+                    bold
+                } else {
+                    plain
+                };
+                put(0, y, line, width, style);
+                y += 1;
+            }
         } else {
             for (block, pane) in [
                 (fr.needs_block(), Pane::NeedsYou),
                 (fr.agents_block(), Pane::Agents),
+                (fr.limits_block(), Pane::Limits),
             ] {
                 if block.is_empty() || (block.len() == 1 && block[0].is_empty()) {
                     continue;

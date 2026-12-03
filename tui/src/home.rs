@@ -152,14 +152,18 @@ pub fn loop_chip(snapshot: &Snapshot) -> Option<String> {
     None
 }
 
-/// The error-capable sections (the `snapshot.ERROR_SECTIONS` set):
-/// one data-problem line per unreadable source behind the verdict
-/// and limits cards.
-const PROBLEM_ORDER: [&str; 9] = [
+/// The sections the Home data-problem list checks, in web Home
+/// order (`HOME_SECTIONS` in `home.js`): the nine `ERROR_SECTIONS`
+/// plus the `github` panel, which the web checks for an `{"error"}`
+/// body too. `projects` has no web slot, so it prints last. The
+/// other panels (`attention`, `plan`, `holds`, `limits`) never error
+/// and never print.
+const HOME_SECTIONS: [&str; 10] = [
     "agents",
     "tickets",
     "needs_you",
     "quota",
+    "github",
     "capacity",
     "resources",
     "disk",
@@ -167,11 +171,23 @@ const PROBLEM_ORDER: [&str; 9] = [
     "projects",
 ];
 
-/// One data-problem line per unreadable section, never hidden.
+/// Whether the named section reads as an unreadable source: the
+/// `ERROR_SECTIONS` error variant, or the `github` panel's bare
+/// failure body. Missing sections read as no reading, never as a
+/// failure: only a built `{"error"}` body prints a line.
+fn section_is_unreadable(snapshot: &Snapshot, name: &str) -> bool {
+    if name == "github" {
+        return snapshot.github_is_error();
+    }
+    snapshot.section_is_error(name)
+}
+
+/// One data-problem line per unreadable source behind the verdict
+/// and limits cards, never hidden, in `HOME_SECTIONS` order.
 pub fn data_problems(snapshot: &Snapshot) -> Vec<String> {
-    PROBLEM_ORDER
+    HOME_SECTIONS
         .iter()
-        .filter(|name| snapshot.section_is_error(name))
+        .filter(|name| section_is_unreadable(snapshot, name))
         .map(|name| words::data_problem_line(name))
         .collect()
 }
@@ -405,10 +421,49 @@ pub fn verdict_line(snapshot: Option<&Snapshot>) -> String {
     }
 }
 
-/// The chip line: the loop chip in brackets. T4 appends the
-/// `limits.verdict[]` chips to this line.
+/// The chip line: the loop chip plus every `limits.verdict[]` chip
+/// the server sent, each in brackets, in document order. Chips carry
+/// no counts the server did not send; a chip whose tone falls outside
+/// the server's chip vocabulary (`limits.TONES`: `ok`, `warn`,
+/// `held`) stays off the screen. The server repeats the loop pause
+/// inside the verdict (`_held_chips` emits `Loop paused` and `Loop
+/// frozen`), so when the derived pause chip shows those two server
+/// texts stay off: the pause still reads once, and the `N ticket(s)
+/// held` chips keep their place.
 pub fn chip_line(snapshot: &Snapshot) -> Option<String> {
-    loop_chip(snapshot).map(|chip| format!("[{chip}]"))
+    let running = loop_chip(snapshot);
+    let mut chips: Vec<String> = Vec::new();
+    if let Some(chip) = running.as_deref() {
+        chips.push(format!("[{chip}]"));
+    }
+    if let Some(limits) = snapshot.limits.as_ref() {
+        for chip in &limits.verdict {
+            if !matches!(chip.tone.as_deref(), Some("ok" | "warn" | "held")) {
+                continue;
+            }
+            let Some(text) = chip.text.as_deref() else {
+                continue;
+            };
+            let text = crate::render::clean(text);
+            if text.is_empty() {
+                continue;
+            }
+            // The duplication only exists when the pause shows: a
+            // running countdown never coincides with a server loop
+            // chip, so a verbatim pause text then stays on the line
+            // like any other server-sent chip.
+            if running.as_deref() == Some(words::LOOP_PAUSED)
+                && (text == "Loop paused" || text == "Loop frozen")
+            {
+                continue;
+            }
+            chips.push(format!("[{text}]"));
+        }
+    }
+    if chips.is_empty() {
+        return None;
+    }
+    Some(chips.join(" "))
 }
 
 /// The title line: the host plus the as-of freshness the ticker
@@ -423,8 +478,6 @@ pub fn title_line(snapshot: Option<&Snapshot>, age_s: u64) -> String {
 /// Where `Enter` on a needs-you item goes: the first agent row on
 /// the item's ticket, the Limits pane for doctor and limit items
 /// (which name no ticket of their own), or nowhere with no target.
-/// Limits draws no pane until T4, so the app layer keeps a Limits
-/// target quiet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NeedTarget {
     /// Jump to this agent row first.
@@ -478,21 +531,23 @@ pub fn need_enter_target(
 }
 
 fn focus_next(pane: Pane) -> Pane {
-    // Only Needs you and Running now draw panes until T3 and T4
-    // draw Peek and Limits: Tab toggles between the two drawn
-    // panes, so focus always lands on a visible rule and cursor.
+    // Needs you, Running now and Limits draw panes now (Peek draws
+    // its pane in T3): Tab cycles the three drawn panes, so focus
+    // always lands on a visible title.
     match pane {
         Pane::NeedsYou => Pane::Agents,
-        _ => Pane::NeedsYou,
+        Pane::Agents => Pane::Limits,
+        Pane::Peek | Pane::Limits => Pane::NeedsYou,
     }
 }
 
 fn focus_prev(pane: Pane) -> Pane {
-    // Mirrors `focus_next`: the drawn panes only, until T3 and T4
-    // draw theirs.
+    // Mirrors `focus_next`: the three drawn panes, until T3 draws
+    // Peek.
     match pane {
+        Pane::NeedsYou => Pane::Limits,
         Pane::Agents => Pane::NeedsYou,
-        _ => Pane::Agents,
+        Pane::Peek | Pane::Limits => Pane::Agents,
     }
 }
 
@@ -638,6 +693,13 @@ pub struct HomeFrame {
     pub agents_rule: Option<String>,
     /// The visible Running-now rows (scrolled to the selection).
     pub agents_rows: Vec<String>,
+    /// The Limits title line (empty while the pane shows no rows).
+    pub limits_title: String,
+    /// The heavy rule under the title, when the pane holds focus.
+    pub limits_rule: Option<String>,
+    /// The visible Limits rows, from the top (the pane holds no
+    /// cursor, so it never scrolls to one).
+    pub limits_rows: Vec<String>,
     /// The hint bar for the focused pane.
     pub hint: String,
     /// Which pane holds focus.
@@ -669,10 +731,25 @@ impl HomeFrame {
         block
     }
 
+    /// The Limits block: title, rule and rows. An empty title means
+    /// the pane shows no rows at this size, so the block stays out.
+    pub fn limits_block(&self) -> Vec<String> {
+        if self.limits_title.is_empty() {
+            return Vec::new();
+        }
+        let mut block = vec![self.limits_title.clone()];
+        if let Some(rule) = &self.limits_rule {
+            block.push(rule.clone());
+        }
+        block.extend(self.limits_rows.iter().cloned());
+        block
+    }
+
     /// Flatten the frame to full-width screen lines: the header, the
-    /// panes (zipped side by side, or stacked with minimum heights),
-    /// and the fixed bottom hint row. Empty blocks stay out, so the
-    /// help overlay is the help text plus the hint bar only.
+    /// panes (Needs you beside Running now, Limits full width below,
+    /// or all three stacked with minimum heights), and the fixed
+    /// bottom hint row. Empty blocks stay out, so the help overlay
+    /// is the help text plus the hint bar only.
     pub fn flatten(&self) -> Vec<String> {
         let mut lines = self.header.clone();
         if self.side_by_side {
@@ -687,6 +764,7 @@ impl HomeFrame {
                 line.push_str(r);
                 lines.push(line);
             }
+            lines.extend(self.limits_block());
         } else {
             if !self.needs_title.is_empty() {
                 lines.extend(self.needs_block());
@@ -694,6 +772,7 @@ impl HomeFrame {
             if !self.agents_title.is_empty() {
                 lines.extend(self.agents_block());
             }
+            lines.extend(self.limits_block());
         }
         lines.push(self.hint.clone());
         lines
@@ -749,13 +828,37 @@ fn cursor_line(rows: &[String]) -> Option<usize> {
     rows.iter().position(|line| line.starts_with('>'))
 }
 
+/// Window the Limits rows into the leftover body rows: no leftover
+/// rows means no pane, one shows the title only, and the focus rule
+/// joins the title from two up. The rows fill the rest from the top
+/// (the pane holds no cursor, so it never scrolls to one).
+fn limits_window(
+    content: Vec<String>,
+    focused: bool,
+    total: usize,
+    width: usize,
+    ascii: bool,
+) -> (String, Option<String>, Vec<String>) {
+    if total == 0 {
+        return (String::new(), None, Vec::new());
+    }
+    let rule = (focused && total >= 2).then(|| focus_rule(width, ascii));
+    let rule_h = usize::from(rule.is_some());
+    let rows = content
+        .into_iter()
+        .take(total.saturating_sub(1 + rule_h))
+        .collect();
+    (words::LIMITS_TITLE.to_string(), rule, rows)
+}
+
 /// Lay out the Home screen at a size. Panes share the rows between
 /// the fixed header and the fixed hint bar: side by side from 100
-/// columns up (each column gets the full body height), stacked below
-/// that with a four-row minimum for Needs you and a three-row
-/// minimum for Running now. Detail that would overflow compacts
-/// first (only the cursor item keeps its why/do lines) and scrolls
-/// after that.
+/// columns up (each column gets the full body height, Limits full
+/// width below the taller column), stacked below that with a
+/// four-row minimum for Needs you and a four-row minimum for Running
+/// now, Limits taking the leftover rows. Detail that would overflow
+/// compacts first (only the cursor item keeps its why/do lines) and
+/// scrolls after that.
 #[allow(clippy::too_many_arguments)]
 pub fn home_frame(
     state: &HomeState,
@@ -784,6 +887,9 @@ pub fn home_frame(
             agents_title: words::AGENTS_TITLE.to_string(),
             agents_rule: None,
             agents_rows: vec![words::AGENTS_FAILED.to_string()],
+            limits_title: String::new(),
+            limits_rule: None,
+            limits_rows: Vec::new(),
             hint,
             focus: state.focus,
             side_by_side: wide,
@@ -800,6 +906,9 @@ pub fn home_frame(
             agents_title: String::new(),
             agents_rule: None,
             agents_rows: Vec::new(),
+            limits_title: String::new(),
+            limits_rule: None,
+            limits_rows: Vec::new(),
             hint,
             focus: state.focus,
             side_by_side: false,
@@ -836,22 +945,35 @@ pub fn home_frame(
     // visible. The title and the focus rule ride above the window.
     // Agent rows span two display lines on narrow terminals, so the
     // window snaps to whole rows there.
+    //
+    // The stacked minimum heights: four rows for Needs you, four
+    // for Running now (each counting its title, its focused rule
+    // and its rows, so a narrow row never splits). Limits keeps its
+    // title and one row whenever the body fits all three minimums
+    // (a title-only row when it fits those plus one); a smaller body
+    // leaves it the true remainder, which can hide it. Tab never
+    // reflows: only the focus rule moves.
+    const NEEDS_MIN: usize = 4;
+    const AGENTS_MIN: usize = 4;
+    const LIMITS_MIN: usize = 2;
+    let reserve = if body >= NEEDS_MIN + AGENTS_MIN + LIMITS_MIN {
+        LIMITS_MIN
+    } else if body > NEEDS_MIN + AGENTS_MIN {
+        1
+    } else {
+        0
+    };
     let row_lines: usize = if narrow { 2 } else { 1 };
     let fit = |rows: &[String], cap: usize, row_lines: usize| {
         window(rows, cursor_line(rows), cap, row_lines)
     };
-    // The stacked minimum heights: four rows for Needs you, four
-    // for Running now (each counting its title, its focused rule
-    // and its rows, so a narrow row never splits).
-    const NEEDS_MIN: usize = 4;
-    const AGENTS_MIN: usize = 4;
     // One pane block is its title, its focus rule (the focused
     // pane only: an unfocused title carries no rule) and its rows.
     let needs_rule_h = usize::from(state.focus == Pane::NeedsYou);
     let agents_rule_h = usize::from(state.focus == Pane::Agents);
     let block_h = |rows: &[String], rule_h: usize| rows.len() + 1 + rule_h;
     if wide {
-        let col = body;
+        let col = body.saturating_sub(reserve);
         let mut needs_rows = full_needs;
         if block_h(&needs_rows, needs_rule_h) > col {
             needs_rows = compact_needs;
@@ -861,6 +983,17 @@ pub fn home_frame(
         let cap = col.saturating_sub(1 + agents_rule_h);
         let agents_rows = fit(&agents_rows, cap, row_lines);
         let right_width = (width as usize).saturating_sub(left_width + 1);
+        // Limits reads full width below the taller column, from the
+        // rows the columns leave unused.
+        let limits_content = crate::limits::home_limits_block(doc, ascii);
+        let used = (1 + needs_rule_h + needs_rows.len()).max(1 + agents_rule_h + agents_rows.len());
+        let (limits_title, limits_rule, limits_rows) = limits_window(
+            limits_content,
+            state.focus == Pane::Limits,
+            body.saturating_sub(used),
+            width as usize,
+            ascii,
+        );
         return HomeFrame {
             header,
             needs_title,
@@ -869,22 +1002,26 @@ pub fn home_frame(
             agents_title,
             agents_rule: (state.focus == Pane::Agents).then(|| focus_rule(right_width, ascii)),
             agents_rows,
+            limits_title,
+            limits_rule,
+            limits_rows,
             hint,
             focus: state.focus,
             side_by_side: true,
             left_width,
         };
     }
+    let split = body.saturating_sub(reserve);
     let full_h = block_h(&full_needs, needs_rule_h) + block_h(&agents_rows, agents_rule_h);
     let compact_h = block_h(&compact_needs, needs_rule_h) + block_h(&agents_rows, agents_rule_h);
     // The Needs-you cap in stacked mode: everything when it fits,
     // the compact detail when that fits, else the minimum share.
-    let needs_cap = if full_h <= body {
+    let needs_cap = if full_h <= split {
         block_h(&full_needs, needs_rule_h)
-    } else if compact_h <= body {
+    } else if compact_h <= split {
         block_h(&compact_needs, needs_rule_h)
     } else {
-        NEEDS_MIN.max(body.saturating_sub(AGENTS_MIN))
+        NEEDS_MIN.max(split.saturating_sub(AGENTS_MIN))
     };
     let chosen = if full_h <= body {
         &full_needs
@@ -896,11 +1033,22 @@ pub fn home_frame(
     // fills after windowing, so unused needs rows hand down to the
     // agents instead of blanking above the hint bar.
     let needs_actual = 1 + needs_rule_h + needs_rows.len();
-    let agents_cap = body.saturating_sub(needs_actual);
+    let agents_cap = split.saturating_sub(needs_actual);
     let agents_rows = fit(
         &agents_rows,
         agents_cap.saturating_sub(1 + agents_rule_h),
         row_lines,
+    );
+    // Limits takes the body minus what Needs you and Running now
+    // actually fill, so the two keep their rows and Limits reads the
+    // few rows under them.
+    let agents_actual = 1 + agents_rule_h + agents_rows.len();
+    let (limits_title, limits_rule, limits_rows) = limits_window(
+        crate::limits::home_limits_block(doc, ascii),
+        state.focus == Pane::Limits,
+        body.saturating_sub(needs_actual + agents_actual),
+        width as usize,
+        ascii,
     );
     HomeFrame {
         header,
@@ -910,6 +1058,9 @@ pub fn home_frame(
         agents_title,
         agents_rule: (state.focus == Pane::Agents).then(|| focus_rule(width as usize, ascii)),
         agents_rows,
+        limits_title,
+        limits_rule,
+        limits_rows,
         hint,
         focus: state.focus,
         side_by_side: false,
@@ -918,8 +1069,8 @@ pub fn home_frame(
 }
 
 /// The Home screen lines at a size: title, verdict, chips,
-/// data-problem lines, Needs-you, Running-now and the hint bar. The
-/// help overlay replaces the panes while open. The bar and the
+/// data-problem lines, Needs-you, Running-now, Limits and the hint
+/// bar. The help overlay replaces the panes while open. The bar and the
 /// overlay both come from the one key table, so they can never
 /// disagree. Panes sit side by side from 100 columns up and stack
 /// below that; the header rows and the hint bar stay fixed while a
@@ -1181,9 +1332,8 @@ mod tests {
 
     #[test]
     fn tab_cycles_focus_and_jumps_land() {
-        // Tab toggles between the two drawn panes only: Peek and
-        // Limits draw no pane until T3 and T4, so Tab never parks
-        // focus where no rule or cursor can show.
+        // Tab cycles the three drawn panes: Peek draws no pane until
+        // T3, so Tab never parks focus where no title can show.
         let doc = fixture_doc();
         let mut state = HomeState::default();
         let mut selected = None;
@@ -1191,11 +1341,13 @@ mod tests {
         on_action(&mut state, &mut selected, Some(&doc), Action::FocusNext);
         assert_eq!(state.focus, Pane::Agents);
         on_action(&mut state, &mut selected, Some(&doc), Action::FocusNext);
+        assert_eq!(state.focus, Pane::Limits);
+        on_action(&mut state, &mut selected, Some(&doc), Action::FocusNext);
         assert_eq!(state.focus, Pane::NeedsYou);
         on_action(&mut state, &mut selected, Some(&doc), Action::FocusPrev);
-        assert_eq!(state.focus, Pane::Agents);
+        assert_eq!(state.focus, Pane::Limits);
         on_action(&mut state, &mut selected, Some(&doc), Action::FocusPrev);
-        assert_eq!(state.focus, Pane::NeedsYou, "`h` steps focus back");
+        assert_eq!(state.focus, Pane::Agents, "`h` steps focus back");
         on_action(&mut state, &mut selected, Some(&doc), Action::JumpNeeds);
         assert_eq!(state.focus, Pane::NeedsYou);
         on_action(&mut state, &mut selected, Some(&doc), Action::JumpAgents);
@@ -1203,15 +1355,22 @@ mod tests {
         // Peek draws no pane until T3: `gp` stays quiet.
         on_action(&mut state, &mut selected, Some(&doc), Action::JumpPeek);
         assert_eq!(state.focus, Pane::Agents, "`gp` moves no focus until T3");
-        // Even from an undrawn pane Tab recovers to a drawn one.
+        // Even from the undrawn Peek pane Tab recovers to a drawn one.
+        state.focus = Pane::Peek;
+        on_action(&mut state, &mut selected, Some(&doc), Action::FocusPrev);
+        assert_eq!(state.focus, Pane::Agents);
+        state.focus = Pane::Peek;
         on_action(&mut state, &mut selected, Some(&doc), Action::FocusNext);
         assert_eq!(state.focus, Pane::NeedsYou);
     }
 
     #[test]
     fn tab_always_leaves_exactly_one_focus_rule_on_screen() {
-        // The N1 rule: after any Tab or Shift-Tab exactly one
-        // pane carries the heavy rule, so focus is never lost.
+        // The N1 rule: after any Tab or Shift-Tab at most one pane
+        // carries the heavy rule, and exactly one wherever the
+        // focused pane fits its rule. Only a title-only Limits pane
+        // (one leftover row at the smallest sizes) names its focus
+        // in bold with no rule.
         let doc = fixture_doc();
         let mut state = HomeState::default();
         let mut selected = Some("agent-b2".to_string());
@@ -1236,11 +1395,21 @@ mod tests {
                     false,
                 );
                 let rules = usize::from(frame.needs_rule.is_some())
-                    + usize::from(frame.agents_rule.is_some());
-                assert_eq!(
-                    rules, 1,
-                    "{width}x{height} after {action:?}: one rule, got {frame:?}"
+                    + usize::from(frame.agents_rule.is_some())
+                    + usize::from(frame.limits_rule.is_some());
+                assert!(
+                    rules <= 1,
+                    "{width}x{height} after {action:?}: at most one rule, got {frame:?}"
                 );
+                let title_only_limits = state.focus == Pane::Limits
+                    && !frame.limits_title.is_empty()
+                    && frame.limits_rule.is_none();
+                if !title_only_limits {
+                    assert_eq!(
+                        rules, 1,
+                        "{width}x{height} after {action:?}: one rule, got {frame:?}"
+                    );
+                }
             }
         }
     }
@@ -1401,7 +1570,11 @@ mod tests {
         );
         assert_eq!(
             chip_line(&doc),
-            Some("[Loop running, next pass in 3 min]".to_string())
+            Some(
+                "[Loop running, next pass in 3 min] [2 tickets wait on a limit] \
+                 [1 reading too old to trust] [1 ticket held]"
+                    .to_string()
+            )
         );
         let mut paused = fixture_doc();
         paused.holds.as_mut().unwrap().loop_state.paused = Some(true);
@@ -1411,6 +1584,152 @@ mod tests {
         bare.holds = None;
         assert_eq!(loop_chip(&bare), None);
         assert_eq!(chip_line(&bare), None);
+    }
+
+    #[test]
+    fn the_chip_line_names_every_sent_verdict_chip_in_order() {
+        let doc = fixture_doc();
+        let line = chip_line(&doc).expect("fixture chips a line");
+        for chip in [
+            "[Loop running, next pass in 3 min]",
+            "[2 tickets wait on a limit]",
+            "[1 reading too old to trust]",
+            "[1 ticket held]",
+        ] {
+            assert!(
+                line.contains(chip),
+                "chip line names {chip:?}, got {line:?}"
+            );
+        }
+        let loop_at = line.find("[Loop running").expect("loop chip first");
+        let wait_at = line.find("[2 tickets").expect("waiting chip placed");
+        assert!(loop_at < wait_at, "loop chip leads, got {line:?}");
+    }
+
+    #[test]
+    fn a_paused_loop_without_a_plan_still_chips_paused() {
+        // The web `loopChip` names the holds pause before it ever
+        // reads `plan`: a missing plan section must not drop the
+        // paused chip.
+        let mut doc = fixture_doc();
+        doc.holds.as_mut().unwrap().loop_state.paused = Some(true);
+        doc.plan = None;
+        assert!(doc.plan.is_none(), "plan reads as missing");
+        let line = chip_line(&doc).expect("paused loop chips a line");
+        assert!(
+            line.contains("[Loop paused]") && !line.contains("next pass"),
+            "paused loop with no plan still chips paused, got {line:?}"
+        );
+    }
+
+    #[test]
+    fn a_paused_drive_without_holds_still_chips_paused() {
+        // Same rule for the drive pause when `holds` itself is
+        // missing: the web names the pause with no plan needed.
+        let mut doc = fixture_doc();
+        doc.holds = None;
+        if let Some(Section::Data(drive)) = doc.drive.as_mut() {
+            drive["paused"] = serde_json::json!(true);
+        }
+        assert!(doc.holds.is_none(), "holds reads as missing");
+        let line = chip_line(&doc).expect("paused drive chips a line");
+        assert!(
+            line.contains("[Loop paused]") && !line.contains("next pass"),
+            "paused drive with no holds still chips paused, got {line:?}"
+        );
+    }
+
+    #[test]
+    fn a_paused_loop_chips_paused_and_unknown_tones_stay_off() {
+        let mut doc = fixture_doc();
+        doc.holds.as_mut().unwrap().loop_state.paused = Some(true);
+        if let Some(limits) = doc.limits.as_mut() {
+            limits.verdict.push(crate::model::VerdictChip {
+                tone: Some("brand-new".to_string()),
+                text: Some("a tone the table never saw".to_string()),
+            });
+            limits.verdict.push(crate::model::VerdictChip {
+                tone: None,
+                text: Some("a chip with no tone".to_string()),
+            });
+        }
+        let line = chip_line(&doc).expect("paused loop chips a line");
+        assert!(
+            line.contains("[Loop paused]") && !line.contains("next pass"),
+            "paused names the pause, got {line:?}"
+        );
+        assert!(
+            !line.contains("brand-new") && !line.contains("no tone"),
+            "an unknown tone stays off the screen, got {line:?}"
+        );
+    }
+
+    #[test]
+    fn a_server_loop_pause_chip_never_doubles_the_derived_chip() {
+        // The server repeats the loop pause inside `limits.verdict`
+        // (`_held_chips` emits `Loop paused` / `Loop frozen`), so a
+        // real paused snapshot would chip the pause twice without the
+        // skip: once derived, once verbatim.
+        let mut doc = fixture_doc();
+        doc.holds.as_mut().unwrap().loop_state.paused = Some(true);
+        if let Some(limits) = doc.limits.as_mut() {
+            limits.verdict.push(crate::model::VerdictChip {
+                tone: Some("held".to_string()),
+                text: Some("Loop paused".to_string()),
+            });
+            limits.verdict.push(crate::model::VerdictChip {
+                tone: Some("held".to_string()),
+                text: Some("1 ticket held".to_string()),
+            });
+        }
+        let line = chip_line(&doc).expect("paused loop chips a line");
+        assert_eq!(
+            line.matches("[Loop paused]").count(),
+            1,
+            "the pause chips once, got {line:?}"
+        );
+        assert!(
+            line.contains("[1 ticket held]"),
+            "held-ticket chips keep their place, got {line:?}"
+        );
+    }
+
+    #[test]
+    fn a_server_frozen_chip_never_doubles_the_derived_pause() {
+        // Frozen reads as the derived `Loop paused` chip, so the
+        // server's `Loop frozen` verdict text stays off the line.
+        let mut doc = fixture_doc();
+        doc.holds.as_mut().unwrap().loop_state.paused = None;
+        doc.holds.as_mut().unwrap().loop_state.frozen = Some(true);
+        if let Some(limits) = doc.limits.as_mut() {
+            limits.verdict.push(crate::model::VerdictChip {
+                tone: Some("held".to_string()),
+                text: Some("Loop frozen".to_string()),
+            });
+        }
+        let line = chip_line(&doc).expect("frozen loop chips a line");
+        assert!(
+            line.contains("[Loop paused]") && !line.contains("Loop frozen"),
+            "frozen names the pause once, got {line:?}"
+        );
+    }
+
+    #[test]
+    fn a_running_loop_keeps_a_verbatim_pause_text_it_did_not_derive() {
+        // The skip only applies when the derived chip is present: a
+        // running loop leaves a server `Loop paused` text alone.
+        let mut doc = fixture_doc();
+        if let Some(limits) = doc.limits.as_mut() {
+            limits.verdict.push(crate::model::VerdictChip {
+                tone: Some("held".to_string()),
+                text: Some("Loop paused".to_string()),
+            });
+        }
+        let line = chip_line(&doc).expect("running loop chips a line");
+        assert!(
+            line.contains("next pass") && line.contains("[Loop paused]"),
+            "no derived chip means no skip, got {line:?}"
+        );
     }
 
     #[test]
@@ -1436,6 +1755,145 @@ mod tests {
             agents.contains(words::AGENTS_FAILED),
             "an agents error reads as the agents fallback, got {agents:?}"
         );
+    }
+
+    fn fixture_with_error(section: &str) -> Snapshot {
+        let text = std::fs::read_to_string(repo_root().join("docs/assets/dashboard-fixture.json"))
+            .expect("fixture reads");
+        let mut value: serde_json::Value = serde_json::from_str(&text).expect("fixture parses");
+        value[section] = serde_json::json!({"error": "boom"});
+        serde_json::from_value(value).expect("error shape parses")
+    }
+
+    #[test]
+    fn every_error_section_reports_its_data_problem_line_in_order() {
+        // The nine `ERROR_SECTIONS` from `snapshot.py`: each error
+        // body deserializes as the error variant and names its line.
+        // `github` rides along in its `HOME_SECTIONS` position (the
+        // web checks it for an error body too), so a joint failure
+        // prints quota before github.
+        for section in [
+            "agents",
+            "quota",
+            "capacity",
+            "resources",
+            "disk",
+            "drive",
+            "tickets",
+            "projects",
+            "needs_you",
+        ] {
+            let doc = fixture_with_error(section);
+            assert!(
+                doc.section_is_error(section),
+                "{section} error body parses as the error variant"
+            );
+            let lines = data_problems(&doc);
+            assert_eq!(
+                lines.len(),
+                1,
+                "{section} names exactly one line, got {lines:?}"
+            );
+            assert!(
+                lines[0].contains(section),
+                "{section} error names its section, got {lines:?}"
+            );
+        }
+        let text = std::fs::read_to_string(repo_root().join("docs/assets/dashboard-fixture.json"))
+            .expect("fixture reads");
+        let mut value: serde_json::Value = serde_json::from_str(&text).expect("fixture parses");
+        value["quota"] = serde_json::json!({"error": "boom"});
+        value["github"] = serde_json::json!({"error": "boom"});
+        let doc: Snapshot = serde_json::from_value(value).expect("error shapes parse");
+        let lines = data_problems(&doc);
+        assert_eq!(lines.len(), 2, "one line per failed source, got {lines:?}");
+        assert!(
+            lines[0].contains("quota") && lines[1].contains("github"),
+            "github prints in HOME_SECTIONS position, got {lines:?}"
+        );
+    }
+
+    #[test]
+    fn every_panel_section_reads_unknown_without_a_data_problem() {
+        // The five `PANEL_SECTIONS` from `snapshot.py` never error:
+        // each unknown shape parses and prints no data-problem line.
+        let cases: [(&str, serde_json::Value); 5] = [
+            (
+                "attention",
+                serde_json::json!({
+                    "state": "unknown",
+                    "needs_decision": "unknown",
+                    "ready_to_merge": "unknown",
+                    "research": "unknown",
+                    "doctor_failing": "unknown",
+                    "held_attention": "unknown",
+                    "items": "unknown",
+                }),
+            ),
+            (
+                "plan",
+                serde_json::json!({
+                    "state": "unknown",
+                    "next": "unknown",
+                    "waits": "unknown",
+                    "next_pass_in_s": "unknown",
+                }),
+            ),
+            (
+                "github",
+                serde_json::json!({"buckets": {"rest": null, "graphql": null}}),
+            ),
+            (
+                "holds",
+                serde_json::json!({"loop": {"paused": "unknown", "frozen": "unknown"}}),
+            ),
+            ("limits", serde_json::Value::Null),
+        ];
+        for (section, body) in cases {
+            let text =
+                std::fs::read_to_string(repo_root().join("docs/assets/dashboard-fixture.json"))
+                    .expect("fixture reads");
+            let mut value: serde_json::Value = serde_json::from_str(&text).expect("fixture parses");
+            value[section] = body;
+            let doc: Snapshot = serde_json::from_value(value).expect("unknown shape parses");
+            // `limits` reads as missing here, which is its unknown
+            // shape: every card shows the no-reading value.
+            if section == "limits" {
+                assert!(doc.limits.is_none(), "limits reads as missing");
+            }
+            let lines = data_problems(&doc);
+            assert!(
+                lines.iter().all(|line| !line.contains(section)),
+                "{section} unknown names no line, got {lines:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn home_sections_follow_the_web_home_view() {
+        // The TUI list mirrors the web Home `HOME_SECTIONS` order,
+        // plus `projects` (an `ERROR_SECTIONS` member with no web
+        // Home slot): the parity below names that gap explicitly
+        // instead of hiding it.
+        let text = std::fs::read_to_string(repo_root().join("src/korapy/web/next/home.js"))
+            .expect("home.js reads");
+        let start = text.find("HOME_SECTIONS").expect("HOME_SECTIONS named");
+        let rest = &text[start..];
+        let end = rest.find(']').expect("HOME_SECTIONS closes");
+        let slice = &rest[..end];
+        for section in HOME_SECTIONS {
+            if section == "projects" {
+                assert!(
+                    !slice.contains(&format!("\"{section}\"")),
+                    "projects stays the documented TUI-only extra"
+                );
+                continue;
+            }
+            assert!(
+                slice.contains(&format!("\"{section}\"")),
+                "the web Home reads {section}"
+            );
+        }
     }
 
     #[test]
@@ -1583,19 +2041,20 @@ mod tests {
 
     #[test]
     fn stacked_layout_hands_unused_needs_rows_to_the_agents() {
-        // The N3 rule: at 60x20 every agent row fits and no blank
-        // row sits above the hint bar, because the agents' cap is
-        // the body minus what Needs you actually fills after
-        // windowing (the unfocused pane carries no rule row).
+        // The N3 rule, now across three panes: unused rows hand down
+        // (Needs you to Running now to Limits) and no blank row sits
+        // above the hint bar. At 80x24 every agent row fits and
+        // Limits reads the leftover rows; at 60x20 the panes share
+        // the body and Limits keeps its title and one row.
         let doc = fixture_doc();
         let mut state = HomeState::default();
         state.fold_ended = false;
-        let frame = home_frame(&state, Some(&doc), None, 3, 60, 20, false);
+        let frame = home_frame(&state, Some(&doc), None, 3, 80, 24, false);
         assert!(!frame.side_by_side);
         let lines = frame.flatten();
         assert_eq!(
             lines.len(),
-            20,
+            24,
             "no blank row above the hint, got {lines:?}"
         );
         // Assert on the Running-now section's own rows: the same
@@ -1608,6 +2067,29 @@ mod tests {
                 "agents keep {repo}, got {agents_text:?}"
             );
         }
+        assert_eq!(
+            frame.limits_title,
+            words::LIMITS_TITLE,
+            "limits reads the leftover rows"
+        );
+        assert!(
+            frame.limits_rows.len() >= 2,
+            "limits shows rows at 80x24, got {:?}",
+            frame.limits_rows
+        );
+        let small = home_frame(&state, Some(&doc), None, 3, 60, 20, false);
+        assert_eq!(small.flatten().len(), 20, "no blank row at 60x20");
+        assert_eq!(
+            small.limits_title,
+            words::LIMITS_TITLE,
+            "limits keeps its rows at 60x20"
+        );
+        assert_eq!(
+            small.limits_rows.len(),
+            1,
+            "one row under Running now, got {:?}",
+            small.limits_rows
+        );
     }
 
     #[test]

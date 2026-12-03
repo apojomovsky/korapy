@@ -92,6 +92,20 @@ pub const AGENTS_TITLE: &str = "Running now";
 pub const PEEK_TITLE: &str = "Peek";
 /// The Limits pane title (T4 owns the pane; T2 owns the rows above).
 pub const LIMITS_TITLE: &str = "Limits";
+/// One count for the starts line: a whole sent number, or no line.
+/// A fractional or missing count never renders as a guessed whole.
+pub fn count_text(value: f64) -> Option<String> {
+    if !value.is_finite() || value < 0.0 || value.fract() != 0.0 {
+        return None;
+    }
+    Some(format!("{}", value as u64))
+}
+
+/// The starts line from the drive section's own counts (`N of M
+/// starts today`): both numbers are server facts, only formatted.
+pub fn starts_line(today: &str, max: &str) -> String {
+    format!("{today} of {max} starts today")
+}
 /// The Limits card labels, one per metered card (T4 owns the lines).
 pub const CARD_PROVIDER: &str = "provider";
 /// The Limits card labels, one per metered card (T4 owns the lines).
@@ -279,6 +293,7 @@ mod tests {
             PEEK_HELD,
             TERMINAL_TOO_SMALL,
             MOVE_WORD,
+            LIMITS_TITLE,
             PIPELINE_LABEL,
             NOT_REPORTED,
             DATA_PROBLEM,
@@ -312,7 +327,9 @@ mod tests {
             PEEK_TITLE.to_string(),
             NO_SNAPSHOT_YET.to_string(),
             UNKNOWN_HOST.to_string(),
+            LIMITS_TITLE.to_string(),
             PIPELINE_LABEL.to_string(),
+            starts_line("4", "50"),
             NOT_REPORTED.to_string(),
             DATA_PROBLEM.to_string(),
             CARD_PROVIDER.to_string(),
@@ -327,6 +344,16 @@ mod tests {
                 assert!(!line.contains(banned), "{line:?} carries banned {banned:?}");
             }
         }
+    }
+
+    #[test]
+    fn t4_starts_counts_format_whole_and_refuse_the_rest() {
+        assert_eq!(count_text(4.0).as_deref(), Some("4"));
+        assert_eq!(count_text(50.0).as_deref(), Some("50"));
+        assert_eq!(count_text(4.5), None);
+        assert_eq!(count_text(f64::NAN), None);
+        assert_eq!(count_text(-1.0), None);
+        assert_eq!(starts_line("4", "50"), "4 of 50 starts today");
     }
 
     #[test]
