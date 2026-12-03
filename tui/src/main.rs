@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use korapy_tui::app::{self, App, Effect, Event, Footer};
 use korapy_tui::client::{Client, ClientError, SnapshotFetch};
@@ -181,6 +181,18 @@ fn spawn_ticker(tx: Sender<Event>) -> thread::JoinHandle<()> {
     })
 }
 
+/// Whether the refused worker polls `GET /v1/version` on this tick.
+/// Pure: version re-reads ride the snapshot cadence, not the debounce
+/// tick, so a refused server costs one version call per poll interval
+/// instead of one per 150 ms. The first refused tick polls at once.
+fn version_due(due: &mut Instant, now: Instant, poll_s: u64) -> bool {
+    if now < *due {
+        return false;
+    }
+    *due = now + Duration::from_secs(poll_s);
+    true
+}
+
 /// The fetch worker: owns the poll timer and feeds answers into the
 /// one channel. While no API refusal holds it polls `GET
 /// /v1/snapshot`; while one holds it polls `GET /v1/version` only
@@ -211,13 +223,20 @@ fn spawn_fetcher(
         // The first snapshot poll keeps its old cadence (one interval
         // after spawn: the main loop already polled once directly).
         let mut snapshot_due = std::time::Instant::now() + Duration::from_secs(poll_s);
+        // The refused version re-read rides the poll cadence, not the
+        // debounce tick: without this gate a refused server costs a
+        // version GET per 150 ms instead of one per `poll_s`.
+        let mut version_next = std::time::Instant::now();
         let mut wait_s = poll_s;
         loop {
             thread::sleep(korapy_tui::peek::DEBOUNCE);
             if refused.load(Ordering::SeqCst) {
-                let version = client.version().ok();
                 wait_s = poll_s;
                 snapshot_due = std::time::Instant::now() + Duration::from_secs(wait_s);
+                if !version_due(&mut version_next, std::time::Instant::now(), poll_s) {
+                    continue;
+                }
+                let version = client.version().ok();
                 if tx.send(Event::Version { version }).is_err() {
                     return;
                 }
@@ -234,9 +253,15 @@ fn spawn_fetcher(
             // toward the refresh cadence, so it never fires
             // back-to-back with the worker's own refresh.
             if let Some(target) = peek_refresh.lock().unwrap().take() {
-                let now = std::time::Instant::now();
-                korapy_tui::peek::note_fetched(&mut peek_poll, target.clone(), now);
                 let result = client.peek(&target.repo, target.number, target.role.as_deref(), None);
+                // The cadence counts the fetch from its completion, not
+                // its start: stamping before a slow fetch would let the
+                // next tick fire back-to-back with no idle gap.
+                korapy_tui::peek::note_fetched(
+                    &mut peek_poll,
+                    target.clone(),
+                    std::time::Instant::now(),
+                );
                 if tx.send(Event::PeekFetched { target, result }).is_err() {
                     return;
                 }
@@ -246,6 +271,14 @@ fn spawn_fetcher(
                 korapy_tui::peek::peek_due(&mut peek_poll, ask, std::time::Instant::now())
             {
                 let result = client.peek(&target.repo, target.number, target.role.as_deref(), None);
+                // `peek_due` stamped the decision; re-stamp the
+                // completion so a slow server still leaves an idle gap
+                // before the next refresh.
+                korapy_tui::peek::note_fetched(
+                    &mut peek_poll,
+                    target.clone(),
+                    std::time::Instant::now(),
+                );
                 if tx.send(Event::PeekFetched { target, result }).is_err() {
                     return;
                 }
@@ -899,5 +932,25 @@ mod tests {
             line: refusal.clone(),
         });
         assert_eq!(plain_result(&waiting), (refusal, 0));
+    }
+
+    #[test]
+    fn refused_version_polls_ride_the_poll_cadence() {
+        // The refused worker ticks every debounce slice: the version
+        // re-read must go out once per poll interval, not once per tick.
+        let poll_s = 5;
+        let first = Instant::now();
+        let mut due = first;
+        assert!(version_due(&mut due, first, poll_s));
+        assert_eq!(due, first + Duration::from_secs(poll_s));
+        assert!(
+            !version_due(&mut due, first + korapy_tui::peek::DEBOUNCE, poll_s),
+            "a debounce tick later stays quiet"
+        );
+        assert!(version_due(
+            &mut due,
+            first + Duration::from_secs(poll_s) + Duration::from_millis(1),
+            poll_s
+        ));
     }
 }

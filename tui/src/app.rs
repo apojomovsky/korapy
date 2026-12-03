@@ -374,7 +374,8 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
                 peek::scroll_by(&mut app.peek, n as i64);
                 return Vec::new();
             }
-            (other, _) => return peek::on_action(&mut app.peek, other),
+            // Scroll motions never retarget: no re-follow comparison.
+            (other, _) => return peek::on_action(&mut app.peek, other, None),
         }
     }
     match action {
@@ -413,7 +414,13 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
             effects
         }
         Some(action @ (Action::PeekFollow | Action::JumpPeek)) => {
-            peek::on_action(&mut app.peek, action)
+            // The re-follow compares against the selection's target so
+            // an unchanged target keeps the reader's place.
+            let current = match (&app.snapshot, &app.selected) {
+                (Some(snapshot), Some(selected)) => peek::parse_selected(snapshot, selected),
+                _ => None,
+            };
+            peek::on_action(&mut app.peek, action, current.as_ref())
         }
         // T5 owns the help overlay and the `:` command line: it
         // replaces this arm with its dispatcher. Unmapped keys stay

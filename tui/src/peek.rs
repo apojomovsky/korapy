@@ -341,15 +341,22 @@ pub fn scroll_by(state: &mut PeekState, delta: i64) {
 
 /// Handle one peek-group action. T3 owns the peek fetch and text:
 /// the follow pin toggles, scroll motions move the offset, every
-/// other group row stays quiet.
-pub fn on_action(state: &mut PeekState, action: Action) -> Vec<Effect> {
+/// other group row stays quiet. `current` is the selection's target
+/// once re-following (the caller resolves it): a re-follow onto the
+/// already shown target keeps the reader's place, and only a changed
+/// target resets the scroll. A changed target that still awaits its
+/// fetch resets again in `on_fetched`, so no scroll ever carries over.
+pub fn on_action(
+    state: &mut PeekState,
+    action: Action,
+    current: Option<&PeekTarget>,
+) -> Vec<Effect> {
     match action {
         Action::PeekFollow => {
             state.following = !state.following;
             // Retargeting (or holding) is the worker's job: it sees
-            // the resolved target change on its next tick. A scroll
-            // from another target never carries over.
-            if state.following {
+            // the resolved target change on its next tick.
+            if state.following && current != state.shown.as_ref() {
                 state.scroll = 0;
             }
             Vec::new()
@@ -446,16 +453,60 @@ mod tests {
     fn p_toggles_the_follow_pin() {
         let mut state = PeekState::default();
         assert!(state.following);
-        on_action(&mut state, Action::PeekFollow);
+        on_action(&mut state, Action::PeekFollow, Some(&target()));
         assert!(!state.following);
-        on_action(&mut state, Action::PeekFollow);
+        on_action(&mut state, Action::PeekFollow, Some(&target()));
         assert!(state.following);
+    }
+
+    #[test]
+    fn refollowing_without_a_moved_selection_keeps_the_scroll() {
+        // Paused on a ticket deep in its document, the selection never
+        // moved: pressing `p` re-follows but the worker fetches nothing
+        // (the target is unchanged and the refresh window holds), so the
+        // reader's place must survive.
+        let mut state = PeekState::default();
+        state.following = false;
+        state.shown = Some(target());
+        state.doc = Some(ready_doc(&["a", "b", "c"]));
+        state.scroll = 2;
+        on_action(&mut state, Action::PeekFollow, Some(&target()));
+        assert!(state.following);
+        assert_eq!(state.scroll, 2, "a no-op re-follow keeps the scroll");
+    }
+
+    #[test]
+    fn refollowing_onto_a_moved_selection_resets_the_scroll() {
+        let mut state = PeekState::default();
+        state.following = false;
+        state.shown = Some(target());
+        state.doc = Some(ready_doc(&["a", "b", "c"]));
+        state.scroll = 2;
+        let other = PeekTarget {
+            repo: "repo-b".to_string(),
+            number: 7,
+            role: None,
+        };
+        on_action(&mut state, Action::PeekFollow, Some(&other));
+        assert!(state.following);
+        assert_eq!(state.scroll, 0, "a changed target leaves no scroll behind");
+    }
+
+    #[test]
+    fn pausing_keeps_the_scroll() {
+        let mut state = PeekState::default();
+        state.shown = Some(target());
+        state.doc = Some(ready_doc(&["a", "b", "c"]));
+        state.scroll = 2;
+        on_action(&mut state, Action::PeekFollow, Some(&target()));
+        assert!(!state.following);
+        assert_eq!(state.scroll, 2, "pausing never moves the reader");
     }
 
     #[test]
     fn the_jump_row_resolves_and_stays_quiet() {
         let mut state = PeekState::default();
-        assert_eq!(on_action(&mut state, Action::JumpPeek), Vec::new());
+        assert_eq!(on_action(&mut state, Action::JumpPeek, None), Vec::new());
         assert!(state.following);
     }
 
@@ -533,25 +584,90 @@ mod tests {
         );
     }
 
+    fn app_with_selection_on(screen: Screen) -> App {
+        let mut app = App::default();
+        app.screen = screen;
+        app.snapshot = Some(snapshot_with(vec![agent_row(
+            "agent-a9", "repo-a", 41, "worker",
+        )]));
+        app.selected = Some("agent-a9".to_string());
+        app
+    }
+
+    #[test]
+    fn ask_on_home_follows_the_selection() {
+        assert_eq!(
+            ask_for(&app_with_selection_on(Screen::Home)),
+            Some(target())
+        );
+    }
+
+    #[test]
+    fn ask_on_the_agent_screen_follows_the_selection() {
+        // Full screen on Enter keeps the pane live: the Agent screen
+        // asks for the same target as Home.
+        assert_eq!(
+            ask_for(&app_with_selection_on(Screen::Agent)),
+            Some(target())
+        );
+    }
+
+    #[test]
+    fn ask_with_no_selection_costs_zero_calls() {
+        let mut app = app_with_selection_on(Screen::Home);
+        app.selected = None;
+        assert_eq!(ask_for(&app), None);
+        let mut agent = app_with_selection_on(Screen::Agent);
+        agent.selected = None;
+        assert_eq!(ask_for(&agent), None);
+    }
+
+    #[test]
+    fn ask_while_paused_holds_the_target_on_either_screen() {
+        for screen in [Screen::Home, Screen::Agent] {
+            let mut app = app_with_selection_on(screen);
+            app.peek.following = false;
+            app.peek.shown = Some(PeekTarget {
+                repo: "repo-b".to_string(),
+                number: 7,
+                role: None,
+            });
+            assert_eq!(ask_for(&app), app.peek.shown, "paused holds on {screen:?}");
+        }
+    }
+
+    #[test]
+    fn ask_after_a_refusal_costs_zero_calls() {
+        // A mid-run API-major change drops the snapshot in `update`, so
+        // a refused server resolves to no target here with no extra
+        // check: the arm stays a plain screen match.
+        let mut app = app_with_selection_on(Screen::Home);
+        app.snapshot = None;
+        app.footer = Some(crate::app::Footer::ApiMismatch {
+            line: "refused".to_string(),
+        });
+        assert_eq!(ask_for(&app), None);
+    }
+
     #[test]
     fn scroll_motions_move_the_offset() {
         let mut state = PeekState::default();
         state.doc = Some(ready_doc(&["a", "b", "c", "d"]));
-        on_action(&mut state, Action::MoveDown);
+        on_action(&mut state, Action::MoveDown, None);
         assert_eq!(state.scroll, 1);
-        on_action(&mut state, Action::MoveCount(5));
+        on_action(&mut state, Action::MoveCount(5), None);
         assert_eq!(state.scroll, 3, "the offset clamps into the document");
-        on_action(&mut state, Action::MoveDown);
+        on_action(&mut state, Action::MoveDown, None);
         assert_eq!(state.scroll, 3, "scrolling never runs past the end");
-        on_action(&mut state, Action::MoveUp);
+        on_action(&mut state, Action::MoveUp, None);
         assert_eq!(state.scroll, 2);
-        on_action(&mut state, Action::FirstRow);
+        on_action(&mut state, Action::FirstRow, None);
         assert_eq!(state.scroll, 0);
-        on_action(&mut state, Action::LastRow);
+        on_action(&mut state, Action::LastRow, None);
         assert_eq!(state.scroll, 3, "last row is the bottom line");
-        on_action(&mut state, Action::HalfDown);
+        on_action(&mut state, Action::HalfDown, None);
         assert_eq!(state.scroll, 3);
-        on_action(&mut state, Action::HalfUp);
+        on_action(&mut state, Action::HalfUp, None);
         assert_eq!(state.scroll, 0, "a half page from the top saturates");
     }
 
