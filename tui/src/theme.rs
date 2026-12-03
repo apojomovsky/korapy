@@ -153,25 +153,44 @@ pub fn color_for(theme: Theme, depth: ColorDepth, tone: Tone) -> Option<ratatui:
     }
 }
 
+/// The stored `auto` answer: what `:theme auto` maps to, read
+/// once at startup from `COLORFGBG` (a light background picks
+/// light, anything unreadable is dark). `App` carries this fact so
+/// the `:theme` switch never reads the environment itself.
+pub fn detect_auto() -> Theme {
+    let bg_light = std::env::var("COLORFGBG")
+        .ok()
+        .and_then(|v| v.rsplit(';').next().map(|s| s.to_string()))
+        .and_then(|last| last.parse::<u32>().ok())
+        .map(|bg| bg > 8)
+        .unwrap_or(false);
+    if bg_light {
+        Theme::Light
+    } else {
+        Theme::Dark
+    }
+}
+
+/// Map a theme name purely over the stored `auto` answer: `dark`
+/// and `light` pick directly, `auto` (and anything else) takes
+/// the stored value. No environment read happens here.
+pub fn resolve_theme(name: &str, auto: Theme) -> Theme {
+    match name {
+        "dark" => Theme::Dark,
+        "light" => Theme::Light,
+        _ => auto,
+    }
+}
+
 /// Pick the theme: the flag wins, else `auto` reads `COLORFGBG`
-/// (a light background picks light, anything unreadable is dark).
+/// once (a light background picks light, anything unreadable is
+/// dark). Startup only: the runtime `:theme` switch goes through
+/// the pure `resolve_theme` over the stored `auto` answer.
 pub fn detect_theme(flag: &str) -> Theme {
     match flag {
         "dark" => Theme::Dark,
         "light" => Theme::Light,
-        _ => {
-            let bg_light = std::env::var("COLORFGBG")
-                .ok()
-                .and_then(|v| v.rsplit(';').next().map(|s| s.to_string()))
-                .and_then(|last| last.parse::<u32>().ok())
-                .map(|bg| bg > 8)
-                .unwrap_or(false);
-            if bg_light {
-                Theme::Light
-            } else {
-                Theme::Dark
-            }
-        }
+        _ => detect_auto(),
     }
 }
 

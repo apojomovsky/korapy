@@ -105,13 +105,13 @@ pub struct App {
     pub command: search::CommandState,
     /// The one resolved palette every draw path shares: the theme
     /// and the depth, both read once at startup. A `:theme` switch
-    /// replaces the theme here and the next draw resolves from the
-    /// stored pair again.
+    /// re-resolves it from the stored depth and the stored `auto`
+    /// answer below, so no draw path reads the environment itself.
     pub palette: theme::Palette,
-    /// The active theme, resolved from the flag at startup and
-    /// switchable through `:theme`. Always mirrors
-    /// `palette.theme`: `run_command` updates both together.
-    pub theme: Theme,
+    /// The stored `auto` answer, resolved once at startup from
+    /// `COLORFGBG`: what `:theme auto` maps to without re-reading
+    /// the environment on every switch.
+    pub auto_theme: Theme,
     /// The ASCII glyph set: `--ascii`, its automatic fallback, or
     /// `:ascii` at runtime.
     pub ascii: bool,
@@ -385,8 +385,10 @@ fn run_command(app: &mut App, raw: &str) -> Vec<Effect> {
             vec![Effect::Quit(0)]
         }
         Command::Theme(name) => {
-            app.theme = theme::detect_theme(&name);
-            app.palette = theme::Palette::resolve(app.theme, app.palette.depth);
+            // Pure over the stored pair: no environment read, so a
+            // repeat `:theme auto` maps to the startup answer.
+            let theme = theme::resolve_theme(&name, app.auto_theme);
+            app.palette = theme::Palette::resolve(theme, app.palette.depth);
             Vec::new()
         }
         Command::Ascii => {
@@ -698,7 +700,15 @@ impl App {
         candidates
             .into_iter()
             .take(search::GOTO_CANDIDATES_MAX)
-            .map(|(id, reference)| words::goto_candidate_line(&reference, &id))
+            .map(|(id, reference)| {
+                // Server text reaches the buffer through `put`,
+                // which truncates but never cleans: strip control
+                // bytes here so an id can never move the cursor.
+                words::goto_candidate_line(
+                    &crate::render::clean(&reference),
+                    &crate::render::clean(&id),
+                )
+            })
             .collect()
     }
 
@@ -2221,7 +2231,6 @@ mod tests {
             assert_eq!(press(&mut app, "Enter"), Vec::new());
             match check {
                 "theme" => {
-                    assert_eq!(app.theme, Theme::Light);
                     assert_eq!(
                         app.palette.theme,
                         Theme::Light,
@@ -2239,6 +2248,75 @@ mod tests {
         assert_eq!(press(&mut app, "q"), Vec::new());
         assert_eq!(press(&mut app, "Enter"), vec![Effect::Quit(0)]);
         assert!(app.quit);
+    }
+
+    #[test]
+    fn theme_auto_uses_the_stored_answer_without_reading_the_environment() {
+        // N1: `:theme auto` maps purely over the stored startup
+        // answer, never re-reading `COLORFGBG` mid-run.
+        use crate::theme::Theme;
+        let mut app = App {
+            auto_theme: Theme::Light,
+            ..Default::default()
+        };
+        assert_eq!(press(&mut app, ":"), Vec::new());
+        for key in ["t", "h", "e", "m", "e", " ", "a", "u", "t", "o"] {
+            assert_eq!(press(&mut app, key), Vec::new());
+        }
+        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert_eq!(
+            app.palette.theme,
+            Theme::Light,
+            ":theme auto takes the stored answer"
+        );
+        app.auto_theme = Theme::Dark;
+        assert_eq!(press(&mut app, ":"), Vec::new());
+        for key in ["t", "h", "e", "m", "e", " ", "a", "u", "t", "o"] {
+            assert_eq!(press(&mut app, key), Vec::new());
+        }
+        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert_eq!(
+            app.palette.theme,
+            Theme::Dark,
+            "a changed stored answer maps on the next switch"
+        );
+    }
+
+    #[test]
+    fn go_to_candidate_rows_strip_control_bytes() {
+        // N2: an id carrying an escape sequence still lists (so the
+        // row stays reachable), but the row carries no control
+        // bytes to the buffer.
+        use crate::model::{AgentRow, Section};
+        let mut app = App {
+            snapshot: Some(Snapshot {
+                agents: Some(Section::Data(vec![AgentRow {
+                    id: Some("agent-\u{1b}[2J9".to_string()),
+                    repo: Some("repo-a".to_string()),
+                    number: Some(41),
+                    role: Some("worker".to_string()),
+                    status: Some("running".to_string()),
+                    ..Default::default()
+                }])),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(press(&mut app, ":"), Vec::new());
+        for key in ["a", "g", "e", "n", "t"] {
+            assert_eq!(press(&mut app, key), Vec::new());
+        }
+        let rows = app.command_candidate_rows();
+        assert_eq!(rows.len(), 1, "the row still lists, got {rows:?}");
+        assert!(
+            rows[0].contains("agent-"),
+            "the readable id survives cleaning, got {:?}",
+            rows[0]
+        );
+        assert!(
+            rows.iter().all(|row| !row.chars().any(|c| c.is_control())),
+            "no control byte reaches the candidate rows, got {rows:?}"
+        );
     }
 
     #[test]

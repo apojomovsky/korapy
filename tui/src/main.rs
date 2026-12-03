@@ -368,7 +368,7 @@ fn plain_result(app: &App, ascii: bool) -> (String, i32) {
     (words::down_line(words::NEVER), 3)
 }
 
-fn run_plain(client: &Client, ascii: bool, theme: Theme) -> i32 {
+fn run_plain(client: &Client, ascii: bool, theme: Theme, auto_theme: Theme) -> i32 {
     // The startup triple resolves once here: the flag, the theme
     // and the colour depth all land in `App`, and the draw paths
     // read the stored facts instead of the environment.
@@ -379,7 +379,7 @@ fn run_plain(client: &Client, ascii: bool, theme: Theme) -> i32 {
         }),
         ascii,
         auto_ascii: theme::auto_ascii(),
-        theme,
+        auto_theme,
         palette: theme::Palette::resolve(theme, depth),
         ..Default::default()
     };
@@ -431,17 +431,18 @@ fn main() {
             std::process::exit(4);
         }
     };
-    // The theme flag wins, else `auto` reads `COLORFGBG` once; the
-    // colour depth resolves once too, and the ASCII fallback with
-    // it. Nothing is persisted: every launch re-reads the flag and
-    // the environment, then the stored `App` facts carry the
-    // session.
-    let theme = theme::detect_theme(&config.theme);
+    // The `auto` answer resolves once from `COLORFGBG`; the flag
+    // maps purely over it, the colour depth resolves once too, and
+    // the ASCII fallback with it. Nothing is persisted: every
+    // launch re-reads the flag and the environment, then the
+    // stored `App` facts carry the session.
+    let auto_theme = theme::detect_auto();
+    let theme = theme::resolve_theme(&config.theme, auto_theme);
     let depth = theme::detect_depth();
     let auto_ascii = theme::auto_ascii();
     let plain = config.plain || !std::io::stdout().is_terminal();
     if plain {
-        std::process::exit(run_plain(&client, config.ascii, theme));
+        std::process::exit(run_plain(&client, config.ascii, theme, auto_theme));
     }
 
     terminal::install_panic_hook();
@@ -462,7 +463,7 @@ fn main() {
         }),
         ascii: config.ascii,
         auto_ascii,
-        theme,
+        auto_theme,
         palette: theme::Palette::resolve(theme, depth),
         ..Default::default()
     };
@@ -899,7 +900,7 @@ mod tests {
         let addr = listener.local_addr().unwrap().to_string();
         drop(listener);
         let client = Client::loopback(&addr).expect("loopback client");
-        assert_eq!(run_plain(&client, false, Theme::Dark), 3);
+        assert_eq!(run_plain(&client, false, Theme::Dark, Theme::Dark), 3);
     }
 
     #[test]

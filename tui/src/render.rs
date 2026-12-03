@@ -186,24 +186,13 @@ pub fn plain_lines(app: &App, ascii: bool) -> Vec<String> {
         return vec![footer_line(app)];
     };
     let age_s = app.footer_age().unwrap_or(0);
-    let mut lines = crate::home::home_lines(
+    let mut lines = crate::home::home_plain_lines(
         &app.home,
         Some(snapshot),
         app.selected.as_deref(),
         age_s,
-        80,
-        u16::MAX,
         ascii,
-        "",
     );
-    // The text path always ends on the hint bar: a one-shot print
-    // drops it, leaving the panes as the last line.
-    if lines
-        .last()
-        .is_some_and(|hint| *hint == crate::keys::hint_text(app.home.focus, 80))
-    {
-        lines.pop();
-    }
     match &app.footer {
         Some(crate::app::Footer::Ok { .. }) | None => {}
         _ => lines.push(footer_line(app)),
@@ -323,8 +312,15 @@ pub fn draw_home<B: Backend>(
         let ascii = theme::resolve_ascii(ascii, app.ascii, app.auto_ascii);
         let prompt = app.prompt_line();
         // The go-to candidates list above the prompt while the `:`
-        // line edits a query.
-        let candidates = app.command_candidate_rows();
+        // line edits a query, capped to the free rows above the
+        // prompt and the hint bar (keeping the title row clear), so
+        // a short screen never clamps two rows onto row zero over
+        // the title.
+        let candidates: Vec<String> = app
+            .command_candidate_rows()
+            .into_iter()
+            .take(height.saturating_sub(3) as usize)
+            .collect();
         // Reserve the bottom row for the hint bar, one more for the
         // prompt while a search, command or notice reads, and one
         // per candidate row above it.
@@ -1366,6 +1362,101 @@ mod tests {
         assert!(
             !out.contains("/a"),
             "no prompt row escapes the too-small screen, got {out:?}"
+        );
+    }
+
+    #[test]
+    fn go_to_candidates_draw_above_the_prompt() {
+        // `:4` open over the fixture: the first candidate sits
+        // directly above the prompt (height-3), the second above
+        // it (height-4), the prompt above the hint bar. Disabling
+        // the candidate loop fails this test instead of silently
+        // dropping the rows.
+        use crate::home::HomeState;
+        fn app_with_goto() -> App {
+            let mut app = App::default();
+            app.snapshot = Some(fixture_snapshot());
+            app.footer = Some(Footer::Ok { age_s: 3 });
+            app.home = HomeState::default();
+            crate::app::update(&mut app, crate::app::Event::Key { key: ":".into() });
+            crate::app::update(&mut app, crate::app::Event::Key { key: "4".into() });
+            app
+        }
+        let app = app_with_goto();
+        assert_eq!(
+            app.command_candidate_rows(),
+            vec![
+                "repo-a#41 agent-a9".to_string(),
+                "repo-a#42 agent-a1".to_string(),
+                "repo-a#40 agent-a8".to_string(),
+            ],
+            "the fixture jumps :4 to the three 4-tickets in order"
+        );
+        let mut terminal = backend(80, 24);
+        draw_home(&mut terminal, &app, false).unwrap();
+        let out_text = rendered(&terminal);
+        let out: Vec<&str> = out_text.lines().collect();
+        assert_eq!(
+            out[21], "repo-a#41 agent-a9",
+            "the first candidate sits above the prompt, got {:?}",
+            out[21]
+        );
+        assert_eq!(
+            out[20], "repo-a#42 agent-a1",
+            "the second candidate stacks above it, got {:?}",
+            out[20]
+        );
+        assert_eq!(
+            out[19], "repo-a#40 agent-a8",
+            "the third candidate stacks above that, got {:?}",
+            out[19]
+        );
+        assert_eq!(out[22], ":4", "the prompt keeps its row, got {:?}", out[22]);
+        assert!(
+            out[23].contains('?'),
+            "the hint bar keeps the bottom row, got {:?}",
+            out[23]
+        );
+        check_screen("goto-80x24.txt", &out_text);
+        // 40x12 keeps the same stack with the header intact: no
+        // candidate row clamps onto row zero over the title.
+        let mut narrow = backend(40, 12);
+        draw_home(&mut narrow, &app, false).unwrap();
+        let narrow_text = rendered(&narrow);
+        let narrow_out: Vec<&str> = narrow_text.lines().collect();
+        assert_eq!(
+            narrow_out[9], "repo-a#41 agent-a9",
+            "40x12 keeps the first candidate above the prompt, got {:?}",
+            narrow_out[9]
+        );
+        assert_eq!(
+            narrow_out[8], "repo-a#42 agent-a1",
+            "40x12 stacks the second above it, got {:?}",
+            narrow_out[8]
+        );
+        assert_eq!(
+            narrow_out[7], "repo-a#40 agent-a8",
+            "40x12 stacks the third above that, got {:?}",
+            narrow_out[7]
+        );
+        assert!(
+            narrow_out[0].contains("host-1"),
+            "40x12 keeps the title row clear, got {:?}",
+            narrow_out[0]
+        );
+        // 40x8 is too small: the too-small line owns the whole
+        // screen even with candidates open, and no candidate row
+        // escapes it.
+        let mut tiny = backend(40, 8);
+        draw_home(&mut tiny, &app, false).unwrap();
+        let tiny_out = rendered(&tiny);
+        assert!(
+            tiny_out.replace('\n', " ").contains("terminal too small"),
+            "candidates open on a too-small screen still read too small, got {tiny_out:?}"
+        );
+        assert!(
+            !tiny_out.contains(":4") && !tiny_out.contains("agent-a9"),
+            "no prompt or candidate row escapes the too-small screen, got {tiny_out:?}"
         );
     }
 

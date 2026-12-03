@@ -733,6 +733,21 @@ impl HomeFrame {
     /// and the fixed bottom hint row. Empty blocks stay out, so the
     /// help overlay is the help text plus the hint bar only.
     pub fn flatten(&self) -> Vec<String> {
+        let mut lines = self.body_lines();
+        lines.push(self.hint.clone());
+        lines
+    }
+
+    /// The flattened frame without the hint bar: the `--plain`
+    /// print shares the one frame assembly but names no keys.
+    pub fn flatten_without_hint(&self) -> Vec<String> {
+        self.body_lines()
+    }
+
+    /// The header and the panes without the hint row: the one body
+    /// both flattenings share, so the plain print can never drift
+    /// from the screen.
+    fn body_lines(&self) -> Vec<String> {
         let mut lines = self.header.clone();
         if self.side_by_side {
             let left = self.needs_block();
@@ -754,7 +769,6 @@ impl HomeFrame {
                 lines.extend(self.agents_block());
             }
         }
-        lines.push(self.hint.clone());
         lines
     }
 }
@@ -1042,6 +1056,20 @@ pub fn home_lines(
         state, snapshot, selected, age_s, width, height, ascii, highlight,
     )
     .flatten()
+}
+
+/// The Home screen lines for `--plain`: the one frame assembly at
+/// print width without the hint bar, so a one-shot print names no
+/// keys. The hint is omitted by construction, never by comparing
+/// against the key table afterwards.
+pub fn home_plain_lines(
+    state: &HomeState,
+    snapshot: Option<&Snapshot>,
+    selected: Option<&str>,
+    age_s: u64,
+    ascii: bool,
+) -> Vec<String> {
+    home_frame(state, snapshot, selected, age_s, 80, u16::MAX, ascii, "").flatten_without_hint()
 }
 
 #[cfg(test)]
