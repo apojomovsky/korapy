@@ -188,6 +188,10 @@ def repo_reads_in_text(text):
     chain marks the committed render fixtures. Anything else that is
     not plain formatting fails closed, so a new read cannot slip
     past the coverage test below.
+
+    Blind spot, named so the next reader does not have to find it:
+    a path passed straight to `read_to_string` without `.join`
+    and outside `src/` or `docs/` is not picked up here.
     """
     reads = set()
     for arg in JOIN_ARG.findall(text):

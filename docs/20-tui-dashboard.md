@@ -591,10 +591,16 @@ Gating, stated plainly so a reviewer can hold the line:
   green-matrix proof is unaffected. The TUI is not part of the
   Python package: the implementing tickets must prove the wheel
   korapy builds contains no `tui/` files.
-- `make tui-check` is the Rust gate (tests plus `cargo fmt
-  --check` plus clippy, warnings as errors), run by whoever
-  touches `tui/`, named in the sub-project README section and in
-  each TUI ticket's acceptance. CI may add it as a separate
+- `make tui-check` is the Rust gate, run by whoever touches
+  `tui/`, named in the sub-project README section and in each
+  TUI ticket's acceptance. In order it runs `cargo fmt --check`,
+  clippy with warnings as errors, and the host test suite (all
+  offline and locked), then the image's own test stage
+  (`docker buildx build --target build`, under the host test
+  lane) so the container suite gates TUI work. Without Docker on
+  the host the image stage prints a skip note and the gate passes
+  on the host suite; with Docker installed but its daemon
+  unreachable the image stage fails. CI may add it as a separate
   opt-in job; it must not join the default matrix until a
   maintainer decides the TUI is load-bearing.
 - `docs/commands.md` and `docs/configuration.md` do not change:
