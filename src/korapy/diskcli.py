@@ -382,6 +382,16 @@ def production_live():
     return found
 
 
+def production_pr_index(clone):
+    """The worktree-phase forge seam: `(index, note)` from `gccli.live_pr_index`.
+
+    The one production reader the reclaim sweep's worktree phase runs
+    per clone; tests inject a canned index, so no test reaches the
+    forge.
+    """
+    return gccli.live_pr_index(clone)
+
+
 def production_gc_rows(root, worktrees_setting):
     """`[(path, proof, planned)]` from `gc.plan` for every repo of the ops root."""
     rows = []

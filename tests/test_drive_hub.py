@@ -2122,8 +2122,8 @@ class DriveReclaimVerbTest(unittest.TestCase):
             argparse.Namespace(drive_verb="reclaim", plan=False, json=False, max_paths=1),
         )
         self.assertEqual(code, drive.OK)
-        self.assertEqual(rmi, [self.IMAGE_ID])
-        self.assertTrue(os.path.exists(target))
+        self.assertEqual(rmi, [])
+        self.assertFalse(os.path.exists(target))
 
     def test_reclaim_json_output_parses(self):
         from tests.test_drive import finished_entry

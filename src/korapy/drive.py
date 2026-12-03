@@ -46,6 +46,7 @@ from korapy import (
     eligibility,
     forge,
     freeze,
+    gc,
     hold,
     host_ledger,
     hygiene,
@@ -6628,6 +6629,10 @@ def _worker_prompt(root, tgt, number, title, role="worker"):
     """
     if role not in ("worker", "research"):
         raise launch.LaunchError(f"{tgt.repo}#{number}: unknown worker-like role {role!r}")
+    try:
+        scratch = paths.ticket_scratch_dir(tgt.repo, number)
+    except paths.PathError as err:
+        raise launch.LaunchError(str(err)) from None
     agents_md = os.path.join(tgt.clone, "AGENTS.md")
     base = {
         "issue": str(number),
@@ -6635,6 +6640,7 @@ def _worker_prompt(root, tgt, number, title, role="worker"):
         "checks.test": tgt.resolved["checks.test"],
         "overlay": _overlay_text(root),
         "project_agents_md": (agents_md if os.path.isfile(agents_md) else "AGENTS.md (none found)"),
+        "scratch": scratch,
     }
     try:
         prompts.render(role, {**base, "worktree": "-", "branch": "-"}, ops_root=root)
@@ -6768,6 +6774,10 @@ def _reviewer_prompt(root, tgt, number, title, author):
             f"{tgt.repo}#{number}: a reviewer launch needs the pre-takeover worker id as author"
         )
     block = reviewer_author_block(worker)
+    try:
+        scratch = paths.ticket_scratch_dir(tgt.repo, number)
+    except paths.PathError as err:
+        raise launch.LaunchError(str(err)) from None
     agents_md = os.path.join(tgt.clone, "AGENTS.md")
     base = {
         "issue": str(number),
@@ -6775,6 +6785,7 @@ def _reviewer_prompt(root, tgt, number, title, author):
         "checks.test": tgt.resolved["checks.test"],
         "overlay": _overlay_text(root),
         "project_agents_md": (agents_md if os.path.isfile(agents_md) else "AGENTS.md (none found)"),
+        "scratch": scratch,
     }
     try:
         prompts.render(
@@ -7235,6 +7246,121 @@ class ReclaimOutcome:
     swept: bool
 
 
+#: The hygiene sweep order within one pass: ticket-keyed directories
+#: before images, so one sweep reaches the images a just-removed
+#: directory was pinning. Worktree removals run before all of these.
+HYGIENE_SWEEP_ORDER = {
+    hygiene.HYGIENE_DIR: 0,
+    hygiene.HYGIENE_SESSION: 1,
+    hygiene.HYGIENE_IMAGE: 2,
+}
+
+
+def _worktree_ticket(repo, branch):
+    """`(repo, number)` the ticket branch names, else None.
+
+    Only a `<type>/<n>-<slug>` branch proves its ticket: a worktree on
+    any other branch never reads as a ticket's, so the live-unit check
+    below cannot misfire on it.
+    """
+    match = worktrees.TICKET_BRANCH_RE.match(branch or "")
+    if match is None:
+        return None
+    return (repo, int(match.group("number")))
+
+
+def _worktree_size(path):
+    """Bytes under `path`, 0 when unreadable (ordering only)."""
+    try:
+        return disk.measure(path)
+    except Exception:  # noqa: BLE001 - an unreadable tree orders last, never fails
+        return 0
+
+
+def sweep_worktree_rows(
+    ops_root, hroots, *, live, worktrees_setting, gc_plan, pr_index_fn, git_run
+):
+    """`(removable, kept, notes, roots)` planning one root's worktree phase.
+
+    Every repo clone of the ops root is audited with the `gc` proof:
+    a registered worktree whose branch is landed or merged, whose tree
+    is clean and which holds nothing outside the base is removable,
+    and so is a planned dangling directory; the branch itself stays,
+    never deleted. A registered worktree whose ticket has a live unit
+    is kept, and so is a merged-but-dirty or unpushed worktree, with
+    its `gc` reason, reported once instead of retried silently; rows
+    that were never candidates (the main checkout, open branches) stay
+    silent. `roots` holds the worktree roots the remover is contained
+    to. A repo the sweep cannot read is noted and skipped, never
+    fatal: other repos still sweep.
+    """
+    removable = []
+    kept = []
+    notes = []
+    wt_roots = []
+    setting = worktrees_setting
+    if setting is None:
+        setting = settings.REGISTRY["git.worktrees"].default
+    try:
+        names = settings.repo_names(ops_root)
+    except settings.SettingsError as err:
+        notes.append(f"reclaim skipped {ops_root}: {err}")
+        return removable, kept, notes, wt_roots
+    try:
+        managed = tuple(hroots.values())
+    except AttributeError:
+        managed = ()
+    for name in names:
+        try:
+            resolved = settings.load(root=ops_root, repo=name)
+            clone = settings.abs_clone(ops_root, resolved["clone.path"])
+        except (settings.SettingsError, KeyError) as err:
+            notes.append(f"reclaim skipped {ops_root} repo {name}: {err}")
+            continue
+        try:
+            wt_root = worktrees.root(os.path.realpath(clone), setting)
+        except worktrees.WorktreeError as err:
+            notes.append(f"reclaim note {ops_root} repo {name}: {err}")
+            continue
+        wt_roots.append(wt_root)
+        try:
+            index, note = pr_index_fn(clone)
+        except Exception as err:  # noqa: BLE001 - an unreadable forge keeps worktrees
+            notes.append(f"reclaim note {ops_root} repo {name}: {err}")
+            continue
+        if note:
+            notes.append(f"repo {name}: {note}")
+        try:
+            plan = gc_plan(clone, pr_index=index, root=setting, run=git_run, managed=managed)
+        except Exception as err:  # noqa: BLE001 - an unreadable clone keeps worktrees
+            notes.append(f"reclaim note {ops_root} repo {name}: {err}")
+            continue
+        for row in plan.registered:
+            if row.planned:
+                ticket = _worktree_ticket(name, row.branch)
+                if ticket is not None:
+                    if live is None:
+                        kept.append((row.path, "live units unreadable"))
+                        continue
+                    if ticket in live:
+                        kept.append(
+                            (
+                                row.path,
+                                f"a live unit holds ticket {ticket[0]}-{ticket[1]}",
+                            )
+                        )
+                        continue
+                removable.append((clone, row.path, row.reason, _worktree_size(row.path)))
+            elif row.category in gc.SAFE:
+                kept.append((row.path, row.reason))
+        for row in plan.dangling:
+            if row.planned:
+                removable.append((clone, row.path, row.reason, _worktree_size(row.path)))
+            else:
+                kept.append((row.path, row.reason))
+    return removable, kept, notes, wt_roots
+
+
 def reclaim_due(*, now, finished, last_sweep, every_s) -> bool:
     """Whether the reclaim sweep runs this pass. Pure.
 
@@ -7306,34 +7432,50 @@ def reclaim_sweep(
     list_worktrees,
     worktrees_setting,
     env=None,
+    gc_plan=None,
+    pr_index_fn=None,
+    git_run=None,
 ):
-    """Plan and bounded-apply the safe hygiene rows for every ops root.
+    """Plan and bounded-apply the ordered reclaim sweep for every ops root.
 
-    `ops_roots` holds the distinct ops roots to sweep. The safe rows
-    plan largest-first and only the first `max_paths` are applied, so
-    one pass never spends itself deleting (zero applies nothing and
-    does not count as swept). `make_remove` builds the contained
-    remover over the swept roots and `remove_image` removes one image
-    ID; both are required with no default: a caller that passes
-    nothing fails closed instead of falling back to a real deletion.
-    `scan`, `list_images`, `list_containers`, `resolve_tags`,
+    `ops_roots` holds the distinct ops roots to sweep. The sweep runs
+    in order: merged tickets' worktrees first (the `gc` proof, with
+    the branch staying, never deleted), then ticket-keyed directories,
+    then images, so one sweep reaches the images a just-removed
+    worktree was pinning. Only the first `max_paths` removals are
+    applied, so one pass never spends itself deleting (zero applies
+    nothing and does not count as swept). `make_remove` builds the
+    contained remover over the swept roots and `remove_image` removes
+    one image ID; both are required with no default: a caller that
+    passes nothing fails closed instead of falling back to a real
+    deletion. `scan`, `list_images`, `list_containers`, `resolve_tags`,
     `entries`, `live`, `list_worktrees` and `worktrees_setting` are
     the `hygiene.plan` seams (`entries=None` skips the sweep: an
     unreadable registry proves nothing, while a failed worktree
     listing only keeps that root's rows, like the `disk` plan).
     `resolve_tags(script, checkouts)` runs one image rule's tag
     script; it is required when an image rule exists, and a missing
-    seam refuses naming the rule, like the listing seams. An image
-    rule with no listing seams refuses loudly through
-    `hygiene.plan`. A root whose rules are unusable is skipped with
-    a note; other roots still sweep. Roots sharing ground across
-    different ops roots are all skipped: one tree never sweeps
+    seam refuses naming the rule, like the listing seams. `gc_plan`,
+    `pr_index_fn` and `git_run` are the worktree-phase seams (the
+    `gc.plan` proof, the per-clone `{branch: state}` index with its
+    note, and the git runner); all three or none, else the sweep
+    refuses: with none the worktree phase is skipped, like a checkout
+    with no ticket rules. An image rule with no listing seams refuses
+    loudly through `hygiene.plan`. A root whose rules are unusable is
+    skipped with a note; other roots still sweep. Roots sharing ground
+    across different ops roots are all skipped: one tree never sweeps
     under two owners.
     """
     if max_paths <= 0:
         return ReclaimOutcome([], [], (), False)
     if not ops_roots or entries is None:
         return ReclaimOutcome([], [], (), False)
+    seams = (gc_plan, pr_index_fn, git_run)
+    if any(seam is None for seam in seams) and not all(seam is None for seam in seams):
+        raise settings.SettingsError(
+            "reclaim sweep needs gc_plan, pr_index_fn and git_run together"
+        )
+    do_worktrees = all(seam is not None for seam in seams)
     loaded = []
     notes: list[str] = []
     for root in dict.fromkeys(ops_roots):
@@ -7367,16 +7509,80 @@ def reclaim_sweep(
     )
     if swept_images and resolve_tags is None:
         raise settings.SettingsError(f"[hygiene.{swept_images[0]}] needs the tag script seam")
+    removed: list[str] = []
+    kept: list[tuple[str, str]] = []
+    wt_roots_all: list[str] = []
+    if do_worktrees:
+        assert gc_plan is not None and pr_index_fn is not None and git_run is not None
+        victims = []
+        for root, rules, hroots in loaded:
+            if root in skipped:
+                continue
+            removable, wt_kept, wt_notes, wt_roots = sweep_worktree_rows(
+                root,
+                hroots,
+                live=live,
+                worktrees_setting=worktrees_setting,
+                gc_plan=gc_plan,
+                pr_index_fn=pr_index_fn,
+                git_run=git_run,
+            )
+            notes.extend(wt_notes)
+            kept.extend(wt_kept)
+            victims.extend(removable)
+            wt_roots_all.extend(wt_roots)
+        victims.sort(key=lambda item: item[3], reverse=True)
+        victims = victims[:max_paths]
+        if victims:
+            fresh_paths = set()
+            for root, rules, hroots in loaded:
+                if root in skipped:
+                    continue
+                fresh, _, _, _ = sweep_worktree_rows(
+                    root,
+                    hroots,
+                    live=live,
+                    worktrees_setting=worktrees_setting,
+                    gc_plan=gc_plan,
+                    pr_index_fn=pr_index_fn,
+                    git_run=git_run,
+                )
+                fresh_paths.update(path for _clone, path, _proof, _size in fresh)
+            ground = [os.path.realpath(r) for r in wt_roots_all]
+            remove_wt = make_remove(
+                [hroot for _root, _rules, hroots in loaded for hroot in hroots.values()]
+                + wt_roots_all
+            )
+            for _clone, path, _proof, size in victims:
+                if path not in fresh_paths:
+                    kept.append((path, "no longer planned"))
+                    continue
+                if not any(worktrees.inside(os.path.realpath(path), one) for one in ground):
+                    kept.append((path, "escapes the worktree root"))
+                    continue
+                try:
+                    remove_wt(path)
+                except Exception as err:  # noqa: BLE001 - one failure never stops the rest
+                    kept.append((path, hygiene.removal_reason(size, err)))
+                else:
+                    removed.append(path)
+    remaining = max_paths - len(removed)
+    gone = {os.path.realpath(path) for path in removed}
     planned = []
     for root, rules, hroots in loaded:
         if root in skipped:
             continue
         listing = list_worktrees(root, worktrees_setting)
+        pairs = (
+            None
+            if listing.failed
+            else [pair for pair in listing.pairs if os.path.realpath(pair[0]) not in gone]
+        )
         live_tags = hygiene.root_live_tags(
             root,
             rules,
             list(listing.mains),
-            None if listing.failed else list(listing.pairs),
+            None if pairs is None else list(pairs),
             resolve=resolve_tags,
         )
         rows, plan_notes = hygiene.plan(
@@ -7386,7 +7592,7 @@ def reclaim_sweep(
             scan=scan,
             entries=entries,
             live=live,
-            worktrees=None if listing.failed else list(listing.pairs),
+            worktrees=pairs,
             mains=list(listing.mains),
             list_images=list_images,
             list_containers=list_containers,
@@ -7394,21 +7600,32 @@ def reclaim_sweep(
         )
         notes.extend(plan_notes)
         notes.extend(listing.notes)
-        planned.append((rules, hroots, rows, listing, live_tags))
-    safe = sorted(
-        (row for _rules, _hroots, rows, _listing, _tags in planned for row in rows if row.safe),
-        key=lambda row: row.bytes,
-        reverse=True,
-    )[:max_paths]
-    if not safe:
-        return ReclaimOutcome([], [], tuple(notes), True)
-    wanted = set(safe)
-    remove = make_remove(
-        [hroot for _rules, hroots, _rows, _listing, _tags in planned for hroot in hroots.values()]
+        planned.append((rules, hroots, rows, listing, pairs, live_tags))
+    ordered = (
+        sorted(
+            (
+                row
+                for _rules, _hroots, rows, _listing, _pairs, _tags in planned
+                for row in rows
+                if row.safe
+            ),
+            key=lambda row: (HYGIENE_SWEEP_ORDER.get(row.kind, 3), -row.bytes),
+        )[:remaining]
+        if remaining > 0
+        else []
     )
-    removed: list[str] = []
-    kept: list[tuple[str, str]] = []
-    for rules, hroots, rows, listing, live_tags in planned:
+    if not removed and not ordered:
+        return ReclaimOutcome([], kept, tuple(notes), True)
+    wanted = set(ordered)
+    remove = make_remove(
+        [
+            hroot
+            for _rules, hroots, _rows, _listing, _pairs, _tags in planned
+            for hroot in hroots.values()
+        ]
+        + wt_roots_all
+    )
+    for rules, hroots, rows, listing, pairs, live_tags in planned:
         due = [row for row in rows if row in wanted]
         if not due:
             continue
@@ -7420,7 +7637,7 @@ def reclaim_sweep(
             scan=scan,
             entries=entries,
             live=live,
-            worktrees=None if listing.failed else list(listing.pairs),
+            worktrees=pairs,
             mains=list(listing.mains),
             remove=remove,
             remove_image=remove_image,
@@ -7454,6 +7671,9 @@ def _maybe_reclaim(
     every_s,
     state_path,
     env=None,
+    gc_plan=None,
+    pr_index_fn=None,
+    git_run=None,
 ):
     """Run the reclaim sweep when wired and due; never fail the pass.
 
@@ -7468,7 +7688,10 @@ def _maybe_reclaim(
     once, then the stamp gates the period). The listing and tag
     seams pass through unset: with no image rules they never fire,
     and an image rule with no listing or tag seams skips the sweep
-    loudly through `hygiene.plan` and `reclaim_sweep`. Each removal
+    loudly through `hygiene.plan` and `reclaim_sweep`. The
+    worktree-phase seams (`gc_plan`, `pr_index_fn`, `git_run`) pass
+    through unset too: with none the sweep skips merged worktrees and
+    reclaims hygiene rows only. Each removal
     prints one line and journals a `reclaim` event. A skipped root or
     a failed sweep never changes the exit code: hygiene must never
     break dispatch (bad rules stay loud through the `hygiene` doctor
@@ -7511,6 +7734,9 @@ def _maybe_reclaim(
             list_worktrees=list_worktrees,
             worktrees_setting=worktrees_setting,
             env=env,
+            gc_plan=gc_plan,
+            pr_index_fn=pr_index_fn,
+            git_run=git_run,
         )
     except (settings.SettingsError, OSError) as problem:
         print(f"korapy drive: reclaim skipped ({problem})", file=err)
@@ -7546,6 +7772,9 @@ def manual_reclaim(
     state_path,
     env=None,
     as_json=False,
+    gc_plan=None,
+    pr_index_fn=None,
+    git_run=None,
 ):
     """Run the loop's bounded sweep on demand; return the exit code.
 
@@ -7558,7 +7787,10 @@ def manual_reclaim(
     it was skipped (disabled, no roots, or an unreadable registry:
     nothing is proven). When every root was skipped and nothing was
     removed, the verb refuses with `USAGE`: a manual run against only
-    broken rules must not read as success. A stamp that cannot be
+    broken rules must not read as success. Per-repo transient notes
+    (`reclaim note ...`: an unreadable forge index, clone, or worktree
+    root) never refuse on their own: only unusable rules do, so one
+    unmounted clone reads as a note, not a usage error. A stamp that cannot be
     written warns and keeps `OK`: the sweep already happened. Human
     output names each removal, keep and note; `--json` prints the
     outcome document instead. Nothing is journaled: the journal
@@ -7590,6 +7822,9 @@ def manual_reclaim(
             list_worktrees=list_worktrees,
             worktrees_setting=worktrees_setting,
             env=env,
+            gc_plan=gc_plan,
+            pr_index_fn=pr_index_fn,
+            git_run=git_run,
         )
     except settings.SettingsError as problem:
         print(f"korapy drive reclaim: {problem}", file=err)
@@ -7938,6 +8173,9 @@ def _launching_pass(
     reclaim_max_paths=None,
     reclaim_every_s=None,
     reclaim_state_path=None,
+    reclaim_gc_plan=None,
+    reclaim_pr_index_fn=None,
+    reclaim_git_run=None,
     load_per_cpu=None,
     max_load_factor=None,
     starve_log=None,
@@ -8040,6 +8278,9 @@ def _launching_pass(
             reclaim_max_paths=reclaim_max_paths,
             reclaim_every_s=reclaim_every_s,
             reclaim_state_path=reclaim_state_path,
+            reclaim_gc_plan=reclaim_gc_plan,
+            reclaim_pr_index_fn=reclaim_pr_index_fn,
+            reclaim_git_run=reclaim_git_run,
             load_per_cpu=load_per_cpu,
             max_load_factor=max_load_factor,
             starve_log=starve_log,
@@ -8147,6 +8388,9 @@ def _launching_pass_body(
     reclaim_max_paths=None,
     reclaim_every_s=None,
     reclaim_state_path=None,
+    reclaim_gc_plan=None,
+    reclaim_pr_index_fn=None,
+    reclaim_git_run=None,
     load_per_cpu=None,
     max_load_factor=None,
     starve_log=None,
@@ -8670,6 +8914,9 @@ def _launching_pass_body(
         max_paths=reclaim_max_paths,
         every_s=reclaim_every_s,
         state_path=reclaim_state_path,
+        gc_plan=reclaim_gc_plan,
+        pr_index_fn=reclaim_pr_index_fn,
+        git_run=reclaim_git_run,
     )
     if agent_states is not None and comments_for is not None and tracker_factory is not None:
         comment_errors: dict = {}
@@ -9152,6 +9399,9 @@ def run_pass(
     reclaim_max_paths=None,
     reclaim_every_s=None,
     reclaim_state_path=None,
+    reclaim_gc_plan=None,
+    reclaim_pr_index_fn=None,
+    reclaim_git_run=None,
     load_per_cpu=None,
     max_load_factor=None,
     starve_log=None,
@@ -9289,7 +9539,9 @@ def run_pass(
     `reclaim_worktrees_setting` are its planning seams (with none the
     sweep never runs; the entries and live readers run only once the
     sweep is due, and unreadable entries skip even a due sweep, since
-    an unreadable registry proves nothing),
+    an unreadable registry proves nothing), `reclaim_gc_plan`,
+    `reclaim_pr_index_fn` and `reclaim_git_run` are its worktree-phase
+    seams (with none the sweep skips merged worktrees),
     `reclaim_max_paths` bounds the pass (None reads
     `reclaim.max_paths`; zero disables the sweep),
     `reclaim_every_s` gates the periodic sweep (None reads
@@ -9459,6 +9711,9 @@ def run_pass(
                 reclaim_max_paths=reclaim_max_paths,
                 reclaim_every_s=reclaim_every_s,
                 reclaim_state_path=reclaim_state_path,
+                reclaim_gc_plan=reclaim_gc_plan,
+                reclaim_pr_index_fn=reclaim_pr_index_fn,
+                reclaim_git_run=reclaim_git_run,
                 load_per_cpu=load_per_cpu,
                 max_load_factor=max_load_factor,
                 starve_log=starve_log,
