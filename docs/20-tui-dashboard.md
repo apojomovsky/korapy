@@ -573,7 +573,26 @@ real pull), `tui/.dockerignore`, the Makefile targets and
 test's copy-ignore; the build context is `tui/` with the fixture
 plus the web words and home files brought in as named build
 contexts; the Rust build runs under the host test lane with at most
-two jobs, with BuildKit cache mounts for the registry and `target`;
+two jobs, with a BuildKit cache mount for the registry only;
+the crate target dir is deliberately not cached, so a build can
+never reuse compiled artifacts (or test binaries) from another
+worktree's sources: every image build compiles its own COPY'd
+sources from scratch, and cargo's mtime freshness has no foreign
+artifacts to trip on. An earlier keyed-cache design was dropped
+because every source change added a full new target directory to
+the builder cache with nothing scoped to reclaim it, while the
+cache bought almost nothing: a cold `make tui` compiles
+everything (measured 84s end to end), a source change costs that
+once, and an unchanged tree is a layer-cache hit (measured about
+6s end to end). A cross-tree check (an image built from this tree,
+whose Dockerfile carries no target mount, while other worktrees'
+cache entries sat in the builder cache) ran the same test count as
+host `cargo test` for this tree (332 lib plus 20 bin, 352 total);
+the build-stage image is 2.05GB (toolchain plus its own target
+dir; only the release binary leaves the image via `make tui`); the registry mount stays shared because crates are
+content-addressed downloads; `make tui` and the image stage of
+`make tui-check` pass the same build contexts through one shared
+Makefile variable;
 `cargo test --offline --locked` after the first fetch;
 `make tui-check` also runs `cargo fmt --check` and clippy with
 warnings as errors, plus the image's own test stage when Docker is
