@@ -585,13 +585,25 @@ class GraphqlPacer:
 
     def acquire(
         self,
+        *,
         cost: float = GRAPHQL_CALL_COST,
         resource: str = "graphql",
         priority: str = LOOP_PRIORITY,
     ) -> None:
+        """Take `cost` points for `resource`, waiting while the bucket is short.
+
+        Cost and resource are keyword-only: the take this delegates to
+        orders its own parameters differently, so a positional second
+        argument would bind to the wrong parameter and silently pace
+        the wrong bucket. A positional pass fails fast instead.
+        """
         waited = 0.0
         while True:
-            wait = self._update(lambda state, now: self._take(state, now, cost, resource, priority))
+            wait = self._update(
+                lambda state, now: self._take(
+                    state, now, cost=cost, resource=resource, priority=priority
+                )
+            )
             if wait <= 0.0:
                 return
             if stop_requested():
@@ -610,14 +622,16 @@ class GraphqlPacer:
             self.sleep(nap)
             waited += nap
 
-    def charge(self, cost: float, resource: str = "graphql") -> None:
+    def charge(self, *, cost: float, resource: str = "graphql") -> None:
         """Deduct `cost` without waiting, for a call that goes through anyway.
 
         A call whose wait exceeded the cap still hit the API, so it must still
         draw on the bucket. The balance may go negative, down to -capacity, so
         the debt stays bounded and later callers wait it off. The debt lands
         on the caller's resource sub-balance (and the legacy shared tally),
-        so later callers of the same resource wait it off.
+        so later callers of the same resource wait it off. Cost and
+        resource are keyword-only, like `acquire`: one spelling, so a
+        positional second argument cannot bind to the wrong parameter.
         """
         key = _RESOURCE_KEYS.get(resource, "graphql_tokens")
 
@@ -682,7 +696,7 @@ class GraphqlPacer:
 
         return self._update(peek)
 
-    def _take(self, state, now, cost, resource="graphql", priority=LOOP_PRIORITY):
+    def _take(self, state, now, *, cost, resource="graphql", priority=LOOP_PRIORITY):
         if state["cooldown_until"] > now:
             return state["cooldown_until"] - now
         # Spending is isolated per resource: only the resource's own
@@ -1315,7 +1329,9 @@ def paced_run_with_reset_wait(
     `priority` is the bucket class (loop reads stop at the reserve,
     agent and forge-action calls spend it). A loop-share stop is not
     a rate-limit answer, so the retry re-raises it at once instead of
-    sleeping out a reset. Tests inject a fake clock, sleep, and stop.
+    sleeping out a reset. A caller-supplied `stop` governs the reset
+    naps only; naps inside the retried paced calls still consult the
+    global seam flag. Tests inject a fake clock, sleep, and stop.
     """
     from korapy.github.retry import run_with_reset_wait
 
@@ -1361,8 +1377,10 @@ def graphql_with_reset_wait(
     every retried line including the reset read; `priority` is the
     bucket class (loop reads stop at the reserve, agent and
     forge-action calls spend it), threaded through the GraphQL read
-    and the reset read alike; tests inject a fake clock, sleep, and
-    stop. Like `paced_run_with_reset_wait`, the guessed cooldown never
+    and the reset read alike; a caller-supplied `stop` governs the
+    reset naps only, while naps inside the retried paced calls still
+    consult the global seam flag; tests inject a fake clock, sleep,
+    and stop. Like `paced_run_with_reset_wait`, the guessed cooldown never
     lands while a retry manages the call: the reported reset is the
     authority, while the bucket still charges and still learns reported
     counts. `caller` and `priority` are reserved for the seams and are

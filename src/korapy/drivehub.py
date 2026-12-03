@@ -818,7 +818,13 @@ def cmd_drive(args: argparse.Namespace) -> int:
         if pass_transport is not None:
             # The pass owned its keep-alive set; drop it now rather
             # than leaving the sockets for the collector. The
-            # spent/revalidated split stays readable on the instance.
+            # spent/revalidated split prints with the pass summary,
+            # so the 304 saving stays visible beside the REST spend.
+            print(
+                f"korapy drive: revalidated {pass_transport.revalidated} call(s) "
+                "(304, served from cache)",
+                file=sys.stderr,
+            )
             pass_transport.close()
         return code
 
