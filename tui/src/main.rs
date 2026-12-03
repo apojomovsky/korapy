@@ -1,0 +1,836 @@
+//! korapy-tui: the read-only terminal dashboard (docs/20, T1).
+//!
+//! Version 1 polls `GET /v1/snapshot` and quits from Home with `q`.
+//! This skeleton owns the startup path: flag parsing with the korapy
+//! exit codes, the loopback guard, the version check against the
+//! built-for pair, one snapshot poll, and the one-line as-of footer
+//! proving a real read. T2 owns the full Home panes and motions.
+
+use std::io::IsTerminal;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use korapy_tui::app::{self, App, Effect, Event, Footer};
+use korapy_tui::client::{Client, ClientError, SnapshotFetch};
+use korapy_tui::constants::{self, BUILT_API_VERSION, POLL_BACKOFF_MAX_S, POLL_S_DEFAULT};
+use korapy_tui::render::footer_line;
+use korapy_tui::terminal::{self, TerminalGuard};
+use korapy_tui::words;
+
+/// Startup configuration from the version 1 flags.
+#[derive(Debug, Clone)]
+struct Config {
+    addr: String,
+    poll_s: u64,
+    plain: bool,
+    ascii: bool,
+    theme: String,
+    version: bool,
+}
+
+fn parse_args(argv: &[String]) -> Result<Config, String> {
+    let mut config = Config {
+        addr: constants::DEFAULT_ADDR.to_string(),
+        poll_s: POLL_S_DEFAULT,
+        plain: false,
+        ascii: false,
+        theme: "auto".to_string(),
+        version: false,
+    };
+    let mut i = 1;
+    while i < argv.len() {
+        match argv[i].as_str() {
+            "--addr" => {
+                i += 1;
+                config.addr = argv.get(i).ok_or("missing value for --addr")?.clone();
+            }
+            "--poll-s" => {
+                i += 1;
+                let raw = argv.get(i).ok_or("missing value for --poll-s")?;
+                config.poll_s = raw
+                    .parse::<u64>()
+                    .map_err(|_| format!("--poll-s must be a positive integer, got {raw:?}"))?;
+                if config.poll_s == 0 {
+                    return Err("--poll-s must be a positive integer, got \"0\"".to_string());
+                }
+            }
+            "--plain" => config.plain = true,
+            "--ascii" => config.ascii = true,
+            "--theme" => {
+                i += 1;
+                let value = argv.get(i).ok_or("missing value for --theme")?;
+                if !["dark", "light", "auto"].contains(&value.as_str()) {
+                    return Err(format!("unknown --theme {value:?}"));
+                }
+                config.theme = value.clone();
+            }
+            "--version" => config.version = true,
+            other => return Err(format!("unknown flag {other:?}")),
+        }
+        i += 1;
+    }
+    Ok(config)
+}
+
+/// Fetch one snapshot and fold the answer into the app state.
+/// Returns the follow-up effects: a snapshot carrying a new schema
+/// asks for a version re-check, exactly like a worker answer.
+fn poll_once(client: &Client, app: &mut App, etag: Option<&str>) -> Vec<Effect> {
+    let answer = client.snapshot(etag);
+    app.note_fetch(answer)
+}
+
+/// Re-read `GET /v1/version` and fold the answer through the pure
+/// transition, like a worker answer. One level only: a deeper schema
+/// change resolves on the next worker poll. Returns a quit code when
+/// a follow-up effect asks to quit.
+fn recheck_version(
+    client: &Client,
+    app: &mut App,
+    etag_slot: &Arc<Mutex<Option<String>>>,
+    refused: &Arc<AtomicBool>,
+) -> Option<i32> {
+    let version = client.version().ok();
+    let mut quit = None;
+    for follow in app::update(app, Event::Version { version }) {
+        match follow {
+            Effect::FetchSnapshot => {
+                let etag = app.etag.clone();
+                let _ = poll_once(client, app, etag.as_deref());
+                *etag_slot.lock().unwrap() = app.etag.clone();
+            }
+            Effect::Quit(code) => quit = Some(code),
+            // T3 owns peek fetching; a version answer never re-emits
+            // a version fetch, and deeper re-checks wait for the next
+            // worker poll.
+            Effect::FetchPeek { .. } | Effect::FetchVersion => {}
+        }
+    }
+    *etag_slot.lock().unwrap() = app.etag.clone();
+    refused.store(is_refused(app), Ordering::SeqCst);
+    quit
+}
+
+/// What the startup `GET /v1/version` said (design 2.4).
+enum Startup {
+    /// Versions match, or a schema warning is now in the footer.
+    Go,
+    /// The API major mismatches: the refusal line, also in the footer.
+    Refused(String),
+    /// The version route answered 401: the wrong-token sentence is
+    /// now in the footer, on both paths.
+    WrongToken,
+    /// The server did not answer.
+    Down,
+}
+
+/// Run the startup version check, on both the plain and the
+/// interactive path: read `GET /v1/version` once and compare
+/// against the built-for pair. A match (or a schema warning) folds
+/// into the footer; an API mismatch refuses fleet data; a 401 keeps
+/// its own footer instead of the down state; a down server stays up
+/// in the interactive loop and exits 3 in `--plain`.
+fn startup_version(client: &Client, app: &mut App) -> Startup {
+    match client.version() {
+        Ok(doc) => match app::check_version(&doc) {
+            app::VersionCheck::ApiMismatch { server_api } => {
+                let line = words::api_mismatch_line(BUILT_API_VERSION, server_api);
+                app.footer = Some(Footer::ApiMismatch { line: line.clone() });
+                Startup::Refused(line)
+            }
+            _ => {
+                app.note_version(&doc);
+                Startup::Go
+            }
+        },
+        Err(ClientError::Unauthorized) => {
+            app.footer = Some(Footer::WrongToken);
+            Startup::WrongToken
+        }
+        Err(_) => Startup::Down,
+    }
+}
+
+/// The current epoch second for the 1 Hz ticker. Time is read
+/// here, at the seam; `update` stays pure and derives the as-of age
+/// from the snapshot's own `now`.
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// The 1 Hz ticker: the wall-clock second ticks into the one channel
+/// until the receiver hangs up, and `update` derives the as-of age
+/// from the snapshot's own `now`.
+fn spawn_ticker(tx: Sender<Event>) -> thread::JoinHandle<()> {
+    thread::spawn(move || loop {
+        thread::sleep(Duration::from_secs(1));
+        if tx
+            .send(Event::Tick {
+                now_epoch_s: unix_now(),
+            })
+            .is_err()
+        {
+            return;
+        }
+    })
+}
+
+/// The fetch worker: owns the poll timer and feeds answers into the
+/// one channel. While no API refusal holds it polls `GET
+/// /v1/snapshot`; while one holds it polls `GET /v1/version` only
+/// (design 2.4 step 2), so a refused server is re-read on the
+/// version route and never on the snapshot route. A failed snapshot
+/// poll retries with a capped backoff (the poll interval doubling
+/// to at most the design ceiling, reset on the first success) and
+/// never exits the loop. The ETag has one owner: the slot the main
+/// loop mirrors `App.etag` into, which the worker re-reads before
+/// every poll, so a manual refetch never leaves the worker sending
+/// a stale tag. The refusal flag has one owner too: the main loop
+/// mirrors `App`'s sticky footer into it after every event.
+fn spawn_fetcher(
+    tx: Sender<Event>,
+    client: Client,
+    poll_s: u64,
+    etag_slot: Arc<Mutex<Option<String>>>,
+    refused: Arc<AtomicBool>,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let mut wait_s = poll_s;
+        loop {
+            thread::sleep(Duration::from_secs(wait_s));
+            if refused.load(Ordering::SeqCst) {
+                let version = client.version().ok();
+                wait_s = poll_s;
+                if tx.send(Event::Version { version }).is_err() {
+                    return;
+                }
+                continue;
+            }
+            let etag = etag_slot.lock().unwrap().clone();
+            // The worker hands the client result over untouched: the
+            // pure transition folds it, so the worker and direct
+            // polls share the one path.
+            let answer = client.snapshot(etag.as_deref());
+            match &answer {
+                Ok(SnapshotFetch::Fresh { etag: next, .. }) => {
+                    *etag_slot.lock().unwrap() = next.clone();
+                    wait_s = poll_s;
+                }
+                Ok(SnapshotFetch::NotModified) => {
+                    wait_s = poll_s;
+                }
+                Err(_) => {
+                    wait_s = wait_s.saturating_mul(2).min(POLL_BACKOFF_MAX_S);
+                }
+            }
+            if tx.send(Event::Fetched(answer)).is_err() {
+                return;
+            }
+        }
+    })
+}
+
+/// The input thread: keypresses into the one channel. T2 owns key
+/// decoding; the skeleton parks the thread so the three-thread
+/// shape (input, fetch worker, ticker) exists over one channel.
+fn spawn_input(tx: Sender<Event>) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let _held = tx;
+        // Park until the process exits: T2 replaces this with the
+        // key reader sending Key and Quit events.
+        thread::park();
+    })
+}
+
+/// The one snapshot poll behind `--plain`, sharing the interactive
+/// path's wiring exactly: a snapshot carrying a schema different
+/// from the last one seen re-reads `GET /v1/version` before anything
+/// renders, so the two paths never disagree (design 2.4 step 1). A
+/// mid-poll API-major change refuses the panes just like the
+/// interactive sticky guard does.
+fn run_plain_poll(client: &Client, app: &mut App) {
+    for effect in poll_once(client, app, None) {
+        if matches!(effect, Effect::FetchVersion) {
+            let slot = Arc::new(Mutex::new(app.etag.clone()));
+            let refused = Arc::new(AtomicBool::new(false));
+            recheck_version(client, app, &slot, &refused);
+            break;
+        }
+    }
+}
+
+/// The `--plain` line and exit code for a finished app state:
+/// the refusal line on an API mismatch (exit 0, like the startup
+/// refusal), the wrong-token sentence when the snapshot poll said
+/// 401 (exit 3), the as-of line with data (exit 0), else the
+/// down/never line (exit 3). The wrong-token check sits before the
+/// empty-screen fallthrough so a 401 never prints as down.
+fn plain_result(app: &App) -> (String, i32) {
+    if matches!(app.footer, Some(Footer::ApiMismatch { .. })) {
+        return (footer_line(app), 0);
+    }
+    if app.snapshot.is_some() {
+        return (footer_line(app), 0);
+    }
+    if matches!(app.footer, Some(Footer::WrongToken)) {
+        return (words::WRONG_TOKEN.to_string(), 3);
+    }
+    (words::down_line(words::NEVER), 3)
+}
+
+fn run_plain(client: &Client) -> i32 {
+    let mut app = App {
+        footer: Some(Footer::Waiting {
+            addr: client.addr().to_string(),
+        }),
+        ..Default::default()
+    };
+    match startup_version(client, &mut app) {
+        Startup::Refused(line) => {
+            println!("{line}");
+            return 0;
+        }
+        Startup::WrongToken => {
+            println!("{}", words::WRONG_TOKEN);
+            return 3;
+        }
+        Startup::Down => {
+            println!("{}", words::down_line(words::NEVER));
+            return 3;
+        }
+        Startup::Go => {}
+    }
+    // The startup warning survives this poll at the same schema
+    // (`note_fetch` keeps it); a schema that moved between the two
+    // reads re-checks the version route now, like the loop does.
+    run_plain_poll(client, &mut app);
+    let (line, code) = plain_result(&app);
+    println!("{line}");
+    code
+}
+
+fn main() {
+    let argv: Vec<String> = std::env::args().collect();
+    let config = match parse_args(&argv) {
+        Ok(config) => config,
+        Err(message) => {
+            eprintln!("korapy-tui: {message}");
+            std::process::exit(4);
+        }
+    };
+    if config.version {
+        println!("{}", constants::version_string());
+        return;
+    }
+    let client = match Client::loopback(&config.addr) {
+        Ok(client) => client,
+        Err(message) => {
+            eprintln!("korapy-tui: {message}");
+            std::process::exit(4);
+        }
+    };
+    // --ascii and --theme are parsed now and honored in T5.
+    let _ = config.ascii;
+    let _ = config.theme;
+    let plain = config.plain || !std::io::stdout().is_terminal();
+    if plain {
+        std::process::exit(run_plain(&client));
+    }
+
+    terminal::install_panic_hook();
+    let _guard = match TerminalGuard::take() {
+        Ok(guard) => guard,
+        Err(e) => {
+            eprintln!("korapy-tui: cannot take the terminal: {e}");
+            // The design closes the exit codes at 0, 3 and 4: a
+            // terminal that cannot be taken is an environment
+            // failure, not a usage error, so it reads as 3.
+            std::process::exit(3);
+        }
+    };
+
+    let mut app = App {
+        footer: Some(Footer::Waiting {
+            addr: client.addr().to_string(),
+        }),
+        ..Default::default()
+    };
+    // The startup version check runs here too (design 2.4): a
+    // refusal, a 401 or a warning lands in the footer, a down
+    // server keeps the waiting state while the loop below retries.
+    // A refusal skips the snapshot poll exactly like `run_plain`
+    // does and keeps the refusal footer: the sticky guard in `note_fetch`
+    // and `update` drops every later snapshot answer, so refused
+    // fleet data is never rendered. The worker starts in version-only
+    // mode on this path and returns to snapshot polls once the server
+    // reports a compatible major again.
+    let startup = startup_version(&client, &mut app);
+    // The one ETag owner both poll paths share: the worker re-reads
+    // it before every poll, and the main loop mirrors `App.etag`
+    // into it after every event (see below).
+    let etag_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    // The one refusal owner the worker reads: while an API-major
+    // refusal holds, the worker polls the version route only.
+    let refused = Arc::new(AtomicBool::new(matches!(startup, Startup::Refused(_))));
+    match startup {
+        Startup::Refused(_) => {}
+        Startup::Go | Startup::Down | Startup::WrongToken => {
+            // The startup warning survives this poll (note_fetch
+            // keeps it at the same schema); a schema that moved
+            // between the two reads re-checks the version route now.
+            for effect in poll_once(&client, &mut app, None) {
+                if matches!(effect, Effect::FetchVersion)
+                    && recheck_version(&client, &mut app, &etag_slot, &refused).is_some()
+                {
+                    break;
+                }
+            }
+            *etag_slot.lock().unwrap() = app.etag.clone();
+        }
+    }
+    println!("{}", footer_line(&app));
+
+    let (tx, rx): (Sender<Event>, Receiver<Event>) = mpsc::channel();
+    let _ticker = spawn_ticker(tx.clone());
+    let _fetcher = spawn_fetcher(
+        tx.clone(),
+        client.clone(),
+        config.poll_s,
+        Arc::clone(&etag_slot),
+        Arc::clone(&refused),
+    );
+    let _input = spawn_input(tx.clone());
+    // Quits break out of the loop so `TerminalGuard` drops (restoring
+    // the terminal) before the process exits with the quit code.
+    let mut quit_code: Option<i32> = None;
+    'events: for event in rx {
+        let mut pending = app::update(&mut app, event);
+        // Mirror the authoritative tag into the worker's slot, so a
+        // manual refetch is visible to the next worker poll, and the
+        // sticky refusal into the worker's mode flag.
+        *etag_slot.lock().unwrap() = app.etag.clone();
+        refused.store(is_refused(&app), Ordering::SeqCst);
+        let mut i = 0;
+        while i < pending.len() {
+            match &pending[i] {
+                Effect::FetchSnapshot => {
+                    let etag = app.etag.clone();
+                    // A manual refetch is a direct poll: its schema
+                    // change, if any, joins this batch as a re-check
+                    // instead of absorbing silently.
+                    pending.extend(poll_once(&client, &mut app, etag.as_deref()));
+                    *etag_slot.lock().unwrap() = app.etag.clone();
+                }
+                Effect::FetchVersion => {
+                    // A snapshot carried a new schema: re-read the
+                    // version route now and fold the answer through
+                    // the pure transition, like a worker answer.
+                    if let Some(code) = recheck_version(&client, &mut app, &etag_slot, &refused) {
+                        quit_code = Some(code);
+                        break 'events;
+                    }
+                }
+                Effect::Quit(code) => {
+                    quit_code = Some(*code);
+                    break 'events;
+                }
+                // T3 owns peek fetching; the skeleton produces no
+                // peek effect yet.
+                Effect::FetchPeek { .. } => {}
+            }
+            i += 1;
+        }
+    }
+    drop(_guard);
+    if let Some(code) = quit_code {
+        std::process::exit(code);
+    }
+}
+
+/// Whether an API-major refusal currently holds: the worker's
+/// version-only mode follows this, mirrored from the sticky footer.
+fn is_refused(app: &App) -> bool {
+    matches!(app.footer, Some(Footer::ApiMismatch { .. }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    fn response(status: &str, body: &str) -> Vec<u8> {
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    }
+
+    /// A fake server routing by path: the version route reports
+    /// `first_schema` on its first call and `later_schema` after,
+    /// while the snapshot route always carries `snapshot_schema`.
+    fn fake_version_then_snapshot(
+        first_schema: u32,
+        later_schema: u32,
+        snapshot_schema: u32,
+        calls: usize,
+    ) -> (String, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap().to_string();
+        let handle = thread::spawn(move || {
+            let mut version_calls = 0;
+            for _ in 0..calls {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                if reader.read_line(&mut first).unwrap_or(0) == 0 {
+                    return;
+                }
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    if line.trim_end().is_empty() {
+                        break;
+                    }
+                }
+                let answer = if first.starts_with("GET /v1/version ") {
+                    version_calls += 1;
+                    let schema = if version_calls == 1 {
+                        first_schema
+                    } else {
+                        later_schema
+                    };
+                    response(
+                        "200 OK",
+                        &format!("{{\"api\":1,\"schema_version\":{schema}}}"),
+                    )
+                } else {
+                    response(
+                        "200 OK",
+                        &format!("{{\"schema_version\":{snapshot_schema}}}"),
+                    )
+                };
+                stream.write_all(&answer).unwrap();
+            }
+        });
+        (addr, handle)
+    }
+
+    /// A fake server scripting the rolling-upgrade gap: the startup
+    /// version read reports the built schema, the snapshot already
+    /// carries one newer, the first version re-check fails (the
+    /// server is mid-restart), and the route answers again after.
+    fn fake_flaky_version_recheck(built: u32) -> (String, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap().to_string();
+        let handle = thread::spawn(move || {
+            let mut version_calls = 0;
+            // Startup version, snapshot, failed re-check, snapshot,
+            // successful re-check: five connections in order.
+            for _ in 0..5 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                if reader.read_line(&mut first).unwrap_or(0) == 0 {
+                    return;
+                }
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    if line.trim_end().is_empty() {
+                        break;
+                    }
+                }
+                let answer = if first.starts_with("GET /v1/version ") {
+                    version_calls += 1;
+                    if version_calls == 2 {
+                        response("500 Internal Server Error", "")
+                    } else if version_calls == 1 {
+                        response(
+                            "200 OK",
+                            &format!("{{\"api\":1,\"schema_version\":{built}}}"),
+                        )
+                    } else {
+                        response(
+                            "200 OK",
+                            &format!("{{\"api\":1,\"schema_version\":{}}}", built + 1),
+                        )
+                    }
+                } else {
+                    response("200 OK", &format!("{{\"schema_version\":{}}}", built + 1))
+                };
+                stream.write_all(&answer).unwrap();
+            }
+        });
+        (addr, handle)
+    }
+
+    /// A fake server answering fixed statuses per route: the
+    /// version route reports `version_status` (a 200 carries the
+    /// built schema), the snapshot route reports `snapshot_status`
+    /// (a 200 carries the built schema). A 401 on either route
+    /// exercises the wrong-token wiring.
+    fn fake_statuses(
+        version_status: &str,
+        snapshot_status: &str,
+        calls: usize,
+    ) -> (String, thread::JoinHandle<()>) {
+        let built = constants::BUILT_SCHEMA_VERSION;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap().to_string();
+        let version_status = version_status.to_string();
+        let snapshot_status = snapshot_status.to_string();
+        let handle = thread::spawn(move || {
+            for _ in 0..calls {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                if reader.read_line(&mut first).unwrap_or(0) == 0 {
+                    return;
+                }
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    if line.trim_end().is_empty() {
+                        break;
+                    }
+                }
+                let answer = if first.starts_with("GET /v1/version ") {
+                    if version_status == "200 OK" {
+                        response(
+                            "200 OK",
+                            &format!("{{\"api\":1,\"schema_version\":{built}}}"),
+                        )
+                    } else {
+                        response(&version_status, "{}")
+                    }
+                } else if snapshot_status == "200 OK" {
+                    response("200 OK", &format!("{{\"schema_version\":{built}}}"))
+                } else {
+                    response(&snapshot_status, "{}")
+                };
+                stream.write_all(&answer).unwrap();
+            }
+        });
+        (addr, handle)
+    }
+
+    /// The `--plain` wiring short of printing: startup check, then
+    /// the one poll with its version re-check folded in.
+    fn plain_app(client: &Client) -> App {
+        let mut app = App {
+            footer: Some(Footer::Waiting {
+                addr: client.addr().to_string(),
+            }),
+            ..Default::default()
+        };
+        assert!(matches!(startup_version(client, &mut app), Startup::Go));
+        run_plain_poll(client, &mut app);
+        app
+    }
+
+    #[test]
+    fn plain_rechecks_the_version_when_the_snapshot_moves_schema() {
+        // Version reads the built schema at startup, the snapshot
+        // carries one newer, the re-check confirms it: the plain path
+        // must warn, exactly like the interactive loop, instead of
+        // absorbing the move into an `Ok` footer.
+        let built = constants::BUILT_SCHEMA_VERSION;
+        let (addr, handle) = fake_version_then_snapshot(built, built + 1, built + 1, 3);
+        let client = Client::loopback(&addr).unwrap();
+        let app = plain_app(&client);
+        assert!(
+            matches!(app.footer, Some(Footer::SchemaWarning { .. })),
+            "a moved schema warns, got {:?}",
+            app.footer
+        );
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn plain_keeps_the_startup_warning_when_nothing_moves() {
+        // Startup already warned one schema above the build and the
+        // snapshot carries the same schema: no re-check, and the
+        // warning line names the schema the startup read, never a
+        // stale one.
+        let built = constants::BUILT_SCHEMA_VERSION;
+        let (addr, handle) = fake_version_then_snapshot(built + 1, built + 1, built + 1, 2);
+        let client = Client::loopback(&addr).unwrap();
+        let app = plain_app(&client);
+        match &app.footer {
+            Some(Footer::SchemaWarning { line, .. }) => assert!(
+                line.contains(&format!("server {}", built + 1)),
+                "the warned-about schema stays on screen, got {line:?}"
+            ),
+            other => panic!("the startup warning stands, got {other:?}"),
+        }
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_failed_recheck_re_arms_the_next_poll_through_the_wiring() {
+        // Rolling upgrade mid-restart, through the real wiring: the
+        // startup version read reports the built schema, the first
+        // snapshot already carries one newer, and the re-check hits
+        // a 500. The move must stay pending (last_schema reset
+        // toward the build) instead of settling on a permanent ok,
+        // so the next poll re-emits the re-check and the answering
+        // route lands the warning.
+        let built = constants::BUILT_SCHEMA_VERSION;
+        let (addr, handle) = fake_flaky_version_recheck(built);
+        let client = Client::loopback(&addr).unwrap();
+        let mut app = App {
+            footer: Some(Footer::Waiting {
+                addr: client.addr().to_string(),
+            }),
+            ..Default::default()
+        };
+        assert!(matches!(startup_version(&client, &mut app), Startup::Go));
+        run_plain_poll(&client, &mut app);
+        assert!(app.snapshot.is_some(), "the stored data stays on screen");
+        assert!(
+            matches!(app.footer, Some(Footer::Ok { .. })),
+            "a failed re-check cannot warn yet, got {:?}",
+            app.footer
+        );
+        assert_eq!(
+            app.last_schema,
+            Some(built),
+            "the failed re-check re-arms toward the build"
+        );
+        run_plain_poll(&client, &mut app);
+        assert!(
+            matches!(app.footer, Some(Footer::SchemaWarning { .. })),
+            "the retried re-check warns, got {:?}",
+            app.footer
+        );
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn plain_stays_ok_when_both_reads_match_the_build() {
+        let built = constants::BUILT_SCHEMA_VERSION;
+        let (addr, handle) = fake_version_then_snapshot(built, built, built, 2);
+        let client = Client::loopback(&addr).unwrap();
+        let app = plain_app(&client);
+        assert!(
+            matches!(app.footer, Some(Footer::Ok { .. })),
+            "matching reads stay ok, got {:?}",
+            app.footer
+        );
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn startup_401_keeps_wrong_token_not_down() {
+        // A 401 on the version route is the wrong token, not a down
+        // server: the footer keeps its own sentence on both paths
+        // instead of degrading to the down state.
+        let (addr, handle) = fake_statuses("401 Unauthorized", "401 Unauthorized", 1);
+        let client = Client::loopback(&addr).unwrap();
+        let mut app = App {
+            footer: Some(Footer::Waiting {
+                addr: client.addr().to_string(),
+            }),
+            ..Default::default()
+        };
+        assert!(
+            matches!(startup_version(&client, &mut app), Startup::WrongToken),
+            "a version-route 401 is WrongToken, got {:?}",
+            app.footer
+        );
+        assert_eq!(app.footer, Some(Footer::WrongToken));
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn plain_401_at_startup_prints_wrong_token() {
+        // The version route 401s, so `--plain` never polls the
+        // snapshot: the line is the wrong-token sentence (exit 3),
+        // never the down/never line.
+        let (addr, handle) = fake_statuses("401 Unauthorized", "401 Unauthorized", 1);
+        let client = Client::loopback(&addr).unwrap();
+        let mut app = App {
+            footer: Some(Footer::Waiting {
+                addr: client.addr().to_string(),
+            }),
+            ..Default::default()
+        };
+        assert!(matches!(
+            startup_version(&client, &mut app),
+            Startup::WrongToken
+        ));
+        let (line, code) = plain_result(&app);
+        assert_eq!(line, words::WRONG_TOKEN);
+        assert_eq!(code, 3);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn plain_401_on_the_snapshot_poll_prints_wrong_token() {
+        // Startup succeeds but the snapshot poll 401s: the plain
+        // line is still the wrong-token sentence (exit 3), never the
+        // down/never line the two paths disagreed on.
+        let (addr, handle) = fake_statuses("200 OK", "401 Unauthorized", 2);
+        let client = Client::loopback(&addr).unwrap();
+        let mut app = App {
+            footer: Some(Footer::Waiting {
+                addr: client.addr().to_string(),
+            }),
+            ..Default::default()
+        };
+        assert!(matches!(startup_version(&client, &mut app), Startup::Go));
+        run_plain_poll(&client, &mut app);
+        assert_eq!(app.footer, Some(Footer::WrongToken));
+        assert!(app.snapshot.is_none());
+        let (line, code) = plain_result(&app);
+        assert_eq!(line, words::WRONG_TOKEN);
+        assert_eq!(code, 3);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn plain_result_pins_each_empty_screen_line() {
+        // The finished-state table behind `--plain` with no data:
+        // refusal keeps its line with exit 0, waiting reads down
+        // with exit 3, and a 401 reads the wrong-token sentence
+        // with exit 3.
+        let mut waiting = App {
+            footer: Some(Footer::Waiting {
+                addr: "127.0.0.1:8420".to_string(),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(plain_result(&waiting), (words::down_line(words::NEVER), 3));
+        waiting.footer = Some(Footer::WrongToken);
+        assert_eq!(plain_result(&waiting), (words::WRONG_TOKEN.to_string(), 3));
+        let refusal = words::api_mismatch_line(1, 2);
+        waiting.footer = Some(Footer::ApiMismatch {
+            line: refusal.clone(),
+        });
+        assert_eq!(plain_result(&waiting), (refusal, 0));
+    }
+}

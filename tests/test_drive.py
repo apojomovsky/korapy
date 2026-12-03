@@ -1653,6 +1653,61 @@ class RestBudgetPassTest(unittest.TestCase):
         self.assertEqual(code, 3)
         self.assertIn("rest budget spent", err.getvalue())
 
+    def test_fully_skipped_pass_exits_1_not_0(self):
+        from korapy import trackers
+
+        store = stored(self.db, [("acme/app", 7, "open"), ("acme/api", 2, "open")])
+        self.addCleanup(store.close)
+        budget = trackers.RestBudget(1)
+        budget.wrap(lambda args: "{}")(["api", "repos/acme/app/issues"])
+        self.assertTrue(budget.exhausted)
+        table = {
+            "acme/app": FakeTracker([reading(repo="acme/app", number=7, updated_at=2000.0)]),
+            "acme/api": FakeTracker([reading(repo="acme/api", number=2, updated_at=2000.0)]),
+        }
+        out, err = io.StringIO(), io.StringIO()
+        code = hermetic_pass(
+            store,
+            self.lock,
+            out,
+            err,
+            plan=False,
+            tracker_factory=table.__getitem__,
+            now=2000.0,
+            rest_budget=budget,
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("rest budget spent", err.getvalue())
+
+    def test_fully_skipped_sliced_pass_exits_1(self):
+        from korapy import trackers
+
+        store = stored(self.db, [("acme/app", 7, "open"), ("acme/api", 2, "open")])
+        self.addCleanup(store.close)
+        budgets = {"blue": trackers.RestBudget(1, project="blue")}
+        budgets["blue"].wrap(lambda args: "{}")(["api", "repos/acme/app/issues"])
+        self.assertTrue(budgets["blue"].exhausted)
+        table = {
+            "acme/app": FakeTracker([reading(repo="acme/app", number=7, updated_at=2000.0)]),
+            "acme/api": FakeTracker([reading(repo="acme/api", number=2, updated_at=2000.0)]),
+        }
+        out, err = io.StringIO(), io.StringIO()
+        code = hermetic_pass(
+            store,
+            self.lock,
+            out,
+            err,
+            plan=False,
+            found=(),
+            tracker_factory=table.__getitem__,
+            now=2000.0,
+            driven={"blue": frozenset({"acme/app", "acme/api"})},
+            project_order=["blue"],
+            project_budgets=budgets,
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("REST spend", err.getvalue())
+
 
 OPS_TOML = (
     '[[repo]]\nname = "acme"\nclone.path = "main"\n'
