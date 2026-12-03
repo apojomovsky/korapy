@@ -30,6 +30,35 @@ struct Config {
     ascii: bool,
     theme: String,
     version: bool,
+    help: bool,
+}
+
+/// The `--help` text: every version 1 flag, matching `tui/README.md`.
+fn help_text() -> String {
+    [
+        "korapy-tui: the read-only terminal dashboard for `korapy serve`".to_string(),
+        String::new(),
+        "Usage: korapy-tui [--addr HOST:PORT] [--poll-s SECS] [--plain] [--ascii]".to_string(),
+        "                   [--theme dark|light|auto] [--version] [--help]".to_string(),
+        String::new(),
+        "Flags:".to_string(),
+        format!(
+            "  --addr HOST:PORT  the loopback server to poll (default {})",
+            constants::DEFAULT_ADDR
+        ),
+        format!(
+            "  --poll-s SECS     snapshot poll interval in seconds (default {})",
+            constants::POLL_S_DEFAULT
+        ),
+        "  --plain           print Home once as plain lines and exit".to_string(),
+        "  --ascii           use the ASCII glyph set".to_string(),
+        "  --theme dark|light|auto".to_string(),
+        "                    pick the theme (default auto)".to_string(),
+        "  --version         print the crate version and the built-for pair".to_string(),
+        "  --help            print this help and exit".to_string(),
+        String::new(),
+    ]
+    .join("\n")
 }
 
 fn parse_args(argv: &[String]) -> Result<Config, String> {
@@ -40,6 +69,7 @@ fn parse_args(argv: &[String]) -> Result<Config, String> {
         ascii: false,
         theme: "auto".to_string(),
         version: false,
+        help: false,
     };
     let mut i = 1;
     while i < argv.len() {
@@ -69,6 +99,7 @@ fn parse_args(argv: &[String]) -> Result<Config, String> {
                 config.theme = value.clone();
             }
             "--version" => config.version = true,
+            "--help" => config.help = true,
             other => return Err(format!("unknown flag {other:?}")),
         }
         i += 1;
@@ -338,12 +369,18 @@ fn plain_result(app: &App, ascii: bool) -> (String, i32) {
 }
 
 fn run_plain(client: &Client, ascii: bool, theme: Theme) -> i32 {
+    // The startup triple resolves once here: the flag, the theme
+    // and the colour depth all land in `App`, and the draw paths
+    // read the stored facts instead of the environment.
+    let depth = theme::detect_depth();
     let mut app = App {
         footer: Some(Footer::Waiting {
             addr: client.addr().to_string(),
         }),
         ascii,
+        auto_ascii: theme::auto_ascii(),
         theme,
+        palette: theme::Palette::resolve(theme, depth),
         ..Default::default()
     };
     match startup_version(client, &mut app) {
@@ -379,6 +416,10 @@ fn main() {
             std::process::exit(4);
         }
     };
+    if config.help {
+        print!("{}", help_text());
+        return;
+    }
     if config.version {
         println!("{}", constants::version_string());
         return;
@@ -390,16 +431,17 @@ fn main() {
             std::process::exit(4);
         }
     };
-    // The theme flag wins, else `auto` reads `COLORFGBG`; the ASCII
-    // set applies on `--ascii`, the runtime `:ascii` switch, or its
-    // automatic fallback (a non-UTF-8 locale or `TERM=linux`),
-    // through the one resolver every draw path shares. Nothing is
-    // persisted: every launch re-reads the flag and the environment.
+    // The theme flag wins, else `auto` reads `COLORFGBG` once; the
+    // colour depth resolves once too, and the ASCII fallback with
+    // it. Nothing is persisted: every launch re-reads the flag and
+    // the environment, then the stored `App` facts carry the
+    // session.
     let theme = theme::detect_theme(&config.theme);
-    let ascii = theme::effective_ascii(config.ascii, false);
+    let depth = theme::detect_depth();
+    let auto_ascii = theme::auto_ascii();
     let plain = config.plain || !std::io::stdout().is_terminal();
     if plain {
-        std::process::exit(run_plain(&client, ascii, theme));
+        std::process::exit(run_plain(&client, config.ascii, theme));
     }
 
     terminal::install_panic_hook();
@@ -418,8 +460,10 @@ fn main() {
         footer: Some(Footer::Waiting {
             addr: client.addr().to_string(),
         }),
-        ascii,
+        ascii: config.ascii,
+        auto_ascii,
         theme,
+        palette: theme::Palette::resolve(theme, depth),
         ..Default::default()
     };
     // Seed the half-screen height from the real terminal size: the
@@ -471,7 +515,7 @@ fn main() {
                 std::process::exit(3);
             }
         };
-    let _ = render::draw_home(&mut terminal, &app, ascii);
+    let _ = render::draw_home(&mut terminal, &app, config.ascii);
 
     let (tx, rx): (Sender<Event>, Receiver<Event>) = mpsc::channel();
     let (wake_tx, wake_rx): (Sender<()>, Receiver<()>) = mpsc::channel();
@@ -489,7 +533,7 @@ fn main() {
     // the terminal) before the process exits with the quit code.
     let mut quit_code: Option<i32> = None;
     'events: for event in rx {
-        let pending = render::step(&mut app, event, &mut terminal, ascii);
+        let pending = render::step(&mut app, event, &mut terminal, config.ascii);
         // Mirror the authoritative tag into the worker's slot, so a
         // manual refetch is visible to the next worker poll, and the
         // sticky refusal into the worker's mode flag.
@@ -526,7 +570,7 @@ fn main() {
         // Follow-up effects land synchronously above (a version
         // re-check rewrites the footer), so the frame redraws with
         // them before the next event.
-        let _ = render::draw_home(&mut terminal, &app, ascii);
+        let _ = render::draw_home(&mut terminal, &app, config.ascii);
     }
     drop(_guard);
     if let Some(code) = quit_code {
@@ -797,6 +841,65 @@ mod tests {
         assert!(!parse_args(&argv).unwrap().version);
         let argv = vec!["korapy-tui".to_string(), "--stream".to_string()];
         assert!(parse_args(&argv).is_err());
+    }
+
+    #[test]
+    fn help_flag_lists_every_flag() {
+        // `--help` parses (exit 0 at the call site) and its text
+        // names every flag, matching `tui/README.md`.
+        let argv = vec!["korapy-tui".to_string(), "--help".to_string()];
+        assert!(parse_args(&argv).unwrap().help);
+        let argv = vec!["korapy-tui".to_string()];
+        assert!(!parse_args(&argv).unwrap().help);
+        let text = help_text();
+        for flag in [
+            "--addr",
+            "--poll-s",
+            "--plain",
+            "--ascii",
+            "--theme",
+            "--version",
+            "--help",
+        ] {
+            assert!(
+                text.contains(flag),
+                "--help names every flag, missing {flag}, got {text:?}"
+            );
+        }
+        // The README's Flags section names the same flags with the
+        // same defaults, so the two can never disagree.
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let readme = std::fs::read_to_string(root.join("README.md")).expect("tui README reads");
+        for flag in [
+            "--addr HOST:PORT",
+            "--poll-s SECS",
+            "--plain",
+            "--ascii",
+            "--theme",
+            "--version",
+            "--help",
+        ] {
+            assert!(
+                readme.contains(flag),
+                "the README names {flag}, matching --help"
+            );
+        }
+        assert!(
+            readme.contains("127.0.0.1:8420") && readme.contains("(default 5)"),
+            "the README names the same defaults, got {readme:?}"
+        );
+    }
+
+    #[test]
+    fn plain_against_a_dead_port_exits_3() {
+        // End to end against nothing listening: the startup version
+        // read fails, the plain path prints the down line and exits
+        // 3, exactly like the unreachable-server contract.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap().to_string();
+        drop(listener);
+        let client = Client::loopback(&addr).expect("loopback client");
+        assert_eq!(run_plain(&client, false, Theme::Dark), 3);
     }
 
     #[test]

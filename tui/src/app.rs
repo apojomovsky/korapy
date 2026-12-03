@@ -103,12 +103,22 @@ pub struct App {
     pub search: search::SearchState,
     /// The T5 `:` command line: its buffer and its editing flag.
     pub command: search::CommandState,
+    /// The one resolved palette every draw path shares: the theme
+    /// and the depth, both read once at startup. A `:theme` switch
+    /// replaces the theme here and the next draw resolves from the
+    /// stored pair again.
+    pub palette: theme::Palette,
     /// The active theme, resolved from the flag at startup and
-    /// switchable through `:theme`.
+    /// switchable through `:theme`. Always mirrors
+    /// `palette.theme`: `run_command` updates both together.
     pub theme: Theme,
     /// The ASCII glyph set: `--ascii`, its automatic fallback, or
     /// `:ascii` at runtime.
     pub ascii: bool,
+    /// The startup automatic ASCII fallback (a non-UTF-8 locale or
+    /// `TERM=linux`), resolved once and stored: the draw paths read
+    /// this instead of the environment on every frame.
+    pub auto_ascii: bool,
     /// The limits slot: a later ticket owns its pane.
     pub limits: LimitsState,
     /// The footer state.
@@ -365,7 +375,9 @@ fn step_match(app: &mut App, forward: bool) -> Vec<Effect> {
     Vec::new()
 }
 
-/// Run one submitted `:` command. Unknown commands stay quiet.
+/// Run one submitted `:` command. A go-to with no match leaves one
+/// short feedback line instead of silence; unknown commands stay
+/// quiet.
 fn run_command(app: &mut App, raw: &str) -> Vec<Effect> {
     match search::parse_command(raw) {
         Command::Quit => {
@@ -374,6 +386,7 @@ fn run_command(app: &mut App, raw: &str) -> Vec<Effect> {
         }
         Command::Theme(name) => {
             app.theme = theme::detect_theme(&name);
+            app.palette = theme::Palette::resolve(app.theme, app.palette.depth);
             Vec::new()
         }
         Command::Ascii => {
@@ -385,11 +398,15 @@ fn run_command(app: &mut App, raw: &str) -> Vec<Effect> {
             Vec::new()
         }
         Command::GoTo(query) => {
-            if let Some(id) =
-                search::goto_target(app.snapshot.as_ref(), &query, app.home.fold_ended)
-            {
+            let first = search::goto_candidates(app.snapshot.as_ref(), &query, app.home.fold_ended)
+                .into_iter()
+                .next();
+            if let Some((id, _)) = first {
                 app.selected = Some(id);
                 app.home.focus = crate::layout::Pane::Agents;
+                app.command.notice = None;
+            } else {
+                app.command.notice = Some(words::no_command_match_line(&query));
             }
             Vec::new()
         }
@@ -429,10 +446,12 @@ fn update_command_key(app: &mut App, key: &str) -> Vec<Effect> {
     }
 }
 
-/// One keystroke while `/` search edits: `Esc` cancels the query,
-/// `Enter` keeps it for `n` / `N`, `Backspace` deletes, and any
-/// single character appends and rejumps to the first hit. Anything
-/// else stays quiet, except `Ctrl-C`, which always quits at once.
+/// One keystroke while `/` search edits: `Esc` drops the query and
+/// restores the cursor and the selection to where they sat before
+/// `/` opened (as vim does), `Enter` keeps the query for `n` / `N`,
+/// `Backspace` deletes, and any single character appends and
+/// rejumps to the first hit. Anything else stays quiet, except
+/// `Ctrl-C`, which always quits at once.
 fn update_search_key(app: &mut App, key: &str) -> Vec<Effect> {
     if key == "Ctrl-C" {
         app.quit = true;
@@ -443,6 +462,10 @@ fn update_search_key(app: &mut App, key: &str) -> Vec<Effect> {
             app.search.editing = false;
             app.search.query.clear();
             app.search.current = 0;
+            let saved = std::mem::take(&mut app.search.saved);
+            app.home.need_cursor = saved.need_cursor;
+            app.selected = saved.selected;
+            app.home.focus = saved.focus;
             Vec::new()
         }
         "Enter" => {
@@ -473,6 +496,9 @@ fn update_key(app: &mut App, key: &str) -> Vec<Effect> {
     if app.search.editing {
         return update_search_key(app, key);
     }
+    // Any key clears a shown go-to notice: the feedback reads until
+    // the operator acts again.
+    app.command.notice = None;
     // One table resolves every key: T2 adds the Agent rows, until
     // then the Agent screen falls back to the Home rows.
     let mode = match app.screen {
@@ -592,18 +618,33 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
         Some(Action::JumpPeek) => Vec::new(),
         // T5 owns `/` search and the `:` command line: `/` starts
         // editing, `n` / `N` step the matches, `:` opens the line.
-        // Unmapped keys stay quiet.
+        // Either key closes the help overlay first instead of
+        // opening under it. Unmapped keys stay quiet.
         Some(Action::Search) => {
+            if app.home.show_help {
+                app.home.show_help = false;
+                return Vec::new();
+            }
             app.search.editing = true;
             app.search.query.clear();
             app.search.current = 0;
+            app.search.saved = search::SavedCursor {
+                need_cursor: app.home.need_cursor,
+                selected: app.selected.clone(),
+                focus: app.home.focus,
+            };
             Vec::new()
         }
         Some(Action::NextMatch) => step_match(app, true),
         Some(Action::PrevMatch) => step_match(app, false),
         Some(Action::CommandLine) => {
+            if app.home.show_help {
+                app.home.show_help = false;
+                return Vec::new();
+            }
             app.command.editing = true;
             app.command.buffer.clear();
+            app.command.notice = None;
             Vec::new()
         }
         None => Vec::new(),
@@ -634,16 +675,47 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
 }
 
 impl App {
-    /// The search/command prompt line, when one is open or a query
-    /// is active: `:buffer` while the command line edits, `/query`
-    /// while search edits, and `/query (i/N)` once a query is kept
-    /// for `n` / `N`. `None` keeps the screen exactly as before T5.
-    /// Every word comes from the words module; the position clamps
-    /// a kept index a refetch shrank under, so the prompt never
-    /// reads past the list.
+    /// The go-to candidate rows for the `:` line while it edits:
+    /// the first `GOTO_CANDIDATES_MAX` matches in jump order, or
+    /// the one no-match line when the query matches nothing. Empty
+    /// unless a go-to query edits.
+    pub fn command_candidate_rows(&self) -> Vec<String> {
+        if !self.command.editing {
+            return Vec::new();
+        }
+        let query = self.command.buffer.trim();
+        if query.is_empty() {
+            return Vec::new();
+        }
+        if !matches!(search::parse_command(query), search::Command::GoTo(_)) {
+            return Vec::new();
+        }
+        let candidates =
+            search::goto_candidates(self.snapshot.as_ref(), query, self.home.fold_ended);
+        if candidates.is_empty() {
+            return vec![words::no_command_match_line(query)];
+        }
+        candidates
+            .into_iter()
+            .take(search::GOTO_CANDIDATES_MAX)
+            .map(|(id, reference)| words::goto_candidate_line(&reference, &id))
+            .collect()
+    }
+
+    /// The search/command prompt line, when one is open, a query is
+    /// active, or a go-to notice reads: `:buffer` while the command
+    /// line edits, `/query` while search edits, `/query (i/N)` once
+    /// a query is kept for `n` / `N`, and the feedback line after a
+    /// go-to with no match. `None` keeps the screen exactly as
+    /// before T5. Every word comes from the words module; the
+    /// position clamps a kept index a refetch shrank under, so the
+    /// prompt never reads past the list.
     pub fn prompt_line(&self) -> Option<String> {
         if self.command.editing {
             return Some(words::command_line(&self.command.buffer));
+        }
+        if let Some(notice) = &self.command.notice {
+            return Some(notice.clone());
         }
         if self.search.editing {
             return Some(words::search_line(&self.search.query));
@@ -1989,16 +2061,18 @@ mod tests {
         app.home.focus = Pane::Agents;
         app.home.fold_ended = false;
         assert_eq!(press(&mut app, "/"), Vec::new());
-        for key in ["a", "g", "e", "n", "t", "-", "a"] {
+        // The haystack is the displayed text, so the query names the
+        // ticket ref the rows print, never the undisplayed id.
+        for key in ["r", "e", "p", "o", "-", "a"] {
             assert_eq!(press(&mut app, key), Vec::new());
         }
-        assert_eq!(app.prompt_line().as_deref(), Some("/agent-a"));
+        assert_eq!(app.prompt_line().as_deref(), Some("/repo-a"));
         assert_eq!(press(&mut app, "Enter"), Vec::new());
         // First hit is agent-a1; `n` wraps a1 -> a2 -> a1.
         assert_eq!(app.selected.as_deref(), Some("agent-a1"));
         assert_eq!(press(&mut app, "n"), Vec::new());
         assert_eq!(app.selected.as_deref(), Some("agent-a2"));
-        assert_eq!(app.prompt_line().as_deref(), Some("/agent-a (2/2)"));
+        assert_eq!(app.prompt_line().as_deref(), Some("/repo-a (2/2)"));
         assert_eq!(press(&mut app, "n"), Vec::new());
         assert_eq!(app.selected.as_deref(), Some("agent-a1"));
         assert_eq!(press(&mut app, "N"), Vec::new());
@@ -2012,10 +2086,17 @@ mod tests {
         assert_eq!(press(&mut app, "Enter"), Vec::new());
         assert_eq!(app.prompt_line().as_deref(), Some("/zzz (no matches)"));
         assert_eq!(press(&mut app, "n"), Vec::new());
-        // `/` restarts the box and `Esc` cancels the query outright.
+        // `/` restarts the box and `Esc` drops the query and restores
+        // the cursor and the selection to before `/` opened.
         assert_eq!(press(&mut app, "/"), Vec::new());
+        for key in ["r", "e", "p", "o"] {
+            assert_eq!(press(&mut app, key), Vec::new());
+        }
+        assert_eq!(app.selected.as_deref(), Some("agent-a1"));
         assert_eq!(press(&mut app, "Esc"), Vec::new());
         assert!(!app.search.editing);
+        assert_eq!(app.selected.as_deref(), Some("agent-a2"));
+        assert_eq!(app.home.focus, Pane::Agents);
         assert_eq!(app.prompt_line(), None);
         assert_eq!(press(&mut app, "n"), Vec::new(), "no query, no jump");
     }
@@ -2138,7 +2219,14 @@ mod tests {
             }
             assert_eq!(press(&mut app, "Enter"), Vec::new());
             match check {
-                "theme" => assert_eq!(app.theme, Theme::Light),
+                "theme" => {
+                    assert_eq!(app.theme, Theme::Light);
+                    assert_eq!(
+                        app.palette.theme,
+                        Theme::Light,
+                        ":theme re-resolves the stored palette"
+                    );
+                }
                 "ascii" => assert!(app.ascii),
                 "help" => assert!(app.home.show_help),
                 _ => assert!(!app.quit),
@@ -2150,6 +2238,106 @@ mod tests {
         assert_eq!(press(&mut app, "q"), Vec::new());
         assert_eq!(press(&mut app, "Enter"), vec![Effect::Quit(0)]);
         assert!(app.quit);
+    }
+
+    #[test]
+    fn slash_and_colon_close_the_help_overlay_first() {
+        // `/` and `:` close an open help overlay instead of opening
+        // under it; the next press opens the line.
+        let mut app = app_with_snapshot();
+        assert_eq!(press(&mut app, "?"), Vec::new());
+        assert!(app.home.show_help);
+        assert_eq!(press(&mut app, "/"), Vec::new());
+        assert!(!app.home.show_help);
+        assert!(!app.search.editing, "the first press only closes");
+        assert_eq!(press(&mut app, "/"), Vec::new());
+        assert!(app.search.editing);
+        assert_eq!(press(&mut app, "Esc"), Vec::new());
+        assert_eq!(press(&mut app, "?"), Vec::new());
+        assert!(app.home.show_help);
+        assert_eq!(press(&mut app, ":"), Vec::new());
+        assert!(!app.home.show_help);
+        assert!(!app.command.editing, "the first press only closes");
+        assert_eq!(press(&mut app, ":"), Vec::new());
+        assert!(app.command.editing);
+    }
+
+    #[test]
+    fn go_to_selects_by_id_lists_candidates_and_says_no_match() {
+        use crate::layout::Pane;
+        use crate::model::{AgentRow, Section};
+        let mut app = App {
+            snapshot: Some(Snapshot {
+                agents: Some(Section::Data(vec![
+                    AgentRow {
+                        id: Some("agent-a9".to_string()),
+                        repo: Some("repo-a".to_string()),
+                        number: Some(41),
+                        role: Some("worker".to_string()),
+                        status: Some("running".to_string()),
+                        ..Default::default()
+                    },
+                    AgentRow {
+                        id: Some("agent-a2".to_string()),
+                        repo: Some("repo-a".to_string()),
+                        number: Some(42),
+                        role: Some("worker".to_string()),
+                        status: Some("running".to_string()),
+                        ..Default::default()
+                    },
+                ])),
+                ..Default::default()
+            }),
+            footer: Some(Footer::Ok { age_s: 0 }),
+            selected: None,
+            ..Default::default()
+        };
+        app.home.focus = Pane::NeedsYou;
+        app.home.fold_ended = false;
+        // `:agent-a9<Enter>` selects the row and focuses Running now.
+        assert_eq!(press(&mut app, ":"), Vec::new());
+        for key in ["a", "g", "e", "n", "t", "-", "a", "9"] {
+            assert_eq!(press(&mut app, key), Vec::new());
+        }
+        assert_eq!(app.prompt_line().as_deref(), Some(":agent-a9"));
+        assert_eq!(
+            app.command_candidate_rows(),
+            vec!["repo-a#41 agent-a9".to_string()],
+            "the id query lists its row above the prompt"
+        );
+        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert_eq!(app.selected.as_deref(), Some("agent-a9"));
+        assert_eq!(app.home.focus, Pane::Agents);
+        // `:4` lists every ticket containing it; Enter takes the first.
+        assert_eq!(press(&mut app, ":"), Vec::new());
+        assert_eq!(press(&mut app, "4"), Vec::new());
+        assert_eq!(
+            app.command_candidate_rows(),
+            vec![
+                "repo-a#41 agent-a9".to_string(),
+                "repo-a#42 agent-a2".to_string(),
+            ]
+        );
+        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert_eq!(app.selected.as_deref(), Some("agent-a9"));
+        // A query with no match says so in words, both while editing
+        // and after submit; the next key clears the feedback.
+        assert_eq!(press(&mut app, ":"), Vec::new());
+        for key in ["z", "z", "z"] {
+            assert_eq!(press(&mut app, key), Vec::new());
+        }
+        assert_eq!(
+            app.command_candidate_rows(),
+            vec![":zzz (no matches)".to_string()]
+        );
+        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert_eq!(
+            app.prompt_line().as_deref(),
+            Some(":zzz (no matches)"),
+            "an unknown command gives one short feedback line"
+        );
+        assert_eq!(press(&mut app, "j"), Vec::new());
+        assert_eq!(app.prompt_line(), None);
     }
 
     #[test]

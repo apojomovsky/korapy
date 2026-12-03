@@ -103,6 +103,21 @@ pub fn command_line(buffer: &str) -> String {
     format!(":{buffer}")
 }
 
+/// A go-to query with no match, while editing and after submit:
+/// one short feedback line instead of silence.
+pub fn no_command_match_line(buffer: &str) -> String {
+    format!(
+        ":{} ({NO_MATCHES})",
+        buffer.strip_prefix(':').unwrap_or(buffer)
+    )
+}
+
+/// One go-to candidate row above the `:` line: the ticket ref and
+/// the agent id it selects.
+pub fn goto_candidate_line(reference: &str, id: &str) -> String {
+    format!("{reference} {id}")
+}
+
 /// The down age phrase (`40 s ago`, design 2.4).
 pub fn age_ago(age_s: u64) -> String {
     format!("{age_s} s ago")
@@ -311,6 +326,8 @@ mod tests {
             search_kept_line("worker", 0, 2),
             search_no_match_line("zzz"),
             command_line("41"),
+            no_command_match_line("foo"),
+            goto_candidate_line("repo-a#41", "agent-a9"),
         ];
         for line in lines {
             for banned in BANNED {
@@ -353,6 +370,11 @@ mod tests {
         assert_eq!(search_kept_line("worker", 1, 5), "/worker (2/5)");
         assert_eq!(search_no_match_line("zzz"), "/zzz (no matches)");
         assert_eq!(command_line("41"), ":41");
+        assert_eq!(no_command_match_line("foo"), ":foo (no matches)");
+        assert_eq!(
+            goto_candidate_line("repo-a#41", "agent-a9"),
+            "repo-a#41 agent-a9"
+        );
     }
 
     #[test]

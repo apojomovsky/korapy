@@ -19,6 +19,18 @@ pub enum Hit {
     Agent(String),
 }
 
+/// Where the cursor and the selection sat before `/` search
+/// opened: `Esc` restores them, as vim does.
+#[derive(Debug, Default, Clone)]
+pub struct SavedCursor {
+    /// The needs-you cursor index.
+    pub need_cursor: usize,
+    /// The selected agent id.
+    pub selected: Option<String>,
+    /// Which pane held focus.
+    pub focus: crate::layout::Pane,
+}
+
 /// The search box: the query, whether keystrokes still edit it, and
 /// the index into the current matches the cursor sits on.
 #[derive(Debug, Default, Clone)]
@@ -29,6 +41,8 @@ pub struct SearchState {
     pub editing: bool,
     /// The index into the current matches.
     pub current: usize,
+    /// The cursor and selection saved when `/` opened.
+    pub saved: SavedCursor,
 }
 
 /// The `:` command line: its buffer and whether keystrokes edit it.
@@ -38,6 +52,9 @@ pub struct CommandState {
     pub buffer: String,
     /// While true, keystrokes edit the buffer instead of acting.
     pub editing: bool,
+    /// The one-line feedback after a go-to with no match: shown on
+    /// the prompt row until the next key.
+    pub notice: Option<String>,
 }
 
 /// The one parsed `:` command per submit.
@@ -57,32 +74,32 @@ pub enum Command {
     Unknown(String),
 }
 
-/// Lowercased haystack for one needs-you item: kind, ref, title, why
-/// and do, so every word the pane shows is searchable.
+/// Lowercased haystack for one needs-you item, built from the
+/// cleaned, displayed text: the displayed kind word (never the raw
+/// key), the ref, title, why and do the pane shows.
 fn need_haystack(item: &crate::model::NeedsYouItem) -> String {
+    let kind = item.kind.as_deref().unwrap_or("");
     [
-        item.kind.as_deref().unwrap_or(""),
-        item.ref_.as_deref().unwrap_or(""),
-        item.title.as_deref().unwrap_or(""),
-        item.why.as_deref().unwrap_or(""),
-        item.do_.as_deref().unwrap_or(""),
+        crate::render::clean(crate::words::kind_title(kind)),
+        crate::render::clean(item.ref_.as_deref().unwrap_or("")),
+        crate::render::clean(item.title.as_deref().unwrap_or("")),
+        crate::render::clean(item.why.as_deref().unwrap_or("")),
+        crate::render::clean(item.do_.as_deref().unwrap_or("")),
     ]
     .join(" ")
     .to_lowercase()
 }
 
-/// Lowercased haystack for one agent row: id, ticket ref, role and
-/// the server-sent status word.
+/// Lowercased haystack for one agent row, built from the cleaned,
+/// displayed text: the server-sent status word the cell prints, the
+/// ticket ref and the role. The id is not displayed and not
+/// searched; the run time changes every second and is not searched
+/// either.
 fn agent_haystack(row: &crate::model::AgentRow) -> String {
-    let reference = match (row.repo.as_deref(), row.number) {
-        (Some(repo), Some(number)) => format!("{repo}#{number}"),
-        _ => String::new(),
-    };
     [
-        row.id.as_deref().unwrap_or(""),
-        &reference,
-        row.role.as_deref().unwrap_or(""),
-        row.status.as_deref().unwrap_or(""),
+        crate::render::clean(crate::home::row_status(row)),
+        crate::render::clean(&crate::home::ticket_ref(row)),
+        crate::render::clean(row.role.as_deref().unwrap_or("")),
     ]
     .join(" ")
     .to_lowercase()
@@ -168,8 +185,15 @@ pub fn prev_index(len: usize, current: usize) -> usize {
     }
 }
 
+/// How many go-to candidate rows the `:` line shows above the
+/// prompt while editing.
+pub const GOTO_CANDIDATES_MAX: usize = 5;
+
 /// Parse one submitted `:` line. A leading `:` is tolerated so the
-/// parser and the editing buffer agree on the shape.
+/// parser and the editing buffer agree on the shape. Any other
+/// non-empty text is a go-to query: the app layer lists the fuzzy
+/// candidates while editing and jumps to the first on Enter, so an
+/// unknown command text is never silent.
 pub fn parse_command(input: &str) -> Command {
     let text = input.strip_prefix(':').unwrap_or(input).trim();
     if text == "q" || text == "quit" {
@@ -188,36 +212,83 @@ pub fn parse_command(input: &str) -> Command {
         }
         return Command::Unknown(text.to_string());
     }
-    if !text.is_empty() && (text.chars().all(|c| c.is_ascii_digit()) || text.contains('#')) {
-        return Command::GoTo(text.to_string());
+    if text.is_empty() {
+        return Command::Unknown(text.to_string());
     }
-    Command::Unknown(text.to_string())
+    Command::GoTo(text.to_string())
 }
 
-/// Resolve a go-to query to a visible agent id: `42` matches number
-/// 42 in any repo, `repo-a#41` matches that ticket exactly. When no
-/// row matches exactly, a fuzzy substring pass runs instead: `4`
-/// matches the first visible row whose number contains `4`, and
-/// `repo#4` matches the first visible row whose repo contains `repo`
-/// and whose number contains `4`. The first visible row in snapshot
-/// order wins either way, so a worker and a reviewer on one ticket
-/// resolve to the worker, like `Enter` does.
-pub fn goto_target(snapshot: Option<&Snapshot>, query: &str, fold_ended: bool) -> Option<String> {
-    let doc = snapshot?;
-    let query = query.trim();
-    if let Some(id) = goto_exact(doc, query, fold_ended) {
-        return Some(id);
-    }
-    goto_fuzzy(doc, query, fold_ended)
-}
-
-/// The exact pass: a bare number, or a `repo#number` pair.
-fn goto_exact(doc: &crate::model::Snapshot, query: &str, fold_ended: bool) -> Option<String> {
-    let (repo, number) = if let Some((repo, number)) = query.split_once('#') {
-        (Some(repo), number.parse::<u64>().ok()?)
-    } else {
-        (None, query.parse::<u64>().ok()?)
+/// Every go-to candidate for a query in jump order: the exact
+/// matches first, then the fuzzy substring matches, each in
+/// snapshot order. Each entry is the agent id and its ticket ref.
+/// The `:` line shows the first `GOTO_CANDIDATES_MAX` above the
+/// prompt while editing; Enter takes the first and moves the
+/// selection (and focus) there.
+pub fn goto_candidates(
+    snapshot: Option<&Snapshot>,
+    query: &str,
+    fold_ended: bool,
+) -> Vec<(String, String)> {
+    let Some(doc) = snapshot else {
+        return Vec::new();
     };
+    let query = query.trim();
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let mut out = goto_exact_all(doc, query, fold_ended);
+    let exact: Vec<String> = out.iter().map(|(id, _)| id.clone()).collect();
+    for (id, reference) in goto_fuzzy_all(doc, query, fold_ended) {
+        if !exact.iter().any(|seen| seen == &id) {
+            out.push((id, reference));
+        }
+    }
+    out
+}
+
+/// Resolve a go-to query to a visible agent id: the first candidate
+/// wins, so a worker and a reviewer on one ticket resolve to the
+/// worker, like `Enter` does.
+pub fn goto_target(snapshot: Option<&Snapshot>, query: &str, fold_ended: bool) -> Option<String> {
+    goto_candidates(snapshot, query, fold_ended)
+        .into_iter()
+        .next()
+        .map(|(id, _)| id)
+}
+
+/// Whether one visible row is a fuzzy match for the needle: the
+/// agent id or the ticket ref contains it, case-insensitively.
+fn is_fuzzy_match(row: &crate::model::AgentRow, needle: &str, reference: &str, id: &str) -> bool {
+    if id.to_lowercase().contains(needle) || reference.to_lowercase().contains(needle) {
+        return true;
+    }
+    let number = row.number.map(|n| n.to_string()).unwrap_or_default();
+    let repo = row.repo.as_deref().unwrap_or("").to_lowercase();
+    if let Some((repo_part, number_part)) = needle.split_once('#') {
+        (repo_part.is_empty() || repo.contains(repo_part))
+            && (number_part.is_empty() || number.contains(number_part))
+    } else {
+        number.contains(needle)
+    }
+}
+
+/// The exact pass over every visible row: a bare number, or a
+/// `repo#number` pair. Folded ended rows never resolve, so they
+/// never list either.
+fn goto_exact_all(
+    doc: &crate::model::Snapshot,
+    query: &str,
+    fold_ended: bool,
+) -> Vec<(String, String)> {
+    let (repo, number) = if let Some((repo, number)) = query.split_once('#') {
+        (Some(repo), number.parse::<u64>().ok())
+    } else {
+        (None, query.parse::<u64>().ok())
+    };
+    let Some(number) = number else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
     for row in home::agent_rows(doc, fold_ended) {
         if row.number != Some(number) {
             continue;
@@ -227,41 +298,34 @@ fn goto_exact(doc: &crate::model::Snapshot, query: &str, fold_ended: bool) -> Op
                 continue;
             }
         }
-        if let Some(id) = row.id.clone() {
-            if !id.is_empty() {
-                return Some(id);
-            }
-        }
+        let Some(id) = row.id.clone().filter(|id| !id.is_empty()) else {
+            continue;
+        };
+        out.push((id, crate::home::ticket_ref(row)));
     }
-    None
+    out
 }
 
-/// The fuzzy pass: substring matching over the ticket ref, so a
-/// prefix like `4` still jumps instead of staying quiet.
-fn goto_fuzzy(doc: &crate::model::Snapshot, query: &str, fold_ended: bool) -> Option<String> {
-    if query.is_empty() {
-        return None;
-    }
+/// The fuzzy pass over every visible row: substring matching over
+/// the agent id and the ticket ref, so a prefix like `4` still
+/// jumps instead of staying quiet.
+fn goto_fuzzy_all(
+    doc: &crate::model::Snapshot,
+    query: &str,
+    fold_ended: bool,
+) -> Vec<(String, String)> {
     let needle = query.to_lowercase();
+    let mut out = Vec::new();
     for row in home::agent_rows(doc, fold_ended) {
-        let number = row.number.map(|n| n.to_string()).unwrap_or_default();
-        let repo = row.repo.as_deref().unwrap_or("").to_lowercase();
-        let matched = if let Some((repo_part, number_part)) = needle.split_once('#') {
-            (repo_part.is_empty() || repo.contains(repo_part))
-                && (number_part.is_empty() || number.contains(number_part))
-        } else {
-            number.contains(&needle) || format!("{repo}#{number}").contains(&needle)
-        };
-        if !matched {
+        let Some(id) = row.id.clone().filter(|id| !id.is_empty()) else {
             continue;
-        }
-        if let Some(id) = row.id.clone() {
-            if !id.is_empty() {
-                return Some(id);
-            }
+        };
+        let reference = crate::home::ticket_ref(row);
+        if is_fuzzy_match(row, &needle, &reference, &id) {
+            out.push((id, reference));
         }
     }
-    None
+    out
 }
 
 #[cfg(test)]
@@ -324,6 +388,64 @@ mod tests {
     fn an_empty_query_matches_nothing() {
         assert_eq!(matches_for(Some(&doc()), "", true), Vec::new());
         assert_eq!(matches_for(None, "repo", true), Vec::new());
+    }
+
+    #[test]
+    fn brackets_match_literally() {
+        let titled = Snapshot {
+            needs_you: Some(Section::Data(crate::model::NeedsYou {
+                items: vec![
+                    NeedsYouItem {
+                        kind: Some("decision".to_string()),
+                        ref_: Some("repo-a#38".to_string()),
+                        title: Some("fix (flaky) [unit] layout".to_string()),
+                        ..Default::default()
+                    },
+                    NeedsYouItem {
+                        kind: Some("stuck".to_string()),
+                        ref_: Some("repo-b#7".to_string()),
+                        title: Some("a plain title".to_string()),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        // Matching is a literal substring over the cleaned display
+        // text, never a pattern: `[` and `(` find the row carrying
+        // them and match nothing else.
+        assert_eq!(
+            matches_for(Some(&titled), "(", false),
+            vec![Hit::Need(0)],
+            "an open paren matches literally"
+        );
+        assert_eq!(
+            matches_for(Some(&titled), "[unit]", false),
+            vec![Hit::Need(0)],
+            "brackets match literally"
+        );
+        assert_eq!(
+            matches_for(Some(&titled), "plain", false),
+            vec![Hit::Need(1)]
+        );
+    }
+
+    #[test]
+    fn the_displayed_kind_word_is_searchable() {
+        // The haystack carries the displayed kind title ("Decision",
+        // never the raw `decision` key) and the displayed status
+        // word: searching the words the panes show finds the rows.
+        assert_eq!(
+            matches_for(Some(&doc()), "decision", false),
+            vec![Hit::Need(0)],
+            "the displayed kind title matches, not the raw key"
+        );
+        assert_eq!(
+            matches_for(Some(&doc()), "lost", false),
+            vec![Hit::Agent("agent-a9".to_string())],
+            "the status word the cell prints is searchable"
+        );
     }
 
     #[test]
@@ -428,6 +550,16 @@ mod tests {
             parse_command("repo-a#41"),
             Command::GoTo("repo-a#41".to_string())
         );
+        assert_eq!(
+            parse_command("agent-a9"),
+            Command::GoTo("agent-a9".to_string()),
+            "any non-command text is a go-to query, never silence"
+        );
+        assert_eq!(
+            parse_command("frobnicate"),
+            Command::GoTo("frobnicate".to_string()),
+            "an unknown word lists candidates instead of staying quiet"
+        );
     }
 
     #[test]
@@ -441,10 +573,6 @@ mod tests {
             parse_command("theme neon"),
             Command::Unknown("theme neon".to_string()),
             "an unknown theme stays quiet"
-        );
-        assert_eq!(
-            parse_command("frobnicate"),
-            Command::Unknown("frobnicate".to_string())
         );
     }
 
@@ -480,6 +608,58 @@ mod tests {
             "unfolded rows resolve again"
         );
         assert_eq!(goto_target(None, "41", true), None);
+    }
+
+    #[test]
+    fn candidates_list_every_match_in_jump_order() {
+        // `:4` lists both tickets whose ref contains it, exact
+        // matches first, each in snapshot order.
+        let doc = doc();
+        let candidates = goto_candidates(Some(&doc), "4", true);
+        assert_eq!(
+            candidates,
+            vec![("agent-a9".to_string(), "repo-a#41".to_string())],
+            "a prefix lists the visible tickets containing it"
+        );
+        assert_eq!(
+            goto_candidates(Some(&doc), "4", false),
+            vec![
+                ("agent-a9".to_string(), "repo-a#41".to_string()),
+                ("agent-a0".to_string(), "repo-a#40".to_string()),
+            ],
+            "unfolded rows join the list in snapshot order"
+        );
+        // An id substring lists its row too.
+        assert_eq!(
+            goto_candidates(Some(&doc), "agent-a9", true),
+            vec![("agent-a9".to_string(), "repo-a#41".to_string())]
+        );
+        // A folded ended row never lists.
+        assert!(
+            goto_candidates(Some(&doc), "40", true).is_empty(),
+            "folded rows list nothing"
+        );
+        assert_eq!(
+            goto_candidates(Some(&doc), "40", false),
+            vec![("agent-a0".to_string(), "repo-a#40".to_string())]
+        );
+        // No match lists nothing, and the jump target stays quiet.
+        assert!(goto_candidates(Some(&doc), "zzz", true).is_empty());
+        assert_eq!(goto_target(Some(&doc), "zzz", true), None);
+        assert!(goto_candidates(None, "4", true).is_empty());
+        assert!(goto_candidates(Some(&doc), "", true).is_empty());
+        // The jump target is always the first candidate.
+        for query in ["41", "4", "repo-a#41", "agent-b2", "repo-b#"] {
+            let first = goto_candidates(Some(&doc), query, true)
+                .into_iter()
+                .next()
+                .map(|(id, _)| id);
+            assert_eq!(
+                goto_target(Some(&doc), query, true),
+                first,
+                "the target is the first candidate for {query:?}"
+            );
+        }
     }
 
     #[test]

@@ -18,7 +18,7 @@ use ratatui::Terminal;
 use crate::app::{App, Footer};
 use crate::layout::{breakpoint, Breakpoint, Pane};
 use crate::model::Snapshot;
-use crate::theme::{self, Theme};
+use crate::theme::{self, Theme, Tone};
 use crate::words;
 
 /// Strip control and escape bytes so server text can never move the
@@ -175,12 +175,13 @@ pub fn step<B: Backend>(
 }
 
 /// The `--plain` print: the Home view once as plain lines (title,
-/// verdict, chips, data-problem lines, both panes and the hint
-/// bar), plus the footer sentence when the read is not live (down,
-/// warning, wrong token). With no snapshot at all the footer line
-/// stands alone, like the waiting screen does.
+/// verdict, chips, data-problem lines and both panes, but no hint
+/// bar: a one-shot print names no keys), plus the footer sentence
+/// when the read is not live (down, warning, wrong token). With no
+/// snapshot at all the footer line stands alone, like the waiting
+/// screen does.
 pub fn plain_lines(app: &App, ascii: bool) -> Vec<String> {
-    let ascii = theme::effective_ascii(ascii, app.ascii);
+    let ascii = theme::resolve_ascii(ascii, app.ascii, app.auto_ascii);
     let Some(snapshot) = app.snapshot.as_ref() else {
         return vec![footer_line(app)];
     };
@@ -195,6 +196,14 @@ pub fn plain_lines(app: &App, ascii: bool) -> Vec<String> {
         ascii,
         "",
     );
+    // The text path always ends on the hint bar: a one-shot print
+    // drops it, leaving the panes as the last line.
+    if lines
+        .last()
+        .is_some_and(|hint| *hint == crate::keys::hint_text(app.home.focus, 80))
+    {
+        lines.pop();
+    }
     match &app.footer {
         Some(crate::app::Footer::Ok { .. }) | None => {}
         _ => lines.push(footer_line(app)),
@@ -309,11 +318,18 @@ pub fn draw_home<B: Backend>(
             );
             return;
         }
-        let ascii = theme::effective_ascii(ascii, app.ascii);
+        // The ASCII decision is the stored startup triple: no draw
+        // path reads the environment itself.
+        let ascii = theme::resolve_ascii(ascii, app.ascii, app.auto_ascii);
         let prompt = app.prompt_line();
-        // Reserve the bottom row for the hint bar, plus one more for
-        // the prompt while a search or command line is open.
-        let reserved: u16 = if prompt.is_some() { 2 } else { 1 };
+        // The go-to candidates list above the prompt while the `:`
+        // line edits a query.
+        let candidates = app.command_candidate_rows();
+        // Reserve the bottom row for the hint bar, one more for the
+        // prompt while a search, command or notice reads, and one
+        // per candidate row above it.
+        let reserved: u16 =
+            1 + u16::from(prompt.is_some()) + candidates.len().min(u16::MAX as usize) as u16;
         let snapshot = app.snapshot.as_ref();
         let selected = app.selected.as_deref();
         let age_s = app.footer_age().unwrap_or(0);
@@ -328,15 +344,40 @@ pub fn draw_home<B: Backend>(
             &app.search.query,
         );
         let buffer = frame.buffer_mut();
-        let bold = Style::default().add_modifier(Modifier::BOLD);
-        let plain = Style::default();
+        let palette = app.palette;
+        // One style per tone from the stored palette: under
+        // NO_COLOR every tone resolves to no foreground, so glyphs,
+        // words, bold and reverse carry the meaning alone.
+        let text = palette.style(Tone::Text);
+        let title_focused = palette.style(Tone::Accent).add_modifier(Modifier::BOLD);
+        let title_rest = palette.style(Tone::Text);
+        let rule = palette.style(Tone::Accent);
+        // A marked row carries the selection: the accent, never
+        // colour alone beside the `>` mark.
+        let row_style = |line: &str, tone: Tone| {
+            if line.starts_with('>') {
+                palette.style(Tone::Accent)
+            } else {
+                palette.style(tone)
+            }
+        };
         let mut y = 0u16;
-        // Reserve the bottom rows for the prompt and the hint bar.
-        for line in &fr.header {
+        // Reserve the bottom rows for the candidates, the prompt and
+        // the hint bar.
+        for (line, tone) in fr.header.iter().zip(fr.header_tones.iter().copied()) {
             if y + reserved >= height {
                 break;
             }
-            put(buffer, 0, y, line, width, plain, ascii, height);
+            put(
+                buffer,
+                0,
+                y,
+                line,
+                width,
+                palette.style(tone),
+                ascii,
+                height,
+            );
             y += 1;
         }
         if fr.side_by_side {
@@ -351,15 +392,45 @@ pub fn draw_home<B: Backend>(
                 }
                 let l = left.get(index).map(String::as_str).unwrap_or("");
                 let r = right.get(index).map(String::as_str).unwrap_or("");
-                let ls = if index == 0 && fr.focus == Pane::NeedsYou {
-                    bold
+                // The title rides at block index 0 with its rule at
+                // index 1 while focused: row tones start below the
+                // rule then, and directly below the title otherwise.
+                // An unfocused title keeps the text tier.
+                let needs_off = if fr.focus == Pane::NeedsYou { 2 } else { 1 };
+                let ls = if index == 0 {
+                    if fr.focus == Pane::NeedsYou {
+                        title_focused
+                    } else {
+                        title_rest
+                    }
+                } else if index == 1 && fr.focus == Pane::NeedsYou {
+                    rule
                 } else {
-                    plain
+                    row_style(
+                        l,
+                        fr.needs_tones
+                            .get(index.saturating_sub(needs_off))
+                            .copied()
+                            .unwrap_or(Tone::Text),
+                    )
                 };
-                let rs = if index == 0 && fr.focus == Pane::Agents {
-                    bold
+                let agents_off = if fr.focus == Pane::Agents { 2 } else { 1 };
+                let rs = if index == 0 {
+                    if fr.focus == Pane::Agents {
+                        title_focused
+                    } else {
+                        title_rest
+                    }
+                } else if index == 1 && fr.focus == Pane::Agents {
+                    rule
                 } else {
-                    plain
+                    row_style(
+                        r,
+                        fr.agents_tones
+                            .get(index.saturating_sub(agents_off))
+                            .copied()
+                            .unwrap_or(Tone::Text),
+                    )
                 };
                 put_row(
                     buffer,
@@ -386,9 +457,9 @@ pub fn draw_home<B: Backend>(
                 y += 1;
             }
         } else {
-            for (block, pane) in [
-                (fr.needs_block(), Pane::NeedsYou),
-                (fr.agents_block(), Pane::Agents),
+            for (block, tones, pane) in [
+                (fr.needs_block(), fr.needs_tones.clone(), Pane::NeedsYou),
+                (fr.agents_block(), fr.agents_tones.clone(), Pane::Agents),
             ] {
                 if block.is_empty() || (block.len() == 1 && block[0].is_empty()) {
                     continue;
@@ -397,10 +468,21 @@ pub fn draw_home<B: Backend>(
                     if y + reserved >= height {
                         break;
                     }
+                    // Row tones start below the focus rule while
+                    // focused, directly below the title otherwise.
+                    let off = if fr.focus == pane { 2 } else { 1 };
+                    let tone = tones
+                        .get(index.saturating_sub(off))
+                        .copied()
+                        .unwrap_or(Tone::Text);
                     let style = if index == 0 && fr.focus == pane {
-                        bold
+                        title_focused
+                    } else if index == 1 && fr.focus == pane {
+                        rule
+                    } else if index == 0 {
+                        title_rest
                     } else {
-                        plain
+                        row_style(line, tone)
                     };
                     put_row(
                         buffer,
@@ -418,12 +500,18 @@ pub fn draw_home<B: Backend>(
             }
         }
         if height > 0 {
+            // The candidates stack upward from the prompt: the first
+            // match sits directly above it.
+            for (at, row) in candidates.iter().enumerate() {
+                let row_y = height.saturating_sub(3 + at as u16);
+                put(buffer, 0, row_y, row, width, text, ascii, height);
+            }
             if let Some(line) = &prompt {
                 if height > 1 {
-                    put(buffer, 0, height - 2, line, width, plain, ascii, height);
+                    put(buffer, 0, height - 2, line, width, text, ascii, height);
                 }
             }
-            put(buffer, 0, height - 1, &fr.hint, width, plain, ascii, height);
+            put(buffer, 0, height - 1, &fr.hint, width, text, ascii, height);
         }
     })?;
     Ok(())
@@ -950,29 +1038,43 @@ mod tests {
     }
 
     #[test]
-    fn plain_lines_carry_the_verdict_rows_and_the_live_hint() {
+    fn plain_lines_carry_the_verdict_and_the_rows_but_no_hint_bar() {
         // T5: `--plain` prints the Home view once as plain lines.
         // With data the verdict sentence and the server-sent rows
-        // all reach the print; with no snapshot the footer stands
-        // alone, like the waiting screen does.
+        // all reach the print, but no hint bar: a one-shot print
+        // names no keys. With no snapshot the footer stands alone,
+        // like the waiting screen does.
         let mut app = App::default();
         app.snapshot = Some(fixture_snapshot());
         app.footer = Some(Footer::Ok { age_s: 3 });
         app.selected = Some("agent-b2".to_string());
-        let text = plain_lines(&app, false).join("\n");
+        let lines = plain_lines(&app, false);
+        let text = lines.join("\n");
         for marker in [
             "7 things need you (2 running, 1 waiting, 1 held).",
             "data as of 19:42:16, 3 s old",
             "Needs you (7)",
             "Running now",
             "repo-a#41",
-            "q quit",
         ] {
             assert!(
                 text.contains(marker),
                 "plain carries {marker:?}, got {text:?}"
             );
         }
+        for key in ["q quit", "Tab panes", "/ search", ": command", "r refetch"] {
+            assert!(
+                !text.contains(key),
+                "plain names no keys, found {key:?} in {text:?}"
+            );
+        }
+        assert!(
+            lines
+                .last()
+                .is_some_and(|last| last.contains("ended") || last.contains("repo-")),
+            "the panes close the print, got {:?}",
+            lines.last()
+        );
         let mut empty = App::default();
         empty.footer = Some(Footer::Waiting {
             addr: "127.0.0.1:8420".to_string(),
@@ -1162,6 +1264,64 @@ mod tests {
         }
     }
 
+    #[test]
+    fn status_foregrounds_follow_the_palette() {
+        // One running row through the real draw path: its foreground
+        // is the theme's accent token as RGB at truecolor, differs
+        // between dark and light, lands on the nearest 256 index at
+        // 256 colours, and carries no foreground at all under
+        // NO_COLOR. The glyph and word text asserts beside it, never
+        // a style alone.
+        use crate::theme::{ColorDepth, Palette, Theme};
+        use ratatui::style::Color;
+        fn running_fg(theme: Theme, depth: ColorDepth) -> (Color, String) {
+            let mut app = App::default();
+            app.snapshot = Some(fixture_snapshot());
+            app.footer = Some(Footer::Ok { age_s: 3 });
+            app.selected = Some("agent-b2".to_string());
+            app.home = crate::home::HomeState {
+                fold_ended: false,
+                ..crate::home::HomeState::default()
+            };
+            app.palette = Palette::resolve(theme, depth);
+            let mut terminal = backend(80, 24);
+            draw_home(&mut terminal, &app, false).unwrap();
+            let out = rendered(&terminal);
+            let y = out
+                .lines()
+                .position(|row| row.contains("\u{25cf} running"))
+                .expect("a running cell draws") as u16;
+            let row = out.lines().nth(y as usize).unwrap();
+            assert!(
+                row.contains("\u{25cf} running"),
+                "the cell keeps glyph and word text, got {row:?}"
+            );
+            let byte = row.find("running").expect("the word draws");
+            let x = row[..byte].chars().count() as u16;
+            let buffer = terminal.backend().buffer().clone();
+            (buffer[(x, y)].fg, out)
+        }
+        let (dark, _) = running_fg(Theme::Dark, ColorDepth::Truecolor);
+        let (light, _) = running_fg(Theme::Light, ColorDepth::Truecolor);
+        assert_eq!(dark, Color::Rgb(0x8e, 0xa6, 0xff));
+        assert_eq!(light, Color::Rgb(0x2f, 0x52, 0xcc));
+        assert_ne!(dark, light, ":theme light really changes the screen");
+        let (at_256, _) = running_fg(Theme::Dark, ColorDepth::Palette256);
+        assert_eq!(
+            at_256,
+            Color::Indexed(crate::theme::nearest_256("#8ea6ff").unwrap())
+        );
+        let (none, out) = running_fg(Theme::Dark, ColorDepth::None);
+        assert_eq!(
+            none,
+            Color::Reset,
+            "NO_COLOR paints no foreground, got {none:?}"
+        );
+        assert!(
+            out.contains("\u{25cf} running"),
+            "glyphs and words carry the meaning without colour"
+        );
+    }
     #[test]
     fn prompt_open_pins_across_sizes() {
         // The prompt row sits above the hint bar at every section 6

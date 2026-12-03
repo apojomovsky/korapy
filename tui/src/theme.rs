@@ -16,14 +16,141 @@ pub enum Theme {
 }
 
 /// Colour depth the terminal offers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ColorDepth {
     /// Full RGB.
+    #[default]
     Truecolor,
     /// The 256 palette through one pure nearest-match function.
     Palette256,
     /// `NO_COLOR`: no colour at all.
     None,
+}
+
+/// The semantic tone of one drawn row: the status hues plus the
+/// text tiers. The draw path maps each tone to a foreground style
+/// through the resolved palette, so meaning stays carried by
+/// glyphs, words, bold and reverse when the depth is `None`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    /// Ordinary body text (the `text` tier).
+    Text,
+    /// Secondary detail (the `text-2` tier).
+    Dim,
+    /// Running rows and the selection.
+    Accent,
+    /// Needs-you rows.
+    You,
+    /// The `ok` hue (limits chips, a later ticket's pane).
+    Ok,
+    /// Quiet rows.
+    Warn,
+    /// Lost and failed rows.
+    Err,
+    /// Ended rows and the folded line.
+    Idle,
+}
+
+/// The one resolved palette every draw path shares: the theme and
+/// the depth, both read once at startup and stored in `App`. A
+/// `:theme` switch replaces the theme and the next draw resolves
+/// from the stored pair again, so no draw path ever reads the
+/// environment itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Palette {
+    /// The active theme.
+    pub theme: Theme,
+    /// The terminal colour depth.
+    pub depth: ColorDepth,
+}
+
+impl Default for Palette {
+    fn default() -> Self {
+        Palette {
+            theme: Theme::Dark,
+            depth: ColorDepth::Truecolor,
+        }
+    }
+}
+
+impl Palette {
+    /// Resolve one palette from the stored pair.
+    pub fn resolve(theme: Theme, depth: ColorDepth) -> Self {
+        Palette { theme, depth }
+    }
+
+    /// The foreground style for one tone: the token hex as RGB at
+    /// truecolor, through the pure nearest-match at 256 colours,
+    /// and no foreground at all under `NO_COLOR`. Foreground only:
+    /// the TUI never paints a background.
+    pub fn style(&self, tone: Tone) -> ratatui::style::Style {
+        match color_for(self.theme, self.depth, tone) {
+            Some(color) => ratatui::style::Style::default().fg(color),
+            None => ratatui::style::Style::default(),
+        }
+    }
+}
+
+/// The status word to its tone, mirroring the web's hues: running
+/// is the accent, quiet warns, lost and failed err, ended and
+/// unreadable rows idle. Unknown words idle too: no reading is
+/// nothing to say, never a guess.
+pub fn tone_for_status(status: &str) -> Tone {
+    match status {
+        "running" => Tone::Accent,
+        "quiet" => Tone::Warn,
+        "lost" | "failed" => Tone::Err,
+        "ended" => Tone::Idle,
+        _ => Tone::Idle,
+    }
+}
+
+/// The token hex for one tone in one theme, straight from the
+/// `tokens()` table.
+fn token_hex(theme: Theme, tone: Tone) -> &'static str {
+    let table = tokens(theme);
+    let name = match tone {
+        Tone::Text => "text",
+        Tone::Dim => "text-2",
+        Tone::Accent => "accent",
+        Tone::You => "you",
+        Tone::Ok => "ok",
+        Tone::Warn => "warn",
+        Tone::Err => "err",
+        Tone::Idle => "idle",
+    };
+    table
+        .iter()
+        .find(|(key, _)| *key == name)
+        .map(|(_, hex)| *hex)
+        .unwrap_or("#ffffff")
+}
+
+/// Split a `#rrggbb` token into its channels. `None` for a
+/// malformed token instead of a guess.
+pub fn hex_to_rgb(hex: &str) -> Option<(u8, u8, u8)> {
+    let hex = hex.strip_prefix('#')?;
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let channel = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).ok();
+    Some((channel(0)?, channel(2)?, channel(4)?))
+}
+
+/// The foreground colour for one tone, or `None` when the depth
+/// carries no colour. Pure over the stored pair: no environment
+/// read happens here.
+pub fn color_for(theme: Theme, depth: ColorDepth, tone: Tone) -> Option<ratatui::style::Color> {
+    use ratatui::style::Color;
+    let hex = token_hex(theme, tone);
+    match depth {
+        ColorDepth::None => None,
+        ColorDepth::Truecolor => {
+            let (r, g, b) = hex_to_rgb(hex)?;
+            Some(Color::Rgb(r, g, b))
+        }
+        ColorDepth::Palette256 => Some(Color::Indexed(nearest_256(hex).unwrap_or(7))),
+    }
 }
 
 /// Pick the theme: the flag wins, else `auto` reads `COLORFGBG`
@@ -72,16 +199,22 @@ pub fn auto_ascii() -> bool {
 
 /// The one ASCII decision every draw path shares: the `--ascii`
 /// flag, the runtime `:ascii` switch, or the automatic fallback (a
-/// non-UTF-8 locale or `TERM=linux`). A second resolver for the
+/// non-UTF-8 locale or `TERM=linux`), resolved once at startup and
+/// stored in `App`. Pure over the three stored facts, so no draw
+/// path reads the environment itself. A second resolver for the
 /// same fact is a bug, so `main`, the plain print and the live draw
 /// all read this.
-pub fn effective_ascii(flag: bool, app_ascii: bool) -> bool {
-    flag || app_ascii || auto_ascii()
+pub fn resolve_ascii(flag: bool, runtime: bool, auto: bool) -> bool {
+    flag || runtime || auto
 }
 
-/// Pick the colour depth: a non-empty `NO_COLOR` wins over
-/// everything (an empty one must not disable colour, per the
-/// convention).
+/// Pick the colour depth, read once at startup and stored in
+/// `App`: a non-empty `NO_COLOR` wins over everything (an empty
+/// one must not disable colour, per the convention), else a
+/// `COLORTERM` of `truecolor` or `24bit` is truecolor and anything
+/// else is the 256 palette through the pure nearest-match function
+/// (a `TERM=xterm-256color` without `COLORTERM` is 256, not
+/// truecolor).
 pub fn detect_depth() -> ColorDepth {
     if std::env::var("NO_COLOR")
         .map(|v| !v.is_empty())
@@ -89,10 +222,13 @@ pub fn detect_depth() -> ColorDepth {
     {
         return ColorDepth::None;
     }
-    if std::env::var("TERM").map(|t| t == "linux").unwrap_or(false) {
-        return ColorDepth::Palette256;
+    let colorterm = std::env::var("COLORTERM")
+        .unwrap_or_default()
+        .to_lowercase();
+    if colorterm == "truecolor" || colorterm == "24bit" {
+        return ColorDepth::Truecolor;
     }
-    ColorDepth::Truecolor
+    ColorDepth::Palette256
 }
 
 /// The foreground hex tokens per theme, mirrored from the web's
@@ -178,6 +314,7 @@ mod tests {
                 "LC_CTYPE",
                 "LANG",
                 "COLORFGBG",
+                "COLORTERM",
                 "NO_COLOR",
             ] {
                 saved.push((key.to_string(), std::env::var(key).ok()));
@@ -239,25 +376,19 @@ mod tests {
     }
 
     #[test]
-    fn effective_ascii_merges_flag_switch_and_fallback() {
-        let _guard = LocaleGuard::take();
-        assert!(effective_ascii(true, false), "the flag alone applies");
+    fn resolve_ascii_merges_flag_switch_and_fallback() {
+        assert!(resolve_ascii(true, false, false), "the flag alone applies");
         assert!(
-            effective_ascii(false, true),
+            resolve_ascii(false, true, false),
             "the runtime switch alone applies"
         );
-        LocaleGuard::set("TERM", Some("xterm-256color"));
-        LocaleGuard::set("LC_ALL", None);
-        LocaleGuard::set("LC_CTYPE", None);
-        LocaleGuard::set("LANG", Some("en_US.UTF-8"));
         assert!(
-            !effective_ascii(false, false),
-            "a UTF-8 locale keeps the unicode set"
+            resolve_ascii(false, false, true),
+            "the startup fallback applies without any flag"
         );
-        LocaleGuard::set("TERM", Some("linux"));
         assert!(
-            effective_ascii(false, false),
-            "TERM=linux falls back without any flag"
+            !resolve_ascii(false, false, false),
+            "no source keeps the unicode set"
         );
     }
 
@@ -265,9 +396,89 @@ mod tests {
     fn an_empty_no_color_keeps_colour() {
         let _guard = LocaleGuard::take();
         LocaleGuard::set("NO_COLOR", Some(""));
-        assert_ne!(detect_depth(), ColorDepth::None);
+        LocaleGuard::set("COLORTERM", Some("truecolor"));
+        assert_eq!(detect_depth(), ColorDepth::Truecolor);
         LocaleGuard::set("NO_COLOR", Some("1"));
         assert_eq!(detect_depth(), ColorDepth::None);
+    }
+
+    #[test]
+    fn colorterm_picks_truecolor_else_256() {
+        let _guard = LocaleGuard::take();
+        LocaleGuard::set("NO_COLOR", None);
+        LocaleGuard::set("COLORTERM", Some("truecolor"));
+        assert_eq!(detect_depth(), ColorDepth::Truecolor);
+        LocaleGuard::set("COLORTERM", Some("24bit"));
+        assert_eq!(detect_depth(), ColorDepth::Truecolor);
+        LocaleGuard::set("COLORTERM", Some("TRUECOLOR"));
+        assert_eq!(
+            detect_depth(),
+            ColorDepth::Truecolor,
+            "the match ignores case"
+        );
+        LocaleGuard::set("COLORTERM", None);
+        LocaleGuard::set("TERM", Some("xterm-256color"));
+        assert_eq!(
+            detect_depth(),
+            ColorDepth::Palette256,
+            "a 256-colour TERM without COLORTERM is 256, not truecolor"
+        );
+        LocaleGuard::set("COLORTERM", Some(""));
+        assert_eq!(detect_depth(), ColorDepth::Palette256);
+    }
+
+    #[test]
+    fn status_words_map_to_the_web_hues() {
+        assert_eq!(tone_for_status("running"), Tone::Accent);
+        assert_eq!(tone_for_status("quiet"), Tone::Warn);
+        assert_eq!(tone_for_status("lost"), Tone::Err);
+        assert_eq!(tone_for_status("failed"), Tone::Err);
+        assert_eq!(tone_for_status("ended"), Tone::Idle);
+        assert_eq!(tone_for_status("unknown"), Tone::Idle);
+        assert_eq!(tone_for_status("not-a-status"), Tone::Idle);
+    }
+
+    #[test]
+    fn hex_splits_into_channels_or_nothing() {
+        assert_eq!(hex_to_rgb("#8ea6ff"), Some((0x8e, 0xa6, 0xff)));
+        assert_eq!(hex_to_rgb("#000000"), Some((0, 0, 0)));
+        assert_eq!(hex_to_rgb("8ea6ff"), None);
+        assert_eq!(hex_to_rgb("#12345"), None);
+        assert_eq!(hex_to_rgb("#zzzzzz"), None);
+    }
+
+    #[test]
+    fn the_palette_resolves_per_theme_and_depth() {
+        use ratatui::style::Color;
+        // The same tone in the two themes is a different
+        // foreground: `:theme light` really changes the screen.
+        let dark = Palette::resolve(Theme::Dark, ColorDepth::Truecolor).style(Tone::Accent);
+        let light = Palette::resolve(Theme::Light, ColorDepth::Truecolor).style(Tone::Accent);
+        assert_ne!(dark, light);
+        assert_eq!(dark.fg, Some(Color::Rgb(0x8e, 0xa6, 0xff)));
+        assert_eq!(light.fg, Some(Color::Rgb(0x2f, 0x52, 0xcc)));
+        // At 256 colours the same token goes through the pure
+        // nearest-match: the dark accent lands on its cube index.
+        let at_256 = Palette::resolve(Theme::Dark, ColorDepth::Palette256).style(Tone::Accent);
+        assert_eq!(
+            at_256.fg,
+            Some(Color::Indexed(nearest_256("#8ea6ff").unwrap()))
+        );
+        // Under NO_COLOR no tone paints any foreground: glyphs,
+        // words, bold and reverse carry the meaning alone.
+        for tone in [
+            Tone::Text,
+            Tone::Dim,
+            Tone::Accent,
+            Tone::You,
+            Tone::Ok,
+            Tone::Warn,
+            Tone::Err,
+            Tone::Idle,
+        ] {
+            let plain = Palette::resolve(Theme::Dark, ColorDepth::None).style(tone);
+            assert_eq!(plain.fg, None, "{tone:?} paints under NO_COLOR");
+        }
     }
 
     #[test]
