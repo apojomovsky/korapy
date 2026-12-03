@@ -1250,12 +1250,11 @@ class LabelBootstrap(unittest.TestCase):
                 '[[repo]]\nname = "demo"\ntracker.repo = "acme/demo"\n'
                 '\n[repo.board]\nhold_label = "paused"\n'
             )
-        self.assertEqual(new._resolved_hold_label(self.parent, "demo"), "paused")
+        label, problem = new._resolved_hold_label(self.parent, "demo")
+        self.assertEqual((label, problem), ("paused", None))
         tracker = FakeTracker()
         with redirect_stdout(io.StringIO()) as out:
-            changed, refused = new._bootstrap_labels(
-                "acme/demo", tracker, hold_label=new._resolved_hold_label(self.parent, "demo")
-            )
+            changed, refused = new._bootstrap_labels("acme/demo", tracker, hold_label=label)
         self.assertTrue(changed)
         self.assertFalse(refused)
         self.assertIn(("ensure_labels", "acme/demo", "paused"), tracker.calls)
@@ -1263,11 +1262,67 @@ class LabelBootstrap(unittest.TestCase):
         self.assertNotIn("created label hold on acme/demo\n", out.getvalue())
 
     def test_bootstrap_labels_without_a_setting_reads_the_default_hold(self):
-        self.assertIsNone(new._resolved_hold_label(self.parent, "missing"))
+        label, problem = new._resolved_hold_label(self.parent, "missing")
+        self.assertIsNone(label)
+        self.assertIn("missing", problem)
         tracker = FakeTracker()
         with redirect_stdout(io.StringIO()):
             new._bootstrap_labels("acme/demo", tracker, hold_label=None)
         self.assertIn(("ensure_labels", "acme/demo", None), tracker.calls)
+
+    def test_resolver_retries_a_transient_read_failure(self):
+        with open(os.path.join(self.parent, "korapy.toml"), "w", encoding="utf-8") as handle:
+            handle.write(
+                '[[repo]]\nname = "demo"\ntracker.repo = "acme/demo"\n'
+                '\n[repo.board]\nhold_label = "paused"\n'
+            )
+        real = settings.load
+        calls = []
+
+        def flaky(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 1:
+                raise OSError("momentary read failure")
+            return real(*args, **kwargs)
+
+        with mock.patch.object(settings, "load", side_effect=flaky):
+            self.assertEqual(new._resolved_hold_label(self.parent, "demo"), ("paused", None))
+        self.assertEqual(len(calls), 2)
+
+    def test_resolver_reports_a_persistent_read_failure(self):
+        with mock.patch.object(settings, "load", side_effect=OSError("down")):
+            label, problem = new._resolved_hold_label(self.parent, "demo")
+        self.assertIsNone(label)
+        self.assertIn("down", problem)
+
+    def test_bootstrap_reports_an_unreadable_hold_label(self):
+        tracker = FakeTracker()
+        with redirect_stdout(io.StringIO()) as out:
+            changed, refused = new._bootstrap_labels(
+                "acme/demo", tracker, hold_label=None, hold_problem="down"
+            )
+        self.assertTrue(changed)
+        self.assertFalse(refused)
+        self.assertIn(("ensure_labels", "acme/demo", None), tracker.calls)
+        text = out.getvalue()
+        self.assertIn("unreadable", text)
+        self.assertIn("down", text)
+        self.assertIn("korapy github setup", text)
+        self.assertIn("created label hold on acme/demo\n", text)
+
+    def test_create_remote_warns_when_the_hold_label_is_unreadable(self):
+        git = FakeGit(root=self.parent, status="?? README.md\n")
+        forge = FakeForge(user="operator")
+        tracker = FakeTracker()
+        with mock.patch.object(new, "_resolved_hold_label", return_value=(None, "down")):
+            code, out, err = run_new(
+                path=self.parent, git=git, forge=forge, tracker=tracker, create_remote=True
+            )
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("unreadable", out)
+        self.assertIn("down", out)
+        self.assertIn("korapy github setup", out)
+        self.assertIn(("ensure_labels", f"operator/{FIXTURE}", None), tracker.calls)
 
     def test_a_colliding_hold_label_is_a_usage_error(self):
         tracker = FakeTracker()
