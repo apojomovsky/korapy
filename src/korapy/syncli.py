@@ -99,26 +99,45 @@ def _operators_key(ops) -> tuple:
 def operator_disagreement(claims) -> str | None:
     """The first operator disagreement across projects, or None. Pure.
 
-    `claims` is `[(project name, tracker repo, operators)]` in load
-    order: two entries naming one tracker repo with different operator
-    sets disagree, and the problem names both projects and the repo, so
-    the second registration never silently loses. Order, case and
-    repeats never count (see `_operators_key`). None when every shared
-    repo agrees. The one judge for shared-tracker operators: the
-    dispatch pass and the doctor report both read through here.
+    `claims` is `[(project name, entry name, tracker repo, operators)]`
+    in load order: two entries naming one tracker repo with different
+    operator sets disagree. Entries across projects name both projects
+    and the repo, so the second registration never silently loses; two
+    entries inside one project name both entry names and the project,
+    so the message points at the two `[[repo]]` entries instead of
+    naming the project twice. Order, case and repeats never count (see
+    `_operators_key`). None when every shared repo agrees. The one
+    judge for shared-tracker operators: the dispatch pass and the
+    doctor report both read through here.
     """
     seen: dict = {}
-    for project_name, tracker_repo, ops in claims:
+    for claim in claims:
+        if len(claim) == 4:
+            project_name, entry_name, tracker_repo, ops = claim
+        else:
+            project_name, tracker_repo, ops = claim  # type: ignore[misc]
+            entry_name = None
         if tracker_repo in seen:
-            first_name, first_ops = seen[tracker_repo]
+            first_name, first_entry, first_ops = seen[tracker_repo]
             if _operators_key(first_ops) != _operators_key(ops):
+                if (
+                    project_name == first_name
+                    and entry_name is not None
+                    and first_entry is not None
+                ):
+                    return (
+                        f"tracker repo {tracker_repo!r} lists different operators "
+                        f"in entries {first_entry!r} and {entry_name!r} "
+                        f"of project {project_name!r}: "
+                        "make tracker.operators agree"
+                    )
                 return (
                     f"tracker repo {tracker_repo!r} lists different operators "
                     f"in projects {first_name!r} and {project_name!r}: "
                     "make tracker.operators agree"
                 )
         else:
-            seen[tracker_repo] = (project_name, ops)
+            seen[tracker_repo] = (project_name, entry_name, ops)
     return None
 
 
@@ -186,7 +205,7 @@ def tracker_repo(root, name, resolved, git, *, origin=_UNSET):
     clone = resolved["clone.path"]
     if not clone:
         return None, f"[[repo]] {name} sets neither tracker.repo nor clone.path"
-    path = clone if os.path.isabs(clone) else os.path.join(root, clone)
+    path = settings.abs_clone(root, clone)
     if origin is not _UNSET:
         return _parse_origin(origin, name=name, path=path)
     repo = ghforge.origin_repo(path, git)
