@@ -728,6 +728,20 @@ class SymlinkContainment(CacheBase):
         self.cache.invalidate_labels(REPO, NUMBER)
         self.assertTrue(os.path.exists(os.path.join(outside, "acme", "app", "labels-7.json")))
 
+    def test_invalidation_survives_a_non_normal_root(self):
+        """A root with a trailing dot still invalidates: the containment
+        check normalizes before comparing, so it proves containment
+        instead of tripping on the root's own spelling."""
+        cache = readcache.ReadCache(
+            self.tmp + os.sep + ".", now=self.clock.now, token_hash=TOKEN_HASH
+        )
+        forge = FakeForge(make_pr())
+        code, _, _ = run_pr_state(REPO, NUMBER, forge=forge, cache=cache)
+        self.assertEqual(code, 0)
+        self.assertIsNotNone(cache.get_pr(LOGIN, REPO, NUMBER))
+        cache.invalidate_pr(REPO, NUMBER)
+        self.assertIsNone(cache.get_pr(LOGIN, REPO, NUMBER))
+
 
 class RateLimitCache(CacheBase):
     def payload(self):
@@ -814,6 +828,73 @@ class RateLimitCache(CacheBase):
                 self.assertEqual(code, 4)
                 self.assertIn("unusable login", err)
         self.assertEqual(calls, [])
+
+    def test_a_misshaped_entry_reads_as_a_miss(self):
+        """A hand-edited or bit-rotted rate-limit entry is a miss, never
+        an unknown rendering: the caller then reads live."""
+        path = readcache.rate_limit_path(self.tmp, LOGIN)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        for payload in (
+            {"core": "garbage"},
+            {"core": {"remaining": "lots", "reset": "soon"}},
+            {"core": {"remaining": True, "reset": 1700000600.0}},
+            {"graphql": {"remaining": 99, "reset": True}},
+            {},
+            {"bogus": 1},
+        ):
+            with self.subTest(payload=payload):
+                with open(path, "w", encoding="utf-8") as handle:
+                    handle.write(
+                        json.dumps(
+                            {
+                                "fetched_at": self.clock.now(),
+                                "ttl_s": readcache.RATE_LIMIT_TTL_S,
+                                "payload": payload,
+                            }
+                        )
+                    )
+                self.assertIsNone(self.cache.get_rate_limit(LOGIN))
+
+    def test_a_well_shaped_entry_still_hits(self):
+        """A live-shaped entry, including provider unknowns read as None,
+        stays a hit: validation rejects rot, never fresh readings."""
+        for payload in (
+            self.payload(),
+            {
+                "core": {"remaining": None, "reset": None},
+                "graphql": {"remaining": 99, "reset": 1700000900.0},
+            },
+        ):
+            with self.subTest(payload=payload):
+                self.cache.put_rate_limit(LOGIN, payload)
+                self.assertEqual(self.cache.get_rate_limit(LOGIN), payload)
+
+    def test_a_bit_rotted_entry_costs_one_live_re_read(self):
+        """The failing scenario: a bit-rotted rate_limit.json costs one
+        live re-read, never an unknown rendering until TTL expiry."""
+        path = readcache.rate_limit_path(self.tmp, LOGIN)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(
+                json.dumps(
+                    {
+                        "fetched_at": self.clock.now(),
+                        "ttl_s": readcache.RATE_LIMIT_TTL_S,
+                        "payload": {"core": "garbage"},
+                    }
+                )
+            )
+        calls = []
+        forge = FakeForge()
+
+        def reader():
+            calls.append(1)
+            return self.payload()
+
+        code, out, _ = self.read(reader, self.cache, forge.current_user)
+        self.assertEqual(code, 0)
+        self.assertEqual(calls, [1])
+        self.assertIn("core: 4999 remaining", out)
 
 
 class SetupInvalidation(CacheBase):
