@@ -2113,7 +2113,7 @@ class ReclaimSweepTest(unittest.TestCase):
         self.assertTrue(outcome.swept)
         self.assertEqual(removed, [])
 
-    def test_bound_counts_images_with_dir_rows_largest_first(self):
+    def test_sweep_orders_dirs_before_images_within_the_bound(self):
         image_id = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
         small = self.old_build_dir("build-1102-small", size=64)
         images = [
@@ -2134,8 +2134,17 @@ class ReclaimSweepTest(unittest.TestCase):
             entries=[finished_entry("acme", 1102)],
         )
         self.assertTrue(outcome.swept)
-        self.assertEqual(removed, [image_id])
-        self.assertTrue(os.path.exists(small))
+        self.assertEqual(removed, [small])
+        outcome, removed, _seen = self.sweep(
+            self.write_ops(IMAGE_OPS_TOML),
+            max_paths=2,
+            scan=lambda root: [dir_entry(small, mtime=NOW - 9 * HOUR, size=64)],
+            list_images=lambda prefix: list(images),
+            list_containers=lambda: [],
+            entries=[finished_entry("acme", 1102)],
+        )
+        self.assertTrue(outcome.swept)
+        self.assertEqual(removed, [small, image_id])
 
     def test_live_tagged_image_is_kept(self):
         image_id = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"

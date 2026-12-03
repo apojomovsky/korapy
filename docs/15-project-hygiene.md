@@ -1,6 +1,6 @@
 # 15: project-declared hygiene rules for gc and disk
 
-Status: partly built (tickets 1 through 5 shipped: planning for dir age, count and size selectors, the ticket-keyed `worktree` dir selector, image `unreferenced` planning with the multi-tag `rmi` proof and the live-tag keep through each rule's tag script, and session rules; the `disk` plan and `--apply` wiring with re-verification for every rule kind, the `drive reclaim` verb running the same bounded sweep on demand, the loop automation, and the `hygiene` doctor row, with the `gc` plan skipping hygiene-managed roots so the two plans agree. The section 8 scratch-host probes, including the multi-tag `rmi` probe, and the builder-cache decision (ticket 6) remain). This doc decides how a project declares its own host
+Status: partly built (tickets 1 through 5 shipped: planning for dir age, count and size selectors, the ticket-keyed `worktree` dir selector, image `unreferenced` planning with the multi-tag `rmi` proof and the live-tag keep through each rule's tag script, and session rules; the `disk` plan and `--apply` wiring with re-verification for every rule kind, the `drive reclaim` verb running the same bounded sweep on demand, the loop automation, and the `hygiene` doctor row, with the `gc` plan skipping hygiene-managed roots so the two plans agree. Ticket 1353 adds the ordered reclaim sweep: merged tickets' worktrees first with the `gc` proof, then ticket-keyed directories, then images, plus the per-ticket scratch directory and the root-owned reporting. The section 8 scratch-host probes, including the multi-tag `rmi` probe, and the builder-cache decision (ticket 6) remain). This doc decides how a project declares its own host
 hygiene rules for things korapy does not know about, so `korapy
 gc` and `korapy disk` can clean them safely. The remaining work
 follows the tickets in section 9.
@@ -238,11 +238,15 @@ The lister runs `docker images --filter reference=<prefix>:*`
 and parses repository, tag, image ID and creation time; the
 container side runs `docker ps` and resolves each container to
 its image digest. Every image rule also declares `tag_script`,
-the project's tag script (the one resolver): the caller runs it
-once per live checkout (the main clones plus the rule repo's
-live worktrees) and the first stdout line is that checkout's
-live tag in `repository:tag` form (for example
-`acme-dev:aa00001`, never the bare tag). An image is safe when
+the project's tag script (the one resolver): the caller runs
+`tag_script <checkout>` once per live checkout (the main clones
+plus the rule repo's live worktrees), passing the checkout path
+as the script's first argument, and the first stdout line is that
+checkout's live tag in `repository:tag` form (for example
+`acme-dev:aa00001`, never the bare tag). The script must not read
+its working directory instead of its argument: a tag line in any
+other form, or a script that cannot run, keeps every image row
+with the note "live tags unreadable". An image is safe when
 no running container uses its ID, none of its tags is live,
 and, when the rule sets `older_than_days`, its creation time
 is older than the floor. The plan carries one row per image
@@ -279,7 +283,43 @@ for `<repo>"), never candidates under this rule. A
 `reviews/` subtree is never a candidate; when a leaf holds
 one, apply removes everything except it.
 
-### 4.4 Build caches
+### 4.4 Per-ticket scratch
+
+Every launch gets a per-ticket scratch directory, resolved by the
+one helper `paths.ticket_scratch_dir`: `<cache>/<repo>/scratch/<number>`
+(for example `<cache>/acme/scratch/1102`). The launch creates it,
+exports it as the unit's `TMPDIR`, `TEMP` and `TMP`, and names it in
+the launch overlay, so probe and coverage scratch lands under one
+ticket-keyed root instead of beside the worktree or the shared
+caches. A `worktree` rule reclaims it by template: the rule names
+`base = "cache"`, `path = "<repo>/scratch"` and
+`template = "{worktree}"`, and a bare ticket number parses as its
+ticket through the leading-number rule. Shared toolchain caches
+never sit under this root (an age rule there would hit them), and
+nothing else writes there: the root holds exactly one entry per
+ticket that ran.
+
+### 4.5 Sweep order
+
+One reclaim sweep removes in order: merged tickets' worktrees
+first with the `gc` proof (the branch stays, never deleted; a
+dirty or unpushed worktree is kept with its reason, reported once),
+then ticket-keyed directories, then images, all bounded by
+`reclaim.max_paths` and `reclaim.every_s`. Worktrees go first so
+one sweep reaches the images a just-removed worktree was pinning:
+after the worktree removals the sweep re-resolves the live tags
+without the removed worktrees before planning the images.
+
+### 4.6 Unremovable entries
+
+Container builds that ran as root leave files the invoking user
+cannot delete (observed: a `LastTest.log` in a build directory).
+A failed removal keeps the row with the reason "root-owned files
+(N bytes), run the build container as the invoking user" and the
+sweep continues; the `hygiene` doctor row warns naming the rule
+and the project.
+
+### 4.7 Build caches
 
 Build caches under a user cache directory are `dir` rules
 under the `cache` base (age, count or size to taste). The
@@ -289,7 +329,7 @@ per-project proof exists for it. A later ticket may revisit
 this with an `until=` filter once the section 8 probes
 settle; until then the doc records the refusal, not a guess.
 
-### 4.5 What a refusal looks like
+### 4.8 What a refusal looks like
 
 Config errors refuse on stderr with exit 4 and plan nothing:
 
@@ -403,8 +443,10 @@ repo = "acme"
 kind = "dir"
 base = "cache"
 path = "acme/scratch"
-selector = "age"
-days = 7
+selector = "worktree"
+owner = "worktree"
+template = "{worktree}"
+grace_hours = 1
 
 [hygiene.acme-builds]
 repo = "acme"
@@ -417,25 +459,38 @@ template = "build-{worktree}"
 grace_hours = 1
 ```
 
+Every launch writes its probe scratch to
+`<cache>/acme/scratch/<number>` (the per-ticket scratch dir,
+exported as `TMPDIR`), so the bare number reads as its ticket
+through the leading-number rule. The tag script takes the
+checkout path as its first argument and prints `repository:tag`:
+
+```sh
+bin/acme-tags ~/clones/acme   # prints: acme-dev:aa00001
+```
+
 `korapy disk` without `--apply` then reports, alongside the
 existing rows:
 
 ```text
 pressure: low
-  /home/someone/state/korapy: 6.00 GB free (12%)
+  ~/.local/state/korapy: 6.00 GB free (12%)
   [safe] hygiene-image deadbee (tags acme-dev:aa00001, acme-dev:aa00002; 2.00 GB): rule acme-images; no container uses it; built 8d ago, floor 3d
   [keep] hygiene-image facefeed (tags acme-dev:aa00003; 2.00 GB): kept: built 21h ago, floor is 3d
-  [safe] hygiene-dir /home/someone/cache/acme/scratch/run-4 (1.50 GB): rule acme-scratch; untouched for 9d, a regular entry inside the cache dir
-  [keep] hygiene-dir /home/someone/cache/acme/scratch/run-9 (5.00 MB): kept: touched 2d ago, rule keeps 7d
+  [safe] hygiene-dir ~/.cache/acme/scratch/1102 (1.50 GB): rule acme-scratch; ticket acme-1102 done; worktree gone; untouched for 9h, grace 1h
+  [keep] hygiene-dir ~/.cache/acme/scratch/1103 (5.00 MB): kept: ticket acme-1103 is still open (rule acme-scratch)
   [safe] hygiene-dir ~/.cache/acme/builds/build-1102-slug (3.00 GB): rule acme-builds; ticket acme-1102 done; worktree gone; untouched for 9h, grace 1h
   [keep] hygiene-dir ~/.cache/acme/builds/build-1103-other (2.00 GB): kept: ticket acme-1103 is still open (rule acme-builds)
 ```
 
 With `--apply`, each safe row is re-verified just before
-deletion (image still unreferenced, scratch still old, cache
-still over budget) and anything that changed is kept with
-its reason. The heavy ledger, the host ledger and every
-`reviews/` dir never appear, even under a declared root.
+deletion (worktree still merged and clean, scratch still old,
+cache still over budget, image still unreferenced) and anything
+that changed is kept with its reason. A sweep removes in order
+(worktrees, then directories, then images), so one sweep reaches
+the images a just-removed worktree was pinning. The heavy
+ledger, the host ledger and every `reviews/` dir never appear,
+even under a declared root.
 
 ## 8. Verified versus UNVERIFIED
 
