@@ -4,8 +4,10 @@ The hook used to run the whole suite on every push; the full suite is
 the CI and takeoff gate now, so the hook runs the type check plus only
 the test modules the push can affect:
 
-- a push with no Python change runs neither tests nor the type check;
-- a change to a shared module falls back to the whole suite;
+- a push with no Python change and no test-consumed asset runs neither
+  tests nor the type check;
+- a change to a shared module or test-consumed asset falls back to the
+  whole suite;
 - otherwise each changed test module runs, plus every test module that
   imports a changed source module, resolved through one import graph.
 
@@ -45,6 +47,18 @@ SHARED = frozenset(
 #: `core.hooksPath`, and packaged under `src/korapy/hooks/`. Either one
 #: changed means the gate itself changed: run everything.
 HOOK_PREFIXES = (".githooks/", "src/korapy/hooks/")
+
+#: Non-Python files the suite reads: golden fixtures compared by value,
+#: packaged templates, prompts, web assets, and the overlay template.
+#: A change to any of these can break tests without touching Python,
+#: so it runs the whole suite.
+TEST_ASSET_PREFIXES = (
+    "tests/golden/",
+    "src/korapy/templates/",
+    "src/korapy/prompts/",
+    "src/korapy/web/",
+)
+TEST_ASSETS = frozenset({"src/korapy/overlay_template.md"})
 
 #: A test module unittest discovery loads: `tests/test*.py`.
 TEST_PREFIX = "tests/test"
@@ -89,6 +103,12 @@ def is_hook(path):
     """True when `path` is one of the gate's own sources."""
     name = (path or "").replace("\\", "/")
     return name in SHARED or name.startswith(HOOK_PREFIXES)
+
+
+def is_test_asset(path):
+    """True when `path` is a non-Python file the suite reads."""
+    name = (path or "").replace("\\", "/")
+    return name in TEST_ASSETS or name.startswith(TEST_ASSET_PREFIXES)
 
 
 def module_name(path):
@@ -215,15 +235,18 @@ def plan(changed, modules, read):
 
     `changed` are the pushed paths, `modules` every Python file the
     graph may need, `read(path)` the file bytes. Returns `full` for a
-    shared, hook, or unresolvable change; `none` when no Python changed;
-    else `subset` with the sorted test modules to run.
+    shared, hook, test-asset, or unresolvable change; `none` when
+    neither Python nor a test-consumed asset changed; else `subset`
+    with the sorted test modules to run.
     """
     changed = [(p or "").replace("\\", "/") for p in changed or ()]
     if any(is_hook(p) for p in changed):
         return Plan(PLAN_FULL, (), "a hook, shared module or build file changed")
+    if any(is_test_asset(p) for p in changed):
+        return Plan(PLAN_FULL, (), "a test-consumed asset changed")
     python = [p for p in changed if is_python(p)]
     if not python:
-        return Plan(PLAN_NONE, (), "no Python file changed")
+        return Plan(PLAN_NONE, (), "no Python file or test-consumed asset changed")
     graph = build_graph(modules, read)
     if graph is None:
         return Plan(PLAN_FULL, (), "the import graph is incomplete")

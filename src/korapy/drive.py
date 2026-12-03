@@ -5140,15 +5140,16 @@ def _local_pairs(mapping):
 
     Pairs keep both tracker repos when two projects name the same
     short, which a flat map keyed by the short name cannot hold; the
-    review-record spelling reads them through `local_repo`.
+    review-record spelling reads them through `local_repo`. The flat
+    and pairs tail lives in `reviewrecord._pairs`, so the two adapters
+    cannot drift apart; a per-project map reaching `local_repo`
+    directly is refused there instead of misreading.
     """
     if is_project_maps(mapping):
         return [
             (short, tracker) for shorts in mapping.values() for short, tracker in shorts.items()
         ]
-    if isinstance(mapping, Mapping):
-        return list(mapping.items())
-    return [(short, tracker) for short, tracker in (mapping or ())]
+    return reviewrecord._pairs(mapping)
 
 
 def production_stuck_inputs(registered, *, now, path=None, git=None, mapping=None):
