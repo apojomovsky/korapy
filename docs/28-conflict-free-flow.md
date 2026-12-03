@@ -57,7 +57,9 @@ pulls. The default tip is `origin/master`
 every derivation in that pass. The branch-against-default
 computation runs for every active branch; the pairwise computation
 runs only over active branches with a non-empty live touch set, and
-is capped at a fixed per-pass maximum pair count (overflow pairs
+is capped at PROPOSED `drive.conflict_pair_cap` (default 30 pairs,
+registered in `settings.py` so the generated table in
+[`configuration.md`](configuration.md) picks it up; overflow pairs
 read as unknown, never as clean), pairs considered in sorted
 (branch-name, branch-name) order so the unknown set is deterministic
 across passes, so a long tail of idle open pulls
@@ -100,7 +102,12 @@ object store; worktree checkouts are never entered for reads, so the
 radar never disturbs a live agent's tree, not even by reading it.
 Agents commit at each checkpoint, so refs stay fresh; uncommitted
 edits between checkpoints are invisible to the radar, which bounds
-the blind window to one worker round.
+the blind window to one worker round. A failed touch-set derivation
+(`merge-base` or `diff` error) reads as unknown for the pass: the
+branch keeps no touch set, its pairs read as unknown in sorted pair
+order, and the declared-paths gate treats the missing touch set as
+overlap for kind `start` (refused with exit 1) until a later pass
+derives a touch set.
 
 Publish in three places. A snapshot row per ticket (beside the drive
 section `snapshot.py` builds): the classification against the default
@@ -115,7 +122,10 @@ grace period, PROPOSED
 `settings` like every other drive tunable, default in
 [`configuration.md`](configuration.md)): fresh overlap is the
 integrator's job and pages nobody; a conflict still real after the
-grace period is a task, not news.
+grace period is a task, not news. First-seen per real edge lives in
+one state file resolved through `paths` (one fact, one place), keyed
+by sorted pair names; the snapshot row publishes the derived age
+while the state file owns it.
 
 Cost per pass: n active branches cost n merge-trees against the
 default branch plus n local diffs, and m non-empty live touch sets
@@ -338,15 +348,22 @@ every ticket below: the radar and the integrator are all local git).
    in temp repos: disjoint files clean, disjoint hunks in one file
    clean, same-hunk edits real, driver-attributed paths
    auto-resolvable, one-sided driver declarations real, rename pairs
-   as one path, seam failure (merge-tree error) reads as real.
+   as one path, seam failure (merge-tree error) reads as real,
+   derivation failure (merge-base or diff error) reads as unknown
+   with no touch set kept.
    No GitHub calls.
 2. Radar pass. Per-pass derivation over the driven rows (branch
-   against default, pairwise over non-empty touch sets under the
-   pair cap), the live touch sets, the snapshot
-   rows, the journal wording, and `drive.conflict_grace_s` (default
-   3600 seconds, registered in `settings.py` so the generated table
-   in [`configuration.md`](configuration.md) picks it up) keeping
-   fresh overlap off the needs-you list. Tests
+   against default, pairwise over non-empty touch sets under
+   PROPOSED `drive.conflict_pair_cap`, default 30 pairs, registered
+   in `settings.py` so the generated table in
+   [`configuration.md`](configuration.md) picks it up), the live
+   touch sets, the snapshot rows, the journal wording, and
+   `drive.conflict_grace_s` (default 3600 seconds, registered in
+   `settings.py` so the generated table in
+   [`configuration.md`](configuration.md) picks it up; first-seen
+   per real edge lives in one state file resolved through `paths`,
+   keyed by sorted pair names) keeping fresh overlap off the
+   needs-you list. Tests
    in temp repos with three branches: clean, driver and real edges
    each reported; fresh real overlap absent from needs-you, aged
    overlap present; over-cap pairs read as unknown in sorted pair
@@ -382,7 +399,8 @@ every ticket below: the radar and the integrator are all local git).
    `blocked_by` gate ref), mandatory pre-stack head recording,
    agent-side unwind to the recorded head on rejection with a
    clean-tree proof or stash first and a stash pop after the reset
-   (a conflicting pop stops the unwind as a precise task),
+   (a conflicting pop stops the unwind as a precise task under
+   section 2),
    re-merge on rework, squash composition through the default branch.
    Tests in temp repos for each case, including unwind with own
    post-stack commits replayed onto the pre-stack head. Zero GitHub calls.

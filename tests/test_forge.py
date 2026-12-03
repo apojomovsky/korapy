@@ -62,8 +62,10 @@ class FakeForge:
         race=(),
         threads=None,
         files=None,
+        commits=None,
     ):
         self.pulls = {(pr.repo, pr.number): pr for pr in pulls}
+        self.commits = {sha: tuple(parents) for sha, parents in dict(commits or {}).items()}
         self.index = dict(index or {})
         self.requested = []
         self.pending_requested = []
@@ -154,9 +156,13 @@ class FakeForge:
         A refused merge is ``ForgeRefused``; a malformed repo, head, or
         method is ``ForgeError``, raised before any lookup, as in the
         adapter. The merged PR is stamped ``merged`` with ``MERGE_SHA``
-        so tests can verify the post-merge read. The fake stamps both
-        methods; the merge commit's parent check lives in the adapter,
-        which reads the commit over the runner.
+        so tests can verify the post-merge read. For the merge-commit
+        method the fake re-verifies the merge commit's parents like the
+        adapter does (``commits`` stages ``{sha: parents}`` for
+        pre-merged PRs; a fresh merge records its own commit with the
+        PR's base and head as parents): a commit whose parents skip
+        the pinned head, or one the fake never recorded, is
+        ``ForgeError``, never a refusal.
         """
         self.calls.append(("merge", repo, number, head_sha, method))
         self._fail("merge")
@@ -174,13 +180,37 @@ class FakeForge:
                 raise forge.ForgeRefused(f"PR {number} head moved: want {head_sha}")
             if pr.merge_sha is None:
                 raise forge.ForgeRefused(f"PR {number} is merged with no recorded merge sha")
+            if method == "merge":
+                self._check_merge_parents(number, pr.merge_sha, head_sha)
             return pr.merge_sha
         if pr.state != forge.OPEN:
             raise forge.ForgeRefused(f"PR {number} is {pr.state}, nothing to merge")
         if pr.head_sha != head_sha:
             raise forge.ForgeRefused(f"PR {number} head moved: want {head_sha}")
         self.pulls[(repo, number)] = pr._replace(state=forge.MERGED, merge_sha=MERGE_SHA)
+        if method == "merge":
+            self.commits[MERGE_SHA] = (pr.base_sha, head_sha)
+            self._check_merge_parents(number, MERGE_SHA, head_sha)
         return MERGE_SHA
+
+    def _check_merge_parents(self, number, sha, head_sha):
+        """Require the recorded merge commit's parents to include the head.
+
+        The fake's analog of the adapter's commit read: an unrecorded
+        commit, or parents skipping the pinned head, is ``ForgeError``,
+        never a refusal, as in production.
+        """
+        try:
+            parents = self.commits[sha]
+        except KeyError:
+            raise forge.ForgeError(
+                f"PR {number} merge unverified: no recorded parents for {sha}"
+            ) from None
+        shas = [ghforge._sha(parent, f"PR {number} merge parent") for parent in parents]
+        if head_sha not in shas:
+            raise forge.ForgeError(
+                f"PR {number} merge unverified: {head_sha} is no parent of {sha}"
+            )
 
     def pr_index(self, repo):
         self.requested.append((repo,))
@@ -850,6 +880,38 @@ class FakeForgeMergeTest(unittest.TestCase):
         pr = fake.pull_request("acme/lib", 7)
         self.assertEqual(pr.state, forge.MERGED)
         self.assertEqual(pr.merge_sha, MERGE_SHA)
+
+    def test_merge_commit_method_records_parents_covering_the_head(self):
+        fake = FakeForge(pulls=[make_pr()])
+        fake.merge("acme/lib", 7, head_sha=HEAD_SHA, method="merge")
+        self.assertIn(HEAD_SHA, fake.commits[MERGE_SHA])
+
+    def test_merge_commit_method_rechecks_the_parents_at_the_pin(self):
+        fake = FakeForge(pulls=[make_pr()])
+        fake.merge("acme/lib", 7, head_sha=HEAD_SHA, method="merge")
+        self.assertEqual(fake.merge("acme/lib", 7, head_sha=HEAD_SHA, method="merge"), MERGE_SHA)
+
+    def test_merged_at_the_pin_with_staged_parents_returns_the_sha(self):
+        fake = FakeForge(
+            pulls=[make_pr(state="merged", merge_sha=MERGE_SHA)],
+            commits={MERGE_SHA: (BASE_SHA, HEAD_SHA)},
+        )
+        self.assertEqual(fake.merge("acme/lib", 7, head_sha=HEAD_SHA, method="merge"), MERGE_SHA)
+
+    def test_merged_at_the_pin_with_no_recorded_parents_is_unverified(self):
+        fake = FakeForge(pulls=[make_pr(state="merged", merge_sha=MERGE_SHA)])
+        with self.assertRaises(forge.ForgeError) as ctx:
+            fake.merge("acme/lib", 7, head_sha=HEAD_SHA, method="merge")
+        self.assertNotIsInstance(ctx.exception, forge.ForgeRefused)
+
+    def test_merged_at_the_pin_without_the_head_parent_is_unverified(self):
+        fake = FakeForge(
+            pulls=[make_pr(state="merged", merge_sha=MERGE_SHA)],
+            commits={MERGE_SHA: (BASE_SHA, OTHER_SHA)},
+        )
+        with self.assertRaises(forge.ForgeError) as ctx:
+            fake.merge("acme/lib", 7, head_sha=HEAD_SHA, method="merge")
+        self.assertNotIsInstance(ctx.exception, forge.ForgeRefused)
 
     def test_merge_of_a_missing_pr_is_forge_error(self):
         fake = FakeForge(pulls=[make_pr()])
