@@ -85,8 +85,14 @@ def in_pass_forge(resolved=None, carried=None, branch_cache=None):
             graphql_run=carried,
             branch_cache=branch_cache,
             caller="drive-merge",
+            priority=gh.AGENT_PRIORITY,
         )
-    return ghforge.GithubForge(in_pass_gh_run, branch_cache=branch_cache, caller="drive-merge")
+    return ghforge.GithubForge(
+        in_pass_gh_run,
+        branch_cache=branch_cache,
+        caller="drive-merge",
+        priority=gh.AGENT_PRIORITY,
+    )
 
 
 class HubMode:

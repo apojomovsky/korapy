@@ -672,10 +672,11 @@ def production_forge(*, run=None, caller="github"):
             _paced_over(carried, gh.AGENT_PRIORITY, caller=caller),
             graphql_run=carried,
             caller=caller,
+            priority=gh.AGENT_PRIORITY,
         )
     if run is None:
         run = functools.partial(_agent_run, caller=caller)
-    return github_forge.GithubForge(run, caller=caller)
+    return github_forge.GithubForge(run, caller=caller, priority=gh.AGENT_PRIORITY)
 
 
 def production_tracker(*, run=None) -> iface.Tracker:
