@@ -3424,8 +3424,8 @@ def load_operator_problems(*, git) -> list[str] | None:
         entries, problem = syncli.repo_operators(project.root, names, git)
         if problem is not None or entries is None:
             return None
-        for _name, (tracker_repo, ops) in entries.items():
-            claims.append((project.name, tracker_repo, ops))
+        for entry_name, (tracker_repo, ops) in entries.items():
+            claims.append((project.name, entry_name, tracker_repo, ops))
     problem = syncli.operator_disagreement(claims)
     return [problem] if problem is not None else []
 
