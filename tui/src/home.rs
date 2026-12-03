@@ -1171,18 +1171,18 @@ pub fn home_frame(
     let body = (height as usize).saturating_sub(header.len() + 1);
     // The stacked minimum heights: four rows for Needs you, four
     // for Running now (each counting its title, its focused rule
-    // and its rows, so a narrow row never splits). Limits keeps its
-    // title and one row whenever the lists region fits all three
-    // minimums; a smaller region leaves it the true remainder, which
-    // can hide it. While Limits holds focus its minimum grows by the
-    // rule row, taken from the scrolled panes, so a focused Limits
-    // always keeps its title, its rule and at least one row: Tab only
+    // and its rows, so a narrow row never splits). The row priority
+    // is the lists first (every row), then the hint bar (already
+    // fixed above the body), then the open peek (what the user just
+    // asked to open), then Limits, which collapses to its title (or
+    // its first meter row if one row is spare) while the peek is
+    // open and is never drawn at the expense of a list row or the
+    // peek minimum. While Limits holds focus it still needs its
+    // title, its rule and at least one row to take focus: Tab only
     // parks where all three can show.
     const NEEDS_MIN: usize = 4;
     const AGENTS_MIN: usize = 4;
     const LISTS_MIN: usize = NEEDS_MIN + AGENTS_MIN;
-    const LIMITS_MIN: usize = 2;
-    const LIMITS_FOCUSED_MIN: usize = 3;
     // One pane block is its title, its focus rule (the focused
     // pane only: an unfocused title carries no rule) and its rows.
     let needs_rule_h = usize::from(state.focus == Pane::NeedsYou);
@@ -1295,18 +1295,22 @@ pub fn home_frame(
     // tuple, so a row never parts from its colour.
     //
     //
-    let limits_min = if state.focus == Pane::Limits {
-        LIMITS_FOCUSED_MIN
-    } else {
-        LIMITS_MIN
-    };
-    // The Limits reserve comes out of the rows the peek pane leaves
-    // the lists: with the pane closed the region is the whole body,
-    // so the columns match the no-peek layout exactly.
-    let reserve = if lists_body >= NEEDS_MIN + AGENTS_MIN + limits_min {
-        limits_min
-    } else if lists_body > NEEDS_MIN + AGENTS_MIN {
-        1
+    // The lists keep the whole region the peek pane leaves while it
+    // is open: Limits is sized afterwards from whatever rows the
+    // lists leave unused, never by shrinking the lists first. With
+    // the pane closed the old reserve keeps Limits visible exactly
+    // as the no-peek layout does; with a long peek open Limits
+    // collapses to its title (or hides) instead of dropping a list
+    // row.
+    let reserve = if peek_h == 0 {
+        let limits_min = if state.focus == Pane::Limits { 3 } else { 2 };
+        if lists_body >= NEEDS_MIN + AGENTS_MIN + limits_min {
+            limits_min
+        } else if lists_body > NEEDS_MIN + AGENTS_MIN {
+            1
+        } else {
+            0
+        }
     } else {
         0
     };
@@ -1348,7 +1352,6 @@ pub fn home_frame(
                 agents_tones,
             )
         } else {
-            let split = lists_body.saturating_sub(reserve);
             let full_h =
                 block_h(full_needs.len(), needs_rule_h) + block_h(agents_rows.len(), agents_rule_h);
             let compact_h = block_h(compact_needs.len(), needs_rule_h)
@@ -1356,6 +1359,7 @@ pub fn home_frame(
             // The Needs-you cap in stacked mode: everything when it
             // fits, the compact detail when that fits, else the minimum
             // share.
+            let split = lists_body.saturating_sub(reserve);
             let needs_cap = if full_h <= split {
                 block_h(full_needs.len(), needs_rule_h)
             } else if compact_h <= split {
@@ -1854,6 +1858,12 @@ mod tests {
         );
         assert_eq!(state.focus, Pane::Limits);
         // Open, Tab cycles through the peek pane and `gp` lands it.
+        // The probe reads the mirrored size, so size it roomy enough
+        // that the short peek and Limits both draw: at tight sizes a
+        // long peek collapses Limits and Tab skips it instead (pinned
+        // below).
+        state.view_width = 120;
+        state.view_height = 40;
         on_action(
             &mut state,
             &mut selected,
@@ -3187,48 +3197,128 @@ mod tests {
 
     #[test]
     fn a_long_peek_leaves_every_list_row_drawn() {
-        // The lists size first: with a 40-line peek open at 80x24 and
-        // at 120x40 every Needs-you head and every Running-now row is
-        // still drawn, the peek taking only what is left.
+        // The lists size first: with a 40-line peek open, and with
+        // the pane closed, every Needs-you head and every
+        // Running-now row is still drawn at 80x24 and 120x40, the
+        // peek taking only what is left and Limits collapsing to its
+        // title (or hiding) instead of dropping a list row. The
+        // Running-now block is searched on its own: the same ticket
+        // text also appears in Needs you, so the joined screen cannot
+        // prove every agent row fits. At 60x20 the body holds 16 rows
+        // while the unfolded lists need 15 and even the peek minimum
+        // needs 2, so the lists scroll under the cursor there by
+        // design; the sweep below pins the minimums at that size.
         let doc = fixture_doc();
         let mut peek = vec!["Peek: repo-b#7 worker running (following)".to_string()];
         peek.extend((0..40).map(|n| format!("19:40:{n:02} tail line {n}")));
         for (width, height) in [(80u16, 24u16), (120, 40)] {
-            let state = HomeState {
-                focus: Pane::Peek,
-                ..HomeState::default()
-            };
-            let frame = home_frame(
-                &state,
-                Some(&doc),
-                Some("agent-b2"),
-                3,
-                width,
-                height,
-                false,
-                &peek,
-                "",
-            );
-            let lists = format!(
-                "{}\n{}",
-                frame.needs_block().join("\n"),
-                frame.agents_block().join("\n")
-            );
-            for item in needs_items(&doc) {
-                let head = item.title.as_deref().unwrap_or("");
-                assert!(
-                    lists.contains(head),
-                    "{width}x{height}: the needs-you row {head:?} stays drawn, got {lists:?}"
+            for open in [true, false] {
+                let state = HomeState {
+                    focus: Pane::Agents,
+                    fold_ended: false,
+                    ..HomeState::default()
+                };
+                let lines: &[String] = if open { &peek } else { &[] };
+                let frame = home_frame(
+                    &state,
+                    Some(&doc),
+                    Some("agent-b2"),
+                    3,
+                    width,
+                    height,
+                    false,
+                    lines,
+                    "",
                 );
-            }
-            for row in agent_rows(&doc, state.fold_ended) {
-                let reference = ticket_ref(row);
-                assert!(
-                    lists.contains(&reference),
-                    "{width}x{height}: the running-now row {reference:?} stays drawn, got {lists:?}"
+                let needs = frame.needs_block().join("\n");
+                for item in needs_items(&doc) {
+                    let head = item.title.as_deref().unwrap_or("");
+                    assert!(
+                        needs.contains(head),
+                        "{width}x{height} open={open}: the needs-you row {head:?} stays drawn, got {needs:?}"
+                    );
+                }
+                let agents = frame.agents_block().join("\n");
+                for row in agent_rows(&doc, false) {
+                    let reference = ticket_ref(row);
+                    assert!(
+                        agents.contains(&reference),
+                        "{width}x{height} open={open}: the running-now row {reference:?} stays drawn, got {agents:?}"
+                    );
+                }
+                // Exactly one focus rule rides on the focused list
+                // pane while the peek stays open beside it.
+                let rules = [
+                    frame.needs_rule.is_some(),
+                    frame.agents_rule.is_some(),
+                    frame.peek_rule.is_some(),
+                ]
+                .into_iter()
+                .filter(|on| *on)
+                .count();
+                assert_eq!(
+                    rules, 1,
+                    "{width}x{height} open={open}: one focus rule only"
                 );
             }
         }
+    }
+
+    #[test]
+    fn tab_skips_limits_when_a_long_peek_collapses_it() {
+        // With a 40-line peek open at 80x24 Limits collapses to its
+        // title (or hides) instead of taking rows from the lists, so
+        // Tab walks Needs you, Running now and the peek pane only.
+        let doc = fixture_doc();
+        let mut peek = vec!["Peek: repo-b#7 worker running (following)".to_string()];
+        peek.extend((0..40).map(|n| format!("19:40:{n:02} tail line {n}")));
+        let mut state = HomeState {
+            focus: Pane::Agents,
+            view_width: 80,
+            view_height: 24,
+            ..HomeState::default()
+        };
+        let frame = home_frame(
+            &state,
+            Some(&doc),
+            Some("agent-b2"),
+            3,
+            80,
+            24,
+            false,
+            &peek,
+            "",
+        );
+        assert!(
+            frame.limits_rows.is_empty(),
+            "the long peek collapses Limits, got {:?}",
+            frame.limits_rows
+        );
+        assert!(
+            !limits_takes_focus(&state, Some(&doc), Some("agent-b2"), &peek),
+            "a collapsed Limits takes no Tab focus"
+        );
+        let mut selected = Some("agent-b2".to_string());
+        on_action(
+            &mut state,
+            &mut selected,
+            Some(&doc),
+            Action::FocusNext,
+            &peek,
+        );
+        assert_eq!(
+            state.focus,
+            Pane::Peek,
+            "Tab skips the collapsed Limits for the peek pane"
+        );
+        on_action(
+            &mut state,
+            &mut selected,
+            Some(&doc),
+            Action::FocusNext,
+            &peek,
+        );
+        assert_eq!(state.focus, Pane::NeedsYou);
     }
 
     #[test]

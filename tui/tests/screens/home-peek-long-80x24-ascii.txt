@@ -13,8 +13,8 @@ Running now (4)
   x lost repo-a#41 worker 50m
 > * running repo-b#7 worker 20m
   * running repo-a#42 reviewer 30m
-Limits
-provider-a [####----|-] 42% of cap
+  x failed repo-a#40 worker 1h
+1 ended
 Peek: repo-b#7 worker running m1 (following)
 ================================================================================
 19:40:00 tail line 0

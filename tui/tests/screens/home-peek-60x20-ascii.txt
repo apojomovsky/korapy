@@ -5,12 +5,12 @@ Needs you (7)
   ! Decision repo-a#38 Choose a cache layout (not reported)
   ! Agent lost repo-a#41 Sync the board twice (16m ago)
   ! Agent failed repo-a#40 Land the dashboard fix (5m ago)
+  ! Stuck repo-a#44 Board says review, no pull open (30h ag~
+  ! CI failed repo-b#5 Ship the quota tile (50m ago)
 Running now (4)
   x lost repo-a#41 worker 50m
 > * running repo-b#7 worker 20m
   * running repo-a#42 reviewer 30m
-Limits
-provider-a [####----|-] 42% of cap
 Peek: repo-b#7 worker running m1 (following)
 ============================================================
 19:40:00 curve summary written

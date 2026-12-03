@@ -3,21 +3,26 @@ host-1  data as of 19:42:16, 3 s old
 [Loop running, next pass in 3 min] [2 tickets wait on a limit] [1 reading too old to trust] [1 ticket held]
 Needs you (7)                                                            Running now (4)
   ! Decision repo-a#38 Choose a cache layout (not reported)                x lost repo-a#41 worker 50m
-  ! Agent lost repo-a#41 Sync the board twice (16m ago)                  > * running repo-b#7 worker 20m
-  ! Agent failed repo-a#40 Land the dashboard fix (5m ago)                 * running repo-a#42 reviewer 30m
-  ! Stuck repo-a#44 Board says review, no pull open (30h ago)              x failed repo-a#40 worker 1h
-  ! CI failed repo-b#5 Ship the quota tile (50m ago)                     1 ended
+    why: An Options block asks for a decision: 3 options, one recommend~ > * running repo-b#7 worker 20m
+    do: Answer on the ticket.                                              * running repo-a#42 reviewer 30m
+  ! Agent lost repo-a#41 Sync the board twice (16m ago)                    x failed repo-a#40 worker 1h
+    why: The process is gone and no exit was recorded.                   1 ended
+    do: Resume it, or release the claim.
+  ! Agent failed repo-a#40 Land the dashboard fix (5m ago)
+    why: The worker exited with an error.
+    do: Fix the cause and resume, or release the claim.
+  ! Stuck repo-a#44 Board says review, no pull open (30h ago)
+    why: In 'queued' for 30 h; tickets usually leave 'queued' in under ~
+    do: Open the ticket's timeline for the cause.
+  ! CI failed repo-b#5 Ship the quota tile (50m ago)
+    why: Its checks failed and no agent is on the ticket.
+    do: Fix the failing checks, then merge the pull request.
   ! Limit blocked repo-a#41 Sync the board twice (not reported)
+    why: A limit said no: day cap reached (4 of 50 today), not started ~
+    do: Free the limit or wait for the reset.
   ! Doctor deps:example-tool (not reported)
-Limits
-provider-a [####----|-] 42% of cap
-provider-b [########|-] 88% of cap (low), old data
-provider: New starts use provider-a. The tick marks the 90% line where a provider reads low.
-github: Pacing is normal.
-slots: Room for 4 more agents.
-4 of 50 starts today
-disk: The /state disk is 45% full.
-pipeline: queued 2 blocked 1 working 2 in review 1 fixing 1 shipping 1 merged 1
+    why: example-tool is not installed
+    do: install example-tool, then run `korapy doctor` again
 Peek: repo-b#7 worker running m1 (following)
 ========================================================================================================================
 19:40:00 tail line 0
@@ -32,9 +37,4 @@ Peek: repo-b#7 worker running m1 (following)
 19:40:09 tail line 9
 19:40:10 tail line 10
 19:40:11 tail line 11
-
-
-
-
-
 q quit Tab panes p peek Esc back to list / search : command r refetch ? help
