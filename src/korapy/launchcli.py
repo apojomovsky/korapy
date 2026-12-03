@@ -96,13 +96,17 @@ def _production_tracker():
 
     The call log tag is `launch`, apart from the drive loop's own
     `drive`, so `gh-calls` attributes the re-reads on their own.
+    The re-reads are productive, so they draw the agent class,
+    spending the reserve the loop's own reads stop at.
     Tests drive this helper directly; only the CLI builds the seams.
     """
     from korapy.github import tracker as ghtracker
     from korapy.github import gh
 
     return ghtracker.GithubTracker(
-        lambda args, **kwargs: gh.paced_run_with_reset_wait(args, caller="launch", **kwargs)
+        lambda args, **kwargs: gh.paced_run_with_reset_wait(
+            args, caller="launch", priority=gh.AGENT_PRIORITY, **kwargs
+        )
     )
 
 

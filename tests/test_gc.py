@@ -816,6 +816,34 @@ class GcTest(unittest.TestCase):
         self.assertIn("hygiene-managed", out)
 
 
+class ProductionForgePriorityTest(unittest.TestCase):
+    """The gc forge draws the agent share.
+
+    The reads are productive, so one public forge call into a
+    recording bucket asserts ``AGENT_PRIORITY`` reaches ``acquire``.
+    """
+
+    def test_production_forge_draws_the_agent_share(self):
+        from korapy import gccli
+        from korapy.github import gh
+
+        priorities = []
+
+        class RecordingPacer:
+            def acquire(self, cost=gh.GRAPHQL_CALL_COST, resource=None, priority=None):
+                priorities.append(priority)
+
+            def cooldown(self, seconds):
+                return None
+
+        pacer = RecordingPacer()
+        with mock.patch.object(gh, "_pacer", return_value=pacer):
+            with mock.patch.object(gh, "run", return_value="{}"):
+                with mock.patch.object(gh, "_default_budget_s", return_value=0):
+                    self.assertTrue(gccli._production_forge().repo_exists("acme/app"))
+        self.assertEqual(priorities, [gh.AGENT_PRIORITY])
+
+
 class ProductionForgeCallerTest(unittest.TestCase):
     """The gc forge tags its calls `gc`.
 
