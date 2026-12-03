@@ -206,7 +206,18 @@ class TuiSmoke(unittest.TestCase):
             )
         finally:
             os.close(slave)
-        self.addCleanup(proc.kill)
+
+        def _stop():
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=10)
+            except Exception:
+                pass
+
+        self.addCleanup(_stop)
 
         try:
             # The startup poll reads once directly: wait for it, so the
@@ -231,10 +242,7 @@ class TuiSmoke(unittest.TestCase):
                 delay = RefetchStubHandler.snapshot_gets[-1] - pressed
             self.assertLess(delay, 1.0, "`r` refetches within one second")
         finally:
-            try:
-                proc.kill()
-            except OSError:
-                pass
+            _stop()
 
     def test_signals_restore_the_terminal(self):
         """SIGTERM, SIGHUP and SIGINT restore the terminal first.
