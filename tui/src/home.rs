@@ -3299,6 +3299,31 @@ mod tests {
             "a collapsed Limits takes no Tab focus"
         );
         let mut selected = Some("agent-b2".to_string());
+        // Exactly one focus rule rides the screen after every key
+        // while Limits stays collapsed.
+        let one_rule = |state: &HomeState| {
+            let frame = home_frame(
+                state,
+                Some(&doc),
+                Some("agent-b2"),
+                3,
+                80,
+                24,
+                false,
+                &peek,
+                "",
+            );
+            let rules = [
+                frame.needs_rule.is_some(),
+                frame.agents_rule.is_some(),
+                frame.peek_rule.is_some(),
+            ]
+            .into_iter()
+            .filter(|on| *on)
+            .count();
+            assert_eq!(rules, 1, "one focus rule only, got {:?}", state.focus);
+        };
+        one_rule(&state);
         on_action(
             &mut state,
             &mut selected,
@@ -3311,6 +3336,7 @@ mod tests {
             Pane::Peek,
             "Tab skips the collapsed Limits for the peek pane"
         );
+        one_rule(&state);
         on_action(
             &mut state,
             &mut selected,
@@ -3319,6 +3345,67 @@ mod tests {
             &peek,
         );
         assert_eq!(state.focus, Pane::NeedsYou);
+        one_rule(&state);
+    }
+
+    #[test]
+    fn a_long_peek_at_60x20_keeps_minimums_and_one_rule() {
+        // At 60x20 the body holds 16 rows while the unfolded lists
+        // need 15 and the open peek minimum needs 2, so the lists
+        // scroll under the cursor there by design: even so the open
+        // peek still draws its title and a line, every drawn pane
+        // keeps at least its title and a row, exactly one focus rule
+        // shows, and Limits collapses instead of taking list rows.
+        let doc = fixture_doc();
+        let mut peek = vec!["Peek: repo-b#7 worker running (following)".to_string()];
+        peek.extend((0..40).map(|n| format!("19:40:{n:02} tail line {n}")));
+        for open in [true, false] {
+            let state = HomeState {
+                focus: Pane::Agents,
+                fold_ended: false,
+                ..HomeState::default()
+            };
+            let lines: &[String] = if open { &peek } else { &[] };
+            let frame = home_frame(
+                &state,
+                Some(&doc),
+                Some("agent-b2"),
+                3,
+                60,
+                20,
+                false,
+                lines,
+                "",
+            );
+            assert!(
+                !frame.needs_title.is_empty() && !frame.needs_rows.is_empty(),
+                "open={open}: Needs you keeps its title and a row"
+            );
+            assert!(
+                !frame.agents_title.is_empty() && !frame.agents_rows.is_empty(),
+                "open={open}: Running now keeps its title and a row"
+            );
+            if open {
+                assert!(
+                    !frame.peek_title.is_empty() && !frame.peek_rows.is_empty(),
+                    "the open peek draws its title and a line"
+                );
+                assert!(
+                    frame.limits_rows.is_empty(),
+                    "the long peek collapses Limits, got {:?}",
+                    frame.limits_rows
+                );
+            }
+            let rules = [
+                frame.needs_rule.is_some(),
+                frame.agents_rule.is_some(),
+                frame.peek_rule.is_some(),
+            ]
+            .into_iter()
+            .filter(|on| *on)
+            .count();
+            assert_eq!(rules, 1, "open={open}: one focus rule only");
+        }
     }
 
     #[test]
