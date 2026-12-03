@@ -475,6 +475,26 @@ class WiringTest(SyncRootCase):
             [f"{REPO}#1: store=agent-1 tracker=agent-2"],
         )
 
+    def test_resync_runs_the_rolling_audit(self):
+        # An update landing inside the resync listing window is missed
+        # by the listing, so the same bounded rolling audit re-reads
+        # the row in the same pass instead of waiting for the next one.
+        self.store.upsert_item(
+            board.Item(repo=REPO, number=1, tracker_updated_at=T0 - 200, author="acme"),
+            operators=["acme"],
+            now=T0 - 200,
+        )
+
+        class ListingLagsTracker(FakeTracker):
+            def items(self, repo):
+                yield reading(number=1, author="acme", updated_at=T0 - 100)
+
+        fake = ListingLagsTracker([reading(number=1, author="acme", title="Healed", updated_at=T0)])
+        self.assertEqual(self.run_sync(fake, resync=True), 0)
+        self.assertIn(("item", REPO, 1), fake.calls)
+        row, _ = self.store.item(REPO, 1, now=T0)
+        self.assertEqual(row.title, "Healed")
+
     def test_audit_rereads_only_limit(self):
         for number in (1, 2, 3):
             self.store.upsert_item(
