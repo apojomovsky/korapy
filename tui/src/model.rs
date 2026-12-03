@@ -527,6 +527,7 @@ fn _assert_default_list_helper() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::constants::BUILT_SCHEMA_VERSION;
     use std::path::PathBuf;
 
     fn repo_root() -> PathBuf {
@@ -544,7 +545,7 @@ mod tests {
     #[test]
     fn the_fixture_deserializes_with_every_pane_fact_intact() {
         let doc: Snapshot = serde_json::from_str(&fixture_text()).expect("fixture deserializes");
-        assert_eq!(doc.schema_version, 10);
+        assert_eq!(doc.schema_version, BUILT_SCHEMA_VERSION);
         let header = doc.fleet_header.as_ref().expect("fleet_header present");
         assert_eq!(header.host.as_deref(), Some("host-1"));
         let agents = match doc.agents.as_ref().expect("agents present") {
@@ -586,7 +587,7 @@ mod tests {
             value["agents"].as_array_mut().unwrap()[0] = agent;
         }
         let doc: Snapshot = serde_json::from_value(value).expect("unknown fields are ignored");
-        assert_eq!(doc.schema_version, 10);
+        assert_eq!(doc.schema_version, BUILT_SCHEMA_VERSION);
     }
 
     #[test]

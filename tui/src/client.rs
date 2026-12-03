@@ -88,7 +88,21 @@ impl Client {
     /// degrading to `Down`.
     pub fn loopback(addr: &str) -> Result<Self, String> {
         if !is_loopback_addr(addr) {
+            // A loopback host with no port is a usage error, not a
+            // non-loopback refusal: it names this machine but no port.
+            if addr.starts_with("[::1]") || matches!(addr, "127.0.0.1" | "localhost" | "::1") {
+                return Err(format!("--addr must be host:port, got {addr:?}"));
+            }
             return Err(format!("refusing non-loopback --addr {addr:?}"));
+        }
+        // An unbracketed IPv6 host with a port (`::1:8420`)
+        // allowlists as `::1` but never resolves, so every poll
+        // would degrade to `Down`: fail fast here and ask for the
+        // bracketed `host:port` shape instead.
+        if !addr.starts_with('[') && host_part(addr).contains(':') {
+            return Err(format!(
+                "--addr must be host:port (bracket IPv6 hosts), got {addr:?}"
+            ));
         }
         let port_ok = addr
             .rsplit_once(':')
@@ -458,6 +472,21 @@ mod tests {
             assert!(
                 Client::loopback(addr).is_err(),
                 "{addr:?} names no port and must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unbracketed_ipv6_with_a_port_is_a_usage_error() {
+        // `::1:8420` allowlists as `::1` but never resolves, so it
+        // must fail fast at startup instead of degrading to `Down`.
+        // `::1` with no port is the same class: a loopback missing
+        // its port, not a non-loopback refusal.
+        for addr in ["::1:8420", "::1", "[::1]"] {
+            let err = Client::loopback(addr).unwrap_err();
+            assert!(
+                err.contains("host:port"),
+                "{addr:?} is a loopback shape with no usable port, got {err:?}"
             );
         }
     }

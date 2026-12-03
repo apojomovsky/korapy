@@ -522,11 +522,12 @@ mod tests {
 
     #[test]
     fn plain_rechecks_the_version_when_the_snapshot_moves_schema() {
-        // Version reads schema 10 at startup, the snapshot carries
-        // 11, the re-check confirms 11: the plain path must warn,
-        // exactly like the interactive loop, instead of absorbing the
-        // move into an `Ok` footer.
-        let (addr, handle) = fake_version_then_snapshot(10, 11, 11, 3);
+        // Version reads the built schema at startup, the snapshot
+        // carries one newer, the re-check confirms it: the plain path
+        // must warn, exactly like the interactive loop, instead of
+        // absorbing the move into an `Ok` footer.
+        let built = constants::BUILT_SCHEMA_VERSION;
+        let (addr, handle) = fake_version_then_snapshot(built, built + 1, built + 1, 3);
         let client = Client::loopback(&addr).unwrap();
         let app = plain_app(&client);
         assert!(
@@ -539,15 +540,17 @@ mod tests {
 
     #[test]
     fn plain_keeps_the_startup_warning_when_nothing_moves() {
-        // Startup already warned at schema 11 and the snapshot
-        // carries the same schema: no re-check, and the warning line
-        // names the schema the startup read, never a stale one.
-        let (addr, handle) = fake_version_then_snapshot(11, 11, 11, 2);
+        // Startup already warned one schema above the build and the
+        // snapshot carries the same schema: no re-check, and the
+        // warning line names the schema the startup read, never a
+        // stale one.
+        let built = constants::BUILT_SCHEMA_VERSION;
+        let (addr, handle) = fake_version_then_snapshot(built + 1, built + 1, built + 1, 2);
         let client = Client::loopback(&addr).unwrap();
         let app = plain_app(&client);
         match &app.footer {
             Some(Footer::SchemaWarning { line, .. }) => assert!(
-                line.contains("server 11"),
+                line.contains(&format!("server {}", built + 1)),
                 "the warned-about schema stays on screen, got {line:?}"
             ),
             other => panic!("the startup warning stands, got {other:?}"),
@@ -557,7 +560,8 @@ mod tests {
 
     #[test]
     fn plain_stays_ok_when_both_reads_match_the_build() {
-        let (addr, handle) = fake_version_then_snapshot(10, 10, 10, 2);
+        let built = constants::BUILT_SCHEMA_VERSION;
+        let (addr, handle) = fake_version_then_snapshot(built, built, built, 2);
         let client = Client::loopback(&addr).unwrap();
         let app = plain_app(&client);
         assert!(

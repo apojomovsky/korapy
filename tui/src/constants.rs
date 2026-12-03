@@ -8,7 +8,7 @@
 /// The dashboard API major this binary was built for.
 pub const BUILT_API_VERSION: u32 = 1;
 /// The snapshot schema this binary was built for.
-pub const BUILT_SCHEMA_VERSION: u32 = 10;
+pub const BUILT_SCHEMA_VERSION: u32 = 11;
 
 /// Default poll interval in seconds (the web `POLL_MS`, 5 s).
 pub const POLL_S_DEFAULT: u64 = 5;
