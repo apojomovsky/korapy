@@ -723,5 +723,129 @@ class DriveJsonAloneTest(unittest.TestCase):
         self.assertEqual(code, 4)
 
 
+def backfill_store(path, items):
+    """A board store holding open rows with labels, priority and body."""
+    store = board.open_store(os.path.join(path, "board.sqlite"))
+    for repo, number, labels, priority, title, body in items:
+        store.upsert_item(
+            board.Item(
+                repo=repo,
+                number=number,
+                kind="issue",
+                title=title,
+                body=body,
+                state="open",
+                author="operator",
+                labels=list(labels),
+                priority=priority,
+                assignees=[],
+                url=f"https://example.com/{repo}/{number}",
+                tracker_updated_at=T0,
+                fetched_at=T0,
+                extra={},
+            ),
+            operators=["operator"],
+            now=T0,
+        )
+    return store
+
+
+def backfill_setup(store):
+    return why.Setup(store=store, registered=[], pairs=[], note=None)
+
+
+HOST_ON = {"drive.backfill.enabled": True}
+
+
+class BackfillLineTest(unittest.TestCase):
+    def test_explain_carries_a_backfill_line(self):
+        doc = why.explain("app", 13, plan=held_doc()["plan"], now=T0, backfill="held: x")
+        self.assertEqual(doc["backfill"], "held: x")
+        self.assertIn("backfill: held: x", why.render_text(doc))
+
+    def test_backfill_alone_marks_nothing_known(self):
+        doc = why.explain("app", 13, now=T0, backfill="held: x")
+        self.assertFalse(doc["known"])
+        self.assertEqual(json.loads(why.render_json(doc))["backfill"], "held: x")
+
+    def test_cmd_why_prints_the_seam_line(self):
+        doc = held_doc()
+        seams = fake_seams(doc)
+        import dataclasses
+
+        seams = dataclasses.replace(
+            seams, backfill=lambda _s, _t, _n, _p: "held: eligible for backfill, waiting for slot"
+        )
+        parser = argparse.ArgumentParser(prog="korapy")
+        sub = parser.add_subparsers(dest="command", required=True)
+        why.add_parser(sub, seams)
+        args = parser.parse_args(["why", "app", "13"])
+        out, err = io.StringIO(), io.StringIO()
+        import contextlib
+
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = args.func(args)
+        self.assertEqual(code, 0)
+        self.assertIn("backfill: held: eligible for backfill, waiting for slot", out.getvalue())
+
+    def test_production_line_for_a_held_low_ticket(self):
+        tmp = tempfile.TemporaryDirectory(prefix="korapy-why-backfill-")
+        self.addCleanup(tmp.cleanup)
+        store = backfill_store(
+            tmp.name,
+            [("owner/app", 13, ["hold", "priority:low"], "low", "Finding", "body 13")],
+        )
+        with mock.patch.object(why.settings, "read_host", lambda: dict(HOST_ON)):
+            line = why._production_backfill(backfill_setup(store), ["owner/app"], 13, None)
+        self.assertEqual(line, "held: eligible for backfill, waiting for slot")
+
+    def test_production_line_refuses_a_blocked_label(self):
+        tmp = tempfile.TemporaryDirectory(prefix="korapy-why-backfill-")
+        self.addCleanup(tmp.cleanup)
+        store = backfill_store(
+            tmp.name,
+            [("owner/app", 13, ["hold", "priority:low", "design"], "low", "Finding", "body 13")],
+        )
+        with mock.patch.object(why.settings, "read_host", lambda: dict(HOST_ON)):
+            line = why._production_backfill(backfill_setup(store), ["owner/app"], 13, None)
+        self.assertIn("design", line)
+
+    def test_production_line_folds_duplicates(self):
+        tmp = tempfile.TemporaryDirectory(prefix="korapy-why-backfill-")
+        self.addCleanup(tmp.cleanup)
+        store = backfill_store(
+            tmp.name,
+            [
+                ("owner/app", 13, ["hold", "priority:low"], "low", "Same", "same body"),
+                ("owner/app", 14, ["priority:low"], "low", "Same", "same body"),
+            ],
+        )
+        with mock.patch.object(why.settings, "read_host", lambda: dict(HOST_ON)):
+            line = why._production_backfill(backfill_setup(store), ["owner/app"], 13, None)
+        self.assertIn("duplicate", line)
+
+    def test_production_line_absent_for_unheld_tickets(self):
+        tmp = tempfile.TemporaryDirectory(prefix="korapy-why-backfill-")
+        self.addCleanup(tmp.cleanup)
+        store = backfill_store(
+            tmp.name,
+            [("owner/app", 13, ["priority:low"], "low", "Finding", "body 13")],
+        )
+        with mock.patch.object(why.settings, "read_host", lambda: dict(HOST_ON)):
+            line = why._production_backfill(backfill_setup(store), ["owner/app"], 13, None)
+        self.assertIsNone(line)
+
+    def test_production_line_absent_when_disabled(self):
+        tmp = tempfile.TemporaryDirectory(prefix="korapy-why-backfill-")
+        self.addCleanup(tmp.cleanup)
+        store = backfill_store(
+            tmp.name,
+            [("owner/app", 13, ["hold", "priority:low"], "low", "Finding", "body 13")],
+        )
+        with mock.patch.object(why.settings, "read_host", lambda: {}):
+            line = why._production_backfill(backfill_setup(store), ["owner/app"], 13, None)
+        self.assertIsNone(line)
+
+
 if __name__ == "__main__":
     unittest.main()
