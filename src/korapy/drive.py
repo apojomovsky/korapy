@@ -3790,7 +3790,10 @@ def sync_all(
     the gate's linked-pull map spends); ``audit_per_pass`` caps the
     rolling audit's re-reads per repo (None reads the
     ``sync.audit_per_pass`` host setting, 0 or less disables the
-    audit). ``rest_budget`` (None spends uncapped) stops the walk
+    audit; a broken host setting fails the pass as a configuration
+    error by design, named in the store line (see
+    `sync.rolling_audit_limit`). ``rest_budget``
+    (None spends uncapped) stops the walk
     between repos once the pass spent its ``drive.rest_max_calls``
     budget: skipped repos keep their rows and their cursors, so the
     rest carries to the next pass. A budget-skipped repo is not marked
@@ -3875,7 +3878,11 @@ def sync_all(
         except settings.SettingsError as err:
             # The host setting is unreadable, so no repo can audit:
             # report it as the pass's store line (exit 4 with nothing
-            # synced) instead of raising past the caller.
+            # synced) instead of raising past the caller. Falling back
+            # to the default here could not keep the pass alive: one
+            # broken value fails every settings load (see
+            # `sync.rolling_audit_limit`), so the pass fails fast with
+            # the setting named instead of degrading silently.
             return 0, [], [str(err)], [], [], [], (), (), (), ()
     if driven is None:
         targets = [(None, repo) for repo in sorted(repos)]
