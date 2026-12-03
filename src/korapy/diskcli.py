@@ -169,7 +169,7 @@ def ticket_worktrees(root, worktrees_setting, *, run=None):
             notes.append(f"repo {name}: {err}")
             failed = True
             continue
-        clone = clone if os.path.isabs(clone) else os.path.normpath(os.path.join(root, clone))
+        clone = settings.abs_clone(root, clone)
         mains.append(os.path.realpath(clone))
         try:
             worktrees.root(os.path.realpath(clone), worktrees_setting)
@@ -397,7 +397,7 @@ def production_gc_rows(root, worktrees_setting):
         except settings.SettingsError as err:
             notes.append(f"repo {name}: {err}")
             continue
-        clone = clone if os.path.isabs(clone) else os.path.normpath(os.path.join(root, clone))
+        clone = settings.abs_clone(root, clone)
         if not os.path.isdir(os.path.join(clone, ".git")):
             notes.append(f"repo {name}: {clone} is not a git clone")
             continue
@@ -431,7 +431,7 @@ def production_roots(root, worktrees_setting):
             clone = resolved["clone.path"]
         except settings.SettingsError:
             continue
-        clone = clone if os.path.isabs(clone) else os.path.normpath(os.path.join(root, clone))
+        clone = settings.abs_clone(root, clone)
         if not os.path.isdir(os.path.join(clone, ".git")):
             continue
         try:
