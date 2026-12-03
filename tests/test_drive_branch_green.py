@@ -1,0 +1,866 @@
+"""The default-branch-green gate: pause fresh starts and auto-merge on red.
+
+A red default branch refuses fresh starts and auto-merge for that
+repository only; green passes; an unreadable status fails closed for
+merge and fresh starts and open for resumes. One cached gate read
+(branch name, status, check runs) per repository per pass. Fakes only:
+a temporary board store,
+stub policies, an in-memory tracker and forge. No `gh`, no systemd,
+no network, no real state dir.
+"""
+
+import io
+import json
+import os
+import tempfile
+import unittest
+from unittest import mock
+
+from korapy import drive
+from korapy.eligibility import LinkedPull, TicketRow, StartRequest
+from korapy import forge as forgeiface
+from korapy.github import forge as ghforge
+from tests.test_drive import stored
+from tests.test_drive_claims import FakeLauncher, drive_pass
+from tests.test_tracker import FakeTracker, reading
+
+
+REPO = "acme/app"
+OTHER = "acme/other"
+NOW = 2000.0
+
+
+def candidate(project="blue", repo=REPO, number=7, kind="start"):
+    row = TicketRow(repo=repo, number=number, state="open", pulls=())
+    request = StartRequest(repo, number, kind)
+    return drive.GateInput(project, request, row)
+
+
+def gated_kind(project="blue", repo=REPO, number=7, kind="start", holder=""):
+    row = TicketRow(repo=repo, number=number, state="open", pulls=(), agent=holder)
+    request = StartRequest(repo, number, kind if holder else kind)
+    return drive.GateInput(project, request, row)
+
+
+class FakeBranchForge:
+    """A forge double for the default-branch check, counting calls."""
+
+    def __init__(self, green=(), red=(), unreadable=(), unknown=()):
+        self.green = set(green)
+        self.red = set(red)
+        self.unreadable = set(unreadable)
+        self.unknown = set(unknown)
+        self.calls = []
+
+    def default_branch_green(self, repo):
+        self.calls.append(repo)
+        if repo in self.unreadable:
+            raise forgeiface.ForgeError(f"forge unreachable for {repo}")
+        if repo in self.green:
+            return True
+        if repo in self.red:
+            return False
+        if repo in self.unknown:
+            return None
+        raise forgeiface.ForgeError(f"no such repo: {repo}")
+
+
+class BranchGreenGateTest(unittest.TestCase):
+    def run_gate(self, gate_input, branch_green):
+        return drive.gate(
+            gate_input,
+            read_labels=lambda kind, repo, number: [],
+            hold_label="hold",
+            live=frozenset(),
+            limits=drive.admission.Limits(total=4),
+            quota_source=drive.EMPTY_QUOTA,
+            ledger={},
+            now=NOW,
+            branch_green=branch_green,
+        )
+
+    def test_green_passes_fresh_start(self):
+        verdict = self.run_gate(candidate(), {REPO: True})
+        self.assertEqual(verdict.verdict, "start")
+        self.assertEqual(verdict.code, "")
+
+    def test_red_refuses_fresh_start(self):
+        verdict = self.run_gate(candidate(), {REPO: False})
+        self.assertEqual(verdict.verdict, "skip")
+        self.assertEqual(verdict.code, "branch-green")
+        self.assertIn(REPO, verdict.reason)
+        self.assertIn("default branch", verdict.reason)
+
+    def test_unreadable_refuses_fresh_start(self):
+        verdict = self.run_gate(candidate(), {REPO: None})
+        self.assertEqual(verdict.verdict, "skip")
+        self.assertEqual(verdict.code, "branch-green")
+
+    def test_red_is_per_repo_only(self):
+        verdict = self.run_gate(candidate(repo=OTHER), {REPO: False, OTHER: True})
+        self.assertEqual(verdict.verdict, "start")
+        self.assertEqual(verdict.code, "")
+
+    def test_red_allows_resume(self):
+        gate_input = gated_kind(kind="resume", holder="drive-abc-7")
+        verdict = self.run_gate(gate_input, {REPO: False})
+        self.assertNotEqual(verdict.code, "branch-green")
+
+    def test_unreadable_allows_resume(self):
+        gate_input = gated_kind(kind="resume", holder="drive-abc-7")
+        verdict = self.run_gate(gate_input, {REPO: None})
+        self.assertNotEqual(verdict.code, "branch-green")
+
+    def test_unknown_passes_fresh_start(self):
+        verdict = self.run_gate(candidate(), {REPO: drive.BRANCH_UNKNOWN})
+        self.assertEqual(verdict.verdict, "start")
+        self.assertEqual(verdict.code, "")
+
+    def test_unknown_passes_research(self):
+        gate_input = candidate(kind="research")
+        verdict = self.run_gate(gate_input, {REPO: drive.BRANCH_UNKNOWN})
+        self.assertEqual(verdict.verdict, "research")
+        self.assertEqual(verdict.code, "")
+
+    def test_unknown_allows_resume(self):
+        gate_input = gated_kind(kind="resume", holder="drive-abc-7")
+        verdict = self.run_gate(gate_input, {REPO: drive.BRANCH_UNKNOWN})
+        self.assertNotEqual(verdict.code, "branch-green")
+
+    def test_red_refuses_research(self):
+        gate_input = candidate(kind="research")
+        verdict = self.run_gate(gate_input, {REPO: False})
+        self.assertEqual(verdict.verdict, "skip")
+        self.assertEqual(verdict.code, "branch-green")
+        self.assertIn("default branch", verdict.reason)
+
+    def test_unreadable_refuses_research(self):
+        gate_input = candidate(kind="research")
+        verdict = self.run_gate(gate_input, {REPO: None})
+        self.assertEqual(verdict.verdict, "skip")
+        self.assertEqual(verdict.code, "branch-green")
+
+    def test_green_passes_research(self):
+        gate_input = candidate(kind="research")
+        verdict = self.run_gate(gate_input, {REPO: True})
+        self.assertEqual(verdict.verdict, "research")
+        self.assertEqual(verdict.code, "")
+
+    def test_red_allows_claimed_fix_and_review(self):
+        for kind in ("fix", "review"):
+            with self.subTest(kind=kind):
+                gate_input = gated_kind(kind=kind, holder="drive-abc-7")
+                verdict = self.run_gate(gate_input, {REPO: False})
+                self.assertNotEqual(verdict.code, "branch-green")
+
+    def test_unreadable_allows_claimed_fix_and_review(self):
+        for kind in ("fix", "review"):
+            with self.subTest(kind=kind):
+                gate_input = gated_kind(kind=kind, holder="drive-abc-7")
+                verdict = self.run_gate(gate_input, {REPO: None})
+                self.assertNotEqual(verdict.code, "branch-green")
+
+    def test_no_map_is_no_check(self):
+        verdict = self.run_gate(candidate(), None)
+        self.assertEqual(verdict.verdict, "start")
+        self.assertEqual(verdict.code, "")
+
+
+class BranchGreenPassTest(unittest.TestCase):
+    def setUp(self):
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        tmp = tempfile.TemporaryDirectory(prefix="korapy-branch-green-")
+        self.addCleanup(tmp.cleanup)
+        self.tmp = os.path.realpath(tmp.name)
+        os.environ["KORAPY_SESSIONS"] = os.path.join(self.tmp, "sessions")
+        os.environ["KORAPY_STATE"] = os.path.join(self.tmp, "state")
+        os.environ["KORAPY_CONFIG"] = os.path.join(self.tmp, "config")
+        self.db = os.path.join(self.tmp, "board.sqlite")
+        self.lock = os.path.join(self.tmp, "drive.lock")
+        self.policies = os.path.join(self.tmp, "policies")
+        os.makedirs(self.policies)
+
+    def run_branch(self, rows, wants, fake_tracker, forge, **fields):
+        store = stored(self.db, rows)
+        self.addCleanup(store.close)
+        out, err = io.StringIO(), io.StringIO()
+        launcher = FakeLauncher()
+        code = drive_pass(
+            store,
+            self.lock,
+            out,
+            err,
+            found=[("blue", wants)],
+            policy_dir=self.policies,
+            fake_tracker=fake_tracker,
+            launcher=launcher,
+            forge=forge,
+            now=NOW,
+            **fields,
+        )
+        return code, out.getvalue(), err.getvalue(), launcher, store
+
+    def test_red_refuses_fresh_start_for_that_repo_only(self):
+        fake_tracker = FakeTracker(
+            [
+                reading(repo=REPO, number=7, updated_at=1900.0),
+                reading(repo=OTHER, number=8, updated_at=1900.0),
+            ]
+        )
+        forge = FakeBranchForge(red={REPO}, green={OTHER})
+        code, out, _, launcher, _ = self.run_branch(
+            [(REPO, 7, "open"), (OTHER, 8, "open")],
+            [(REPO, 7, "start"), (OTHER, 8, "start")],
+            fake_tracker,
+            forge,
+        )
+        self.assertEqual(code, 0)
+        started = {(repo, number) for _, repo, number, _, _, _, _ in launcher.calls}
+        self.assertNotIn((REPO, 7), started)
+        self.assertIn((OTHER, 8), started)
+        self.assertIn("default branch", out)
+
+    def test_green_passes(self):
+        fake_tracker = FakeTracker([reading(repo=REPO, number=7, updated_at=1900.0)])
+        forge = FakeBranchForge(green={REPO})
+        _, _, _, launcher, _ = self.run_branch(
+            [(REPO, 7, "open")],
+            [(REPO, 7, "start")],
+            fake_tracker,
+            forge,
+        )
+        self.assertEqual(len(launcher.calls), 1)
+
+    def test_unreadable_blocks_fresh_but_allows_resume(self):
+        store = stored(self.db, [(REPO, 7, "open")])
+        self.addCleanup(store.close)
+        store.claim(REPO, 7, agent="drive-abc-7", host="host-1", now=NOW - 10.0)
+        fake_tracker = FakeTracker([reading(repo=REPO, number=7, updated_at=1900.0)])
+        forge = FakeBranchForge(unreadable={REPO})
+        out, err = io.StringIO(), io.StringIO()
+        launcher = FakeLauncher()
+        code = drive_pass(
+            store,
+            self.lock,
+            out,
+            err,
+            found=[("blue", [(REPO, 7, "resume")])],
+            policy_dir=self.policies,
+            fake_tracker=fake_tracker,
+            launcher=launcher,
+            forge=forge,
+            now=NOW,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(len(launcher.calls), 1)
+
+    def test_unreadable_blocks_fresh_start(self):
+        fake_tracker = FakeTracker([reading(repo=REPO, number=7, updated_at=1900.0)])
+        forge = FakeBranchForge(unreadable={REPO})
+        _, out, _, launcher, _ = self.run_branch(
+            [(REPO, 7, "open")],
+            [(REPO, 7, "start")],
+            fake_tracker,
+            forge,
+        )
+        self.assertEqual(launcher.calls, [])
+        self.assertIn("default branch", out)
+
+    def test_one_read_per_repo_per_pass(self):
+        fake_tracker = FakeTracker(
+            [
+                reading(repo=REPO, number=7, updated_at=1900.0),
+                reading(repo=REPO, number=8, updated_at=1900.0),
+            ]
+        )
+        forge = FakeBranchForge(green={REPO})
+        self.run_branch(
+            [(REPO, 7, "open"), (REPO, 8, "open")],
+            [(REPO, 7, "start"), (REPO, 8, "start")],
+            fake_tracker,
+            forge,
+        )
+        self.assertEqual(forge.calls, [REPO])
+
+    def test_plan_names_branch_green_reason(self):
+        fake_tracker = FakeTracker([reading(repo=REPO, number=7, updated_at=1900.0)])
+        forge = FakeBranchForge(red={REPO})
+        store = stored(self.db, [(REPO, 7, "open")])
+        self.addCleanup(store.close)
+        out, err = io.StringIO(), io.StringIO()
+        code = drive_pass(
+            store,
+            self.lock,
+            out,
+            err,
+            found=[("blue", [(REPO, 7, "start")])],
+            policy_dir=self.policies,
+            fake_tracker=fake_tracker,
+            launcher=FakeLauncher(),
+            forge=forge,
+            now=NOW,
+            plan=True,
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("default branch is red", out.getvalue())
+        self.assertIn("branch-green", out.getvalue())
+
+    def test_repo_without_rows_costs_no_read(self):
+        fake_tracker = FakeTracker([reading(repo=REPO, number=7, updated_at=1900.0)])
+        forge = FakeBranchForge(green={REPO, OTHER})
+        store = stored(self.db, [(REPO, 7, "open")])
+        self.addCleanup(store.close)
+        out, err = io.StringIO(), io.StringIO()
+        launcher = FakeLauncher()
+        code = drive_pass(
+            store,
+            self.lock,
+            out,
+            err,
+            found=[("blue", [(REPO, 7, "start")])],
+            policy_dir=self.policies,
+            fake_tracker=fake_tracker,
+            launcher=launcher,
+            forge=forge,
+            driven={"blue": (REPO, OTHER)},
+            now=NOW,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(forge.calls, [REPO])
+        self.assertIn("branch-green calls 1", out.getvalue())
+
+    def test_unknown_lets_the_start_through(self):
+        fake_tracker = FakeTracker([reading(repo=REPO, number=7, updated_at=1900.0)])
+        forge = FakeBranchForge(unknown={REPO})
+        _, out, err, launcher, _ = self.run_branch(
+            [(REPO, 7, "open")],
+            [(REPO, 7, "start")],
+            fake_tracker,
+            forge,
+        )
+        self.assertEqual(len(launcher.calls), 1)
+        self.assertNotIn("default branch", out)
+        self.assertIn(f"{REPO}: no signal on the default branch", err)
+
+    def test_plan_names_no_signal_and_still_proceeds(self):
+        fake_tracker = FakeTracker([reading(repo=REPO, number=7, updated_at=1900.0)])
+        forge = FakeBranchForge(unknown={REPO})
+        store = stored(self.db, [(REPO, 7, "open")])
+        self.addCleanup(store.close)
+        out, err = io.StringIO(), io.StringIO()
+        code = drive_pass(
+            store,
+            self.lock,
+            out,
+            err,
+            found=[("blue", [(REPO, 7, "start")])],
+            policy_dir=self.policies,
+            fake_tracker=fake_tracker,
+            launcher=FakeLauncher(),
+            forge=forge,
+            now=NOW,
+            plan=True,
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("start", out.getvalue())
+        self.assertNotIn("default branch", out.getvalue())
+        self.assertIn(f"{REPO}: no signal on the default branch", err.getvalue())
+
+    def test_unknown_is_journaled_for_the_doctor(self):
+        fake_tracker = FakeTracker([reading(repo=REPO, number=7, updated_at=1900.0)])
+        forge = FakeBranchForge(unknown={REPO})
+        journal_path = os.path.join(self.tmp, "journal.jsonl")
+        self.run_branch(
+            [(REPO, 7, "open")],
+            [(REPO, 7, "start")],
+            fake_tracker,
+            forge,
+            journal_path=journal_path,
+        )
+        with open(journal_path, encoding="utf-8") as handle:
+            events = [json.loads(line) for line in handle if line.strip()]
+        unknown_events = [entry for entry in events if entry.get("event") == "branch_unknown"]
+        self.assertEqual(len(unknown_events), 1)
+        self.assertEqual(unknown_events[0]["repos"], [REPO])
+
+    def test_known_branches_journal_an_empty_unknown_list(self):
+        fake_tracker = FakeTracker([reading(repo=REPO, number=7, updated_at=1900.0)])
+        forge = FakeBranchForge(green={REPO})
+        journal_path = os.path.join(self.tmp, "journal.jsonl")
+        self.run_branch(
+            [(REPO, 7, "open")],
+            [(REPO, 7, "start")],
+            fake_tracker,
+            forge,
+            journal_path=journal_path,
+        )
+        with open(journal_path, encoding="utf-8") as handle:
+            events = [json.loads(line) for line in handle if line.strip()]
+        unknown_events = [entry for entry in events if entry.get("event") == "branch_unknown"]
+        self.assertEqual(len(unknown_events), 1)
+        self.assertEqual(unknown_events[0]["repos"], [])
+
+
+class BranchGreenAutoMergeTest(unittest.TestCase):
+    def setUp(self):
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        tmp = tempfile.TemporaryDirectory(prefix="korapy-branch-merge-")
+        self.addCleanup(tmp.cleanup)
+        self.tmp = os.path.realpath(tmp.name)
+        self.sessions = os.path.join(self.tmp, "sessions")
+        os.environ["KORAPY_SESSIONS"] = self.sessions
+        os.environ["KORAPY_STATE"] = os.path.join(self.tmp, "state")
+        os.environ["KORAPY_CONFIG"] = os.path.join(self.tmp, "config")
+        self.db = os.path.join(self.tmp, "board.sqlite")
+        self.lock = os.path.join(self.tmp, "drive.lock")
+        self.policies = os.path.join(self.tmp, "policies")
+        os.makedirs(self.policies)
+
+    def test_red_blocks_auto_merge(self):
+        from korapy import reviewrecord
+        from tests.test_forge import FakeForge, make_pr
+        from tests.test_reviewrecord import prove_reviewer
+        from korapy.eligibility import LinkedPull
+
+        HEAD = "b" * 40
+        store = stored(self.db, [(REPO, 7, "open")])
+        self.addCleanup(store.close)
+        leaf = prove_reviewer("app", 7, "reviewer-1", self.sessions)
+        reviewrecord.write_record(
+            "app",
+            7,
+            HEAD,
+            reviewer="reviewer-1",
+            author="worker-1",
+            verdict="approve",
+            findings=[],
+            session=leaf,
+            sessions_root=self.sessions,
+        )
+        fake = FakeForge(
+            pulls=[
+                make_pr(repo=REPO, number=9, base_sha="a" * 40, head_sha=HEAD, body="Closes #7")
+            ],
+            files={(REPO, 9): ("tests/test_x.py",)},
+        )
+        merged = []
+
+        def merge_run(candidate):
+            merged.append(candidate)
+            return drive.MergeOutcome(merged=True, merge_sha="d" * 40)
+
+        out, err = io.StringIO(), io.StringIO()
+        code = drive_pass(
+            store,
+            self.lock,
+            out,
+            err,
+            found=[("blue", [(REPO, 7, "start")])],
+            policy_dir=self.policies,
+            fake_tracker=FakeTracker([reading(repo=REPO, number=7, updated_at=1900.0)]),
+            launcher=FakeLauncher(),
+            review_reader=lambda repo, number: {
+                "repo": "app",
+                "number": 7,
+                "commit": HEAD,
+                "reviewer": "reviewer-1",
+                "author": "worker-1",
+                "verdict": "approve",
+                "findings": [],
+            },
+            index_for=lambda repo, budget, *, merged_since=None: (
+                {7: (LinkedPull(number=9, state="open"),)},
+                1,
+                True,
+            ),
+            merge_run=merge_run,
+            merge_auto=True,
+            forge=FakeBranchForge(red={REPO}),
+            now=NOW,
+        )
+        _ = fake
+        self.assertEqual(code, 0)
+        self.assertEqual(merged, [])
+        self.assertIn("default branch", err.getvalue())
+
+    def test_unreadable_blocks_auto_merge(self):
+        from korapy import reviewrecord
+        from tests.test_reviewrecord import prove_reviewer
+        from korapy.eligibility import LinkedPull
+
+        HEAD = "b" * 40
+        store = stored(self.db, [(REPO, 7, "open")])
+        self.addCleanup(store.close)
+        leaf = prove_reviewer("app", 7, "reviewer-1", self.sessions)
+        reviewrecord.write_record(
+            "app",
+            7,
+            HEAD,
+            reviewer="reviewer-1",
+            author="worker-1",
+            verdict="approve",
+            findings=[],
+            session=leaf,
+            sessions_root=self.sessions,
+        )
+        merged = []
+
+        def merge_run(candidate):
+            merged.append(candidate)
+            return drive.MergeOutcome(merged=True, merge_sha="d" * 40)
+
+        out, err = io.StringIO(), io.StringIO()
+        code = drive_pass(
+            store,
+            self.lock,
+            out,
+            err,
+            found=[("blue", [(REPO, 7, "start")])],
+            policy_dir=self.policies,
+            fake_tracker=FakeTracker([reading(repo=REPO, number=7, updated_at=1900.0)]),
+            launcher=FakeLauncher(),
+            review_reader=lambda repo, number: {
+                "repo": "app",
+                "number": 7,
+                "commit": HEAD,
+                "reviewer": "reviewer-1",
+                "author": "worker-1",
+                "verdict": "approve",
+                "findings": [],
+            },
+            index_for=lambda repo, budget, *, merged_since=None: (
+                {7: (LinkedPull(number=9, state="open"),)},
+                1,
+                True,
+            ),
+            merge_run=merge_run,
+            merge_auto=True,
+            forge=FakeBranchForge(unreadable={REPO}),
+            now=NOW,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(merged, [])
+        self.assertIn("default branch", err.getvalue())
+
+    def _merge_harness(self, forge):
+        from korapy import reviewrecord
+        from tests.test_reviewrecord import prove_reviewer
+        from korapy.eligibility import LinkedPull
+
+        HEAD = "b" * 40
+        store = stored(self.db, [(REPO, 7, "open")])
+        self.addCleanup(store.close)
+        leaf = prove_reviewer("app", 7, "reviewer-1", self.sessions)
+        reviewrecord.write_record(
+            "app",
+            7,
+            HEAD,
+            reviewer="reviewer-1",
+            author="worker-1",
+            verdict="approve",
+            findings=[],
+            session=leaf,
+            sessions_root=self.sessions,
+        )
+        merged = []
+
+        def merge_run(candidate):
+            merged.append(candidate)
+            return drive.MergeOutcome(merged=True, merge_sha="d" * 40)
+
+        out, err = io.StringIO(), io.StringIO()
+        code = drive_pass(
+            store,
+            self.lock,
+            out,
+            err,
+            found=[("blue", [(REPO, 7, "start")])],
+            policy_dir=self.policies,
+            fake_tracker=FakeTracker([reading(repo=REPO, number=7, updated_at=1900.0)]),
+            launcher=FakeLauncher(),
+            review_reader=lambda repo, number: {
+                "repo": "app",
+                "number": 7,
+                "commit": HEAD,
+                "reviewer": "reviewer-1",
+                "author": "worker-1",
+                "verdict": "approve",
+                "findings": [],
+            },
+            index_for=lambda repo, budget, *, merged_since=None: (
+                {7: (LinkedPull(number=9, state="open"),)},
+                1,
+                True,
+            ),
+            merge_run=merge_run,
+            merge_auto=True,
+            forge=forge,
+            now=NOW,
+        )
+        return code, out, err, merged
+
+    def test_green_allows_auto_merge(self):
+        code, _out, err, merged = self._merge_harness(FakeBranchForge(green={REPO}))
+        self.assertEqual(code, 0)
+        self.assertEqual(len(merged), 1)
+        self.assertNotIn("default branch", err.getvalue())
+
+    def test_unknown_allows_auto_merge(self):
+        code, _out, err, merged = self._merge_harness(FakeBranchForge(unknown={REPO}))
+        self.assertEqual(code, 0)
+        self.assertEqual(len(merged), 1)
+        self.assertNotIn("auto-merge paused", err.getvalue())
+
+    def test_red_blocks_only_that_repo_merge(self):
+        from tests.test_forge import FakeForge
+
+        fake = FakeForge(branch_green={REPO: False, OTHER: True})
+        result, calls = drive.branch_green_map([REPO, OTHER], fake, cache={})
+        self.assertEqual(result, {REPO: False, OTHER: True})
+        self.assertEqual(calls, 2)
+
+
+def check_runs_payload(*runs):
+    """A check-runs answer from (status, conclusion) pairs."""
+    return {
+        "total_count": len(runs),
+        "check_runs": [{"status": status, "conclusion": conclusion} for status, conclusion in runs],
+    }
+
+
+class DefaultBranchGreenAdapterTest(unittest.TestCase):
+    def run_branch(self, branch="master", state="success", posted=0, runs=(), pages=None):
+        calls = []
+
+        def run(args):
+            calls.append(list(args))
+            key = tuple(args)
+            if key == ("api", "repos/acme/app", "--jq", ".default_branch"):
+                return branch
+            if key == ("api", "repos/acme/app/commits/master/status"):
+                return json.dumps({"state": state, "statuses": [{"state": "success"}] * posted})
+            wanted = [list(runs)] if pages is None else [list(page) for page in pages]
+            for index, page_runs in enumerate(wanted, start=1):
+                if key == (
+                    "api",
+                    f"repos/acme/app/commits/master/check-runs?per_page=100&page={index}",
+                ):
+                    return json.dumps(check_runs_payload(*page_runs))
+            raise AssertionError(f"unexpected call {args}")
+
+        result = ghforge.GithubForge(run).default_branch_green("acme/app")
+        return result, calls
+
+    def test_success_with_no_checks_is_green(self):
+        green, calls = self.run_branch(state="success", posted=1, runs=())
+        self.assertTrue(green)
+        self.assertEqual(len(calls), 3)
+
+    def test_success_with_passing_runs_is_green(self):
+        green, calls = self.run_branch(
+            state="success",
+            posted=2,
+            runs=[("completed", "success"), ("completed", "neutral"), ("completed", "skipped")],
+        )
+        self.assertTrue(green)
+        self.assertEqual(len(calls), 3)
+
+    def test_success_with_pending_run_is_red(self):
+        green, _ = self.run_branch(
+            state="success",
+            posted=1,
+            runs=[("completed", "success"), ("in_progress", None)],
+        )
+        self.assertFalse(green)
+
+    def test_success_with_failing_run_is_red(self):
+        green, _ = self.run_branch(
+            state="success",
+            posted=1,
+            runs=[("completed", "success"), ("completed", "failure")],
+        )
+        self.assertFalse(green)
+
+    def test_failure_with_green_runs_is_red(self):
+        green, calls = self.run_branch(state="failure", posted=2, runs=[("completed", "success")])
+        self.assertFalse(green)
+        self.assertEqual(len(calls), 2)
+
+    def test_error_with_green_runs_is_red(self):
+        green, calls = self.run_branch(state="error", posted=1, runs=[("completed", "success")])
+        self.assertFalse(green)
+        self.assertEqual(len(calls), 2)
+
+    def test_pending_with_posted_statuses_is_red(self):
+        green, calls = self.run_branch(state="pending", posted=2, runs=())
+        self.assertFalse(green)
+        self.assertEqual(len(calls), 2)
+
+    def test_pending_without_statuses_defers_to_passing_runs(self):
+        green, calls = self.run_branch(state="pending", posted=0, runs=[("completed", "success")])
+        self.assertTrue(green)
+        self.assertEqual(len(calls), 3)
+
+    def test_pending_without_statuses_and_failing_run_is_red(self):
+        green, _ = self.run_branch(state="pending", posted=0, runs=[("completed", "failure")])
+        self.assertFalse(green)
+
+    def test_pending_without_statuses_or_runs_is_unknown(self):
+        green, calls = self.run_branch(state="pending", posted=0, runs=())
+        self.assertIsNone(green)
+        self.assertEqual(len(calls), 3)
+
+    def test_no_signal_shapes(self):
+        """Empty, all-pending, one-red and all-green check-run lists.
+
+        With a pending status carrying no posted statuses the runs
+        decide: no runs at all is unknown (never pauses), a pending
+        or failing run is red, and all green is green.
+        """
+        cases = [
+            ((), None),
+            ([("in_progress", None), ("queued", None)], False),
+            ([("completed", "success"), ("completed", "failure")], False),
+            ([("completed", "success"), ("completed", "neutral")], True),
+        ]
+        for runs, want in cases:
+            with self.subTest(runs=runs):
+                green, _ = self.run_branch(state="pending", posted=0, runs=runs)
+                self.assertIs(green, want)
+
+    def test_success_without_runs_stays_green(self):
+        green, _ = self.run_branch(state="success", posted=0, runs=())
+        self.assertTrue(green)
+
+    def test_expected_without_statuses_defers_to_runs(self):
+        green, _ = self.run_branch(state="expected", posted=0, runs=[("completed", "success")])
+        self.assertTrue(green)
+
+    def test_pending_without_status_list_is_forge_error(self):
+        def run(args):
+            key = tuple(args)
+            if key == ("api", "repos/acme/app", "--jq", ".default_branch"):
+                return "master"
+            if key == ("api", "repos/acme/app/commits/master/status"):
+                return json.dumps({"state": "pending"})
+            raise AssertionError(f"unexpected call {args}")
+
+        with self.assertRaises(forgeiface.ForgeError):
+            ghforge.GithubForge(run).default_branch_green("acme/app")
+
+    def test_full_first_page_reads_the_second(self):
+        first = [("completed", "success")] * 100
+        green, calls = self.run_branch(state="success", posted=1, pages=[first, []])
+        self.assertTrue(green)
+        self.assertEqual(len(calls), 4)
+
+    def test_red_run_past_the_first_page_is_red(self):
+        first = [("completed", "success")] * 100
+        green, calls = self.run_branch(
+            state="success", posted=1, pages=[first, [("completed", "failure")]]
+        )
+        self.assertFalse(green)
+        self.assertEqual(len(calls), 4)
+
+    def test_red_first_page_skips_the_second(self):
+        first = [("completed", "failure")] + [("completed", "success")] * 99
+        green, calls = self.run_branch(
+            state="success", posted=1, pages=[first, [("completed", "success")]]
+        )
+        self.assertFalse(green)
+        self.assertEqual(len(calls), 3)
+
+    def test_branch_name_is_cached_within_the_forge(self):
+        calls = []
+
+        def run(args):
+            calls.append(list(args))
+            key = tuple(args)
+            if key == ("api", "repos/acme/app", "--jq", ".default_branch"):
+                return "master"
+            if key == ("api", "repos/acme/app/commits/master/status"):
+                return json.dumps({"state": "success", "statuses": [{"state": "success"}]})
+            if key == (
+                "api",
+                "repos/acme/app/commits/master/check-runs?per_page=100&page=1",
+            ):
+                return json.dumps(check_runs_payload())
+            raise AssertionError(f"unexpected call {args}")
+
+        gate = ghforge.GithubForge(run)
+        self.assertTrue(gate.default_branch_green("acme/app"))
+        self.assertTrue(gate.default_branch_green("acme/app"))
+        branch_reads = [
+            call for call in calls if call == ["api", "repos/acme/app", "--jq", ".default_branch"]
+        ]
+        self.assertEqual(len(branch_reads), 1)
+        self.assertEqual(len(calls), 5)
+
+    def test_bad_check_runs_shape_is_forge_error(self):
+        def run(args):
+            key = tuple(args)
+            if key == ("api", "repos/acme/app", "--jq", ".default_branch"):
+                return "master"
+            if key == ("api", "repos/acme/app/commits/master/status"):
+                return json.dumps({"state": "success"})
+            if key == (
+                "api",
+                "repos/acme/app/commits/master/check-runs?per_page=100&page=1",
+            ):
+                return json.dumps({"check_runs": [{"status": "completed"}]})
+            raise AssertionError(f"unexpected call {args}")
+
+        with self.assertRaises(forgeiface.ForgeError):
+            ghforge.GithubForge(run).default_branch_green("acme/app")
+
+    def test_bad_repo_is_forge_error(self):
+        with self.assertRaises(forgeiface.ForgeError):
+            ghforge.GithubForge(lambda args: "").default_branch_green("not-a-repo")
+
+    def test_runner_failure_is_forge_error(self):
+        def run(args):
+            raise RuntimeError("boom")
+
+        with self.assertRaises(forgeiface.ForgeError):
+            ghforge.GithubForge(run).default_branch_green("acme/app")
+
+    def test_branch_map_caches_one_read_per_repo(self):
+        from tests.test_forge import FakeForge
+
+        fake = FakeForge(branch_green={REPO: True, OTHER: False})
+        cache: dict = {}
+        first, first_calls = drive.branch_green_map([REPO, OTHER], fake, cache=cache)
+        second, second_calls = drive.branch_green_map([REPO, OTHER], fake, cache=cache)
+        self.assertEqual(first, {REPO: True, OTHER: False})
+        self.assertEqual(second, first)
+        self.assertEqual(first_calls, 2)
+        self.assertEqual(second_calls, 0)
+        self.assertEqual(sorted(fake.branch_requested), [REPO, OTHER])
+
+    def test_branch_map_unreadable_is_none(self):
+        from tests.test_forge import FakeForge
+
+        fake = FakeForge()
+        result, calls = drive.branch_green_map([REPO], fake, cache={})
+        self.assertEqual(result, {REPO: None})
+        self.assertEqual(calls, 1)
+
+    def test_branch_map_unknown_is_sentinel(self):
+        from tests.test_forge import FakeForge
+
+        fake = FakeForge(branch_green={REPO: None})
+        cache: dict = {}
+        result, calls = drive.branch_green_map([REPO], fake, cache=cache)
+        self.assertEqual(result, {REPO: drive.BRANCH_UNKNOWN})
+        self.assertEqual(calls, 1)
+        again, again_calls = drive.branch_green_map([REPO], fake, cache=cache)
+        self.assertEqual(again, {REPO: drive.BRANCH_UNKNOWN})
+        self.assertEqual(again_calls, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

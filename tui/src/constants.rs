@@ -38,4 +38,17 @@ mod tests {
         assert_eq!(POLL_BACKOFF_MAX_S, 30);
         assert_eq!(MISSED_DIM_AFTER, 3);
     }
+
+    #[test]
+    fn version_names_the_crate_and_the_built_for_pair() {
+        // T6: `--version` prints the crate version plus the API and
+        // schema pair the binary was built against, so an operator
+        // can see a stale TUI before its footer warns them. The
+        // line is fully literal on purpose: a crate bump or a
+        // schema bump must fail this test until the constants move
+        // with it (the Python `tests/test_tui_contract.py` pins
+        // them against the server as well).
+        let line = version_string();
+        assert_eq!(line, "korapy-tui 0.1.0 (api 1 schema 11)");
+    }
 }
