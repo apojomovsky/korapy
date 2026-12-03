@@ -52,6 +52,10 @@ pub fn is_dimmed(missed: u32) -> bool {
 /// Whether a plain document value is the server's bare failure body,
 /// mirroring the web's `isErrorSection`: any single-key `{"error"}`
 /// body, with the detail when the value carries a readable string.
+/// This is wider than `Section`, which only accepts a string error
+/// (a non-string `{"error"}` body fails the whole snapshot parse):
+/// the web's check is untyped too, and the current server always
+/// stringifies the detail, so the gap is unreachable in practice.
 fn value_is_error(value: &serde_json::Value) -> Option<String> {
     let body = value.as_object()?;
     if body.len() != 1 {
@@ -81,17 +85,23 @@ fn drive_paused(snapshot: &Snapshot) -> bool {
 }
 
 /// The loop chip from the holds loop record, the drive record and
-/// the plan countdown: paused names the pause, running names the
-/// next pass. A panel with no reading carries no chip, never a
-/// guessed one.
-pub fn loop_chip(holds: &Holds, plan: &Plan, drive_holds_pause: bool) -> Option<String> {
-    if holds.loop_state.paused == Some(true)
-        || holds.loop_state.frozen == Some(true)
-        || drive_holds_pause
-    {
+/// the plan countdown, mirroring the web `loopChip` order: a
+/// paused or frozen loop names the pause, then a paused drive,
+/// and only the running countdown reads `plan`. A panel with no
+/// reading carries no chip, never a guessed one.
+pub fn loop_chip(
+    holds: Option<&Holds>,
+    plan: Option<&Plan>,
+    drive_holds_pause: bool,
+) -> Option<String> {
+    let loop_paused = holds.is_some_and(|holds| {
+        holds.loop_state.paused == Some(true) || holds.loop_state.frozen == Some(true)
+    });
+    if loop_paused || drive_holds_pause {
         return Some(words::LOOP_PAUSED.to_string());
     }
-    plan.next_pass_in_s.map(words::loop_running_chip)
+    plan.and_then(|plan| plan.next_pass_in_s)
+        .map(words::loop_running_chip)
 }
 
 /// The chip line: the loop chip plus every limits verdict chip the
@@ -100,10 +110,12 @@ pub fn loop_chip(holds: &Holds, plan: &Plan, drive_holds_pause: bool) -> Option<
 /// stays off the screen, like the web's verdict filter.
 pub fn chip_line(snapshot: &Snapshot) -> String {
     let mut chips: Vec<String> = Vec::new();
-    if let (Some(holds), Some(plan)) = (snapshot.holds.as_ref(), snapshot.plan.as_ref()) {
-        if let Some(chip) = loop_chip(holds, plan, drive_paused(snapshot)) {
-            chips.push(format!("[{chip}]"));
-        }
+    if let Some(chip) = loop_chip(
+        snapshot.holds.as_ref(),
+        snapshot.plan.as_ref(),
+        drive_paused(snapshot),
+    ) {
+        chips.push(format!("[{chip}]"));
     }
     if let Some(limits) = snapshot.limits.as_ref() {
         for chip in &limits.verdict {
@@ -383,6 +395,158 @@ mod t4_tests {
     }
 
     #[test]
+    fn every_error_section_parses_and_reports_like_the_web() {
+        // The nine `ERROR_SECTIONS` from `snapshot.py`: each must
+        // deserialize as the error variant, never a parse failure.
+        // Eight of them print a data-problem line; `projects` prints
+        // none, matching the web Home view whose `HOME_SECTIONS`
+        // list (the parity test above) names no `projects` either.
+        // `github` is a panel section, but the web checks it for an
+        // error body too, so the TUI names it through the same rule.
+        for section in [
+            "agents",
+            "quota",
+            "capacity",
+            "resources",
+            "disk",
+            "drive",
+            "tickets",
+            "projects",
+            "needs_you",
+            "github",
+        ] {
+            let doc = fixture_with_error(section);
+            let problems = data_problem_lines(&doc);
+            if section == "projects" {
+                assert!(
+                    doc.section_is_error(section),
+                    "{section} error body parses as the error variant"
+                );
+                assert!(
+                    problems.iter().all(|line| !line.contains(section)),
+                    "{section} names no line like the web, got {problems:?}"
+                );
+            } else {
+                assert!(
+                    problems.iter().any(|line| line.contains(section)),
+                    "{section} error names its section, got {problems:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_panel_section_reads_unknown_without_a_data_problem() {
+        // The five `PANEL_SECTIONS` from `snapshot.py` never error:
+        // each unknown shape parses and prints no data-problem line.
+        let cases: [(&str, serde_json::Value); 5] = [
+            (
+                "attention",
+                serde_json::json!({
+                    "state": "unknown",
+                    "needs_decision": "unknown",
+                    "ready_to_merge": "unknown",
+                    "research": "unknown",
+                    "doctor_failing": "unknown",
+                    "held_attention": "unknown",
+                    "items": "unknown",
+                }),
+            ),
+            (
+                "plan",
+                serde_json::json!({
+                    "state": "unknown",
+                    "next": "unknown",
+                    "waits": "unknown",
+                    "next_pass_in_s": "unknown",
+                }),
+            ),
+            (
+                "github",
+                serde_json::json!({"buckets": {"rest": null, "graphql": null}}),
+            ),
+            (
+                "holds",
+                serde_json::json!({"loop": {"paused": "unknown", "frozen": "unknown"}}),
+            ),
+            ("limits", serde_json::Value::Null),
+        ];
+        for (section, body) in cases {
+            let text =
+                std::fs::read_to_string(repo_root().join("docs/assets/dashboard-fixture.json"))
+                    .expect("fixture reads");
+            let mut value: serde_json::Value = serde_json::from_str(&text).expect("fixture parses");
+            value[section] = body;
+            let doc: Snapshot = serde_json::from_value(value).expect("unknown shape parses");
+            // `limits` reads as missing here, which is its unknown
+            // shape: every card shows the no-reading value.
+            if section == "limits" {
+                assert!(doc.limits.is_none(), "limits reads as missing");
+            }
+            let problems = data_problem_lines(&doc);
+            assert!(
+                problems.iter().all(|line| !line.contains(section)),
+                "{section} unknown names no line, got {problems:?}"
+            );
+        }
+        // The unknown `limits` shape leaves all four cards without a
+        // reading, and the loop chip without a paused drive or loop
+        // still names the plan countdown.
+        let text = std::fs::read_to_string(repo_root().join("docs/assets/dashboard-fixture.json"))
+            .expect("fixture reads");
+        let mut value: serde_json::Value = serde_json::from_str(&text).expect("fixture parses");
+        value["limits"] = serde_json::Value::Null;
+        let doc: Snapshot = serde_json::from_value(value).expect("missing limits parses");
+        let lines = limit_lines(&doc);
+        assert!(
+            lines.iter().all(|line| line.ends_with(words::NOT_REPORTED)),
+            "unknown limits read as no reading, got {lines:?}"
+        );
+        assert_eq!(
+            chip_line(&doc),
+            "[Loop running, next pass in 3 min]",
+            "unknown limits keep the loop countdown"
+        );
+    }
+
+    #[test]
+    fn a_paused_loop_without_a_plan_still_chips_paused() {
+        // The web `loopChip` names the holds pause before it ever
+        // reads `plan`: a missing plan section must not drop the
+        // paused chip.
+        let text = std::fs::read_to_string(repo_root().join("docs/assets/dashboard-fixture.json"))
+            .expect("fixture reads");
+        let mut value: serde_json::Value = serde_json::from_str(&text).expect("fixture parses");
+        value["holds"]["loop"]["paused"] = serde_json::json!(true);
+        value["plan"] = serde_json::Value::Null;
+        let doc: Snapshot = serde_json::from_value(value).expect("plan-less pause parses");
+        assert!(doc.plan.is_none(), "plan reads as missing");
+        let line = chip_line(&doc);
+        assert!(
+            line.contains("[Loop paused]") && !line.contains("next pass"),
+            "paused loop with no plan still chips paused, got {line:?}"
+        );
+    }
+
+    #[test]
+    fn a_paused_drive_without_holds_still_chips_paused() {
+        // Same rule for the drive pause when `holds` itself is
+        // missing: the web names the pause with no plan needed.
+        let text = std::fs::read_to_string(repo_root().join("docs/assets/dashboard-fixture.json"))
+            .expect("fixture reads");
+        let mut value: serde_json::Value = serde_json::from_str(&text).expect("fixture parses");
+        value["holds"] = serde_json::Value::Null;
+        value["drive"]["paused"] = serde_json::json!(true);
+        let doc: Snapshot = serde_json::from_value(value).expect("holds-less pause parses");
+        assert!(doc.holds.is_none(), "holds reads as missing");
+        let line = chip_line(&doc);
+        assert!(
+            line.contains("[Loop paused]") && !line.contains("next pass"),
+            "paused drive with no holds still chips paused, got {line:?}"
+        );
+    }
+
+    #[test]
     fn panes_stay_readable_but_dimmed_after_three_missed_polls() {
         assert!(!is_dimmed(2), "two missed polls stay bright");
         assert!(is_dimmed(3), "three missed polls dim the panes");
@@ -403,7 +567,9 @@ mod t4_tests {
         let text = std::fs::read_to_string(repo_root().join("src/korapy/web/next/home.js"))
             .expect("home.js reads");
         let start = text.find("HOME_SECTIONS").expect("HOME_SECTIONS named");
-        let slice = &text[start..(start + 800).min(text.len())];
+        let rest = &text[start..];
+        let end = rest.find(']').expect("HOME_SECTIONS closes");
+        let slice = &rest[..end];
         for section in HOME_SECTIONS {
             assert!(
                 slice.contains(&format!("\"{section}\"")),

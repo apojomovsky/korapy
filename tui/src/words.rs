@@ -91,8 +91,6 @@ pub const CARD_GITHUB: &str = "github";
 pub const CARD_SLOTS: &str = "slots";
 /// The Limits card labels, one per metered card (T4 owns the lines).
 pub const CARD_DISK: &str = "disk";
-/// The Limits pane title (T4 owns its sentences).
-pub const LIMITS_TITLE: &str = "Limits";
 /// The pipeline counts label (T4 owns the counts).
 pub const PIPELINE_LABEL: &str = "pipeline";
 /// The no-reading value, reusing the web's words.
@@ -216,7 +214,6 @@ mod tests {
             PEEK_HELD,
             TERMINAL_TOO_SMALL,
             MOVE_WORD,
-            LIMITS_TITLE,
             PIPELINE_LABEL,
             NOT_REPORTED,
             DATA_PROBLEM,
@@ -250,7 +247,6 @@ mod tests {
             PEEK_TITLE.to_string(),
             NO_SNAPSHOT_YET.to_string(),
             UNKNOWN_HOST.to_string(),
-            LIMITS_TITLE.to_string(),
             PIPELINE_LABEL.to_string(),
             NOT_REPORTED.to_string(),
             DATA_PROBLEM.to_string(),
