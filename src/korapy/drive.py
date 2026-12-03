@@ -512,10 +512,10 @@ def branch_green_map(repos, gate_forge, cache=None) -> tuple:
     and merges on red and unreadable, and open for resumes, for
     unknown and for running. Never raises. ``calls`` counts the gate
     reads this call spent (one per repository), so the pass summary
-    can show them; each read fans out to up to three GitHub API calls
-    (the repo object for the default-branch name, the combined
-    status, the check runs), with the branch-name read cached on the
-    forge within the pass. With no forge no reads happen and the
+    can show them; each read fans out to one repo-object read for
+    the default-branch name, one combined-status read, and one
+    check-runs page per 100 runs on the head. With no forge no reads
+    happen and the
     result is empty; both passes only call this when a forge is
     present, so an empty result here never reaches the gate (the
     gate's disabled state is ``branch_green=None``, never ``{}``).
@@ -2503,8 +2503,9 @@ def render(
     separately, and skipped rows count toward no kind. The summary
     also names the GitHub calls the pulls lookup spent (`pulls
     calls`) and the default-branch gate reads spent (`branch-green
-    calls`, one gate read per repository, each fanning out to up to
-    three API calls), so a listing regression is visible at once,
+    calls`, one gate read per repository, each fanning out to one
+    repo-object read, one combined-status read, and one check-runs
+    page per 100 runs), so a listing regression is visible at once,
     and flags a lookup that hit its cap (`pulls lookup limited`).
     After the summary, one `default branch:` line names every driven
     repository's reading (green, red, running, unreadable, unknown)
@@ -3790,7 +3791,10 @@ def sync_all(
     the gate's linked-pull map spends); ``audit_per_pass`` caps the
     rolling audit's re-reads per repo (None reads the
     ``sync.audit_per_pass`` host setting, 0 or less disables the
-    audit). ``rest_budget`` (None spends uncapped) stops the walk
+    audit; a broken host setting fails the pass as a configuration
+    error by design, named in the store line (see
+    `sync.rolling_audit_limit`). ``rest_budget``
+    (None spends uncapped) stops the walk
     between repos once the pass spent its ``drive.rest_max_calls``
     budget: skipped repos keep their rows and their cursors, so the
     rest carries to the next pass. A budget-skipped repo is not marked
@@ -3875,7 +3879,11 @@ def sync_all(
         except settings.SettingsError as err:
             # The host setting is unreadable, so no repo can audit:
             # report it as the pass's store line (exit 4 with nothing
-            # synced) instead of raising past the caller.
+            # synced) instead of raising past the caller. Falling back
+            # to the default here could not keep the pass alive: one
+            # broken value fails every settings load (see
+            # `sync.rolling_audit_limit`), so the pass fails fast with
+            # the setting named instead of degrading silently.
             return 0, [], [str(err)], [], [], [], (), (), (), ()
     if driven is None:
         targets = [(None, repo) for repo in sorted(repos)]

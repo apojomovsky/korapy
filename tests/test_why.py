@@ -15,7 +15,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from korapy import admission, board, drive, drivehub, prompts, reviewrecord
+from korapy import admission, board, drive, drivehub, pressure, prompts, reviewrecord
 from korapy import projects as projects_mod
 from korapy import why
 
@@ -629,6 +629,92 @@ class ProductionSetupPauseTest(unittest.TestCase):
             setup = why._production_setup()
         self.assertEqual(setup.paused, "protect the budget")
         self.assertEqual(seen["hard_path"], drive.hard_pause_path())
+
+
+class DrivePlanJsonCmdTest(unittest.TestCase):
+    """`cmd_drive` threads `--plan --json` through to the JSON plan. Fakes only.
+
+    The store, host config, project registry and ops root are real
+    files in temporary directories; the seeded row stands for
+    tracker-synced state (`--plan` never contacts a tracker). The
+    systemd seam reads empty, the branch gate reads green, and the
+    load gate reads quiet, so the hermetic pass starts the candidate.
+    The JSON document stays on stdout while the sync-order line stays
+    on stderr, so a future edit moving the note onto stdout (or
+    dropping the `as_json` thread-through) fails here instead of
+    passing the `run_pass`-level tests.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-why-plan-cmd-")
+        self.addCleanup(self.tmp.cleanup)
+        self.state = os.path.join(self.tmp.name, "state")
+        self.config = os.path.join(self.tmp.name, "config")
+        self.ops = os.path.join(self.tmp.name, "ops")
+        os.makedirs(os.path.join(self.config, "projects.d"))
+        os.makedirs(self.ops)
+        store = stored(os.path.join(self.state, "board.sqlite"), [("acme/app", 7, "open")])
+        store.close()
+        with open(os.path.join(self.ops, "korapy.toml"), "w", encoding="utf-8") as handle:
+            handle.write('[[repo]]\nname = "app"\ntracker.repo = "acme/app"\n')
+        with open(os.path.join(self.ops, "policy.py"), "w", encoding="utf-8") as handle:
+            handle.write(policy_source([("acme/app", 7, "start")]))
+        with open(
+            os.path.join(self.config, "projects.d", "blue.toml"), "w", encoding="utf-8"
+        ) as handle:
+            handle.write(
+                "name = 'blue'\n"
+                "unit_prefix = 'blue-agent-'\n"
+                f"root = {self.ops!r}\n"
+                "eligibility = 'policy.py:eligible'\n"
+            )
+        env_patch = mock.patch.dict(
+            os.environ, {"KORAPY_STATE": self.state, "KORAPY_CONFIG": self.config}
+        )
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        units_patch = mock.patch("korapy.units.list_units", return_value=[])
+        units_patch.start()
+        self.addCleanup(units_patch.stop)
+        all_patch = mock.patch("korapy.units.list_all", return_value=[])
+        all_patch.start()
+        self.addCleanup(all_patch.stop)
+        branch_patch = mock.patch.object(
+            drive,
+            "branch_green_map",
+            side_effect=lambda repos, forge=None, cache=None: (
+                dict.fromkeys(repos, True),
+                0,
+            ),
+        )
+        branch_patch.start()
+        self.addCleanup(branch_patch.stop)
+        quiet = mock.patch(
+            "korapy.pressure.production_read",
+            return_value=pressure.Reading(load_per_cpu=0.1, mem_available_pct=80.0),
+        )
+        quiet.start()
+        self.addCleanup(quiet.stop)
+
+    def test_plan_json_through_cmd_drive(self):
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.object(drive.sys, "stdout", out),
+            mock.patch.object(drive.sys, "stderr", err),
+        ):
+            code = drivehub.cmd_drive(argparse.Namespace(plan=True, json=True, drive_verb=None))
+        self.assertEqual(code, 0)
+        doc = json.loads(out.getvalue())
+        self.assertEqual(doc["label"], "plan")
+        self.assertEqual(len(doc["candidates"]), 1)
+        row = doc["candidates"][0]
+        self.assertEqual(
+            (row["project"], row["repo"], row["number"], row["verdict"]),
+            ("blue", "acme/app", 7, "start"),
+        )
+        self.assertIn("reason", row)
+        self.assertIn("pulls_calls", doc)
+        self.assertNotIn("candidates", err.getvalue())
 
 
 class DriveJsonAloneTest(unittest.TestCase):
