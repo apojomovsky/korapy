@@ -20,7 +20,7 @@ example uses `example.com`, `suite@korapy.invalid`, `host-1`,
 
 ## 0. Scope and non-goals
 
-The problem: korapy has 194 `tests/test_*.py` modules and about 9,886
+The problem: korapy has 194 `tests/test_*.py` modules and about 9,889
 `def test` methods (counted with `grep -c` at design time),
 stdlib `unittest` only, run by `make check` (lint, type check,
 then the suite on 3.11 and 3.14 in parallel via `test-matrix`).
