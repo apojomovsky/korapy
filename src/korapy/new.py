@@ -521,8 +521,9 @@ def _resolved_hold_label(ops_root, entry_name):
 
     `init.apply` just wrote the ops root, so the read normally answers
     the entry's configured label (including a `--set
-    board.hold_label=` value). The read runs twice: a transient failure
-    right after the write retries once before giving up. `label` is
+    board.hold_label=` value). Only a transient `OSError` right after
+    the write retries once before giving up: a `SettingsError` or
+    `PathError` is deterministic and fails fast. `label` is
     None on failure and reads as the default at ensure time; `problem`
     is None on success, else the failure text the caller reports beside
     the bootstrap report instead of failing silent to the default (the
@@ -533,7 +534,9 @@ def _resolved_hold_label(ops_root, entry_name):
     for _ in range(2):
         try:
             return settings.load(root=ops_root, repo=entry_name)["board.hold_label"], None
-        except (settings.SettingsError, paths.PathError, OSError) as err:
+        except (settings.SettingsError, paths.PathError) as err:
+            return None, str(err)
+        except OSError as err:
             last = err
     return None, str(last)
 
