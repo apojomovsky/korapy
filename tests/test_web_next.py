@@ -364,6 +364,24 @@ class NextSourceDiscipline(unittest.TestCase):
         shell = next_bytes("index.html").decode("utf-8")
         self.assertIn('role="alert"', shell)
 
+    def test_needs_token_banner_names_stale_data(self):
+        # A 401 after good polls leaves the last snapshot on screen,
+        # so the banner must not read as if there were no data: with
+        # a stale snapshot it names its age, like the unreachable
+        # branch does, and keeps the paste-it wording for no data.
+        app = next_bytes("app.js").decode("utf-8")
+        body = function_body(app, "renderOffline")
+        needs = body.find("state.needsToken")
+        self.assertGreater(needs, -1, "renderOffline names the 401 branch")
+        branch = body[needs : body.find("} else if", needs)]
+        self.assertIn(
+            "snapshotNowS",
+            branch,
+            "the 401 branch keeps stale data on screen, so it names its age",
+        )
+        self.assertIn("formatSpan(state.ageS)", branch)
+        self.assertIn("Choose Token to paste it.", body)
+
     def test_freshness_uses_the_fixture_time_not_just_now(self):
         shell = next_bytes("index.html").decode("utf-8")
         app = next_bytes("app.js").decode("utf-8")
