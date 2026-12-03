@@ -191,9 +191,14 @@ def run_with_reset_wait(run, args, *, budget_s, now, sleep, stop=None) -> str:
     count against it too. The reset wait runs in `_PACING_NAP_S`-sized
     naps through the injected `sleep`, and stops at the stop flag
     (`stop`, defaulting to the `gh` seam's flag) the way pacer waits
-    do, so a stop during a long reset wait ends within one nap. A
-    success after waiting reports the waited seconds on stderr; the
-    return is the successful call's stdout.
+    do, so a stop during a long reset wait ends within one nap. That
+    flag governs the reset naps only: naps inside the retried `run`
+    itself still consult only the global seam flag, so a
+    caller-supplied `stop` never interrupts an inner pacer wait (up
+    to the pacer cap). A success after waiting reports the
+    reset-wait seconds on stderr: the reset naps only, not the inner
+    pacer naps the bound also consumed. The return is the successful
+    call's stdout.
     """
     stopped = stop if stop is not None else stop_requested
     start = now()

@@ -39,8 +39,9 @@ OK, UNREACHABLE, USAGE = 0, 3, 4
 #: Version 6 adds the `tickets` section: one pipeline stage per open
 #: ticket (plus tickets closed today) from the board store and local
 #: records only.
-#: Version 6 adds the `github` request-budget section: the last
-#: recorded rate-limit reading per bucket plus the pacer cooldown.
+#: The `github` request-budget section joined version 6 additively
+#: (no bump): the last recorded rate-limit reading per bucket plus
+#: the pacer cooldown.
 #: Version 7 adds the `needs_you` section: what needs the human across
 #: every registered project, plus the one-sentence verdict.
 #: Version 7 adds the `held_attention` rows to `attention`: the open

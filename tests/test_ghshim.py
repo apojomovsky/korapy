@@ -75,14 +75,14 @@ class FakePacer:
         self.charged_resources = []
         self.cooldowns = []
 
-    def acquire(self, cost=gh.GRAPHQL_CALL_COST, resource=None, priority=None):
+    def acquire(self, *, cost=gh.GRAPHQL_CALL_COST, resource=None, priority=None):
         if self.error is not None:
             raise self.error
         self.acquired.append(cost)
         self.resources.append(resource)
         self.priorities.append(priority)
 
-    def charge(self, cost, resource="graphql", priority=None):
+    def charge(self, *, cost, resource="graphql", priority=None):
         self.charged.append(cost)
         self.charged_resources.append(resource)
 
@@ -556,15 +556,21 @@ class PacingCapTest(unittest.TestCase):
     def test_before_charges_the_cost_without_a_cap(self):
         pacer = FakePacer()
         with mock.patch.object(gh, "_pacer", return_value=pacer):
-            _, capped = ghshim.pace_before(3.0)
+            _, capped = ghshim.pace_before(cost=3.0)
         self.assertFalse(capped)
         self.assertEqual(pacer.acquired, [3.0])
         self.assertEqual(pacer.charged, [])
 
+    def test_before_rejects_positional_cost_and_resource(self):
+        # The pacer seam spells cost and resource keyword-only, so a
+        # positional pass fails fast instead of pacing the wrong bucket.
+        with self.assertRaises(TypeError):
+            ghshim.pace_before(3.0, "core")  # ty: ignore[missing-argument, too-many-positional-arguments]
+
     def test_before_caps_and_still_charges_the_cost(self):
         pacer = FakePacer(error=gh.GhError("unavailable", "x"))
         with mock.patch.object(gh, "_pacer", return_value=pacer):
-            waited, capped = ghshim.pace_before(5.0)
+            waited, capped = ghshim.pace_before(cost=5.0)
         self.assertTrue(capped)
         self.assertEqual(pacer.charged, [5.0])
         self.assertGreaterEqual(waited, 0.0)
@@ -580,14 +586,14 @@ class PacingCapTest(unittest.TestCase):
             with self.subTest(argv=argv):
                 pacer = FakePacer()
                 with mock.patch.object(gh, "_pacer", return_value=pacer):
-                    _, capped = ghshim.pace_before(3.0, ghshim.resource_for(argv))
+                    _, capped = ghshim.pace_before(cost=3.0, resource=ghshim.resource_for(argv))
                 self.assertFalse(capped)
                 self.assertEqual(pacer.resources, [want])
 
     def test_cap_path_charges_the_same_resource(self):
         pacer = FakePacer(error=gh.GhError("unavailable", "x"))
         with mock.patch.object(gh, "_pacer", return_value=pacer):
-            _, capped = ghshim.pace_before(5.0, "core")
+            _, capped = ghshim.pace_before(cost=5.0, resource="core")
         self.assertTrue(capped)
         self.assertEqual(pacer.charged_resources, ["core"])
 
@@ -596,7 +602,7 @@ class PacingCapTest(unittest.TestCase):
         # the loop-class loop reads stop at.
         pacer = FakePacer()
         with mock.patch.object(gh, "_pacer", return_value=pacer):
-            _, capped = ghshim.pace_before(3.0)
+            _, capped = ghshim.pace_before(cost=3.0)
         self.assertFalse(capped)
         self.assertEqual(pacer.priorities, [gh.AGENT_PRIORITY])
 
@@ -609,7 +615,7 @@ class PacingCapTest(unittest.TestCase):
                 handle.write("not a dir\n")
             pacer = gh.GraphqlPacer(os.path.join(block, "pacing.json"))
             with mock.patch.object(gh, "_pacer", return_value=pacer):
-                _, capped = ghshim.pace_before(5.0)
+                _, capped = ghshim.pace_before(cost=5.0)
         self.assertTrue(capped)
 
     def test_after_cools_down_on_a_secondary_limit(self):
