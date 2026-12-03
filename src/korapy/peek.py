@@ -112,17 +112,27 @@ def read_peek_file(path, max_lines=MAX_LINES, max_bytes=MAX_BYTES):
     always a whole entry. A missing or unreadable file reads
     `not-available`. `truncated` names whether either cap cut the
     view, so the page can say the peek is a tail, not the whole run.
+    The window resolves from one open handle: the offset comes from
+    the handle's own end, and the handle is measured again after the
+    read, so the window and the flag always agree even when the
+    session grows mid-read (a stale pre-stat would show the oldest
+    lines as current with no tail marker).
     """
     try:
-        size = os.path.getsize(path)
         with open(path, "rb") as handle:
-            if size > max_bytes:
-                handle.seek(size - max_bytes)
+            handle.seek(0, os.SEEK_END)
+            start = max(0, handle.tell() - max_bytes)
+            handle.seek(start)
             data = handle.read(max_bytes)
+            end = handle.tell()
+            handle.seek(0, os.SEEK_END)
+            grown = handle.tell() > end
     except OSError:
         return _not_available()
-    truncated = size > max_bytes
-    if truncated:
+    truncated = start > 0 or grown
+    if start > 0:
+        # The window starts mid-line: drop the partial head. Growth
+        # alone (start == 0) leaves whole lines, nothing to drop.
         newline = data.find(b"\n")
         data = data[newline + 1 :] if newline >= 0 else b""
     lines, cut = _entries(data, max_lines)
