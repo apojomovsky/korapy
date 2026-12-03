@@ -310,6 +310,19 @@ fn truncate(line: &str, width: usize) -> String {
     }
 }
 
+/// Scroll by a signed line count: negative climbs, positive
+/// descends, clamped into the document. Dispatch routes counted
+/// motions here with their direction intact, so `5k` climbs five
+/// lines while `5j` descends five.
+pub fn scroll_by(state: &mut PeekState, delta: i64) {
+    if delta < 0 {
+        state.scroll = state.scroll.saturating_sub(delta.unsigned_abs() as usize);
+    } else {
+        state.scroll = state.scroll.saturating_add(delta as usize);
+        clamp_scroll(state);
+    }
+}
+
 /// Handle one peek-group action. T3 owns the peek fetch and text:
 /// the follow pin toggles, scroll motions move the offset, every
 /// other group row stays quiet.
@@ -335,11 +348,10 @@ pub fn on_action(state: &mut PeekState, action: Action) -> Vec<Effect> {
             Vec::new()
         }
         Action::MoveCount(n) => {
-            // Counts ride the down motion (`5j` scrolls five lines):
-            // the dispatch maps a counted `k` the same way, matching
-            // the Home slot's count handoff.
-            state.scroll = state.scroll.saturating_add(n as usize);
-            clamp_scroll(state);
+            // A bare counted motion means down (`5j` scrolls five
+            // lines). Counted climbs arrive through `scroll_by`
+            // instead, which keeps the direction dispatch resolved.
+            scroll_by(state, n as i64);
             Vec::new()
         }
         Action::FirstRow => {
@@ -525,6 +537,20 @@ mod tests {
         assert_eq!(state.scroll, 3);
         on_action(&mut state, Action::HalfUp);
         assert_eq!(state.scroll, 0, "a half page from the top saturates");
+    }
+
+    #[test]
+    fn a_signed_scroll_keeps_its_direction() {
+        let mut state = PeekState::default();
+        state.doc = Some(ready_doc(&["a", "b", "c", "d", "e", "f"]));
+        scroll_by(&mut state, 5);
+        assert_eq!(state.scroll, 5);
+        scroll_by(&mut state, -5);
+        assert_eq!(state.scroll, 0, "`5k` climbs what `5j` descended");
+        scroll_by(&mut state, -5);
+        assert_eq!(state.scroll, 0, "a climb saturates at the top");
+        scroll_by(&mut state, 50);
+        assert_eq!(state.scroll, 5, "a descent clamps into the document");
     }
 
     #[test]

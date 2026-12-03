@@ -361,14 +361,21 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
         peek::refollow(&mut app.peek);
     }
     // T3: movement keys scroll the peek pane while it holds focus
-    // (design 1.1, key map section 3). A count rides along into the
-    // scroll exactly like the Home motion arm below.
+    // (design 1.1, key map section 3). A count rides along with its
+    // direction intact, so `5k` climbs where `5j` descends; the Home
+    // motion arm below keeps its own count handoff untouched.
     if app.home.focus == Pane::Peek && action.is_some_and(peek::is_scroll_action) {
-        let scrolled = match (action.unwrap(), count) {
-            (Action::MoveUp, Some(n)) | (Action::MoveDown, Some(n)) => Action::MoveCount(n),
-            (other, _) => other,
-        };
-        return peek::on_action(&mut app.peek, scrolled);
+        match (action.unwrap(), count) {
+            (Action::MoveUp, Some(n)) => {
+                peek::scroll_by(&mut app.peek, -(n as i64));
+                return Vec::new();
+            }
+            (Action::MoveDown, Some(n)) => {
+                peek::scroll_by(&mut app.peek, n as i64);
+                return Vec::new();
+            }
+            (other, _) => return peek::on_action(&mut app.peek, other),
+        }
     }
     match action {
         Some(Action::BackOrQuit) => {
@@ -867,6 +874,33 @@ mod tests {
         assert_eq!(press(&mut app, "G"), Vec::new());
         assert_eq!(app.peek.scroll, 19, "`G` is the bottom line");
         assert!(app.peek.following, "`G` follows again while scrolling");
+    }
+
+    #[test]
+    fn a_count_keeps_its_direction_in_the_peek_scroll() {
+        use crate::model::{PeekDoc, PeekLine};
+        let mut app = app_with_snapshot();
+        app.peek.shown = Some(peek_target());
+        app.peek.doc = Some(PeekDoc {
+            state: "ready".to_string(),
+            lines: (0..20)
+                .map(|i| PeekLine {
+                    at: "t".to_string(),
+                    text: format!("line {i}"),
+                })
+                .collect(),
+            truncated: false,
+        });
+        app.home.focus = Pane::Peek;
+        assert_eq!(press(&mut app, "5"), Vec::new());
+        assert_eq!(press(&mut app, "j"), Vec::new());
+        assert_eq!(app.peek.scroll, 5, "`5j` descends five lines");
+        assert_eq!(press(&mut app, "5"), Vec::new());
+        assert_eq!(press(&mut app, "k"), Vec::new());
+        assert_eq!(app.peek.scroll, 0, "`5k` climbs five lines");
+        assert_eq!(press(&mut app, "5"), Vec::new());
+        assert_eq!(press(&mut app, "k"), Vec::new());
+        assert_eq!(app.peek.scroll, 0, "a climb saturates at the top");
     }
 
     #[test]
