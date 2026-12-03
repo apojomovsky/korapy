@@ -1003,7 +1003,7 @@ def graphql(
             throttled=False,
         )
         raise
-    if payload.get("errors"):
+    if isinstance(payload, dict) and payload.get("errors"):
         errors = payload["errors"]
         text = json.dumps(errors)
         # Structured first: a RATE_LIMITED entry is rate limited even
@@ -1029,6 +1029,19 @@ def graphql(
             throttled=False,
         )
         raise GhError("other", text)
+    if not isinstance(payload, dict) or "data" not in payload:
+        # A valid-JSON body with neither `data` nor `errors` is a
+        # failure, and it must log as one instead of crashing after
+        # a success line.
+        _log_call(
+            args,
+            caller=caller,
+            shape=None,
+            exit_code=1,
+            duration_s=time.monotonic() - start,
+            throttled=False,
+        )
+        raise GhError("other", json.dumps(payload))
     _log_call(
         args,
         caller=caller,
