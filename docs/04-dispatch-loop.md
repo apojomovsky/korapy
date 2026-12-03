@@ -326,7 +326,8 @@ Per-candidate gate order, cheapest first:
    start reads as landed-before-this-round, so a reopened ticket
    picked up again keeps its round; a ticket with no claim withdraws
    on any listed merged link (a merge older than the horizon stays
-   unlisted to bound the listing cost). A pull closed
+   unlisted to bound the listing cost, so an unclaimed ticket whose
+   pull merged more than 30 days ago still starts a new round). A pull closed
    without merging is not merged: the ticket still needs its round.
 2. Claim routing by request kind against the row's live holder.
    `resume`, `fix`, `review` and stuck restarts are classified here,
