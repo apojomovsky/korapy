@@ -512,10 +512,10 @@ def branch_green_map(repos, gate_forge, cache=None) -> tuple:
     and merges on red and unreadable, and open for resumes, for
     unknown and for running. Never raises. ``calls`` counts the gate
     reads this call spent (one per repository), so the pass summary
-    can show them; each read fans out to up to three GitHub API calls
-    (the repo object for the default-branch name, the combined
-    status, the check runs), with the branch-name read cached on the
-    forge within the pass. With no forge no reads happen and the
+    can show them; each read fans out to one repo-object read for
+    the default-branch name, one combined-status read, and one
+    check-runs page per 100 runs on the head. With no forge no reads
+    happen and the
     result is empty; both passes only call this when a forge is
     present, so an empty result here never reaches the gate (the
     gate's disabled state is ``branch_green=None``, never ``{}``).
@@ -2503,8 +2503,9 @@ def render(
     separately, and skipped rows count toward no kind. The summary
     also names the GitHub calls the pulls lookup spent (`pulls
     calls`) and the default-branch gate reads spent (`branch-green
-    calls`, one gate read per repository, each fanning out to up to
-    three API calls), so a listing regression is visible at once,
+    calls`, one gate read per repository, each fanning out to one
+    repo-object read, one combined-status read, and one check-runs
+    page per 100 runs), so a listing regression is visible at once,
     and flags a lookup that hit its cap (`pulls lookup limited`).
     After the summary, one `default branch:` line names every driven
     repository's reading (green, red, running, unreadable, unknown)
@@ -3570,8 +3571,10 @@ def production_operators(registered, git, *, resolved=None):
     tracker repo with different operator lists (judged through the
     shared `syncli.operator_disagreement`, the same judge the doctor
     report reads). A shared tracker repo with the same operators
-    everywhere keeps the first list; a disagreement names both projects
-    and the repo, so the second registration never silently loses.
+    everywhere keeps the first list; a disagreement across projects
+    names both projects and the repo, while two entries inside one
+    project name both entry names, so the second registration never
+    silently loses.
     """
     mapping = {}
     claims = []
@@ -3586,8 +3589,8 @@ def production_operators(registered, git, *, resolved=None):
                 return None, problem
         else:
             entries = resolved[project.root]
-        for _name, (tracker_repo, ops) in entries.items():
-            claims.append((project.name, tracker_repo, ops))
+        for name, (tracker_repo, ops) in entries.items():
+            claims.append((project.name, name, tracker_repo, ops))
             if tracker_repo not in mapping:
                 mapping[tracker_repo] = ops
     problem = syncli.operator_disagreement(claims)
@@ -3790,7 +3793,10 @@ def sync_all(
     the gate's linked-pull map spends); ``audit_per_pass`` caps the
     rolling audit's re-reads per repo (None reads the
     ``sync.audit_per_pass`` host setting, 0 or less disables the
-    audit). ``rest_budget`` (None spends uncapped) stops the walk
+    audit; a broken host setting fails the pass as a configuration
+    error by design, named in the store line (see
+    `sync.rolling_audit_limit`). ``rest_budget``
+    (None spends uncapped) stops the walk
     between repos once the pass spent its ``drive.rest_max_calls``
     budget: skipped repos keep their rows and their cursors, so the
     rest carries to the next pass. A budget-skipped repo is not marked
@@ -3875,7 +3881,11 @@ def sync_all(
         except settings.SettingsError as err:
             # The host setting is unreadable, so no repo can audit:
             # report it as the pass's store line (exit 4 with nothing
-            # synced) instead of raising past the caller.
+            # synced) instead of raising past the caller. Falling back
+            # to the default here could not keep the pass alive: one
+            # broken value fails every settings load (see
+            # `sync.rolling_audit_limit`), so the pass fails fast with
+            # the setting named instead of degrading silently.
             return 0, [], [str(err)], [], [], [], (), (), (), ()
     if driven is None:
         targets = [(None, repo) for repo in sorted(repos)]
@@ -7195,6 +7205,22 @@ def _orphan_release_count(events) -> int:
     return drivestate.orphan_release_count(events)
 
 
+def _skipped_by_reason(events) -> dict:
+    """Per-reason skip counts over the journal events. Pure.
+
+    Both `pass_end` summaries count this way, so a clean pass and a
+    crashed pass agree: rows the claim path decided but never launched
+    (a pass with no launcher) count as skips on both, exactly as they
+    were journaled.
+    """
+    skipped: dict[str, int] = {}
+    for entry in events:
+        if entry.get("event") == "skip":
+            key = entry.get("code") or "skip"
+            skipped[key] = skipped.get(key, 0) + 1
+    return skipped
+
+
 def _pass_end_entry(events, *, at, code, started, skipped, released, start_wall) -> dict:
     """One `pass_end` journal entry from the buffered events. Pure."""
     return {
@@ -7941,7 +7967,9 @@ def _launching_pass(
     just before it runs (returned when the launch fails), and an
     unexpected exception still closes the pass with a `pass_end`
     carrying the usage error (exit 4) and the orphan releases so far,
-    so a pass cut at any point is safe to re-run.
+    so a pass cut at any point is safe to re-run. An interrupt or
+    interpreter exit (`BaseException`) closes the pass the same way
+    and is then re-raised, so exit semantics are preserved.
     """
     wall = time.time if clock is None else clock
     start_wall = wall()
@@ -8034,32 +8062,28 @@ def _launching_pass(
             read_starvation_path=read_starvation_path,
             pacer_starvation_path=pacer_starvation_path,
         )
-    except Exception as problem:
+    except BaseException as problem:
         print(f"korapy drive: pass failed: {problem}", file=err)
-        if journal is None:
-            return USAGE
-        skipped: dict[str, int] = {}
-        for entry in journal:
-            if entry.get("event") == "skip":
-                key = entry.get("code") or "skip"
-                skipped[key] = skipped.get(key, 0) + 1
-        journal.append(
-            _pass_end_entry(
-                journal,
-                at=wall(),
-                code=USAGE,
-                started=sum(
-                    1
-                    for entry in journal
-                    if entry.get("event") == "restart"
-                    or (entry.get("event") == "start" and entry.get("kind") != "resume")
-                ),
-                skipped=skipped,
-                released=_orphan_release_count(journal),
-                start_wall=start_wall,
+        if journal is not None:
+            journal.append(
+                _pass_end_entry(
+                    journal,
+                    at=wall(),
+                    code=USAGE,
+                    started=sum(
+                        1
+                        for entry in journal
+                        if entry.get("event") == "restart"
+                        or (entry.get("event") == "start" and entry.get("kind") != "resume")
+                    ),
+                    skipped=_skipped_by_reason(journal),
+                    released=_orphan_release_count(journal),
+                    start_wall=start_wall,
+                )
             )
-        )
-        return USAGE
+        if isinstance(problem, Exception):
+            return USAGE
+        raise
 
 
 def _launching_pass_body(
@@ -8934,11 +8958,7 @@ def _launching_pass_body(
         attention = drivestate.day_cap_attention(used=total, cap=day_cap, held=held)
         if attention is not None:
             print(f"korapy drive: {attention['detail']}", file=err)
-    skipped: dict[str, int] = {}
-    for row in final_rows:
-        if row.verdict == "skip":
-            key = row.code or "skip"
-            skipped[key] = skipped.get(key, 0) + 1
+    skipped = _skipped_by_reason(journal if journal is not None else [])
     if starve_log is not None or starve_state is not None:
         try:
             _record_starvation(

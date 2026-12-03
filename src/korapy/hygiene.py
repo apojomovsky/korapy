@@ -436,19 +436,6 @@ def rules(root):
     return check_table(table.get("hygiene", {}), os.path.join(root, settings.PROJECT_FILE))
 
 
-def _abs_clone(root, clone):
-    """A clone path as an absolute path, resolved against the ops root.
-
-    The one place in `hygiene.py` a relative `clone.path` joins the ops
-    root: both the base resolver and the protected-grounds listing read
-    through here, so the worktree base and the recorded clone ground
-    never disagree.
-    """
-    if os.path.isabs(clone):
-        return clone
-    return os.path.normpath(os.path.join(root, clone))
-
-
 def _base_dir(rule, root, env, worktrees_setting):
     """The base directory a directory rule's `path` sits under.
 
@@ -469,7 +456,7 @@ def _base_dir(rule, root, env, worktrees_setting):
         resolved = settings.load(root=root, repo=rule.repo, env=env)
     except settings.SettingsError as err:
         raise settings.SettingsError(f"[hygiene.{rule.name}] {err}") from None
-    clone = _abs_clone(root, resolved["clone.path"])
+    clone = settings.abs_clone(root, resolved["clone.path"])
     setting = worktrees_setting
     if setting is None:
         setting = settings.REGISTRY["git.worktrees"].default
@@ -507,7 +494,7 @@ def _protected_dirs(rule, root, env, home, worktrees_setting):
             resolved = settings.load(root=root, repo=repo, env=env)
         except settings.SettingsError as err:
             raise settings.SettingsError(f"[hygiene.{rule.name}] {err}") from None
-        clone = _abs_clone(root, resolved["clone.path"])
+        clone = settings.abs_clone(root, resolved["clone.path"])
         found.append((f"the clone of repo {repo!r}", clone))
         try:
             grounds = worktrees.root(os.path.realpath(clone), setting)

@@ -479,11 +479,11 @@ class DeclaredRootsCase(unittest.TestCase):
         self.assertEqual(hygiene.declared_roots(rules, root=None, env=self.env), {})
 
     def test_abs_clone_resolves_relative_against_the_root(self):
-        self.assertEqual(hygiene._abs_clone("/ops", "main"), "/ops/main")
-        self.assertEqual(hygiene._abs_clone("/ops", "sub/../main"), os.path.normpath("/ops/main"))
+        self.assertEqual(settings.abs_clone("/ops", "main"), "/ops/main")
+        self.assertEqual(settings.abs_clone("/ops", "sub/../main"), os.path.normpath("/ops/main"))
 
     def test_abs_clone_leaves_absolute_clones_alone(self):
-        self.assertEqual(hygiene._abs_clone("/ops", "/abs/main"), "/abs/main")
+        self.assertEqual(settings.abs_clone("/ops", "/abs/main"), "/abs/main")
 
     def test_root_equal_to_a_clone_is_refused(self):
         with open(os.path.join(self.ops, "korapy.toml"), "w", encoding="utf-8") as handle:

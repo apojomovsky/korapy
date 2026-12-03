@@ -2546,7 +2546,7 @@ def _repo_site(
     if not clone:
         repo, problem = syncli.tracker_repo(root, name, resolved, git)
         return repodoctor.RepoSite(name, None, cause=problem, tracker_repo=repo)
-    path = clone if os.path.isabs(clone) else os.path.join(root, clone)
+    path = settings.abs_clone(root, clone)
     try:
         proc = git(["remote", "get-url", "origin"], path)
     except Exception as err:  # noqa: BLE001 - a failed git read is report data
@@ -3424,8 +3424,8 @@ def load_operator_problems(*, git) -> list[str] | None:
         entries, problem = syncli.repo_operators(project.root, names, git)
         if problem is not None or entries is None:
             return None
-        for _name, (tracker_repo, ops) in entries.items():
-            claims.append((project.name, tracker_repo, ops))
+        for entry_name, (tracker_repo, ops) in entries.items():
+            claims.append((project.name, entry_name, tracker_repo, ops))
     problem = syncli.operator_disagreement(claims)
     return [problem] if problem is not None else []
 

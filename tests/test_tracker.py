@@ -1164,6 +1164,28 @@ class PaginationTest(unittest.TestCase):
         with self.assertRaises(tracker.TrackerError):
             ghtracker.GithubTracker(run).changes("acme/app", None)
 
+    def test_items_rewalk_failure_fails_closed_not_partial(self):
+        # Like changes(): the resync listing materializes before the
+        # first yield, so a failing second walk raises before anything
+        # is delivered and resync_repo marks nothing absent. A lazy
+        # refactor yielding page 1 first would hand out item 1 here
+        # instead of raising.
+        script = [
+            [item_payload(1), item_payload(2)],
+            [item_payload(3, updated_at=ISO1)],
+            RuntimeError("gh failed"),
+        ]
+
+        def run(args):
+            answer = script.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return json.dumps(answer)
+
+        gen = ghtracker.GithubTracker(run).items("acme/app")
+        with self.assertRaises(tracker.TrackerError):
+            next(gen)
+
 
 class PacerPriorityTest(unittest.TestCase):
     """Full listings draw the agent class; incremental reads stay loop.

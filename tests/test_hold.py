@@ -247,10 +247,13 @@ class AttentionTest(unittest.TestCase):
             )
 
     def test_negative_window_reads_the_default(self):
-        for window in (-1, -0.5):
+        for window in (-1, -0.5, 0, 0.0):
             self.assertEqual(hold.window_or_default(window), hold.DEFAULT_HOLD_MAX_AGE_S)
         rows = [item("app", 8, ["hold"], "low", NOW - 100)]
         self.assertEqual(hold.attention(rows, now=NOW, max_age_s=-1), [])
+        self.assertEqual(hold.attention(rows, now=NOW, max_age_s=-0.5), [])
+        self.assertEqual(hold.attention(rows, now=NOW, max_age_s=0), [])
+        self.assertEqual(hold.attention(rows, now=NOW, max_age_s=0.0), [])
 
     def test_hold_max_age_setting_default_is_fourteen_days(self):
         self.assertEqual(settings.REGISTRY["board.hold_max_age_s"].default, 14 * 86400)
