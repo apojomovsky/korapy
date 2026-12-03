@@ -19,7 +19,7 @@ import threading
 import unittest
 from importlib import resources
 
-from korapy import needsyou, serve, webui
+from korapy import dashboard, needsyou, serve, tickets, webui
 from tests.test_web_next import js_body
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -47,8 +47,6 @@ HOME_SECTIONS = (
     "attention",
 )
 
-STAGES = ["queued", "blocked", "working", "in review", "fixing", "shipping", "merged"]
-AGENT_STATUSES = ["running", "quiet", "lost", "failed", "ended"]
 RETIRED_WORDS = ["stale", "stalled", "active", "live", "unheld", "confirmed", "claimed"]
 EXTRA_STATUSES = ["you", "ok", "warn"]
 
@@ -211,7 +209,7 @@ class HomeSourceDiscipline(unittest.TestCase):
         literals = re.findall(r'setAttribute\("data-status",\s*"([a-z]+)"\)', text)
         self.assertTrue(literals, "home pins its status literals for this test")
         for status in literals:
-            self.assertIn(status, AGENT_STATUSES + EXTRA_STATUSES + ["held"], status)
+            self.assertIn(status, list(dashboard.STATUSES) + EXTRA_STATUSES + ["held"], status)
 
     def test_home_reaches_data_as_text_nodes_only(self):
         text = self.text()
@@ -355,7 +353,7 @@ class HomeContract(unittest.TestCase):
         projects = {row["project"] for row in rows}
         self.assertTrue(len(projects) >= 1)
         for row in rows:
-            self.assertIn(row["stage"], STAGES, row)
+            self.assertIn(row["stage"], tickets.STAGES, row)
             self.assertIsInstance(row["project"], str)
             self.assertIsInstance(row["repo"], str)
             self.assertIsInstance(row["number"], int)

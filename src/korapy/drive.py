@@ -96,6 +96,10 @@ PAUSE_NAME = drivestate.PAUSE_NAME
 HARD_PAUSE_NAME = drivestate.HARD_PAUSE_NAME
 DAY_NAME = drivestate.DAY_NAME
 JournalError = drivestate.JournalError
+#: The drive's own limit skip codes, through `drivestate`, the one
+#: owner of that vocabulary.
+DAY_CAP_CODE = drivestate.DAY_CAP_CODE
+QUOTA_CODE = drivestate.QUOTA_CODE
 drive_dir = drivestate.drive_dir
 journal_path = drivestate.journal_path
 pause_path = drivestate.pause_path
@@ -356,8 +360,8 @@ class Gated:
     `kind` is the effective kind after reclassification; `verdict` is that
     kind when the candidate proceeds and `"skip"` otherwise; `code` names
     the failing gate (`"row"`, `"blocked"`, `"claim"`, `"review-missing"`,
-    `"area"`, `"hold"`, an admission code, or `"quota"`, with later
-    passes adding codes such as `"launch"` and `"cap"`) and is `""`
+    `"area"`, `"hold"`, an admission code, or `QUOTA_CODE`, with later
+    passes adding codes such as `"launch"` and `DAY_CAP_CODE`) and is `""`
     when the candidate proceeds.
     """
 
@@ -903,7 +907,7 @@ def gate(
     if shut["shut"]:
         blocked = shut["blocked"]
         roles = ", ".join(f"role {name!r} ({blocked[name]['state']})" for name in sorted(blocked))
-        return _skip(candidate, kind, "quota", f"{ref}: quota refuses {roles}: skipped")
+        return _skip(candidate, kind, QUOTA_CODE, f"{ref}: quota refuses {roles}: skipped")
 
     if (
         kind in ("resume", "fix")
@@ -6349,7 +6353,7 @@ def _claim_and_launch(
                     kind=gated.kind,
                     verdict="skip",
                     reason=f"{ref}: day cap reached {cap_label(day_cap)}, not started",
-                    code="cap",
+                    code=DAY_CAP_CODE,
                 )
             )
             continue
@@ -8851,10 +8855,10 @@ def _launching_pass_body(
     # lands here. A capped pass names the setting, the count and the
     # UTC-midnight reset in one summary line, so the block is visible
     # without digging through per-candidate journal lines.
-    capped = any(row.code == "cap" for row in final_rows)
+    capped = any(row.code == DAY_CAP_CODE for row in final_rows)
     if capped:
         note({"event": "cap", "at": now, "max": max_starts})
-        held = sum(1 for row in final_rows if row.code == "cap")
+        held = sum(1 for row in final_rows if row.code == DAY_CAP_CODE)
         attention = drivestate.day_cap_attention(used=total, cap=day_cap, held=held)
         if attention is not None:
             print(f"korapy drive: {attention['detail']}", file=err)
