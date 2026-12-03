@@ -23,7 +23,8 @@ pub struct HomeState {
     pub focus: Pane,
     /// The needs-you cursor, an index into the sent item order.
     pub need_cursor: usize,
-    /// The viewport height a half-screen motion covers.
+    /// The viewport height a half-screen motion covers, mirrored
+    /// from the terminal size through `Event::Resize`.
     pub view_height: usize,
     /// Whether the `?` help overlay is open.
     pub show_help: bool,

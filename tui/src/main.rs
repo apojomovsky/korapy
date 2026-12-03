@@ -278,6 +278,11 @@ fn spawn_input(tx: Sender<Event>) -> thread::JoinHandle<()> {
                     }
                 }
             }
+            Ok(crossterm::event::Event::Resize(width, height)) => {
+                if tx.send(Event::Resize { width, height }).is_err() {
+                    return;
+                }
+            }
             Ok(_) => {}
             Err(_) => return,
         }
@@ -397,6 +402,12 @@ fn main() {
         }),
         ..Default::default()
     };
+    // Seed the half-screen height from the real terminal size: the
+    // renderer learns the same size each frame, and the state
+    // mirrors it here so motions match the screen from the start.
+    if let Ok((width, height)) = crossterm::terminal::size() {
+        let _ = app::update(&mut app, Event::Resize { width, height });
+    }
     // The startup version check runs here too (design 2.4): a
     // refusal, a 401 or a warning lands in the footer, a down
     // server keeps the waiting state while the loop below retries.

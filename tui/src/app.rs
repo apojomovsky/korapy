@@ -131,6 +131,15 @@ pub enum Event {
     },
     /// The user asked to quit (`q` on Home, `Ctrl-C` anywhere).
     Quit,
+    /// The terminal size changed (or was read at startup): the
+    /// Home half-screen motions derive from this, never from a
+    /// hardcoded height.
+    Resize {
+        /// The terminal width in columns.
+        width: u16,
+        /// The terminal height in rows.
+        height: u16,
+    },
 }
 
 /// Effects out of the pure transition: IO the loop performs.
@@ -231,6 +240,13 @@ pub fn update(app: &mut App, event: Event) -> Vec<Effect> {
         Event::Quit => {
             app.quit = true;
             vec![Effect::Quit(0)]
+        }
+        Event::Resize { height, .. } => {
+            // The renderer learns the same size from the terminal;
+            // the state mirrors it here so `Ctrl-d`/`Ctrl-u`/PgDn/PgUp
+            // move half of the real screen, not the default.
+            app.home.view_height = (height as usize).max(1);
+            Vec::new()
         }
     }
 }
@@ -970,6 +986,66 @@ mod tests {
             app.selected.as_deref(),
             Some("agent-a1"),
             "a huge count clamps to the first row"
+        );
+    }
+
+    #[test]
+    fn a_resize_sets_the_half_screen_distance() {
+        // On a 12-row screen `Ctrl-d` moves six rows, not the
+        // default ten: the state mirrors the terminal size through
+        // `Event::Resize`, seeded at startup and on every resize.
+        use crate::model::{AgentRow, Section};
+        let rows = (1..=12)
+            .map(|n| AgentRow {
+                id: Some(format!("agent-{n:02}")),
+                status: Some("running".to_string()),
+                ..Default::default()
+            })
+            .collect();
+        let mut app = App {
+            snapshot: Some(Snapshot {
+                agents: Some(Section::Data(rows)),
+                ..Default::default()
+            }),
+            footer: Some(Footer::Ok { age_s: 0 }),
+            selected: Some("agent-01".to_string()),
+            ..Default::default()
+        };
+        app.home.focus = crate::layout::Pane::Agents;
+        app.home.fold_ended = false;
+        assert_eq!(app.home.view_height, 20, "the default before any size");
+        assert_eq!(
+            update(
+                &mut app,
+                Event::Resize {
+                    width: 80,
+                    height: 12
+                }
+            ),
+            Vec::new()
+        );
+        assert_eq!(app.home.view_height, 12);
+        assert_eq!(press(&mut app, "Ctrl-d"), Vec::new());
+        assert_eq!(
+            app.selected.as_deref(),
+            Some("agent-07"),
+            "half of 12 rows is six"
+        );
+        assert_eq!(
+            update(
+                &mut app,
+                Event::Resize {
+                    width: 80,
+                    height: 40
+                }
+            ),
+            Vec::new()
+        );
+        assert_eq!(press(&mut app, "Ctrl-u"), Vec::new());
+        assert_eq!(
+            app.selected.as_deref(),
+            Some("agent-01"),
+            "half of 40 rows clamps to the first row"
         );
     }
 
