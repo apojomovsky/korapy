@@ -298,7 +298,7 @@ class DoctorCapRowTest(unittest.TestCase):
 
 
 class DriveStatusCapTest(unittest.TestCase):
-    def status(self, tmp, now, max_starts):
+    def status(self, tmp, now, max_starts, period_s=None):
         journal = os.path.join(tmp, "drive", "journal.jsonl")
         os.makedirs(os.path.dirname(journal), exist_ok=True)
         with open(journal, "w", encoding="utf-8") as handle:
@@ -311,6 +311,7 @@ class DriveStatusCapTest(unittest.TestCase):
             pause_path=os.path.join(tmp, "drive.pause"),
             day_path=os.path.join(tmp, "starts.json"),
             lock_path=os.path.join(tmp, "drive.lock"),
+            period_s=period_s,
         )
 
     def test_disabled_cap_reports_no_cap(self):
@@ -333,6 +334,18 @@ class DriveStatusCapTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         with self.assertRaises(ValueError):
             self.status(tmp.name, NOW, -1)
+
+    def test_status_defaults_to_no_pass_gap(self):
+        tmp = tempfile.TemporaryDirectory(prefix="korapy-daycap-status-")
+        self.addCleanup(tmp.cleanup)
+        status = self.status(tmp.name, NOW, 50)
+        self.assertIsNone(status["pass_gap_s"])
+
+    def test_status_carries_the_resolved_pass_gap(self):
+        tmp = tempfile.TemporaryDirectory(prefix="korapy-daycap-status-")
+        self.addCleanup(tmp.cleanup)
+        status = self.status(tmp.name, NOW, 50, period_s=1800)
+        self.assertEqual(status["pass_gap_s"], 1800)
 
 
 class DayRolloverTest(unittest.TestCase):
