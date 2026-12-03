@@ -683,6 +683,38 @@ class PrMergeInvalidation(CacheBase):
         self.assertIsNotNone(self.cache.get_pr(LOGIN, REPO, OTHER_NUMBER))
         self.assertIsNotNone(self.cache.get_labels(LOGIN, REPO, NUMBER))
 
+    def test_a_merge_drops_other_login_tenants_too(self):
+        """One merge clears the key under every login tenant: two
+        accounts never share an entry, but one write clears both so
+        no tenant reads stale."""
+        forge = FakeForge(make_pr())
+        code, _, _ = run_pr_state(REPO, NUMBER, forge=forge, cache=self.cache)
+        self.assertEqual(code, 0)
+        other_path = readcache.pr_path(self.tmp, OTHER_LOGIN, REPO, NUMBER)
+        os.makedirs(os.path.dirname(other_path), exist_ok=True)
+        with open(other_path, "w", encoding="utf-8") as handle:
+            handle.write(
+                json.dumps(
+                    {
+                        "fetched_at": self.clock.now(),
+                        "ttl_s": 60,
+                        "payload": {"number": NUMBER},
+                    }
+                )
+            )
+        code, _, _ = run_pr_merge(
+            REPO,
+            NUMBER,
+            head=HEAD,
+            method="squash",
+            forge=forge,
+            locker=FakeLock(),
+            cache=self.cache,
+        )
+        self.assertEqual(code, 0)
+        self.assertIsNone(self.cache.get_pr(LOGIN, REPO, NUMBER))
+        self.assertIsNone(self.cache.get_pr(OTHER_LOGIN, REPO, NUMBER))
+
     def test_a_refused_merge_keeps_its_key(self):
         forge = FakeForge(make_pr())
         code, _, _ = run_pr_state(REPO, NUMBER, forge=forge, cache=self.cache)
@@ -864,6 +896,7 @@ class RateLimitCache(CacheBase):
                 "core": {"remaining": None, "reset": None},
                 "graphql": {"remaining": 99, "reset": 1700000900.0},
             },
+            {"graphql": {"remaining": 99, "reset": 1700000900.0}},
         ):
             with self.subTest(payload=payload):
                 self.cache.put_rate_limit(LOGIN, payload)
