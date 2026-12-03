@@ -124,9 +124,10 @@ TUI_BUILD_CONTEXTS = --build-context fixture=docs/assets --build-context words=s
 # build; `TUI_PRUNE_POST` (with `$$code` and `$$prev` set) removes that ID
 # by ID after a successful retag, never forced and never by tag, so only
 # the latest TUI image is kept. A failed or skipped build removes nothing;
-# the build cache layers are left to the daemon.
+# a refused removal prints a note and never fails the build; the build
+# cache layers are left to the daemon.
 TUI_PRUNE_PRE = prev=$$(docker image inspect korapy-tui:local --format "{{.Id}}" 2>/dev/null || true)
-TUI_PRUNE_POST = new=$$(docker image inspect korapy-tui:local --format "{{.Id}}" 2>/dev/null || true); if [ "$$code" = "0" ] && [ -n "$$prev" ] && [ -n "$$new" ] && [ "$$prev" != "$$new" ]; then docker image rm "$$prev" >/dev/null 2>&1 || true; fi
+TUI_PRUNE_POST = new=$$(docker image inspect korapy-tui:local --format "{{.Id}}" 2>/dev/null || true); if [ "$$code" = "0" ] && [ -n "$$prev" ] && [ -n "$$new" ] && [ "$$prev" != "$$new" ]; then docker image rm "$$prev" >/dev/null 2>&1 || echo "tui: leaving previous image $$prev in place"; fi
 
 tui: ## Build the TUI binary in Docker (docs/20)
 	$(TUI_PRUNE_PRE); \
