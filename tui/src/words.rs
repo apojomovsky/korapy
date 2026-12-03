@@ -58,10 +58,18 @@ pub const MOVE_WORD: &str = "move";
 /// line live in the help overlay and on the prompt row instead.
 /// Home quits on `q`, so the bar says quit, not back.
 pub const BACK_WORD: &str = "quit";
+/// The hint-bar word for opening the full-screen agent view.
+pub const OPEN_WORD: &str = "open";
 pub const PANES_WORD: &str = "panes";
 pub const JUMP_WORD: &str = "jump";
 pub const FOLD_WORD: &str = "fold";
 pub const FOLLOW_WORD: &str = "follow";
+/// The hint-bar word for the open peek pane: `p` closes it now.
+pub const PEEK_WORD: &str = "peek";
+/// The hint-bar word for Esc on the open peek pane: Esc only moves
+/// focus back to the list, so the bar names the way back, never a
+/// close. The agent view's Esc really closes, and keeps `close`.
+pub const BACK_TO_LIST_WORD: &str = "back to list";
 
 /// The pre-first-success footer: the sentence plus the address the
 /// TUI is trying (design 2.4).
@@ -271,6 +279,105 @@ pub const WRONG_TOKEN: &str = "Wrong token: this server answered 401.";
 /// TUI-only words, used nowhere on the web.
 pub const FOLLOWING: &str = "following";
 pub const PEEK_HELD: &str = "paused, G to follow";
+/// The peek pane line with no ticket addressed: the web's
+/// `NO_TICKET_TEXT` under the pane prefix (T3).
+pub const PEEK_NO_TICKET: &str = "Peek: no ticket, no peek";
+/// The peek pane line when the held or selected agent has left the
+/// snapshot: the web's `UNKNOWN_AGENT_TEXT`, verbatim.
+pub const UNKNOWN_AGENT: &str = "this agent is no longer listed";
+/// The marker line when the server cut the peek short: the web's
+/// tail marker, shown instead of hiding the cut.
+pub const PEEK_TRUNCATED: &str = "Older lines are in the session file.";
+
+/// The peek pane title for a target: `Peek: repo-a#41 worker
+/// running model-x (following)` or the paused word (T3). The status
+/// word and the model come from the snapshot row and ride along so
+/// the title names what the pane shows.
+pub fn peek_title(
+    label: &str,
+    following: bool,
+    status: Option<&str>,
+    model: Option<&str>,
+) -> String {
+    let mut title = format!("Peek: {label}");
+    for fact in [status, model].into_iter().flatten() {
+        if !fact.is_empty() {
+            title.push(' ');
+            title.push_str(fact);
+        }
+    }
+    title.push_str(&format!(
+        " ({})",
+        if following { FOLLOWING } else { PEEK_HELD }
+    ));
+    title
+}
+
+/// The failure line for a failed peek fetch (T3): a refused host
+/// names the refusal, every other failure (a 4xx or 5xx, a timeout)
+/// reads the web's `peek unavailable`, never an empty pane.
+pub fn peek_failed(label: Option<&str>, misdirected: bool) -> String {
+    let detail = if misdirected {
+        "server refused the Host"
+    } else {
+        "peek unavailable"
+    };
+    match label {
+        Some(label) => format!("Peek: {label} ({detail})"),
+        None => format!("Peek: {detail}"),
+    }
+}
+
+/// The unavailable line for a `not-available` peek answer, or a
+/// ready answer with zero lines (T3): the web's `NO_SESSION_TEXT`.
+pub fn peek_unavailable(label: &str) -> String {
+    format!("Peek: {label} (no session to peek)")
+}
+/// The model fallback when a row names none: the web's `modelName`
+/// fallback in `agent.js`, reused verbatim.
+pub const MODEL_NOT_RECORDED: &str = "not recorded";
+
+/// Capitalize one word: the web's `capFirst` in `agent.js`, used for
+/// the ticket stage. An empty word reads `unknown`, never an empty
+/// stage.
+pub fn cap_first(word: &str) -> String {
+    let mut chars = word.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+        None => "unknown".to_string(),
+    }
+}
+
+/// The stage text for an agent row: the ticket's stage
+/// capitalized, with the round while it counts (`stageText` in
+/// `agent.js`: `Working, round 1`). A missing ticket reads no stage
+/// at all, so the caller omits the facts row instead.
+pub fn stage_text(stage: &str, round: Option<i64>) -> String {
+    let base = cap_first(stage);
+    match round {
+        Some(n) if n >= 1 => format!("{base}, round {n}"),
+        _ => base,
+    }
+}
+
+/// The agent view title: `Agent repo-a#41 worker`, or the agent id
+/// when the row names no ticket (the web's pane heading in
+/// `agent.js`: `Agent ` plus the ref or the id, beside the role).
+pub fn agent_title(ref_or_id: &str, role: &str) -> String {
+    format!("Agent {ref_or_id} {role}")
+}
+
+/// The agent view facts: the server's status word, the model and the
+/// stage text, comma separated (`agent.js` shows Doing, Stage,
+/// Running for and Model; the TUI carries the words the review
+/// names: status, model, stage).
+pub fn agent_facts(status: &str, model: &str, stage: Option<&str>) -> String {
+    let mut facts = format!("{status}, model {model}");
+    if let Some(stage) = stage {
+        facts.push_str(&format!(", stage {stage}"));
+    }
+    facts
+}
 pub const TERMINAL_TOO_SMALL: &str = "terminal too small";
 
 /// Words that must never reach the screen: registry and board
@@ -335,6 +442,7 @@ mod tests {
             WRONG_TOKEN,
             FOLLOWING,
             PEEK_HELD,
+            BACK_TO_LIST_WORD,
             TERMINAL_TOO_SMALL,
             MOVE_WORD,
             LIMITS_TITLE,
@@ -373,6 +481,19 @@ mod tests {
             PEEK_TITLE.to_string(),
             NO_SNAPSHOT_YET.to_string(),
             UNKNOWN_HOST.to_string(),
+            PEEK_NO_TICKET.to_string(),
+            UNKNOWN_AGENT.to_string(),
+            PEEK_TRUNCATED.to_string(),
+            peek_title("repo-a#41 worker", true, Some("running"), Some("model-x")),
+            peek_title("repo-a#41 worker", false, None, None),
+            peek_failed(Some("repo-a#41 worker"), false),
+            peek_failed(Some("repo-a#41 worker"), true),
+            peek_failed(None, false),
+            peek_unavailable("repo-a#41 worker"),
+            agent_title("repo-a#41", "worker"),
+            agent_facts("running", "model-x", Some("Working, round 1")),
+            agent_facts("running", MODEL_NOT_RECORDED, None),
+            stage_text("working", Some(1)),
             LIMITS_TITLE.to_string(),
             PIPELINE_LABEL.to_string(),
             starts_line("4", "50"),
@@ -499,6 +620,49 @@ mod tests {
         assert_eq!(
             schema_older_line(10, 9),
             "server schema older than this TUI (built for schema 10, server 9)"
+        );
+        assert_eq!(
+            peek_title("repo-a#41 worker", true, Some("running"), Some("model-x")),
+            "Peek: repo-a#41 worker running model-x (following)"
+        );
+        assert_eq!(
+            peek_title("repo-a#41 worker", true, None, None),
+            "Peek: repo-a#41 worker (following)"
+        );
+        assert_eq!(
+            peek_title("repo-a#41", false, None, None),
+            "Peek: repo-a#41 (paused, G to follow)"
+        );
+        assert_eq!(PEEK_NO_TICKET, "Peek: no ticket, no peek");
+        assert_eq!(UNKNOWN_AGENT, "this agent is no longer listed");
+        assert_eq!(PEEK_TRUNCATED, "Older lines are in the session file.");
+        assert_eq!(
+            peek_failed(Some("repo-a#41 worker"), false),
+            "Peek: repo-a#41 worker (peek unavailable)"
+        );
+        assert_eq!(
+            peek_failed(Some("repo-a#41 worker"), true),
+            "Peek: repo-a#41 worker (server refused the Host)"
+        );
+        assert_eq!(peek_failed(None, false), "Peek: peek unavailable");
+        assert_eq!(
+            peek_unavailable("repo-a#41 worker"),
+            "Peek: repo-a#41 worker (no session to peek)"
+        );
+        assert_eq!(cap_first("working"), "Working");
+        assert_eq!(cap_first(""), "unknown");
+        assert_eq!(stage_text("working", Some(1)), "Working, round 1");
+        assert_eq!(stage_text("merged", Some(2)), "Merged, round 2");
+        assert_eq!(stage_text("queued", Some(0)), "Queued");
+        assert_eq!(stage_text("queued", None), "Queued");
+        assert_eq!(agent_title("repo-a#41", "worker"), "Agent repo-a#41 worker");
+        assert_eq!(
+            agent_facts("running", "model-x", Some("Working, round 1")),
+            "running, model model-x, stage Working, round 1"
+        );
+        assert_eq!(
+            agent_facts("running", MODEL_NOT_RECORDED, None),
+            "running, model not recorded"
         );
     }
 }

@@ -310,8 +310,8 @@ fn first_key_for(action: Action) -> &'static str {
 /// from the table's own move rows; the verbs are the shared words.
 /// Every bar names `/` search and the `:` command line at 80
 /// columns and up (the design lists the keys), plus Tab and `?`;
-/// only the Needs-you bar names Enter, because Enter stays quiet
-/// on every other pane until T3 and T4 draw theirs.
+/// Needs you names Enter for the jump, Running now for the agent
+/// view (T4 names its own Enter when Limits draws).
 pub fn hint_bar(focus: crate::layout::Pane) -> String {
     use crate::layout::Pane;
     let back = format!(
@@ -330,13 +330,18 @@ pub fn hint_bar(focus: crate::layout::Pane) -> String {
         first_key_for(Action::MoveUp),
         crate::words::MOVE_WORD
     );
-    // Enter jumps from Needs you only: on every other pane it
-    // stays quiet (T3 draws the agent view, T4 draws Limits), so
-    // only the Needs-you bar names it.
-    let open = format!(
+    // Enter jumps from Needs you and opens the agent view from
+    // Running now (T4 names its own Enter when Limits draws), so
+    // Peek names no Enter: it stays quiet there.
+    let jump = format!(
         "{} {}",
         first_key_for(Action::Open),
         crate::words::JUMP_WORD
+    );
+    let open = format!(
+        "{} {}",
+        first_key_for(Action::Open),
+        crate::words::OPEN_WORD
     );
     let fold = format!(
         "{} {}",
@@ -351,18 +356,26 @@ pub fn hint_bar(focus: crate::layout::Pane) -> String {
     // 80 columns, where double spaces would cut the trailing keys.
     match focus {
         Pane::NeedsYou => {
-            format!("{back} {panes} {moves} {open} {fold} {search} {command} {refetch} {help}")
+            format!("{back} {panes} {moves} {jump} {fold} {search} {command} {refetch} {help}")
         }
         Pane::Agents => {
-            format!("{back} {panes} {moves} {fold} {search} {command} {refetch} {help}")
+            format!("{back} {panes} {moves} {open} {fold} {search} {command} {refetch} {help}")
         }
+
         Pane::Peek => {
-            let follow = format!(
+            // `p` closes the open pane now, and Esc returns focus
+            // to the list: both ride the bar while Peek holds focus.
+            let peek = format!(
                 "{} {}",
                 first_key_for(Action::PeekFollow),
-                crate::words::FOLLOW_WORD
+                crate::words::PEEK_WORD
             );
-            format!("{back} {panes} {follow} {search} {command} {refetch} {help}")
+            let back_to_list = format!(
+                "{} {}",
+                first_key_for(Action::Close),
+                crate::words::BACK_TO_LIST_WORD
+            );
+            format!("{back} {panes} {peek} {back_to_list} {search} {command} {refetch} {help}")
         }
         Pane::Limits => {
             format!("{back} {panes} {search} {command} {refetch} {help}")
@@ -388,9 +401,13 @@ pub fn hint_bar_compact(focus: crate::layout::Pane) -> String {
         }
         crate::layout::Pane::Agents => {
             keys.push(moves);
+            keys.push(first_key_for(Open).to_string());
             keys.push(first_key_for(FoldEnded).to_string());
         }
-        crate::layout::Pane::Peek => keys.push(first_key_for(PeekFollow).to_string()),
+        crate::layout::Pane::Peek => {
+            keys.push(first_key_for(PeekFollow).to_string());
+            keys.push(first_key_for(Close).to_string());
+        }
         crate::layout::Pane::Limits => {}
     }
     keys.push(first_key_for(Search).to_string());
@@ -407,6 +424,36 @@ pub fn hint_text(focus: crate::layout::Pane, width: u16) -> String {
         hint_bar_compact(focus)
     } else {
         hint_bar(focus)
+    }
+}
+
+/// The hint bar for the full-screen agent view: back out, close,
+/// refetch and help, all from the key table like the Home bars.
+pub fn hint_bar_agent() -> String {
+    format!(
+        "{} back  {} close  {} {}  {} {}",
+        first_key_for(Action::BackOrQuit),
+        first_key_for(Action::Close),
+        first_key_for(Action::Refetch),
+        help_for("r"),
+        first_key_for(Action::Help),
+        help_for("?"),
+    )
+}
+
+/// The agent-view hint bar text for a size: the full pairs where
+/// they fit, the keys alone below that.
+pub fn hint_text_agent(width: u16) -> String {
+    if (width as usize) < 80 {
+        format!(
+            "{} {} {} {}",
+            first_key_for(Action::BackOrQuit),
+            first_key_for(Action::Close),
+            first_key_for(Action::Refetch),
+            first_key_for(Action::Help),
+        )
+    } else {
+        hint_bar_agent()
     }
 }
 
@@ -509,9 +556,9 @@ mod tests {
     #[test]
     fn every_hint_bar_names_tab_enter_and_help() {
         use crate::layout::Pane;
-        // Only Needs you acts on Enter (until T3 and T4 draw
-        // theirs), so only its bar names Enter; every bar names
-        // Tab and `?`.
+        // Needs you acts on Enter (the jump) and Running now acts
+        // on it too (the agent view); Peek and Limits stay quiet
+        // until their later tickets. Every bar names Tab and `?`.
         for focus in [Pane::NeedsYou, Pane::Agents, Pane::Peek, Pane::Limits] {
             let bar = hint_bar(focus);
             for key in ["Tab", "?"] {
@@ -526,7 +573,12 @@ mod tests {
             "needs-you jumps, got {:?}",
             hint_bar(Pane::NeedsYou)
         );
-        for focus in [Pane::Agents, Pane::Peek, Pane::Limits] {
+        assert!(
+            hint_bar(Pane::Agents).contains("Enter open"),
+            "running now opens the agent view, got {:?}",
+            hint_bar(Pane::Agents)
+        );
+        for focus in [Pane::Peek, Pane::Limits] {
             assert!(
                 !hint_bar(focus).contains("Enter"),
                 "{focus:?}: Enter stays quiet, got {:?}",
@@ -537,6 +589,23 @@ mod tests {
             hint_bar(Pane::NeedsYou).contains("q quit"),
             "home quits on q, got {:?}",
             hint_bar(Pane::NeedsYou)
+        );
+    }
+
+    #[test]
+    fn the_agent_view_bar_names_back_close_refetch_and_help() {
+        // The full-screen agent view backs out on `q` and closes on
+        // Esc, refetches on `r` and names `?`: all from the table.
+        let bar = hint_bar_agent();
+        for key in ["q back", "Esc close", "r refetch", "? help"] {
+            assert!(bar.contains(key), "the agent bar names {key}, got {bar:?}");
+        }
+        assert_eq!(hint_text_agent(80), bar);
+        assert_eq!(hint_text_agent(79), "q Esc r ?");
+        assert!(
+            !hint_text_agent(79).contains("back"),
+            "the compact agent bar drops words, got {:?}",
+            hint_text_agent(79)
         );
     }
 
@@ -561,7 +630,7 @@ mod tests {
             }
         }
         assert!(hint_bar_compact(Pane::NeedsYou).contains("Enter"));
-        assert!(!hint_bar_compact(Pane::Agents).contains("Enter"));
+        assert!(hint_bar_compact(Pane::Agents).contains("Enter"));
         // Words drop before keys below 80 columns, but `/` and `:`
         // stay listed.
         for focus in [Pane::NeedsYou, Pane::Agents, Pane::Peek, Pane::Limits] {
@@ -576,6 +645,32 @@ mod tests {
             hint_bar_compact(Pane::NeedsYou)
         );
         assert_eq!(hint_text(Pane::NeedsYou, 80), hint_bar(Pane::NeedsYou));
+    }
+
+    #[test]
+    fn the_peek_bar_names_p_peek_and_esc() {
+        // `p` closes the open pane now (not follow), and Esc returns
+        // focus to the list: both ride the Peek bar.
+        use crate::layout::Pane;
+        let bar = hint_bar(Pane::Peek);
+        assert!(
+            bar.contains("p peek"),
+            "the peek bar names the closer, got {bar:?}"
+        );
+        assert!(
+            bar.contains("Esc back to list"),
+            "the peek bar names the way back, got {bar:?}"
+        );
+        assert!(
+            !bar.contains("close"),
+            "Esc on Home only returns focus, never closes, got {bar:?}"
+        );
+        let compact = hint_bar_compact(Pane::Peek);
+        assert!(compact.contains("p"), "compact keeps `p`, got {compact:?}");
+        assert!(
+            compact.contains("Esc"),
+            "compact keeps Esc, got {compact:?}"
+        );
     }
 
     #[test]

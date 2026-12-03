@@ -10,9 +10,10 @@ use crate::client::{ClientError, SnapshotFetch};
 use crate::constants::{BUILT_API_VERSION, BUILT_SCHEMA_VERSION};
 use crate::home::HomeState;
 use crate::keys::{is_sequence_prefix, lookup, Action, Mode};
+use crate::layout::Pane;
 use crate::limits::LimitsState;
-use crate::model::{Snapshot, VersionDoc};
-use crate::peek::PeekState;
+use crate::model::{PeekDoc, Snapshot, VersionDoc};
+use crate::peek::{PeekState, PeekTarget};
 use crate::search::{self, Command};
 use crate::theme::{self, Theme};
 use crate::words;
@@ -154,6 +155,16 @@ pub enum Event {
     },
     /// The user asked to quit (`q` on Home, `Ctrl-C` anywhere).
     Quit,
+    /// A peek fetch answered: the worker's follow poll or an explicit
+    /// refresh hands the client result over untouched and `update`
+    /// folds it, so both paths share the one fold.
+    PeekFetched {
+        /// The target the fetch went out for; a stale answer (no
+        /// longer the resolved target) is dropped.
+        target: PeekTarget,
+        /// The client answer for that target.
+        result: Result<PeekDoc, ClientError>,
+    },
     /// The terminal size changed (or was read at startup): the
     /// Home half-screen motions derive from this, never from a
     /// hardcoded height.
@@ -186,8 +197,22 @@ pub enum Effect {
     Quit(i32),
 }
 
-/// The pure transition: no IO, no clock read.
+/// The pure transition: no IO, no clock read. After every event the
+/// peek text is reconciled with the resolved target, so a selection
+/// or snapshot that addresses nothing clears the old text instead of
+/// leaving it under the wrong title.
 pub fn update(app: &mut App, event: Event) -> Vec<Effect> {
+    let effects = update_event(app, event);
+    peek::sync_shown(
+        app.snapshot.as_ref(),
+        app.selected.as_deref(),
+        &mut app.peek,
+    );
+    effects
+}
+
+/// The event arms of the pure transition, before the peek sync.
+fn update_event(app: &mut App, event: Event) -> Vec<Effect> {
     match event {
         Event::Key { key } => update_key(app, &key),
         Event::Tick { now_epoch_s } => {
@@ -263,6 +288,15 @@ pub fn update(app: &mut App, event: Event) -> Vec<Effect> {
         Event::Quit => {
             app.quit = true;
             vec![Effect::Quit(0)]
+        }
+        Event::PeekFetched { target, result } => {
+            // The worker and the explicit refresh share the fold: a
+            // stale answer for a moved selection is dropped, and the
+            // worker's next tick fetches the current target instead.
+            let current =
+                peek::resolve_target(app.snapshot.as_ref(), app.selected.as_deref(), &app.peek);
+            peek::on_fetched(&mut app.peek, &target, result, current.as_ref());
+            Vec::new()
         }
         Event::Resize { width, height } => {
             // The renderer learns the same size from the terminal;
@@ -549,6 +583,22 @@ fn update_key(app: &mut App, key: &str) -> Vec<Effect> {
     dispatch(app, lookup(mode, key).or_else(|| lookup(Mode::Home, key)))
 }
 
+/// The peek pane's current lines for the Home focus probe: the same
+/// text the frame lays out, so Tab skips exactly the panes the screen
+/// hides. Row counts never depend on the width or the glyph set, so
+/// the mirrored size and the stored glyph set do.
+fn peek_probe_lines(app: &App) -> Vec<String> {
+    if !app.peek.open {
+        return Vec::new();
+    }
+    peek::render(
+        &app.peek,
+        app.snapshot.as_ref(),
+        app.home.view_width.max(1),
+        app.ascii,
+    )
+}
+
 /// Run one resolved action: app-level transitions stay here, and
 /// each pane group dispatches to its slot's stub handler so T2, T3
 /// and later tickets never edit the same match arm.
@@ -558,6 +608,36 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
     // `j`/`k` only): a count before any other action evaporates
     // instead of parking across unrelated keys.
     let count = app.keys.count.take();
+    // T3: `G` re-pins peek to the selection wherever focus sits
+    // (`paused, G to follow`): idempotent, and the worker fetches
+    // only when the resolved target actually changed.
+    if action == Some(Action::LastRow) {
+        peek::refollow(&mut app.peek);
+    }
+    // T3: movement keys scroll the peek pane while it holds focus
+    // (design 1.1, key map section 3). A count rides along with its
+    // direction intact, so `5k` climbs where `5j` descends; the Home
+    // motion arm below keeps its own count handoff untouched.
+    if app.home.focus == Pane::Peek && action.is_some_and(peek::is_scroll_action) {
+        match (action.unwrap(), count) {
+            (Action::MoveUp, Some(n)) => {
+                // A counted climb (`5k`) pauses like a plain `k`: the
+                // reader is leaving the live tail.
+                peek::pause_for_up_scroll(&mut app.peek);
+                peek::scroll_by(&mut app.peek, -(n as i64));
+                return Vec::new();
+            }
+            (Action::MoveDown, Some(n)) => {
+                peek::scroll_by(&mut app.peek, n as i64);
+                return Vec::new();
+            }
+            // Scroll motions never retarget: no re-follow comparison.
+            (other, _) => return peek::on_action(&mut app.peek, other, None),
+        }
+    }
+    // The Home focus probe sizes these lines; rendering them once per
+    // dispatch keeps Tab, Enter and `gp` on the rows the screen shows.
+    let peek = peek_probe_lines(app);
     match action {
         Some(Action::BackOrQuit) => {
             // The help overlay backs out first: `?` then `q` closes
@@ -571,6 +651,7 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
                 vec![Effect::Quit(0)]
             } else {
                 app.screen = Screen::Home;
+                app.peek.open = app.peek.open_before_agent;
                 Vec::new()
             }
         }
@@ -579,12 +660,18 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
             vec![Effect::Quit(0)]
         }
         Some(Action::Close) => {
-            // Esc closes the help overlay first and never quits; with
-            // no overlay open it closes the agent view, like before.
+            // Esc closes the help overlay first and never quits;
+            // with no overlay open it closes the agent view (restoring
+            // the pane's prior openness), and on the peek pane it
+            // returns focus to the list (the spec: Esc back to the
+            // list). The pane stays open on Home.
             if app.home.show_help {
                 app.home.show_help = false;
-            } else {
+            } else if app.screen == Screen::Agent {
                 app.screen = Screen::Home;
+                app.peek.open = app.peek.open_before_agent;
+            } else if app.home.focus == crate::layout::Pane::Peek {
+                app.home.focus = crate::layout::Pane::Agents;
             }
             Vec::new()
         }
@@ -592,9 +679,12 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
             // Enter on a needs-you item jumps to its agent row first
             // (a limit item, which names no ticket, focuses Limits
             // instead; a doctor finding stays put, its why and do
-            // live on Needs you); Enter on an agent row stays quiet
-            // until T3 draws the agent view. T3 owns peek fetching,
-            // so a peek focus stays quiet here.
+            // live on Needs you); Enter on a Running now row opens
+            // the full-screen agent view for the selected agent
+            // (which opens the peek pane too, so the view is live).
+            // Enter stays quiet on the peek pane and on the agent
+            // view itself. T3 owns peek fetching, so a peek focus
+            // stays quiet here.
             if app.screen == Screen::Home && app.home.focus == crate::layout::Pane::NeedsYou {
                 match home::need_enter_target(
                     app.snapshot.as_ref(),
@@ -617,20 +707,74 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
                             &app.home,
                             app.snapshot.as_ref(),
                             app.selected.as_deref(),
+                            &peek,
                         ) {
                             app.home.focus = crate::layout::Pane::Limits;
                         }
                     }
                     home::NeedTarget::None => {}
                 }
+            } else if app.screen == Screen::Home
+                && app.home.focus == crate::layout::Pane::Agents
+                && app
+                    .selected
+                    .as_deref()
+                    .is_some_and(|id| peek::row_for_id(app.snapshot.as_ref(), id).is_some())
+            {
+                app.screen = Screen::Agent;
+                app.peek.open_before_agent = app.peek.open;
+                app.peek.open = true;
             }
             Vec::new()
         }
-        Some(Action::Refetch) => vec![Effect::FetchSnapshot],
-        Some(Action::PeekFollow) => peek::on_action(&mut app.peek, Action::PeekFollow),
-        // Peek draws no pane until T3: `gp` stays quiet instead
-        // of focusing a pane the screen never shows.
-        Some(Action::JumpPeek) => Vec::new(),
+        Some(Action::Refetch) => {
+            // T3: an explicit refresh refetches the peek pane too,
+            // but only while the pane is on screen: the worker
+            // drains the refresh slot unconditionally, so parking a
+            // hidden target would cost a call the ticket forbids. A
+            // hidden pane costs zero peek calls, even on `r`.
+            let mut effects = vec![Effect::FetchSnapshot];
+            if let Some(target) = peek::ask_for(app) {
+                effects.push(Effect::FetchPeek {
+                    repo: target.repo,
+                    number: target.number,
+                    role: target.role,
+                });
+            }
+            effects
+        }
+        Some(Action::PeekFollow) => {
+            // `p` toggles the pane: opening moves focus to it and
+            // pins follow to the selection (an unchanged target
+            // keeps the reader's place); closing returns focus to
+            // Running now. On the agent view the pane is the view,
+            // so `p` stays quiet there.
+            if app.screen != Screen::Home {
+                return Vec::new();
+            }
+            if app.peek.open {
+                app.peek.open = false;
+                app.home.focus = crate::layout::Pane::Agents;
+                Vec::new()
+            } else {
+                app.peek.open = true;
+                app.home.focus = crate::layout::Pane::Peek;
+                let current = match (&app.snapshot, &app.selected) {
+                    (Some(snapshot), Some(selected)) => peek::parse_selected(snapshot, selected),
+                    _ => None,
+                };
+                peek::on_action(&mut app.peek, Action::PeekFollow, current.as_ref())
+            }
+        }
+        Some(Action::JumpPeek) => {
+            // `gp` sets focus to Peek while the pane is open and
+            // stays quiet otherwise, so focus never parks where no
+            // pane shows.
+            if app.peek.open && app.screen == Screen::Home {
+                app.home.focus = crate::layout::Pane::Peek;
+            }
+            Vec::new()
+        }
         // T5 owns `/` search and the `:` command line: `/` starts
         // editing, `n` / `N` step the matches, `:` opens the line.
         // Either key closes the help overlay first instead of
@@ -678,6 +822,7 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
                 &mut app.selected,
                 app.snapshot.as_ref(),
                 home_action,
+                &peek,
             )
         }
         Some(home_action) => home::on_action(
@@ -685,6 +830,7 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
             &mut app.selected,
             app.snapshot.as_ref(),
             home_action,
+            &peek,
         ),
     }
 }
@@ -784,9 +930,13 @@ impl App {
     }
 
     /// The selected agent id, for the peek request's ticket and role.
-    /// T3 owns ticket+role parsing; until then no peek is addressed.
+    /// T3 owns ticket+role parsing: the row's ticket repo and number
+    /// plus its role, so a worker and a reviewer on one ticket
+    /// address different peeks. Nothing addressed costs zero calls.
     pub fn selected_parts(&self) -> Option<(String, u64, Option<String>)> {
-        None
+        let target =
+            peek::resolve_target(self.snapshot.as_ref(), self.selected.as_deref(), &self.peek)?;
+        Some((target.repo, target.number, target.role))
     }
 
     /// Fold a version answer into the footer. Pure: the caller
@@ -978,14 +1128,18 @@ mod tests {
         assert_eq!(app.selected.as_deref(), Some("agent-a9"));
         assert_eq!(app.home.focus, Pane::Agents);
         assert_eq!(app.screen, Screen::Home, "the first Enter jumps, not opens");
-        // The second Enter stays quiet until T3 draws the agent
-        // view: no screen change, so a following `q` still quits.
+        // The second Enter opens the full-screen agent view for
+        // the jumped-to row (which opens the peek pane too).
         assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert_eq!(app.screen, Screen::Agent);
+        assert!(app.peek.open, "the agent view opens the pane with it");
+        // Esc closes the view back to Home; `q` there quits.
+        assert_eq!(press(&mut app, "Esc"), Vec::new());
         assert_eq!(app.screen, Screen::Home);
         assert_eq!(
             press(&mut app, "q"),
             vec![Effect::Quit(0)],
-            "Enter then q quits"
+            "back on Home, q quits"
         );
         assert!(app.quit);
     }
@@ -1056,7 +1210,8 @@ mod tests {
         assert!(crate::home::limits_takes_focus(
             &app.home,
             app.snapshot.as_ref(),
-            app.selected.as_deref()
+            app.selected.as_deref(),
+            &[]
         ));
         assert_eq!(press(&mut app, "Enter"), Vec::new());
         assert_eq!(app.home.focus, Pane::Limits);
@@ -1092,16 +1247,18 @@ mod tests {
         assert!(!crate::home::limits_takes_focus(
             &app.home,
             app.snapshot.as_ref(),
-            app.selected.as_deref()
+            app.selected.as_deref(),
+            &[]
         ));
         assert_eq!(press(&mut app, "Enter"), Vec::new());
         assert_eq!(app.home.focus, Pane::NeedsYou);
     }
 
     #[test]
-    fn enter_stays_quiet_on_running_now_and_a_miss_keeps_the_screen() {
+    fn enter_opens_the_agent_view_and_a_miss_keeps_the_screen() {
         use crate::layout::Pane;
         let mut app = app_with_snapshot();
+        app.snapshot = Some(snapshot_with_agent("agent-a9", "repo-a", 41, "worker"));
         // Enter on the Needs-you pane jumps first: with no items it
         // stays Home instead of opening the agent view.
         update(
@@ -1120,9 +1277,10 @@ mod tests {
         );
         assert_eq!(
             app.screen,
-            Screen::Home,
-            "Enter on Running now stays quiet until T3"
+            Screen::Agent,
+            "Enter on Running now opens the agent view"
         );
+        assert!(app.peek.open, "the agent view opens the pane with it");
         update(
             &mut app,
             Event::Fetched(Err(crate::client::ClientError::Down("refused".to_string()))),
@@ -1357,6 +1515,391 @@ mod tests {
         assert!(!app.quit);
     }
 
+    fn snapshot_with_agent(id: &str, repo: &str, number: u64, role: &str) -> Snapshot {
+        use crate::model::{AgentRow, Section};
+        Snapshot {
+            agents: Some(Section::Data(vec![AgentRow {
+                id: Some(id.to_string()),
+                repo: Some(repo.to_string()),
+                number: Some(number),
+                role: Some(role.to_string()),
+                ..Default::default()
+            }])),
+            ..Default::default()
+        }
+    }
+
+    fn peek_target() -> PeekTarget {
+        PeekTarget {
+            repo: "repo-a".to_string(),
+            number: 41,
+            role: Some("worker".to_string()),
+        }
+    }
+
+    #[test]
+    fn selected_parts_carries_the_row_role() {
+        let mut app = app_with_snapshot();
+        app.snapshot = Some(snapshot_with_agent("agent-a9", "repo-a", 41, "worker"));
+        assert_eq!(
+            app.selected_parts(),
+            Some(("repo-a".to_string(), 41, Some("worker".to_string())))
+        );
+    }
+
+    #[test]
+    fn selected_parts_addresses_nothing_without_a_ticket() {
+        // `Snapshot::default` carries no agent rows: no target, zero
+        // calls.
+        assert_eq!(app_with_snapshot().selected_parts(), None);
+        let mut paused = app_with_snapshot();
+        paused.peek.following = false;
+        assert_eq!(paused.selected_parts(), None);
+    }
+
+    #[test]
+    fn g_re_pins_peek_to_the_selection() {
+        let mut app = app_with_snapshot();
+        app.peek.following = false;
+        assert_eq!(press(&mut app, "G"), Vec::new());
+        assert!(app.peek.following, "`G` follows again");
+        assert_eq!(press(&mut app, "G"), Vec::new());
+        assert!(app.peek.following, "re-following is idempotent");
+    }
+
+    #[test]
+    fn movement_keys_scroll_the_peek_pane_while_it_holds_focus() {
+        use crate::model::{PeekDoc, PeekLine};
+        let mut app = app_with_snapshot();
+        app.snapshot = Some(snapshot_with_agent("agent-a9", "repo-a", 41, "worker"));
+        app.peek.shown = Some(peek_target());
+        app.peek.doc = Some(PeekDoc {
+            state: "ready".to_string(),
+            lines: vec![
+                PeekLine {
+                    at: "t".to_string(),
+                    text: "x".to_string(),
+                },
+                PeekLine {
+                    at: "t".to_string(),
+                    text: "y".to_string(),
+                },
+            ],
+            truncated: false,
+        });
+        app.home.focus = Pane::Peek;
+        assert_eq!(press(&mut app, "j"), Vec::new());
+        // Only the peek branch advances the scroll: the Home motion
+        // arm is a no-op under peek focus, so a scroll of 1 proves
+        // the motion never reached the list.
+        assert_eq!(app.peek.scroll, 1);
+        assert_eq!(press(&mut app, "k"), Vec::new());
+        assert_eq!(app.peek.scroll, 0);
+    }
+
+    #[test]
+    fn a_count_rides_into_the_peek_scroll() {
+        use crate::model::{PeekDoc, PeekLine};
+        let mut app = app_with_snapshot();
+        app.snapshot = Some(snapshot_with_agent("agent-a9", "repo-a", 41, "worker"));
+        app.peek.shown = Some(peek_target());
+        app.peek.doc = Some(PeekDoc {
+            state: "ready".to_string(),
+            lines: (0..20)
+                .map(|i| PeekLine {
+                    at: "t".to_string(),
+                    text: format!("line {i}"),
+                })
+                .collect(),
+            truncated: false,
+        });
+        app.home.focus = Pane::Peek;
+        assert_eq!(press(&mut app, "5"), Vec::new());
+        assert_eq!(press(&mut app, "j"), Vec::new());
+        assert_eq!(app.peek.scroll, 5, "`5j` scrolls five lines");
+        assert_eq!(press(&mut app, "G"), Vec::new());
+        assert_eq!(app.peek.scroll, 19, "`G` is the bottom line");
+        assert!(app.peek.following, "`G` follows again while scrolling");
+    }
+
+    #[test]
+    fn a_count_keeps_its_direction_in_the_peek_scroll() {
+        use crate::model::{PeekDoc, PeekLine};
+        let mut app = app_with_snapshot();
+        app.snapshot = Some(snapshot_with_agent("agent-a9", "repo-a", 41, "worker"));
+        app.peek.shown = Some(peek_target());
+        app.peek.doc = Some(PeekDoc {
+            state: "ready".to_string(),
+            lines: (0..20)
+                .map(|i| PeekLine {
+                    at: "t".to_string(),
+                    text: format!("line {i}"),
+                })
+                .collect(),
+            truncated: false,
+        });
+        app.home.focus = Pane::Peek;
+        assert_eq!(press(&mut app, "5"), Vec::new());
+        assert_eq!(press(&mut app, "j"), Vec::new());
+        assert_eq!(app.peek.scroll, 5, "`5j` descends five lines");
+        assert_eq!(press(&mut app, "5"), Vec::new());
+        assert_eq!(press(&mut app, "k"), Vec::new());
+        assert_eq!(app.peek.scroll, 0, "`5k` climbs five lines");
+        assert_eq!(press(&mut app, "5"), Vec::new());
+        assert_eq!(press(&mut app, "k"), Vec::new());
+        assert_eq!(app.peek.scroll, 0, "a climb saturates at the top");
+    }
+
+    #[test]
+    fn movement_keys_reach_the_list_away_from_peek() {
+        let mut app = app_with_snapshot();
+        assert_eq!(app.home.focus, Pane::NeedsYou);
+        assert_eq!(press(&mut app, "j"), Vec::new());
+        assert_eq!(app.peek.scroll, 0);
+        assert_eq!(app.keys.count, None, "a plain motion carries no count");
+    }
+
+    #[test]
+    fn r_refetches_the_peek_pane_while_it_has_a_target() {
+        // The pane is on screen (`p` opened it, peek focus): the
+        // explicit refresh parks a peek fetch beside the snapshot
+        // poll.
+        let mut app = app_with_snapshot();
+        app.snapshot = Some(snapshot_with_agent("agent-a9", "repo-a", 41, "worker"));
+        app.peek.open = true;
+        app.home.focus = Pane::Peek;
+        let effects = press(&mut app, "r");
+        assert_eq!(effects.len(), 2);
+        assert_eq!(effects[0], Effect::FetchSnapshot);
+        match &effects[1] {
+            Effect::FetchPeek { repo, number, role } => {
+                assert_eq!(repo, "repo-a");
+                assert_eq!(*number, 41);
+                assert_eq!(role.as_deref(), Some("worker"));
+            }
+            other => panic!("an explicit refresh refetches peek, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn r_costs_zero_peek_calls_while_the_pane_is_hidden() {
+        // Home with the list focused hides the peek pane: `r` polls
+        // the snapshot only, and the worker it wakes parks nothing
+        // to drain.
+        let mut app = app_with_snapshot();
+        app.snapshot = Some(snapshot_with_agent("agent-a9", "repo-a", 41, "worker"));
+        assert_eq!(app.home.focus, Pane::NeedsYou);
+        assert_eq!(
+            press(&mut app, "r"),
+            vec![Effect::FetchSnapshot],
+            "a hidden pane makes zero peek calls, even on `r`"
+        );
+    }
+
+    #[test]
+    fn r_refetches_peek_on_the_agent_screen() {
+        // Opening the agent view opens the pane too, so `r`
+        // refetches peek there whatever holds Home's focus.
+        let mut app = app_with_snapshot();
+        app.snapshot = Some(snapshot_with_agent("agent-a9", "repo-a", 41, "worker"));
+        app.home.focus = Pane::Agents;
+        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert_eq!(app.screen, Screen::Agent);
+        assert!(app.peek.open, "Enter opens the pane with the view");
+        assert_eq!(press(&mut app, "r").len(), 2);
+    }
+
+    #[test]
+    fn r_costs_zero_peek_calls_without_a_target() {
+        assert_eq!(
+            press(&mut app_with_snapshot(), "r"),
+            vec![Effect::FetchSnapshot]
+        );
+    }
+
+    #[test]
+    fn a_peek_answer_folds_into_the_pane() {
+        use crate::model::{PeekDoc, PeekLine};
+        let mut app = app_with_snapshot();
+        app.snapshot = Some(snapshot_with_agent("agent-a9", "repo-a", 41, "worker"));
+        let doc = PeekDoc {
+            state: "ready".to_string(),
+            lines: vec![PeekLine {
+                at: "t".to_string(),
+                text: "curve summary written".to_string(),
+            }],
+            truncated: false,
+        };
+        let effects = update(
+            &mut app,
+            Event::PeekFetched {
+                target: peek_target(),
+                result: Ok(doc),
+            },
+        );
+        assert_eq!(effects, Vec::new());
+        assert_eq!(app.peek.shown, Some(peek_target()));
+        assert!(!app.peek.miss);
+        assert_eq!(app.peek.doc.as_ref().unwrap().lines.len(), 1);
+    }
+
+    #[test]
+    fn the_pane_clears_when_the_selected_agent_leaves() {
+        // The snapshot arrives without the selected agent: the old
+        // peek text must go at once, not linger under a new title.
+        let mut app = app_with_snapshot();
+        app.snapshot = Some(snapshot_with_agent("agent-a9", "repo-a", 41, "worker"));
+        app.peek.shown = Some(peek_target());
+        app.peek.doc = Some(crate::model::PeekDoc {
+            state: "ready".to_string(),
+            lines: vec![crate::model::PeekLine {
+                at: "t".to_string(),
+                text: "kept".to_string(),
+            }],
+            truncated: false,
+        });
+        update(
+            &mut app,
+            Event::Fetched(Ok(SnapshotFetch::Fresh {
+                snapshot: Box::new(snapshot_with_agent("agent-other", "repo-b", 7, "worker")),
+                etag: None,
+            })),
+        );
+        assert!(app.peek.shown.is_none(), "stale text never lingers");
+        assert!(app.peek.doc.is_none());
+        assert!(app.peek.unknown);
+    }
+
+    #[test]
+    fn the_pane_clears_when_the_selection_loses_its_ticket() {
+        // The selection moves to a ticketless row: any event clears
+        // the old text for the no-ticket line, never the unknown one.
+        let mut app = app_with_snapshot();
+        let mut snapshot = snapshot_with_agent("agent-a9", "repo-a", 41, "worker");
+        if let Some(crate::model::Section::Data(rows)) = snapshot.agents.as_mut() {
+            rows.push(crate::model::AgentRow {
+                id: Some("agent-free".to_string()),
+                ..Default::default()
+            });
+        }
+        app.snapshot = Some(snapshot);
+        app.selected = Some("agent-free".to_string());
+        app.peek.shown = Some(peek_target());
+        update(&mut app, Event::Tick { now_epoch_s: 1012 });
+        assert!(app.peek.shown.is_none());
+        assert!(!app.peek.unknown, "a listed agent is never unknown");
+    }
+
+    #[test]
+    fn k_while_following_pauses_the_peek_pane() {
+        // `k` with peek focus pauses follow; `G` follows again. The
+        // list motion never reaches the Home slot while focused.
+        let mut app = app_with_snapshot();
+        app.snapshot = Some(snapshot_with_agent("agent-a9", "repo-a", 41, "worker"));
+        app.peek.shown = Some(peek_target());
+        app.peek.doc = Some(crate::model::PeekDoc {
+            state: "ready".to_string(),
+            lines: (0..20)
+                .map(|i| crate::model::PeekLine {
+                    at: "t".to_string(),
+                    text: format!("line {i}"),
+                })
+                .collect(),
+            truncated: false,
+        });
+        app.home.focus = Pane::Peek;
+        assert!(app.peek.following);
+        assert_eq!(press(&mut app, "k"), Vec::new());
+        assert!(!app.peek.following, "`k` pauses follow");
+        assert_eq!(app.peek.scroll, 0, "the top saturates");
+        assert_eq!(press(&mut app, "G"), Vec::new());
+        assert!(app.peek.following, "`G` follows again");
+    }
+
+    #[test]
+    fn every_tab_p_gp_and_esc_leaves_exactly_one_focus_rule() {
+        // The N1 rule at the App level: after every Tab, Shift-Tab,
+        // `p`, `gp` and Esc exactly one pane carries the heavy rule,
+        // so focus is never lost and never parks on a hidden peek.
+        // The frame mirrors the draw path (peek lines ride along
+        // while open, the lists alone while closed).
+        // The walk repeats at every swept size, so the small
+        // heights that overflow the lists keep the same promise.
+        let sizes: Vec<(u16, u16)> = [60u16, 80]
+            .into_iter()
+            .flat_map(|width| (12u16..=21).map(move |height| (width, height)))
+            .chain(
+                [100u16, 120]
+                    .into_iter()
+                    .flat_map(|width| (12u16..=16).map(move |height| (width, height))),
+            )
+            .collect();
+        for (width, height) in sizes {
+            let mut app = app_with_snapshot();
+            app.snapshot = Some(snapshot_with_agent("agent-a9", "repo-a", 41, "worker"));
+            app.selected = Some("agent-a9".to_string());
+            for key in ["p", "Tab", "Tab", "Tab", "g", "p", "Esc", "p", "Shift-Tab"] {
+                press(&mut app, key);
+                let peek = if app.peek.open {
+                    peek::render(&app.peek, app.snapshot.as_ref(), width as usize, false)
+                } else {
+                    Vec::new()
+                };
+                let frame = home::home_frame(
+                    &app.home,
+                    app.snapshot.as_ref(),
+                    app.selected.as_deref(),
+                    0,
+                    width,
+                    height,
+                    false,
+                    &peek,
+                    "",
+                );
+                let rules = usize::from(frame.needs_rule.is_some())
+                    + usize::from(frame.agents_rule.is_some())
+                    + usize::from(frame.limits_rule.is_some())
+                    + usize::from(frame.peek_rule.is_some());
+                assert_eq!(
+                    rules, 1,
+                    "{width}x{height} after {key:?}: one rule, focus {:?} open {}, got {frame:?}",
+                    app.home.focus, app.peek.open,
+                );
+            }
+            assert!(!app.peek.open, "the walk ends with the pane closed");
+            assert_eq!(app.home.focus, crate::layout::Pane::NeedsYou);
+        }
+    }
+
+    #[test]
+    fn a_stale_peek_answer_is_dropped() {
+        use crate::model::{PeekDoc, PeekLine};
+        let mut app = app_with_snapshot();
+        app.snapshot = Some(snapshot_with_agent("agent-a9", "repo-a", 41, "worker"));
+        let old = PeekTarget {
+            repo: "repo-b".to_string(),
+            number: 7,
+            role: None,
+        };
+        update(
+            &mut app,
+            Event::PeekFetched {
+                target: old,
+                result: Ok(PeekDoc {
+                    state: "ready".to_string(),
+                    lines: vec![PeekLine {
+                        at: "t".to_string(),
+                        text: "stale".to_string(),
+                    }],
+                    truncated: false,
+                }),
+            },
+        );
+        assert!(app.peek.shown.is_none(), "a stale answer changes nothing");
+        assert!(app.peek.doc.is_none());
+        assert!(!app.peek.miss);
+    }
+
     #[test]
     fn a_lone_zero_starts_no_count() {
         // `0` alone carries no count: `0j` is one single step, while
@@ -1405,10 +1948,12 @@ mod tests {
     }
 
     #[test]
-    fn za_folds_through_the_home_slot_and_p_pins_peek() {
+    fn za_folds_through_the_home_slot_and_p_toggles_peek() {
         // Ended rows fold by default; `za` unfolds them, `za` again
         // folds them back.
         let mut app = app_with_snapshot();
+        assert!(app.peek.following, "peek follows the selection by default");
+        assert!(!app.peek.open, "the pane opens on `p`, not by default");
         assert!(app.home.fold_ended, "ended rows fold by default");
         assert_eq!(press(&mut app, "z"), Vec::new());
         assert_eq!(app.keys.prefix, Some('z'));
@@ -1418,14 +1963,23 @@ mod tests {
         assert_eq!(press(&mut app, "a"), Vec::new());
         assert!(app.home.fold_ended, "`za` folds them again");
         assert_eq!(press(&mut app, "p"), Vec::new());
-        assert!(app.peek.following, "`p` pins peek to the selection");
+        assert!(app.peek.open, "`p` opens the pane");
+        assert!(app.peek.following, "`p` pins follow to the selection");
+        assert_eq!(app.home.focus, Pane::Peek, "`p` moves focus to the pane");
+        assert_eq!(press(&mut app, "p"), Vec::new());
+        assert!(!app.peek.open, "a second `p` closes the pane");
+        assert_eq!(
+            app.home.focus,
+            Pane::Agents,
+            "closing returns focus to Running now"
+        );
     }
 
     #[test]
-    fn gp_stays_quiet_until_peek_draws() {
-        // Peek draws no pane until T3: `g` then `p` resolves
-        // through the key table but moves no focus, while bare
-        // `p` still pins the follow flag instead of moving focus.
+    fn gp_sets_peek_focus_while_open_and_stays_quiet_otherwise() {
+        // `gp` moves focus to the pane while it is open (through
+        // `Tab` or `p`); with the pane closed it stays quiet so
+        // focus never parks where no pane shows.
         use crate::layout::Pane;
         let mut app = app_with_snapshot();
         assert_eq!(app.home.focus, Pane::NeedsYou);
@@ -1433,15 +1987,163 @@ mod tests {
         assert_eq!(app.keys.prefix, Some('g'));
         assert_eq!(press(&mut app, "p"), Vec::new());
         assert_eq!(app.keys.prefix, None, "the prefix clears once used");
-        assert_eq!(
-            app.home.focus,
-            Pane::NeedsYou,
-            "`gp` moves no focus until T3"
-        );
-        assert!(!app.peek.following, "the quiet jump never toggles follow");
+        assert_eq!(app.home.focus, Pane::NeedsYou, "`gp` moves no focus");
+        assert!(!app.peek.open, "the quiet jump never opens the pane");
+        assert!(app.peek.following, "the quiet jump never touches follow");
+        // Open the pane, leave it, jump back with `gp`.
         assert_eq!(press(&mut app, "p"), Vec::new());
-        assert!(app.peek.following, "bare `p` still pins follow");
-        assert_eq!(app.home.focus, Pane::NeedsYou, "`p` moves no focus");
+        assert_eq!(app.home.focus, Pane::Peek);
+        assert_eq!(press(&mut app, "Tab"), Vec::new());
+        assert_eq!(app.home.focus, Pane::NeedsYou);
+        assert_eq!(press(&mut app, "g"), Vec::new());
+        assert_eq!(press(&mut app, "p"), Vec::new());
+        assert_eq!(app.home.focus, Pane::Peek, "`gp` jumps to the open pane");
+    }
+
+    #[test]
+    fn esc_on_peek_returns_focus_to_the_list_and_p_stays_quiet_on_agent() {
+        // Esc on Peek returns focus to Running now (the pane stays
+        // open); on the agent view `p` stays quiet because the pane
+        // is the view.
+        use crate::layout::Pane;
+        let mut app = app_with_snapshot();
+        assert_eq!(press(&mut app, "p"), Vec::new());
+        assert_eq!(app.home.focus, Pane::Peek);
+        assert_eq!(press(&mut app, "Esc"), Vec::new());
+        assert_eq!(app.home.focus, Pane::Agents, "Esc backs out to the list");
+        assert!(app.peek.open, "Esc moves focus, never closes");
+        assert!(!app.quit, "Esc never quits");
+        app.snapshot = Some(snapshot_with_agent("agent-a9", "repo-a", 41, "worker"));
+        app.selected = Some("agent-a9".to_string());
+        app.home.focus = Pane::Agents;
+        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert_eq!(app.screen, Screen::Agent);
+        assert_eq!(press(&mut app, "p"), Vec::new());
+        assert!(app.peek.open, "`p` stays quiet on the agent view");
+        assert_eq!(press(&mut app, "Esc"), Vec::new());
+        assert_eq!(app.screen, Screen::Home, "Esc closes the agent view");
+    }
+
+    #[test]
+    fn the_open_pane_follows_the_selection_without_peek_focus() {
+        // `p` opens the pane, Esc returns focus to Running now, and
+        // moving the selection with `j` retargets the poll: polling
+        // depends only on the pane being open, never on its focus.
+        use crate::layout::Pane;
+        use crate::model::{AgentRow, Section};
+        let rows = vec![
+            AgentRow {
+                id: Some("agent-a1".to_string()),
+                repo: Some("repo-a".to_string()),
+                number: Some(41),
+                role: Some("worker".to_string()),
+                status: Some("running".to_string()),
+                ..Default::default()
+            },
+            AgentRow {
+                id: Some("agent-a2".to_string()),
+                repo: Some("repo-b".to_string()),
+                number: Some(7),
+                role: Some("worker".to_string()),
+                status: Some("running".to_string()),
+                ..Default::default()
+            },
+        ];
+        let mut app = App {
+            snapshot: Some(Snapshot {
+                agents: Some(Section::Data(rows)),
+                ..Default::default()
+            }),
+            footer: Some(Footer::Ok { age_s: 0 }),
+            selected: Some("agent-a1".to_string()),
+            ..Default::default()
+        };
+        app.home.focus = Pane::Agents;
+        app.home.fold_ended = false;
+        assert_eq!(press(&mut app, "p"), Vec::new());
+        assert!(app.peek.open);
+        assert_eq!(press(&mut app, "Esc"), Vec::new());
+        assert_eq!(app.home.focus, Pane::Agents);
+        assert_eq!(press(&mut app, "j"), Vec::new());
+        assert_eq!(app.selected.as_deref(), Some("agent-a2"));
+        let ask = crate::peek::ask_for(&app);
+        assert_eq!(
+            ask,
+            Some(crate::peek::PeekTarget {
+                repo: "repo-b".to_string(),
+                number: 7,
+                role: Some("worker".to_string()),
+            }),
+            "the open pane polls the moved selection"
+        );
+        let title = crate::peek::title_for(
+            ask.as_ref(),
+            app.peek.following,
+            crate::peek::row_for_target(app.snapshot.as_ref(), ask.as_ref().unwrap()),
+        );
+        assert!(
+            title.contains("repo-b#7"),
+            "the title follows the selection, got {title:?}"
+        );
+    }
+
+    #[test]
+    fn esc_from_the_agent_view_restores_the_prior_open_state() {
+        // Entering with the pane closed forces it open for the view;
+        // Esc restores the closed state instead of leaving it open.
+        // Entering with it open keeps it open on return.
+        use crate::layout::Pane;
+        let mut app = app_with_snapshot();
+        app.snapshot = Some(snapshot_with_agent("agent-a9", "repo-a", 41, "worker"));
+        app.selected = Some("agent-a9".to_string());
+        app.home.focus = Pane::Agents;
+        assert!(!app.peek.open);
+        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert_eq!(app.screen, Screen::Agent);
+        assert!(app.peek.open, "the view forces the pane open");
+        assert_eq!(press(&mut app, "Esc"), Vec::new());
+        assert_eq!(app.screen, Screen::Home);
+        assert!(!app.peek.open, "Esc restores the prior closed pane");
+        assert_eq!(press(&mut app, "p"), Vec::new());
+        assert!(app.peek.open);
+        assert_eq!(press(&mut app, "Tab"), Vec::new());
+        app.home.focus = Pane::Agents;
+        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert_eq!(press(&mut app, "Esc"), Vec::new());
+        assert!(app.peek.open, "Esc keeps a prior open pane");
+    }
+
+    #[test]
+    fn running_now_keeps_its_mark_while_peek_holds_focus() {
+        // The selection mark stays on the selected Running-now row
+        // while the Peek pane holds focus, so the open peek still
+        // reads as following the marked row.
+        use crate::layout::Pane;
+        use crate::model::{AgentRow, Section};
+        let rows = vec![AgentRow {
+            id: Some("agent-a9".to_string()),
+            repo: Some("repo-a".to_string()),
+            number: Some(41),
+            role: Some("worker".to_string()),
+            status: Some("running".to_string()),
+            ..Default::default()
+        }];
+        let doc = Snapshot {
+            agents: Some(Section::Data(rows)),
+            ..Default::default()
+        };
+        for focus in [Pane::Agents, Pane::Peek] {
+            let state = crate::home::HomeState {
+                focus,
+                ..crate::home::HomeState::default()
+            };
+            let block =
+                crate::home::home_agents_block(&state, &doc, Some("agent-a9"), None, false, false);
+            assert!(
+                block.iter().any(|line| line.starts_with('>')),
+                "{focus:?} keeps the selection mark, got {block:?}"
+            );
+        }
     }
 
     #[test]
