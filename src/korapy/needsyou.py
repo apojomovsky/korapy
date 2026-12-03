@@ -20,7 +20,7 @@ canned rows at these names.
 
 import re as _re
 
-from korapy import admission, tracker
+from korapy import admission, drivestate, tracker
 from korapy.tickets import STUCK_AFTER_S
 
 #: The needs-you kinds, in display order. The one owner of the
@@ -32,15 +32,23 @@ KINDS = ("decision", "agent-lost", "agent-failed", "stuck", "ci-failed", "limit-
 #: Anything else a pass skips on (a missing row, a hold label, a
 #: blocked dependency, an area lock) is not a limit. The admission
 #: codes read through `admission`, the one owner of that vocabulary;
-#: `cap` and `quota` are drive's own skip codes (drive.py).
+#: the drive's own codes read through `drivestate`, the one owner of
+#: that vocabulary (re-exported as `drive.DAY_CAP_CODE` and
+#: `drive.QUOTA_CODE` for pass readers).
 LIMIT_CODES = frozenset(
-    {"cap", "quota", admission.PROJECT_CEILING, admission.REPO_CAP, admission.TOTAL_FULL}
+    {
+        drivestate.DAY_CAP_CODE,
+        drivestate.QUOTA_CODE,
+        admission.PROJECT_CEILING,
+        admission.REPO_CAP,
+        admission.TOTAL_FULL,
+    }
 )
 
 #: Every limit code in words, for the limit-blocked `why`.
 LIMIT_WORDS = {
-    "cap": "the daily start cap",
-    "quota": "the provider allowance",
+    drivestate.DAY_CAP_CODE: "the daily start cap",
+    drivestate.QUOTA_CODE: "the provider allowance",
     admission.PROJECT_CEILING: "the project ceiling",
     admission.REPO_CAP: "the per-repo cap",
     admission.TOTAL_FULL: "the agent slots",
