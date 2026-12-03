@@ -334,6 +334,7 @@ TAIL = """# Defaults: uncomment to override.
 # git.worktrees = ".worktrees/"  # worktree root, relative to the clone
 #
 # [github]
+# github.bucket_capacity = 330  # points the shared GitHub bucket holds (at least one pass's drive.rest_max_calls plus the agent reserve; smaller fails the pass at the reserve, so the pass refuses to start instead)
 # github.refill_per_min = 60  # points a minute the shared GitHub bucket refills (the bucket rate the pass's read allowance spends against; more than the hourly budget sustains over an hour is a configuration error)
 # github.retry_max_wait_s = 1800  # seconds a GitHub call may wait out a rate limit for its reset before giving up (exit 3)
 # github.transport = "http"  # GitHub API transport for the loop's read paths: stdlib HTTPS or the gh subprocess
@@ -549,6 +550,7 @@ commits.conventional = false
 # git.worktrees = ".worktrees/"  # worktree root, relative to the clone
 #
 # [github]
+# github.bucket_capacity = 330  # points the shared GitHub bucket holds (at least one pass's drive.rest_max_calls plus the agent reserve; smaller fails the pass at the reserve, so the pass refuses to start instead)
 # github.refill_per_min = 60  # points a minute the shared GitHub bucket refills (the bucket rate the pass's read allowance spends against; more than the hourly budget sustains over an hour is a configuration error)
 # github.retry_max_wait_s = 1800  # seconds a GitHub call may wait out a rate limit for its reset before giving up (exit 3)
 # github.transport = "http"  # GitHub API transport for the loop's read paths: stdlib HTTPS or the gh subprocess

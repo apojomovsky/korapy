@@ -1569,9 +1569,13 @@ def _two_alias_data(
     returned as-is: the caller decides a missing board from the data,
     with its own message.
 
-    Every read appends one redacted line to the shared call log, the way
-    ``gh.graphql`` does: the caller tag and the query shape ride along,
-    never query text or variables.
+    Every read appends one redacted final line to the shared call log,
+    the way ``gh.graphql`` does: the caller tag and the query shape
+    ride along, never query text or variables. A read that waits out
+    a rate limit appends the reset probe's ``paced_run`` line first, so
+    a throttled read contributes two lines and the final success line
+    still carries ``throttled=False``, the way
+    ``graphql_with_reset_wait`` does.
     """
     from korapy.github.retry import run_with_reset_wait
 

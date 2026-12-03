@@ -114,6 +114,32 @@ def load(path=None):
     }
 
 
+def bucket_levels(path=None):
+    """The shared bucket's current sub-balances, fail-open, never raising.
+
+    Returns ``{"graphql": x, "core": y}`` (points, floats) for the pass
+    summary, or None for a balance the state file does not prove: no
+    file yet, an unreadable or corrupt file, or an unusable value all
+    read as unknown instead of breaking the pass. Reading never
+    charges or waits on the bucket, like the snapshot reader, and no
+    reader reaches the default pacer without an injected path.
+    """
+    from korapy.github.gh import pacing_path
+
+    target = path if path is not None else pacing_path()
+    try:
+        with open(target, encoding="utf-8") as handle:
+            raw = json.load(handle)
+    except (FileNotFoundError, OSError, ValueError):
+        return {"graphql": None, "core": None}
+    if not isinstance(raw, dict):
+        return {"graphql": None, "core": None}
+    return {
+        "graphql": _number(raw.get("graphql_tokens"), float),
+        "core": _number(raw.get("core_tokens"), float),
+    }
+
+
 def cooldown_remaining(path=None, now=None):
     """Seconds of shared pacing cooldown left, else 0.0 (never raises).
 

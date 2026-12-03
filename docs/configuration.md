@@ -230,6 +230,18 @@ silently. Passes that starve the same set rotate who runs first
 instead of repeating the same loser by position.
 A project starved of its share on consecutive passes is recorded
 under the drive dir and announced by the `read-starvation` doctor
+row. The bucket itself holds one full pass plus the 30-point
+agent reserve (see the bucket capacity row above); a capacity
+below the pass allowance plus the reserve refuses the pass at
+startup (exit 4) with the fix line, so a small bucket can no
+longer starve the later steps silently. Full listings (a resync,
+and the first sync of a project, which lists everything) draw the
+agent class: they wait for refill instead of failing at the
+reserve. A cut-short listing never advances the cursor past the
+unread items: the items after the cut are read first next time.
+The pass summary prints the bucket level at start and end, and
+passes ended early at the bucket on consecutive runs are recorded
+under the drive dir and announced by the pacer-starvation doctor
 row.
 
 ## Default-branch gate
@@ -295,6 +307,7 @@ what it means. Do not edit this table by hand.
 | `git.branch` | `'{type}/{issue}-{slug}'` | branch name template |
 | `git.commits.conventional` | `True` | enforce Conventional Commits |
 | `git.worktrees` | `'.worktrees/'` | worktree root, relative to the clone |
+| `github.bucket_capacity` | `330` | points the shared GitHub bucket holds (at least one pass's drive.rest_max_calls plus the agent reserve; smaller fails the pass at the reserve, so the pass refuses to start instead) |
 | `github.refill_per_min` | `60` | points a minute the shared GitHub bucket refills (the bucket rate the pass's read allowance spends against; more than the hourly budget sustains over an hour is a configuration error) |
 | `github.retry_max_wait_s` | `1800` | seconds a GitHub call may wait out a rate limit for its reset before giving up (exit 3) |
 | `github.transport` | `'http'` | GitHub API transport for the loop's read paths: stdlib HTTPS or the gh subprocess |

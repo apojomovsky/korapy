@@ -29,7 +29,7 @@ from korapy import (
 from korapy import tracker as iface
 from korapy.eligibility import LinkedPull, StartRequest, TicketRow
 from korapy.github import tracker as ghtracker
-from tests.test_drive import driven_for, policy_source, stored
+from tests.test_drive import assert_quiet_except_bucket, driven_for, policy_source, stored
 from tests.test_eligibility import item as board_item
 from tests.test_tracker import FakeRun, FakeTracker, pr_payload, reading
 
@@ -841,7 +841,7 @@ class PassWiringTest(unittest.TestCase):
         entry = self.write_policy("blue_policy", [("app", 7, "start")])
         code, out, err = self.run_pass(store, [self.project("blue", entry)])
         self.assertEqual(code, 0)
-        self.assertEqual(err, "")
+        assert_quiet_except_bucket(self, err)
         self.assertIn("app#7: start", out)
         self.assertNotIn("app#9", out)
         self.assertIn("would start 1", out)
@@ -1037,7 +1037,7 @@ class PassWiringTest(unittest.TestCase):
                 driven={"blue": frozenset({"app"})},
             )
         self.assertEqual(code, 0)
-        self.assertEqual(err.getvalue(), "")
+        assert_quiet_except_bucket(self, err.getvalue())
         self.assertIn("app#7: start", out.getvalue())
 
 
