@@ -598,7 +598,7 @@ mod t4_tests {
                 "provider: {}",
                 words::data_problem_card_line("quota", Some("boom"))
             ),
-            "provider card names its note on the shared stem, got {provider:?}"
+            "provider card names its short note, got {provider:?}"
         );
         assert!(
             provider_meters(&doc, false).is_empty(),
@@ -769,8 +769,8 @@ mod t4_tests {
     fn every_errored_backing_section_reads_as_its_card_note() {
         // The slots card reads the first unreadable backing section
         // in card order (capacity, then drive, then resources); the
-        // disk card reads disk. Each note shares the header list's
-        // wording with the card's detail added.
+        // disk card reads disk. Each note names the short word with
+        // the card's detail; the stem sentence stays header-only.
         for (errored, card, section) in [
             ("capacity", "slots", "capacity"),
             ("drive", "slots", "drive"),

@@ -118,14 +118,14 @@ pub const CARD_DISK: &str = "disk";
 pub const PIPELINE_LABEL: &str = "pipeline";
 
 /// One card data-problem note: an unreadable source reads as its
-/// note, never an error and never a guessed number. Built on the
-/// `data_problem_line` stem, so the header list and the cards share
-/// one wording; the card only adds the server's detail.
-pub fn data_problem_card_line(section: &str, error: Option<&str>) -> String {
-    let stem = data_problem_line(section);
+/// note, never an error and never a guessed number. The header list
+/// already carries the `data_problem_line` stem sentence, so the
+/// card names only the short `DATA_PROBLEM` word plus the server's
+/// detail: one wording and one line per error section.
+pub fn data_problem_card_line(_section: &str, error: Option<&str>) -> String {
     match error {
-        Some(text) if !text.is_empty() => format!("{stem} Detail: {text}"),
-        _ => stem,
+        Some(text) if !text.is_empty() => format!("{DATA_PROBLEM}: {text}"),
+        _ => DATA_PROBLEM.to_string(),
     }
 }
 /// The verdict fallback when the snapshot carries no sentence (the
@@ -362,19 +362,22 @@ mod tests {
     }
 
     #[test]
-    fn t4_card_notes_name_the_section_and_the_detail() {
+    fn t4_card_notes_name_only_the_short_word_and_the_detail() {
+        // The stem sentence stays in the header list only, so the
+        // card never repeats "failed to build" or "missing below"
+        // about itself.
         assert_eq!(
             data_problem_card_line("quota", Some("boom")),
-            "Data problem: the quota section failed to build; its numbers are missing below. Detail: boom"
+            "Data problem: boom"
         );
         assert_eq!(
             data_problem_card_line("quota", None),
-            data_problem_line("quota"),
-            "no detail reads exactly as the header list line"
+            "Data problem",
+            "no detail reads as the bare word"
         );
         assert_eq!(
             data_problem_card_line("quota", Some("")),
-            data_problem_line("quota"),
+            "Data problem",
             "an empty detail adds nothing"
         );
     }

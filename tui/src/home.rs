@@ -1586,6 +1586,31 @@ mod tests {
     }
 
     #[test]
+    fn an_errored_quota_names_its_sentence_once_per_screen() {
+        // The N3 rule: the stem sentence reads in the header only;
+        // the provider card names the short word with the detail, so
+        // "the quota section failed to build" shows exactly once on a
+        // full Home render.
+        let text = std::fs::read_to_string(repo_root().join("docs/assets/dashboard-fixture.json"))
+            .expect("fixture reads");
+        let mut value: serde_json::Value = serde_json::from_str(&text).expect("fixture parses");
+        value["quota"] = serde_json::json!({"error": "boom"});
+        value["limits"]["provider"]["so_what"] = serde_json::Value::Null;
+        let doc: Snapshot = serde_json::from_value(value).expect("errored quota parses");
+        let state = HomeState::default();
+        let text = home_lines(&state, Some(&doc), Some("agent-b2"), 3, 120, 40, false).join("\n");
+        assert_eq!(
+            text.matches("the quota section failed to build").count(),
+            1,
+            "the stem sentence shows once, got {text:?}"
+        );
+        assert!(
+            text.contains("provider: Data problem: boom"),
+            "the card names the short word with the detail, got {text:?}"
+        );
+    }
+
+    #[test]
     fn limits_takes_focus_only_where_it_can_show_title_rule_and_row() {
         // The one Tab/Enter predicate: the fixture draws Limits at
         // 80x24, hides it at 40x12, and draws nothing with no
@@ -1597,6 +1622,12 @@ mod tests {
         assert!(
             limits_takes_focus(&state, Some(&doc), Some("agent-b2")),
             "the fixture draws Limits at 80x24"
+        );
+        state.view_width = 60;
+        state.view_height = 20;
+        assert!(
+            limits_takes_focus(&state, Some(&doc), Some("agent-b2")),
+            "60x20 keeps the Limits title, rule and a meter row"
         );
         state.view_width = 40;
         state.view_height = 12;
