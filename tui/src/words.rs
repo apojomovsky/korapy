@@ -54,6 +54,13 @@ pub const NEVER: &str = "never";
 pub const NO_SNAPSHOT_YET: &str = "no snapshot yet";
 /// The move word for the generated `j/k` hint-bar pair.
 pub const MOVE_WORD: &str = "move";
+/// The hint-bar words for keys that work now (T5 adds the `:` line).
+/// Home quits on `q`, so the bar says quit, not back.
+pub const BACK_WORD: &str = "quit";
+pub const PANES_WORD: &str = "panes";
+pub const JUMP_WORD: &str = "jump";
+pub const FOLD_WORD: &str = "fold";
+pub const FOLLOW_WORD: &str = "follow";
 
 /// The pre-first-success footer: the sentence plus the address the
 /// TUI is trying (design 2.4).
@@ -83,10 +90,83 @@ pub const SKELETON_TITLE: &str = "korapy-tui skeleton";
 pub const NEEDS_YOU_TITLE: &str = "Needs you";
 pub const AGENTS_TITLE: &str = "Running now";
 pub const PEEK_TITLE: &str = "Peek";
+/// The verdict fallback when the snapshot carries no sentence (the
+/// web's `verdictSection` fallback, reused verbatim).
+pub const VERDICT_UNAVAILABLE: &str = "The verdict is unavailable.";
+/// The age fallback when the snapshot names no timestamp (the web's
+/// `formatAge`/`formatDuration` fallback, reused verbatim).
+pub const NOT_REPORTED: &str = "not reported";
+/// The ticket fallback when a row names no repo and number (the
+/// web's `ticketRef` fallback, reused verbatim).
+pub const NO_TICKET: &str = "no ticket";
+/// The role fallback when a row names none (the web's running-row
+/// fallback, reused verbatim).
+pub const ROLE_NOT_RECORDED: &str = "role not recorded";
+/// The needs-you fallback when the section failed to build (the
+/// web's needs-section fallback, reused verbatim).
+pub const LIST_FAILED: &str = "The list failed to build.";
+/// The running-now fallback when the section failed to build (the
+/// web's running-section fallback, reused verbatim).
+pub const AGENTS_FAILED: &str = "The agent list failed to build.";
+/// The data-problem lead word (the web's `problemNotices` lead).
+pub const DATA_PROBLEM: &str = "Data problem";
+
+/// One data-problem line per unreadable source behind the verdict
+/// and limits cards (the web's `problemNotices` sentence).
+pub fn data_problem_line(section: &str) -> String {
+    format!("{DATA_PROBLEM}: the {section} section failed to build; its numbers are missing below.")
+}
+
+/// The folded ended-rows line: one line for every ended row (`za`
+/// unfolds them).
+pub fn ended_line(count: usize) -> String {
+    if count == 1 {
+        "1 ended".to_string()
+    } else {
+        format!("{count} ended")
+    }
+}
 
 /// The down line for an age phrase (`never`, `3 s ago`).
 pub fn down_line(age: &str) -> String {
     format!("{CANNOT_REACH}{age}.")
+}
+
+/// The fresh-stamp age word, mirroring the web's `formatAge` and
+/// `formatDuration` return for a stamp within five seconds.
+pub const JUST_NOW: &str = "just now";
+/// Age units, mirroring the web's `formatAge`/`formatDuration`.
+pub const AGE_SECONDS: &str = "s";
+pub const AGE_MINUTES: &str = "m";
+pub const AGE_HOURS: &str = "h";
+pub const AGE_DAYS: &str = "d";
+/// The needs-you detail labels.
+pub const WHY_LABEL: &str = "why: ";
+pub const DO_LABEL: &str = "do: ";
+
+/// An age phrase mirroring the web's `formatAge` (`40s ago`).
+pub fn age_phrase(secs: u64, unit: &str) -> String {
+    format!("{secs}{unit} ago")
+}
+
+/// A duration phrase mirroring the web's `formatDuration` (`40s`).
+pub fn duration_phrase(secs: u64, unit: &str) -> String {
+    format!("{secs}{unit}")
+}
+
+/// The rest of the verdict sentence past its `Nothing needs you.`
+/// lead, mirroring the web's
+/// `sentence.replace(/^Nothing needs you\.?\s*/, "")`: the lead with
+/// or without its dot and any following space goes away, anything
+/// else stays verbatim.
+pub fn verdict_rest(sentence: &str) -> &str {
+    let stem = NOTHING_NEEDS_YOU
+        .strip_suffix('.')
+        .unwrap_or(NOTHING_NEEDS_YOU);
+    let Some(after) = sentence.strip_prefix(stem) else {
+        return sentence;
+    };
+    after.strip_prefix('.').unwrap_or(after).trim_start()
 }
 
 /// The API-major refusal line.
@@ -208,6 +288,34 @@ mod tests {
                 assert!(!line.contains(banned), "{line:?} carries banned {banned:?}");
             }
         }
+    }
+
+    #[test]
+    fn t2_fallbacks_carry_no_banned_word() {
+        let table = [
+            VERDICT_UNAVAILABLE,
+            NOT_REPORTED,
+            NO_TICKET,
+            ROLE_NOT_RECORDED,
+            LIST_FAILED,
+            AGENTS_FAILED,
+            DATA_PROBLEM,
+        ];
+        for word in table {
+            for banned in BANNED {
+                assert!(!word.contains(banned), "{word:?} carries banned {banned:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn t2_composed_lines_read_exactly() {
+        assert_eq!(
+            data_problem_line("agents"),
+            "Data problem: the agents section failed to build; its numbers are missing below."
+        );
+        assert_eq!(ended_line(1), "1 ended");
+        assert_eq!(ended_line(2), "2 ended");
     }
 
     #[test]
