@@ -16,6 +16,7 @@ import http.server
 import os
 import pty
 import select
+import signal
 import struct
 import subprocess
 import termios
@@ -90,15 +91,17 @@ def read_until(master, needle, timeout_s=20.0):
     BINARY.is_file(), f"{BINARY} missing: run `make tui` first, smoke test skipped"
 )
 class TuiSmoke(unittest.TestCase):
-    def test_q_quits_from_a_real_terminal(self):
+    def _stub_port(self):
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), StubHandler)
         server.daemon_threads = True
-        port = server.server_address[1]
         runner = threading.Thread(target=server.serve_forever, daemon=True)
         runner.start()
         self.addCleanup(server.shutdown)
         self.addCleanup(server.server_close)
+        return server.server_address[1]
 
+    def _spawn_tui(self, port):
+        """Spawn the binary on an 80x24 pty against the stub server."""
         master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
         self.addCleanup(os.close, master)
@@ -115,6 +118,27 @@ class TuiSmoke(unittest.TestCase):
         finally:
             os.close(slave)
         self.addCleanup(proc.kill)
+        return proc, master
+
+    def _drain(self, master, seen):
+        """Read the pty until it goes idle, returning all bytes seen."""
+        time.sleep(0.2)
+        while True:
+            ready, _, _ = select.select([master], [], [], 0.2)
+            if not ready:
+                break
+            try:
+                chunk = os.read(master, 65536)
+            except OSError:
+                break
+            if not chunk:
+                break
+            seen += chunk
+        return seen
+
+    def test_q_quits_from_a_real_terminal(self):
+        port = self._stub_port()
+        proc, master = self._spawn_tui(port)
 
         try:
             seen = read_until(master, ENTER_ALTERNATE)
@@ -122,18 +146,7 @@ class TuiSmoke(unittest.TestCase):
                 os.write(master, key)
                 time.sleep(0.5)
             code = proc.wait(timeout=10)
-            time.sleep(0.2)
-            while True:
-                ready, _, _ = select.select([master], [], [], 0.2)
-                if not ready:
-                    break
-                try:
-                    chunk = os.read(master, 65536)
-                except OSError:
-                    break
-                if not chunk:
-                    break
-                seen += chunk
+            seen = self._drain(master, seen)
         finally:
             try:
                 proc.kill()
@@ -148,6 +161,39 @@ class TuiSmoke(unittest.TestCase):
             lflag & termios.ECHO and lflag & termios.ICANON,
             "raw mode is off after exit: echo and canonical mode are back",
         )
+
+    def test_signals_restore_the_terminal(self):
+        """SIGTERM, SIGHUP and SIGINT restore the terminal first.
+
+        Each signal kills the binary without running `Drop`, so the
+        watcher restores first and the process exits with 128 plus
+        the signal number, with the terminal cooked again afterwards.
+        """
+        port = self._stub_port()
+        for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            with self.subTest(signal=signum):
+                proc, master = self._spawn_tui(port)
+                try:
+                    seen = read_until(master, ENTER_ALTERNATE)
+                    proc.send_signal(signum)
+                    code = proc.wait(timeout=10)
+                    seen = self._drain(master, seen)
+                finally:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+
+                self.assertEqual(
+                    code, 128 + signum, f"signal {signum} exits with 128 plus the signal number"
+                )
+                self.assertIn(LEAVE_ALTERNATE, seen, f"signal {signum} leaves the alternate screen")
+                self.assertIn(SHOW_CURSOR, seen, f"signal {signum} shows the cursor again")
+                lflag = termios.tcgetattr(master)[3]
+                self.assertTrue(
+                    lflag & termios.ECHO and lflag & termios.ICANON,
+                    f"raw mode is off after signal {signum}: echo and canonical mode are back",
+                )
 
 
 if __name__ == "__main__":
