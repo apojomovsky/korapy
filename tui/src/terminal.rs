@@ -22,10 +22,32 @@ impl std::fmt::Debug for TerminalGuard {
 }
 
 impl TerminalGuard {
-    /// Take the terminal: raw mode plus the alternate screen.
-    /// Stubbed in T1: T2 owns the real crossterm calls.
+    /// Take the terminal: raw mode, then the alternate screen,
+    /// then a hidden cursor. A later step failing undoes the
+    /// earlier ones, so a failed take leaves the terminal as it
+    /// was; the guard only exists once every step succeeded.
     pub fn take() -> std::io::Result<Self> {
-        Ok(TerminalGuard::with_backend(Box::new(CrosstermBackend)))
+        Self::take_with(Box::new(CrosstermBackend))
+    }
+
+    /// Take the terminal through an injected backend. Tests use
+    /// this to prove the enter order and the partial-failure
+    /// unwind; production uses `take`.
+    pub fn take_with(mut backend: Box<dyn RestoreBackend + Send>) -> std::io::Result<Self> {
+        backend.enable_raw_mode()?;
+        if let Err(e) = backend.enter_alternate_screen() {
+            backend.disable_raw_mode();
+            return Err(e);
+        }
+        if let Err(e) = backend.hide_cursor() {
+            backend.leave_alternate_screen();
+            backend.disable_raw_mode();
+            return Err(e);
+        }
+        Ok(TerminalGuard {
+            active: true,
+            backend: Some(backend),
+        })
     }
 
     /// A guard restoring through an injected backend. Tests use this
@@ -62,9 +84,16 @@ impl Drop for TerminalGuard {
     }
 }
 
-/// The injected seam behind `restore_terminal`: the real backend
-/// runs crossterm, and tests inject a recording fake.
+/// The injected seam behind `take` and `restore_terminal`:
+/// the real backend runs crossterm, and tests inject a recording
+/// fake. The enter steps mirror the restore steps one for one.
 pub trait RestoreBackend {
+    /// Enter raw mode.
+    fn enable_raw_mode(&mut self) -> std::io::Result<()>;
+    /// Enter the alternate screen.
+    fn enter_alternate_screen(&mut self) -> std::io::Result<()>;
+    /// Hide the cursor.
+    fn hide_cursor(&mut self) -> std::io::Result<()>;
     /// Leave raw mode.
     fn disable_raw_mode(&mut self);
     /// Leave the alternate screen.
@@ -76,6 +105,20 @@ pub trait RestoreBackend {
 struct CrosstermBackend;
 
 impl RestoreBackend for CrosstermBackend {
+    fn enable_raw_mode(&mut self) -> std::io::Result<()> {
+        crossterm::terminal::enable_raw_mode()
+    }
+
+    fn enter_alternate_screen(&mut self) -> std::io::Result<()> {
+        crossterm::execute!(std::io::stdout(), crossterm::terminal::EnterAlternateScreen)?;
+        Ok(())
+    }
+
+    fn hide_cursor(&mut self) -> std::io::Result<()> {
+        crossterm::execute!(std::io::stdout(), crossterm::cursor::Hide)?;
+        Ok(())
+    }
+
     fn disable_raw_mode(&mut self) {
         let _ = crossterm::terminal::disable_raw_mode();
     }
@@ -130,7 +173,28 @@ mod tests {
         calls: Vec<&'static str>,
     }
 
+    impl Recording {
+        fn ok() -> Self {
+            Recording { calls: Vec::new() }
+        }
+    }
+
     impl RestoreBackend for Recording {
+        fn enable_raw_mode(&mut self) -> std::io::Result<()> {
+            self.calls.push("enable_raw");
+            Ok(())
+        }
+
+        fn enter_alternate_screen(&mut self) -> std::io::Result<()> {
+            self.calls.push("enter_screen");
+            Ok(())
+        }
+
+        fn hide_cursor(&mut self) -> std::io::Result<()> {
+            self.calls.push("hide_cursor");
+            Ok(())
+        }
+
         fn disable_raw_mode(&mut self) {
             self.calls.push("raw");
         }
@@ -145,11 +209,57 @@ mod tests {
     }
 
     /// A backend the test still owns after the guard drops it.
+    /// It fails on one named enter step when asked, recording
+    /// every step including the failing attempt, so the unwind
+    /// after it is visible in order.
     struct SharedRecording {
         calls: Arc<Mutex<Vec<&'static str>>>,
+        fail_on: Option<&'static str>,
+    }
+
+    impl SharedRecording {
+        fn with_calls(calls: &Arc<Mutex<Vec<&'static str>>>) -> Self {
+            SharedRecording {
+                calls: Arc::clone(calls),
+                fail_on: None,
+            }
+        }
+
+        fn failing(calls: &Arc<Mutex<Vec<&'static str>>>, fail_on: &'static str) -> Self {
+            SharedRecording {
+                calls: Arc::clone(calls),
+                fail_on: Some(fail_on),
+            }
+        }
+
+        fn answer(&self, step: &'static str) -> std::io::Result<()> {
+            if self.fail_on == Some(step) {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    "a step failed",
+                ))
+            } else {
+                Ok(())
+            }
+        }
     }
 
     impl RestoreBackend for SharedRecording {
+        fn enable_raw_mode(&mut self) -> std::io::Result<()> {
+            self.calls.lock().unwrap().push("enable_raw");
+            self.answer("enable_raw")
+        }
+
+        fn enter_alternate_screen(&mut self) -> std::io::Result<()> {
+            self.calls.lock().unwrap().push("enter_screen");
+            self.answer("enter_screen")
+        }
+
+        fn hide_cursor(&mut self) -> std::io::Result<()> {
+            self.calls.lock().unwrap().push("hide_cursor");
+            self.answer("hide_cursor")
+        }
+
         fn disable_raw_mode(&mut self) {
             self.calls.lock().unwrap().push("raw");
         }
@@ -167,8 +277,84 @@ mod tests {
     fn with_backend_holds_an_active_guard() {
         // `take` builds the real backend, so no test calls it: the
         // injected backend proves the guard starts active instead.
-        let guard = TerminalGuard::with_backend(Box::new(Recording { calls: Vec::new() }));
+        let guard = TerminalGuard::with_backend(Box::new(Recording::ok()));
         assert!(guard.is_active());
+    }
+
+    #[test]
+    fn take_enters_raw_mode_screen_and_cursor_in_order() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let guard = TerminalGuard::take_with(Box::new(SharedRecording::with_calls(&calls)));
+        let guard = guard.expect("take succeeds");
+        assert!(guard.is_active());
+        // The guard is still alive here, so no restore step has
+        // run yet: this pins the enter order alone. The drop at
+        // the end of the test restores, like every other guard.
+        assert_eq!(
+            *calls.lock().unwrap(),
+            ["enable_raw", "enter_screen", "hide_cursor"],
+            "take enters raw mode, then the alternate screen, then hides the cursor"
+        );
+    }
+
+    #[test]
+    fn take_failing_raw_mode_leaves_no_side_effects() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let result =
+            TerminalGuard::take_with(Box::new(SharedRecording::failing(&calls, "enable_raw")));
+        assert!(result.is_err());
+        assert_eq!(
+            *calls.lock().unwrap(),
+            ["enable_raw"],
+            "a failed first step undoes nothing: nothing ran before it"
+        );
+    }
+
+    #[test]
+    fn take_failing_screen_unwinds_raw_mode() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let result =
+            TerminalGuard::take_with(Box::new(SharedRecording::failing(&calls, "enter_screen")));
+        assert!(result.is_err());
+        assert_eq!(
+            *calls.lock().unwrap(),
+            ["enable_raw", "enter_screen", "raw"],
+            "a failed screen step leaves raw mode again"
+        );
+    }
+
+    #[test]
+    fn take_failing_cursor_unwinds_screen_and_raw_mode() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let result =
+            TerminalGuard::take_with(Box::new(SharedRecording::failing(&calls, "hide_cursor")));
+        assert!(result.is_err());
+        assert_eq!(
+            *calls.lock().unwrap(),
+            ["enable_raw", "enter_screen", "hide_cursor", "screen", "raw"],
+            "a failed cursor step leaves the screen and raw mode again, in reverse order"
+        );
+    }
+
+    #[test]
+    fn take_then_drop_restores_exactly_what_take_entered() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        {
+            let guard = TerminalGuard::take_with(Box::new(SharedRecording::with_calls(&calls)));
+            assert!(guard.is_ok());
+        }
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [
+                "enable_raw",
+                "enter_screen",
+                "hide_cursor",
+                "raw",
+                "screen",
+                "cursor",
+            ],
+            "drop restores raw mode off, the screen left and the cursor shown: one undo per enter step"
+        );
     }
 
     #[test]
@@ -177,9 +363,7 @@ mod tests {
         // terminal call runs, and the drop proves all three steps.
         let calls = Arc::new(Mutex::new(Vec::new()));
         {
-            let guard = TerminalGuard::with_backend(Box::new(SharedRecording {
-                calls: Arc::clone(&calls),
-            }));
+            let guard = TerminalGuard::with_backend(Box::new(SharedRecording::with_calls(&calls)));
             assert!(guard.is_active());
         }
         assert_eq!(
@@ -192,9 +376,7 @@ mod tests {
     #[test]
     fn restore_runs_the_same_steps_as_drop() {
         let calls = Arc::new(Mutex::new(Vec::new()));
-        let mut guard = TerminalGuard::with_backend(Box::new(SharedRecording {
-            calls: Arc::clone(&calls),
-        }));
+        let mut guard = TerminalGuard::with_backend(Box::new(SharedRecording::with_calls(&calls)));
         guard.restore();
         assert!(!guard.is_active());
         assert_eq!(
@@ -208,9 +390,8 @@ mod tests {
     fn restore_then_drop_restores_exactly_once() {
         let calls = Arc::new(Mutex::new(Vec::new()));
         {
-            let mut guard = TerminalGuard::with_backend(Box::new(SharedRecording {
-                calls: Arc::clone(&calls),
-            }));
+            let mut guard =
+                TerminalGuard::with_backend(Box::new(SharedRecording::with_calls(&calls)));
             guard.restore();
         }
         assert_eq!(
@@ -222,7 +403,7 @@ mod tests {
 
     #[test]
     fn restore_runs_every_step_in_order() {
-        let mut backend = Recording { calls: Vec::new() };
+        let mut backend = Recording::ok();
         restore_with(&mut backend);
         assert_eq!(backend.calls, ["raw", "screen", "cursor"]);
     }
@@ -237,9 +418,7 @@ mod tests {
         let _lock = PANIC_HOOK_LOCK.lock().unwrap();
         let calls: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
         let previous = std::panic::take_hook();
-        install_panic_hook_with(Box::new(SharedRecording {
-            calls: Arc::clone(&calls),
-        }));
+        install_panic_hook_with(Box::new(SharedRecording::with_calls(&calls)));
         let _ = std::panic::catch_unwind(|| panic!("a test panic restores first"));
         // Put the previous hook back so no other test sees this one.
         let _ = std::panic::take_hook();
