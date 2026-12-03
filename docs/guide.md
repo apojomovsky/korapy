@@ -752,7 +752,7 @@ entry or a live-held claim names either name, or while a drive pass
 holds its lock. A stale entry is an agent that died without closing:
 confirm nothing runs under its id, clear it with `korapy agent done`
 ID, and retry. Every successful migration leaves a timestamped backup
-beside the store; the newest five are kept and older ones are pruned.
+beside the store; only the newest backups are kept and older ones are pruned.
 To restore one, stop the loop and copy it back over the store file.
 
 Run the move while the repo is quiet: pause the loop with the pause
@@ -900,7 +900,7 @@ code.
 
 Every migration leaves an owner-only backup beside the store before
 bumping the schema version, and a quiet day leaves one daily backup;
-only the newest five are kept (`board-backup-*.sqlite` beside
+only the newest backups are kept (`board-backup-*.sqlite` beside
 `board.sqlite`). A routine backup that cannot be written is skipped
 quietly and retried on the next open, so it never blocks a pass; the
 gap only matters at restore time. When the store fails to open, the
