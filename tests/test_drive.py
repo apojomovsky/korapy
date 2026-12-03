@@ -647,6 +647,47 @@ class RestBudgetSettingTest(unittest.TestCase):
             settings.load(root=root, env={"KORAPY_CONFIG": config})
 
 
+class BrokenAuditSettingPassTest(unittest.TestCase):
+    """A broken `sync.audit_per_pass` fails the pass naming the setting."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-drive-audit-")
+        self.addCleanup(self.tmp.cleanup)
+        self.db = os.path.join(self.tmp.name, "board.sqlite")
+        self.lock = os.path.join(self.tmp.name, "drive.lock")
+        self.policies = os.path.join(self.tmp.name, "policies")
+        os.makedirs(self.policies)
+
+    def run_pass(self, store, plan=False, found=(), **fields):
+        out, err = io.StringIO(), io.StringIO()
+        code = hermetic_pass(
+            store, self.lock, out, err, plan=plan, found=found, policy_dir=self.policies, **fields
+        )
+        return code, out.getvalue(), err.getvalue()
+
+    def test_a_broken_audit_setting_names_the_setting_and_exits_4(self):
+        # The ticket's scenario: KORAPY_SYNC_AUDIT_PER_PASS=many. The
+        # pass reports the setting and exits 4 with nothing synced and
+        # nothing launched, instead of aborting with a generic
+        # "pass failed" line.
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        fake = FakeTracker([reading("app", 7, updated_at=2000.0)])
+        with mock.patch.dict(os.environ, {"KORAPY_SYNC_AUDIT_PER_PASS": "many"}):
+            code, _out, err = self.run_pass(
+                store,
+                plan=False,
+                found=[("blue", [("app", 7, "start")])],
+                tracker_factory=lambda repo: fake,
+                stale_after=10**12,
+                launcher=None,
+            )
+        self.assertEqual(code, 4)
+        self.assertIn("KORAPY_SYNC_AUDIT_PER_PASS", err)
+        self.assertNotIn("pass failed", err)
+        self.assertEqual(fake.calls, [])
+
+
 class BrokenPolicyIsolationTest(unittest.TestCase):
     """One broken policy skips only its project; the pass still runs others."""
 
