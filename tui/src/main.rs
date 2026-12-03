@@ -774,6 +774,19 @@ mod tests {
     }
 
     #[test]
+    fn version_flag_parses_and_unknown_flags_fail() {
+        // T6: the release export. `--version` parses so `main`
+        // prints the crate-plus-pair line and exits 0; an unknown
+        // flag stays a usage error (exit 4 at the call site).
+        let argv = vec!["korapy-tui".to_string(), "--version".to_string()];
+        assert!(parse_args(&argv).unwrap().version);
+        let argv = vec!["korapy-tui".to_string()];
+        assert!(!parse_args(&argv).unwrap().version);
+        let argv = vec!["korapy-tui".to_string(), "--stream".to_string()];
+        assert!(parse_args(&argv).is_err());
+    }
+
+    #[test]
     fn plain_rechecks_the_version_when_the_snapshot_moves_schema() {
         // Version reads the built schema at startup, the snapshot
         // carries one newer, the re-check confirms it: the plain path
