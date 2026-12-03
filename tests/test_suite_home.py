@@ -34,7 +34,6 @@ MINIMAL_GLOBAL_CONFIG = sorted(
 )
 
 
-@unittest.skipUnless(shutil.which("git"), "git not on PATH")
 class SuiteHome(unittest.TestCase):
     def test_home_and_xdg_roots_lie_under_the_suite_temp_root(self):
         root = tests.SUITE_TMP_ROOT
@@ -62,6 +61,7 @@ class SuiteHome(unittest.TestCase):
     def test_the_system_git_config_is_ignored(self):
         self.assertEqual(os.environ.get("GIT_CONFIG_NOSYSTEM"), "1")
 
+    @unittest.skipUnless(shutil.which("git"), "git not on PATH")
     def test_the_system_git_config_is_ignored_on_the_clean_env_path(self):
         # Fixture git calls run under clean_env(), so the flag must
         # survive it: without it, /etc/gitconfig rejoins the lookup.
@@ -87,6 +87,7 @@ class SuiteHome(unittest.TestCase):
     def test_the_global_gitconfig_lives_in_the_suite_home(self):
         self.assertTrue(os.path.isfile(os.path.join(os.environ["HOME"], ".gitconfig")))
 
+    @unittest.skipUnless(shutil.which("git"), "git not on PATH")
     def test_global_git_config_is_only_the_minimal_suite_file(self):
         proc = subprocess.run(
             ["git", "config", "--global", "--list"],
