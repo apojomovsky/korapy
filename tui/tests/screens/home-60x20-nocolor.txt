@@ -17,4 +17,4 @@ Running now (5)
   ● running repo-b#7 worker 20m
   ● running repo-a#42 reviewer 30m
   ○ ended repo-a#40 worker 1h
-q Tab j/k Enter za r ?
+q Tab j/k Enter za / : r ?

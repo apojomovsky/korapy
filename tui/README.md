@@ -7,6 +7,64 @@ It sends only GET requests and holds no write path. The full key map
 lives in `docs/20-tui-dashboard.md` section 3; press `?` in the TUI
 for the help overlay.
 
+## Keys
+
+Search and the command line:
+
+- `/` starts incremental search, `Enter` keeps the query, `n` / `N`
+  step to the next / previous match, `Esc` drops the query and
+  restores the cursor to where it sat before `/` opened. Matches
+  highlight and jump; rows are never hidden or re-sorted. `/` and
+  `:` close an open help overlay first instead of opening under it.
+- `:` opens the command line: `:q` quits, `:theme dark|light|auto`
+  switches the theme, `:ascii` switches to the ASCII glyphs, `:help`
+  opens the help overlay, and any other text is a go-to query:
+  `:42` (or `:repo-a#41`) jumps to that ticket's row, `:4` lists
+  every ticket containing it above the line and `Enter` takes the
+  first. A query with no match prints one short feedback line
+  instead of staying silent. `Esc` drops the line. The hint bar
+  lists `/` and `:` at 80 columns and up.
+
+## Display
+
+- `--plain` (or a stdout that is not a tty) prints the Home view once
+  as plain lines, with no hint bar, and exits: 0 with data, 3 when
+  the server is unreachable.
+- `--ascii` uses the ASCII glyph set; a non-UTF-8 locale or
+  `TERM=linux` falls back to it automatically. The fallback resolves
+  once at startup, alongside the theme and the colour depth.
+- `--theme dark|light|auto` picks the theme (`auto` reads
+  `COLORFGBG`, defaulting to dark). The theme really recolors the
+  screen: status hues, the focused title and the needs-you rows
+  draw in the theme's foreground tokens, running and the selection
+  in the accent. `NO_COLOR` (when set and non-empty; an empty one
+  does not disable colour) drops colour entirely; the meaning stays
+  carried by glyphs, words, bold and reverse. `COLORTERM=truecolor`
+  or `24bit` is truecolor, anything else is the 256 palette.
+  Nothing is persisted: every launch re-reads the flag and the
+  environment.
+
+## Flags
+
+Every flag, as `korapy-tui --help` prints:
+
+```text
+korapy-tui: the read-only terminal dashboard for `korapy serve`
+
+Usage: korapy-tui [--addr HOST:PORT] [--poll-s SECS] [--plain] [--ascii]
+                   [--theme dark|light|auto] [--version] [--help]
+
+Flags:
+  --addr HOST:PORT  the loopback server to poll (default 127.0.0.1:8420)
+  --poll-s SECS     snapshot poll interval in seconds (default 5)
+  --plain           print Home once as plain lines and exit
+  --ascii           use the ASCII glyph set
+  --theme dark|light|auto
+                    pick the theme (default auto)
+  --version         print the crate version and the built-for pair
+  --help            print this help and exit
+```
+
 ## Build
 
 Building needs Docker only (no Rust toolchain on the host). From the

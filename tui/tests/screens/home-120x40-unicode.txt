@@ -37,4 +37,4 @@ Needs you (7)                                                            Running
 
 
 
-q quit  Tab panes  j/k move  Enter jump  za fold  r refetch  ? this help
+q quit Tab panes j/k move Enter jump za fold / search : command r refetch ? help
