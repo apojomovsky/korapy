@@ -120,7 +120,8 @@ def classify_refusal(code, reason) -> str | None:
     """The watchdog cause for one skipped row, or None when ticket-level. Pure.
 
     Capacity skips name their cause through their stable skip codes
-    first (`cap`, `quota`, the admission verdicts). The launch path
+    first (the drive's own codes through `drivestate`, the admission
+    verdicts through `admission`). The launch path
     reports every late refusal (admission re-check, disk, the resource
     budget, a lost race, a dead manager) under its one `launch` code,
     so those subclassify on the loop's own reason vocabulary; anything
@@ -128,9 +129,9 @@ def classify_refusal(code, reason) -> str | None:
     Ticket-level skips (a missing row, a block, a hold, an area lock, a
     live claim) are not capacity and read None.
     """
-    if code == "cap":
+    if code == drivestate.DAY_CAP_CODE:
         return "day-cap"
-    if code == "quota":
+    if code == drivestate.QUOTA_CODE:
         return "quota"
     if code in (admission.PROJECT_CEILING, admission.REPO_CAP):
         return "ceiling"

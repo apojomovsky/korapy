@@ -4,12 +4,12 @@ Runs the incremental feed for the ops root's repositories (each
 ``[[repo]]`` entry; ``tracker.repo`` when set, else the clone's
 origin), with ``--resync`` for a full rebuild and ``--audit N`` for
 the rolling re-read of the N rows verified least recently. After a
-clean feed step each pass also runs a bounded rolling audit of the
-least-recently-verified rows (up to `sync.audit_per_pass` per repo),
-so an item the feed skipped still heals; a failing audit re-read is
-reported but never fails the pass, like a failed board add, and audit
-re-reads never count as synced, so a pass that only re-read healthy
-rows still exits 1. Exit codes:
+clean feed or resync step each pass also runs a bounded rolling audit
+of the least-recently-verified rows (up to `sync.audit_per_pass` per
+repo), so an item the feed or the resync listing skipped still heals;
+a failing audit re-read is reported but never fails the pass, like a
+failed board add, and audit re-reads never count as synced, so a pass
+that only re-read healthy rows still exits 1. Exit codes:
 0 synced, 1 nothing changed, 2 a rename or a drive pass holds the
 drive lock, 3 tracker unreachable, 4 usage or configuration error.
 A read the tracker answers with a validation
@@ -453,10 +453,12 @@ def _sync_body(
         try:
             rolling_seen = 0
             rolling_audit_errors: list = []
+            run_rolling = False
             if resync:
                 result = sync.resync_repo(
                     store, repo_tracker, tracker_repo, operators=operators, now=now
                 )
+                run_rolling = True
             elif audit is not None:
                 result = sync.audit_repo(
                     store,
@@ -475,19 +477,20 @@ def _sync_body(
                     now=now,
                     cursor=store.get_cursor(tracker_repo, sync.CURSOR_NAME),
                 )
-                if not result.errors and not result.refused and not result.store_errors:
-                    rolling = sync.audit_repo(
-                        store,
-                        repo_tracker,
-                        tracker_repo,
-                        operators=operators,
-                        now=now,
-                        limit=audit_limit,
-                    )
-                    rolling_seen = rolling.items_seen
-                    rolling_audit_errors = (
-                        list(rolling.errors) + list(rolling.refused) + list(rolling.store_errors)
-                    )
+                run_rolling = True
+            if run_rolling and not result.errors and not result.refused and not result.store_errors:
+                rolling = sync.audit_repo(
+                    store,
+                    repo_tracker,
+                    tracker_repo,
+                    operators=operators,
+                    now=now,
+                    limit=audit_limit,
+                )
+                rolling_seen = rolling.items_seen
+                rolling_audit_errors = (
+                    list(rolling.errors) + list(rolling.refused) + list(rolling.store_errors)
+                )
             board_result = None
             if variants[name] == "board":
                 board_result = _board_step(
