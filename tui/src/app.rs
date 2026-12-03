@@ -382,28 +382,27 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
         }
         Some(Action::Open) => {
             // Enter on a needs-you item jumps to its agent row first
-            // (doctor and limit items, which name no ticket, open the
-            // Limits pane instead); Enter on an agent row opens the
-            // full-screen agent view. T3 owns peek fetching, so a peek
-            // focus stays quiet here.
-            if app.screen == Screen::Home {
-                if app.home.focus == crate::layout::Pane::NeedsYou {
-                    match home::need_enter_target(
-                        app.snapshot.as_ref(),
-                        app.home.need_cursor,
-                        app.home.fold_ended,
-                    ) {
-                        home::NeedTarget::Agent(id) => {
-                            app.selected = Some(id);
-                            app.home.focus = crate::layout::Pane::Agents;
-                        }
-                        home::NeedTarget::Limits => {
-                            app.home.focus = crate::layout::Pane::Limits;
-                        }
-                        home::NeedTarget::None => {}
+            // (doctor and limit items, which name no ticket, stay
+            // quiet until T4 draws Limits); Enter on an agent row
+            // stays quiet until T3 draws the agent view. T3 owns
+            // peek fetching, so a peek focus stays quiet here.
+            if app.screen == Screen::Home && app.home.focus == crate::layout::Pane::NeedsYou {
+                match home::need_enter_target(
+                    app.snapshot.as_ref(),
+                    app.home.need_cursor,
+                    app.home.fold_ended,
+                ) {
+                    home::NeedTarget::Agent(id) => {
+                        app.selected = Some(id);
+                        app.home.focus = crate::layout::Pane::Agents;
                     }
-                } else if app.home.focus == crate::layout::Pane::Agents && app.selected.is_some() {
-                    app.screen = Screen::Agent;
+                    // Doctor and limit items name no ticket and
+                    // Limits draws no pane until T4: Enter stays
+                    // quiet instead of focusing a pane the screen
+                    // never shows. Enter on Running now stays quiet
+                    // until T3 draws the agent view, so a following
+                    // `q` still quits instead of backing out.
+                    home::NeedTarget::Limits | home::NeedTarget::None => {}
                 }
             }
             Vec::new()
@@ -649,16 +648,44 @@ mod tests {
         assert_eq!(app.selected.as_deref(), Some("agent-a9"));
         assert_eq!(app.home.focus, Pane::Agents);
         assert_eq!(app.screen, Screen::Home, "the first Enter jumps, not opens");
+        // The second Enter stays quiet until T3 draws the agent
+        // view: no screen change, so a following `q` still quits.
         assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert_eq!(app.screen, Screen::Home);
         assert_eq!(
-            app.screen,
-            Screen::Agent,
-            "the second Enter opens the agent view"
+            press(&mut app, "q"),
+            vec![Effect::Quit(0)],
+            "Enter then q quits"
         );
+        assert!(app.quit);
     }
 
     #[test]
-    fn enter_opens_the_agent_view_and_a_miss_keeps_the_screen() {
+    fn enter_on_a_doctor_item_stays_quiet_until_t4() {
+        // Doctor and limit items name no ticket: Enter resolves a
+        // Limits target, but Limits draws no pane until T4, so the
+        // app layer keeps it quiet instead of moving focus.
+        use crate::layout::Pane;
+        use crate::model::Section;
+        let mut app = app_with_snapshot();
+        app.snapshot = Some(crate::model::Snapshot {
+            needs_you: Some(Section::Data(crate::model::NeedsYou {
+                items: vec![crate::model::NeedsYouItem {
+                    kind: Some("doctor".to_string()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        assert_eq!(app.home.focus, Pane::NeedsYou);
+        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert_eq!(app.home.focus, Pane::NeedsYou);
+        assert_eq!(app.screen, Screen::Home);
+    }
+
+    #[test]
+    fn enter_stays_quiet_on_running_now_and_a_miss_keeps_the_screen() {
         use crate::layout::Pane;
         let mut app = app_with_snapshot();
         // Enter on the Needs-you pane jumps first: with no items it
@@ -677,7 +704,11 @@ mod tests {
                 key: "Enter".into(),
             },
         );
-        assert_eq!(app.screen, Screen::Agent);
+        assert_eq!(
+            app.screen,
+            Screen::Home,
+            "Enter on Running now stays quiet until T3"
+        );
         update(
             &mut app,
             Event::Fetched(Err(crate::client::ClientError::Down("refused".to_string()))),

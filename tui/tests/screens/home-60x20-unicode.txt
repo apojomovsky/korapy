@@ -2,7 +2,8 @@ host-1  data as of 19:42:16, 3 s old
 7 things need you (2 running, 1 waiting, 1 held).
 [Loop running, next pass in 3 min]
 Needs you (7)
-  ◆ Decision repo-a#38 Choose a cache layout (not reported)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+> ◆ Decision repo-a#38 Choose a cache layout (not reported)
     why: An Options block asks for a decision: 3 options, o…
     do: Answer on the ticket.
   ◆ Agent lost repo-a#41 Sync the board twice (16m ago)
@@ -12,9 +13,8 @@ Needs you (7)
   ◆ Limit blocked repo-a#41 Sync the board twice (not repor…
   ◆ Doctor deps:example-tool (not reported)
 Running now (5)
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
   ✕ lost repo-a#41 worker 50m
-> ● running repo-b#7 worker 20m
-
-
-q back  Tab panes  j/k move  Enter open  za fold  r refetch…
+  ● running repo-b#7 worker 20m
+  ● running repo-a#42 reviewer 30m
+  ○ ended repo-a#40 worker 1h
+q Tab j/k Enter za r ?

@@ -8,7 +8,7 @@
 //! both come from the one key table, so they can never disagree.
 
 use crate::app::Effect;
-use crate::keys::{help_text, hint_bar, Action};
+use crate::keys::{help_text, hint_text, Action};
 use crate::layout::{breakpoint, Breakpoint, Pane};
 use crate::model::{AgentRow, NeedsYouItem, Section, Snapshot};
 use crate::words;
@@ -306,7 +306,10 @@ pub fn home_needs_block(
             "  "
         };
         lines.push(format!("{mark}{}", need_head(item, now, ascii)));
-        if compact && index != state.need_cursor {
+        // Compact detail belongs to the cursor item of the focused
+        // pane: an unfocused pane compacts to heads only, so a
+        // second item's why line never crowds a small screen.
+        if compact && (index != state.need_cursor || state.focus != Pane::NeedsYou) {
             continue;
         }
         let why = crate::render::clean(item.why.as_deref().unwrap_or(""));
@@ -419,11 +422,13 @@ pub fn title_line(snapshot: Option<&Snapshot>, age_s: u64) -> String {
 /// Where `Enter` on a needs-you item goes: the first agent row on
 /// the item's ticket, the Limits pane for doctor and limit items
 /// (which name no ticket of their own), or nowhere with no target.
+/// Limits draws no pane until T4, so the app layer keeps a Limits
+/// target quiet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NeedTarget {
     /// Jump to this agent row first.
     Agent(String),
-    /// Doctor and limit items open the Limits pane instead.
+    /// Doctor and limit items, kept quiet until T4 draws Limits.
     Limits,
     /// No target: stay quiet.
     None,
@@ -472,20 +477,21 @@ pub fn need_enter_target(
 }
 
 fn focus_next(pane: Pane) -> Pane {
+    // Only Needs you and Running now draw panes until T3 and T4
+    // draw Peek and Limits: Tab toggles between the two drawn
+    // panes, so focus always lands on a visible rule and cursor.
     match pane {
         Pane::NeedsYou => Pane::Agents,
-        Pane::Agents => Pane::Peek,
-        Pane::Peek => Pane::Limits,
-        Pane::Limits => Pane::NeedsYou,
+        _ => Pane::NeedsYou,
     }
 }
 
 fn focus_prev(pane: Pane) -> Pane {
+    // Mirrors `focus_next`: the drawn panes only, until T3 and T4
+    // draw theirs.
     match pane {
-        Pane::NeedsYou => Pane::Limits,
         Pane::Agents => Pane::NeedsYou,
-        Pane::Peek => Pane::Agents,
-        Pane::Limits => Pane::Peek,
+        _ => Pane::Agents,
     }
 }
 
@@ -758,8 +764,10 @@ pub fn home_frame(
     ascii: bool,
 ) -> HomeFrame {
     let wide = breakpoint(width, height) == Breakpoint::Wide;
-    let left_width = (width as usize) / 2;
-    let hint = hint_bar(state.focus);
+    // Side by side splits 60/40 for Needs you: its why lines stop
+    // cutting at the column edge on wide screens.
+    let left_width = (width as usize) * 3 / 5;
+    let hint = hint_text(state.focus, width);
     let mut header = vec![title_line(snapshot, age_s)];
     let Some(doc) = snapshot else {
         return HomeFrame {
@@ -830,21 +838,24 @@ pub fn home_frame(
         window(rows, cursor_line(rows), cap, row_lines)
     };
     // The stacked minimum heights: four rows for Needs you, four
-    // for Running now (each counting its title and focus rule, so a
-    // narrow row never splits).
+    // for Running now (each counting its title, its focused rule
+    // and its rows, so a narrow row never splits).
     const NEEDS_MIN: usize = 4;
     const AGENTS_MIN: usize = 4;
-    // One pane block is its title, its focus rule and its rows.
-    let block_h = |rows: &[String]| rows.len() + 2;
+    // One pane block is its title, its focus rule (the focused
+    // pane only: an unfocused title carries no rule) and its rows.
+    let needs_rule_h = usize::from(state.focus == Pane::NeedsYou);
+    let agents_rule_h = usize::from(state.focus == Pane::Agents);
+    let block_h = |rows: &[String], rule_h: usize| rows.len() + 1 + rule_h;
     if wide {
         let col = body;
         let mut needs_rows = full_needs;
-        if block_h(&needs_rows) > col {
+        if block_h(&needs_rows, needs_rule_h) > col {
             needs_rows = compact_needs;
         }
-        let cap = col.saturating_sub(2);
+        let cap = col.saturating_sub(1 + needs_rule_h);
         let needs_rows = fit(&needs_rows, cap, 1);
-        let cap = col.saturating_sub(2);
+        let cap = col.saturating_sub(1 + agents_rule_h);
         let agents_rows = fit(&agents_rows, cap, row_lines);
         let right_width = (width as usize).saturating_sub(left_width + 1);
         return HomeFrame {
@@ -861,24 +872,33 @@ pub fn home_frame(
             left_width,
         };
     }
-    let full_h = block_h(&full_needs) + block_h(&agents_rows);
-    let compact_h = block_h(&compact_needs) + block_h(&agents_rows);
+    let full_h = block_h(&full_needs, needs_rule_h) + block_h(&agents_rows, agents_rule_h);
+    let compact_h = block_h(&compact_needs, needs_rule_h) + block_h(&agents_rows, agents_rule_h);
     // The Needs-you cap in stacked mode: everything when it fits,
     // the compact detail when that fits, else the minimum share.
     let needs_cap = if full_h <= body {
-        block_h(&full_needs)
+        block_h(&full_needs, needs_rule_h)
     } else if compact_h <= body {
-        block_h(&compact_needs)
+        block_h(&compact_needs, needs_rule_h)
     } else {
         NEEDS_MIN.max(body.saturating_sub(AGENTS_MIN))
     };
-    let agents_cap = body.saturating_sub(needs_cap).max(AGENTS_MIN.min(body));
-    let needs_rows = if full_h <= body {
-        fit(&full_needs, needs_cap.saturating_sub(2), 1)
+    let chosen = if full_h <= body {
+        &full_needs
     } else {
-        fit(&compact_needs, needs_cap.saturating_sub(2), 1)
+        &compact_needs
     };
-    let agents_rows = fit(&agents_rows, agents_cap.saturating_sub(2), row_lines);
+    let needs_rows = fit(chosen, needs_cap.saturating_sub(1 + needs_rule_h), 1);
+    // Running now takes the body minus what Needs you actually
+    // fills after windowing, so unused needs rows hand down to the
+    // agents instead of blanking above the hint bar.
+    let needs_actual = 1 + needs_rule_h + needs_rows.len();
+    let agents_cap = body.saturating_sub(needs_actual);
+    let agents_rows = fit(
+        &agents_rows,
+        agents_cap.saturating_sub(1 + agents_rule_h),
+        row_lines,
+    );
     HomeFrame {
         header,
         needs_title,
@@ -920,6 +940,7 @@ pub fn home_lines(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keys::hint_bar;
     use crate::layout::Pane;
     use std::path::PathBuf;
 
@@ -1157,23 +1178,65 @@ mod tests {
 
     #[test]
     fn tab_cycles_focus_and_jumps_land() {
+        // Tab toggles between the two drawn panes only: Peek and
+        // Limits draw no pane until T3 and T4, so Tab never parks
+        // focus where no rule or cursor can show.
         let doc = fixture_doc();
         let mut state = HomeState::default();
         let mut selected = None;
-        for pane in [Pane::Agents, Pane::Peek, Pane::Limits, Pane::NeedsYou] {
-            on_action(&mut state, &mut selected, Some(&doc), Action::FocusNext);
-            assert_eq!(state.focus, pane);
-        }
+        assert_eq!(state.focus, Pane::NeedsYou);
+        on_action(&mut state, &mut selected, Some(&doc), Action::FocusNext);
+        assert_eq!(state.focus, Pane::Agents);
+        on_action(&mut state, &mut selected, Some(&doc), Action::FocusNext);
+        assert_eq!(state.focus, Pane::NeedsYou);
         on_action(&mut state, &mut selected, Some(&doc), Action::FocusPrev);
-        assert_eq!(state.focus, Pane::Limits);
+        assert_eq!(state.focus, Pane::Agents);
+        on_action(&mut state, &mut selected, Some(&doc), Action::FocusPrev);
+        assert_eq!(state.focus, Pane::NeedsYou, "`h` steps focus back");
         on_action(&mut state, &mut selected, Some(&doc), Action::JumpNeeds);
         assert_eq!(state.focus, Pane::NeedsYou);
         on_action(&mut state, &mut selected, Some(&doc), Action::JumpAgents);
         assert_eq!(state.focus, Pane::Agents);
         on_action(&mut state, &mut selected, Some(&doc), Action::JumpPeek);
         assert_eq!(state.focus, Pane::Peek);
-        on_action(&mut state, &mut selected, Some(&doc), Action::FocusPrev);
-        assert_eq!(state.focus, Pane::Agents, "`h` steps focus back");
+        // Even from an undrawn pane Tab recovers to a drawn one.
+        on_action(&mut state, &mut selected, Some(&doc), Action::FocusNext);
+        assert_eq!(state.focus, Pane::NeedsYou);
+    }
+
+    #[test]
+    fn tab_always_leaves_exactly_one_focus_rule_on_screen() {
+        // The N1 rule: after any Tab or Shift-Tab exactly one
+        // pane carries the heavy rule, so focus is never lost.
+        let doc = fixture_doc();
+        let mut state = HomeState::default();
+        let mut selected = Some("agent-b2".to_string());
+        for action in [
+            Action::FocusNext,
+            Action::FocusNext,
+            Action::FocusPrev,
+            Action::FocusPrev,
+            Action::FocusNext,
+        ] {
+            on_action(&mut state, &mut selected, Some(&doc), action);
+            for (width, height) in [(80u16, 24u16), (120, 40), (60, 20), (40, 12)] {
+                let frame = home_frame(
+                    &state,
+                    Some(&doc),
+                    selected.as_deref(),
+                    3,
+                    width,
+                    height,
+                    false,
+                );
+                let rules = usize::from(frame.needs_rule.is_some())
+                    + usize::from(frame.agents_rule.is_some());
+                assert_eq!(
+                    rules, 1,
+                    "{width}x{height} after {action:?}: one rule, got {frame:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1510,6 +1573,53 @@ mod tests {
                 .is_some_and(|hint| hint.contains("Tab")),
             "the hint bar stays on the bottom row, got {scrolled:?}"
         );
+    }
+
+    #[test]
+    fn stacked_layout_hands_unused_needs_rows_to_the_agents() {
+        // The N3 rule: at 60x20 every agent row fits and no blank
+        // row sits above the hint bar, because the agents' cap is
+        // the body minus what Needs you actually fills after
+        // windowing (the unfocused pane carries no rule row).
+        let doc = fixture_doc();
+        let mut state = HomeState::default();
+        state.fold_ended = false;
+        let frame = home_frame(&state, Some(&doc), None, 3, 60, 20, false);
+        assert!(!frame.side_by_side);
+        let lines = frame.flatten();
+        assert_eq!(
+            lines.len(),
+            20,
+            "no blank row above the hint, got {lines:?}"
+        );
+        let text = lines.join("\n");
+        for repo in ["repo-a#41", "repo-b#7", "repo-a#42", "repo-a#40"] {
+            assert!(text.contains(repo), "agents keep {repo}, got {text:?}");
+        }
+    }
+
+    #[test]
+    fn unfocused_compact_needs_shows_heads_only() {
+        // When space is short an unfocused Needs-you pane compacts
+        // to head lines: even the cursor item drops its why/do
+        // lines while another pane holds focus.
+        let doc = fixture_doc();
+        let focused = HomeState::default();
+        assert_eq!(focused.focus, Pane::NeedsYou);
+        let full = home_needs_block(&focused, &doc, fixture_now(&doc), false, true).join("\n");
+        assert!(full.contains(words::WHY_LABEL), "got {full:?}");
+        let mut agents = HomeState::default();
+        agents.focus = Pane::Agents;
+        let shown = home_needs_block(&agents, &doc, fixture_now(&doc), false, true).join("\n");
+        assert!(
+            !shown.contains(words::WHY_LABEL),
+            "heads only, got {shown:?}"
+        );
+        assert!(
+            !shown.contains(words::DO_LABEL),
+            "heads only, got {shown:?}"
+        );
+        assert!(shown.contains("Decision"), "heads stay, got {shown:?}");
     }
 
     #[test]

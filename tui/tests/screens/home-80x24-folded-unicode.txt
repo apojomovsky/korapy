@@ -21,4 +21,4 @@ Running now (4)
 
 
 
-q back  Tab panes  j/k move  Enter jump  za fold  r refetch  ? this help
+q quit  Tab panes  j/k move  Enter jump  za fold  r refetch  ? this help

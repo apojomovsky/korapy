@@ -158,6 +158,22 @@ pub fn truncate_line(line: &str, width: u16, ascii: bool) -> String {
     cut
 }
 
+/// One loop iteration: fold the event through the pure transition,
+/// then redraw through the real draw path. The main loop calls this
+/// for every event, and the test below drives the same function
+/// with a fake backend, so a deleted draw call would fail the test
+/// instead of blanking the terminal.
+pub fn step<B: Backend>(
+    app: &mut App,
+    event: crate::app::Event,
+    terminal: &mut Terminal<B>,
+    ascii: bool,
+) -> Vec<crate::app::Effect> {
+    let pending = crate::app::update(app, event);
+    let _ = draw_home(terminal, app, ascii);
+    pending
+}
+
 /// Draw Home: the one real draw path. The main loop calls this after
 /// every event (snapshot answers, resizes, ticks), and the snapshot
 /// screens exercise the same function, so the pinned buffers show
@@ -584,9 +600,12 @@ mod tests {
         app.snapshot = Some(fixture_snapshot());
         app.footer = Some(Footer::Ok { age_s: 3 });
         app.selected = Some("agent-b2".to_string());
+        // Needs-you focus keeps every advertised key live: Enter
+        // jumps from Needs you and stays quiet on Running now, so
+        // only the Needs-you bar names it.
         app.home = HomeState {
             fold_ended: false,
-            focus: crate::layout::Pane::Agents,
+            focus: crate::layout::Pane::NeedsYou,
             ..HomeState::default()
         };
         let mut terminal = backend(width, height);
@@ -770,50 +789,70 @@ mod tests {
     }
 
     #[test]
-    fn the_loop_draws_a_frame_after_a_snapshot_and_a_resize() {
-        // The loop draws through `draw_home` on state changes, so
-        // a blank alternate screen never reaches the operator. The
-        // drive is the pure transition plus the real draw: a
-        // fetched snapshot lands in the buffer, and a resize
-        // redraws it at the new size.
-        use crate::app::{update, Event};
+    fn the_loop_step_draws_a_frame_after_a_snapshot_a_resize_and_a_tick() {
+        // The main loop calls `step` for every event, and this test
+        // drives that same function with a fake backend: a snapshot
+        // arrival, a resize and a tick each leave a fresh frame in
+        // the buffer, so a deleted draw call fails here instead of
+        // blanking the terminal.
+        use crate::app::Event;
         use crate::client::SnapshotFetch;
         let mut app = App::default();
         app.home.focus = crate::layout::Pane::Agents;
         let mut terminal = backend(80, 24);
-        draw_home(&mut terminal, &app, false).unwrap();
+        step(
+            &mut app,
+            Event::Tick { now_epoch_s: 0 },
+            &mut terminal,
+            false,
+        );
         assert!(
             rendered(&terminal).contains("no snapshot yet"),
             "before the first read the screen says so"
         );
         let doc = fixture_snapshot();
-        let effects = update(
+        let now = doc.fleet_header.as_ref().and_then(|h| h.now).unwrap_or(0.0);
+        let effects = step(
             &mut app,
             Event::Fetched(Ok(SnapshotFetch::Fresh {
                 snapshot: Box::new(doc),
                 etag: None,
             })),
+            &mut terminal,
+            false,
         );
         assert!(effects.is_empty());
-        draw_home(&mut terminal, &app, false).unwrap();
         let out = rendered(&terminal);
         assert!(
             out.contains("7 things need you (2 running, 1 waiting, 1 held)."),
             "a snapshot arrival redraws the verdict, got {out:?}"
         );
-        update(
+        terminal.backend_mut().resize(120, 40);
+        step(
             &mut app,
             Event::Resize {
                 width: 120,
                 height: 40,
             },
+            &mut terminal,
+            false,
         );
-        let mut wide = backend(120, 40);
-        draw_home(&mut terminal, &app, false).unwrap();
-        draw_home(&mut wide, &app, false).unwrap();
         assert!(
-            rendered(&wide).contains("Running now"),
+            rendered(&terminal).contains("Running now"),
             "a resize redraws at the new size"
+        );
+        step(
+            &mut app,
+            Event::Tick {
+                now_epoch_s: now as u64 + 10,
+            },
+            &mut terminal,
+            false,
+        );
+        let out = rendered(&terminal);
+        assert!(
+            out.contains("10 s old"),
+            "a tick redraws the as-of age, got {out:?}"
         );
     }
 }

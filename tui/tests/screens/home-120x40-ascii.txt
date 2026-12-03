@@ -1,24 +1,25 @@
 host-1  data as of 19:42:16, 3 s old
 7 things need you (2 running, 1 waiting, 1 held).
 [Loop running, next pass in 3 min]
-Needs you (7)                                                Running now (5)
-  ! Decision repo-a#38 Choose a cache layout (not reported)  ===========================================================
-    why: An Options block asks for a decision: 3 options, o~   x lost repo-a#41 worker 50m
-    do: Answer on the ticket.                                > * running repo-b#7 worker 20m
-  ! Agent lost repo-a#41 Sync the board twice (16m ago)        * running repo-a#42 reviewer 30m
-    why: The process is gone and no exit was recorded.         - ended repo-a#40 worker 1h
-    do: Resume it, or release the claim.                       x failed repo-a#40 worker 1h
+Needs you (7)                                                            Running now (5)
+========================================================================   x lost repo-a#41 worker 50m
+> ! Decision repo-a#38 Choose a cache layout (not reported)                * running repo-b#7 worker 20m
+    why: An Options block asks for a decision: 3 options, one recommend~   * running repo-a#42 reviewer 30m
+    do: Answer on the ticket.                                              - ended repo-a#40 worker 1h
+  ! Agent lost repo-a#41 Sync the board twice (16m ago)                    x failed repo-a#40 worker 1h
+    why: The process is gone and no exit was recorded.
+    do: Resume it, or release the claim.
   ! Agent failed repo-a#40 Land the dashboard fix (5m ago)
     why: The worker exited with an error.
     do: Fix the cause and resume, or release the claim.
-  ! Stuck repo-a#44 Board says review, no pull open (30h ag~
-    why: In 'queued' for 30 h; tickets usually leave 'queue~
+  ! Stuck repo-a#44 Board says review, no pull open (30h ago)
+    why: In 'queued' for 30 h; tickets usually leave 'queued' in under ~
     do: Open the ticket's timeline for the cause.
   ! CI failed repo-b#5 Ship the quota tile (50m ago)
     why: Its checks failed and no agent is on the ticket.
     do: Fix the failing checks, then merge the pull request.
-  ! Limit blocked repo-a#41 Sync the board twice (not repor~
-    why: A limit said no: day cap reached (4 of 50 today), ~
+  ! Limit blocked repo-a#41 Sync the board twice (not reported)
+    why: A limit said no: day cap reached (4 of 50 today), not started ~
     do: Free the limit or wait for the reset.
   ! Doctor deps:example-tool (not reported)
     why: example-tool is not installed
@@ -36,5 +37,4 @@ Needs you (7)                                                Running now (5)
 
 
 
-
-q back  Tab panes  j/k move  Enter open  za fold  r refetch  ? this help
+q quit  Tab panes  j/k move  Enter jump  za fold  r refetch  ? this help

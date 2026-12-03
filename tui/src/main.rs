@@ -477,13 +477,12 @@ fn main() {
     // the terminal) before the process exits with the quit code.
     let mut quit_code: Option<i32> = None;
     'events: for event in rx {
-        let pending = app::update(&mut app, event);
+        let pending = render::step(&mut app, event, &mut terminal, config.ascii);
         // Mirror the authoritative tag into the worker's slot, so a
         // manual refetch is visible to the next worker poll, and the
         // sticky refusal into the worker's mode flag.
         *etag_slot.lock().unwrap() = app.etag.clone();
         refused.store(is_refused(&app), Ordering::SeqCst);
-        let _ = render::draw_home(&mut terminal, &app, config.ascii);
         let mut i = 0;
         while i < pending.len() {
             match &pending[i] {
