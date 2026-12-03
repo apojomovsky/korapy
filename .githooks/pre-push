@@ -14,8 +14,9 @@
 # interpreter or the matrix as a superset). A full run goes through the
 # shared test lane like every other local suite run. Otherwise the hook plans
 # from the pushed paths with `affected.plan()` in src/korapy/affected.py,
-# pure over the changed paths: a push with no Python change runs neither
-# tests nor the type check; a shared-module change runs the whole suite;
+# pure over the changed paths: a push with no Python change and no
+# test-consumed asset runs neither tests nor the type check; a shared-module
+# or test-asset change runs the whole suite;
 # anything else runs the type check plus the test modules that import the
 # change. A dirty tree, an unreadable diff, or an unavailable helper runs
 # the whole suite instead (fail closed). A full-suite pass stamps the
@@ -26,8 +27,8 @@ set -uo pipefail
 unset "${!GIT_@}" 2>/dev/null || true
 
 # Every pushed ref line, saved to a file: stdin arrives once and the
-# guard loop consumes it, so installed copies and later gates re-read
-# this copy instead of the consumed stdin.
+# guard loop consumes it, so this copy is what any re-read uses
+# instead of the consumed stdin.
 pushed_refs="$(mktemp)" || exit 1
 trap 'rm -f "$pushed_refs"' EXIT
 
