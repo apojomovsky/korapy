@@ -59,7 +59,11 @@ def link_pulls(pr_items):
     merged, so readers see exactly what they saw with no pull at
     all, like the tracker's pulls index). Links parse the row's title
     and body the way the index does, same-repo refs only, so no
-    second lookup and no GitHub call.
+    second lookup and no GitHub call. The filing rule belongs to the
+    tracker's `pulls_index`; this mirrors it for stored rows, and the
+    `LinkPullsAgreement` tests pin the two to the same mapping on
+    every shared case, so a later link-rule change fails loudly
+    instead of splitting the dashboard stage from the drive verdict.
     """
     from korapy.github import gh
 
@@ -83,11 +87,13 @@ def link_pulls(pr_items):
 def _display_refs(blocked_by):
     """The stored `blocked_by` as a ref list for the row. Pure.
 
-    A list rides through as written; a raw string (an unparseable
-    entry the sync carried verbatim) reads as its own single ref, so
-    the row shows what blocks instead of dropping it. Any other shape
-    (a hand-written mapping or number) reads as its debug rendering,
-    never as no refs: the gate blocks on those shapes, so the row
+    A list rides through entry by entry, strings as written and
+    anything else in its debug rendering, so the row shows what
+    blocks instead of dropping it: a raw string (an unparseable
+    entry the sync carried verbatim) reads as its own single ref,
+    and any other shape (a hand-written mapping, number, or a
+    non-string inside a mixed list) reads as its debug rendering,
+    never as no refs. The gate blocks on those shapes, so the row
     must show something blocking instead of an empty list beside a
     `blocked` stage. Empty shapes read as no refs, like the gate.
     """
@@ -96,7 +102,7 @@ def _display_refs(blocked_by):
     if isinstance(blocked_by, str):
         return [blocked_by]
     if isinstance(blocked_by, (list, tuple)):
-        return [ref for ref in blocked_by if isinstance(ref, str)]
+        return [ref if isinstance(ref, str) else repr(ref) for ref in blocked_by]
     return [repr(blocked_by)]
 
 
@@ -115,8 +121,6 @@ def _open_blockers(blocked_by, repo, states):
     if not isinstance(blocked_by, (list, tuple, str)):
         return True
     refs = _display_refs(blocked_by)
-    if isinstance(blocked_by, (list, tuple)) and len(refs) != len(blocked_by):
-        return True
     for entry in refs:
         if entry.startswith("#"):
             name, sep, number = repo, "#", entry[1:]
@@ -248,10 +252,11 @@ def decide(
     issue state for blocker resolution. `working` needs the claim
     plus the live worker: a stored claim with no live worker (a claim
     a finished reviewer kept, or any orphaned claim between passes)
-    falls back to `queued`. A closed ticket reads `merged` (closed as
-    done counts, like the stage model); the caller keeps only today's
-    closed rows. `wait` is the drive's latest recorded wait reason
-    for the ticket, or None.
+    falls back to `queued`. A closed ticket reads `merged`: the store
+    carries no close reason, so a ticket closed as not-planned or a
+    duplicate reads the same as one closed as done, and the caller
+    keeps only today's closed rows. `wait` is the drive's latest
+    recorded wait reason for the ticket, or None.
     """
     records = list(reviews or ())
     states = states if isinstance(states, dict) else {}
@@ -361,7 +366,9 @@ def build_section(
     the store hides them from ticket reads, and linked pulls arrive
     through `pulls_by_ticket` instead). Open rows always list; closed
     rows list only when updated today, so yesterday's merges live in
-    the log, not the pipeline. `claims` maps `(repo, number)` to
+    the log, not the pipeline. Every closed-today row reads `merged`,
+    even with no merged pull: the store carries no close reason, so a
+    duplicate closed today is indistinguishable from a done one. `claims` maps `(repo, number)` to
     `{"agent", "claimed_at"}`: one claim holds one ticket, so two
     agents on one ticket still give one row. `live_workers` is the
     `(repo, number)` set from `live_worker_tickets`: `working` needs

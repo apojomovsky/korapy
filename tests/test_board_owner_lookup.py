@@ -102,6 +102,11 @@ class UserOwnedSchemaTest(unittest.TestCase):
         self.assertEqual(found.fields["priority"].id, "F_prio")
 
     def test_production_style_raise_with_a_body_still_resolves(self):
+        try:
+            with open(ghshim.log_path(), encoding="utf-8") as handle:
+                before = sum(1 for line in handle.read().splitlines() if line.strip())
+        except FileNotFoundError:
+            before = 0
         body = noisy_schema_body()
         run = BoardFakeRun().script(
             "BoardSchemaByNumber",
@@ -109,6 +114,13 @@ class UserOwnedSchemaTest(unittest.TestCase):
         )
         found = reader_for(run).schema()
         self.assertEqual(found.project_id, "PVT_1")
+        with open(ghshim.log_path(), encoding="utf-8") as handle:
+            lines = [line for line in handle.read().splitlines() if line.strip()]
+        (rec,) = [json.loads(line) for line in lines[before:]]
+        self.assertEqual(rec["caller"], "board")
+        self.assertEqual(rec["shape"], "organization+user")
+        self.assertEqual(rec["exit"], 0)
+        self.assertFalse(rec["throttled"])
 
 
 class TwoAliasFailureTest(unittest.TestCase):
@@ -308,6 +320,54 @@ class TwoAliasCallLogTest(unittest.TestCase):
         self.assertEqual(rec["shape"], "organization+user")
         self.assertNotEqual(rec["exit"], 0)
         self.assertFalse(rec["throttled"])
+
+    def test_rate_limited_body_logs_one_throttled_failing_line(self):
+        before = self._record_count()
+        body = {
+            "data": schema_payload(*full_schema_fields()),
+            "errors": [
+                {
+                    "type": "RATE_LIMITED",
+                    "message": "API rate limit exceeded for installation ID 1.",
+                }
+            ],
+        }
+        run = BoardFakeRun().script("BoardSchemaByNumber", [body])
+        with self.assertRaises(iface.TrackerRateLimited):
+            reader_for(run).schema()
+        (rec,) = [
+            entry
+            for entry in self._new_records(before)
+            if entry.get("shape") == "organization+user"
+        ]
+        self.assertEqual(rec["caller"], "board")
+        self.assertEqual(rec["shape"], "organization+user")
+        self.assertNotEqual(rec["exit"], 0)
+        self.assertTrue(rec["throttled"])
+        line = json.dumps(rec)
+        self.assertNotIn(LOGIN, line)
+        self.assertNotIn("projectV2", line)
+
+    def test_rate_limited_error_logs_one_throttled_failing_line(self):
+        before = self._record_count()
+        run = BoardFakeRun().script(
+            "BoardSchemaByNumber",
+            [gh.GhError("unavailable", "GraphQL: API rate limit exceeded")],
+        )
+        with self.assertRaises(iface.TrackerRateLimited):
+            reader_for(run).schema()
+        (rec,) = [
+            entry
+            for entry in self._new_records(before)
+            if entry.get("shape") == "organization+user"
+        ]
+        self.assertEqual(rec["caller"], "board")
+        self.assertEqual(rec["shape"], "organization+user")
+        self.assertNotEqual(rec["exit"], 0)
+        self.assertTrue(rec["throttled"])
+        line = json.dumps(rec)
+        self.assertNotIn(LOGIN, line)
+        self.assertNotIn("projectV2", line)
 
 
 class DoctorResolvesUserOwnedBoardTest(unittest.TestCase):
