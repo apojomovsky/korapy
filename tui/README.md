@@ -1,0 +1,73 @@
+# korapy-tui
+
+A read-only terminal dashboard for `korapy serve`, designed in
+`docs/20-tui-dashboard.md`. It polls `GET /v1/snapshot` on loopback,
+formats only what the snapshot sends, and quits from Home with `q`.
+It sends only GET requests and holds no write path. The full key map
+lives in `docs/20-tui-dashboard.md` section 3; press `?` in the TUI
+for the help overlay.
+
+## Build
+
+Building needs Docker only (no Rust toolchain on the host). From the
+repository root:
+
+```bash
+make tui
+```
+
+This builds `korapy-tui:local` from `tui/Dockerfile` (base image
+pinned by digest, recorded after a real pull). The Rust build runs
+with at most two jobs; the first build fetches the pinned crates,
+later builds run `cargo test --offline --locked`.
+
+## Check
+
+Whoever touches `tui/` runs the Rust gate from the repository root:
+
+```bash
+make tui-check
+```
+
+That is `cargo fmt --check` plus clippy with warnings as errors plus
+the test suite, all offline and locked. `make check` (the Python
+gate) neither builds nor tests the TUI, and the korapy wheel and
+sdist contain no `tui/` member (pinned by `tests/test_dist.py`).
+
+## Version
+
+`korapy-tui --version` prints the crate version plus the API and
+schema pair the binary was built against:
+
+```text
+korapy-tui 0.1.0 (api 1 schema 11)
+```
+
+Rebuild the TUI against a new server pair after a schema bump; the
+Python test `tests/test_tui_contract.py` fails until the constants
+in `tui/src/constants.rs` match `serve.API_VERSION` and
+`snapshot.SCHEMA_VERSION` again.
+
+## Install
+
+Installing is a separate step from building, and an approval gate:
+one approval covers one install of one built binary on one host,
+and a rebuilt binary is a new install.
+
+Copy the built binary out of the image to a directory already on the
+operator's PATH:
+
+```bash
+id=$(docker create korapy-tui:local)
+docker cp "$id:/repo/korapy-tui" ~/.local/bin/korapy-tui
+docker rm "$id"
+```
+
+The install is that file copy and nothing else: no systemd unit, no
+change to any home config, no `system-deps.toml` entry. Removal is
+the reverse file operation. The TUI writes no files of its own in
+version 1 (no config, no cache, no history).
+
+Running it needs a `korapy serve` on the same host (or `--addr`
+naming another loopback serve). With none, the TUI shows its
+no-snapshot-yet state and retries; that is not an install failure.

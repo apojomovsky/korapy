@@ -18,8 +18,14 @@ COPY --from=fixture dashboard-fixture.json /repo/docs/assets/dashboard-fixture.j
 COPY --from=words words.js /repo/src/korapy/web/next/words.js
 
 ENV CARGO_BUILD_JOBS=2
+# The target dir is a cache mount, so the release binary would not
+# survive in the image without this copy: T6 exports it to a layer
+# path (`/repo/korapy-tui`) that the install copies out, and runs
+# `--version` as proof the export runs before the image ships.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/repo/tui/target \
     cargo fetch --locked && \
     cargo test --locked --offline && \
-    cargo build --locked --offline --release
+    cargo build --locked --offline --release && \
+    cp target/release/korapy-tui /repo/korapy-tui && \
+    /repo/korapy-tui --version

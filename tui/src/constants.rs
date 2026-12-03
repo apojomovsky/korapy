@@ -38,4 +38,24 @@ mod tests {
         assert_eq!(POLL_BACKOFF_MAX_S, 30);
         assert_eq!(MISSED_DIM_AFTER, 3);
     }
+
+    #[test]
+    fn version_names_the_crate_and_the_built_for_pair() {
+        // T6: `--version` prints the crate version plus the API and
+        // schema pair the binary was built against, so an operator
+        // can see a stale TUI before its footer warns them.
+        let line = version_string();
+        assert_eq!(
+            line,
+            format!(
+                "korapy-tui {} (api {} schema {})",
+                env!("CARGO_PKG_VERSION"),
+                BUILT_API_VERSION,
+                BUILT_SCHEMA_VERSION
+            )
+        );
+        assert!(line.starts_with("korapy-tui "), "{line:?}");
+        assert!(line.contains(&format!("api {BUILT_API_VERSION}")));
+        assert!(line.contains(&format!("schema {BUILT_SCHEMA_VERSION}")));
+    }
 }
