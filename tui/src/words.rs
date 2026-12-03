@@ -83,6 +83,46 @@ pub const SKELETON_TITLE: &str = "korapy-tui skeleton";
 pub const NEEDS_YOU_TITLE: &str = "Needs you";
 pub const AGENTS_TITLE: &str = "Running now";
 pub const PEEK_TITLE: &str = "Peek";
+/// The Limits card labels, one per metered card (T4 owns the lines).
+pub const CARD_PROVIDER: &str = "provider";
+/// The Limits card labels, one per metered card (T4 owns the lines).
+pub const CARD_GITHUB: &str = "github";
+/// The Limits card labels, one per metered card (T4 owns the lines).
+pub const CARD_SLOTS: &str = "slots";
+/// The Limits card labels, one per metered card (T4 owns the lines).
+pub const CARD_DISK: &str = "disk";
+/// The Limits pane title (T4 owns its sentences).
+pub const LIMITS_TITLE: &str = "Limits";
+/// The pipeline counts label (T4 owns the counts).
+pub const PIPELINE_LABEL: &str = "pipeline";
+/// The no-reading value, reusing the web's words.
+pub const NOT_REPORTED: &str = "not reported";
+/// The data-problem prefix, reusing the web's words.
+pub const DATA_PROBLEM: &str = "Data problem";
+
+/// The loop chip for a countdown in seconds: at least one minute,
+/// exactly as the web derives it from the plan section.
+pub fn loop_running_chip(next_pass_in_s: f64) -> String {
+    let mins = std::cmp::max(1, (next_pass_in_s / 60.0).round() as u64);
+    format!("{LOOP_RUNNING_PREFIX}{mins} min")
+}
+
+/// One data-problem line under the verdict, reusing the web Home
+/// words: one line per unreadable source, never hidden.
+pub fn data_problem_home_line(section: &str) -> String {
+    format!("{DATA_PROBLEM} the {section} section failed to build; its numbers are missing below.")
+}
+
+/// One card data-problem note, reusing the web Limits-view words:
+/// an unreadable source reads as its note, never a guessed number.
+pub fn data_problem_card_line(section: &str, error: Option<&str>) -> String {
+    match error {
+        Some(text) if !text.is_empty() => {
+            format!("{DATA_PROBLEM}: The {section} section could not be read: {text}")
+        }
+        _ => format!("{DATA_PROBLEM}: The {section} section could not be read."),
+    }
+}
 
 /// The down line for an age phrase (`never`, `3 s ago`).
 pub fn down_line(age: &str) -> String {
@@ -176,6 +216,14 @@ mod tests {
             PEEK_HELD,
             TERMINAL_TOO_SMALL,
             MOVE_WORD,
+            LIMITS_TITLE,
+            PIPELINE_LABEL,
+            NOT_REPORTED,
+            DATA_PROBLEM,
+            CARD_PROVIDER,
+            CARD_GITHUB,
+            CARD_SLOTS,
+            CARD_DISK,
         ];
         for word in table {
             for banned in BANNED {
@@ -202,12 +250,42 @@ mod tests {
             PEEK_TITLE.to_string(),
             NO_SNAPSHOT_YET.to_string(),
             UNKNOWN_HOST.to_string(),
+            LIMITS_TITLE.to_string(),
+            PIPELINE_LABEL.to_string(),
+            NOT_REPORTED.to_string(),
+            DATA_PROBLEM.to_string(),
+            CARD_PROVIDER.to_string(),
+            CARD_GITHUB.to_string(),
+            CARD_SLOTS.to_string(),
+            CARD_DISK.to_string(),
+            loop_running_chip(180.0),
+            data_problem_home_line("quota"),
+            data_problem_card_line("quota", Some("boom")),
+            data_problem_card_line("quota", None),
         ];
         for line in lines {
             for banned in BANNED {
                 assert!(!line.contains(banned), "{line:?} carries banned {banned:?}");
             }
         }
+    }
+
+    #[test]
+    fn t4_lines_reuse_the_web_words() {
+        assert_eq!(loop_running_chip(180.0), "Loop running, next pass in 3 min");
+        assert_eq!(loop_running_chip(0.0), "Loop running, next pass in 1 min");
+        assert_eq!(
+            data_problem_home_line("quota"),
+            "Data problem the quota section failed to build; its numbers are missing below."
+        );
+        assert_eq!(
+            data_problem_card_line("quota", Some("boom")),
+            "Data problem: The quota section could not be read: boom"
+        );
+        assert_eq!(
+            data_problem_card_line("quota", None),
+            "Data problem: The quota section could not be read."
+        );
     }
 
     #[test]
