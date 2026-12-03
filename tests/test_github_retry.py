@@ -422,6 +422,35 @@ class LoopShareStopTest(unittest.TestCase):
         self.assertEqual(calls, [])
         self.assertEqual(clock.sleeps, [])
 
+    def test_loop_share_text_through_reset_wait_never_sleeps_or_retries(self):
+        clock = Clock()
+        message = (
+            "loop share exhausted (1 points would dip into the "
+            "30-point reserve kept for agent calls); retry next pass"
+        )
+        self.assertFalse(gh.is_rate_limited(message))
+        calls = []
+
+        def run(args):
+            calls.append(list(args))
+            raise gh.GhError("unavailable", message)
+
+        with self.assertRaises(gh.GhError) as caught:
+            retry.run_with_reset_wait(
+                run,
+                ["api", "repos/acme/app"],
+                budget_s=1800.0,
+                now=clock.now,
+                sleep=clock.sleep,
+            )
+        self.assertIn("loop share exhausted", str(caught.exception))
+        self.assertFalse(gh.is_rate_limited(str(caught.exception)))
+        # The loop-share stop is not a rate limit, so the helper
+        # re-raises at once: no `rate_limit` reset read, no reset
+        # sleep, and no second attempt.
+        self.assertEqual(calls, [["api", "repos/acme/app"]])
+        self.assertEqual(clock.sleeps, [])
+
 
 class GraphqlRun:
     """A scripted raw `gh` runner: one outcome per call, kwargs accepted."""
