@@ -1,0 +1,1326 @@
+//! The app core: `update(&mut App, Event) -> Vec<Effect>` is pure.
+//!
+//! No IO and no clock read here: time arrives inside events. The
+//! event loop (input thread, fetch worker, 1 Hz ticker feeding one
+//! channel) lives in `main`; this module only owns the state and
+//! the pure transition. Selection is by agent id, never by row
+//! index, and a worker and a reviewer on one ticket stay two rows.
+
+use crate::client::{ClientError, SnapshotFetch};
+use crate::constants::{BUILT_API_VERSION, BUILT_SCHEMA_VERSION};
+use crate::home::HomeState;
+use crate::keys::{is_sequence_prefix, lookup, Action, Mode};
+use crate::limits::LimitsState;
+use crate::model::{Snapshot, VersionDoc};
+use crate::peek::PeekState;
+use crate::words;
+use crate::{home, peek};
+
+/// What the screen shows on top of the snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Screen {
+    /// The Home view.
+    #[default]
+    Home,
+    /// The full-screen agent view for one agent id.
+    Agent,
+}
+
+/// Footer state: ok (with the as-of age), down (with the last-good
+/// as-of time), or a schema warning.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Footer {
+    /// No snapshot yet; names the address it is trying.
+    Waiting {
+        /// The address being tried.
+        addr: String,
+    },
+    /// Live data with its age in seconds.
+    Ok {
+        /// Seconds since the snapshot's own `now`.
+        age_s: u64,
+    },
+    /// Down, retrying with backoff; keeps the last-good as-of time.
+    Down {
+        /// Seconds since the last good snapshot's `now`.
+        age_s: u64,
+    },
+    /// The schema moved under this binary, with the as-of age the
+    /// ticker keeps fresh.
+    SchemaWarning {
+        /// The warning line.
+        line: String,
+        /// Seconds since the snapshot's own `now`.
+        age_s: u64,
+    },
+    /// The server answered 401.
+    WrongToken,
+    /// The API major moved under this binary: fleet data refused.
+    ApiMismatch {
+        /// The refusal line.
+        line: String,
+    },
+}
+
+/// The pending key sequence: a count (`5j`) and a multi-key prefix
+/// (`g` waiting for the second key of `gg`).
+#[derive(Debug, Default)]
+pub struct KeyState {
+    /// The pending count, when digits arrived before the motion.
+    pub count: Option<u32>,
+    /// The pending first key of a two-key sequence.
+    pub prefix: Option<char>,
+}
+
+/// The whole app state.
+#[derive(Debug, Default)]
+pub struct App {
+    /// The current screen.
+    pub screen: Screen,
+    /// The last good snapshot, when one arrived.
+    pub snapshot: Option<Snapshot>,
+    /// The ETag of the last good snapshot, for 304s.
+    pub etag: Option<String>,
+    /// The last `schema_version` seen on either route: the startup
+    /// version answer and every fresh snapshot mirror it here, so a
+    /// snapshot carrying a different schema emits a version re-check
+    /// (design 2.4 step 1).
+    pub last_schema: Option<u32>,
+    /// The selected agent id (never a row index).
+    pub selected: Option<String>,
+    /// Consecutive missed polls.
+    pub missed: u32,
+    /// The pending key sequence (count and multi-key prefix).
+    pub keys: KeyState,
+    /// The Home slot: T2 owns its rows and motions.
+    pub home: HomeState,
+    /// The peek slot: T3 owns its text and follow pin.
+    pub peek: PeekState,
+    /// The limits slot: a later ticket owns its pane.
+    pub limits: LimitsState,
+    /// The footer state.
+    pub footer: Option<Footer>,
+    /// Whether the program asked to quit.
+    pub quit: bool,
+}
+
+/// Events into the pure transition: time arrives inside them.
+#[derive(Debug, Clone)]
+pub enum Event {
+    /// A keypress in a mode.
+    Key {
+        /// The key string as the key table names it.
+        key: String,
+    },
+    /// The 1 Hz ticker: the wall-clock second it fired.
+    Tick {
+        /// The current epoch second; `update` derives the as-of age
+        /// from the snapshot's own `now`, so the transition stays pure.
+        now_epoch_s: u64,
+    },
+    /// A snapshot fetch answered: the worker hands the client result
+    /// over untouched and `update` folds it through `note_fetch`, so
+    /// the direct and worker polls share the one path.
+    Fetched(Result<SnapshotFetch, ClientError>),
+    /// A version fetch answered: the worker's version-only poll
+    /// while an API refusal holds, or a re-check after a schema
+    /// change. `None` means the version route did not answer.
+    Version {
+        /// The version document, when the poll succeeded.
+        version: Option<VersionDoc>,
+    },
+    /// The user asked to quit (`q` on Home, `Ctrl-C` anywhere).
+    Quit,
+}
+
+/// Effects out of the pure transition: IO the loop performs.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Effect {
+    /// Fetch the snapshot now.
+    FetchSnapshot,
+    /// Re-read `GET /v1/version`: a fresh snapshot carried a
+    /// `schema_version` different from the last one seen.
+    FetchVersion,
+    /// Fetch peek for one ticket and role.
+    FetchPeek {
+        /// The ticket repo.
+        repo: String,
+        /// The ticket number.
+        number: u64,
+        /// The agent role.
+        role: Option<String>,
+    },
+    /// Quit the program with this exit code.
+    Quit(i32),
+}
+
+/// The pure transition: no IO, no clock read.
+pub fn update(app: &mut App, event: Event) -> Vec<Effect> {
+    match event {
+        Event::Key { key } => update_key(app, &key),
+        Event::Tick { now_epoch_s } => {
+            // Only the as-of footers tick: ok, down and the schema
+            // warning derive their age from the snapshot's own `now`,
+            // so the down age keeps counting across the 1 Hz beats
+            // between polls while a warning or a refusal stays on
+            // screen until a better answer arrives.
+            let age_s = app.as_of_age(now_epoch_s);
+            match &mut app.footer {
+                Some(Footer::Ok { age_s: slot })
+                | Some(Footer::Down { age_s: slot })
+                | Some(Footer::SchemaWarning { age_s: slot, .. }) => *slot = age_s,
+                _ => {}
+            }
+            Vec::new()
+        }
+        // The worker and the direct poll share `note_fetch`: one path
+        // folds every fetch answer, so a worker 401 keeps its
+        // WrongToken exactly like a direct one.
+        Event::Fetched(answer) => app.note_fetch(answer),
+        Event::Version { version } => {
+            let was_refused = matches!(app.footer, Some(Footer::ApiMismatch { .. }));
+            if let Some(doc) = version {
+                let check = check_version(&doc);
+                app.note_version(&doc);
+                if !was_refused && matches!(check, VersionCheck::ApiMismatch { .. }) {
+                    // A mid-run major change refuses the panes too,
+                    // not just the footer: the stored fleet data was
+                    // fetched under a compatible major and must go.
+                    app.snapshot = None;
+                    app.etag = None;
+                }
+                if was_refused && !matches!(check, VersionCheck::ApiMismatch { .. }) {
+                    // The server was rebuilt back to a compatible
+                    // major: drop the refusal and resume snapshot
+                    // polling at once. A schema warning the
+                    // re-check just set survives; only a clean
+                    // match restores the live footer.
+                    if matches!(check, VersionCheck::Current) {
+                        let age_s = app.footer_age().unwrap_or(0);
+                        app.footer = if app.snapshot.is_some() {
+                            Some(Footer::Ok { age_s })
+                        } else {
+                            None
+                        };
+                    }
+                    return vec![Effect::FetchSnapshot];
+                }
+            }
+            // A failed version poll while refused keeps the refusal
+            // and the version-only cadence. A failed re-check after
+            // a schema change keeps the snapshot the poll just
+            // stored but must not absorb the move: `note_fetch`
+            // already advanced `last_schema` to the new schema, so
+            // without a reset every later poll at that schema stays
+            // quiet and the newer-schema data renders under a
+            // permanent ok. Reset toward the built-for schema so the
+            // next fresh poll re-emits the re-check.
+            if !was_refused {
+                if let Some(snapshot) = &app.snapshot {
+                    let fresh = snapshot.schema_version;
+                    if fresh != BUILT_SCHEMA_VERSION
+                        && app.last_schema == Some(fresh)
+                        && !matches!(app.footer, Some(Footer::SchemaWarning { .. }))
+                    {
+                        app.last_schema = Some(BUILT_SCHEMA_VERSION);
+                    }
+                }
+            }
+            Vec::new()
+        }
+        Event::Quit => {
+            app.quit = true;
+            vec![Effect::Quit(0)]
+        }
+    }
+}
+
+/// The version verdict: the pure compare of the reported pair
+/// against the built-for pair (design 2.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VersionCheck {
+    /// The pair matches.
+    Current,
+    /// The API major moved: fleet data is refused.
+    ApiMismatch {
+        /// The API the server reports.
+        server_api: u32,
+    },
+    /// The schema is newer than this binary.
+    SchemaNewer {
+        /// The schema the server reports.
+        server_schema: u32,
+    },
+    /// The schema is older than this binary.
+    SchemaOlder {
+        /// The schema the server reports.
+        server_schema: u32,
+    },
+}
+
+/// Compare a version answer against the built-for pair. Pure: no
+/// IO, no clock read.
+pub fn check_version(doc: &VersionDoc) -> VersionCheck {
+    if doc.api != BUILT_API_VERSION {
+        VersionCheck::ApiMismatch {
+            server_api: doc.api,
+        }
+    } else if doc.schema_version > BUILT_SCHEMA_VERSION {
+        VersionCheck::SchemaNewer {
+            server_schema: doc.schema_version,
+        }
+    } else if doc.schema_version < BUILT_SCHEMA_VERSION {
+        VersionCheck::SchemaOlder {
+            server_schema: doc.schema_version,
+        }
+    } else {
+        VersionCheck::Current
+    }
+}
+
+fn update_key(app: &mut App, key: &str) -> Vec<Effect> {
+    // One table resolves every key: T2 adds the Agent rows, until
+    // then the Agent screen falls back to the Home rows.
+    let mode = match app.screen {
+        Screen::Home => Mode::Home,
+        Screen::Agent => Mode::Agent,
+    };
+    // Esc clears a pending count or prefix instead of closing.
+    if key == "Esc" && (app.keys.prefix.is_some() || app.keys.count.is_some()) {
+        app.keys.prefix = None;
+        app.keys.count = None;
+        return Vec::new();
+    }
+    // A pending prefix joins this key: `g` then `g` is `gg`. A miss
+    // drops the prefix and resolves this key alone.
+    if let Some(prefix) = app.keys.prefix.take() {
+        let joined = format!("{prefix}{key}");
+        if let Some(action) = lookup(mode, &joined).or_else(|| lookup(Mode::Home, &joined)) {
+            return dispatch(app, Some(action));
+        }
+        app.keys.count = None;
+    }
+    // A digit extends the pending count: `5j` moves five rows. A
+    // lone `0` never starts one: `0` alone carries no count, while
+    // the `0` in `10` still extends the pending one.
+    if key.len() == 1 && key.bytes().all(|b| b.is_ascii_digit()) {
+        let digit = u32::from(key.bytes().next().unwrap_or(b'0') - b'0');
+        if digit == 0 && app.keys.count.is_none() {
+            return Vec::new();
+        }
+        let count = app.keys.count.unwrap_or(0);
+        app.keys.count = Some(count.saturating_mul(10).saturating_add(digit));
+        return Vec::new();
+    }
+    // A key starting a longer sequence waits for the next key.
+    if key.chars().count() == 1
+        && lookup(mode, key)
+            .or_else(|| lookup(Mode::Home, key))
+            .is_none()
+        && is_sequence_prefix(mode, key)
+    {
+        app.keys.prefix = key.chars().next();
+        return Vec::new();
+    }
+    dispatch(app, lookup(mode, key).or_else(|| lookup(Mode::Home, key)))
+}
+
+/// Run one resolved action: app-level transitions stay here, and
+/// each pane group dispatches to its slot's stub handler so T2, T3
+/// and later tickets never edit the same match arm.
+fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
+    // The pending count spends on exactly one dispatched action and
+    // only the step motions honor it (section 3 allows counts on
+    // `j`/`k` only): a count before any other action evaporates
+    // instead of parking across unrelated keys.
+    let count = app.keys.count.take();
+    match action {
+        Some(Action::BackOrQuit) => {
+            if app.screen == Screen::Home {
+                app.quit = true;
+                vec![Effect::Quit(0)]
+            } else {
+                app.screen = Screen::Home;
+                Vec::new()
+            }
+        }
+        Some(Action::QuitNow) => {
+            app.quit = true;
+            vec![Effect::Quit(0)]
+        }
+        Some(Action::Close) => {
+            app.screen = Screen::Home;
+            Vec::new()
+        }
+        Some(Action::Open) => {
+            if app.screen == Screen::Home && app.selected.is_some() {
+                app.screen = Screen::Agent;
+            }
+            Vec::new()
+        }
+        Some(Action::Refetch) => vec![Effect::FetchSnapshot],
+        Some(action @ (Action::PeekFollow | Action::JumpPeek)) => {
+            peek::on_action(&mut app.peek, action)
+        }
+        // T5 owns the help overlay and the `:` command line: it
+        // replaces this arm with its dispatcher. Unmapped keys stay
+        // quiet.
+        Some(Action::Help) | Some(Action::CommandLine) | None => Vec::new(),
+        Some(home_action @ (Action::MoveUp | Action::MoveDown)) => {
+            // A count rides along into the motion: `5j` reaches the
+            // Home slot as one counted motion, so T2 moves five rows
+            // without editing this arm.
+            let home_action = match count {
+                Some(n) => Action::MoveCount(n),
+                None => home_action,
+            };
+            home::on_action(&mut app.home, home_action)
+        }
+        Some(home_action) => home::on_action(&mut app.home, home_action),
+    }
+}
+
+impl App {
+    /// The as-of age the footer carries, when it carries one.
+    pub fn footer_age(&self) -> Option<u64> {
+        match &self.footer {
+            Some(Footer::Ok { age_s })
+            | Some(Footer::Down { age_s })
+            | Some(Footer::SchemaWarning { age_s, .. }) => Some(*age_s),
+            _ => None,
+        }
+    }
+
+    /// Seconds since the snapshot's own `now`: the pure age for one
+    /// tick, falling back to the carried age before the first read.
+    fn as_of_age(&self, now_epoch_s: u64) -> u64 {
+        self.snapshot
+            .as_ref()
+            .and_then(|doc| doc.fleet_header.as_ref())
+            .and_then(|header| header.now)
+            .map(|now| now_epoch_s.saturating_sub(now as u64))
+            .unwrap_or_else(|| self.footer_age().unwrap_or(0))
+    }
+
+    /// The selected agent id, for the peek request's ticket and role.
+    /// T3 owns ticket+role parsing; until then no peek is addressed.
+    pub fn selected_parts(&self) -> Option<(String, u64, Option<String>)> {
+        None
+    }
+
+    /// Fold a version answer into the footer. Pure: the caller
+    /// performs the IO and hands the answer over. A match changes
+    /// nothing; a mismatch sets the warning or refusal footer.
+    pub fn note_version(&mut self, doc: &VersionDoc) {
+        self.last_schema = Some(doc.schema_version);
+        match check_version(doc) {
+            VersionCheck::Current => {}
+            VersionCheck::ApiMismatch { server_api } => {
+                self.footer = Some(Footer::ApiMismatch {
+                    line: words::api_mismatch_line(BUILT_API_VERSION, server_api),
+                });
+            }
+            VersionCheck::SchemaNewer { server_schema } => {
+                let age_s = self.footer_age().unwrap_or(0);
+                self.footer = Some(Footer::SchemaWarning {
+                    line: words::schema_newer_line(BUILT_SCHEMA_VERSION, server_schema),
+                    age_s,
+                });
+            }
+            VersionCheck::SchemaOlder { server_schema } => {
+                let age_s = self.footer_age().unwrap_or(0);
+                self.footer = Some(Footer::SchemaWarning {
+                    line: words::schema_older_line(BUILT_SCHEMA_VERSION, server_schema),
+                    age_s,
+                });
+            }
+        }
+    }
+
+    /// Fold one fetch answer into the app state. Pure: the caller
+    /// performs the IO and hands the answer over. A 401 keeps its
+    /// own footer instead of the down state. A refused API major is
+    /// sticky: the snapshot is refused and the footer is kept, so the
+    /// interactive path never renders fleet data after a refusal.
+    /// Like the `Event::Fetched` arm, a fresh snapshot carrying a
+    /// schema different from the last one seen emits a version
+    /// re-check, and a snapshot at the warned-about schema keeps the
+    /// startup warning instead of flipping back to ok. Before any
+    /// version answer arrived the first snapshot compares against
+    /// the built-for schema, so down-at-startup then up at a newer
+    /// schema still re-checks instead of absorbing the change.
+    pub fn note_fetch(&mut self, answer: Result<SnapshotFetch, ClientError>) -> Vec<Effect> {
+        if matches!(self.footer, Some(Footer::ApiMismatch { .. })) {
+            return Vec::new();
+        }
+        match answer {
+            Ok(SnapshotFetch::Fresh { snapshot, etag }) => {
+                let changed = match self.last_schema {
+                    Some(seen) => seen != snapshot.schema_version,
+                    None => snapshot.schema_version != BUILT_SCHEMA_VERSION,
+                };
+                self.last_schema = Some(snapshot.schema_version);
+                self.snapshot = Some(*snapshot);
+                self.etag = etag;
+                self.missed = 0;
+                if changed || !matches!(self.footer, Some(Footer::SchemaWarning { .. })) {
+                    self.footer = Some(Footer::Ok { age_s: 0 });
+                }
+                if changed {
+                    return vec![Effect::FetchVersion];
+                }
+            }
+            Ok(SnapshotFetch::NotModified) => {}
+            Err(ClientError::Unauthorized) => {
+                self.missed += 1;
+                self.footer = Some(Footer::WrongToken);
+            }
+            Err(_) => {
+                self.missed += 1;
+                // A wrong token keeps its own sentence: a later failed
+                // poll must not flip it back to the down state. A
+                // schema warning survives a miss the same way, or the
+                // next same-schema success would settle on ok with no
+                // re-check and the warning would be lost. And before
+                // the first read the waiting line stays: a failed
+                // first poll must not flip waiting to down.
+                let waiting_for_first =
+                    self.snapshot.is_none() && matches!(self.footer, Some(Footer::Waiting { .. }));
+                let sticky = matches!(
+                    self.footer,
+                    Some(Footer::WrongToken) | Some(Footer::SchemaWarning { .. })
+                );
+                if !sticky && !waiting_for_first {
+                    let age_s = self.footer_age().unwrap_or(0);
+                    self.footer = Some(Footer::Down { age_s });
+                }
+            }
+        }
+        Vec::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app_with_snapshot() -> App {
+        let mut app = App::default();
+        app.snapshot = Some(Snapshot::default());
+        app.footer = Some(Footer::Ok { age_s: 0 });
+        app.selected = Some("agent-a9".to_string());
+        app
+    }
+
+    #[test]
+    fn q_quits_on_home_and_backs_out_elsewhere() {
+        let mut home = app_with_snapshot();
+        assert_eq!(
+            update(&mut home, Event::Key { key: "q".into() }),
+            vec![Effect::Quit(0)]
+        );
+        assert!(home.quit);
+        let mut agent = app_with_snapshot();
+        agent.screen = Screen::Agent;
+        assert_eq!(
+            update(&mut agent, Event::Key { key: "q".into() }),
+            Vec::new()
+        );
+        assert_eq!(agent.screen, Screen::Home);
+    }
+
+    #[test]
+    fn esc_never_quits() {
+        let mut app = app_with_snapshot();
+        app.screen = Screen::Agent;
+        assert_eq!(
+            update(&mut app, Event::Key { key: "Esc".into() }),
+            Vec::new()
+        );
+        assert!(!app.quit);
+    }
+
+    #[test]
+    fn enter_opens_the_agent_view_and_a_miss_keeps_the_screen() {
+        let mut app = app_with_snapshot();
+        update(
+            &mut app,
+            Event::Key {
+                key: "Enter".into(),
+            },
+        );
+        assert_eq!(app.screen, Screen::Agent);
+        update(
+            &mut app,
+            Event::Fetched(Err(crate::client::ClientError::Down("refused".to_string()))),
+        );
+        assert!(app.snapshot.is_some());
+        assert_eq!(app.missed, 1);
+    }
+
+    fn app_with_now(now: f64) -> App {
+        use crate::model::FleetHeader;
+        let mut app = app_with_snapshot();
+        app.snapshot.as_mut().unwrap().fleet_header = Some(FleetHeader {
+            now: Some(now),
+            host: Some("host-1".to_string()),
+            ..Default::default()
+        });
+        app
+    }
+
+    #[test]
+    fn tick_keeps_data_and_never_blanks() {
+        let mut app = app_with_now(1000.0);
+        update(&mut app, Event::Tick { now_epoch_s: 1012 });
+        assert!(app.snapshot.is_some());
+        assert_eq!(app.footer, Some(Footer::Ok { age_s: 12 }));
+    }
+
+    #[test]
+    fn the_down_footer_keeps_counting_while_data_ages() {
+        // Data 40 s old reads 40 s old, and the down age keeps
+        // counting across ticks: the age always derives from the
+        // snapshot's own `now`, never from the tick itself.
+        let mut app = app_with_now(1000.0);
+        update(&mut app, Event::Tick { now_epoch_s: 1040 });
+        assert_eq!(app.footer, Some(Footer::Ok { age_s: 40 }));
+        app.note_fetch(Err(crate::client::ClientError::Down("refused".to_string())));
+        assert_eq!(app.footer, Some(Footer::Down { age_s: 40 }));
+        update(&mut app, Event::Tick { now_epoch_s: 1050 });
+        assert_eq!(app.footer, Some(Footer::Down { age_s: 50 }));
+        assert!(app.snapshot.is_some(), "a tick never blanks the panes");
+    }
+
+    #[test]
+    fn the_version_compare_names_every_outcome() {
+        use crate::model::VersionDoc;
+        assert_eq!(
+            check_version(&VersionDoc {
+                api: BUILT_API_VERSION,
+                schema_version: BUILT_SCHEMA_VERSION,
+            }),
+            VersionCheck::Current
+        );
+        assert_eq!(
+            check_version(&VersionDoc {
+                api: BUILT_API_VERSION + 1,
+                schema_version: BUILT_SCHEMA_VERSION,
+            }),
+            VersionCheck::ApiMismatch {
+                server_api: BUILT_API_VERSION + 1,
+            }
+        );
+        assert_eq!(
+            check_version(&VersionDoc {
+                api: BUILT_API_VERSION,
+                schema_version: BUILT_SCHEMA_VERSION + 1,
+            }),
+            VersionCheck::SchemaNewer {
+                server_schema: BUILT_SCHEMA_VERSION + 1,
+            }
+        );
+        assert_eq!(
+            check_version(&VersionDoc {
+                api: BUILT_API_VERSION,
+                schema_version: BUILT_SCHEMA_VERSION - 1,
+            }),
+            VersionCheck::SchemaOlder {
+                server_schema: BUILT_SCHEMA_VERSION - 1,
+            }
+        );
+    }
+
+    #[test]
+    fn a_version_mismatch_sets_the_warning_or_refusal_footer() {
+        use crate::model::VersionDoc;
+        let mut current = App::default();
+        current.note_version(&VersionDoc {
+            api: BUILT_API_VERSION,
+            schema_version: BUILT_SCHEMA_VERSION,
+        });
+        assert_eq!(current.footer, None);
+        let mut newer = App::default();
+        newer.note_version(&VersionDoc {
+            api: BUILT_API_VERSION,
+            schema_version: BUILT_SCHEMA_VERSION + 1,
+        });
+        assert!(matches!(newer.footer, Some(Footer::SchemaWarning { .. })));
+        let mut older = App::default();
+        older.note_version(&VersionDoc {
+            api: BUILT_API_VERSION,
+            schema_version: BUILT_SCHEMA_VERSION - 1,
+        });
+        assert!(matches!(older.footer, Some(Footer::SchemaWarning { .. })));
+        let mut refused = App::default();
+        refused.note_version(&VersionDoc {
+            api: BUILT_API_VERSION + 1,
+            schema_version: BUILT_SCHEMA_VERSION,
+        });
+        assert!(matches!(refused.footer, Some(Footer::ApiMismatch { .. })));
+    }
+
+    #[test]
+    fn keys_dispatch_through_the_one_table() {
+        use crate::keys::{lookup, Action, Mode};
+        assert_eq!(lookup(Mode::Home, "q"), Some(Action::BackOrQuit));
+        assert_eq!(lookup(Mode::Home, "Ctrl-C"), Some(Action::QuitNow));
+        assert_eq!(lookup(Mode::Home, "r"), Some(Action::Refetch));
+        let mut app = app_with_snapshot();
+        assert_eq!(update(&mut app, Event::Key { key: "j".into() }), Vec::new());
+        assert!(!app.quit);
+        assert_eq!(app.screen, Screen::Home);
+    }
+
+    fn press(app: &mut App, key: &str) -> Vec<Effect> {
+        update(
+            app,
+            Event::Key {
+                key: key.to_string(),
+            },
+        )
+    }
+
+    #[test]
+    fn a_count_turns_a_step_motion_into_a_counted_one() {
+        // `5j` parks the count, then resolves through the key table
+        // as one counted motion: the 5 rides along into the Home
+        // slot instead of evaporating.
+        let mut app = app_with_snapshot();
+        assert_eq!(press(&mut app, "5"), Vec::new());
+        assert_eq!(app.keys.count, Some(5));
+        assert_eq!(press(&mut app, "j"), Vec::new());
+        assert_eq!(app.keys.count, None, "the count clears once used");
+        assert_eq!(app.keys.prefix, None);
+        assert_eq!(app.home.last_count, Some(5), "the count reaches the motion");
+        assert!(!app.quit);
+    }
+
+    #[test]
+    fn a_count_clears_on_every_dispatched_action() {
+        // Section 3 allows counts on `j`/`k` only: `5G` jumps to the
+        // last row and spends the count doing it, so a later `j`
+        // moves one row instead of five.
+        let mut app = app_with_snapshot();
+        assert_eq!(press(&mut app, "5"), Vec::new());
+        assert_eq!(press(&mut app, "G"), Vec::new());
+        assert_eq!(app.keys.count, None, "a non-step action clears the count");
+        assert_eq!(press(&mut app, "j"), Vec::new());
+        assert_eq!(
+            app.home.last_count, None,
+            "`5G` then `j` moves one row, not five"
+        );
+        assert!(!app.quit);
+    }
+
+    #[test]
+    fn a_lone_zero_starts_no_count() {
+        // `0` alone carries no count: `0j` is one single step, while
+        // the `0` in `10j` still extends the pending count to ten.
+        let mut app = app_with_snapshot();
+        assert_eq!(press(&mut app, "0"), Vec::new());
+        assert_eq!(app.keys.count, None, "a lone `0` parks no count");
+        assert_eq!(press(&mut app, "j"), Vec::new());
+        assert_eq!(app.home.last_count, None);
+        let mut app = app_with_snapshot();
+        assert_eq!(press(&mut app, "1"), Vec::new());
+        assert_eq!(press(&mut app, "0"), Vec::new());
+        assert_eq!(app.keys.count, Some(10));
+        assert_eq!(press(&mut app, "j"), Vec::new());
+        assert_eq!(app.home.last_count, Some(10));
+        assert!(!app.quit);
+    }
+
+    #[test]
+    fn two_key_sequences_resolve_through_the_table() {
+        // `gg` parks the prefix, then resolves as one table row.
+        let mut app = app_with_snapshot();
+        assert_eq!(press(&mut app, "g"), Vec::new());
+        assert_eq!(app.keys.prefix, Some('g'));
+        assert_eq!(press(&mut app, "g"), Vec::new());
+        assert_eq!(app.keys.prefix, None, "the prefix clears once used");
+        assert_eq!(app.screen, Screen::Home);
+    }
+
+    #[test]
+    fn a_broken_sequence_parks_nothing_and_stays_quiet() {
+        // `g` then `x` matches no row: the prefix drops and the key
+        // resolves alone (still unmapped), instead of sticking.
+        let mut app = app_with_snapshot();
+        assert_eq!(press(&mut app, "g"), Vec::new());
+        assert_eq!(app.keys.prefix, Some('g'));
+        assert_eq!(press(&mut app, "x"), Vec::new());
+        assert_eq!(app.keys.prefix, None);
+        assert_eq!(app.keys.count, None);
+        assert!(!app.quit);
+        assert_eq!(app.screen, Screen::Home);
+    }
+
+    #[test]
+    fn za_folds_through_the_home_slot_and_p_pins_peek() {
+        let mut app = app_with_snapshot();
+        assert_eq!(press(&mut app, "z"), Vec::new());
+        assert_eq!(app.keys.prefix, Some('z'));
+        assert_eq!(press(&mut app, "a"), Vec::new());
+        assert!(app.home.fold_ended, "`za` toggles the home fold");
+        assert_eq!(press(&mut app, "p"), Vec::new());
+        assert!(app.peek.following, "`p` pins peek to the selection");
+    }
+
+    #[test]
+    fn esc_clears_a_pending_prefix_instead_of_closing() {
+        let mut app = app_with_snapshot();
+        press(&mut app, "g");
+        press(&mut app, "5");
+        assert_eq!(press(&mut app, "Esc"), Vec::new());
+        assert_eq!(app.keys.prefix, None);
+        assert_eq!(app.keys.count, None);
+        assert_eq!(app.screen, Screen::Home);
+        assert!(!app.quit);
+    }
+
+    #[test]
+    fn a_tick_leaves_every_sticky_footer_alone() {
+        // The 1 Hz beats between polls must not flip a miss, a
+        // warning or a refusal back to ok. Without a snapshot `now`
+        // the carried age has nothing to derive from, so it stays.
+        for footer in [
+            Footer::Down { age_s: 7 },
+            Footer::WrongToken,
+            Footer::SchemaWarning {
+                line: "schema newer than this TUI".to_string(),
+                age_s: 7,
+            },
+            Footer::ApiMismatch {
+                line: "this TUI was built for API 1".to_string(),
+            },
+            Footer::Waiting {
+                addr: "127.0.0.1:8420".to_string(),
+            },
+        ] {
+            let mut app = app_with_snapshot();
+            app.footer = Some(footer.clone());
+            update(&mut app, Event::Tick { now_epoch_s: 1012 });
+            assert_eq!(app.footer, Some(footer), "a tick keeps the sticky footer");
+            assert!(app.snapshot.is_some(), "a tick never blanks the panes");
+        }
+    }
+
+    #[test]
+    fn a_refusal_is_sticky_against_later_snapshots() {
+        use crate::client::SnapshotFetch;
+        let mut app = App::default();
+        app.footer = Some(Footer::ApiMismatch {
+            line: words::api_mismatch_line(BUILT_API_VERSION, BUILT_API_VERSION + 1),
+        });
+        app.note_fetch(Ok(SnapshotFetch::Fresh {
+            snapshot: Box::new(Snapshot::default()),
+            etag: None,
+        }));
+        assert!(app.snapshot.is_none(), "refused fleet data is never stored");
+        assert!(
+            matches!(app.footer, Some(Footer::ApiMismatch { .. })),
+            "the refusal footer survives a later poll"
+        );
+        update(
+            &mut app,
+            Event::Fetched(Ok(SnapshotFetch::Fresh {
+                snapshot: Box::new(Snapshot::default()),
+                etag: None,
+            })),
+        );
+        assert!(app.snapshot.is_none(), "worker answers are refused too");
+        assert!(
+            matches!(app.footer, Some(Footer::ApiMismatch { .. })),
+            "the refusal footer survives a worker poll"
+        );
+    }
+
+    #[test]
+    fn a_changed_schema_emits_a_version_recheck() {
+        use crate::model::VersionDoc;
+        let mut app = App::default();
+        app.note_version(&VersionDoc {
+            api: BUILT_API_VERSION,
+            schema_version: BUILT_SCHEMA_VERSION,
+        });
+        assert_eq!(app.last_schema, Some(BUILT_SCHEMA_VERSION));
+        // The first snapshot at the checked schema re-checks nothing.
+        let same = update(
+            &mut app,
+            Event::Fetched(Ok(SnapshotFetch::Fresh {
+                snapshot: Box::new(Snapshot {
+                    schema_version: BUILT_SCHEMA_VERSION,
+                    ..Default::default()
+                }),
+                etag: None,
+            })),
+        );
+        assert_eq!(same, Vec::new());
+        // A snapshot carrying a new schema re-reads the version route.
+        let recheck = update(
+            &mut app,
+            Event::Fetched(Ok(SnapshotFetch::Fresh {
+                snapshot: Box::new(Snapshot {
+                    schema_version: BUILT_SCHEMA_VERSION + 1,
+                    ..Default::default()
+                }),
+                etag: None,
+            })),
+        );
+        assert_eq!(recheck, vec![Effect::FetchVersion]);
+        assert_eq!(app.last_schema, Some(BUILT_SCHEMA_VERSION + 1));
+        // The same schema on the next poll is quiet again.
+        let quiet = update(
+            &mut app,
+            Event::Fetched(Ok(SnapshotFetch::Fresh {
+                snapshot: Box::new(Snapshot {
+                    schema_version: BUILT_SCHEMA_VERSION + 1,
+                    ..Default::default()
+                }),
+                etag: None,
+            })),
+        );
+        assert_eq!(quiet, Vec::new());
+    }
+
+    #[test]
+    fn a_first_snapshot_at_a_new_schema_emits_a_version_recheck() {
+        use crate::client::ClientError;
+        use crate::client::SnapshotFetch;
+        use crate::model::VersionDoc;
+        // Down at startup, back up at schema 11 against built-for 10:
+        // no version answer ever arrived, so the first fresh snapshot
+        // compares against the built-for schema and re-reads the
+        // version route instead of settling on a permanent ok.
+        let mut app = App::default();
+        app.note_fetch(Err(ClientError::Down("refused".to_string())));
+        assert_eq!(app.last_schema, None);
+        let recheck = app.note_fetch(Ok(SnapshotFetch::Fresh {
+            snapshot: Box::new(Snapshot {
+                schema_version: BUILT_SCHEMA_VERSION + 1,
+                ..Default::default()
+            }),
+            etag: None,
+        }));
+        assert_eq!(recheck, vec![Effect::FetchVersion]);
+        assert!(app.snapshot.is_some());
+        // The re-check lands the startup-style warning on the footer.
+        update(
+            &mut app,
+            Event::Version {
+                version: Some(VersionDoc {
+                    api: BUILT_API_VERSION,
+                    schema_version: BUILT_SCHEMA_VERSION + 1,
+                }),
+            },
+        );
+        assert!(
+            matches!(app.footer, Some(Footer::SchemaWarning { .. })),
+            "the newer schema warns instead of a permanent ok"
+        );
+        // A first snapshot at the built-for schema stays quiet.
+        let mut quiet_app = App::default();
+        let quiet = quiet_app.note_fetch(Ok(SnapshotFetch::Fresh {
+            snapshot: Box::new(Snapshot {
+                schema_version: BUILT_SCHEMA_VERSION,
+                ..Default::default()
+            }),
+            etag: None,
+        }));
+        assert_eq!(quiet, Vec::new());
+        assert_eq!(quiet_app.footer, Some(Footer::Ok { age_s: 0 }));
+    }
+
+    #[test]
+    fn a_failed_version_recheck_re_arms_the_next_poll() {
+        use crate::client::ClientError;
+        use crate::client::SnapshotFetch;
+        use crate::model::VersionDoc;
+        // Rolling upgrade between the startup version read and the
+        // first snapshot poll, with the server mid-restart when the
+        // re-check fires: the re-check fails, so the move must stay
+        // pending instead of settling on a permanent ok.
+        let mut app = App::default();
+        app.note_version(&VersionDoc {
+            api: BUILT_API_VERSION,
+            schema_version: BUILT_SCHEMA_VERSION,
+        });
+        let recheck = app.note_fetch(Ok(SnapshotFetch::Fresh {
+            snapshot: Box::new(Snapshot {
+                schema_version: BUILT_SCHEMA_VERSION + 1,
+                ..Default::default()
+            }),
+            etag: None,
+        }));
+        assert_eq!(recheck, vec![Effect::FetchVersion]);
+        assert_eq!(
+            update(&mut app, Event::Version { version: None }),
+            Vec::new()
+        );
+        assert!(app.snapshot.is_some(), "the stored data stays on screen");
+        assert_eq!(
+            app.last_schema,
+            Some(BUILT_SCHEMA_VERSION),
+            "a failed re-check resets toward the built-for schema"
+        );
+        // The next poll at the same schema re-emits the re-check,
+        // and the now-answering version route lands the warning.
+        let again = app.note_fetch(Ok(SnapshotFetch::Fresh {
+            snapshot: Box::new(Snapshot {
+                schema_version: BUILT_SCHEMA_VERSION + 1,
+                ..Default::default()
+            }),
+            etag: None,
+        }));
+        assert_eq!(again, vec![Effect::FetchVersion]);
+        update(
+            &mut app,
+            Event::Version {
+                version: Some(VersionDoc {
+                    api: BUILT_API_VERSION,
+                    schema_version: BUILT_SCHEMA_VERSION + 1,
+                }),
+            },
+        );
+        assert!(
+            matches!(app.footer, Some(Footer::SchemaWarning { .. })),
+            "the retried re-check warns, got {:?}",
+            app.footer
+        );
+        // A failed re-check at the built-for schema re-arms nothing:
+        // the next identical poll stays quiet.
+        let mut quiet = App::default();
+        quiet.note_version(&VersionDoc {
+            api: BUILT_API_VERSION,
+            schema_version: BUILT_SCHEMA_VERSION,
+        });
+        assert_eq!(
+            quiet.note_fetch(Ok(SnapshotFetch::Fresh {
+                snapshot: Box::new(Snapshot {
+                    schema_version: BUILT_SCHEMA_VERSION,
+                    ..Default::default()
+                }),
+                etag: None,
+            })),
+            Vec::new()
+        );
+        assert_eq!(
+            update(&mut quiet, Event::Version { version: None }),
+            Vec::new()
+        );
+        assert_eq!(
+            quiet.note_fetch(Ok(SnapshotFetch::Fresh {
+                snapshot: Box::new(Snapshot {
+                    schema_version: BUILT_SCHEMA_VERSION,
+                    ..Default::default()
+                }),
+                etag: None,
+            })),
+            Vec::new(),
+            "no spurious re-check at the built-for schema"
+        );
+        // A wrong token is not a version answer either, but the
+        // move must still re-arm through the same path.
+        let mut denied = App::default();
+        denied.note_version(&VersionDoc {
+            api: BUILT_API_VERSION,
+            schema_version: BUILT_SCHEMA_VERSION,
+        });
+        assert_eq!(
+            denied.note_fetch(Ok(SnapshotFetch::Fresh {
+                snapshot: Box::new(Snapshot {
+                    schema_version: BUILT_SCHEMA_VERSION + 1,
+                    ..Default::default()
+                }),
+                etag: None,
+            })),
+            vec![Effect::FetchVersion]
+        );
+        denied.note_fetch(Err(ClientError::Unauthorized));
+        assert_eq!(denied.footer, Some(Footer::WrongToken));
+        assert_eq!(
+            update(&mut denied, Event::Version { version: None }),
+            Vec::new()
+        );
+        assert_eq!(
+            denied.note_fetch(Ok(SnapshotFetch::Fresh {
+                snapshot: Box::new(Snapshot {
+                    schema_version: BUILT_SCHEMA_VERSION + 1,
+                    ..Default::default()
+                }),
+                etag: None,
+            })),
+            vec![Effect::FetchVersion],
+            "the move survives a 401 between the polls"
+        );
+    }
+
+    #[test]
+    fn a_version_answer_while_refused_polls_version_only_until_rebuilt() {
+        use crate::model::VersionDoc;
+        let mut app = App::default();
+        app.footer = Some(Footer::ApiMismatch {
+            line: words::api_mismatch_line(BUILT_API_VERSION, BUILT_API_VERSION + 1),
+        });
+        // A failed version poll keeps the refusal and resumes nothing.
+        assert_eq!(
+            update(&mut app, Event::Version { version: None }),
+            Vec::new()
+        );
+        assert!(matches!(app.footer, Some(Footer::ApiMismatch { .. })));
+        assert!(app.snapshot.is_none());
+        // A still-mismatched answer keeps the refusal without a fetch.
+        assert_eq!(
+            update(
+                &mut app,
+                Event::Version {
+                    version: Some(VersionDoc {
+                        api: BUILT_API_VERSION + 1,
+                        schema_version: BUILT_SCHEMA_VERSION,
+                    }),
+                }
+            ),
+            Vec::new()
+        );
+        assert!(matches!(app.footer, Some(Footer::ApiMismatch { .. })));
+        // A rebuilt server drops the refusal and resumes snapshots.
+        assert_eq!(
+            update(
+                &mut app,
+                Event::Version {
+                    version: Some(VersionDoc {
+                        api: BUILT_API_VERSION,
+                        schema_version: BUILT_SCHEMA_VERSION,
+                    }),
+                }
+            ),
+            vec![Effect::FetchSnapshot]
+        );
+        assert!(!matches!(app.footer, Some(Footer::ApiMismatch { .. })));
+    }
+
+    #[test]
+    fn a_version_recheck_sets_the_warning_without_a_snapshot_poll() {
+        use crate::model::VersionDoc;
+        let mut app = app_with_snapshot();
+        app.last_schema = Some(BUILT_SCHEMA_VERSION);
+        assert_eq!(
+            update(
+                &mut app,
+                Event::Version {
+                    version: Some(VersionDoc {
+                        api: BUILT_API_VERSION,
+                        schema_version: BUILT_SCHEMA_VERSION + 1,
+                    }),
+                }
+            ),
+            Vec::new()
+        );
+        assert!(matches!(app.footer, Some(Footer::SchemaWarning { .. })));
+        assert!(app.snapshot.is_some(), "the warning keeps the panes");
+    }
+
+    #[test]
+    fn a_401_keeps_its_own_footer_and_a_304_keeps_the_screen() {
+        use crate::client::ClientError;
+        use crate::client::SnapshotFetch;
+        let mut app = app_with_snapshot();
+        app.note_fetch(Err(ClientError::Unauthorized));
+        assert_eq!(app.footer, Some(Footer::WrongToken));
+        assert!(app.snapshot.is_some());
+        app.note_fetch(Ok(SnapshotFetch::NotModified));
+        assert!(app.snapshot.is_some());
+        assert_eq!(app.footer, Some(Footer::WrongToken));
+        let mut plain = app_with_snapshot();
+        plain.note_fetch(Err(ClientError::Down("boom".to_string())));
+        assert!(matches!(plain.footer, Some(Footer::Down { .. })));
+    }
+
+    #[test]
+    fn a_worker_401_keeps_wrong_token_against_later_misses() {
+        use crate::client::ClientError;
+        // The worker hands its client result over untouched, and the
+        // pure transition keeps the wrong-token sentence: a direct
+        // 401 that a later down poll would otherwise overwrite.
+        let mut app = app_with_snapshot();
+        assert_eq!(
+            update(&mut app, Event::Fetched(Err(ClientError::Unauthorized))),
+            Vec::new()
+        );
+        assert_eq!(app.footer, Some(Footer::WrongToken));
+        assert!(app.snapshot.is_some(), "a 401 never blanks the panes");
+        assert_eq!(
+            update(
+                &mut app,
+                Event::Fetched(Err(ClientError::Down("boom".to_string()))),
+            ),
+            Vec::new()
+        );
+        assert_eq!(
+            app.footer,
+            Some(Footer::WrongToken),
+            "a later miss must not overwrite the wrong-token sentence"
+        );
+    }
+
+    #[test]
+    fn a_failed_first_poll_keeps_waiting() {
+        use crate::client::ClientError;
+        use crate::render::footer_line;
+        // Startup sets the waiting footer; the first poll failing
+        // must not flip it to down before any read happened.
+        let mut app = App {
+            footer: Some(Footer::Waiting {
+                addr: "127.0.0.1:8420".to_string(),
+            }),
+            ..Default::default()
+        };
+        app.note_fetch(Err(ClientError::Down("refused".to_string())));
+        assert_eq!(app.missed, 1, "the miss still counts");
+        assert!(
+            matches!(app.footer, Some(Footer::Waiting { .. })),
+            "waiting survives the failed first poll"
+        );
+        assert!(
+            footer_line(&app).contains("no snapshot yet (trying"),
+            "the screen still names the address it tries, got {:?}",
+            footer_line(&app)
+        );
+    }
+
+    #[test]
+    fn a_direct_poll_keeps_the_startup_schema_warning() {
+        use crate::client::SnapshotFetch;
+        use crate::model::VersionDoc;
+        // Startup against schema 11 warns; the first direct poll at
+        // the same schema must not flip the footer back to ok.
+        let mut app = App::default();
+        app.note_version(&VersionDoc {
+            api: BUILT_API_VERSION,
+            schema_version: BUILT_SCHEMA_VERSION + 1,
+        });
+        assert!(matches!(app.footer, Some(Footer::SchemaWarning { .. })));
+        let effects = app.note_fetch(Ok(SnapshotFetch::Fresh {
+            snapshot: Box::new(Snapshot {
+                schema_version: BUILT_SCHEMA_VERSION + 1,
+                ..Default::default()
+            }),
+            etag: None,
+        }));
+        assert_eq!(effects, Vec::new());
+        assert!(
+            matches!(app.footer, Some(Footer::SchemaWarning { .. })),
+            "the startup warning survives the first direct poll"
+        );
+        assert!(app.snapshot.is_some());
+        // A direct poll carrying a newer schema re-reads the version
+        // route instead of absorbing the change silently.
+        let recheck = app.note_fetch(Ok(SnapshotFetch::Fresh {
+            snapshot: Box::new(Snapshot {
+                schema_version: BUILT_SCHEMA_VERSION + 2,
+                ..Default::default()
+            }),
+            etag: None,
+        }));
+        assert_eq!(recheck, vec![Effect::FetchVersion]);
+    }
+
+    #[test]
+    fn a_worker_poll_keeps_the_startup_schema_warning() {
+        use crate::model::VersionDoc;
+        let mut app = App::default();
+        app.note_version(&VersionDoc {
+            api: BUILT_API_VERSION,
+            schema_version: BUILT_SCHEMA_VERSION + 1,
+        });
+        let effects = update(
+            &mut app,
+            Event::Fetched(Ok(SnapshotFetch::Fresh {
+                snapshot: Box::new(Snapshot {
+                    schema_version: BUILT_SCHEMA_VERSION + 1,
+                    ..Default::default()
+                }),
+                etag: None,
+            })),
+        );
+        assert_eq!(effects, Vec::new());
+        assert!(
+            matches!(app.footer, Some(Footer::SchemaWarning { .. })),
+            "the startup warning survives the first worker poll"
+        );
+        assert!(app.snapshot.is_some());
+    }
+
+    #[test]
+    fn a_miss_keeps_a_displayed_schema_warning() {
+        use crate::client::ClientError;
+        use crate::client::SnapshotFetch;
+        use crate::model::VersionDoc;
+        // Server at a newer schema warns; one failed poll during a
+        // restart must not flip the warning to down, and the next
+        // same-schema success must keep the warning instead of
+        // settling on ok with no re-check.
+        let mut app = App::default();
+        app.note_version(&VersionDoc {
+            api: BUILT_API_VERSION,
+            schema_version: BUILT_SCHEMA_VERSION + 1,
+        });
+        assert!(matches!(app.footer, Some(Footer::SchemaWarning { .. })));
+        app.note_fetch(Ok(SnapshotFetch::Fresh {
+            snapshot: Box::new(Snapshot {
+                schema_version: BUILT_SCHEMA_VERSION + 1,
+                ..Default::default()
+            }),
+            etag: None,
+        }));
+        assert!(matches!(app.footer, Some(Footer::SchemaWarning { .. })));
+        assert_eq!(
+            app.note_fetch(Err(ClientError::Down("restart".to_string()))),
+            Vec::new()
+        );
+        assert!(
+            matches!(app.footer, Some(Footer::SchemaWarning { .. })),
+            "the warning survives a failed poll, got {:?}",
+            app.footer
+        );
+        assert_eq!(
+            app.note_fetch(Ok(SnapshotFetch::Fresh {
+                snapshot: Box::new(Snapshot {
+                    schema_version: BUILT_SCHEMA_VERSION + 1,
+                    ..Default::default()
+                }),
+                etag: None,
+            })),
+            Vec::new()
+        );
+        assert!(
+            matches!(app.footer, Some(Footer::SchemaWarning { .. })),
+            "the warning stands after the same-schema recovery, got {:?}",
+            app.footer
+        );
+    }
+
+    #[test]
+    fn a_mid_run_api_major_change_clears_the_panes() {
+        use crate::model::VersionDoc;
+        let mut app = app_with_snapshot();
+        app.etag = Some("abc".to_string());
+        app.last_schema = Some(BUILT_SCHEMA_VERSION);
+        update(
+            &mut app,
+            Event::Version {
+                version: Some(VersionDoc {
+                    api: BUILT_API_VERSION + 1,
+                    schema_version: BUILT_SCHEMA_VERSION + 1,
+                }),
+            },
+        );
+        assert!(matches!(app.footer, Some(Footer::ApiMismatch { .. })));
+        assert!(
+            app.snapshot.is_none(),
+            "refused fleet data leaves the panes"
+        );
+        assert!(app.etag.is_none(), "the refused tag is dropped too");
+    }
+}
