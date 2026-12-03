@@ -378,6 +378,39 @@ under the drive dir and announced by the `read-starvation` doctor
 row and one pass-summary line per project instead of one line per
 repo.
 
+## 8. A bucket that fits the pass
+
+A normal pass reads 150 to 180 calls (the pass summary prints
+`REST spend N`), more than the 120-point bucket the pacer used to
+hold with its 30-point agent reserve: a step that needed more than
+the remaining headroom failed fast with `loop share exhausted`, so
+passes were cut short, later steps starved, and a full resync could
+not complete even after a long idle refill because the bucket was
+capped at 120. Three changes, all behind the same interfaces:
+
+- Capacity is a setting: `github.bucket_capacity` (points,
+  default 330: one pass's `drive.rest_max_calls` plus the
+  reserve), resolved in `github/gh.py` beside the refill rate and
+  read there by the one `_pacer` factory. A value at or below the
+  reserve is a configuration error, and the pass refuses to start
+  (exit 4) when the capacity cannot hold its allowance plus the
+  reserve, with a fix line naming both settings.
+- A resync takes what it needs: full listings (`items`, and
+  `changes` with no cursor, which is the first sync) draw the
+  agent class, waiting for refill up to the pacing cap instead of
+  failing at the reserve; the loop-share refusal names the
+  shortfall and the refill wait. A listing of N pages costs about N
+  points either way.
+- A starved step never advances its cursor: a cut-short listing
+  (a pacer refusal mid-walk, a halfway transport failure) keeps
+  the stored cursor, so the items after the cut are read first
+  next time instead of sitting below an advanced cursor for good
+  (the failure behind #809, applied to the pacer). The pass
+  summary prints the bucket level at start and end, and passes
+  ended early at the bucket on consecutive runs are recorded
+  under the drive dir and announced by the `pacer-starvation`
+  doctor row (feeds #1100).
+
 ## Options:
 
 1. Retry in the adapters, verbs share it (recommended)

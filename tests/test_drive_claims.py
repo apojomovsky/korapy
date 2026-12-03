@@ -110,6 +110,15 @@ def drive_pass(
     return drive.run_pass(**values)
 
 
+def assert_quiet_except_bucket(testcase, err_text):
+    """stderr holds only the pass-summary bucket lines (start and end)."""
+    lines = err_text.splitlines()
+    testcase.assertTrue(
+        all(line.startswith("korapy drive: bucket ") for line in lines),
+        err_text,
+    )
+
+
 class IdleProjectsTest(unittest.TestCase):
     """The pass's idle set: projects with no startable candidate.
 
@@ -210,7 +219,7 @@ class ClaimLaunchTest(unittest.TestCase):
         launcher = FakeLauncher()
         code, out, err = self.run_claims(store, [("blue", [("app", 7, "start")])], fake, launcher)
         self.assertEqual(code, 0)
-        self.assertEqual(err, "")
+        assert_quiet_except_bucket(self, err)
         self.assertEqual(len(launcher.calls), 1)
         project, repo, number, kind, agent, title, _author = launcher.calls[0]
         self.assertEqual((project, repo, number, kind), ("blue", "app", 7, "start"))
@@ -236,7 +245,7 @@ class ClaimLaunchTest(unittest.TestCase):
             store, [("blue", [("app", 7, "start")])], fake, launcher, journal_path=journal
         )
         self.assertEqual(code, 0)
-        self.assertEqual(err, "")
+        assert_quiet_except_bucket(self, err)
         self.assertIn("started", out)
         self.assertIn("default (500 cpu_m, 1024 MB, 50 pids) applied", out)
         with open(journal, encoding="utf-8") as handle:
@@ -252,7 +261,7 @@ class ClaimLaunchTest(unittest.TestCase):
         launcher = FakeLauncher()
         code, out, err = self.run_claims(store, [("blue", [("app", 7, "start")])], fake, launcher)
         self.assertEqual(code, 0)
-        self.assertEqual(err, "")
+        assert_quiet_except_bucket(self, err)
         self.assertIn("started", out)
         self.assertNotIn("default", out)
 
@@ -265,7 +274,7 @@ class ClaimLaunchTest(unittest.TestCase):
             store, [("blue", [("app", 7, "start")]), ("green", [])], fake, launcher
         )
         self.assertEqual(code, 0)
-        self.assertEqual(err, "")
+        assert_quiet_except_bucket(self, err)
         self.assertEqual(len(launcher.calls), 1)
         # Green has no startable candidate, so the pass lends its share.
         self.assertEqual(launcher.idle_sets, [frozenset({"green"})])
@@ -287,7 +296,7 @@ class ClaimLaunchTest(unittest.TestCase):
             launcher,
         )
         self.assertEqual(code, 0)
-        self.assertEqual(err, "")
+        assert_quiet_except_bucket(self, err)
         self.assertEqual(len(launcher.calls), 2)
         self.assertEqual(launcher.idle_sets, [frozenset(), frozenset()])
 
@@ -306,7 +315,7 @@ class ClaimLaunchTest(unittest.TestCase):
             store, [("blue", [("app", 7, "research")])], fake, launcher
         )
         self.assertEqual(code, 0)
-        self.assertEqual(err, "")
+        assert_quiet_except_bucket(self, err)
         self.assertEqual(len(launcher.calls), 1)
         project, repo, number, kind, agent, title, _author = launcher.calls[0]
         self.assertEqual((project, repo, number, kind), ("blue", "app", 7, "research"))
@@ -523,7 +532,7 @@ class RaceTest(unittest.TestCase):
             launcher=launcher,
         )
         self.assertEqual(code, 0)
-        self.assertEqual(err.getvalue(), "")
+        assert_quiet_except_bucket(self, err.getvalue())
         self.assertIn("race lost to `drive-rival-1`", out.getvalue())
         started = {(repo, number) for _, repo, number, _, _, _, _ in launcher.calls}
         self.assertEqual(started, {("app", 9)})
@@ -966,7 +975,12 @@ class OutageTest(unittest.TestCase):
         self.assertEqual(code, 0)
         # The rolling audit reports the same failing re-read on stderr
         # without failing the pass.
-        self.assertEqual(err.getvalue(), "korapy drive: app#7: gone from the tracker\n")
+        kept = [
+            line
+            for line in err.getvalue().splitlines()
+            if not line.startswith("korapy drive: bucket ")
+        ]
+        self.assertEqual(kept, ["korapy drive: app#7: gone from the tracker"])
         self.assertEqual(launcher.calls, [])
         self.assertIn("tracker unreachable", out.getvalue())
         self.assertIn("stale", out.getvalue())
@@ -1076,9 +1090,14 @@ class OutageTest(unittest.TestCase):
         self.assertEqual(code, 0)
         # The rolling audit reports the same rejected re-read on stderr
         # without failing the pass.
+        kept = [
+            line
+            for line in err.getvalue().splitlines()
+            if not line.startswith("korapy drive: bucket ")
+        ]
         self.assertEqual(
-            err.getvalue(),
-            "korapy drive: app#7: tracker rejected: gh: Validation Failed (HTTP 422)\n",
+            kept,
+            ["korapy drive: app#7: tracker rejected: gh: Validation Failed (HTTP 422)"],
         )
         self.assertEqual(launcher.calls, [])
         self.assertIn("rejected", out.getvalue())
@@ -1170,7 +1189,7 @@ class OutageTest(unittest.TestCase):
             stale_after=300.0,
         )
         self.assertEqual(code, 0)
-        self.assertEqual(err.getvalue(), "")
+        assert_quiet_except_bucket(self, err.getvalue())
         self.assertEqual(len(launcher.calls), 1)
         self.assertEqual(launcher.calls[0][5], "Fresh Title")
 
@@ -1294,7 +1313,7 @@ class BoardExtraRefreshTest(unittest.TestCase):
             stale_after=300.0,
         )
         self.assertEqual(code, 0)
-        self.assertEqual(err.getvalue(), "")
+        assert_quiet_except_bucket(self, err.getvalue())
         self.assertEqual(len(launcher.calls), 1)
         self.assertIn(("item", "app", 7), fake.calls)
         row, _ = store.item("app", 7, now=2000.0)
@@ -1321,7 +1340,12 @@ class BoardExtraRefreshTest(unittest.TestCase):
         self.assertEqual(code, 0)
         # The rolling audit reports the same failing re-read on stderr
         # without failing the pass.
-        self.assertEqual(err.getvalue(), "korapy drive: app#7: board unreachable\n")
+        kept = [
+            line
+            for line in err.getvalue().splitlines()
+            if not line.startswith("korapy drive: bucket ")
+        ]
+        self.assertEqual(kept, ["korapy drive: app#7: board unreachable"])
         self.assertEqual(launcher.calls, [])
         self.assertIn("tracker unreachable", out.getvalue())
         self.assertIn("stale", out.getvalue())
@@ -1380,7 +1404,7 @@ class ClaimSqliteTest(unittest.TestCase):
         finally:
             store.claim = original_claim
         self.assertEqual(code, 0)
-        self.assertEqual(err.getvalue(), "")
+        assert_quiet_except_bucket(self, err.getvalue())
         self.assertIn("claim refused", out.getvalue())
         self.assertIn("database is locked", out.getvalue())
         started = {(repo, number) for _, repo, number, _, _, _, _ in launcher.calls}
@@ -1422,7 +1446,7 @@ class ClaimSqliteTest(unittest.TestCase):
         finally:
             store.item = original_item
         self.assertEqual(code, 0)
-        self.assertEqual(err.getvalue(), "")
+        assert_quiet_except_bucket(self, err.getvalue())
         self.assertEqual(launcher.calls, [])
         self.assertIn("claim refused", out.getvalue())
         self.assertIn("database is locked", out.getvalue())
@@ -1618,7 +1642,13 @@ class AgentHostTest(unittest.TestCase):
                 host=None,
             )
         self.assertEqual(code, 0)
-        self.assertEqual(err.getvalue(), "")
+        # The only stderr is the bucket summary (start and end levels).
+        lines = err.getvalue().splitlines()
+        self.assertTrue(lines)
+        self.assertTrue(
+            all(line.startswith("korapy drive: bucket ") for line in lines),
+            err.getvalue(),
+        )
         self.assertEqual(len(launcher.calls), 1)
         return launcher.calls[0][4]
 

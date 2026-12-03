@@ -1621,7 +1621,10 @@ class CmdDriveHubBuildTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(
             err.getvalue(),
-            "korapy drive: sync order: blue\nkorapy drive: REST spend 0 call(s) (cap 300)\n",
+            "korapy drive: bucket start graphql unknown/330 core unknown/330\n"
+            "korapy drive: sync order: blue\n"
+            "korapy drive: REST spend 0 call(s) (cap 300)\n"
+            "korapy drive: bucket end graphql unknown/330 core unknown/330\n",
         )
         self.assertEqual(
             RecordingHub.built, [(url, host_id, os.path.join(self.config, "hub-token"))]
