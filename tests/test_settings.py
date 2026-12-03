@@ -481,13 +481,15 @@ def _read_parents(tree):
 
 
 def _is_reader_literal(node, parents):
-    """Whether a key literal `node` sits in a read position.
+    """Whether a key literal or alias name `node` sits in a read position.
 
     Only a literal consumed as a lookup key (`resolved["a.key"]`), a
     call argument (`settings.get("a.key", ...)`), or a return value
     counts: a key named in a `==`/`in` check or parked in a
     tuple/list/dict/set container names the setting without reading
-    its resolved value.
+    its resolved value. The same test covers an alias load (`A_KEY`
+    bound to the key): any other load position names the setting
+    without reading it.
     """
     parent = parents.get(id(node))
     if isinstance(parent, ast.keyword):
@@ -524,14 +526,15 @@ def find_unread_keys(keys, root):
     A key counts as read when its quoted literal appears in `src/korapy`
     outside its register call consumed as a lookup key (a subscript
     slice), a call argument, or a return value, or when an alias name
-    bound to the key (`KEY = "a.key"`) is loaded there, or when a
-    subscript f-string template covers its namespace. A literal parked
-    in a tuple/list/dict/set container or named in a `==`/`in` check
-    does not count, and neither does a bare alias assignment with no
-    load of the name. Comments and docstrings never match: only string
-    constants, name loads, and subscript shapes are walked. The walk is
-    a cheap gate, not a dataflow proof: a name reused for another value
-    in the same file still counts for every key it was bound to there.
+    bound to the key (`KEY = "a.key"`) is loaded there in the same
+    read positions, or when a subscript f-string template covers its
+    namespace. A literal or alias parked in a tuple/list/dict/set
+    container or named in a `==`/`in` check does not count, and
+    neither does a bare alias assignment with no load of the name.
+    Comments and docstrings never match: only string constants, name
+    loads, and subscript shapes are walked. The walk is a cheap gate,
+    not a dataflow proof: a name reused for another value in the same
+    file still counts for every key it was bound to there.
     """
     wanted = set(keys)
     read = set()
@@ -587,7 +590,8 @@ def find_unread_keys(keys, root):
                 and not inside_register(node)
                 and node.id in aliases
             ):
-                read.update(aliases[node.id])
+                if _is_reader_literal(node, parents):
+                    read.update(aliases[node.id])
         templates.update(_subscript_templates(tree))
     for key in wanted - read:
         for template in templates:
@@ -691,6 +695,27 @@ class SettingReaderWalk(unittest.TestCase):
             "b.py": 'A_KEY = "a.key"\n',
         }
         self.assertEqual(self.find(files, ["a.key"]), {"a.key"})
+
+    def test_an_alias_in_an_equality_check_is_unread(self):
+        files = {
+            "a.py": 'settings.register("a.key", str, "", "help")\n',
+            "b.py": 'A_KEY = "a.key"\nif key == A_KEY:\n    pass\n',
+        }
+        self.assertEqual(self.find(files, ["a.key"]), {"a.key"})
+
+    def test_an_alias_in_a_tuple_container_is_unread(self):
+        files = {
+            "a.py": 'settings.register("a.key", str, "", "help")\n',
+            "b.py": 'A_KEY = "a.key"\nKNOWN = (A_KEY,)\n',
+        }
+        self.assertEqual(self.find(files, ["a.key"]), {"a.key"})
+
+    def test_an_alias_with_a_read_and_a_non_read_load_counts(self):
+        files = {
+            "a.py": 'settings.register("a.key", str, "", "help")\n',
+            "b.py": 'A_KEY = "a.key"\nKNOWN = (A_KEY,)\nvalue = resolved[A_KEY]\n',
+        }
+        self.assertEqual(self.find(files, ["a.key"]), set())
 
     def test_a_dynamic_namespace_read_covers_its_keys(self):
         files = {
