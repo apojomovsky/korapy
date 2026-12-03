@@ -268,7 +268,7 @@ class HoldsAreaLocks(unittest.TestCase):
                     row("repo-a", 12, labels=["area:ci"]),
                     row("repo-a", 34, labels=["area:ci"], agent="drive-abc"),
                 ],
-                repo_project={"repo-a": "proj-a"},
+                repo_maps=project_maps(**{"proj-a": {"repo-a": "repo-a"}}),
                 project_prefix={},
             ),
         )
