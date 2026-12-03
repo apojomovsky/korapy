@@ -92,6 +92,17 @@ class LocalRepoTest(unittest.TestCase):
         mapping = {"first": TRACKER, "second": TRACKER}
         self.assertEqual(reviewrecord.local_repo(TRACKER, mapping), "first")
 
+    def test_pairs_keep_both_trackers_behind_a_shared_short_name(self):
+        pairs = [(SHORT, TRACKER), (SHORT, "other/app")]
+        self.assertEqual(reviewrecord.local_repo(TRACKER, pairs), SHORT)
+        self.assertEqual(reviewrecord.local_repo("other/app", pairs), SHORT)
+
+    def test_a_per_project_map_fails_closed_instead_of_misreading(self):
+        maps = {"blue": {SHORT: TRACKER}, "green": {SHORT: "other/app"}}
+        with self.assertRaises(ValueError) as caught:
+            reviewrecord.local_repo(TRACKER, maps)
+        self.assertIn("pairs", str(caught.exception))
+
 
 class StoreReaderTest(unittest.TestCase):
     def setUp(self):
@@ -119,6 +130,12 @@ class StoreReaderTest(unittest.TestCase):
         with self.assertRaises(ValueError) as caught:
             read("acme/gone", NUMBER)
         self.assertIn("acme/gone", str(caught.exception))
+
+    def test_a_per_project_map_fails_closed(self):
+        read = reviewrecord.store_reader({"blue": {SHORT: TRACKER}}, sessions_root=self.sessions)
+        with self.assertRaises(ValueError) as caught:
+            read(TRACKER, NUMBER)
+        self.assertIn("pairs", str(caught.exception))
 
 
 class ReviewRecordsForTest(unittest.TestCase):

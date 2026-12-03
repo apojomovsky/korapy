@@ -619,7 +619,7 @@ def gate(
             and is_managed_agent(holder)
             and newest is not None
             and _finished_agent(newest) == holder
-            and _finished_role(newest) != "reviewer"
+            and _finished_role(newest) != reviewrecord.REVIEWER_ROLE
             and iface.RESEARCH not in (row.labels or ())
         )
         if takes_over:
@@ -674,7 +674,7 @@ def gate(
                     "row",
                     f"{ref}: no finished worker, nothing to review, skipped",
                 )
-            if _finished_role(newest) == "reviewer":
+            if _finished_role(newest) == reviewrecord.REVIEWER_ROLE:
                 return _skip(
                     candidate,
                     kind,
@@ -691,7 +691,7 @@ def gate(
 
     if not holder and request.kind in ("start", "review", "fix", "resume"):
         newest = (finished or {}).get((row.repo, row.number))
-        if newest is None or _finished_role(newest) == "reviewer":
+        if newest is None or _finished_role(newest) == reviewrecord.REVIEWER_ROLE:
             record = (reviews or {}).get((row.repo, row.number))
             if (
                 record is not None
@@ -800,7 +800,7 @@ def gate(
             agent_tickets=agent_tickets,
             agent_roles=agent_roles,
         )
-        == "reviewer"
+        == reviewrecord.REVIEWER_ROLE
     ):
         return _skip(
             candidate,
@@ -1393,7 +1393,7 @@ def _review_missing(holder, newest, reviews, key) -> bool:
     return (
         not holder
         and newest is not None
-        and _finished_role(newest) == "reviewer"
+        and _finished_role(newest) == reviewrecord.REVIEWER_ROLE
         and _finished_outcome(newest) == "ok"
         and reviews is not None
         and key not in reviews
@@ -1518,7 +1518,9 @@ def _reprompt_mark_for(repo, number, reviewer, *, tgt, sessions_root):
             "the reviewer session is unknown",
         )
     try:
-        session_dir = prompts.newest_session(tgt.repo, number, "reviewer", root=sessions_root)
+        session_dir = prompts.newest_session(
+            tgt.repo, number, reviewrecord.REVIEWER_ROLE, root=sessions_root
+        )
         if session_dir is not None and reviewer in units.started_units(session_dir):
             return os.path.join(session_dir, REPROMPT_MARK), None
     except (paths.PathError, units.UnitsError) as err:
@@ -4381,7 +4383,7 @@ def reviewed_claims(authors, finished, live_units=None) -> dict:
         if (
             newest is not None
             and _finished_agent(newest) == agent
-            and _finished_role(newest) == "reviewer"
+            and _finished_role(newest) == reviewrecord.REVIEWER_ROLE
         ):
             found[ticket] = agent
     return found
@@ -5146,15 +5148,16 @@ def _local_pairs(mapping):
 
     Pairs keep both tracker repos when two projects name the same
     short, which a flat map keyed by the short name cannot hold; the
-    review-record spelling reads them through `local_repo`.
+    review-record spelling reads them through `local_repo`. The flat
+    and pairs tail lives in `reviewrecord._pairs`, so the two adapters
+    cannot drift apart; a per-project map reaching `local_repo`
+    directly is refused there instead of misreading.
     """
     if is_project_maps(mapping):
         return [
             (short, tracker) for shorts in mapping.values() for short, tracker in shorts.items()
         ]
-    if isinstance(mapping, Mapping):
-        return list(mapping.items())
-    return [(short, tracker) for short, tracker in (mapping or ())]
+    return reviewrecord._pairs(mapping)
 
 
 def production_stuck_inputs(registered, *, now, path=None, git=None, mapping=None):
@@ -5437,7 +5440,7 @@ def _release_reviewer_claim(store, repo, number, agent, *, now) -> str:
     it again. Anything else is kept with a suffix saying so: a failed
     release never raises, fail-closed.
     """
-    return _release_own_claim(store, repo, number, agent, now=now, role="reviewer")
+    return _release_own_claim(store, repo, number, agent, now=now, role=reviewrecord.REVIEWER_ROLE)
 
 
 def idle_projects(gated_rows, registered):
@@ -5849,7 +5852,7 @@ def _claim_and_launch(
                     agent_tickets=agent_tickets,
                     agent_roles=agent_roles,
                 )
-                == "reviewer"
+                == reviewrecord.REVIEWER_ROLE
             ):
                 rows.append(
                     Gated(
@@ -6494,14 +6497,18 @@ def _reviewer_prompt(root, tgt, number, title, author):
         "project_agents_md": (agents_md if os.path.isfile(agents_md) else "AGENTS.md (none found)"),
     }
     try:
-        prompts.render("reviewer", {**base, "worktree": "-", "branch": "-"}, ops_root=root)
+        prompts.render(
+            reviewrecord.REVIEWER_ROLE, {**base, "worktree": "-", "branch": "-"}, ops_root=root
+        )
     except prompts.PromptsError as err:
         raise launch.LaunchError(str(err)) from None
 
     def render_prompt(workdir, branch):
         try:
             text = prompts.render(
-                "reviewer", {**base, "worktree": workdir, "branch": branch}, ops_root=root
+                reviewrecord.REVIEWER_ROLE,
+                {**base, "worktree": workdir, "branch": branch},
+                ops_root=root,
             )
         except prompts.PromptsError as err:
             raise launch.LaunchError(str(err)) from None
@@ -6590,7 +6597,7 @@ def production_reprompt_resume(
             tgt,
             number,
             message,
-            role="reviewer",
+            role=reviewrecord.REVIEWER_ROLE,
             hold_reason_fn=hold_reason_fn,
             list_fn=list_fn,
             run=units.default_run,
@@ -6663,7 +6670,7 @@ def production_launcher(
                 number,
                 factory,
                 title=title,
-                role="reviewer",
+                role=reviewrecord.REVIEWER_ROLE,
                 list_fn=list_fn,
                 run=units.default_run,
                 usage=disk.production_usage,

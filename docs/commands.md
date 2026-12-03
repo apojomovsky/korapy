@@ -63,7 +63,7 @@ verbs is [`guide.md`](guide.md); every setting they read is listed in
 | `korapy github pr-state REPO N [--json]` | print one pull request's state (`--json` prints the pull request); exit 1 when the pull request is missing, 3 when the forge is unreachable, 4 on a bad repository name |
 | `korapy github pr-merge REPO N --head SHA [--method squash\|merge]` | merge one pull request pinned to its head, under the same per-repo lock `korapy merge` takes (exit 2 while another merger holds it); prints the merge SHA; exit 1 when refused or missing, 3 when unreachable, 4 on a bad name, head, method, or lock |
 | `korapy github issue-labels REPO N [--add L \| --remove L]` | list one item's labels, or add or remove one loop-owned label; exit 1 when rejected or refused, 3 when unreachable, 4 on a bad name, on both flags at once, or on a label outside the loop-owned set |
-| `korapy github comment REPO N (--body T \| --body-file F) [--expect LINE]` | list one item's comments live, then post the body unless `--expect` matches a whole line the listing already holds (`already posted`, still exit 0); exit 1 when refused, 3 when unreachable, 4 on a bad repository name, a bad body, or a blank `--expect` |
+| `korapy github comment REPO N (--body T \| --body-file F) [--expect LINE]` | list one item's comments live, then post the body unless `--expect` matches a whole line the listing already holds (`already posted`, still exit 0); exit 1 when refused, 3 when unreachable, 4 on a bad repository name, a bad body, or a blank or multi-line `--expect` |
 | `korapy github rate-limit [--json]` | print the remaining quota and reset per resource; exit 3 when unreachable, never 1 |
 
 ## Hub
