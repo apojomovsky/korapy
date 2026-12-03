@@ -727,6 +727,39 @@ mod tests {
     }
 
     #[test]
+    fn status_words_mirror_the_web_reader() {
+        // The `agents[].status` chain, mirroring the web's
+        // `rowStatus`: a sent word that names a known status reads
+        // through, an unknown word reads as the no-reading word
+        // (never a guess, so a new server word cannot split the
+        // views), and a missing field reads the same way. The cell
+        // below keeps an unknown word's own text verbatim instead
+        // of borrowing a glyph.
+        let doc = fixture_doc();
+        let rows = agent_rows(&doc, false);
+        assert!(!rows.is_empty());
+        for row in &rows {
+            let sent = row.status.as_deref().unwrap_or("");
+            assert!(
+                crate::words::AGENT_STATUSES.iter().any(|(s, _)| *s == sent),
+                "fixture status {sent:?} is a known word"
+            );
+            assert_eq!(row_status(row), sent);
+        }
+        let wild = AgentRow {
+            status: Some("paused".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(row_status(&wild), "unknown");
+        let missing = AgentRow {
+            ..Default::default()
+        };
+        assert_eq!(row_status(&missing), "unknown");
+        assert_eq!(crate::glyphs::cell("paused", false), "paused");
+        assert_eq!(crate::glyphs::cell("paused", true), "paused");
+    }
+
+    #[test]
     fn an_unknown_status_reads_unknown_never_a_guess() {
         let row = AgentRow {
             id: Some("agent-x".to_string()),
@@ -1142,6 +1175,11 @@ mod tests {
         assert_eq!(
             words::verdict_rest("7 things need you (1 running)."),
             "7 things need you (1 running)."
+        );
+        assert_eq!(
+            words::verdict_rest("  degraded  "),
+            "  degraded  ",
+            "a sentence without the lead stays verbatim, spaces included"
         );
     }
 

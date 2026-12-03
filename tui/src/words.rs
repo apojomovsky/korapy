@@ -157,7 +157,7 @@ pub fn verdict_rest(sentence: &str) -> &str {
         .strip_suffix('.')
         .unwrap_or(NOTHING_NEEDS_YOU);
     let Some(after) = sentence.strip_prefix(stem) else {
-        return sentence.trim();
+        return sentence;
     };
     after.strip_prefix('.').unwrap_or(after).trim_start()
 }

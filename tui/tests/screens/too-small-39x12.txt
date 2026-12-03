@@ -1,0 +1,12 @@
+terminal too small: needs 40x12, has 39
+
+
+
+
+
+
+
+
+
+
+

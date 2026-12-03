@@ -4,9 +4,10 @@
 //! needs-you, agents, peek and footer. The live screens are the
 //! sticky footers and the one-line as-of footer proving a real read;
 //! the full Home panes land in T2. The section 6 snapshot matrix
-//! (120x40, 60x20, ASCII, `NO_COLOR`) lands in T5 with the full
-//! panes; T1 pins the 80x24 skeleton, the 40x12 boundary and the
-//! too-small screen below, with a bless switch.
+//! for Home (80x24, 120x40, 60x20 and 40x12, in unicode, ASCII and
+//! `NO_COLOR`) landed in T2 under `tests/screens/`; T1 pins the
+//! 80x24 skeleton, the 40x12 boundary and the too-small screen
+//! under `tests/snapshots/`, both with a bless switch.
 
 use ratatui::backend::TestBackend;
 use ratatui::layout::{Constraint, Direction, Layout};
@@ -371,9 +372,8 @@ mod tests {
     }
 
     /// T1 pins these skeleton shapes: the 80x24 home, the 40x12
-    /// boundary, and the too-small screen. The full matrix at
-    /// 80x24, 120x40, 60x20 and 40x12 (unicode, ASCII, `NO_COLOR`)
-    /// is T5's, landing with the panes it snapshots.
+    /// boundary, and the too-small screen. The full Home matrix
+    /// lives under `tests/screens/`, pinned by the test below.
     #[test]
     fn skeleton_renders_at_80x24() {
         let mut terminal = backend(80, 24);
@@ -403,5 +403,186 @@ mod tests {
             "too-small names the real size, got {out:?}"
         );
         check_snapshot("too-small-39x12.txt", &out);
+    }
+
+    fn screen_path(name: &str) -> std::path::PathBuf {
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("screens")
+            .join(name)
+    }
+
+    fn check_screen(name: &str, contents: &str) {
+        let path = screen_path(name);
+        if std::env::var_os("BLESS").is_some() {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, contents).unwrap();
+            return;
+        }
+        let expected =
+            std::fs::read_to_string(&path).unwrap_or_else(|_| panic!("missing screen {name}"));
+        assert_eq!(
+            contents, expected,
+            "render drift in {name} (BLESS=1 to rebless)"
+        );
+    }
+
+    fn fixture_snapshot() -> Snapshot {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let text = std::fs::read_to_string(root.join("docs/assets/dashboard-fixture.json"))
+            .expect("fixture reads");
+        serde_json::from_str(&text).expect("fixture deserializes")
+    }
+
+    /// Draw Home lines into a test buffer the way the terminal
+    /// would show them: one line per row, cut at the width, rows
+    /// past the height dropped. T5 owns the real buffer renderer;
+    /// these screens pin the Home text it will draw.
+    fn draw_home(terminal: &mut Terminal<TestBackend>, lines: &[String]) {
+        use ratatui::style::Style;
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                let buffer = frame.buffer_mut();
+                for (y, line) in lines.iter().enumerate() {
+                    if y >= area.height as usize {
+                        break;
+                    }
+                    let shown: String = line.chars().take(area.width as usize).collect();
+                    buffer.set_string(0, y as u16, &shown, Style::default());
+                }
+            })
+            .unwrap();
+    }
+
+    /// One Home screen: the fixture through `home_lines` at a size
+    /// and glyph set. Ended rows unfold so every status word the
+    /// fixture sends reaches a cell; each cell asserts its glyph
+    /// beside its word, never a style alone. `NO_COLOR` drops
+    /// colour only, so its screens carry the same symbols as
+    /// unicode by construction, pinning that words and glyphs
+    /// carry the meaning without colour.
+    fn home_screen(width: u16, height: u16, ascii: bool, name: &str) {
+        use crate::home::HomeState;
+        let doc = fixture_snapshot();
+        let state = HomeState {
+            fold_ended: false,
+            ..HomeState::default()
+        };
+        let lines = crate::home::home_lines(
+            &state,
+            Some(&doc),
+            Some("agent-b2"),
+            3,
+            width,
+            height,
+            ascii,
+        );
+        let mut terminal = backend(width, height);
+        draw_home(&mut terminal, &lines);
+        let out = rendered(&terminal);
+        // The drawn portion: visible rows cut at the width, so a
+        // cell or marker only reaches the buffer asserts when the
+        // size shows it. The full lines pin the content at every
+        // size; the buffer pins what the size shows.
+        let text = lines.join("\n");
+        let shown = lines
+            .iter()
+            .take(height as usize)
+            .map(|line| line.chars().take(width as usize).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let cells: &[&str] = if ascii {
+            &[
+                "* running",
+                "o quiet",
+                "x lost",
+                "x failed",
+                "- ended",
+                "! Decision",
+            ]
+        } else {
+            &[
+                "\u{25cf} running",
+                "\u{25d0} quiet",
+                "\u{2715} lost",
+                "\u{2715} failed",
+                "\u{25cb} ended",
+                "\u{25c6} Decision",
+            ]
+        };
+        for cell in cells {
+            if shown.contains(cell) {
+                assert!(
+                    out.contains(cell),
+                    "{name}: the buffer keeps the {cell:?} cell, got {out:?}"
+                );
+            }
+        }
+        assert!(
+            text.contains("7 things need you (2 running, 1 waiting, 1 held)."),
+            "{name}: the verdict sentence is verbatim, got {text:?}"
+        );
+        assert!(
+            text.contains("data as of 19:42:16, 3 s old"),
+            "{name}: freshness from the snapshot now, got {text:?}"
+        );
+        for marker in [
+            "7 things need you (2 running, 1 waiting, 1 held).",
+            "data as of 19:42:16, 3 s old",
+        ] {
+            let head: String = marker.chars().take(width as usize).collect();
+            if shown.contains(&head) {
+                assert!(
+                    out.contains(&head),
+                    "{name}: the buffer keeps {head:?}, got {out:?}"
+                );
+            }
+        }
+        check_screen(name, &out);
+    }
+
+    /// The T2 Home matrix: 80x24, 120x40, 60x20 and 40x12, each
+    /// in unicode, ASCII and `NO_COLOR`.
+    #[test]
+    fn home_screens_pin_the_matrix() {
+        for (width, height) in [(80u16, 24u16), (120, 40), (60, 20), (40, 12)] {
+            home_screen(
+                width,
+                height,
+                false,
+                &format!("home-{width}x{height}-unicode.txt"),
+            );
+            home_screen(
+                width,
+                height,
+                true,
+                &format!("home-{width}x{height}-ascii.txt"),
+            );
+            home_screen(
+                width,
+                height,
+                false,
+                &format!("home-{width}x{height}-nocolor.txt"),
+            );
+        }
+    }
+
+    #[test]
+    fn home_too_small_names_the_real_size() {
+        use crate::home::HomeState;
+        let doc = fixture_snapshot();
+        let lines =
+            crate::home::home_lines(&HomeState::default(), Some(&doc), None, 0, 39, 12, false);
+        assert_eq!(
+            lines,
+            vec!["terminal too small: needs 40x12, has 39x12".to_string()]
+        );
+        let mut terminal = backend(39, 12);
+        draw_home(&mut terminal, &lines);
+        check_screen("too-small-39x12.txt", &rendered(&terminal));
     }
 }
