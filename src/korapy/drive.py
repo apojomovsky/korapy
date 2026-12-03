@@ -465,6 +465,102 @@ def blocked_refusal(row, states=None) -> str | None:
     return None
 
 
+def _branch_green_repos(items, union) -> list:
+    """Sorted repos in ``union`` with at least one row in ``items``. Pure.
+
+    The default-branch gate only needs the repositories the pass
+    actually holds rows for; a driven repository with no rows costs
+    no check-status read. Callers pass the pass's store rows and its
+    driven union; rows outside the union never reach the gate.
+    """
+    union_set = set(union or ())
+    repos = {item.repo for item in items or () if item.repo in union_set}
+    return sorted(repos)
+
+
+#: The default-branch gate verdict for a repository with no signal.
+#: Neither green nor red: the status carried no posted statuses and no
+#: check runs exist on the head, so the gate stays open while reporting
+#: it. Distinct from None (unreadable), which fails closed.
+BRANCH_UNKNOWN = "unknown"
+
+
+def branch_green_map(repos, forge, cache=None) -> tuple:
+    """``({repo: True | False | None | BRANCH_UNKNOWN}, calls)`` for the gate.
+
+    One ``default_branch_green`` read per repository; hits in ``cache``
+    (a ``{repo: True | False | None | BRANCH_UNKNOWN}`` the pass threads
+    through) cost no call. True reads as green, False as red, None as
+    unreadable (the forge raised), BRANCH_UNKNOWN as no signal at all
+    (the forge returned None): callers fail closed for fresh starts
+    and merges on red and unreadable, and open for resumes and for
+    unknown. Never raises. ``calls`` counts the gate reads this call
+    spent (one per repository), so the pass summary can show them;
+    each read fans out to up to three GitHub API calls (the repo
+    object for the default-branch name, the combined status, the
+    check runs), with the branch-name read cached on the forge within
+    the pass. With ``forge`` None no reads happen and the
+    result is empty; both passes only call this when a forge is
+    present, so an empty result here never reaches the gate (the
+    gate's disabled state is ``branch_green=None``, never ``{}``).
+    The cache lives within one pass only.
+    """
+    if cache is None:
+        cache = {}
+    result = {}
+    calls = 0
+    for repo in sorted(set(repos)):
+        if repo in cache:
+            result[repo] = cache[repo]
+            continue
+        if forge is None:
+            continue
+        try:
+            green = forge.default_branch_green(repo)
+        except Exception:
+            green = None
+        else:
+            if green is None:
+                green = BRANCH_UNKNOWN
+        cache[repo] = green
+        result[repo] = green
+        calls += 1
+    return result, calls
+
+
+def branch_unknown_repos(branch_green) -> list:
+    """Sorted repos in the gate map with no default-branch signal. Pure.
+
+    Only BRANCH_UNKNOWN entries (the forge saw neither a status nor a
+    check run); unreadable (None) entries fail closed instead and never
+    land here. Both passes report these so the operator sees them.
+    """
+    if branch_green is None:
+        return []
+    return sorted(repo for repo, green in branch_green.items() if green == BRANCH_UNKNOWN)
+
+
+def branch_green_refusal(repo, number, branch_green) -> str | None:
+    """The default-branch skip reason for a fresh start, else None. Pure.
+
+    `branch_green` maps repos to True (green), False (red), None
+    (unreadable) or BRANCH_UNKNOWN (no signal); None as a whole
+    disables the check. A fresh start proceeds on True and on
+    BRANCH_UNKNOWN (unknown never pauses): red pauses it, and an
+    unreadable status fails closed for it too, naming the cause in
+    the `--plan` reason. Resumes never reach this check.
+    """
+    if branch_green is None:
+        return None
+    green = branch_green.get(repo, None)
+    if green is True or green == BRANCH_UNKNOWN:
+        return None
+    ref = f"{repo}#{number}"
+    if green is False:
+        return f"{ref}: default branch is red, fresh start refused"
+    return f"{ref}: default branch status unreadable, fresh start refused"
+
+
 def gate(
     candidate,
     *,
@@ -488,6 +584,7 @@ def gate(
     area_hold_until_merged=True,
     area_fail_open=False,
     blocked_states=None,
+    branch_green=None,
     held_worktrees=None,
 ) -> Gated:
     """The section 3 gate order for one candidate, cheapest first. Pure.
@@ -543,8 +640,12 @@ def gate(
     finished research holder never takes over as a reviewer: the
     research finish settles those rows instead. The row pulls are the one
     linked-pull source the policies read too, so the two never
-    disagree and the check costs no second lookup. Directly after it
-    the area lock refuses kind `start` only (a fix or resume
+    disagree and the check costs no second lookup. Later in this order
+    the default-branch gate refuses fresh `start` and `research`
+    rounds when the repo's default branch reads red or unreadable
+    (no signal never pauses; see below). After it the area lock
+    refuses kind `start` only (a
+    fix or resume
     reclassified as a fresh start on an unclaimed row counts as a
     start) when another ticket in the same project's driven set holds
     an overlapping label area: a live claim holds, as does an open
@@ -565,7 +666,15 @@ def gate(
     pulls (None) refuse every kind instead, failing closed like the
     hold labels, so a hold label sitting only on a linked pull is
     never missed; the first read error rides the row and names the
-    cause in the skip.
+    cause in the skip. The default-branch gate above refuses fresh
+    `start` and `research` rounds when the repo's default branch reads
+    red or unreadable (`branch_green`, `{repo: True | False | None |
+    BRANCH_UNKNOWN}` once per pass, cached within the pass; None as a
+    whole disables the check): red and unreadable both refuse the
+    fresh start with code `branch-green`, while BRANCH_UNKNOWN (no
+    signal at all on the head) never pauses and is reported instead.
+    Claimed resume, fix and review rounds bypass it, so in-flight work
+    can land the fix.
     """
     if candidate.request is None:
         row = candidate.row
@@ -730,6 +839,11 @@ def gate(
                 "row",
                 f"{ref}: board shows in review at last sync, not a fresh start, skipped",
             )
+
+    if kind in ("start", "research"):
+        refusal = branch_green_refusal(row.repo, row.number, branch_green)
+        if refusal is not None:
+            return _skip(candidate, kind, "branch-green", refusal)
 
     if kind == "start" and area_prefix:
         refusal = area_refusal(
@@ -2323,7 +2437,7 @@ SUMMARY_KINDS = ("resume", "fix", "review")
 PAST = {"resume": "resumed", "fix": "fixed", "review": "reviewed"}
 
 
-def render(rows, *, label, plan=True, pulls_calls=0, pulls_limited=False):
+def render(rows, *, label, plan=True, pulls_calls=0, pulls_limited=False, branch_calls=0):
     """The candidate table plus the summary line under `label`.
 
     Each row names its project, so two projects requesting the same
@@ -2332,8 +2446,10 @@ def render(rows, *, label, plan=True, pulls_calls=0, pulls_limited=False):
     launches exactly like a start); other proceeding kinds are named
     separately, and skipped rows count toward no kind. The summary
     also names the GitHub calls the pulls lookup spent (`pulls
-    calls`), so a listing regression is visible at once, and flags a
-    lookup that hit its cap (`pulls lookup limited`).
+    calls`) and the default-branch gate reads spent (`branch-green
+    calls`, one gate read per repository, each fanning out to up to
+    three API calls), so a listing regression is visible at once,
+    and flags a lookup that hit its cap (`pulls lookup limited`).
     """
     lines = []
     for row in rows:
@@ -2350,16 +2466,17 @@ def render(rows, *, label, plan=True, pulls_calls=0, pulls_limited=False):
     summary += f", pulls calls {pulls_calls}"
     if pulls_limited:
         summary += ", pulls lookup limited"
+    summary += f", branch-green calls {branch_calls}"
     lines.append(summary)
     return "\n".join(lines) + "\n"
 
 
-def render_json(rows, *, label, pulls_calls=0, pulls_limited=False):
+def render_json(rows, *, label, pulls_calls=0, pulls_limited=False, branch_calls=0):
     """The candidate table as a JSON document, same rows as `render`.
 
-    One object per row in table order, plus the pulls accounting the
-    summary line carries, so a coordinator parses one shape instead
-    of the table text. Pure.
+    One object per row in table order, plus the pulls accounting and
+    the default-branch gate reads the summary line carries, so a
+    coordinator parses one shape instead of the table text. Pure.
     """
     return (
         json.dumps(
@@ -2378,6 +2495,7 @@ def render_json(rows, *, label, pulls_calls=0, pulls_limited=False):
                 ],
                 "pulls_calls": pulls_calls,
                 "pulls_limited": pulls_limited,
+                "branch_calls": branch_calls,
             },
             sort_keys=True,
         )
@@ -2693,6 +2811,7 @@ def _gate_all(
     driven,
     area_configs=None,
     ready_labels=None,
+    branch_green=None,
     hold_labels=None,
     hold_disagreements=None,
     held_worktrees=None,
@@ -3064,6 +3183,7 @@ def _gate_all(
             area_hold_until_merged=area_hold_until_merged,
             area_fail_open=area_fail_open,
             blocked_states=blocked_states,
+            branch_green=branch_green,
             held_worktrees=held_worktrees,
         )
         if suffix:
@@ -3105,6 +3225,9 @@ def plan_rows(
     repo_map=None,
     review_reader=None,
     driven,
+    branch_green=None,
+    forge=None,
+    branch_green_cache=None,
     held_worktrees=None,
     load_per_cpu=None,
     max_load_factor=None,
@@ -3112,11 +3235,17 @@ def plan_rows(
     """The read-only plan's candidate table, without printing it.
 
     The same join and gate `_pass` prints: `(table, problems,
-    pulls_calls, pulls_limited, None)`, or `(None, [], 0, False,
-    fatal)` when the pass cannot proceed. `out` carries the
+    pulls_calls, pulls_limited, branch_calls, None)`, or `(None, [],
+    0, False, 0, fatal)` when the pass cannot proceed. `out` carries the
     missing-record log lines callers discard or keep; the table
     itself is returned, so `korapy why` can pick one ticket's row
-    while the pass prints the whole table.
+    while the pass prints the whole table. `branch_green`
+    (`{repo: True | False | None | BRANCH_UNKNOWN}`, None disables
+    the check), `forge` (None reads nothing) and
+    `branch_green_cache` (the within-pass verdict cache) feed the
+    default-branch gate: one gate read per repository with rows,
+    counted in the returned `branch_calls`. Repos with no signal at
+    all are named on `err` as `no signal on the default branch`.
     """
     ctx, fatal = _read_inputs(
         store,
@@ -3134,7 +3263,7 @@ def plan_rows(
         repo_map=repo_map,
     )
     if fatal is not None:
-        return None, [], 0, False, fatal
+        return None, [], 0, False, 0, fatal
     (
         items,
         registered,
@@ -3168,7 +3297,14 @@ def plan_rows(
         review_by_key = board_review_keys(store, items)
     except (board.StoreError, sqlite3.Error) as problem:
         print(f"korapy drive: cannot read Status records: {problem}", file=err)
-        return None, [], 0, False, USAGE
+        return None, [], 0, False, 0, USAGE
+    branch_calls = 0
+    if branch_green is None and forge is not None:
+        branch_green, branch_calls = branch_green_map(
+            _branch_green_repos(items, union), forge, cache=branch_green_cache
+        )
+        for unknown in branch_unknown_repos(branch_green):
+            print(f"korapy drive: {unknown}: no signal on the default branch", file=err)
     hold_labels, hold_disagreements = hold_labels_for(registered)
     gated_rows, problems, _, pulls_calls, pulls_limited, _, _ = _gate_all(
         items,
@@ -3192,6 +3328,7 @@ def plan_rows(
         reviews=reviews,
         review_by_key=review_by_key,
         driven=driven,
+        branch_green=branch_green,
         held_worktrees=held_worktrees,
         load_per_cpu=load_per_cpu,
         max_load_factor=max_load_factor,
@@ -3208,7 +3345,7 @@ def plan_rows(
         )
         for gated in gated_rows
     ]
-    return table, problems, pulls_calls, pulls_limited, None
+    return table, problems, pulls_calls, pulls_limited, branch_calls, None
 
 
 def _pass(
@@ -3234,6 +3371,9 @@ def _pass(
     repo_map=None,
     review_reader=None,
     driven,
+    branch_green=None,
+    forge=None,
+    branch_green_cache=None,
     as_json=False,
     held_worktrees=None,
     load_per_cpu=None,
@@ -3270,12 +3410,16 @@ def _pass(
     nothing) keeps each project on its own repositories, and each
     project with a dropped row prints how many foreign rows it
     ignored. `as_json` prints the JSON document instead of the table.
+    `branch_green`, `forge` and `branch_green_cache` feed the
+    default-branch gate like `plan_rows` (one gate read per
+    repository with rows, counted in the summary as `branch-green
+    calls` and in the JSON document as `branch_calls`).
     `project_order` (None prints no order line) is the stated project
     sequence the plan shows, boosted by the projects the
     `read_starvation_path` record names as starved last pass; the plan
     reads that record only, never writes it.
     """
-    table, problems, pulls_calls, pulls_limited, fatal = plan_rows(
+    table, problems, pulls_calls, pulls_limited, branch_calls, fatal = plan_rows(
         store,
         out,
         err,
@@ -3297,6 +3441,9 @@ def _pass(
         repo_map=repo_map,
         review_reader=review_reader,
         driven=driven,
+        branch_green=branch_green,
+        forge=forge,
+        branch_green_cache=branch_green_cache,
         held_worktrees=held_worktrees,
         load_per_cpu=load_per_cpu,
         max_load_factor=max_load_factor,
@@ -3312,10 +3459,24 @@ def _pass(
             print(f"korapy drive: sync order: {', '.join(shown)}", file=err)
     if as_json:
         out.write(
-            render_json(table, label=label, pulls_calls=pulls_calls, pulls_limited=pulls_limited)
+            render_json(
+                table,
+                label=label,
+                pulls_calls=pulls_calls,
+                pulls_limited=pulls_limited,
+                branch_calls=branch_calls,
+            )
         )
     else:
-        out.write(render(table, label=label, pulls_calls=pulls_calls, pulls_limited=pulls_limited))
+        out.write(
+            render(
+                table,
+                label=label,
+                pulls_calls=pulls_calls,
+                pulls_limited=pulls_limited,
+                branch_calls=branch_calls,
+            )
+        )
     for problem in problems:
         print(problem, file=err)
     return USAGE if problems else OK
@@ -7586,6 +7747,9 @@ def _launching_pass(
     comments_for=None,
     record_event=None,
     clock=None,
+    branch_green=None,
+    forge=None,
+    branch_green_cache=None,
     held_worktrees=None,
     reclaim_make_remove=None,
     reclaim_remove_image=None,
@@ -7682,6 +7846,9 @@ def _launching_pass(
             reprompt_sessions_root=reprompt_sessions_root,
             comments_for=comments_for,
             record_event=record_event,
+            branch_green=branch_green,
+            forge=forge,
+            branch_green_cache=branch_green_cache,
             held_worktrees=held_worktrees,
             reclaim_make_remove=reclaim_make_remove,
             reclaim_remove_image=reclaim_remove_image,
@@ -7789,6 +7956,9 @@ def _launching_pass_body(
     reprompt_sessions_root=None,
     comments_for=None,
     record_event=None,
+    branch_green=None,
+    forge=None,
+    branch_green_cache=None,
     held_worktrees=None,
     reclaim_make_remove=None,
     reclaim_remove_image=None,
@@ -8346,6 +8516,18 @@ def _launching_pass_body(
         print(f"korapy drive: cannot read Status records: {problem}", file=err)
         return finish(USAGE)
     area_configs = area_configs_for(registered)
+    branch_calls = 0
+    if branch_green is None and forge is not None:
+        branch_green, branch_calls = branch_green_map(
+            _branch_green_repos(_items, _driven_union(driven)),
+            forge,
+            cache=branch_green_cache,
+        )
+        unknown_branches = branch_unknown_repos(branch_green)
+        for unknown in unknown_branches:
+            print(f"korapy drive: {unknown}: no signal on the default branch", file=err)
+        if journal is not None:
+            journal.append({"event": "branch_unknown", "repos": unknown_branches, "at": now})
     hold_labels, hold_disagreements = hold_labels_for(registered)
     gated_rows, problems, eligible_keys, pulls_calls, pulls_limited, pulls_by_key, pull_errors = (
         _gate_all(
@@ -8374,6 +8556,7 @@ def _launching_pass_body(
             review_by_key=review_by_key,
             driven=driven,
             area_configs=area_configs,
+            branch_green=branch_green,
             held_worktrees=held_worktrees,
             load_per_cpu=load_per_cpu,
             max_load_factor=max_load_factor,
@@ -8585,7 +8768,28 @@ def _launching_pass_body(
         if candidate is not None:
             auto = _auto_merge_projects(registered, merge_auto, err)
             if auto.get(candidate.project, False):
-                _attempt_auto_merge(merge_run, candidate, err)
+                green = (
+                    (branch_green or {}).get(candidate.forge_repo, None)
+                    if branch_green is not None
+                    else None
+                )
+                if branch_green is not None and green is not True and green != BRANCH_UNKNOWN:
+                    if green is False:
+                        print(
+                            f"korapy drive: not merged {candidate.forge_repo}#{candidate.pr_number} "
+                            f"for {candidate.ticket_repo}#{candidate.number}: "
+                            "default branch is red, auto-merge paused",
+                            file=err,
+                        )
+                    else:
+                        print(
+                            f"korapy drive: not merged {candidate.forge_repo}#{candidate.pr_number} "
+                            f"for {candidate.ticket_repo}#{candidate.number}: "
+                            "default branch status unreadable, auto-merge paused",
+                            file=err,
+                        )
+                else:
+                    _attempt_auto_merge(merge_run, candidate, err)
     table = [
         Candidate(
             project=gated.project,
@@ -8599,7 +8803,12 @@ def _launching_pass_body(
     ]
     out.write(
         render(
-            table, label="pass", plan=False, pulls_calls=pulls_calls, pulls_limited=pulls_limited
+            table,
+            label="pass",
+            plan=False,
+            pulls_calls=pulls_calls,
+            pulls_limited=pulls_limited,
+            branch_calls=branch_calls,
         )
     )
     for problem in problems:
@@ -8681,6 +8890,9 @@ def run_pass(
     comments_for=None,
     record_event=None,
     clock=None,
+    branch_green=None,
+    forge=None,
+    branch_green_cache=None,
     as_json=False,
     held_worktrees=None,
     reclaim_make_remove=None,
@@ -8926,6 +9138,9 @@ def run_pass(
             repo_map=repo_map,
             review_reader=review_reader,
             driven=driven,
+            branch_green=branch_green,
+            forge=forge,
+            branch_green_cache=branch_green_cache,
             as_json=as_json,
             held_worktrees=held_worktrees,
             load_per_cpu=load_per_cpu,
@@ -8979,6 +9194,9 @@ def run_pass(
                 comments_for=comments_for,
                 record_event=record_event,
                 clock=clock,
+                branch_green=branch_green,
+                forge=forge,
+                branch_green_cache=branch_green_cache,
                 held_worktrees=held_worktrees,
                 reclaim_make_remove=reclaim_make_remove,
                 reclaim_remove_image=reclaim_remove_image,

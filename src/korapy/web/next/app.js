@@ -421,7 +421,16 @@ function renderOffline() {
   document.documentElement.setAttribute("data-offline", "true");
   banner.hidden = false;
   if (state.needsToken) {
-    banner.textContent = "This server needs a token. Choose Token to paste it.";
+    // A 401 after good polls leaves the last snapshot on screen,
+    // so the banner names its age instead of reading as no data.
+    if (state.snapshotNowS === null) {
+      banner.textContent = "This server needs a token. Choose Token to paste it.";
+    } else {
+      banner.textContent =
+        "This server needs a token. Showing data from " +
+        formatSpan(state.ageS) +
+        " ago; choose Token to refresh.";
+    }
   } else if (state.snapshotNowS === null) {
     banner.textContent = "Cannot reach the server; no data yet.";
   } else {
