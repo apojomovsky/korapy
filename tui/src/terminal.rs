@@ -7,8 +7,9 @@
 //! watcher all call it, so the paths can never disagree.
 
 /// The guard: restores the terminal when dropped. It holds the
-/// backend it restores through, so `Drop` and the panic hook call
-/// the same `restore_with` on the same steps and can never disagree.
+/// backend it restores through, so `Drop`, the panic hook and the
+/// signal watcher call the same `restore_with` on the same steps
+/// and can never disagree.
 pub struct TerminalGuard {
     active: bool,
     backend: Option<Box<dyn RestoreBackend + Send>>,
@@ -520,9 +521,7 @@ mod tests {
             let worker_calls = Arc::clone(&calls);
             let handle = std::thread::spawn(move || {
                 wait_for_restore_signal(&mut signals, |sig| {
-                    let mut backend = SharedRecording {
-                        calls: worker_calls,
-                    };
+                    let mut backend = SharedRecording::with_calls(&worker_calls);
                     restore_with(&mut backend);
                     let _ = tx.send(sig);
                 });
