@@ -176,6 +176,10 @@ def cmd_end(*, out, err, freeze_file, pause_file):
                 current = handle.read()
         except FileNotFoundError:
             current = None
+        # Unlike _rollback, the empty file a failed write leaves behind is
+        # not owned here: it only exists on the failed-start path, whose
+        # rollback removes the freeze record, so no surviving record
+        # coexists with that empty file and `end` never sees it.
         if current is None or current in (record["pause_text"] + "\n", record["pause_text"]):
             try:
                 os.remove(pause_file)
