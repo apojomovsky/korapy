@@ -1782,10 +1782,11 @@ def pulls_index_for(tracker_factory):
     pull requests updated since `merged_since` once and files them by
     linked ticket as `LinkedPull` rows for the pass's row building.
     The pass always bounds the closed listing (`merged_since_for`):
-    with no live claim behind the tickets the cutoff is the horizon
-    behind the pass, so a recently merged pull still lists; a merge
-    older than the horizon stays unlisted even when an older claim
-    keeps it in scope. A repo with no tracker reads as no linked
+    the cutoff is the older of the oldest live claim start and the
+    horizon behind the pass (the horizon alone when nothing is
+    claimed, never past the hard maximum), so a merge newer than a
+    live claim always lists instead of starting a fresh round on
+    landed work. A repo with no tracker reads as no linked
     pulls; a tracker failure
     propagates, and the pass map marks the repo's tickets unreadable
     instead of starting blind.
@@ -1849,28 +1850,34 @@ def pulls_check_needed(row, *, hold_label) -> bool:
     return is_managed_agent(holder)
 
 
-#: How far back the merged-pull listing ever pages, in days. The
-#: oldest live claim bounds the listing, but a claim older than this
-#: would page through history every pass: the cutoff reads as the
-#: claim start capped at this horizon behind the pass's ``now``.
+#: How far back the merged-pull listing pages with no older live
+#: claim behind the tickets, in days. The cutoff reads as the older
+#: of the oldest live claim start and this horizon behind the pass's
+#: ``now``, so a merge newer than a live claim always lists even
+#: when the claim is older than the horizon.
 MERGED_SINCE_HORIZON_DAYS = 30
+
+#: How far back the merged-pull listing ever pages, in days. A stale
+#: claim older than this would page through history every pass: the
+#: cutoff never reaches past this maximum behind the pass's ``now``.
+MERGED_SINCE_MAX_DAYS = 365
 
 
 def merged_since_for(repo, numbers, claims_by_key, *, now: float) -> float:
     """The closed-pull listing cutoff for these tickets. Pure.
 
-    The oldest live claim start behind the tickets bounds the listing,
-    so a merge older than every live claim (which the merged-pull scope
-    could never fire on) costs no pages; a repo with no live claim
-    falls back to the horizon behind the pass, so an unclaimed ticket
-    whose pull merged recently still lists that merge instead of
-    starting a fresh round on landed work. The cutoff never reaches
-    past the horizon behind the pass: a merge older than the horizon
-    stays unlisted even when an older claim keeps it in the
-    merged-pull scope, so such a ticket still starts a new round.
-    ``now`` carries the pass time and is required: a missing pass
-    time raises ``TypeError`` instead of paging history without a
-    bound.
+    The cutoff reads as the older of the oldest live claim start
+    behind the tickets and the horizon behind the pass, so a merge
+    newer than a live claim always lists (a merge older than every
+    live claim, which the merged-pull scope could never fire on,
+    costs no pages); a repo with no live claim falls back to the
+    horizon behind the pass, so an unclaimed ticket whose pull
+    merged recently still lists that merge instead of starting a
+    fresh round on landed work. The cutoff never reaches past the
+    hard maximum behind the pass, so a stale claim cannot make the
+    read unbounded. ``now`` carries the pass time and is required:
+    a missing pass time raises ``TypeError`` instead of paging
+    history without a bound.
     """
     # Defense in depth against untyped callers passing None despite
     # the annotation: fail closed instead of paging history unbounded.
@@ -1886,7 +1893,10 @@ def merged_since_for(repo, numbers, claims_by_key, *, now: float) -> float:
     if not starts:
         return now - MERGED_SINCE_HORIZON_DAYS * 86400
     oldest = min(starts)
-    return max(oldest, now - MERGED_SINCE_HORIZON_DAYS * 86400)
+    return max(
+        min(oldest, now - MERGED_SINCE_HORIZON_DAYS * 86400),
+        now - MERGED_SINCE_MAX_DAYS * 86400,
+    )
 
 
 def linked_pulls_map(keys, index_for, *, max_calls, errors=None, claims_by_key=None, now: float):
@@ -1896,9 +1906,10 @@ def linked_pulls_map(keys, index_for, *, max_calls, errors=None, claims_by_key=N
     and gating) read from this map, so the policies and the gate see
     the same pulls with no second lookup. Each repo lists its open
     pull requests plus its merged pull requests updated since the
-    cutoff behind its tickets (`merged_since_for`: the oldest live
-    claim start, or the horizon behind `now` when nothing is claimed)
-    once, and every ticket looks itself up
+    cutoff behind its tickets (`merged_since_for`: the older of the
+    oldest live claim start and the horizon behind `now`, the
+    horizon alone when nothing is claimed, never past the hard
+    maximum) once, and every ticket looks itself up
     in that listing; a ticket in no listing reads as carrying no
     pulls. An unreadable repo maps its tickets to None, and readers
     fail those tickets closed; a ticket the listing reads as empty
@@ -2719,11 +2730,10 @@ def _gate_all(
     `claims_by_key` ({(repo, number): claim start} from `claim_starts`,
     None reads every row as unclaimed) scopes the merged-pull check to
     merges newer than the claim start, and bounds the closed-pull
-    listing to the same cutoff (the horizon behind the pass when
-    nothing is claimed), so every merge newer than both the claim
-    start and the horizon is listed; a merge older than the horizon
-    stays unlisted even when an older claim keeps it in scope, and
-    such a ticket still starts. `review_by_key` ({(repo, number): recorded in review}
+    listing to the older of the oldest live claim start and the
+    horizon behind the pass (the horizon alone when nothing is
+    claimed, never past the hard maximum), so every merge the scope
+    could fire on is listed. `review_by_key` ({(repo, number): recorded in review}
     from `board_review_keys`, None reads every row as no recorded
     review) carries the board's stored Status verdict onto the rows,
     so a pulls-less pass (a plan, which never contacts the tracker)

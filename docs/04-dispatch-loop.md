@@ -256,12 +256,14 @@ tickets some project wants and the gate could still decide trigger a
 listing (open, unheld or managed-held rows in a repository the pass
 drives; anything else never fetches, and with none to check the
 tracker is never contacted). The closed-pull listing only covers
-pulls updated since the oldest live claim start on the repository
-(capped at the horizon behind the pass, 30 days), or since that
-horizon when nothing on the repository is claimed, stopping at the
-first older page, so a long pull history costs a bounded number of
-calls; an unclaimed ticket whose pull merged recently still lists
-that merge instead of starting a fresh round on landed work.
+pulls updated since the older of the oldest live claim start on the
+repository and the horizon behind the pass (30 days, never more
+than 365 days back), or since that horizon when nothing on the
+repository is claimed, stopping at the first older page, so a long
+pull history costs a bounded number of calls while a merge newer
+than a live claim always lists; an unclaimed ticket whose pull
+merged recently still lists that merge instead of starting a fresh
+round on landed work.
 Each row also carries its pull times from that one listing (the merge
 time, falling back to the last-update time when the listing carries
 no merge time) and its claim start from the store, so the policy and
@@ -325,9 +327,8 @@ Per-candidate gate order, cheapest first:
    never stopped by this verdict. A pull merged before the claim
    start reads as landed-before-this-round, so a reopened ticket
    picked up again keeps its round; a ticket with no claim withdraws
-   on any listed merged link (a merge older than the horizon stays
-   unlisted to bound the listing cost, so a ticket whose pull merged
-   more than 30 days ago still starts a new round, claimed or not).
+   on any listed merged link (only a merge older than the hard
+   maximum, 365 days, stays unlisted to bound the listing cost).
    A pull closed
    without merging is not merged: the ticket still needs its round.
 2. Claim routing by request kind against the row's live holder.
