@@ -7195,6 +7195,22 @@ def _orphan_release_count(events) -> int:
     return drivestate.orphan_release_count(events)
 
 
+def _skipped_by_reason(events) -> dict:
+    """Per-reason skip counts over the journal events. Pure.
+
+    Both `pass_end` summaries count this way, so a clean pass and a
+    crashed pass agree: rows the claim path decided but never launched
+    (a pass with no launcher) count as skips on both, exactly as they
+    were journaled.
+    """
+    skipped: dict[str, int] = {}
+    for entry in events:
+        if entry.get("event") == "skip":
+            key = entry.get("code") or "skip"
+            skipped[key] = skipped.get(key, 0) + 1
+    return skipped
+
+
 def _pass_end_entry(events, *, at, code, started, skipped, released, start_wall) -> dict:
     """One `pass_end` journal entry from the buffered events. Pure."""
     return {
@@ -7941,7 +7957,9 @@ def _launching_pass(
     just before it runs (returned when the launch fails), and an
     unexpected exception still closes the pass with a `pass_end`
     carrying the usage error (exit 4) and the orphan releases so far,
-    so a pass cut at any point is safe to re-run.
+    so a pass cut at any point is safe to re-run. An interrupt or
+    interpreter exit (`BaseException`) closes the pass the same way
+    and is then re-raised, so exit semantics are preserved.
     """
     wall = time.time if clock is None else clock
     start_wall = wall()
@@ -8034,32 +8052,28 @@ def _launching_pass(
             read_starvation_path=read_starvation_path,
             pacer_starvation_path=pacer_starvation_path,
         )
-    except Exception as problem:
+    except BaseException as problem:
         print(f"korapy drive: pass failed: {problem}", file=err)
-        if journal is None:
-            return USAGE
-        skipped: dict[str, int] = {}
-        for entry in journal:
-            if entry.get("event") == "skip":
-                key = entry.get("code") or "skip"
-                skipped[key] = skipped.get(key, 0) + 1
-        journal.append(
-            _pass_end_entry(
-                journal,
-                at=wall(),
-                code=USAGE,
-                started=sum(
-                    1
-                    for entry in journal
-                    if entry.get("event") == "restart"
-                    or (entry.get("event") == "start" and entry.get("kind") != "resume")
-                ),
-                skipped=skipped,
-                released=_orphan_release_count(journal),
-                start_wall=start_wall,
+        if journal is not None:
+            journal.append(
+                _pass_end_entry(
+                    journal,
+                    at=wall(),
+                    code=USAGE,
+                    started=sum(
+                        1
+                        for entry in journal
+                        if entry.get("event") == "restart"
+                        or (entry.get("event") == "start" and entry.get("kind") != "resume")
+                    ),
+                    skipped=_skipped_by_reason(journal),
+                    released=_orphan_release_count(journal),
+                    start_wall=start_wall,
+                )
             )
-        )
-        return USAGE
+        if isinstance(problem, Exception):
+            return USAGE
+        raise
 
 
 def _launching_pass_body(
@@ -8934,11 +8948,7 @@ def _launching_pass_body(
         attention = drivestate.day_cap_attention(used=total, cap=day_cap, held=held)
         if attention is not None:
             print(f"korapy drive: {attention['detail']}", file=err)
-    skipped: dict[str, int] = {}
-    for row in final_rows:
-        if row.verdict == "skip":
-            key = row.code or "skip"
-            skipped[key] = skipped.get(key, 0) + 1
+    skipped = _skipped_by_reason(journal if journal is not None else [])
     if starve_log is not None or starve_state is not None:
         try:
             _record_starvation(
