@@ -478,12 +478,19 @@ impl App {
             Err(_) => {
                 self.missed += 1;
                 // A wrong token keeps its own sentence: a later failed
-                // poll must not flip it back to the down state. And
-                // before the first read the waiting line stays: a
-                // failed first poll must not flip waiting to down.
+                // poll must not flip it back to the down state. A
+                // schema warning survives a miss the same way, or the
+                // next same-schema success would settle on ok with no
+                // re-check and the warning would be lost. And before
+                // the first read the waiting line stays: a failed
+                // first poll must not flip waiting to down.
                 let waiting_for_first =
                     self.snapshot.is_none() && matches!(self.footer, Some(Footer::Waiting { .. }));
-                if !matches!(self.footer, Some(Footer::WrongToken)) && !waiting_for_first {
+                let sticky = matches!(
+                    self.footer,
+                    Some(Footer::WrongToken) | Some(Footer::SchemaWarning { .. })
+                );
+                if !sticky && !waiting_for_first {
                     let age_s = self.footer_age().unwrap_or(0);
                     self.footer = Some(Footer::Down { age_s });
                 }
@@ -1243,6 +1250,55 @@ mod tests {
             "the startup warning survives the first worker poll"
         );
         assert!(app.snapshot.is_some());
+    }
+
+    #[test]
+    fn a_miss_keeps_a_displayed_schema_warning() {
+        use crate::client::ClientError;
+        use crate::client::SnapshotFetch;
+        use crate::model::VersionDoc;
+        // Server at a newer schema warns; one failed poll during a
+        // restart must not flip the warning to down, and the next
+        // same-schema success must keep the warning instead of
+        // settling on ok with no re-check.
+        let mut app = App::default();
+        app.note_version(&VersionDoc {
+            api: BUILT_API_VERSION,
+            schema_version: BUILT_SCHEMA_VERSION + 1,
+        });
+        assert!(matches!(app.footer, Some(Footer::SchemaWarning { .. })));
+        app.note_fetch(Ok(SnapshotFetch::Fresh {
+            snapshot: Box::new(Snapshot {
+                schema_version: BUILT_SCHEMA_VERSION + 1,
+                ..Default::default()
+            }),
+            etag: None,
+        }));
+        assert!(matches!(app.footer, Some(Footer::SchemaWarning { .. })));
+        assert_eq!(
+            app.note_fetch(Err(ClientError::Down("restart".to_string()))),
+            Vec::new()
+        );
+        assert!(
+            matches!(app.footer, Some(Footer::SchemaWarning { .. })),
+            "the warning survives a failed poll, got {:?}",
+            app.footer
+        );
+        assert_eq!(
+            app.note_fetch(Ok(SnapshotFetch::Fresh {
+                snapshot: Box::new(Snapshot {
+                    schema_version: BUILT_SCHEMA_VERSION + 1,
+                    ..Default::default()
+                }),
+                etag: None,
+            })),
+            Vec::new()
+        );
+        assert!(
+            matches!(app.footer, Some(Footer::SchemaWarning { .. })),
+            "the warning stands after the same-schema recovery, got {:?}",
+            app.footer
+        );
     }
 
     #[test]
