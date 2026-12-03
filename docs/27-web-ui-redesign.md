@@ -151,7 +151,9 @@ and silent most of the time. Running now lists agents that are
 running, quiet, lost or failed; ended agents fold into one line.
 Server errors (a section that failed to build) never enter Needs you;
 they show as a thin grey "data problem" line under the verdict naming
-the section and the fix, and in Limits.
+the section and the fix, and in Limits. When any input section errored,
+the verdict says so: it names the errored sections and reads as
+partial ("verdict partial"), never "fine" over partial data.
 
 ### Home, phone (390 px)
 
@@ -292,7 +294,8 @@ of the time).
 - **Deep links** (hash routes, as doc 12): `#/`, `#/tickets`,
   `#/tickets?project=proj-a`, `#/t/42`, `#/t/repo-a/42`,
   `#/a/<agent-id>`, `#/limits`, `#/log`. Unknown routes land on Home
-  with a notice.
+  with a notice. An unqualified `#/t/<n>` that matches tickets in
+  several repos lists them instead of guessing, as the palette does.
 - **Freshness.** The top bar shows "data as of HH:MM:SS, N s old",
   computed from the snapshot's own `now`, never the browser clock; all
   ages on the page use the same `now`. When a poll fails the line
@@ -549,6 +552,10 @@ data the redesign proposes; section 6):
 | `agent.html` | the agent pane at full width with the running list beside it; on phones the full-screen sheet | `agent-desktop-*.png`, `agent-phone-*.png` |
 | `components.html` | every component, light and dark side by side | `components-desktop.png` |
 
+Log has no dedicated page mockup: its filters, entries and shipped
+card are all catalogued components, so `components.html` plus the
+`qa-log-*.png` screenshots are its baseline.
+
 To open them, serve the folder (some browsers restrict `file://`
 pages under hidden directories):
 `uv run python -m http.server 8000 --bind 127.0.0.1 --directory docs/assets/ui-redesign`,
@@ -571,7 +578,7 @@ tickets can test against it.
 | Gap | Needed for | Today | Smallest addition |
 | --- | --- | --- | --- |
 | G1 stage per ticket | Tickets view, pipeline summary, the stage line in the agent pane | Board rows carry `state`, `status` (the board column) and `claim`; agents carry `derived`, a guess from activity text. No stage, no round, no blocker. | A `tickets` snapshot section per project: `{repo, number, title, project, stage, round, blocked_by[], pull, since, wait, board_status, board_matches}` for open tickets plus merged-today, derived by one pure function over board rows, claims, review records and `Depends on` lines. |
-| G2 needs-you list and verdict | Home Needs you block, verdict line | `attention` is built for one project (live: `"error": "no project"`), mixes doctor rows in, and has no stuck, lost-agent or failed-CI kinds. | A `needs_you` section across every registered project: `{kind, ref, title, why, do, since, link}` with kinds `decision`, `agent-lost`, `agent-failed`, `stuck`, `ci-failed`, `limit-blocked`, `doctor`; plus `verdict` (counts and the one sentence). Server errors stay in their section's `{"error"}` body, never here. |
+| G2 needs-you list and verdict | Home Needs you block, verdict line | `attention` is built for one project (live: `"error": "no project"`), mixes doctor rows in, and has no stuck, lost-agent or failed-CI kinds. | A `needs_you` section across every registered project: `{kind, ref, title, why, do, since, link}` with kinds `decision`, `agent-lost`, `agent-failed`, `stuck`, `ci-failed`, `limit-blocked`, `doctor`; plus `verdict` (counts and the one sentence; the partial-data rule is in section 3). Server errors stay in their section's `{"error"}` body, never here. |
 | G3 GitHub request budget | Limits view, home limits line | No section: the pacer's knowledge of the budget is not exported. | A `github` section from the last recorded rate-limit reading of the one `gh` seam: `{buckets: {rest, graphql}: {remaining, limit, resets_at}, read_at, pacing}`. No new GitHub call; the reading is recorded where the seam already sees the headers. |
 | G4 agent facts | Running now model column, role, ticket title | `model` is null on most live rows; `role` is null for reviewers launched by some paths; no ticket title. | Fill `model` and `role` at launch in the registry entry (the launcher knows both), and add `title` to agent rows from the board store. |
 | G5 focus | Focus band | Does not exist; the focus feature is being designed. | A `focus` section per project: `{ticket, chain: [{number, stage}], merged, total}`. The UI hides the band until the section exists. |
@@ -610,8 +617,13 @@ today. The JavaScript formats and places text; it holds no decision.
   Python enums for stages, statuses and needs-you kinds (one fact, one
   place).
 - **Smoke checklist** per view ticket: render over the fixture with
-  `korapy serve --snapshot-file`, screenshot desktop, phone and dark,
-  attach to the PR. No live GitHub, no live host.
+  `korapy serve --snapshot-file`, screenshot desktop, phone and dark
+  against its section 5 baseline, attach to the PR. No live GitHub,
+  no live host.
+- **Contrast test** (`tests/test_web_next.py`):
+  `test_contrast_over_shipped_tokens_meets_wcag_aa` asserts every
+  colour pair in `contrast.py` `PAIRS` meets WCAG AA in both themes;
+  `contrast.py` computes, the test gates.
 
 ## 8. Migration plan
 
@@ -629,8 +641,8 @@ One UI at a time, per the cutover rule.
 3. **Delete the old code in the same PR as the switch.** The old
    `index.html`, `app.js`, `views.js`, `app.css` and their tests go;
    `/next` stays one release as a redirect-free alias (it simply
-   serves the same files) and is removed by the next ticket that
-   touches the asset table. No two UIs after the switch.
+   serves the same files); T14 files the alias-removal follow-up,
+   which removes it. No two UIs after the switch.
 
 Doc 12 stays as the record of the stack, serving and auth decisions;
 its sections 2 and 9 are marked superseded by this doc in the switch

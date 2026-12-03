@@ -63,7 +63,7 @@ Everything else the guide either runs (local, reversible writes
 through the existing writers) or prints (outward commands the
 operator runs, per the `init` precedent in doc 01 section 3).
 
-## 2. The guided path: one verb, ten stages
+## 2. The guided path: one verb, eleven stages
 
 PROPOSED: `korapy onboard` takes one project from nothing to ready.
 It writes nothing itself except its own progress file (section 4).
@@ -108,7 +108,8 @@ the confirmation line, and the failure with its fix.
 | `sizing` | host budget, role costs, per-project ceiling and share | settings parse: `agents.cap` against the host budget; role costs priced (doc 09) | `sizing: ceiling C of host budget B, roles priced` | `sizing: ceiling C exceeds budget B, lower agents.cap` |
 | `daemon` | explicit approval to install units (never a default) | `drive install-timer` writes the user units, reloads the manager, enables the timer | `daemon: timer enabled, gap N s` | `daemon: approval missing, run the printed install-timer line` |
 | `dryrun` | nothing | `drive --plan`, read-only; each line explained in the guide words | `dryrun: plan clean, K candidate(s)` | `dryrun: <blocker>` plus the named fix; nothing starts |
-| `first` | ticket number, or file-first when none exists | ticket exists and is startable; prints the exact `launch` line and the stop/undo lines | `first: launch line printed for REPO#N` | `first: no startable ticket` plus the printed file-first command |
+| `first` | ticket number, or file-first when none exists | ticket exists and is startable; prints the exact `launch` line | `first: launch line printed for REPO#N` | `first: no startable ticket` plus the printed file-first command |
+| `stop` | nothing | hooks and registration `init` wrote still present | `stop: undo lines printed (uninit, pause, freeze)` | none, print-only: nothing runs until the operator runs it |
 
 The `install` stage looks empty, and that is deliberate: korapy never
 installs software on its own (`deps` prints commands; `make
@@ -137,7 +138,7 @@ ticket exists yet, it prints the tracker command that files one
 instead, and stops. Done means `doctor` exits 0 and the next command
 is known, not that an agent is running.
 
-Stopping and undoing are printed beside the launch line, so the path
+The `stop` stage prints the undo lines beside the launch line, so the path
 is reversible from the start: `korapy uninit [--plan]` removes the
 hooks and the registration `init` wrote; an operator pause stops
 starts (`drive` reports the pause and exits 1); `korapy freeze start`
@@ -341,7 +342,7 @@ Each pitfall from real onboardings is a named test case, not prose:
 
 ## 7. Tickets, in order
 
-1. The stage model and `--plan`: one pure transition over the ten
+1. The stage model and `--plan`: one pure transition over the eleven
    stages with done predicates read from the existing checks,
    `--plan` rendering, the progress file, and the exit-code contract
    (0/1/3/4; never 2 or 75). Tests: golden `--plan` on each fixture,
@@ -378,8 +379,8 @@ Each pitfall from real onboardings is a named test case, not prose:
    Tests: over-budget ceiling refused, timer-installed and
    approval-missing fixtures, reboot-survival and budget-cap
    fixtures from section 6. GitHub calls: none.
-7. The `first` stage, `--json` rows and the headless contract:
-   printed launch or file-first line, printed stop/undo lines,
+7. The `first` and `stop` stages, `--json` rows and the headless contract:
+   printed launch or file-first line, the `stop` row's printed undo lines,
    parsed row assertions, the closed state set, no values leaked.
    Tests: no-startable-ticket stop, `--json` schema assertions.
    GitHub calls: none.
@@ -402,7 +403,7 @@ as usual, in those PRs, not here:
 - `docs/commands.md` gains one `korapy onboard` row (the table test
   in `tests/test_docs.py` fails without it the moment the verb
   exists, so the implementing PR cannot forget it).
-- `docs/guide.md` gains a section that walks the ten stages; its
+- `docs/guide.md` gains a section that walks the eleven stages; its
   shell blocks are parsed by `tests/test_guide.py`, so every command
   shown must resolve through the real parsers. The `drive --plan`
   lines get their line-by-line explanation there, tested the same
