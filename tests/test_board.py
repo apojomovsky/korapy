@@ -1145,6 +1145,41 @@ class OpenTest(unittest.TestCase):
             with open(candidate, "rb") as handle:
                 self.assertEqual(handle.read(), b"winner")
 
+    def test_backup_into_keeps_the_winners_backup_on_a_reworded_conflict(self):
+        class _RacingConn:
+            def execute(self, *args):
+                err = sqlite3.OperationalError("target file is taken")
+                err.sqlite_errorcode = 1
+                raise err
+
+        with tempfile.TemporaryDirectory(prefix="korapy-board-") as tmp:
+            candidate = os.path.join(tmp, "board-backup-racy.sqlite")
+            with open(candidate, "wb") as handle:
+                handle.write(b"winner")
+            with mock.patch("os.path.exists", return_value=False):
+                with self.assertRaises(board.StoreError):
+                    board.Store(_RacingConn()).backup_into(candidate)
+            with open(candidate, "rb") as handle:
+                self.assertEqual(handle.read(), b"winner")
+
+    def test_backup_into_removes_a_partial_copy_on_a_non_conflict_code(self):
+        class _FailingConn:
+            def __init__(self, candidate):
+                self._candidate = candidate
+
+            def execute(self, *args):
+                with open(self._candidate, "wb") as handle:
+                    handle.write(b"partial")
+                err = sqlite3.OperationalError("database or disk is full")
+                err.sqlite_errorcode = 13
+                raise err
+
+        with tempfile.TemporaryDirectory(prefix="korapy-board-") as tmp:
+            candidate = os.path.join(tmp, "board-backup-partial.sqlite")
+            with self.assertRaises(board.StoreError):
+                board.Store(_FailingConn(candidate)).backup_into(candidate)
+            self.assertFalse(os.path.exists(candidate))
+
     def test_failed_migration_backup_leaves_the_old_version(self):
         with tempfile.TemporaryDirectory(prefix="korapy-board-") as tmp:
             path = os.path.join(tmp, "board.sqlite")
