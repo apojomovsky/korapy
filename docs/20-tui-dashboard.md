@@ -561,6 +561,19 @@ test's copy-ignore; the build context is `tui/` with the fixture
 plus the web words and home files brought in as named build
 contexts; the Rust build runs under the host test lane with at most
 two jobs, with BuildKit cache mounts for the registry and `target`;
+the target mount carries an id from the `TUI_TARGET_CACHE_ID` build
+arg, which the Makefile sets to `korapy-tui-target-` plus the first
+16 hex digits of the sha256 of the build inputs (`tui/Cargo.toml`,
+`tui/Cargo.lock`, `tui/README.md`, everything under `tui/src` and
+`tui/tests`, the dashboard fixture, and the web words and home
+files the image copies in), so two trees with different sources
+never share compiled artifacts while an unchanged tree rebuilds
+warm in seconds; the registry mount stays unkeyed because crates
+are content-addressed; `make tui` and the image stage of
+`make tui-check` pass the same build arg through one shared
+Makefile variable, and a bare `docker build` without the arg falls
+back to one shared cache, so image builds always go through make;
+cache entries for old trees linger until `docker builder prune`;
 `cargo test --offline --locked` after the first fetch;
 `make tui-check` also runs `cargo fmt --check` and clippy with
 warnings as errors, plus the image's own test stage when Docker is
