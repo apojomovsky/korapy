@@ -1295,6 +1295,24 @@ class LabelBootstrap(unittest.TestCase):
         self.assertIsNone(label)
         self.assertIn("down", problem)
 
+    def test_resolver_fails_fast_on_a_settings_error(self):
+        with mock.patch.object(
+            settings, "load", side_effect=settings.SettingsError("bad toml")
+        ) as loader:
+            label, problem = new._resolved_hold_label(self.parent, "demo")
+        self.assertIsNone(label)
+        self.assertIn("bad toml", problem)
+        self.assertEqual(loader.call_count, 1)
+
+    def test_resolver_fails_fast_on_a_path_error(self):
+        with mock.patch.object(
+            settings, "load", side_effect=new.paths.PathError("no root")
+        ) as loader:
+            label, problem = new._resolved_hold_label(self.parent, "demo")
+        self.assertIsNone(label)
+        self.assertIn("no root", problem)
+        self.assertEqual(loader.call_count, 1)
+
     def test_bootstrap_reports_an_unreadable_hold_label(self):
         tracker = FakeTracker()
         with redirect_stdout(io.StringIO()) as out:
