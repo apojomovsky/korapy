@@ -231,7 +231,10 @@ a claim or an open pull. `shipped` stays a done word; `ship` and
 `shipping` name work still afloat, so they read against the open
 pull instead. Unrecognized wording never accuses: it reads true. A
 ticket whose board Status disagrees keeps its evidence stage, so
-the drift shows instead of silently winning. The section errors
+the drift shows instead of silently winning. Every ticket closed
+today reads `merged`, even with no merged pull: the store carries
+no close reason, so a duplicate closed today is indistinguishable
+from one closed as done. The section errors
 (degrading the server, like `drive`) when the store cannot be read;
 a missing store file reads as no tickets, and merged tickets older
 than today live only in the log.
