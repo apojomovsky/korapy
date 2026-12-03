@@ -6,12 +6,14 @@ whether one comes from a fork. The payload shapes (``user.login``,
 module: everything else sees ``TrackerItem``.
 """
 
+import inspect
 import json
 import re
 
 from korapy import tracker as iface
 from korapy.github import forge as ghforge
 from korapy.github.gh import (
+    AGENT_PRIORITY,
     body_linked_issue_refs,
     depends_blocked_by,
     is_merged_pull,
@@ -228,17 +230,62 @@ def _is_already_exists(err):
     )
 
 
+def _run_takes_priority(run) -> bool:
+    """Whether ``run`` accepts the paced runner's ``priority`` keyword.
+
+    The production paced runners do; test fakes shaped like
+    ``run(args)`` do not. Detected once per tracker, so a fake that
+    cannot name the class keeps the caller's default with no second
+    call, and a paced runner draws the requested class.
+    """
+    try:
+        params = inspect.signature(run).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(
+        param.kind == inspect.Parameter.VAR_KEYWORD or param.name == "priority" for param in params
+    )
+
+
 class GithubTracker:
     """``korapy.tracker.Tracker`` over ``gh api`` REST calls."""
 
     def __init__(self, run):
-        """``run(args)`` returns stdout and raises when ``gh`` fails."""
+        """``run(args)`` returns stdout and raises when ``gh`` fails.
+
+        ``run`` may accept a ``priority`` keyword (the production
+        paced runners do): full listings then draw the agent class,
+        which waits for refill instead of failing at the loop
+        reserve. A ``run`` without that keyword (older test fakes)
+        draws the runner's own default class. A call without an
+        explicit class keeps the runner's default, so verb runners
+        built on the agent class stay there for every read.
+        """
         self._run = run
+        self._run_takes_priority = _run_takes_priority(run)
         self._forks: dict[tuple[str, int], bool] = {}
 
-    def _get(self, path):
+    def _get(self, path, *, priority=None):
+        """One path's body, on ``priority`` class when named.
+
+        None keeps the runner's default class (loop for the pass's
+        own trackers, agent for the `korapy github` verbs); the agent
+        class is named only by full listings, which take what they
+        need instead of failing at the loop reserve.
+        """
         try:
-            return self._run(["api", path])
+            if priority is None or not self._run_takes_priority:
+                return self._run(["api", path])
+            try:
+                return self._run(["api", path], priority=priority)
+            except TypeError as terr:
+                # A forwarding wrapper (the pass-budget counter)
+                # names `priority` but its terminal runner does
+                # not: fall back to the plain call instead of
+                # failing a read that already reached the seam.
+                if "priority" not in str(terr):
+                    raise
+                return self._run(["api", path])
         except Exception as err:
             raise self._write_error(err) from err
 
@@ -380,10 +427,10 @@ class GithubTracker:
             },
         )
 
-    def _page(self, path):
+    def _page(self, path, *, priority=None):
         """One feed page as a list of payloads, else ``TrackerError``."""
         try:
-            payload = json.loads(self._get(path))
+            payload = json.loads(self._get(path, priority=priority))
         except iface.TrackerError:
             raise
         except Exception as err:
@@ -392,7 +439,7 @@ class GithubTracker:
             raise _fail(f"page is not a list: {path}")
         return payload
 
-    def _feed_pages(self, repo, since):
+    def _feed_pages(self, repo, since, *, priority=None):
         """Each issues-feed page for ``repo`` since ``since`` (or all), in order.
 
         Pages until a short page ends the list. A missing or malformed
@@ -405,24 +452,24 @@ class GithubTracker:
         page = 1
         while True:
             path = base if page == 1 else f"{base}&page={page}"
-            entries = self._page(path)
+            entries = self._page(path, priority=priority)
             yield entries
             if len(entries) < PER_PAGE:
                 return
             page += 1
 
-    def _feed(self, repo, since):
+    def _feed(self, repo, since, *, priority=None):
         """Every issues-feed payload for ``repo`` since ``since`` (or all).
 
         Pages until a short page ends the list. A missing or malformed
         page is a ``TrackerError``, never a partial feed: a truncated
         feed would read deleted items as still open.
         """
-        for entries in self._feed_pages(repo, since):
+        for entries in self._feed_pages(repo, since, priority=priority):
             for entry in entries:
                 yield entry
 
-    def _walk(self, repo, since):
+    def _walk(self, repo, since, *, priority=None):
         """One feed walk as ``(items, multi_page)``, else ``TrackerError``.
 
         ``multi_page`` is True when the walk needed more than one page:
@@ -431,7 +478,7 @@ class GithubTracker:
         """
         found: list[iface.TrackerItem] = []
         pages = 0
-        for entries in self._feed_pages(repo, since):
+        for entries in self._feed_pages(repo, since, priority=priority):
             pages += 1
             found.extend(self._parse(repo, entry) for entry in entries)
         return found, pages > 1
@@ -468,10 +515,16 @@ class GithubTracker:
         so the first walk skips one item that would sit below the
         advanced cursor for good; the second walk runs on the settled
         order and delivers it. A single-page walk costs no second walk,
-        and a failed re-walk fails closed, never partial."""
-        found, multi_page = self._walk(repo, cursor)
+        and a failed re-walk fails closed, never partial. A first
+        sync (no cursor) lists everything on the agent class, like a
+        resync: it waits for refill instead of failing at the loop
+        reserve, so a fresh project syncs in one step; incremental
+        reads keep the runner's default class and stop at the
+        reserve on the pass's loop runners."""
+        priority = AGENT_PRIORITY if cursor is None else None
+        found, multi_page = self._walk(repo, cursor, priority=priority)
         if multi_page:
-            found = _union_newest(found, self._walk(repo, cursor)[0])
+            found = _union_newest(found, self._walk(repo, cursor, priority=priority)[0])
         if not found:
             # Nothing newer: keep the cursor, or the beginning of time
             # when there is none yet. Either way it never moves backwards.
@@ -493,11 +546,14 @@ class GithubTracker:
         item updated mid-walk jumps to the tail and shifts the later
         offsets by one, so the first walk skips one item the resync
         would then wrongly mark absent. A single-page listing costs no
-        second walk.
+        second walk. The listing runs on the agent class: a resync
+        takes what it needs (a listing of N pages costs about N
+        points) and waits for refill up to the pacing cap instead of
+        failing at the loop reserve.
         """
-        found, multi_page = self._walk(repo, None)
+        found, multi_page = self._walk(repo, None, priority=AGENT_PRIORITY)
         if multi_page:
-            found = _union_newest(found, self._walk(repo, None)[0])
+            found = _union_newest(found, self._walk(repo, None, priority=AGENT_PRIORITY)[0])
         yield from found
 
     def pulls_index(

@@ -304,6 +304,13 @@ class Env(NamedTuple):
     #: None means the pass recorded no read starvation yet, and then
     #: the report carries no `read-starvation` rows.
     read_starvation_view: Mapping[str, object] | None = None
+    #: The machine-wide pacer-starvation reading: the dict
+    #: `load_pacer_starvation_view` returns (with the consecutive
+    #: stalled-pass count, empty when every pass syncs within the
+    #: bucket), the `{"error": ...}` refusal for an unreadable
+    #: record, or None. None means no pass ended early at the bucket
+    #: yet, and then the report carries no `pacer-starvation` row.
+    pacer_starvation_view: Mapping[str, object] | None = None
     #: The selected GitHub transport (`"http"` or `"gh"`), resolved
     #: once by production. None means the caller has no reading, and
     #: then the report carries no `github-transport` row.
@@ -1247,12 +1254,96 @@ def check_starvation(view: Mapping[str, object] | None) -> list[Check]:
 
 
 #: The fix for a project starved of its read share: the operator's
-#: levers are a bigger pass allowance, a bigger project weight, or a
-#: faster bucket refill.
+#: levers are a bigger pass allowance, a bigger project weight, a
+#: bigger bucket, or a faster bucket refill.
 _READ_STARVATION_FIX = (
     "raise drive.rest_max_calls, the project's [resources] weight, "
-    "or github.refill_per_min, then run `korapy drive` again"
+    "github.bucket_capacity, or github.refill_per_min, "
+    "then run `korapy drive` again"
 )
+
+
+#: The fix for passes ended early at the shared bucket: the
+#: operator's levers are a bigger bucket or a faster refill (the
+#: same levers, because the whole pass shares one bucket).
+_PACER_STARVATION_FIX = (
+    "raise github.bucket_capacity or github.refill_per_min, then run `korapy drive` again"
+)
+
+
+def check_pacer_starvation(view: Mapping[str, object] | None) -> list[Check]:
+    """The `pacer-starvation` attention row: fail while the bucket stalls.
+
+    No row without a reading or while every pass syncs within the
+    bucket. Passes ended early at the shared bucket's loop reserve
+    for at least the record's consecutive-pass threshold fail naming
+    the count, so the existing fail-only attention seam
+    (`needsyou.doctor_failing`, read by the dashboard band and the
+    needs-you list) carries it; the exit code follows the
+    documented failing-check rule. An unreadable record fails with
+    the loader's exact message instead. This is the row feeds #1100.
+    """
+    if view is None or not isinstance(view, dict):
+        return []
+    if "error" in view:
+        error = view["error"]
+        if not isinstance(error, str) or not error:
+            error = "unknown pacer-starvation reading"
+        return [Check("pacer-starvation", "fail", error, _PACER_STARVATION_FIX)]
+    passes = view.get("passes")
+    if isinstance(passes, bool) or not isinstance(passes, int) or passes < 1:
+        return [
+            Check(
+                "pacer-starvation",
+                "fail",
+                "unknown pacer-starvation reading",
+                _PACER_STARVATION_FIX,
+            )
+        ]
+    starved = view.get("starved")
+    if not isinstance(starved, dict):
+        return [
+            Check(
+                "pacer-starvation",
+                "fail",
+                "unknown pacer-starvation reading",
+                _PACER_STARVATION_FIX,
+            )
+        ]
+    entry = starved.get("pacer")
+    if entry is None:
+        return []
+    if not isinstance(entry, dict):
+        return [
+            Check(
+                "pacer-starvation",
+                "fail",
+                "unknown pacer-starvation reading",
+                _PACER_STARVATION_FIX,
+            )
+        ]
+    consecutive = entry.get("consecutive")
+    if isinstance(consecutive, bool) or not isinstance(consecutive, int):
+        return [
+            Check(
+                "pacer-starvation",
+                "fail",
+                "unknown pacer-starvation reading",
+                _PACER_STARVATION_FIX,
+            )
+        ]
+    if consecutive < passes:
+        return []
+    return [
+        Check(
+            "pacer-starvation",
+            "fail",
+            "passes ended early at the shared GitHub bucket "
+            f"{consecutive} consecutive passes; "
+            "later steps starve until the bucket fits a pass",
+            _PACER_STARVATION_FIX,
+        )
+    ]
 
 
 def check_read_starvation(view: Mapping[str, object] | None) -> list[Check]:
@@ -1987,6 +2078,7 @@ def run_checks(env: Env, *, now: float | None = None) -> list[Check]:
         *check_day_cap(env.day_cap_view),
         *check_starvation(env.starvation_view),
         *check_read_starvation(env.read_starvation_view),
+        *check_pacer_starvation(env.pacer_starvation_view),
         *_check_area_sites(env.area_sites),
         *_check_merge_auto(env.merge_auto_sites),
         *check_freeze(env.freeze_view, env.freeze_max_age_s),
@@ -3219,6 +3311,45 @@ def load_read_starvation_view(path=None) -> dict | None:
     return {"passes": passes, "starved": dict(starved)}
 
 
+def load_pacer_starvation_view(path=None) -> dict | None:
+    """The machine-wide pacer-starvation reading for the live report, or None.
+
+    `{"passes": ..., "starved": {"pacer": ...}}` carries the
+    consecutive stalled-pass count the pass recorded ({} when every
+    pass syncs within the bucket); `{"error": ...}` carries the
+    exact message when the record is unreadable or corrupt, so the
+    row fails closed. A missing file reads as no reading (no pass
+    has stalled at the bucket yet). Only the CLI calls this with the
+    default; tests inject the view directly or pass temporary paths.
+    """
+    target = path if path is not None else drivestate.pacer_starvation_path()
+    try:
+        with open(target, encoding="utf-8") as handle:
+            raw = json.load(handle)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return {"error": f"pacer-starvation record {target} is unreadable"}
+    except ValueError:
+        return {"error": f"pacer-starvation record {target} is corrupt"}
+    if not isinstance(raw, dict):
+        return {"error": f"pacer-starvation record {target} is corrupt"}
+    passes = raw.get("passes")
+    if isinstance(passes, bool) or not isinstance(passes, int) or passes < 1:
+        return {"error": f"pacer-starvation record {target} is corrupt"}
+    starved = raw.get("starved")
+    if not isinstance(starved, dict):
+        return {"error": f"pacer-starvation record {target} is corrupt"}
+    entry = starved.get("pacer")
+    if entry is not None:
+        if not isinstance(entry, dict):
+            return {"error": f"pacer-starvation record {target} is corrupt"}
+        consecutive = entry.get("consecutive")
+        if isinstance(consecutive, bool) or not isinstance(consecutive, int) or consecutive < 1:
+            return {"error": f"pacer-starvation record {target} is corrupt"}
+    return {"passes": passes, "starved": dict(starved)}
+
+
 def load_project_problems() -> list[str]:
     """The registry problems for the live report: bad files and policy
     entries that do not resolve. A gathering failure is one problem
@@ -3745,6 +3876,7 @@ def production_env() -> Env:
         day_cap_view=load_day_cap_view(resolved),
         starvation_view=load_starvation_view(),
         read_starvation_view=load_read_starvation_view(),
+        pacer_starvation_view=load_pacer_starvation_view(),
         freeze_view=load_freeze_view(resolved),
         freeze_max_age_s=freeze_max_age_s,
         pause_view=load_pause_view(resolved),

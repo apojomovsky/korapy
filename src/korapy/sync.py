@@ -975,7 +975,16 @@ def resync_repo(
                 store.mark_absent(repo, row.number, now=now)
                 absent += 1
         seen += absent
-    cursor = iface.format_cursor(max(stamps)) if stamps else store.get_cursor(repo, CURSOR_NAME)
+    if errors or refused or store_errors:
+        # A cut-short listing proves nothing about the items past the
+        # cut (a pacer refusal mid-walk, a halfway transport failure):
+        # the cursor stays where it was, so the items after the cut
+        # are read first next time instead of sitting below an
+        # advanced cursor for good. Only a complete listing advances
+        # it. This is the failure behind #809, applied to the pacer.
+        cursor = store.get_cursor(repo, CURSOR_NAME)
+    else:
+        cursor = iface.format_cursor(max(stamps)) if stamps else store.get_cursor(repo, CURSOR_NAME)
     _store_cursor(store, repo, cursor)
     return SyncResult(
         seen, cursor, tuple(errors), tuple(conflicts), tuple(store_errors), tuple(refused)

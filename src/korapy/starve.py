@@ -322,6 +322,32 @@ def update_read_starvation(previous, starved_now, *, passes, at) -> dict:
     return {"passes": passes, "starved": current}
 
 
+def update_pacer_starvation(previous, starved_now, *, passes, at) -> dict:
+    """The pacer-starvation record after one pass: `{"passes", "starved"}`. Pure.
+
+    `previous` is the last record (None or unusable reads as none);
+    `starved_now` is whether a pass step ended early at the shared
+    bucket's loop reserve this pass (the pacer refusal). A starved
+    pass counts one more consecutive pass; a clean pass clears the
+    whole record, so recovery is quiet. `passes` is the
+    consecutive-pass threshold the doctor judges the count against,
+    `at` the pass time. The shape mirrors the per-project
+    read-starvation record, so the doctor row reads the same way.
+    """
+    prior = previous if isinstance(previous, dict) else None
+    starred = prior.get("starved") if isinstance(prior, dict) else None
+    starred = starred if isinstance(starred, dict) else {}
+    old = starred.get("pacer")
+    consecutive = old.get("consecutive") if isinstance(old, dict) else None
+    if isinstance(consecutive, bool) or not isinstance(consecutive, int) or consecutive < 1:
+        consecutive = 1
+    else:
+        consecutive += 1
+    if not starved_now:
+        return {"passes": passes, "starved": {}}
+    return {"passes": passes, "starved": {"pacer": {"consecutive": consecutive, "at": at}}}
+
+
 def detail_for(cause, *, startable, live, cap, passes) -> str:
     """The one starvation sentence the doctor, `why` and notify share. Pure."""
     words = _CAUSE_WORDS.get(cause, cause)
