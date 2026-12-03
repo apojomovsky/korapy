@@ -189,6 +189,57 @@ class TranslationTest(unittest.TestCase):
             self.assertEqual(runner(["api", "repos/o/r"], paced=True), "{}")
 
 
+class AssignTest(unittest.TestCase):
+    """`_assign` mirrors `gh._variable_flags`: flags parse back to variables."""
+
+    def test_three_level_brackets_nest(self):
+        target = {}
+        transport._assign(target, "a[b][c]", "v")
+        self.assertEqual(target, {"a": {"b": {"c": "v"}}})
+
+    def test_four_level_brackets_nest(self):
+        target = {}
+        transport._assign(target, "a[b][c][d]", "v")
+        self.assertEqual(target, {"a": {"b": {"c": {"d": "v"}}}})
+
+    def test_bracket_list_of_objects_fills_one_dict(self):
+        target = {}
+        transport._assign(target, "items[][x]", "1")
+        transport._assign(target, "items[][y]", "2")
+        self.assertEqual(target, {"items": [{"x": "1", "y": "2"}]})
+
+    def test_bracket_list_of_objects_starts_a_new_dict(self):
+        target = {}
+        transport._assign(target, "items[][x]", "1")
+        transport._assign(target, "items[][x]", "2")
+        self.assertEqual(target, {"items": [{"x": "1"}, {"x": "2"}]})
+
+    def test_nested_list_shape(self):
+        target = {}
+        transport._assign(target, "a[b][]", "1")
+        transport._assign(target, "a[b][]", "2")
+        self.assertEqual(target, {"a": {"b": ["1", "2"]}})
+
+    def test_graphql_flags_round_trip(self):
+        variables = {
+            "owner": "o",
+            "nested": {"b": {"c": "v"}},
+            "labels": ["x", "y"],
+            "items": [{"x": "1", "y": "2"}],
+        }
+        args = gh.graphql_args("{ viewer { login } }", variables)
+        method, path, body, jq = transport._parse_args(args)
+        self.assertEqual(method, "POST")
+        self.assertEqual(path, "graphql")
+        self.assertIsNone(jq)
+        rebuilt = json.loads(body)
+        rebuilt.pop("query")
+        self.assertEqual(rebuilt["owner"], "o")
+        self.assertEqual(rebuilt["nested"], {"b": {"c": "v"}})
+        self.assertEqual(rebuilt["labels"], ["x", "y"])
+        self.assertEqual(rebuilt["items"], [{"x": "1", "y": "2"}])
+
+
 class ConditionalTest(unittest.TestCase):
     def test_second_read_revalidates_and_serves_the_body(self):
         conn = FakeConnection()
@@ -264,15 +315,49 @@ class ConditionalTest(unittest.TestCase):
         )
         full_url = "repos/o/r/issues?state=all&sort=updated&direction=asc&per_page=100"
         conn.queue("GET", "/" + since_url, FakeResponse(200, '["a"]', {"ETag": '"e"'}))
-        conn.queue("GET", "/" + full_url, FakeResponse(304))
         conn.queue("GET", "/" + full_url, FakeResponse(200, '["a","b"]', {"ETag": '"e2"'}))
         runner = make_transport(conn)
         self.assertEqual(runner(["api", since_url]), '["a"]')
-        # Same normalized key, different exact URL: the 304 refetches
-        # instead of serving the subset, so a resync marks nothing absent.
+        # Same normalized key, different exact URL: a plain GET serves
+        # the full listing, so a resync marks nothing absent.
         self.assertEqual(runner(["api", full_url]), '["a","b"]')
-        self.assertNotIn("If-None-Match", conn.requests[2]["headers"])
+        self.assertEqual(len(conn.requests), 2)
+        self.assertNotIn("If-None-Match", conn.requests[1]["headers"])
         self.assertEqual(runner.spent, 2)
+        self.assertEqual(runner.revalidated, 0)
+
+    def test_cursor_advance_sends_no_condition(self):
+        conn = FakeConnection()
+        since_url = (
+            "repos/o/r/issues?state=all&sort=updated&direction=asc"
+            "&per_page=100&since=2024-01-01T00:00:00Z"
+        )
+        full_url = "repos/o/r/issues?state=all&sort=updated&direction=asc&per_page=100"
+        conn.queue("GET", "/" + since_url, FakeResponse(200, '["a"]', {"ETag": '"e"'}))
+        conn.queue("GET", "/" + full_url, FakeResponse(200, '["a","b"]', {"ETag": '"e2"'}))
+        runner = make_transport(conn)
+        self.assertEqual(runner(["api", since_url]), '["a"]')
+        # Same normalized key but a different exact URL (the cursor
+        # moved): a conditional read would 304 and refetch for two
+        # calls where a plain GET costs one, so send none.
+        self.assertEqual(runner(["api", full_url]), '["a","b"]')
+        self.assertEqual(len(conn.requests), 2)
+        self.assertNotIn("If-None-Match", conn.requests[1]["headers"])
+        self.assertEqual(runner.spent, 2)
+        self.assertEqual(runner.revalidated, 0)
+
+    def test_unsolicited_304_refetches_once(self):
+        conn = FakeConnection()
+        conn.queue("GET", "/repos/o/r/issues/7", FakeResponse(304))
+        conn.queue("GET", "/repos/o/r/issues/7", FakeResponse(200, '{"t": 1}', {"ETag": '"a"'}))
+        runner = make_transport(conn)
+        # No condition was sent, so the 304 is unsolicited: refetch
+        # once without a condition instead of serving blind.
+        self.assertEqual(runner(["api", "repos/o/r/issues/7"]), '{"t": 1}')
+        self.assertEqual(len(conn.requests), 2)
+        self.assertNotIn("If-None-Match", conn.requests[0]["headers"])
+        self.assertNotIn("If-None-Match", conn.requests[1]["headers"])
+        self.assertEqual(runner.spent, 1)
         self.assertEqual(runner.revalidated, 1)
 
     def test_graphql_post_revalidates_when_the_server_tags_it(self):

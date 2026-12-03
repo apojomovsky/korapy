@@ -248,7 +248,9 @@ row.
 
 Each dispatch pass reads every driven repository's default-branch
 status once (the branch name, the combined commit status and the
-check runs, cached within the pass) and pauses fresh starts and
+check-runs pages: one repo-object read, one combined-status read,
+and one check-runs page per 100 runs on the head) and pauses fresh
+starts and
 auto-merge for a repository while its default branch is red. The
 head alone decides: earlier commits are never consulted, so a still
 running head reads as running even when the previous commit was red.
@@ -267,7 +269,8 @@ The exact reading per case:
   it in its `drive-branches` row, so a busy branch never freezes the
   fleet.
 - unknown: no signal at all (no posted statuses and no check runs on
-  the head). Unknown never pauses, so a repository without CI never
+  the head, including a `success` combined status with neither).
+  Unknown never pauses, so a repository without CI never
   freezes the fleet, and the pass reports it as `no signal on the
   default branch` in `drive --plan` while `korapy doctor` carries it
   in its `drive-branches` row until CI posts a signal.
