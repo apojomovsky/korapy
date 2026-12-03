@@ -9,7 +9,7 @@
 
 use crate::app::Effect;
 use crate::keys::{help_text, hint_bar, Action};
-use crate::layout::{breakpoint, Pane};
+use crate::layout::{breakpoint, Breakpoint, Pane};
 use crate::model::{AgentRow, NeedsYouItem, Section, Snapshot};
 use crate::words;
 
@@ -232,10 +232,12 @@ pub fn ticket_ref(row: &AgentRow) -> String {
 }
 
 /// The head line for one needs-you item: glyph, kind title in title
-/// words, ref, title and age, every part cleaned.
+/// words, ref, title and age, every part cleaned. An unknown kind
+/// renders under its own cleaned text, never an invented word and
+/// never a control byte.
 fn need_head(item: &NeedsYouItem, now: Option<f64>, ascii: bool) -> String {
     let kind = item.kind.as_deref().unwrap_or("");
-    let title = words::kind_title(kind);
+    let title = crate::render::clean(words::kind_title(kind));
     // The diamond glyph beside the kind title: the glyph never
     // stands alone, and the kind title is the word it stands with.
     let diamond = match crate::glyphs::glyph("needs-you") {
@@ -257,12 +259,17 @@ fn need_head(item: &NeedsYouItem, now: Option<f64>, ascii: bool) -> String {
 
 /// The Needs-you pane lines over the snapshot's own items. The
 /// buffer renderer T5 draws calls this; `home_lines` below is the
-/// same content with the rest of the Home screen around it.
+/// same content with the rest of the Home screen around it. The
+/// cursor mark shows only while the pane holds focus, so focus is
+/// never read from a stray mark. When `compact` holds, only the
+/// cursor item keeps its why/do lines; the frame sets it when the
+/// full detail would overflow the visible rows.
 pub fn home_needs_block(
     state: &HomeState,
     snapshot: &Snapshot,
     now: Option<f64>,
     ascii: bool,
+    compact: bool,
 ) -> Vec<String> {
     let items = needs_items(snapshot);
     let mut lines = vec![format!("{} ({})", words::NEEDS_YOU_TITLE, items.len())];
@@ -276,10 +283,12 @@ pub fn home_needs_block(
                 .verdict
                 .sentence
                 .as_deref()
-                .map(words::verdict_rest)
-                .unwrap_or("")
-                .trim()
-                .to_string(),
+                .map(|sentence| {
+                    crate::render::clean(words::verdict_rest(sentence))
+                        .trim()
+                        .to_string()
+                })
+                .unwrap_or_default(),
             _ => String::new(),
         };
         let mut line = words::NOTHING_NEEDS_YOU.to_string();
@@ -297,6 +306,9 @@ pub fn home_needs_block(
             "  "
         };
         lines.push(format!("{mark}{}", need_head(item, now, ascii)));
+        if compact && index != state.need_cursor {
+            continue;
+        }
         let why = crate::render::clean(item.why.as_deref().unwrap_or(""));
         if !why.is_empty() {
             lines.push(format!("    {}{why}", words::WHY_LABEL));
@@ -334,7 +346,9 @@ fn agent_lines_narrow(row: &AgentRow, now: Option<f64>, ascii: bool, mark: &str)
 
 /// The Running-now pane lines in snapshot order. The buffer
 /// renderer T5 draws calls this; `home_lines` below is the same
-/// content with the rest of the Home screen around it.
+/// content with the rest of the Home screen around it. The selected
+/// mark shows only while the pane holds focus, so focus is never
+/// read from a stray mark.
 pub fn home_agents_block(
     state: &HomeState,
     snapshot: &Snapshot,
@@ -352,7 +366,9 @@ pub fn home_agents_block(
     let rows = agent_rows(snapshot, state.fold_ended);
     let mut lines = vec![format!("{} ({})", words::AGENTS_TITLE, rows.len())];
     for row in &rows {
-        let mark = if selected.is_some_and(|id| Some(id) == row.id.as_deref()) {
+        let mark = if state.focus == Pane::Agents
+            && selected.is_some_and(|id| Some(id) == row.id.as_deref())
+        {
             ">"
         } else {
             " "
@@ -370,14 +386,16 @@ pub fn home_agents_block(
     lines
 }
 
-/// The verdict line: the server's sentence verbatim, or the
+/// The verdict line: the server's sentence verbatim (cleaned, so a
+/// control byte in server text can never move the cursor), or the
 /// no-reading wording with no sentence to repeat.
 pub fn verdict_line(snapshot: Option<&Snapshot>) -> String {
     match snapshot.and_then(|doc| doc.needs_you.as_ref()) {
         Some(Section::Data(needs)) => needs
             .verdict
             .sentence
-            .clone()
+            .as_deref()
+            .map(crate::render::clean)
             .unwrap_or_else(|| words::VERDICT_UNAVAILABLE.to_string()),
         _ => words::VERDICT_UNAVAILABLE.to_string(),
     }
@@ -580,10 +598,309 @@ pub fn on_action(
     Vec::new()
 }
 
+/// The heavy rule marking the focused pane's title: a full-width
+/// run under the title, never colour alone. ASCII mirrors it with
+/// `=`.
+fn focus_rule(width: usize, ascii: bool) -> String {
+    let mark = if ascii { '=' } else { '\u{2501}' };
+    std::iter::repeat_n(mark, width).collect()
+}
+
+/// One laid-out Home screen: the header rows (title, verdict, chips
+/// and data problems), the two pane blocks with their focus rules,
+/// the hint bar, and the side-by-side geometry. Rows are already
+/// windowed to the visible height: the cursor row is always inside
+/// the window, and the header and hint rows stay fixed while the
+/// cursor moves. `draw_home` renders this; `home_lines` flattens it
+/// for the text screens, so both paths show the same rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HomeFrame {
+    /// Title, verdict, chips and data-problem lines.
+    pub header: Vec<String>,
+    /// The Needs-you title line.
+    pub needs_title: String,
+    /// The heavy rule under the title, when the pane holds focus.
+    pub needs_rule: Option<String>,
+    /// The visible Needs-you rows (scrolled to the cursor).
+    pub needs_rows: Vec<String>,
+    /// The Running-now title line.
+    pub agents_title: String,
+    /// The heavy rule under the title, when the pane holds focus.
+    pub agents_rule: Option<String>,
+    /// The visible Running-now rows (scrolled to the selection).
+    pub agents_rows: Vec<String>,
+    /// The hint bar for the focused pane.
+    pub hint: String,
+    /// Which pane holds focus.
+    pub focus: Pane,
+    /// Whether the panes sit side by side (100 columns and over).
+    pub side_by_side: bool,
+    /// The left column width in side-by-side mode.
+    pub left_width: usize,
+}
+
+impl HomeFrame {
+    /// The Needs-you block: title, rule and rows.
+    pub fn needs_block(&self) -> Vec<String> {
+        let mut block = vec![self.needs_title.clone()];
+        if let Some(rule) = &self.needs_rule {
+            block.push(rule.clone());
+        }
+        block.extend(self.needs_rows.iter().cloned());
+        block
+    }
+
+    /// The Running-now block: title, rule and rows.
+    pub fn agents_block(&self) -> Vec<String> {
+        let mut block = vec![self.agents_title.clone()];
+        if let Some(rule) = &self.agents_rule {
+            block.push(rule.clone());
+        }
+        block.extend(self.agents_rows.iter().cloned());
+        block
+    }
+
+    /// Flatten the frame to full-width screen lines: the header, the
+    /// panes (zipped side by side, or stacked with minimum heights),
+    /// and the fixed bottom hint row. Empty blocks stay out, so the
+    /// help overlay is the help text plus the hint bar only.
+    pub fn flatten(&self) -> Vec<String> {
+        let mut lines = self.header.clone();
+        if self.side_by_side {
+            let left = self.needs_block();
+            let right = self.agents_block();
+            let rows = left.len().max(right.len());
+            for index in 0..rows {
+                let l = left.get(index).map(String::as_str).unwrap_or("");
+                let r = right.get(index).map(String::as_str).unwrap_or("");
+                let mut line = pad_to(l, self.left_width);
+                line.push(' ');
+                line.push_str(r);
+                lines.push(line);
+            }
+        } else {
+            if !self.needs_title.is_empty() {
+                lines.extend(self.needs_block());
+            }
+            if !self.agents_title.is_empty() {
+                lines.extend(self.agents_block());
+            }
+        }
+        lines.push(self.hint.clone());
+        lines
+    }
+}
+
+/// Pad a line with spaces to a column width (never cuts: the
+/// renderer truncates to the real width with its marker).
+fn pad_to(line: &str, width: usize) -> String {
+    let len = line.chars().count();
+    if len >= width {
+        line.to_string()
+    } else {
+        let mut out = line.to_string();
+        out.extend(std::iter::repeat_n(' ', width - len));
+        out
+    }
+}
+
+/// The window of rows keeping the cursor line visible: from the top
+/// while the cursor fits, then sliding so the cursor stays visible.
+/// `cursor` is the display-line index of the cursor (the `>` mark),
+/// or `None` with no mark to keep. Rows span `row_lines` display
+/// lines (two on narrow terminals): the cap snaps to whole rows and
+/// the window never splits a row, so a half row never reaches the
+/// screen.
+fn window(rows: &[String], cursor: Option<usize>, cap: usize, row_lines: usize) -> Vec<String> {
+    let row_lines = row_lines.max(1);
+    let cap = (cap / row_lines).max(1) * row_lines;
+    if rows.len() <= cap {
+        return rows.to_vec();
+    }
+    let first = match cursor {
+        Some(at) => {
+            // The cursor occupies a whole row: keep its last line
+            // visible, then snap back to a row start.
+            let mut first = (at + row_lines).saturating_sub(cap);
+            first -= first % row_lines;
+            while first + cap <= at {
+                first += row_lines;
+            }
+            first
+        }
+        None => 0,
+    };
+    rows.iter().skip(first).take(cap).cloned().collect()
+}
+
+/// The display-line index of the cursor mark, when the pane shows
+/// one. Only a focused pane carries a mark, so an unfocused pane
+/// always windows from the top.
+fn cursor_line(rows: &[String]) -> Option<usize> {
+    rows.iter().position(|line| line.starts_with('>'))
+}
+
+/// Lay out the Home screen at a size. Panes share the rows between
+/// the fixed header and the fixed hint bar: side by side from 100
+/// columns up (each column gets the full body height), stacked below
+/// that with a four-row minimum for Needs you and a three-row
+/// minimum for Running now. Detail that would overflow compacts
+/// first (only the cursor item keeps its why/do lines) and scrolls
+/// after that.
+#[allow(clippy::too_many_arguments)]
+pub fn home_frame(
+    state: &HomeState,
+    snapshot: Option<&Snapshot>,
+    selected: Option<&str>,
+    age_s: u64,
+    width: u16,
+    height: u16,
+    ascii: bool,
+) -> HomeFrame {
+    let wide = breakpoint(width, height) == Breakpoint::Wide;
+    let left_width = (width as usize) / 2;
+    let hint = hint_bar(state.focus);
+    let mut header = vec![title_line(snapshot, age_s)];
+    let Some(doc) = snapshot else {
+        return HomeFrame {
+            header: {
+                header.push(words::VERDICT_UNAVAILABLE.to_string());
+                header
+            },
+            needs_title: words::NEEDS_YOU_TITLE.to_string(),
+            needs_rule: None,
+            needs_rows: vec![words::LIST_FAILED.to_string()],
+            agents_title: words::AGENTS_TITLE.to_string(),
+            agents_rule: None,
+            agents_rows: vec![words::AGENTS_FAILED.to_string()],
+            hint,
+            focus: state.focus,
+            side_by_side: wide,
+            left_width,
+        };
+    };
+    if state.show_help {
+        header.extend(help_text().lines().map(str::to_string));
+        return HomeFrame {
+            header,
+            needs_title: String::new(),
+            needs_rule: None,
+            needs_rows: Vec::new(),
+            agents_title: String::new(),
+            agents_rule: None,
+            agents_rows: Vec::new(),
+            hint,
+            focus: state.focus,
+            side_by_side: false,
+            left_width,
+        };
+    }
+    let now = doc.fleet_header.as_ref().and_then(|h| h.now);
+    header.push(verdict_line(Some(doc)));
+    if let Some(chips) = chip_line(doc) {
+        header.push(chips);
+    }
+    header.extend(data_problems(doc));
+    let narrow = breakpoint(width, height) == Breakpoint::Narrow;
+    let body = (height as usize).saturating_sub(header.len() + 1);
+    let full_needs: Vec<String> = {
+        let block = home_needs_block(state, doc, now, ascii, false);
+        block.into_iter().skip(1).collect()
+    };
+    let compact_needs: Vec<String> = {
+        let block = home_needs_block(state, doc, now, ascii, true);
+        block.into_iter().skip(1).collect()
+    };
+    let agents_rows: Vec<String> = {
+        let block = home_agents_block(state, doc, selected, now, ascii, narrow);
+        block.into_iter().skip(1).collect()
+    };
+    let needs_title = format!("{} ({})", words::NEEDS_YOU_TITLE, needs_items(doc).len());
+    let agents_title = format!(
+        "{} ({})",
+        words::AGENTS_TITLE,
+        agent_rows(doc, state.fold_ended).len()
+    );
+    // Window one pane's rows into a row cap, keeping the cursor
+    // visible. The title and the focus rule ride above the window.
+    // Agent rows span two display lines on narrow terminals, so the
+    // window snaps to whole rows there.
+    let row_lines: usize = if narrow { 2 } else { 1 };
+    let fit = |rows: &[String], cap: usize, row_lines: usize| {
+        window(rows, cursor_line(rows), cap, row_lines)
+    };
+    // The stacked minimum heights: four rows for Needs you, four
+    // for Running now (each counting its title and focus rule, so a
+    // narrow row never splits).
+    const NEEDS_MIN: usize = 4;
+    const AGENTS_MIN: usize = 4;
+    // One pane block is its title, its focus rule and its rows.
+    let block_h = |rows: &[String]| rows.len() + 2;
+    if wide {
+        let col = body;
+        let mut needs_rows = full_needs;
+        if block_h(&needs_rows) > col {
+            needs_rows = compact_needs;
+        }
+        let cap = col.saturating_sub(2);
+        let needs_rows = fit(&needs_rows, cap, 1);
+        let cap = col.saturating_sub(2);
+        let agents_rows = fit(&agents_rows, cap, row_lines);
+        let right_width = (width as usize).saturating_sub(left_width + 1);
+        return HomeFrame {
+            header,
+            needs_title,
+            needs_rule: (state.focus == Pane::NeedsYou).then(|| focus_rule(left_width, ascii)),
+            needs_rows,
+            agents_title,
+            agents_rule: (state.focus == Pane::Agents).then(|| focus_rule(right_width, ascii)),
+            agents_rows,
+            hint,
+            focus: state.focus,
+            side_by_side: true,
+            left_width,
+        };
+    }
+    let full_h = block_h(&full_needs) + block_h(&agents_rows);
+    let compact_h = block_h(&compact_needs) + block_h(&agents_rows);
+    // The Needs-you cap in stacked mode: everything when it fits,
+    // the compact detail when that fits, else the minimum share.
+    let needs_cap = if full_h <= body {
+        block_h(&full_needs)
+    } else if compact_h <= body {
+        block_h(&compact_needs)
+    } else {
+        NEEDS_MIN.max(body.saturating_sub(AGENTS_MIN))
+    };
+    let agents_cap = body.saturating_sub(needs_cap).max(AGENTS_MIN.min(body));
+    let needs_rows = if full_h <= body {
+        fit(&full_needs, needs_cap.saturating_sub(2), 1)
+    } else {
+        fit(&compact_needs, needs_cap.saturating_sub(2), 1)
+    };
+    let agents_rows = fit(&agents_rows, agents_cap.saturating_sub(2), row_lines);
+    HomeFrame {
+        header,
+        needs_title,
+        needs_rule: (state.focus == Pane::NeedsYou).then(|| focus_rule(width as usize, ascii)),
+        needs_rows,
+        agents_title,
+        agents_rule: (state.focus == Pane::Agents).then(|| focus_rule(width as usize, ascii)),
+        agents_rows,
+        hint,
+        focus: state.focus,
+        side_by_side: false,
+        left_width,
+    }
+}
+
 /// The Home screen lines at a size: title, verdict, chips,
 /// data-problem lines, Needs-you, Running-now and the hint bar. The
-/// help overlay replaces the panes while open. Both come from the
-/// one key table, so the bar and the overlay can never disagree.
+/// help overlay replaces the panes while open. The bar and the
+/// overlay both come from the one key table, so they can never
+/// disagree. Panes sit side by side from 100 columns up and stack
+/// below that; the header rows and the hint bar stay fixed while a
+/// pane scrolls under its cursor.
 #[allow(clippy::too_many_arguments)]
 pub fn home_lines(
     state: &HomeState,
@@ -594,35 +911,10 @@ pub fn home_lines(
     height: u16,
     ascii: bool,
 ) -> Vec<String> {
-    if breakpoint(width, height) == crate::layout::Breakpoint::TooSmall {
+    if breakpoint(width, height) == Breakpoint::TooSmall {
         return vec![words::too_small_line(width, height)];
     }
-    let mut lines = vec![title_line(snapshot, age_s)];
-    if state.show_help {
-        lines.extend(help_text().lines().map(str::to_string));
-        lines.push(hint_bar());
-        return lines;
-    }
-    let Some(doc) = snapshot else {
-        lines.push(words::VERDICT_UNAVAILABLE.to_string());
-        lines.push(words::NEEDS_YOU_TITLE.to_string());
-        lines.push(words::LIST_FAILED.to_string());
-        lines.push(words::AGENTS_TITLE.to_string());
-        lines.push(words::AGENTS_FAILED.to_string());
-        lines.push(hint_bar());
-        return lines;
-    };
-    let now = doc.fleet_header.as_ref().and_then(|h| h.now);
-    lines.push(verdict_line(Some(doc)));
-    if let Some(chips) = chip_line(doc) {
-        lines.push(chips);
-    }
-    lines.extend(data_problems(doc));
-    let narrow = breakpoint(width, height) == crate::layout::Breakpoint::Narrow;
-    lines.extend(home_needs_block(state, doc, now, ascii));
-    lines.extend(home_agents_block(state, doc, selected, now, ascii, narrow));
-    lines.push(hint_bar());
-    lines
+    home_frame(state, snapshot, selected, age_s, width, height, ascii).flatten()
 }
 
 #[cfg(test)]
@@ -1026,7 +1318,7 @@ mod tests {
         let shown = home_lines(&state, Some(&doc), None, 0, 80, 24, false).join("\n");
         assert!(shown.contains("every version 1 key"), "got {shown:?}");
         assert!(shown.contains("refetch"), "got {shown:?}");
-        assert!(shown.contains(&hint_bar()));
+        assert!(shown.contains(&hint_bar(state.focus)));
         on_action(&mut state, &mut selected, Some(&doc), Action::Help);
         assert!(!state.show_help);
     }
@@ -1067,7 +1359,7 @@ mod tests {
         assert_eq!(lines.len(), 2, "got {lines:?}");
         assert!(lines[0].contains("agents"), "got {lines:?}");
         assert!(lines[1].contains("needs_you"), "got {lines:?}");
-        let needs = home_needs_block(&HomeState::default(), &broken, None, false).join("\n");
+        let needs = home_needs_block(&HomeState::default(), &broken, None, false, false).join("\n");
         assert!(needs.contains(words::LIST_FAILED), "got {needs:?}");
         let agents =
             home_agents_block(&HomeState::default(), &broken, None, None, false, false).join("\n");
@@ -1081,7 +1373,8 @@ mod tests {
     fn home_lines_pin_the_verdict_order_and_hint_at_both_widths() {
         let doc = fixture_doc();
         for width in [80u16, 120u16] {
-            let state = HomeState::default();
+            let mut state = HomeState::default();
+            state.focus = Pane::Agents;
             let shown = home_lines(&state, Some(&doc), Some("agent-b2"), 3, width, 24, false);
             let text = shown.join("\n");
             assert!(
@@ -1093,11 +1386,11 @@ mod tests {
                 "width {width}: freshness from the snapshot now, got {text:?}"
             );
             // Scope to the Running-now block: the same refs appear
-            // in the Needs-you items above it.
-            let running = text
-                .find(words::AGENTS_TITLE)
-                .map(|at| &text[at..])
-                .unwrap_or("");
+            // in the Needs-you items, and the wide layout zips both
+            // columns onto shared lines.
+            let now = doc.fleet_header.as_ref().and_then(|h| h.now);
+            let running =
+                home_agents_block(&state, &doc, Some("agent-b2"), now, false, false).join("\n");
             let positions = ["repo-a#41", "repo-b#7", "repo-a#42", "repo-a#40"]
                 .iter()
                 .map(|r| running.find(r).unwrap_or(usize::MAX))
@@ -1106,28 +1399,143 @@ mod tests {
             ordered.sort();
             assert_eq!(
                 positions, ordered,
-                "width {width}: snapshot order, got {text:?}"
+                "width {width}: snapshot order, got {running:?}"
             );
             assert!(
-                text.contains(&hint_bar()),
+                text.contains(&hint_bar(state.focus)),
                 "width {width}: hint bar, got {text:?}"
             );
             assert!(
                 text.contains("> \u{25cf} running repo-b#7"),
-                "selected row marked, got {text:?}"
+                "width {width}: selected row marked on its focused pane, got {text:?}"
             );
         }
     }
 
     #[test]
+    fn the_cursor_mark_shows_only_in_the_focused_pane() {
+        // Focus is never colour alone and never a stray mark: the
+        // cursor shows in the focused pane only, beside the heavy
+        // rule under its title.
+        let doc = fixture_doc();
+        let state = HomeState::default();
+        assert_eq!(state.focus, Pane::NeedsYou);
+        let text = home_lines(&state, Some(&doc), Some("agent-b2"), 3, 80, 24, false).join("\n");
+        assert!(
+            text.contains("> \u{25c6} Decision"),
+            "needs-you marks its cursor, got {text:?}"
+        );
+        assert!(
+            !text.contains("> \u{25cf}"),
+            "agents stays unmarked while needs-you holds focus, got {text:?}"
+        );
+        let frame = home_frame(&state, Some(&doc), Some("agent-b2"), 3, 80, 24, false);
+        assert!(frame.needs_rule.is_some());
+        assert!(frame.agents_rule.is_none());
+        assert!(
+            frame
+                .needs_rule
+                .as_deref()
+                .unwrap()
+                .chars()
+                .all(|c| c == '\u{2501}'),
+            "unicode rule is the heavy run, got {:?}",
+            frame.needs_rule
+        );
+        let mut agents = HomeState::default();
+        agents.focus = Pane::Agents;
+        let frame = home_frame(&agents, Some(&doc), Some("agent-b2"), 3, 80, 24, false);
+        assert!(frame.agents_rule.is_some());
+        assert!(frame.needs_rule.is_none());
+        let ascii = home_frame(&agents, Some(&doc), Some("agent-b2"), 3, 80, 24, true);
+        assert!(
+            ascii
+                .agents_rule
+                .as_deref()
+                .unwrap()
+                .chars()
+                .all(|c| c == '='),
+            "ASCII rule mirrors the heavy run, got {:?}",
+            ascii.agents_rule
+        );
+        let text = home_lines(&agents, Some(&doc), Some("agent-b2"), 3, 80, 24, false).join("\n");
+        assert!(
+            text.contains("> \u{25cf} running repo-b#7"),
+            "agents marks the selection on its focused pane, got {text:?}"
+        );
+        assert!(
+            !text.contains("> \u{25c6}"),
+            "needs-you stays unmarked while agents holds focus, got {text:?}"
+        );
+    }
+
+    #[test]
+    fn the_pane_scrolls_to_follow_the_cursor() {
+        // At 80x12 the Needs-you rows overflow: the header stays and
+        // the window slides so the cursor row is always visible.
+        let doc = fixture_doc();
+        let mut state = HomeState::default();
+        let mut selected = None;
+        let text = home_lines(&state, Some(&doc), selected.as_deref(), 3, 80, 12, false).join("\n");
+        assert!(
+            text.contains("host-1  data as of"),
+            "the title row stays fixed, got {text:?}"
+        );
+        assert!(
+            text.contains("> \u{25c6} Decision"),
+            "cursor 0 shows at the top, got {text:?}"
+        );
+        for _ in 0..6 {
+            on_action(&mut state, &mut selected, Some(&doc), Action::MoveDown);
+        }
+        assert_eq!(state.need_cursor, 6);
+        let scrolled =
+            home_lines(&state, Some(&doc), selected.as_deref(), 3, 80, 12, false).join("\n");
+        assert!(
+            scrolled.contains("host-1  data as of"),
+            "the title row stays fixed while scrolling, got {scrolled:?}"
+        );
+        assert!(
+            !scrolled.contains("Decision repo-a#38"),
+            "the top rows scroll away, got {scrolled:?}"
+        );
+        assert!(
+            scrolled.contains("> \u{25c6}"),
+            "the cursor row stays visible, got {scrolled:?}"
+        );
+        assert!(
+            scrolled
+                .lines()
+                .last()
+                .is_some_and(|hint| hint.contains("Tab")),
+            "the hint bar stays on the bottom row, got {scrolled:?}"
+        );
+    }
+
+    #[test]
     fn narrow_terminals_stack_two_line_rows() {
         let doc = fixture_doc();
-        let state = state_on_agents();
+        let mut state = state_on_agents();
+        let mut selected = None;
         let shown = home_lines(&state, Some(&doc), None, 0, 50, 20, false).join("\n");
-        assert!(shown.contains("repo-b#7"), "got {shown:?}");
         assert!(
-            shown.contains("  worker 20m"),
+            shown.contains("  \u{2715} lost repo-a#41"),
+            "the first row keeps its head line, got {shown:?}"
+        );
+        assert!(
+            shown.contains("    worker 50m"),
             "role and run time ride the second line, got {shown:?}"
+        );
+        // The window never splits a row: moving the selection down
+        // brings the next whole row into view.
+        on_action(&mut state, &mut selected, Some(&doc), Action::MoveDown);
+        assert_eq!(selected.as_deref(), Some("agent-b2"));
+        let scrolled =
+            home_lines(&state, Some(&doc), selected.as_deref(), 0, 50, 20, false).join("\n");
+        assert!(scrolled.contains("repo-b#7"), "got {scrolled:?}");
+        assert!(
+            scrolled.contains("    worker 20m"),
+            "the selected row arrives whole, got {scrolled:?}"
         );
     }
 
@@ -1185,7 +1593,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(needs_items(&doc).len(), 2);
-        let shown = home_needs_block(&HomeState::default(), &doc, None, false).join("\n");
+        let shown = home_needs_block(&HomeState::default(), &doc, None, false, false).join("\n");
         assert!(shown.contains("Needs you (2)"), "got {shown:?}");
         assert!(shown.contains("repo-a#1"), "got {shown:?}");
         assert!(shown.contains("repo-a#2"), "got {shown:?}");
@@ -1220,8 +1628,8 @@ mod tests {
         if let Some(Section::Data(needs)) = doc.needs_you.as_mut() {
             needs.items.clear();
         }
-        let shown =
-            home_needs_block(&HomeState::default(), &doc, fixture_now(&doc), false).join("\n");
+        let shown = home_needs_block(&HomeState::default(), &doc, fixture_now(&doc), false, false)
+            .join("\n");
         assert!(shown.contains("Nothing needs you."), "got {shown:?}");
         assert!(
             shown.contains("(2 running, 1 waiting, 1 held)"),
@@ -1231,17 +1639,61 @@ mod tests {
 
     #[test]
     fn control_bytes_never_reach_a_home_line() {
+        // Every external string on the path is cleaned: the `why`
+        // detail, the verdict sentence, its empty-list rest, an
+        // unknown status word and an unknown kind.
         let mut doc = fixture_doc();
         if let Some(Section::Data(needs)) = doc.needs_you.as_mut() {
+            needs.verdict.sentence = Some("7 things need you\x1b (2 running).".to_string());
             if let Some(first) = needs.items.first_mut() {
                 first.why = Some("pick\x1boption\x07".to_string());
+                first.kind = Some("weird-\x07kind".to_string());
+            }
+        }
+        if let Some(Section::Data(rows)) = doc.agents.as_mut() {
+            if let Some(first) = rows.first_mut() {
+                first.status = Some("restless\x1b".to_string());
             }
         }
         let shown =
-            home_lines(&HomeState::default(), Some(&doc), None, 0, 80, 24, false).join("\n");
+            home_lines(&HomeState::default(), Some(&doc), None, 0, 120, 40, false).join("\n");
         assert!(shown.contains("pickoption"), "got {shown:?}");
-        assert!(!shown.contains('\u{1b}'));
-        assert!(!shown.contains('\u{7}'));
+        assert!(
+            shown.contains("7 things need you (2 running)."),
+            "got {shown:?}"
+        );
+        assert!(
+            shown.contains("restless"),
+            "the unknown status word keeps its text, got {shown:?}"
+        );
+        assert!(
+            shown.contains("weird-kind"),
+            "the unknown kind keeps its text, got {shown:?}"
+        );
+        assert!(
+            shown.chars().all(|c| !c.is_control() || c == '\n'),
+            "no control byte reaches a Home line, got {shown:?}"
+        );
+        // The empty-list rest is cleaned too: an escape in the
+        // verdict tail never reaches the calm line.
+        let mut calm = fixture_doc();
+        if let Some(Section::Data(needs)) = calm.needs_you.as_mut() {
+            needs.items.clear();
+            needs.verdict.sentence = Some("Nothing needs you. (\x1b2 running)".to_string());
+        }
+        let calm = home_needs_block(
+            &HomeState::default(),
+            &calm,
+            fixture_now(&calm),
+            false,
+            false,
+        )
+        .join("\n");
+        assert!(calm.contains("(2 running)"), "got {calm:?}");
+        assert!(
+            calm.chars().all(|c| !c.is_control() || c == '\n'),
+            "got {calm:?}"
+        );
     }
 
     #[test]

@@ -16,7 +16,7 @@ use std::time::Duration;
 use korapy_tui::app::{self, App, Effect, Event, Footer};
 use korapy_tui::client::{Client, ClientError, SnapshotFetch};
 use korapy_tui::constants::{self, BUILT_API_VERSION, POLL_BACKOFF_MAX_S, POLL_S_DEFAULT};
-use korapy_tui::render::footer_line;
+use korapy_tui::render::{self, footer_line};
 use korapy_tui::terminal::{self, TerminalGuard};
 use korapy_tui::words;
 
@@ -182,28 +182,37 @@ fn spawn_ticker(tx: Sender<Event>) -> thread::JoinHandle<()> {
 }
 
 /// The fetch worker: owns the poll timer and feeds answers into the
-/// one channel. While no API refusal holds it polls `GET
-/// /v1/snapshot`; while one holds it polls `GET /v1/version` only
-/// (design 2.4 step 2), so a refused server is re-read on the
-/// version route and never on the snapshot route. A failed snapshot
-/// poll retries with a capped backoff (the poll interval doubling
-/// to at most the design ceiling, reset on the first success) and
-/// never exits the loop. The ETag has one owner: the slot the main
-/// loop mirrors `App.etag` into, which the worker re-reads before
-/// every poll, so a manual refetch never leaves the worker sending
-/// a stale tag. The refusal flag has one owner too: the main loop
-/// mirrors `App`'s sticky footer into it after every event.
+/// one channel, so no HTTP ever runs on the UI thread. While no API
+/// refusal holds it polls `GET /v1/snapshot`; while one holds it
+/// polls `GET /v1/version` only (design 2.4 step 2), so a refused
+/// server is re-read on the version route and never on the snapshot
+/// route. A manual refetch (`r`) wakes the timer early through the
+/// wake channel instead of polling inline. A failed snapshot poll
+/// retries with a capped backoff (the poll interval doubling to at
+/// most the design ceiling, reset on the first success) and never
+/// exits the loop. The ETag has one owner: the slot the main loop
+/// mirrors `App.etag` into, which the worker re-reads before every
+/// poll, so a manual refetch never leaves the worker sending a stale
+/// tag. The refusal flag has one owner too: the main loop mirrors
+/// `App`'s sticky footer into it after every event. When the main
+/// loop drops the wake sender, the worker exits with it.
 fn spawn_fetcher(
     tx: Sender<Event>,
     client: Client,
     poll_s: u64,
     etag_slot: Arc<Mutex<Option<String>>>,
     refused: Arc<AtomicBool>,
+    wake: Receiver<()>,
 ) -> thread::JoinHandle<()> {
+    use std::sync::mpsc::RecvTimeoutError;
     thread::spawn(move || {
         let mut wait_s = poll_s;
         loop {
-            thread::sleep(Duration::from_secs(wait_s));
+            match wake.recv_timeout(Duration::from_secs(wait_s)) {
+                Ok(()) => {}
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
             if refused.load(Ordering::SeqCst) {
                 let version = client.version().ok();
                 wait_s = poll_s;
@@ -376,8 +385,7 @@ fn main() {
             std::process::exit(4);
         }
     };
-    // --ascii and --theme are parsed now and honored in T5.
-    let _ = config.ascii;
+    // --theme is parsed now and honored in T5.
     let _ = config.theme;
     let plain = config.plain || !std::io::stdout().is_terminal();
     if plain {
@@ -441,9 +449,20 @@ fn main() {
             *etag_slot.lock().unwrap() = app.etag.clone();
         }
     }
-    println!("{}", footer_line(&app));
+    // The terminal the loop draws: every event below redraws
+    // through `draw_home`, the same path the snapshot screens pin.
+    let mut terminal =
+        match ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(std::io::stdout())) {
+            Ok(terminal) => terminal,
+            Err(e) => {
+                eprintln!("korapy-tui: cannot take the terminal: {e}");
+                std::process::exit(3);
+            }
+        };
+    let _ = render::draw_home(&mut terminal, &app, config.ascii);
 
     let (tx, rx): (Sender<Event>, Receiver<Event>) = mpsc::channel();
+    let (wake_tx, wake_rx): (Sender<()>, Receiver<()>) = mpsc::channel();
     let _ticker = spawn_ticker(tx.clone());
     let _fetcher = spawn_fetcher(
         tx.clone(),
@@ -451,28 +470,28 @@ fn main() {
         config.poll_s,
         Arc::clone(&etag_slot),
         Arc::clone(&refused),
+        wake_rx,
     );
     let _input = spawn_input(tx.clone());
     // Quits break out of the loop so `TerminalGuard` drops (restoring
     // the terminal) before the process exits with the quit code.
     let mut quit_code: Option<i32> = None;
     'events: for event in rx {
-        let mut pending = app::update(&mut app, event);
+        let pending = app::update(&mut app, event);
         // Mirror the authoritative tag into the worker's slot, so a
         // manual refetch is visible to the next worker poll, and the
         // sticky refusal into the worker's mode flag.
         *etag_slot.lock().unwrap() = app.etag.clone();
         refused.store(is_refused(&app), Ordering::SeqCst);
+        let _ = render::draw_home(&mut terminal, &app, config.ascii);
         let mut i = 0;
         while i < pending.len() {
             match &pending[i] {
                 Effect::FetchSnapshot => {
-                    let etag = app.etag.clone();
-                    // A manual refetch is a direct poll: its schema
-                    // change, if any, joins this batch as a re-check
-                    // instead of absorbing silently.
-                    pending.extend(poll_once(&client, &mut app, etag.as_deref()));
-                    *etag_slot.lock().unwrap() = app.etag.clone();
+                    // A manual refetch wakes the fetch worker: the
+                    // worker re-reads the mirrored tag and polls, so
+                    // no HTTP ever runs on the UI thread.
+                    let _ = wake_tx.send(());
                 }
                 Effect::FetchVersion => {
                     // A snapshot carried a new schema: re-read the
@@ -493,6 +512,10 @@ fn main() {
             }
             i += 1;
         }
+        // Follow-up effects land synchronously above (a version
+        // re-check rewrites the footer), so the frame redraws with
+        // them before the next event.
+        let _ = render::draw_home(&mut terminal, &app, config.ascii);
     }
     drop(_guard);
     if let Some(code) = quit_code {

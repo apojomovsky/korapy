@@ -54,6 +54,13 @@ pub const NEVER: &str = "never";
 pub const NO_SNAPSHOT_YET: &str = "no snapshot yet";
 /// The move word for the generated `j/k` hint-bar pair.
 pub const MOVE_WORD: &str = "move";
+/// The hint-bar words for keys that work now (T5 adds the `:` line).
+pub const BACK_WORD: &str = "back";
+pub const PANES_WORD: &str = "panes";
+pub const JUMP_WORD: &str = "jump";
+pub const OPEN_WORD: &str = "open";
+pub const FOLD_WORD: &str = "fold";
+pub const FOLLOW_WORD: &str = "follow";
 
 /// The pre-first-success footer: the sentence plus the address the
 /// TUI is trying (design 2.4).

@@ -352,7 +352,13 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
     let count = app.keys.count.take();
     match action {
         Some(Action::BackOrQuit) => {
-            if app.screen == Screen::Home {
+            // The help overlay backs out first: `?` then `q` closes
+            // the overlay and stays, like Esc. Only with no overlay
+            // open does `q` quit on Home or back out elsewhere.
+            if app.home.show_help {
+                app.home.show_help = false;
+                Vec::new()
+            } else if app.screen == Screen::Home {
                 app.quit = true;
                 vec![Effect::Quit(0)]
             } else {
@@ -780,6 +786,34 @@ mod tests {
             schema_version: BUILT_SCHEMA_VERSION,
         });
         assert!(matches!(refused.footer, Some(Footer::ApiMismatch { .. })));
+    }
+
+    #[test]
+    fn q_closes_the_help_overlay_before_quitting() {
+        let mut app = app_with_snapshot();
+        assert_eq!(press(&mut app, "?"), Vec::new());
+        assert!(app.home.show_help);
+        assert_eq!(press(&mut app, "q"), Vec::new());
+        assert!(!app.home.show_help, "`?` then `q` closes the overlay");
+        assert!(!app.quit, "closing the overlay never quits");
+        assert_eq!(
+            press(&mut app, "q"),
+            vec![Effect::Quit(0)],
+            "the next `q` quits on Home"
+        );
+        assert!(app.quit);
+    }
+
+    #[test]
+    fn r_emits_a_fetch_effect_and_performs_no_io() {
+        // Refetch is an effect for the fetch worker: the pure
+        // transition returns it without touching the snapshot, and
+        // the main loop never polls on the UI thread for it.
+        let mut app = app_with_snapshot();
+        app.snapshot = None;
+        assert_eq!(press(&mut app, "r"), vec![Effect::FetchSnapshot]);
+        assert!(app.snapshot.is_none(), "update performs no IO");
+        assert_eq!(app.missed, 0);
     }
 
     #[test]

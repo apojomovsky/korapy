@@ -1,5 +1,5 @@
-terminal too small: needs 40x12, has 39
-
+terminal too small: needs 40x12, has
+39x12
 
 
 

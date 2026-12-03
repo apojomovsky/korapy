@@ -1,8 +1,10 @@
 //! The one key table: every version 1 key mapped to an action.
 //!
 //! The hint bar and the help overlay are generated from this table,
-//! so the two can never disagree. Handlers live in `app`: this
-//! module only names the mapping.
+//! so the two can never disagree. The bar lists only keys that work
+//! now (the `:` line and `/` search belong to T5, so the table rows
+//! stay mapped but out of the bar until then). Handlers live in
+//! `app`: this module only names the mapping.
 
 /// Where a keypress applies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -302,24 +304,58 @@ fn first_key_for(action: Action) -> &'static str {
         .unwrap_or("?")
 }
 
-/// The `:` command names previewed in the bar. T5 owns the command
-/// line, so these names are not key-table rows and are not generated
-/// from the table: T5 renames here when its commands change.
-const COMMAND_PREVIEW: &str = ":q :theme :ascii :help";
-
-/// The hint bar line, generated from the key table: the T5-owned
-/// command preview plus one `key words` pair per pinned table row,
-/// so the bar and the help overlay can never disagree. The `j/k`
-/// pair reads its keys from the table's own move rows.
-pub fn hint_bar() -> String {
-    format!(
-        "{COMMAND_PREVIEW}  {}/{} {}  r {}  ? {}",
+/// The hint bar line for one focused pane, generated from the key
+/// table: one `key words` pair per pinned row, so the bar and the
+/// help overlay can never disagree. The move pair reads its keys
+/// from the table's own move rows; the verbs are the shared words
+/// (T5 renames the bar when its `:q :theme :ascii :help` line
+/// lands). Every bar names Tab, Enter and `?`; panes where Enter
+/// stays quiet (Peek, Limits) name their own working keys instead.
+pub fn hint_bar(focus: crate::layout::Pane) -> String {
+    use crate::layout::Pane;
+    let back = format!(
+        "{} {}",
+        first_key_for(Action::BackOrQuit),
+        crate::words::BACK_WORD
+    );
+    let panes = format!(
+        "{} {}",
+        first_key_for(Action::FocusNext),
+        crate::words::PANES_WORD
+    );
+    let moves = format!(
+        "{}/{} {}",
         first_key_for(Action::MoveDown),
         first_key_for(Action::MoveUp),
-        crate::words::MOVE_WORD,
-        help_for("r"),
-        help_for("?")
-    )
+        crate::words::MOVE_WORD
+    );
+    let open = format!(
+        "{} {}",
+        first_key_for(Action::Open),
+        match focus {
+            Pane::Agents => crate::words::OPEN_WORD,
+            _ => crate::words::JUMP_WORD,
+        }
+    );
+    let fold = format!(
+        "{} {}",
+        first_key_for(Action::FoldEnded),
+        crate::words::FOLD_WORD
+    );
+    let refetch = format!("{} {}", first_key_for(Action::Refetch), help_for("r"));
+    let help = format!("{} {}", first_key_for(Action::Help), help_for("?"));
+    match focus {
+        Pane::Peek => {
+            let follow = format!(
+                "{} {}",
+                first_key_for(Action::PeekFollow),
+                crate::words::FOLLOW_WORD
+            );
+            format!("{back}  {panes}  {open}  {follow}  {refetch}  {help}")
+        }
+        Pane::Limits => format!("{back}  {panes}  {open}  {refetch}  {help}"),
+        _ => format!("{back}  {panes}  {moves}  {open}  {fold}  {refetch}  {help}"),
+    }
 }
 
 /// The help text, generated from the same key table.
@@ -388,10 +424,42 @@ mod tests {
 
     #[test]
     fn the_hint_bar_names_the_table_move_keys() {
-        let bar = hint_bar();
+        use crate::layout::Pane;
+        let bar = hint_bar(Pane::NeedsYou);
         assert!(
-            bar.starts_with(":q :theme :ascii :help  j/k move"),
+            bar.contains("j/k move"),
             "the move pair comes from the table, got {bar:?}"
+        );
+        assert!(
+            !bar.contains(":q")
+                && !bar.contains(":theme")
+                && !bar.contains(":ascii")
+                && !bar.contains(":help"),
+            "the T5 command preview stays out of the bar, got {bar:?}"
+        );
+    }
+
+    #[test]
+    fn every_hint_bar_names_tab_enter_and_help() {
+        use crate::layout::Pane;
+        for focus in [Pane::NeedsYou, Pane::Agents, Pane::Peek, Pane::Limits] {
+            let bar = hint_bar(focus);
+            for key in ["Tab", "Enter", "?"] {
+                assert!(
+                    bar.contains(key),
+                    "{focus:?}: the bar names {key}, got {bar:?}"
+                );
+            }
+        }
+        assert!(
+            hint_bar(Pane::NeedsYou).contains("Enter jump"),
+            "needs-you jumps, got {:?}",
+            hint_bar(Pane::NeedsYou)
+        );
+        assert!(
+            hint_bar(Pane::Agents).contains("Enter open"),
+            "agents opens, got {:?}",
+            hint_bar(Pane::Agents)
         );
     }
 
@@ -403,10 +471,11 @@ mod tests {
 
     #[test]
     fn hint_and_help_come_from_the_same_table() {
+        use crate::layout::Pane;
         let help = help_text();
         assert!(help.contains("j"));
         assert!(help.contains("refetch"));
-        let bar = hint_bar();
+        let bar = hint_bar(Pane::NeedsYou);
         assert!(bar.contains(help_for("r")));
         assert!(bar.contains(help_for("?")));
         let keys: HashSet<&str> = KEY_TABLE.iter().map(|b| b.key).collect();
