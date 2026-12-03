@@ -95,9 +95,12 @@ pub fn render_agents(_app: &App) -> String {
     words::AGENTS_TITLE.to_string()
 }
 
-/// Stub: the peek pane (T3 owns the text, cleaned through `clean`).
-pub fn render_peek(_app: &App) -> String {
-    words::PEEK_TITLE.to_string()
+/// The peek pane (T3 owns the text): the title plus the scrolled
+/// body, every line through the shared sanitiser. Callers pass the
+/// pane width so a narrow terminal never wraps the pane; the full
+/// Home render in T2 lays these lines out.
+pub fn render_peek(app: &App, width: usize) -> String {
+    crate::peek::render(&app.peek, width).join("\n")
 }
 
 /// Stub: the footer (T4 owns the chips and sentences).
@@ -338,6 +341,37 @@ mod tests {
     /// boundary, and the too-small screen. The full matrix at
     /// 80x24, 120x40, 60x20 and 40x12 (unicode, ASCII, `NO_COLOR`)
     /// is T5's, landing with the panes it snapshots.
+    #[test]
+    fn the_peek_pane_renders_its_title_and_text() {
+        use crate::model::{PeekDoc, PeekLine};
+        use crate::peek::PeekTarget;
+        let mut app = App::default();
+        app.peek.shown = Some(PeekTarget {
+            repo: "repo-a".to_string(),
+            number: 41,
+            role: Some("worker".to_string()),
+        });
+        app.peek.doc = Some(PeekDoc {
+            state: "ready".to_string(),
+            lines: vec![PeekLine {
+                at: "19:40:02".to_string(),
+                text: "curve summary written".to_string(),
+            }],
+            truncated: false,
+        });
+        let text = render_peek(&app, 80);
+        assert!(
+            text.contains("Peek: repo-a#41 worker (following)"),
+            "the pane names its target and follow word, got {text:?}"
+        );
+        assert!(
+            text.contains("19:40:02 curve summary written"),
+            "the pane shows the fetched text, got {text:?}"
+        );
+        let empty = render_peek(&App::default(), 60);
+        assert_eq!(empty, "Peek: no ticket selected");
+    }
+
     #[test]
     fn skeleton_renders_at_80x24() {
         let mut terminal = backend(80, 24);

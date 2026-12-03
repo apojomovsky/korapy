@@ -243,17 +243,24 @@ impl Client {
     }
 
     /// `GET /v1/peek` for one ticket and role; plain text stays text.
-    /// `last` at most the server cap (50); larger values clamp on the
-    /// server, and the request still sends what it was given.
+    /// `last` passes through verbatim: the server clamps larger
+    /// values to its cap (50), and `None` asks for the server
+    /// default. The TUI never names a count of its own (the cap is
+    /// the server's fact), so the worker passes `None`; the
+    /// parameter exists for the contract test to pin the passthrough.
     pub fn peek(
         &self,
         repo: &str,
         number: u64,
         role: Option<&str>,
+        last: Option<u64>,
     ) -> Result<PeekDoc, ClientError> {
         let mut path = format!("/v1/peek?repo={}&number={number}", Self::encode_query(repo));
         if let Some(role) = role {
             path.push_str(&format!("&role={}", Self::encode_query(role)));
+        }
+        if let Some(last) = last {
+            path.push_str(&format!("&last={last}"));
         }
         let (status, _, body) = self.get(&path, None)?;
         match status {
@@ -435,7 +442,7 @@ mod tests {
             body,
         ));
         let client = Client::loopback(&addr).unwrap();
-        let doc = client.peek("repo-a", 41, Some("worker")).unwrap();
+        let doc = client.peek("repo-a", 41, Some("worker"), None).unwrap();
         assert_eq!(doc.lines[0].text, "abc");
         assert!(!doc.lines[0].at.contains('\u{7}'));
         handle.join().unwrap();
@@ -450,12 +457,95 @@ mod tests {
             body,
         ));
         let client = Client::loopback(&addr).unwrap();
-        client.peek("a&b", 41, Some("work er?")).unwrap();
+        client.peek("a&b", 41, Some("work er?"), None).unwrap();
         let line = seen.lock().unwrap().clone();
         assert!(
             line.starts_with("GET /v1/peek?repo=a%26b&number=41&role=work%20er%3F "),
             "a name carrying & or a space never reshapes the query, got {line:?}"
         );
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_last_above_the_cap_passes_through_for_the_server_to_clamp() {
+        // The cap is the server's fact: the client sends what it was
+        // given, and the server clamps to its 50-line cap.
+        let body = "{\"peek\":{\"state\":\"ready\",\"lines\":[],\"truncated\":false}}";
+        let (addr, seen, handle) = fake_server_recording(response(
+            "200 OK",
+            &[("Content-Type", "application/json")],
+            body,
+        ));
+        let client = Client::loopback(&addr).unwrap();
+        client
+            .peek("repo-a", 41, Some("worker"), Some(5000))
+            .unwrap();
+        let line = seen.lock().unwrap().clone();
+        assert!(
+            line.starts_with("GET /v1/peek?repo=repo-a&number=41&role=worker&last=5000 "),
+            "the client never clamps, got {line:?}"
+        );
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn peek_without_a_count_asks_for_the_server_default() {
+        let body = "{\"peek\":{\"state\":\"ready\",\"lines\":[],\"truncated\":false}}";
+        let (addr, seen, handle) = fake_server_recording(response(
+            "200 OK",
+            &[("Content-Type", "application/json")],
+            body,
+        ));
+        let client = Client::loopback(&addr).unwrap();
+        client.peek("repo-a", 41, None, None).unwrap();
+        let line = seen.lock().unwrap().clone();
+        assert!(
+            line.starts_with("GET /v1/peek?repo=repo-a&number=41 "),
+            "no role and no count send neither, got {line:?}"
+        );
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_421_on_peek_reads_as_misdirected() {
+        let (addr, handle) = fake_server(response("421 Misdirected Request", &[], "{}"));
+        let client = Client::loopback(&addr).unwrap();
+        assert_eq!(
+            client.peek("repo-a", 41, Some("worker"), None).unwrap_err(),
+            ClientError::Misdirected
+        );
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_peek_server_that_never_replies_reads_as_down() {
+        // The server accepts and then stays silent: the read timeout
+        // bounds the call and the pane degrades instead of hanging.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap().to_string();
+        let handle = thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                if line.trim_end().is_empty() {
+                    break;
+                }
+            }
+            thread::sleep(READ_TIMEOUT + Duration::from_secs(2));
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
+        });
+        let client = Client::loopback(&addr).unwrap();
+        assert!(matches!(
+            client.peek("repo-a", 41, Some("worker"), None).unwrap_err(),
+            ClientError::Down(_)
+        ));
         handle.join().unwrap();
     }
 

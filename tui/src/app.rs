@@ -10,9 +10,10 @@ use crate::client::{ClientError, SnapshotFetch};
 use crate::constants::{BUILT_API_VERSION, BUILT_SCHEMA_VERSION};
 use crate::home::HomeState;
 use crate::keys::{is_sequence_prefix, lookup, Action, Mode};
+use crate::layout::Pane;
 use crate::limits::LimitsState;
-use crate::model::{Snapshot, VersionDoc};
-use crate::peek::PeekState;
+use crate::model::{PeekDoc, Snapshot, VersionDoc};
+use crate::peek::{PeekState, PeekTarget};
 use crate::words;
 use crate::{home, peek};
 
@@ -131,6 +132,16 @@ pub enum Event {
     },
     /// The user asked to quit (`q` on Home, `Ctrl-C` anywhere).
     Quit,
+    /// A peek fetch answered: the worker's follow poll or an explicit
+    /// refresh hands the client result over untouched and `update`
+    /// folds it, so both paths share the one fold.
+    PeekFetched {
+        /// The target the fetch went out for; a stale answer (no
+        /// longer the resolved target) is dropped.
+        target: PeekTarget,
+        /// The client answer for that target.
+        result: Result<PeekDoc, ClientError>,
+    },
 }
 
 /// Effects out of the pure transition: IO the loop performs.
@@ -231,6 +242,15 @@ pub fn update(app: &mut App, event: Event) -> Vec<Effect> {
         Event::Quit => {
             app.quit = true;
             vec![Effect::Quit(0)]
+        }
+        Event::PeekFetched { target, result } => {
+            // The worker and the explicit refresh share the fold: a
+            // stale answer for a moved selection is dropped, and the
+            // worker's next tick fetches the current target instead.
+            let current =
+                peek::resolve_target(app.snapshot.as_ref(), app.selected.as_deref(), &app.peek);
+            peek::on_fetched(&mut app.peek, &target, result, current.as_ref());
+            Vec::new()
         }
     }
 }
@@ -334,6 +354,22 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
     // `j`/`k` only): a count before any other action evaporates
     // instead of parking across unrelated keys.
     let count = app.keys.count.take();
+    // T3: `G` re-pins peek to the selection wherever focus sits
+    // (`paused, G to follow`): idempotent, and the worker fetches
+    // only when the resolved target actually changed.
+    if action == Some(Action::LastRow) {
+        peek::refollow(&mut app.peek);
+    }
+    // T3: movement keys scroll the peek pane while it holds focus
+    // (design 1.1, key map section 3). A count rides along into the
+    // scroll exactly like the Home motion arm below.
+    if app.home.focus == Pane::Peek && action.is_some_and(peek::is_scroll_action) {
+        let scrolled = match (action.unwrap(), count) {
+            (Action::MoveUp, Some(n)) | (Action::MoveDown, Some(n)) => Action::MoveCount(n),
+            (other, _) => other,
+        };
+        return peek::on_action(&mut app.peek, scrolled);
+    }
     match action {
         Some(Action::BackOrQuit) => {
             if app.screen == Screen::Home {
@@ -358,7 +394,17 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
             }
             Vec::new()
         }
-        Some(Action::Refetch) => vec![Effect::FetchSnapshot],
+        Some(Action::Refetch) => {
+            // T3: an explicit refresh refetches the peek pane too
+            // while it has a target to show; the worker owns the
+            // follow cadence otherwise, so a poll costs zero peek
+            // calls.
+            let mut effects = vec![Effect::FetchSnapshot];
+            if let Some((repo, number, role)) = app.selected_parts() {
+                effects.push(Effect::FetchPeek { repo, number, role });
+            }
+            effects
+        }
         Some(action @ (Action::PeekFollow | Action::JumpPeek)) => {
             peek::on_action(&mut app.peek, action)
         }
@@ -403,9 +449,13 @@ impl App {
     }
 
     /// The selected agent id, for the peek request's ticket and role.
-    /// T3 owns ticket+role parsing; until then no peek is addressed.
+    /// T3 owns ticket+role parsing: the row's ticket repo and number
+    /// plus its role, so a worker and a reviewer on one ticket
+    /// address different peeks. Nothing addressed costs zero calls.
     pub fn selected_parts(&self) -> Option<(String, u64, Option<String>)> {
-        None
+        let target =
+            peek::resolve_target(self.snapshot.as_ref(), self.selected.as_deref(), &self.peek)?;
+        Some((target.repo, target.number, target.role))
     }
 
     /// Fold a version answer into the footer. Pure: the caller
@@ -713,6 +763,201 @@ mod tests {
         assert!(!app.quit);
     }
 
+    fn snapshot_with_agent(id: &str, repo: &str, number: u64, role: &str) -> Snapshot {
+        use crate::model::{AgentRow, Section};
+        Snapshot {
+            agents: Some(Section::Data(vec![AgentRow {
+                id: Some(id.to_string()),
+                repo: Some(repo.to_string()),
+                number: Some(number),
+                role: Some(role.to_string()),
+                ..Default::default()
+            }])),
+            ..Default::default()
+        }
+    }
+
+    fn peek_target() -> PeekTarget {
+        PeekTarget {
+            repo: "repo-a".to_string(),
+            number: 41,
+            role: Some("worker".to_string()),
+        }
+    }
+
+    #[test]
+    fn selected_parts_carries_the_row_role() {
+        let mut app = app_with_snapshot();
+        app.snapshot = Some(snapshot_with_agent("agent-a9", "repo-a", 41, "worker"));
+        assert_eq!(
+            app.selected_parts(),
+            Some(("repo-a".to_string(), 41, Some("worker".to_string())))
+        );
+    }
+
+    #[test]
+    fn selected_parts_addresses_nothing_without_a_ticket() {
+        // `Snapshot::default` carries no agent rows: no target, zero
+        // calls.
+        assert_eq!(app_with_snapshot().selected_parts(), None);
+        let mut paused = app_with_snapshot();
+        paused.peek.following = false;
+        assert_eq!(paused.selected_parts(), None);
+    }
+
+    #[test]
+    fn g_re_pins_peek_to_the_selection() {
+        let mut app = app_with_snapshot();
+        app.peek.following = false;
+        assert_eq!(press(&mut app, "G"), Vec::new());
+        assert!(app.peek.following, "`G` follows again");
+        assert_eq!(press(&mut app, "G"), Vec::new());
+        assert!(app.peek.following, "re-following is idempotent");
+    }
+
+    #[test]
+    fn movement_keys_scroll_the_peek_pane_while_it_holds_focus() {
+        use crate::model::{PeekDoc, PeekLine};
+        let mut app = app_with_snapshot();
+        app.peek.shown = Some(peek_target());
+        app.peek.doc = Some(PeekDoc {
+            state: "ready".to_string(),
+            lines: vec![
+                PeekLine {
+                    at: "t".to_string(),
+                    text: "x".to_string(),
+                },
+                PeekLine {
+                    at: "t".to_string(),
+                    text: "y".to_string(),
+                },
+            ],
+            truncated: false,
+        });
+        app.home.focus = Pane::Peek;
+        assert_eq!(press(&mut app, "j"), Vec::new());
+        assert_eq!(app.peek.scroll, 1);
+        assert_eq!(
+            app.home.last_count, None,
+            "the motion never reaches the list"
+        );
+        assert_eq!(press(&mut app, "k"), Vec::new());
+        assert_eq!(app.peek.scroll, 0);
+    }
+
+    #[test]
+    fn a_count_rides_into_the_peek_scroll() {
+        use crate::model::{PeekDoc, PeekLine};
+        let mut app = app_with_snapshot();
+        app.peek.shown = Some(peek_target());
+        app.peek.doc = Some(PeekDoc {
+            state: "ready".to_string(),
+            lines: (0..20)
+                .map(|i| PeekLine {
+                    at: "t".to_string(),
+                    text: format!("line {i}"),
+                })
+                .collect(),
+            truncated: false,
+        });
+        app.home.focus = Pane::Peek;
+        assert_eq!(press(&mut app, "5"), Vec::new());
+        assert_eq!(press(&mut app, "j"), Vec::new());
+        assert_eq!(app.peek.scroll, 5, "`5j` scrolls five lines");
+        assert_eq!(press(&mut app, "G"), Vec::new());
+        assert_eq!(app.peek.scroll, 19, "`G` is the bottom line");
+        assert!(app.peek.following, "`G` follows again while scrolling");
+    }
+
+    #[test]
+    fn movement_keys_reach_the_list_away_from_peek() {
+        let mut app = app_with_snapshot();
+        assert_eq!(app.home.focus, Pane::NeedsYou);
+        assert_eq!(press(&mut app, "j"), Vec::new());
+        assert_eq!(app.peek.scroll, 0);
+        assert_eq!(app.home.last_count, None);
+    }
+
+    #[test]
+    fn r_refetches_the_peek_pane_while_it_has_a_target() {
+        let mut app = app_with_snapshot();
+        app.snapshot = Some(snapshot_with_agent("agent-a9", "repo-a", 41, "worker"));
+        let effects = press(&mut app, "r");
+        assert_eq!(effects.len(), 2);
+        assert_eq!(effects[0], Effect::FetchSnapshot);
+        match &effects[1] {
+            Effect::FetchPeek { repo, number, role } => {
+                assert_eq!(repo, "repo-a");
+                assert_eq!(*number, 41);
+                assert_eq!(role.as_deref(), Some("worker"));
+            }
+            other => panic!("an explicit refresh refetches peek, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn r_costs_zero_peek_calls_without_a_target() {
+        assert_eq!(
+            press(&mut app_with_snapshot(), "r"),
+            vec![Effect::FetchSnapshot]
+        );
+    }
+
+    #[test]
+    fn a_peek_answer_folds_into_the_pane() {
+        use crate::model::{PeekDoc, PeekLine};
+        let mut app = app_with_snapshot();
+        app.snapshot = Some(snapshot_with_agent("agent-a9", "repo-a", 41, "worker"));
+        let doc = PeekDoc {
+            state: "ready".to_string(),
+            lines: vec![PeekLine {
+                at: "t".to_string(),
+                text: "curve summary written".to_string(),
+            }],
+            truncated: false,
+        };
+        let effects = update(
+            &mut app,
+            Event::PeekFetched {
+                target: peek_target(),
+                result: Ok(doc),
+            },
+        );
+        assert_eq!(effects, Vec::new());
+        assert_eq!(app.peek.shown, Some(peek_target()));
+        assert!(!app.peek.miss);
+        assert_eq!(app.peek.doc.as_ref().unwrap().lines.len(), 1);
+    }
+
+    #[test]
+    fn a_stale_peek_answer_is_dropped() {
+        use crate::model::{PeekDoc, PeekLine};
+        let mut app = app_with_snapshot();
+        app.snapshot = Some(snapshot_with_agent("agent-a9", "repo-a", 41, "worker"));
+        let old = PeekTarget {
+            repo: "repo-b".to_string(),
+            number: 7,
+            role: None,
+        };
+        update(
+            &mut app,
+            Event::PeekFetched {
+                target: old,
+                result: Ok(PeekDoc {
+                    state: "ready".to_string(),
+                    lines: vec![PeekLine {
+                        at: "t".to_string(),
+                        text: "stale".to_string(),
+                    }],
+                    truncated: false,
+                }),
+            },
+        );
+        assert!(app.peek.shown.is_none(), "a stale answer changes nothing");
+        assert!(app.peek.doc.is_none());
+        assert!(!app.peek.miss);
+    }
+
     #[test]
     fn a_lone_zero_starts_no_count() {
         // `0` alone carries no count: `0j` is one single step, while
@@ -759,12 +1004,15 @@ mod tests {
     #[test]
     fn za_folds_through_the_home_slot_and_p_pins_peek() {
         let mut app = app_with_snapshot();
+        assert!(app.peek.following, "peek follows the selection by default");
         assert_eq!(press(&mut app, "z"), Vec::new());
         assert_eq!(app.keys.prefix, Some('z'));
         assert_eq!(press(&mut app, "a"), Vec::new());
         assert!(app.home.fold_ended, "`za` toggles the home fold");
         assert_eq!(press(&mut app, "p"), Vec::new());
-        assert!(app.peek.following, "`p` pins peek to the selection");
+        assert!(!app.peek.following, "`p` pauses the follow");
+        assert_eq!(press(&mut app, "p"), Vec::new());
+        assert!(app.peek.following, "`p` pins peek to the selection again");
     }
 
     #[test]

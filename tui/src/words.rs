@@ -110,6 +110,31 @@ pub const WRONG_TOKEN: &str = "Wrong token: this server answered 401.";
 /// TUI-only words, used nowhere on the web.
 pub const FOLLOWING: &str = "following";
 pub const PEEK_HELD: &str = "paused, G to follow";
+/// The peek pane title with no ticket addressed (T3).
+pub const PEEK_NO_TICKET: &str = "Peek: no ticket selected";
+
+/// The peek pane title for a target: `Peek: repo-a#41 worker
+/// (following)` or the paused word (T3).
+pub fn peek_title(label: &str, following: bool) -> String {
+    format!(
+        "Peek: {label} ({})",
+        if following { FOLLOWING } else { PEEK_HELD }
+    )
+}
+
+/// The miss line for a failed peek fetch (T3): the pane states the
+/// miss, never an empty pane.
+pub fn peek_miss(label: Option<&str>) -> String {
+    match label {
+        Some(label) => format!("Peek: {label} (cannot reach the server)"),
+        None => "Peek: cannot reach the server".to_string(),
+    }
+}
+
+/// The unavailable line for a `not-available` peek answer (T3).
+pub fn peek_unavailable(label: &str) -> String {
+    format!("Peek: {label} (not available)")
+}
 pub const TERMINAL_TOO_SMALL: &str = "terminal too small";
 
 /// Words that must never reach the screen: registry and board
@@ -202,6 +227,12 @@ mod tests {
             PEEK_TITLE.to_string(),
             NO_SNAPSHOT_YET.to_string(),
             UNKNOWN_HOST.to_string(),
+            PEEK_NO_TICKET.to_string(),
+            peek_title("repo-a#41 worker", true),
+            peek_title("repo-a#41 worker", false),
+            peek_miss(Some("repo-a#41 worker")),
+            peek_miss(None),
+            peek_unavailable("repo-a#41 worker"),
         ];
         for line in lines {
             for banned in BANNED {
@@ -240,6 +271,22 @@ mod tests {
         assert_eq!(
             schema_older_line(10, 9),
             "server schema older than this TUI (built for schema 10, server 9)"
+        );
+        assert_eq!(
+            peek_title("repo-a#41 worker", true),
+            "Peek: repo-a#41 worker (following)"
+        );
+        assert_eq!(
+            peek_title("repo-a#41", false),
+            "Peek: repo-a#41 (paused, G to follow)"
+        );
+        assert_eq!(
+            peek_miss(Some("repo-a#41 worker")),
+            "Peek: repo-a#41 worker (cannot reach the server)"
+        );
+        assert_eq!(
+            peek_unavailable("repo-a#41 worker"),
+            "Peek: repo-a#41 worker (not available)"
         );
     }
 }

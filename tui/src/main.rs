@@ -199,17 +199,43 @@ fn spawn_fetcher(
     poll_s: u64,
     etag_slot: Arc<Mutex<Option<String>>>,
     refused: Arc<AtomicBool>,
+    peek_slot: Arc<Mutex<Option<korapy_tui::peek::PeekTarget>>>,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
+        // T3: the peek cadence lives here, beside the snapshot poll:
+        // the loop ticks in debounce slices so a selection change
+        // costs one peek call after it rests, a live pane refreshes
+        // on its own cadence, and no ask costs zero calls.
+        let mut peek_poll = korapy_tui::peek::PeekPoll::default();
+        // The first snapshot poll keeps its old cadence (one interval
+        // after spawn: the main loop already polled once directly).
+        let mut snapshot_due = std::time::Instant::now() + Duration::from_secs(poll_s);
         let mut wait_s = poll_s;
         loop {
-            thread::sleep(Duration::from_secs(wait_s));
+            thread::sleep(korapy_tui::peek::DEBOUNCE);
             if refused.load(Ordering::SeqCst) {
                 let version = client.version().ok();
                 wait_s = poll_s;
+                snapshot_due = std::time::Instant::now() + Duration::from_secs(wait_s);
                 if tx.send(Event::Version { version }).is_err() {
                     return;
                 }
+                continue;
+            }
+            // T3: peek follows the mirrored ask: the main loop keeps
+            // the slot in step after every event, like the ETag slot.
+            // A failed peek fetch degrades only its own pane, so the
+            // worker never touches the snapshot backoff for it.
+            let ask = peek_slot.lock().unwrap().clone();
+            if let Some(target) =
+                korapy_tui::peek::peek_due(&mut peek_poll, ask, std::time::Instant::now())
+            {
+                let result = client.peek(&target.repo, target.number, target.role.as_deref(), None);
+                if tx.send(Event::PeekFetched { target, result }).is_err() {
+                    return;
+                }
+            }
+            if std::time::Instant::now() < snapshot_due {
                 continue;
             }
             let etag = etag_slot.lock().unwrap().clone();
@@ -229,6 +255,7 @@ fn spawn_fetcher(
                     wait_s = wait_s.saturating_mul(2).min(POLL_BACKOFF_MAX_S);
                 }
             }
+            snapshot_due = std::time::Instant::now() + Duration::from_secs(wait_s);
             if tx.send(Event::Fetched(answer)).is_err() {
                 return;
             }
@@ -378,6 +405,12 @@ fn main() {
     // The one refusal owner the worker reads: while an API-major
     // refusal holds, the worker polls the version route only.
     let refused = Arc::new(AtomicBool::new(matches!(startup, Startup::Refused(_))));
+    // T3: the one peek owner the worker reads. The main loop mirrors
+    // the resolved ask into it after every event (see below); the
+    // worker fetches only while it names a target, so an empty fleet
+    // or a refused server costs zero peek calls.
+    let peek_slot: Arc<Mutex<Option<korapy_tui::peek::PeekTarget>>> =
+        Arc::new(Mutex::new(korapy_tui::peek::ask_for(&app)));
     match startup {
         Startup::Refused(_) => {}
         Startup::Go | Startup::Down | Startup::WrongToken => {
@@ -404,6 +437,7 @@ fn main() {
         config.poll_s,
         Arc::clone(&etag_slot),
         Arc::clone(&refused),
+        Arc::clone(&peek_slot),
     );
     let _input = spawn_input(tx.clone());
     // Quits break out of the loop so `TerminalGuard` drops (restoring
@@ -412,10 +446,12 @@ fn main() {
     'events: for event in rx {
         let mut pending = app::update(&mut app, event);
         // Mirror the authoritative tag into the worker's slot, so a
-        // manual refetch is visible to the next worker poll, and the
-        // sticky refusal into the worker's mode flag.
+        // manual refetch is visible to the next worker poll, the
+        // sticky refusal into the worker's mode flag, and the
+        // resolved peek target into the worker's ask slot.
         *etag_slot.lock().unwrap() = app.etag.clone();
         refused.store(is_refused(&app), Ordering::SeqCst);
+        *peek_slot.lock().unwrap() = korapy_tui::peek::ask_for(&app);
         let mut i = 0;
         while i < pending.len() {
             match &pending[i] {
@@ -440,9 +476,20 @@ fn main() {
                     quit_code = Some(*code);
                     break 'events;
                 }
-                // T3 owns peek fetching; the skeleton produces no
-                // peek effect yet.
-                Effect::FetchPeek { .. } => {}
+                // T3: an explicit refresh fetches peek now; the
+                // worker owns the follow cadence. The answer folds
+                // through the pure transition like a worker answer,
+                // so the explicit and worker polls share the one
+                // fold. A failed fetch degrades only its own pane.
+                Effect::FetchPeek { repo, number, role } => {
+                    let target = korapy_tui::peek::PeekTarget {
+                        repo: repo.clone(),
+                        number: *number,
+                        role: role.clone(),
+                    };
+                    let result = client.peek(repo, *number, role.as_deref(), None);
+                    let _ = tx.send(Event::PeekFetched { target, result });
+                }
             }
             i += 1;
         }
