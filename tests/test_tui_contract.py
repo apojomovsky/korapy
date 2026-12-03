@@ -14,6 +14,7 @@ from pathlib import Path
 from korapy import serve, snapshot
 
 ROOT = Path(__file__).resolve().parent.parent
+DOC = ROOT / "docs" / "20-tui-dashboard.md"
 CONSTANTS = ROOT / "tui" / "src" / "constants.rs"
 DOCKERFILE = ROOT / "tui" / "Dockerfile"
 MAKEFILE = ROOT / "Makefile"
@@ -94,6 +95,69 @@ class TuiLane(unittest.TestCase):
         self.assertIn("$(LANE_TESTS)", recipe)
         self.assertIn("--offline", recipe)
         self.assertIn("--locked", recipe)
+
+
+#: The doc's built-for schema claims, each holding literals that must
+#: name the live `snapshot.SCHEMA_VERSION`, with how many sites state
+#: each claim today. The T0 ticket narrative (`bumps the schema to 11`,
+#: `schema 10 reads`) is history of the 10 to 11 bump and stays
+#: literal, so no pattern here reaches it.
+SCHEMA_CLAIMS = (
+    (r"`snapshot\.SCHEMA_VERSION` is (\d+) in the tree", 1),
+    (r"fixture carries\s+`schema_version`\s+(\d+)", 1),
+    (r"built for API 1, schema (\d+)", 2),
+    (r"\(schema version (\d+) in the tree\)", 1),
+    (r"\(API 1, schema (\d+)", 1),
+)
+
+
+def stated_schema_versions(text):
+    """Every `(claim, version)` pair the doc's built-for claims state.
+
+    Each claim must state its versions exactly as often as today: a
+    reword that drops a number, or deletes one of a duplicated claim's
+    sites, fails here instead of silently leaving the contract.
+    Reading the file touches nothing outside the tree.
+    """
+    found = []
+    for pattern, expected in SCHEMA_CLAIMS:
+        matches = re.findall(pattern, text)
+        if len(matches) != expected:
+            raise AssertionError(
+                f"doc states the built-for schema {len(matches)} times, not {expected} ({pattern})"
+            )
+        found.extend((pattern, int(match)) for match in matches)
+    return found
+
+
+class TuiDocSchema(unittest.TestCase):
+    """`docs/20` states the built-for schema in prose; pin it to the server.
+
+    Five hardcoded literals re-staled silently twice (4 to 5 to 6,
+    #886); each claim below names the live `snapshot.SCHEMA_VERSION`,
+    so the next bump fails here until the doc is re-synced.
+    """
+
+    def test_the_doc_states_the_live_schema(self):
+        for pattern, version in stated_schema_versions(DOC.read_text(encoding="utf-8")):
+            with self.subTest(claim=pattern):
+                self.assertEqual(version, snapshot.SCHEMA_VERSION)
+
+    def test_a_staled_doc_disagrees_with_the_server(self):
+        """The ticket's failing scenario: the next bump re-stales the doc."""
+        live = snapshot.SCHEMA_VERSION
+        stale = DOC.read_text(encoding="utf-8").replace(str(live), str(live - 1))
+        versions = {version for _, version in stated_schema_versions(stale)}
+        self.assertNotEqual(versions, {live})
+
+    def test_a_reworded_claim_does_not_leave_silently(self):
+        """Dropping a built-for number fails instead of unpinning the doc."""
+        text = DOC.read_text(encoding="utf-8")
+        without = re.sub(
+            r"\(schema version \d+ in the tree\)", "(schema version in the tree)", text
+        )
+        with self.assertRaises(AssertionError):
+            stated_schema_versions(without)
 
 
 class TuiBuiltFor(unittest.TestCase):
