@@ -18,7 +18,7 @@ use ratatui::Terminal;
 use crate::app::{App, Footer};
 use crate::layout::{breakpoint, Breakpoint, Pane};
 use crate::model::Snapshot;
-use crate::theme::Theme;
+use crate::theme::{self, Theme, Tone};
 use crate::words;
 
 /// Strip control and escape bytes so server text can never move the
@@ -174,14 +174,123 @@ pub fn step<B: Backend>(
     pending
 }
 
+/// The `--plain` print: the Home view once as plain lines (title,
+/// verdict, chips, data-problem lines and both panes, but no hint
+/// bar: a one-shot print names no keys), plus the footer sentence
+/// when the read is not live (down, warning, wrong token). With no
+/// snapshot at all the footer line stands alone, like the waiting
+/// screen does.
+pub fn plain_lines(app: &App, ascii: bool) -> Vec<String> {
+    let ascii = theme::resolve_ascii(ascii, app.ascii, app.auto_ascii);
+    let Some(snapshot) = app.snapshot.as_ref() else {
+        return vec![footer_line(app)];
+    };
+    let age_s = app.footer_age().unwrap_or(0);
+    let mut lines = crate::home::home_plain_lines(
+        &app.home,
+        Some(snapshot),
+        app.selected.as_deref(),
+        age_s,
+        ascii,
+    );
+    match &app.footer {
+        Some(crate::app::Footer::Ok { .. }) | None => {}
+        _ => lines.push(footer_line(app)),
+    }
+    lines
+}
+
+/// One pane row as styled spans for the draw path: every
+/// case-insensitive occurrence of the query draws bold and reversed
+/// beside the base style (never colour alone), so a match reads
+/// without colour too. An empty query, or a row without the query,
+/// is one plain span.
+fn row_line(line: &str, base: Style, query: &str) -> ratatui::text::Line<'static> {
+    use ratatui::text::Span;
+    if query.is_empty() {
+        return ratatui::text::Line::from(vec![Span::styled(line.to_string(), base)]);
+    }
+    let spans = crate::search::match_spans(line, query);
+    if spans.is_empty() {
+        return ratatui::text::Line::from(vec![Span::styled(line.to_string(), base)]);
+    }
+    let marked = base.add_modifier(Modifier::BOLD | Modifier::REVERSED);
+    let chars: Vec<char> = line.chars().collect();
+    let mut out = Vec::new();
+    let mut prev = 0;
+    for (start, end) in spans {
+        if start > prev {
+            out.push(Span::styled(
+                chars[prev..start].iter().collect::<String>(),
+                base,
+            ));
+        }
+        out.push(Span::styled(
+            chars[start..end].iter().collect::<String>(),
+            marked,
+        ));
+        prev = end;
+    }
+    if prev < chars.len() {
+        out.push(Span::styled(chars[prev..].iter().collect::<String>(), base));
+    }
+    ratatui::text::Line::from(out)
+}
+
+/// One fixed cell writer: truncate to the remaining width with the
+/// cut marker, never writing past the area.
+#[allow(clippy::too_many_arguments)]
+fn put(
+    buffer: &mut ratatui::buffer::Buffer,
+    x: u16,
+    y: u16,
+    line: &str,
+    max: u16,
+    style: Style,
+    ascii: bool,
+    height: u16,
+) {
+    if y >= height {
+        return;
+    }
+    buffer.set_string(x, y, truncate_line(line, max, ascii), style);
+}
+
+/// One pane-row writer: the fixed writer plus the search highlight
+/// from the threaded query, styling every matched span bold and
+/// reversed beside the base style. Rows are never hidden or
+/// re-sorted: a match only changes how the row draws.
+#[allow(clippy::too_many_arguments)]
+fn put_row(
+    buffer: &mut ratatui::buffer::Buffer,
+    x: u16,
+    y: u16,
+    line: &str,
+    max: u16,
+    style: Style,
+    query: &str,
+    ascii: bool,
+    height: u16,
+) {
+    if y >= height {
+        return;
+    }
+    let cut = truncate_line(line, max, ascii);
+    buffer.set_line(x, y, &row_line(&cut, style, query), max);
+}
+
 /// Draw Home: the one real draw path. The main loop calls this after
 /// every event (snapshot answers, resizes, ticks), and the snapshot
 /// screens exercise the same function, so the pinned buffers show
 /// what the terminal shows. The header rows and the hint bar stay
 /// fixed while a pane scrolls under its cursor; when content
-/// overflows, the hint bar pins to the bottom row. Focused pane
-/// titles draw bold beside their heavy rule, so focus is never
-/// colour alone.
+/// overflows, the hint bar pins to the bottom row. A search or
+/// command prompt takes the row above the hint bar while open.
+/// The `/` query threads into the frame assembly and every matched
+/// span draws bold and reversed, so matches read without colour too.
+/// Focused pane titles draw bold beside their heavy rule, so focus
+/// is never colour alone. A runtime `:ascii` joins the flag and the
+/// automatic fallback here, so the redraw honors it at once.
 pub fn draw_home<B: Backend>(
     terminal: &mut Terminal<B>,
     app: &App,
@@ -198,29 +307,73 @@ pub fn draw_home<B: Backend>(
             );
             return;
         }
+        // The ASCII decision is the stored startup triple: no draw
+        // path reads the environment itself.
+        let ascii = theme::resolve_ascii(ascii, app.ascii, app.auto_ascii);
+        let prompt = app.prompt_line();
+        // The go-to candidates list above the prompt while the `:`
+        // line edits a query, capped to the free rows above the
+        // prompt and the hint bar (keeping the title row clear), so
+        // a short screen never clamps two rows onto row zero over
+        // the title.
+        let candidates: Vec<String> = app
+            .command_candidate_rows()
+            .into_iter()
+            .take(height.saturating_sub(3) as usize)
+            .collect();
+        // Reserve the bottom row for the hint bar, one more for the
+        // prompt while a search, command or notice reads, and one
+        // per candidate row above it.
+        let reserved: u16 =
+            1 + u16::from(prompt.is_some()) + candidates.len().min(u16::MAX as usize) as u16;
         let snapshot = app.snapshot.as_ref();
         let selected = app.selected.as_deref();
         let age_s = app.footer_age().unwrap_or(0);
-        let fr =
-            crate::home::home_frame(&app.home, snapshot, selected, age_s, width, height, ascii);
+        let fr = crate::home::home_frame(
+            &app.home,
+            snapshot,
+            selected,
+            age_s,
+            width,
+            height,
+            ascii,
+            &app.search.query,
+        );
         let buffer = frame.buffer_mut();
-        let bold = Style::default().add_modifier(Modifier::BOLD);
-        let plain = Style::default();
-        // One cell writer: truncate to the remaining width with the
-        // cut marker, never writing past the area.
-        let mut put = |x: u16, y: u16, line: &str, max: u16, style: Style| {
-            if y >= height {
-                return;
+        let palette = app.palette;
+        // One style per tone from the stored palette: under
+        // NO_COLOR every tone resolves to no foreground, so glyphs,
+        // words, bold and reverse carry the meaning alone.
+        let text = palette.style(Tone::Text);
+        let title_focused = palette.style(Tone::Accent).add_modifier(Modifier::BOLD);
+        let title_rest = palette.style(Tone::Text);
+        let rule = palette.style(Tone::Accent);
+        // A marked row carries the selection: the accent, never
+        // colour alone beside the `>` mark.
+        let row_style = |line: &str, tone: Tone| {
+            if line.starts_with('>') {
+                palette.style(Tone::Accent)
+            } else {
+                palette.style(tone)
             }
-            buffer.set_string(x, y, truncate_line(line, max, ascii), style);
         };
         let mut y = 0u16;
-        // Reserve the bottom row for the hint bar.
-        for line in &fr.header {
-            if y + 1 >= height {
+        // Reserve the bottom rows for the candidates, the prompt and
+        // the hint bar.
+        for (line, tone) in fr.header.iter().zip(fr.header_tones.iter().copied()) {
+            if y + reserved >= height {
                 break;
             }
-            put(0, y, line, width, plain);
+            put(
+                buffer,
+                0,
+                y,
+                line,
+                width,
+                palette.style(tone),
+                ascii,
+                height,
+            );
             y += 1;
         }
         if fr.side_by_side {
@@ -230,49 +383,131 @@ pub fn draw_home<B: Backend>(
             let right_x = (fr.left_width as u16) + 1;
             let right_w = width.saturating_sub(right_x);
             for index in 0..rows {
-                if y + 1 >= height {
+                if y + reserved >= height {
                     break;
                 }
                 let l = left.get(index).map(String::as_str).unwrap_or("");
                 let r = right.get(index).map(String::as_str).unwrap_or("");
-                let ls = if index == 0 && fr.focus == Pane::NeedsYou {
-                    bold
+                // The title rides at block index 0 with its rule at
+                // index 1 while focused: row tones start below the
+                // rule then, and directly below the title otherwise.
+                // An unfocused title keeps the text tier.
+                let needs_off = if fr.focus == Pane::NeedsYou { 2 } else { 1 };
+                let ls = if index == 0 {
+                    if fr.focus == Pane::NeedsYou {
+                        title_focused
+                    } else {
+                        title_rest
+                    }
+                } else if index == 1 && fr.focus == Pane::NeedsYou {
+                    rule
                 } else {
-                    plain
+                    row_style(
+                        l,
+                        fr.needs_tones
+                            .get(index.saturating_sub(needs_off))
+                            .copied()
+                            .unwrap_or(Tone::Text),
+                    )
                 };
-                let rs = if index == 0 && fr.focus == Pane::Agents {
-                    bold
+                let agents_off = if fr.focus == Pane::Agents { 2 } else { 1 };
+                let rs = if index == 0 {
+                    if fr.focus == Pane::Agents {
+                        title_focused
+                    } else {
+                        title_rest
+                    }
+                } else if index == 1 && fr.focus == Pane::Agents {
+                    rule
                 } else {
-                    plain
+                    row_style(
+                        r,
+                        fr.agents_tones
+                            .get(index.saturating_sub(agents_off))
+                            .copied()
+                            .unwrap_or(Tone::Text),
+                    )
                 };
-                put(0, y, l, fr.left_width as u16, ls);
-                put(right_x, y, r, right_w, rs);
+                put_row(
+                    buffer,
+                    0,
+                    y,
+                    l,
+                    fr.left_width as u16,
+                    ls,
+                    &fr.highlight,
+                    ascii,
+                    height,
+                );
+                put_row(
+                    buffer,
+                    right_x,
+                    y,
+                    r,
+                    right_w,
+                    rs,
+                    &fr.highlight,
+                    ascii,
+                    height,
+                );
                 y += 1;
             }
         } else {
-            for (block, pane) in [
-                (fr.needs_block(), Pane::NeedsYou),
-                (fr.agents_block(), Pane::Agents),
+            for (block, tones, pane) in [
+                (fr.needs_block(), fr.needs_tones.clone(), Pane::NeedsYou),
+                (fr.agents_block(), fr.agents_tones.clone(), Pane::Agents),
             ] {
                 if block.is_empty() || (block.len() == 1 && block[0].is_empty()) {
                     continue;
                 }
                 for (index, line) in block.iter().enumerate() {
-                    if y + 1 >= height {
+                    if y + reserved >= height {
                         break;
                     }
+                    // Row tones start below the focus rule while
+                    // focused, directly below the title otherwise.
+                    let off = if fr.focus == pane { 2 } else { 1 };
+                    let tone = tones
+                        .get(index.saturating_sub(off))
+                        .copied()
+                        .unwrap_or(Tone::Text);
                     let style = if index == 0 && fr.focus == pane {
-                        bold
+                        title_focused
+                    } else if index == 1 && fr.focus == pane {
+                        rule
+                    } else if index == 0 {
+                        title_rest
                     } else {
-                        plain
+                        row_style(line, tone)
                     };
-                    put(0, y, line, width, style);
+                    put_row(
+                        buffer,
+                        0,
+                        y,
+                        line,
+                        width,
+                        style,
+                        &fr.highlight,
+                        ascii,
+                        height,
+                    );
                     y += 1;
                 }
             }
         }
         if height > 0 {
-            put(0, height - 1, &fr.hint, width, plain);
+            // The candidates stack upward from the prompt: the first
+            // match sits directly above it.
+            for (at, row) in candidates.iter().enumerate() {
+                let row_y = height.saturating_sub(3 + at as u16);
+                put(buffer, 0, row_y, row, width, text, ascii, height);
+            }
+            if let Some(line) = &prompt {
+                if height > 1 {
+                    put(buffer, 0, height - 2, line, width, text, ascii, height);
+                }
+            }
+            put(buffer, 0, height - 1, &fr.hint, width, text, ascii, height);
         }
     })?;
     Ok(())
@@ -622,6 +857,7 @@ mod tests {
             width,
             height,
             ascii,
+            "",
         );
         let mut shown: Vec<String> = lines
             .iter()
@@ -752,6 +988,7 @@ mod tests {
             80,
             24,
             false,
+            "",
         )
         .join("\n");
         assert!(
@@ -769,8 +1006,16 @@ mod tests {
     fn home_too_small_names_the_real_size() {
         use crate::home::HomeState;
         let doc = fixture_snapshot();
-        let lines =
-            crate::home::home_lines(&HomeState::default(), Some(&doc), None, 0, 39, 12, false);
+        let lines = crate::home::home_lines(
+            &HomeState::default(),
+            Some(&doc),
+            None,
+            0,
+            39,
+            12,
+            false,
+            "",
+        );
         assert_eq!(
             lines,
             vec!["terminal too small: needs 40x12, has 39x12".to_string()]
@@ -786,6 +1031,433 @@ mod tests {
             "too-small wraps but names the real size, got {out:?}"
         );
         check_screen("too-small-39x12.txt", &out);
+    }
+
+    #[test]
+    fn plain_lines_carry_the_verdict_and_the_rows_but_no_hint_bar() {
+        // T5: `--plain` prints the Home view once as plain lines.
+        // With data the verdict sentence and the server-sent rows
+        // all reach the print, but no hint bar: a one-shot print
+        // names no keys. With no snapshot the footer stands alone,
+        // like the waiting screen does.
+        let mut app = App::default();
+        app.snapshot = Some(fixture_snapshot());
+        app.footer = Some(Footer::Ok { age_s: 3 });
+        app.selected = Some("agent-b2".to_string());
+        let lines = plain_lines(&app, false);
+        let text = lines.join("\n");
+        for marker in [
+            "7 things need you (2 running, 1 waiting, 1 held).",
+            "data as of 19:42:16, 3 s old",
+            "Needs you (7)",
+            "Running now",
+            "repo-a#41",
+        ] {
+            assert!(
+                text.contains(marker),
+                "plain carries {marker:?}, got {text:?}"
+            );
+        }
+        for key in ["q quit", "Tab panes", "/ search", ": command", "r refetch"] {
+            assert!(
+                !text.contains(key),
+                "plain names no keys, found {key:?} in {text:?}"
+            );
+        }
+        assert!(
+            lines
+                .last()
+                .is_some_and(|last| last.contains("ended") || last.contains("repo-")),
+            "the panes close the print, got {:?}",
+            lines.last()
+        );
+        let mut empty = App::default();
+        empty.footer = Some(Footer::Waiting {
+            addr: "127.0.0.1:8420".to_string(),
+        });
+        assert_eq!(
+            plain_lines(&empty, false),
+            vec!["no snapshot yet (trying 127.0.0.1:8420)".to_string()]
+        );
+    }
+
+    #[test]
+    fn plain_honors_a_runtime_ascii_switch() {
+        // `:ascii` flips the app flag after startup: the plain print
+        // honors it without the flag being re-parsed.
+        let mut app = App::default();
+        app.snapshot = Some(fixture_snapshot());
+        app.footer = Some(Footer::Ok { age_s: 3 });
+        app.ascii = true;
+        let text = plain_lines(&app, false).join("\n");
+        assert!(
+            text.contains("* running"),
+            "runtime ascii reaches the plain print, got {text:?}"
+        );
+        assert!(
+            !text.contains('\u{25cf}'),
+            "no unicode glyph survives the switch, got {text:?}"
+        );
+    }
+
+    #[test]
+    fn the_prompt_line_renders_above_the_hint_bar() {
+        // While `/` search edits, the buffer shows the query on the
+        // row above the hint bar; with no query the bar sits alone
+        // on the bottom row, exactly as the pinned screens show.
+        use crate::home::HomeState;
+        let mut app = App::default();
+        app.snapshot = Some(fixture_snapshot());
+        app.footer = Some(Footer::Ok { age_s: 3 });
+        app.home = HomeState::default();
+        let mut terminal = backend(80, 24);
+        draw_home(&mut terminal, &app, false).unwrap();
+        let plain_text = rendered(&terminal);
+        let plain_out: Vec<&str> = plain_text.lines().collect();
+        assert!(
+            !plain_out[22].starts_with('/'),
+            "no prompt row without a query, got {:?}",
+            plain_out[22]
+        );
+        crate::app::update(&mut app, crate::app::Event::Key { key: "/".into() });
+        crate::app::update(&mut app, crate::app::Event::Key { key: "a".into() });
+        draw_home(&mut terminal, &app, false).unwrap();
+        let out_text = rendered(&terminal);
+        let out: Vec<&str> = out_text.lines().collect();
+        assert!(
+            out[22].starts_with("/a"),
+            "the prompt sits above the hint bar, got {:?}",
+            out[22]
+        );
+        assert!(
+            out[23].contains("quit") && out[23].contains('?'),
+            "the hint bar keeps the bottom row, got {:?}",
+            out[23]
+        );
+    }
+
+    #[test]
+    fn search_matches_highlight_both_rows_and_hide_nothing() {
+        // Two agent rows match `/worker`: both draw their matched
+        // spans bold and reversed (never colour alone), while the
+        // non-match row keeps the plain style and no row is hidden.
+        use crate::layout::Pane;
+        use crate::model::{AgentRow, Section};
+        let rows: Vec<AgentRow> = ["worker", "worker", "reviewer"]
+            .iter()
+            .enumerate()
+            .map(|(n, role)| AgentRow {
+                id: Some(format!("agent-{n}")),
+                repo: Some("repo-a".to_string()),
+                number: Some(n as u64 + 1),
+                role: Some(role.to_string()),
+                status: Some("running".to_string()),
+                ..Default::default()
+            })
+            .collect();
+        let mut app = App::default();
+        app.snapshot = Some(Snapshot {
+            agents: Some(Section::Data(rows)),
+            ..Default::default()
+        });
+        app.footer = Some(Footer::Ok { age_s: 0 });
+        app.selected = Some("agent-0".to_string());
+        app.home.focus = Pane::Agents;
+        app.home.fold_ended = false;
+        for key in ["/", "w", "o", "r", "k", "e", "r"] {
+            crate::app::update(&mut app, crate::app::Event::Key { key: key.into() });
+        }
+        crate::app::update(
+            &mut app,
+            crate::app::Event::Key {
+                key: "Enter".into(),
+            },
+        );
+        assert_eq!(app.prompt_line().as_deref(), Some("/worker (1/2)"));
+        // The query threads into the frame assembly, and the text
+        // path hides no rows with or without it.
+        let framed = crate::home::home_frame(
+            &app.home,
+            app.snapshot.as_ref(),
+            app.selected.as_deref(),
+            0,
+            80,
+            24,
+            false,
+            &app.search.query,
+        );
+        assert_eq!(framed.highlight, "worker");
+        let without = crate::home::home_lines(
+            &app.home,
+            app.snapshot.as_ref(),
+            app.selected.as_deref(),
+            0,
+            80,
+            24,
+            false,
+            "",
+        );
+        let with = crate::home::home_lines(
+            &app.home,
+            app.snapshot.as_ref(),
+            app.selected.as_deref(),
+            0,
+            80,
+            24,
+            false,
+            "worker",
+        );
+        assert_eq!(without, with, "highlight is style-only in the text path");
+        let mut terminal = backend(80, 24);
+        draw_home(&mut terminal, &app, false).unwrap();
+        let out_text = rendered(&terminal);
+        for reference in ["repo-a#1", "repo-a#2", "repo-a#3"] {
+            assert!(
+                out_text.contains(reference),
+                "search hides no rows, missing {reference}, got {out_text:?}"
+            );
+        }
+        let buffer = terminal.backend().buffer().clone();
+        // The kept prompt (`/worker (1/2)`) carries the query too but
+        // draws plain: only agent rows highlight, so scope the style
+        // check to the rows naming their tickets.
+        let mut highlighted_rows = 0;
+        for reference in ["repo-a#1", "repo-a#2"] {
+            let (y, row) = out_text
+                .lines()
+                .enumerate()
+                .find(|(_, row)| row.contains(reference))
+                .unwrap_or_else(|| panic!("the {reference} row draws, got {out_text:?}"));
+            // `find` is a byte index: the `●` glyph before the match
+            // is three bytes but one column, so count chars to it.
+            let byte = row.find("worker").expect("the role draws");
+            let at = row[..byte].chars().count();
+            let y = y as u16;
+            let marked = (at..at + "worker".len()).all(|dx| {
+                let cell = &buffer[(dx as u16, y)];
+                cell.modifier.contains(Modifier::BOLD) && cell.modifier.contains(Modifier::REVERSED)
+            });
+            assert!(
+                marked,
+                "the {reference} row draws its span marked, got {row:?}"
+            );
+            highlighted_rows += 1;
+        }
+        assert_eq!(
+            highlighted_rows, 2,
+            "both match rows highlight, got {out_text:?}"
+        );
+        let plain_row = out_text
+            .lines()
+            .find(|row| row.contains("repo-a#3"))
+            .expect("the reviewer row draws");
+        let y = out_text.lines().position(|row| row == plain_row).unwrap() as u16;
+        for x in 0..plain_row.chars().count() as u16 {
+            assert!(
+                !buffer[(x, y)].modifier.contains(Modifier::REVERSED),
+                "no reversed cell reaches a non-match row, got {plain_row:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn status_foregrounds_follow_the_palette() {
+        // One running row through the real draw path: its foreground
+        // is the theme's accent token as RGB at truecolor, differs
+        // between dark and light, lands on the nearest 256 index at
+        // 256 colours, and carries no foreground at all under
+        // NO_COLOR. The glyph and word text asserts beside it, never
+        // a style alone.
+        use crate::theme::{ColorDepth, Palette, Theme};
+        use ratatui::style::Color;
+        fn running_fg(theme: Theme, depth: ColorDepth) -> (Color, String) {
+            let mut app = App::default();
+            app.snapshot = Some(fixture_snapshot());
+            app.footer = Some(Footer::Ok { age_s: 3 });
+            app.selected = Some("agent-b2".to_string());
+            app.home = crate::home::HomeState {
+                fold_ended: false,
+                ..crate::home::HomeState::default()
+            };
+            app.palette = Palette::resolve(theme, depth);
+            let mut terminal = backend(80, 24);
+            draw_home(&mut terminal, &app, false).unwrap();
+            let out = rendered(&terminal);
+            let y = out
+                .lines()
+                .position(|row| row.contains("\u{25cf} running"))
+                .expect("a running cell draws") as u16;
+            let row = out.lines().nth(y as usize).unwrap();
+            assert!(
+                row.contains("\u{25cf} running"),
+                "the cell keeps glyph and word text, got {row:?}"
+            );
+            let byte = row.find("running").expect("the word draws");
+            let x = row[..byte].chars().count() as u16;
+            let buffer = terminal.backend().buffer().clone();
+            (buffer[(x, y)].fg, out)
+        }
+        let (dark, _) = running_fg(Theme::Dark, ColorDepth::Truecolor);
+        let (light, _) = running_fg(Theme::Light, ColorDepth::Truecolor);
+        assert_eq!(dark, Color::Rgb(0x8e, 0xa6, 0xff));
+        assert_eq!(light, Color::Rgb(0x2f, 0x52, 0xcc));
+        assert_ne!(dark, light, ":theme light really changes the screen");
+        let (at_256, _) = running_fg(Theme::Dark, ColorDepth::Palette256);
+        assert_eq!(
+            at_256,
+            Color::Indexed(crate::theme::nearest_256("#8ea6ff").unwrap())
+        );
+        let (none, out) = running_fg(Theme::Dark, ColorDepth::None);
+        assert_eq!(
+            none,
+            Color::Reset,
+            "NO_COLOR paints no foreground, got {none:?}"
+        );
+        assert!(
+            out.contains("\u{25cf} running"),
+            "glyphs and words carry the meaning without colour"
+        );
+    }
+    #[test]
+    fn prompt_open_pins_across_sizes() {
+        // The prompt row sits above the hint bar at every section 6
+        // size, including the 40x12 floor; under 40x12 the too-small
+        // line still owns the whole screen even with a query open.
+        use crate::home::HomeState;
+        for (width, height) in [(80u16, 24u16), (60, 20), (40, 12)] {
+            let mut app = App::default();
+            app.snapshot = Some(fixture_snapshot());
+            app.footer = Some(Footer::Ok { age_s: 3 });
+            app.home = HomeState::default();
+            crate::app::update(&mut app, crate::app::Event::Key { key: "/".into() });
+            crate::app::update(&mut app, crate::app::Event::Key { key: "a".into() });
+            let mut terminal = backend(width, height);
+            draw_home(&mut terminal, &app, false).unwrap();
+            let out_text = rendered(&terminal);
+            let out: Vec<&str> = out_text.lines().collect();
+            assert!(
+                out[(height - 2) as usize].starts_with("/a"),
+                "{width}x{height}: the prompt sits above the hint bar, got {:?}",
+                out[(height - 2) as usize]
+            );
+            assert!(
+                out[(height - 1) as usize].contains('?'),
+                "{width}x{height}: the hint bar keeps the bottom row, got {:?}",
+                out[(height - 1) as usize]
+            );
+            check_screen(&format!("search-{width}x{height}.txt"), &out_text);
+        }
+        let mut small = App::default();
+        small.snapshot = Some(fixture_snapshot());
+        small.footer = Some(Footer::Ok { age_s: 3 });
+        crate::app::update(&mut small, crate::app::Event::Key { key: "/".into() });
+        crate::app::update(&mut small, crate::app::Event::Key { key: "a".into() });
+        let mut terminal = backend(39, 12);
+        draw_home(&mut terminal, &small, false).unwrap();
+        let out = rendered(&terminal);
+        assert!(
+            out.replace('\n', " ").contains("terminal too small"),
+            "a prompt open on a too-small screen still reads too small, got {out:?}"
+        );
+        assert!(
+            !out.contains("/a"),
+            "no prompt row escapes the too-small screen, got {out:?}"
+        );
+    }
+
+    #[test]
+    fn go_to_candidates_draw_above_the_prompt() {
+        // `:4` open over the fixture: the first candidate sits
+        // directly above the prompt (height-3), the second above
+        // it (height-4), the prompt above the hint bar. Disabling
+        // the candidate loop fails this test instead of silently
+        // dropping the rows.
+        use crate::home::HomeState;
+        fn app_with_goto() -> App {
+            let mut app = App::default();
+            app.snapshot = Some(fixture_snapshot());
+            app.footer = Some(Footer::Ok { age_s: 3 });
+            app.home = HomeState::default();
+            crate::app::update(&mut app, crate::app::Event::Key { key: ":".into() });
+            crate::app::update(&mut app, crate::app::Event::Key { key: "4".into() });
+            app
+        }
+        let app = app_with_goto();
+        assert_eq!(
+            app.command_candidate_rows(),
+            vec![
+                "repo-a#41 agent-a9".to_string(),
+                "repo-a#42 agent-a1".to_string(),
+                "repo-a#40 agent-a8".to_string(),
+            ],
+            "the fixture jumps :4 to the three 4-tickets in order"
+        );
+        let mut terminal = backend(80, 24);
+        draw_home(&mut terminal, &app, false).unwrap();
+        let out_text = rendered(&terminal);
+        let out: Vec<&str> = out_text.lines().collect();
+        assert_eq!(
+            out[21], "repo-a#41 agent-a9",
+            "the first candidate sits above the prompt, got {:?}",
+            out[21]
+        );
+        assert_eq!(
+            out[20], "repo-a#42 agent-a1",
+            "the second candidate stacks above it, got {:?}",
+            out[20]
+        );
+        assert_eq!(
+            out[19], "repo-a#40 agent-a8",
+            "the third candidate stacks above that, got {:?}",
+            out[19]
+        );
+        assert_eq!(out[22], ":4", "the prompt keeps its row, got {:?}", out[22]);
+        assert!(
+            out[23].contains('?'),
+            "the hint bar keeps the bottom row, got {:?}",
+            out[23]
+        );
+        check_screen("goto-80x24.txt", &out_text);
+        // 40x12 keeps the same stack with the header intact: no
+        // candidate row clamps onto row zero over the title.
+        let mut narrow = backend(40, 12);
+        draw_home(&mut narrow, &app, false).unwrap();
+        let narrow_text = rendered(&narrow);
+        let narrow_out: Vec<&str> = narrow_text.lines().collect();
+        assert_eq!(
+            narrow_out[9], "repo-a#41 agent-a9",
+            "40x12 keeps the first candidate above the prompt, got {:?}",
+            narrow_out[9]
+        );
+        assert_eq!(
+            narrow_out[8], "repo-a#42 agent-a1",
+            "40x12 stacks the second above it, got {:?}",
+            narrow_out[8]
+        );
+        assert_eq!(
+            narrow_out[7], "repo-a#40 agent-a8",
+            "40x12 stacks the third above that, got {:?}",
+            narrow_out[7]
+        );
+        assert!(
+            narrow_out[0].contains("host-1"),
+            "40x12 keeps the title row clear, got {:?}",
+            narrow_out[0]
+        );
+        // 40x8 is too small: the too-small line owns the whole
+        // screen even with candidates open, and no candidate row
+        // escapes it.
+        let mut tiny = backend(40, 8);
+        draw_home(&mut tiny, &app, false).unwrap();
+        let tiny_out = rendered(&tiny);
+        assert!(
+            tiny_out.replace('\n', " ").contains("terminal too small"),
+            "candidates open on a too-small screen still read too small, got {tiny_out:?}"
+        );
+        assert!(
+            !tiny_out.contains(":4") && !tiny_out.contains("agent-a9"),
+            "no prompt or candidate row escapes the too-small screen, got {tiny_out:?}"
+        );
     }
 
     #[test]

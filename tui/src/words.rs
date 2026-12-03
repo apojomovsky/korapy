@@ -54,7 +54,8 @@ pub const NEVER: &str = "never";
 pub const NO_SNAPSHOT_YET: &str = "no snapshot yet";
 /// The move word for the generated `j/k` hint-bar pair.
 pub const MOVE_WORD: &str = "move";
-/// The hint-bar words for keys that work now (T5 adds the `:` line).
+/// The hint-bar words: the movement set. Search and the command
+/// line live in the help overlay and on the prompt row instead.
 /// Home quits on `q`, so the bar says quit, not back.
 pub const BACK_WORD: &str = "quit";
 pub const PANES_WORD: &str = "panes";
@@ -76,6 +77,45 @@ pub fn too_small_line(width: u16, height: u16) -> String {
 /// The as-of age phrase (`40 s old`).
 pub fn age_old(age_s: u64) -> String {
     format!("{age_s} s old")
+}
+
+/// The kept-query word when a `/` query matches nothing.
+pub const NO_MATCHES: &str = "no matches";
+
+/// The `/` prompt while the search box edits.
+pub fn search_line(query: &str) -> String {
+    format!("/{query}")
+}
+
+/// The kept `/` query with its match position (`/q (2/5)`), the
+/// position counting from one like the screen rows do.
+pub fn search_kept_line(query: &str, current: usize, total: usize) -> String {
+    format!("/{query} ({}/{total})", current + 1)
+}
+
+/// The kept `/` query with no hits.
+pub fn search_no_match_line(query: &str) -> String {
+    format!("/{query} ({NO_MATCHES})")
+}
+
+/// The `:` prompt while the command line edits.
+pub fn command_line(buffer: &str) -> String {
+    format!(":{buffer}")
+}
+
+/// A go-to query with no match, while editing and after submit:
+/// one short feedback line instead of silence.
+pub fn no_command_match_line(buffer: &str) -> String {
+    format!(
+        ":{} ({NO_MATCHES})",
+        buffer.strip_prefix(':').unwrap_or(buffer)
+    )
+}
+
+/// One go-to candidate row above the `:` line: the ticket ref and
+/// the agent id it selects.
+pub fn goto_candidate_line(reference: &str, id: &str) -> String {
+    format!("{reference} {id}")
 }
 
 /// The down age phrase (`40 s ago`, design 2.4).
@@ -256,6 +296,7 @@ mod tests {
             PEEK_HELD,
             TERMINAL_TOO_SMALL,
             MOVE_WORD,
+            NO_MATCHES,
         ];
         for word in table {
             for banned in BANNED {
@@ -282,6 +323,11 @@ mod tests {
             PEEK_TITLE.to_string(),
             NO_SNAPSHOT_YET.to_string(),
             UNKNOWN_HOST.to_string(),
+            search_kept_line("worker", 0, 2),
+            search_no_match_line("zzz"),
+            command_line("41"),
+            no_command_match_line("foo"),
+            goto_candidate_line("repo-a#41", "agent-a9"),
         ];
         for line in lines {
             for banned in BANNED {
@@ -316,6 +362,19 @@ mod tests {
         );
         assert_eq!(ended_line(1), "1 ended");
         assert_eq!(ended_line(2), "2 ended");
+    }
+
+    #[test]
+    fn t5_prompt_lines_read_exactly() {
+        assert_eq!(search_line("worker"), "/worker");
+        assert_eq!(search_kept_line("worker", 1, 5), "/worker (2/5)");
+        assert_eq!(search_no_match_line("zzz"), "/zzz (no matches)");
+        assert_eq!(command_line("41"), ":41");
+        assert_eq!(no_command_match_line("foo"), ":foo (no matches)");
+        assert_eq!(
+            goto_candidate_line("repo-a#41", "agent-a9"),
+            "repo-a#41 agent-a9"
+        );
     }
 
     #[test]
