@@ -120,6 +120,10 @@ tui: ## Build the TUI binary in Docker (docs/20)
 		--build-context fixture=docs/assets \
 		--build-context words=src/korapy/web/next \
 		--target build -t korapy-tui:local tui
+	mkdir -p tui/target
+	id=$$(docker create korapy-tui:local) && \
+		docker cp "$$id:/repo/korapy-tui" tui/target/korapy-tui; \
+		code=$$?; docker rm "$$id" >/dev/null; exit $$code
 
 tui-check: ## The Rust gate: fmt, clippy as errors, tests
-	cd tui && cargo fmt --check && cargo clippy --locked -- -D warnings && cargo test --locked
+	cd tui && cargo fmt --check && CARGO_BUILD_JOBS=2 cargo clippy --locked -- -D warnings && CARGO_BUILD_JOBS=2 cargo test --locked

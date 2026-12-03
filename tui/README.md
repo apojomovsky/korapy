@@ -17,9 +17,13 @@ make tui
 ```
 
 This builds `korapy-tui:local` from `tui/Dockerfile` (base image
-pinned by digest, recorded after a real pull). The Rust build runs
-with at most two jobs; the first build fetches the pinned crates,
-later builds run `cargo test --offline --locked`.
+pinned by digest, recorded after a real pull) and copies the
+release binary out to `tui/target/korapy-tui` on the host. The
+Rust build runs with at most two jobs, in Docker and in
+`make tui-check` alike; the first build fetches the pinned
+crates, later builds run `cargo test --offline --locked`. The
+export is a glibc binary (the slim image carries no musl target
+toolchain); on a host with an older glibc, rebuild it there.
 
 ## Check
 
@@ -54,13 +58,11 @@ Installing is a separate step from building, and an approval gate:
 one approval covers one install of one built binary on one host,
 and a rebuilt binary is a new install.
 
-Copy the built binary out of the image to a directory already on the
-operator's PATH:
+Copy the built binary to a directory already on the operator's
+PATH:
 
 ```bash
-id=$(docker create korapy-tui:local)
-docker cp "$id:/repo/korapy-tui" ~/.local/bin/korapy-tui
-docker rm "$id"
+cp tui/target/korapy-tui ~/.local/bin/korapy-tui
 ```
 
 The install is that file copy and nothing else: no systemd unit, no

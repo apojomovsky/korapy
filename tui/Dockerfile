@@ -19,13 +19,19 @@ COPY --from=words words.js /repo/src/korapy/web/next/words.js
 
 ENV CARGO_BUILD_JOBS=2
 # The target dir is a cache mount, so the release binary would not
-# survive in the image without this copy: T6 exports it to a layer
-# path (`/repo/korapy-tui`) that the install copies out, and runs
-# `--version` as proof the export runs before the image ships.
+# survive in the image without this copy: T6 exports it to the
+# in-image layer path `/repo/korapy-tui`, and the `tui` Makefile
+# target copies that path out to `tui/target/korapy-tui` on the
+# host (pinned by `tests/test_tui_contract.py`).
+#
+# No musl static build: this slim image is glibc and carries no
+# musl target toolchain, so the export stays a glibc binary
+# installed by plain file copy. On a host with an older glibc
+# than slim, rebuild it there with `make tui`.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/repo/tui/target \
     cargo fetch --locked && \
     cargo test --locked --offline && \
     cargo build --locked --offline --release && \
     cp target/release/korapy-tui /repo/korapy-tui && \
-    /repo/korapy-tui --version
+    /repo/korapy-tui --version | grep -q "(api [0-9][0-9]* schema [0-9][0-9]*)"
