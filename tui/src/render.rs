@@ -339,12 +339,12 @@ mod tests {
     }
 
     /// The peek pane alone at the three spec widths (80, 120 and
-    /// the 60-column full-screen fallback): the committed screens for
-    /// this ticket. The Home-composed screens land with T2's layout
-    /// in a follow-up after both tickets merge. The pane carries no
-    /// glyphs, so the unicode render is already ASCII-clean: the
-    /// ascii test below pins that instead of blessing duplicate
-    /// files.
+    /// the 60-column full-screen fallback), in unicode and ASCII: the
+    /// committed screens for this ticket. The Home-composed screens
+    /// land with T2's layout in a follow-up after both tickets merge.
+    /// The pane carries no glyphs, so the ASCII screens match the
+    /// unicode bytes; the ascii-clean test below keeps that promise
+    /// pinned between reblesses.
     fn peek_screen_app() -> App {
         use crate::model::{PeekDoc, PeekLine};
         let mut app = App::default();
@@ -421,10 +421,33 @@ mod tests {
     }
 
     #[test]
+    fn peek_screen_at_80_columns_ascii() {
+        let mut terminal = backend(80, 24);
+        render_peek_screen(&mut terminal, &peek_screen_app());
+        check_snapshot("peek-80x24-ascii.txt", &rendered(&terminal));
+    }
+
+    #[test]
+    fn peek_screen_at_120_columns_ascii() {
+        let mut terminal = backend(120, 40);
+        render_peek_screen(&mut terminal, &peek_screen_app());
+        check_snapshot("peek-120x40-ascii.txt", &rendered(&terminal));
+    }
+
+    #[test]
+    fn peek_screen_at_60_columns_fullscreen_ascii() {
+        let mut terminal = backend(60, 20);
+        render_peek_screen(&mut terminal, &peek_screen_app());
+        check_snapshot("peek-60x20-ascii.txt", &rendered(&terminal));
+    }
+
+    #[test]
     fn peek_screens_stay_ascii_clean() {
         // The peek pane prints words only, no glyphs: the unicode
-        // render at every spec width is already ASCII, so no
-        // separate ASCII screen can drift from it.
+        // render at every spec width is already ASCII, which is why
+        // the ASCII screens above match the unicode bytes. This guard
+        // keeps that promise pinned, so a rebless can never commit a
+        // non-ASCII "ASCII" screen.
         for (width, height) in [(80, 24), (120, 40), (60, 20)] {
             let mut terminal = backend(width, height);
             render_peek_screen(&mut terminal, &peek_screen_app());

@@ -217,10 +217,12 @@ pub fn sync_shown(snapshot: Option<&Snapshot>, selected: Option<&str>, state: &m
 /// The worker's ask for one tick: the target to keep fresh, or `None`
 /// for zero calls. The pane polls only while it is on screen: the
 /// full-screen agent view always shows it, while on Home it is live
-/// only with peek focus (a hidden pane makes zero calls). An API
-/// refusal already drops the snapshot, so a refused server resolves
-/// to no target here with no extra check.
+/// only with peek focus (a hidden pane makes zero calls). No
+/// snapshot means no calls on either screen: an API refusal drops
+/// the snapshot, so a refused server stays quiet here even while the
+/// pane is paused on a held target.
 pub fn ask_for(app: &App) -> Option<PeekTarget> {
+    app.snapshot.as_ref()?;
     match app.screen {
         Screen::Home => {
             if app.home.focus != Pane::Peek {
@@ -933,15 +935,40 @@ mod tests {
 
     #[test]
     fn ask_after_a_refusal_costs_zero_calls() {
-        // A mid-run API-major change drops the snapshot in `update`, so
-        // a refused server resolves to no target here with no extra
-        // check: the arm stays a focus gate plus the plain resolve.
+        // A mid-run API-major change drops the snapshot in `update`,
+        // and no snapshot means no calls: the arm stays a focus gate
+        // plus the plain resolve, with the snapshot check first.
         let mut app = app_with_selection_on(Screen::Home);
         app.snapshot = None;
         app.footer = Some(crate::app::Footer::ApiMismatch {
             line: "refused".to_string(),
         });
         assert_eq!(ask_for(&app), None);
+    }
+
+    #[test]
+    fn ask_while_paused_with_no_snapshot_costs_zero_calls() {
+        // Paused on a held target when the refusal drops the snapshot:
+        // the held target alone must not cost a call on either
+        // screen.
+        for screen in [Screen::Home, Screen::Agent] {
+            let mut app = app_with_selection_on(screen);
+            app.peek.following = false;
+            app.peek.shown = Some(PeekTarget {
+                repo: "repo-b".to_string(),
+                number: 7,
+                role: None,
+            });
+            app.snapshot = None;
+            app.footer = Some(crate::app::Footer::ApiMismatch {
+                line: "refused".to_string(),
+            });
+            assert_eq!(
+                ask_for(&app),
+                None,
+                "paused refusal stays quiet on {screen:?}"
+            );
+        }
     }
 
     #[test]

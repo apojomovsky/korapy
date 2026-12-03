@@ -420,13 +420,18 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
             Vec::new()
         }
         Some(Action::Refetch) => {
-            // T3: an explicit refresh refetches the peek pane too
-            // while it has a target to show; the worker owns the
-            // follow cadence otherwise, so a poll costs zero peek
-            // calls.
+            // T3: an explicit refresh refetches the peek pane too,
+            // but only while the pane is on screen: the worker
+            // drains the refresh slot unconditionally, so parking a
+            // hidden target would cost a call the ticket forbids. A
+            // hidden pane costs zero peek calls, even on `r`.
             let mut effects = vec![Effect::FetchSnapshot];
-            if let Some((repo, number, role)) = app.selected_parts() {
-                effects.push(Effect::FetchPeek { repo, number, role });
+            if let Some(target) = peek::ask_for(app) {
+                effects.push(Effect::FetchPeek {
+                    repo: target.repo,
+                    number: target.number,
+                    role: target.role,
+                });
             }
             effects
         }
@@ -941,8 +946,11 @@ mod tests {
 
     #[test]
     fn r_refetches_the_peek_pane_while_it_has_a_target() {
+        // The pane is on screen (peek focus): the explicit refresh
+        // parks a peek fetch beside the snapshot poll.
         let mut app = app_with_snapshot();
         app.snapshot = Some(snapshot_with_agent("agent-a9", "repo-a", 41, "worker"));
+        app.home.focus = Pane::Peek;
         let effects = press(&mut app, "r");
         assert_eq!(effects.len(), 2);
         assert_eq!(effects[0], Effect::FetchSnapshot);
@@ -954,6 +962,31 @@ mod tests {
             }
             other => panic!("an explicit refresh refetches peek, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn r_costs_zero_peek_calls_while_the_pane_is_hidden() {
+        // Home with the list focused hides the peek pane: `r` polls
+        // the snapshot only, and the worker it wakes parks nothing
+        // to drain.
+        let mut app = app_with_snapshot();
+        app.snapshot = Some(snapshot_with_agent("agent-a9", "repo-a", 41, "worker"));
+        assert_eq!(app.home.focus, Pane::NeedsYou);
+        assert_eq!(
+            press(&mut app, "r"),
+            vec![Effect::FetchSnapshot],
+            "a hidden pane makes zero peek calls, even on `r`"
+        );
+    }
+
+    #[test]
+    fn r_refetches_peek_on_the_agent_screen() {
+        // The full-screen agent view always shows the pane, so `r`
+        // refetches peek there whatever holds Home's focus.
+        let mut app = app_with_snapshot();
+        app.snapshot = Some(snapshot_with_agent("agent-a9", "repo-a", 41, "worker"));
+        app.screen = Screen::Agent;
+        assert_eq!(press(&mut app, "r").len(), 2);
     }
 
     #[test]
