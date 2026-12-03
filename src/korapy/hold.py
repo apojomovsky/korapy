@@ -50,7 +50,7 @@ def labels_held(labels, hold_label=HOLD_LABEL):
 
 
 def window_or_default(max_age_s):
-    """The hold window in seconds, or the default when unreadable or non-positive. Pure.
+    """The hold window in seconds, or the default when unreadable, NaN, or non-positive. Pure.
 
     The one normalization every attention layer shares: the snapshot
     collector, the dashboard derivation and `attention` below all read
@@ -60,7 +60,7 @@ def window_or_default(max_age_s):
     """
     if isinstance(max_age_s, bool) or not isinstance(max_age_s, (int, float)):
         return DEFAULT_HOLD_MAX_AGE_S
-    if max_age_s <= 0:
+    if not max_age_s > 0:
         return DEFAULT_HOLD_MAX_AGE_S
     return max_age_s
 
@@ -79,7 +79,7 @@ def attention(items, *, hold_label=HOLD_LABEL, max_age_s=DEFAULT_HOLD_MAX_AGE_S,
     in for held time), and an unreadable timestamp never flags. A row
     both high and old reads `"priority high"`. Returns `{"ref",
     "reason"}` dicts sorted by ref. An unreadable `max_age_s` reads as
-    the default window (see `window_or_default`); a zero or negative
+    the default window (see `window_or_default`); a zero, negative, or NaN
     window reads as the default too. Without `now` only the high-priority
     rows flag.
     """
