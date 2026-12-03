@@ -271,8 +271,8 @@ class Tracker(Protocol):
         ``max_calls`` stopped the listing early, in which case the
         index is partial and callers fail closed. ``merged_since``
         None lists no closed pull requests; production callers always
-        pass the ``merged_since_for`` bound instead, so an unclaimed
-        merge still lists. A pull
+        pass the ``merged_since_for`` bound instead, so a recently
+        merged unclaimed pull still lists. A pull
         request closed without merging is filed nowhere. A failed call
         raises `TrackerError`; a rate-limit answer raises
         `TrackerRateLimited` with the seconds to wait.

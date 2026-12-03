@@ -1781,8 +1781,10 @@ def pulls_index_for(tracker_factory):
     linked ticket as `LinkedPull` rows for the pass's row building.
     The pass always bounds the closed listing (`merged_since_for`):
     with no live claim behind the tickets the cutoff is the horizon
-    behind the pass, so a recently merged pull still lists. A repo
-    with no tracker reads as no linked pulls; a tracker failure
+    behind the pass, so a recently merged pull still lists; a merge
+    older than the horizon stays unlisted even when an older claim
+    keeps it in scope. A repo with no tracker reads as no linked
+    pulls; a tracker failure
     propagates, and the pass map marks the repo's tickets unreadable
     instead of starting blind.
     """
@@ -1852,7 +1854,7 @@ def pulls_check_needed(row, *, hold_label) -> bool:
 MERGED_SINCE_HORIZON_DAYS = 30
 
 
-def merged_since_for(repo, numbers, claims_by_key, *, now: float | None) -> float:
+def merged_since_for(repo, numbers, claims_by_key, *, now: float) -> float:
     """The closed-pull listing cutoff for these tickets. Pure.
 
     The oldest live claim start behind the tickets bounds the listing,
@@ -1861,10 +1863,12 @@ def merged_since_for(repo, numbers, claims_by_key, *, now: float | None) -> floa
     falls back to the horizon behind the pass, so an unclaimed ticket
     whose pull merged recently still lists that merge instead of
     starting a fresh round on landed work. The cutoff never reaches
-    past the horizon behind the pass: history older than that costs
-    pages every pass without changing a verdict. ``now`` has no
-    default: every caller passes the pass time. A missing pass time
-    raises ``TypeError`` instead of paging history without a bound.
+    past the horizon behind the pass: a merge older than the horizon
+    stays unlisted even when an older claim keeps it in the
+    merged-pull scope, so such a ticket still starts a new round.
+    ``now`` carries the pass time and is required: a missing pass
+    time raises ``TypeError`` instead of paging history without a
+    bound.
     """
     if now is None:
         raise TypeError("merged_since_for needs the pass time: no bound without now")
@@ -1881,7 +1885,7 @@ def merged_since_for(repo, numbers, claims_by_key, *, now: float | None) -> floa
     return max(oldest, now - MERGED_SINCE_HORIZON_DAYS * 86400)
 
 
-def linked_pulls_map(keys, index_for, *, max_calls, errors=None, claims_by_key=None, now=None):
+def linked_pulls_map(keys, index_for, *, max_calls, errors=None, claims_by_key=None, now: float):
     """{(repo, number): linked pulls} for these tickets, one listing per repo.
 
     The pass's one linked-pull source: the row builders (eligibility
@@ -1898,9 +1902,10 @@ def linked_pulls_map(keys, index_for, *, max_calls, errors=None, claims_by_key=N
     unreadable ticket is recorded there, so the rows built from the
     map can name the cause. `max_calls` caps the listing calls for the
     pass: repos past the cap map to None with a "pulls lookup
-    limited" cause. `now` carries the pass time and is required: the
-    closed-pull listing is always bounded by it, and an omitted one
-    fails instead of paging history unbounded.
+    limited" cause. `now` carries the pass time and is required
+    (keyword-only, no default): the closed-pull listing is always
+    bounded by it, and an omitted one fails instead of paging history
+    unbounded.
     Returns (found, calls, limited).
     """
     by_repo: dict = {}
@@ -2711,8 +2716,10 @@ def _gate_all(
     None reads every row as unclaimed) scopes the merged-pull check to
     merges newer than the claim start, and bounds the closed-pull
     listing to the same cutoff (the horizon behind the pass when
-    nothing is claimed), so every merge the scope could fire on is
-    listed. `review_by_key` ({(repo, number): recorded in review}
+    nothing is claimed), so every merge newer than both the claim
+    start and the horizon is listed; a merge older than the horizon
+    stays unlisted even when an older claim keeps it in scope, and
+    such a ticket still starts. `review_by_key` ({(repo, number): recorded in review}
     from `board_review_keys`, None reads every row as no recorded
     review) carries the board's stored Status verdict onto the rows,
     so a pulls-less pass (a plan, which never contacts the tracker)

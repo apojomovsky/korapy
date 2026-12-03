@@ -1385,10 +1385,18 @@ class MergedSinceTest(unittest.TestCase):
         )
         self.assertEqual(seen, {"app": now - 86400})
 
+    def test_the_pass_time_is_a_required_keyword(self):
+        for func in (drive.merged_since_for, drive.linked_pulls_map):
+            param = inspect.signature(func).parameters["now"]
+            self.assertIs(param.kind, inspect.Parameter.KEYWORD_ONLY)
+            self.assertIs(param.default, inspect.Parameter.empty)
+        with self.assertRaises(TypeError):
+            drive.merged_since_for("app", [7], {("app", 7): 2000.0}, now=None)  # ty: ignore[invalid-argument-type]
+
     def test_an_omitted_now_fails_instead_of_paging_history(self):
         seen: dict = {}
         with self.assertRaises(TypeError):
-            drive.linked_pulls_map(
+            drive.linked_pulls_map(  # ty: ignore[missing-argument]
                 [("app", 7)],
                 self.listing(seen),
                 max_calls=20,
@@ -1397,7 +1405,7 @@ class MergedSinceTest(unittest.TestCase):
         # The cutoff never computed, so the listing never ran.
         self.assertEqual(seen, {})
         with self.assertRaises(TypeError):
-            drive.linked_pulls_map(
+            drive.linked_pulls_map(  # ty: ignore[missing-argument]
                 [("app", 7)],
                 self.listing(seen),
                 max_calls=20,
@@ -1686,6 +1694,41 @@ class MergedScopeTest(unittest.TestCase):
         gated = gate(entry(number=7, row_=row_))
         self.assertEqual((gated.verdict, gated.code), ("skip", "row"))
         self.assertIn("merged", gated.reason)
+
+    def test_a_merge_older_than_the_horizon_stays_unlisted(self):
+        # The listing cutoff is capped at the horizon behind the pass,
+        # so a merge newer than an older claim (in the merged-pull
+        # scope) but older than the horizon never reaches the row: the
+        # gate still starts a fresh round. This pins the documented
+        # horizon bound; the listing double drops merged pulls older
+        # than the cutoff the way the real adapter does.
+        now = 9_000_000.0
+        claim_at = now - 60 * 86400
+        merge_at = now - 40 * 86400
+        pull = LinkedPull(number=9, state="merged", updated_at=merge_at, merged_at=merge_at)
+
+        def index_for(repo, budget, *, merged_since=None):
+            self.assertEqual(merged_since, now - drive.MERGED_SINCE_HORIZON_DAYS * 86400)
+            assert merged_since is not None
+            kept = tuple(item for item in (pull,) if item.updated_at >= merged_since)
+            return {7: kept}, 2, True
+
+        found, _, _ = drive.linked_pulls_map(
+            [("app", 7)],
+            index_for,
+            max_calls=20,
+            claims_by_key={("app", 7): claim_at},
+            now=now,
+        )
+        self.assertEqual(found[("app", 7)], ())
+        (row_,) = eligibility.rows_from_items(
+            [board_item(number=7, agent="drive-host-1-x")],
+            pulls_by_key=found,
+            claims_by_key={("app", 7): claim_at},
+        )
+        gated = gate(entry(number=7, kind="fix", row_=row_))
+        self.assertEqual((gated.verdict, gated.kind, gated.code), ("fix", "fix", ""))
+        self.assertNotIn("merged", gated.reason)
 
     def test_the_pull_times_reach_the_row(self):
         (row_,) = self.scoped_rows(self.MERGE_AT)

@@ -513,12 +513,14 @@ class GithubTracker:
         ``merged_since`` is not None, pages the closed pull requests
         newest first and files each merged one updated since
         ``merged_since`` the same way, stopping at the first page
-        older than the cutoff: older merges predate every live claim,
-        so the scope could never fire on them. ``merged_since`` None
+        older than the cutoff: the cutoff is the oldest live claim
+        start capped at the horizon behind the pass, so a merge older
+        than the horizon stays unlisted even when an older claim
+        keeps it in scope. ``merged_since`` None
         lists no closed pull requests, so the repo costs no extra
         call; production callers always pass the
-        ``merged_since_for`` bound instead, so an unclaimed merge
-        still lists. A pull request closed without
+        ``merged_since_for`` bound instead, so a recently merged
+        unclaimed pull still lists. A pull request closed without
         merging is filed nowhere: its ticket still needs its round, so
         readers see it exactly as they saw no pull at all. Pages until
         a short page ends the list, like the feed, or ``max_calls``
