@@ -270,6 +270,20 @@ class RedactionTest(unittest.TestCase):
     def test_first_word_is_verbatim_and_plain_second_word_kept(self):
         self.assertEqual(ghshim.short_argv(["pr", "list", "--state", "open"]), ["pr", "list"])
 
+    def test_leading_globals_are_stripped_before_logging(self):
+        for argv, want in (
+            (["--repo", "o/r", "pr", "merge", "12"], ["pr", "merge"]),
+            (["-R", "o/r", "pr", "merge", "12"], ["pr", "merge"]),
+            (["--repo=o/r", "pr", "merge", "12"], ["pr", "merge"]),
+            (["-Ro/r", "pr", "merge", "12"], ["pr", "merge"]),
+            (["--hostname", "example.com", "pr", "view", "12"], ["pr", "view"]),
+            (["--repo", "o/r", "auth", "status"], ["auth", "status"]),
+            (["--repo", "o/r", "api", "graphql"], ["api", "graphql"]),
+        ):
+            with self.subTest(argv=argv):
+                self.assertEqual(ghshim.short_argv(argv), want)
+        self.assertEqual(ghshim.short_argv(["--repo", "o/r"]), [])
+
     def test_appended_line_carries_no_tokens_or_bodies(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "gh-calls.jsonl")
@@ -371,6 +385,16 @@ class ShapeTest(unittest.TestCase):
         self.assertEqual(ghshim.shape_for(argv), "node")
         argv = ["api", "graphql", "-fquery={ node(id:$i){ id } }"]
         self.assertEqual(ghshim.shape_for(argv), "node")
+
+    def test_graphql_behind_a_leading_global_keeps_its_shape(self):
+        for argv in (
+            ["--repo", "o/r", "api", "graphql", "-f", "query={ viewer { login } }"],
+            ["-Ro/r", "api", "graphql", "-f", "query={ viewer { login } }"],
+            ["--repo=o/r", "api", "graphql", "-f", "query={ viewer { login } }"],
+            ["--hostname", "example.com", "api", "graphql", "-f", "query={ viewer { login } }"],
+        ):
+            with self.subTest(argv=argv):
+                self.assertEqual(ghshim.shape_for(argv), "viewer")
 
     def test_appended_line_carries_shape_but_no_query_text(self):
         query = "query($o:String!){ user(login:$o){ projectV2(number:1) { id } } }"
