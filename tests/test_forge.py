@@ -1740,6 +1740,156 @@ class VerbForgeCallerTagTest(unittest.TestCase):
         self.assertEqual(self.threads_caller(drivehub.in_pass_forge()), "drive-merge")
 
 
+class ReviewThreadsPriorityTest(unittest.TestCase):
+    """The merge gate's GraphQL read draws the forge's bucket class.
+
+    Loop forges stop at the reserve; agent and forge-action forges
+    spend it, so a ready merge never defers a pass for want of a
+    review-threads read. The default stays loop; every verb and
+    in-pass forge below spends the agent share.
+    """
+
+    def threads_priority(self, forge_adapter):
+        seen = {}
+
+        def fake_graphql(query, **kwargs):
+            seen.update(kwargs)
+            return threads_data(decision="APPROVED")
+
+        with mock.patch.object(gh, "graphql_with_reset_wait", side_effect=fake_graphql):
+            threads = forge_adapter.review_threads("acme/lib", 7)
+        self.assertFalse(threads.change_requested)
+        return seen.get("priority")
+
+    def test_default_forge_reads_on_the_loop_share(self):
+        from tests.test_board_fields import FakePacer
+
+        run = GraphqlRun(threads_data(decision="APPROVED"))
+        adapter = ghforge.GithubForge(run, pacer=FakePacer(), graphql_run=run)
+        self.assertEqual(self.threads_priority(adapter), gh.LOOP_PRIORITY)
+
+    def test_agent_forge_read_spends_the_reserve(self):
+        from tests.test_board_fields import FakePacer
+
+        run = GraphqlRun(threads_data(decision="APPROVED"))
+        adapter = ghforge.GithubForge(
+            run, pacer=FakePacer(), graphql_run=run, priority=gh.AGENT_PRIORITY
+        )
+        self.assertEqual(self.threads_priority(adapter), gh.AGENT_PRIORITY)
+
+
+class VerbForgePriorityTest(unittest.TestCase):
+    """Every verb and in-pass forge reads review threads on the agent share.
+
+    One test per production forge with a recording fake: dropping one
+    `priority` argument silently returns merges to the loop share, so
+    each wiring pins the class its review read draws.
+    """
+
+    def threads_priority(self, forge_adapter):
+        seen = {}
+
+        def fake_graphql(query, **kwargs):
+            seen.update(kwargs)
+            return threads_data(decision="APPROVED")
+
+        with mock.patch.object(gh, "graphql_with_reset_wait", side_effect=fake_graphql):
+            threads = forge_adapter.review_threads("acme/lib", 7)
+        self.assertFalse(threads.change_requested)
+        return seen.get("priority")
+
+    def test_merge_forge_reads_on_the_agent_share(self):
+        from korapy import mergecli
+
+        self.assertEqual(self.threads_priority(mergecli._production_forge()), gh.AGENT_PRIORITY)
+
+    def test_bounded_merge_forge_reads_on_the_agent_share(self):
+        from korapy import mergecli
+
+        self.assertEqual(self.threads_priority(mergecli._production_forge(0)), gh.AGENT_PRIORITY)
+
+    def test_gc_forge_reads_on_the_agent_share(self):
+        from korapy import gccli
+
+        self.assertEqual(self.threads_priority(gccli._production_forge()), gh.AGENT_PRIORITY)
+
+    def test_review_forge_reads_on_the_agent_share(self):
+        from korapy import reviewcli
+
+        self.assertEqual(self.threads_priority(reviewcli._production_forge()), gh.AGENT_PRIORITY)
+
+    def test_new_forge_reads_on_the_agent_share(self):
+        from korapy import new
+
+        self.assertEqual(self.threads_priority(new._production_forge()), gh.AGENT_PRIORITY)
+
+    def test_github_forge_reads_on_the_agent_share(self):
+        from korapy import trackers
+
+        self.assertEqual(self.threads_priority(trackers.production_forge()), gh.AGENT_PRIORITY)
+
+    def test_drive_forge_reads_on_the_agent_share(self):
+        from korapy import drivehub
+
+        self.assertEqual(self.threads_priority(drivehub.in_pass_forge()), gh.AGENT_PRIORITY)
+
+    def test_http_github_forge_reads_on_the_agent_share(self):
+        from korapy import trackers
+        from korapy.github import transport as ghtransport
+
+        class FakeTransport:
+            def __call__(self, args, **kwargs):
+                raise AssertionError("review read must go through graphql_with_reset_wait")
+
+        with mock.patch.object(ghtransport, "http_selected", return_value=True):
+            with mock.patch.object(ghtransport, "HttpTransport", return_value=FakeTransport()):
+                forged = trackers.production_forge()
+        self.assertEqual(self.threads_priority(forged), gh.AGENT_PRIORITY)
+
+    def test_http_drive_forge_reads_on_the_agent_share(self):
+        from korapy import drivehub
+
+        class FakeTransport:
+            def __call__(self, args, **kwargs):
+                raise AssertionError("review read must go through graphql_with_reset_wait")
+
+        forged = drivehub.in_pass_forge(
+            resolved={"github.transport": "http"}, carried=FakeTransport()
+        )
+        self.assertEqual(self.threads_priority(forged), gh.AGENT_PRIORITY)
+
+    def test_gh_drive_forge_reads_on_the_agent_share(self):
+        from korapy import drivehub
+
+        forged = drivehub.in_pass_forge(resolved={"github.transport": "gh"})
+        self.assertEqual(self.threads_priority(forged), gh.AGENT_PRIORITY)
+
+    def test_agent_review_read_reaches_the_bucket(self):
+        """End to end: the merge forge's review read acquires as agent."""
+
+        from korapy import mergecli
+
+        priorities = []
+
+        class RecordingPacer:
+            def acquire(self, cost=gh.GRAPHQL_CALL_COST, resource=None, priority=None):
+                priorities.append((resource, priority))
+
+            def cooldown(self, seconds):
+                return None
+
+            def note_reported(self, resource, remaining, reset_epoch):
+                return None
+
+        payload = json.dumps({"data": threads_data(decision="APPROVED")})
+        with mock.patch.object(gh, "_pacer", return_value=RecordingPacer()):
+            with mock.patch.object(gh, "run", return_value=payload):
+                with mock.patch.object(gh, "_default_budget_s", return_value=0):
+                    threads = mergecli._production_forge().review_threads("acme/lib", 7)
+        self.assertFalse(threads.change_requested)
+        self.assertEqual(priorities, [("graphql", gh.AGENT_PRIORITY)])
+
+
 class FakeForgeReadsTest(unittest.TestCase):
     def test_review_threads_default_clear(self):
         fake = FakeForge(pulls=[make_pr()])
