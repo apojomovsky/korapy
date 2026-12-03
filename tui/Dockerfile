@@ -8,9 +8,11 @@ FROM rust@sha256:8e8cf8f7fd54a2d23d5a743b3a03f56e26b6c774276c33fa0595111704ebb15
 # Cache isolation: the crate target dir is keyed by a hash of the
 # build inputs, passed as TUI_TARGET_CACHE_ID by the Makefile, so a
 # build never reuses artifacts compiled from another tree's
-# sources. The default keeps a bare `docker build` working on one
-# shared cache; always build through `make tui` for the keyed cache.
-ARG TUI_TARGET_CACHE_ID=korapy-tui-target
+# sources. The arg defaults to empty and the build step refuses to
+# run cargo without it, so a bare `docker build` fails with a
+# message naming `make tui` instead of reusing another tree's
+# cache; always build through `make tui`.
+ARG TUI_TARGET_CACHE_ID=
 
 # The build context is tui/; the crate lives at /repo/tui so the
 # repo-relative test paths (fixture, web words table, web home view,
@@ -39,6 +41,8 @@ ENV CARGO_BUILD_JOBS=2
 # than slim, rebuild it there with `make tui`.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,id=$TUI_TARGET_CACHE_ID,target=/repo/tui/target \
+    test -n "$TUI_TARGET_CACHE_ID" || \
+      { echo "TUI_TARGET_CACHE_ID is empty; build through 'make tui'" >&2; exit 1; } && \
     cargo fetch --locked && \
     cargo test --locked --offline && \
     cargo build --locked --offline --release && \

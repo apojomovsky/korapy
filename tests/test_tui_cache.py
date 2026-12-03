@@ -6,7 +6,9 @@ one cache, and cargo's mtime freshness can hand a build the
 artifacts (and test binaries) of another worktree's sources. The
 guard below pins the fix: the target mount carries an id from a
 build arg the Makefile derives from the build inputs, while both
-Docker recipes pass the same build arguments.
+Docker recipes pass the same build arguments. A bare `docker build`
+without the arg fails in the build step instead of reusing another
+tree's cache.
 """
 
 import re
@@ -68,13 +70,19 @@ class TuiCacheIsolation(unittest.TestCase):
         assert mount_id is not None
         self.assertIn(CACHE_ARG, mount_id)
 
-    def test_the_build_arg_declares_a_nonempty_default(self):
-        """A bare `docker build` still runs, on one shared cache."""
+    def test_a_bare_build_fails_closed_without_the_key(self):
+        """No key arg, no cargo: the default is empty and guarded."""
         text = DOCKERFILE.read_text(encoding="utf-8")
-        match = re.search(rf"^ARG\s+{CACHE_ARG}=(\S+)\s*$", text, re.MULTILINE)
+        match = re.search(rf"^ARG\s+{CACHE_ARG}=(\S*)\s*$", text, re.MULTILINE)
         self.assertIsNotNone(match)
         assert match is not None
-        self.assertTrue(match.group(1).strip())
+        self.assertEqual(match.group(1).strip(), "")
+        guard = f'test -n "${CACHE_ARG}"'
+        self.assertIn(guard, text)
+        chained = re.search(r"exit 1; \} &&\s*\\\n\s*cargo fetch", text)
+        self.assertIsNotNone(chained)
+        assert chained is not None
+        self.assertLess(text.index(guard), chained.start())
 
     def test_the_registry_cache_stays_shared(self):
         """Crates are content-addressed, so the registry needs no key."""
@@ -82,14 +90,31 @@ class TuiCacheIsolation(unittest.TestCase):
             if mount.get("target") == "/usr/local/cargo/registry":
                 self.assertNotIn("id", mount)
 
-    def test_an_unkeyed_target_mount_fails_closed(self):
-        """The ticket's failing shape: a shared mount has no guard."""
-        text = (
-            "RUN --mount=type=cache,target=/usr/local/cargo/registry \\\n"
-            "    --mount=type=cache,target=/repo/tui/target \\\n"
-            "    cargo test --locked --offline"
-        )
-        self.assertIsNone(target_mount_id(text))
+
+def key_input_paths(text):
+    """The `find` roots the Makefile hashes for the cache key."""
+    match = re.search(r"^TUI_IMAGE_INPUTS\s*=\s*\$\(shell find (.+?) -type f", text, re.MULTILINE)
+    if match is None:
+        raise AssertionError("Makefile has no TUI_IMAGE_INPUTS find list")
+    return match.group(1).split()
+
+
+def uncovered_key_inputs(carried, inputs):
+    """Carried paths no key input covers, in either direction.
+
+    A key input covers a carried dir it sits under (a file the key
+    names inside a copied tree) as well as a carried path under a
+    key input dir, so either spelling of the same tree stays green.
+    """
+    missing = set()
+    for path in carried:
+        if any(
+            path == root or path.startswith(root + "/") or root.startswith(path + "/")
+            for root in inputs
+        ):
+            continue
+        missing.add(path)
+    return missing
 
 
 class TuiCacheKey(unittest.TestCase):
@@ -116,10 +141,18 @@ class TuiCacheKey(unittest.TestCase):
         self.assertEqual(len(re.findall(rf"^{CACHE_ARG}\s*=", text, re.MULTILINE)), 1)
         self.assertNotIn("cargo clean", text)
 
-    def test_a_dropped_input_leaves_the_key(self):
-        """Forgetting `tui/src` in the key fails instead of sharing."""
-        inputs = "tui/Cargo.toml tui/Cargo.lock tui/tests"
-        self.assertNotIn("tui/src", inputs.split())
+    def test_every_carried_path_is_covered_by_the_key(self):
+        """The reverse direction: no image input escapes the hash."""
+        carried = contract.dockerfile_carried(DOCKERFILE.read_text(encoding="utf-8"))
+        inputs = key_input_paths(MAKEFILE.read_text(encoding="utf-8"))
+        self.assertEqual(uncovered_key_inputs(carried, inputs), set())
+
+    def test_a_new_copy_without_a_key_input_fails(self):
+        """A new image input lands in the key or fails here first."""
+        text = DOCKERFILE.read_text(encoding="utf-8") + "COPY extra.json ./\n"
+        carried = contract.dockerfile_carried(text)
+        inputs = key_input_paths(MAKEFILE.read_text(encoding="utf-8"))
+        self.assertEqual(uncovered_key_inputs(carried, inputs), {"tui/extra.json"})
 
 
 class TuiCacheArgs(unittest.TestCase):
@@ -135,11 +168,6 @@ class TuiCacheArgs(unittest.TestCase):
         for target in ("tui", "tui-check"):
             with self.subTest(target=target):
                 self.assertIn("$(TUI_BUILD_ARGS)", contract.make_recipe(target))
-
-    def test_a_recipe_without_the_shared_args_fails(self):
-        """A recipe passing its own flags is the drift this pins."""
-        recipe = "docker buildx build -f tui/Dockerfile --target build tui\n"
-        self.assertNotIn("$(TUI_BUILD_ARGS)", recipe)
 
 
 if __name__ == "__main__":

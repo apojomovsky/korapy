@@ -571,9 +571,11 @@ never share compiled artifacts while an unchanged tree rebuilds
 warm in seconds; the registry mount stays unkeyed because crates
 are content-addressed; `make tui` and the image stage of
 `make tui-check` pass the same build arg through one shared
-Makefile variable, and a bare `docker build` without the arg falls
-back to one shared cache, so image builds always go through make;
-cache entries for old trees linger until `docker builder prune`;
+Makefile variable, and a bare `docker build` without the arg
+fails in the build step with a message naming `make tui`, so image
+builds always go through make; cache entries for old trees are
+left to the host's existing builder-cache hygiene, never a
+host-wide prune on a shared host;
 `cargo test --offline --locked` after the first fetch;
 `make tui-check` also runs `cargo fmt --check` and clippy with
 warnings as errors, plus the image's own test stage when Docker is
