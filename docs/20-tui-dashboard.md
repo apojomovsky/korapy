@@ -568,7 +568,12 @@ arg, which the Makefile sets to `korapy-tui-target-` plus the first
 `tui/tests`, the dashboard fixture, and the web words and home
 files the image copies in), so two trees with different sources
 never share compiled artifacts while an unchanged tree rebuilds
-warm in seconds; the registry mount stays unkeyed because crates
+warm in about a second (measured: 54s for a first build under a
+fresh key, about 1s for `make tui` end to end once warm); a
+cross-tree check (an image built from a tree with one extra test,
+then the clean tree rebuilt with that cache present) ran 353 tests
+for the poisoned tree and 352 for the clean tree, matching host
+`cargo test` for the clean tree (332 lib plus 20 bin); the registry mount stays unkeyed because crates
 are content-addressed; `make tui` and the image stage of
 `make tui-check` pass the same build arg through one shared
 Makefile variable, and a bare `docker build` without the arg
