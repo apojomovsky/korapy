@@ -141,6 +141,12 @@ class TuiCacheKey(unittest.TestCase):
         self.assertEqual(len(re.findall(rf"^{CACHE_ARG}\s*=", text, re.MULTILINE)), 1)
         self.assertNotIn("cargo clean", text)
 
+    def test_key_inputs_exist_on_disk(self):
+        """A renamed input root fails here, not as a weaker key."""
+        for root in key_input_paths(MAKEFILE.read_text(encoding="utf-8")):
+            with self.subTest(root=root):
+                self.assertTrue((ROOT / root).exists(), f"key input missing: {root}")
+
     def test_every_carried_path_is_covered_by_the_key(self):
         """The reverse direction: no image input escapes the hash."""
         carried = contract.dockerfile_carried(DOCKERFILE.read_text(encoding="utf-8"))
