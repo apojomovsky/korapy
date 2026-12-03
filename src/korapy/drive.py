@@ -2737,26 +2737,30 @@ def milestone_first_for(registered):
 
 
 def ready_labels_for(registered):
-    """Per-project `board.ready` label: `{name: label}`. Pure lookup.
+    """Per-project `board.ready` label: `({name: label}, {name: error})`. Pure lookup.
 
     The one resolver for a pass: `_gate_all` resolves once and passes
     each project's value to its policy, so the setting never resolves
     twice two ways in one pass. An empty label reads as opted out: the
     policy selects as before. A project whose settings fail to load is
-    left out of the map, like the area configs: the pre-pass skips it
+    left out of the labels map and named in the errors map (its
+    `SettingsError`), like the area configs: the pre-pass skips it
     instead of reading it as opted out and spending pulls lookups its
-    rows never use, and the main loop skips it too (reporting the same
-    file through the quota read, or through the skip itself when quotas
-    were pre-seeded), so this reader adds no second problem for it.
+    rows never use, and the main loop skips it too reporting the
+    already-captured error (or the same file through the quota read
+    when quotas were not pre-seeded), so this reader adds no second
+    problem for it.
     """
-    labels = {}
+    labels: dict = {}
+    errors: dict = {}
     for project in registered:
         try:
             resolved = settings.load(root=project.root)
-        except settings.SettingsError:
+        except settings.SettingsError as problem:
+            errors[project.name] = problem
             continue
         labels[project.name] = resolved["board.ready"]
-    return labels
+    return labels, errors
 
 
 def hold_labels_for(registered):
@@ -2866,6 +2870,7 @@ def _gate_all(
     driven,
     area_configs=None,
     ready_labels=None,
+    ready_errors=None,
     branch_green=None,
     hold_labels=None,
     hold_disagreements=None,
@@ -2988,7 +2993,9 @@ def _gate_all(
     if area_configs is None:
         area_configs = area_configs_for(registered)
     if ready_labels is None:
-        ready_labels = ready_labels_for(registered)
+        ready_labels, ready_errors = ready_labels_for(registered)
+    if ready_errors is None:
+        ready_errors = {}
     if hold_labels is None:
         hold_labels, resolved = hold_labels_for(registered)
         if hold_disagreements is None:
@@ -3096,15 +3103,16 @@ def _gate_all(
                 problems.append(f"korapy drive: {problem}")
                 continue
         if project.name not in ready_labels:
-            # Settings failed to load after quotas were seeded: a
-            # live pass reports the same file through the quota read
-            # above and never reaches here, so surface the failure
-            # for the pre-seeded path instead of reading the project
-            # as opted out and dispatching its unlabelled tickets.
-            try:
-                settings.load(root=project.root)
-            except settings.SettingsError as problem:
-                problems.append(f"korapy drive: {problem}")
+            # Settings failed to load: a live pass reports the same
+            # file through the quota read above and never reaches here,
+            # so surface the already-captured failure for the
+            # pre-seeded path instead of reading the project as opted
+            # out and dispatching its unlabelled tickets. The error
+            # comes from the one `ready_labels_for` snapshot, never a
+            # second load, so the report always matches the gating
+            # decision even when the file changed mid-pass.
+            if project.name in ready_errors:
+                problems.append(f"korapy drive: {ready_errors[project.name]}")
             else:
                 problems.append(
                     f"korapy drive: project {project.name} is missing "
