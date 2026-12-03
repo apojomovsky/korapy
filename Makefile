@@ -116,7 +116,7 @@ changelog: ## Regenerate only the Unreleased section of CHANGELOG.md from the hi
 	uv run --script scripts/changelog.py update --relative-links
 
 tui: ## Build the TUI binary in Docker (docs/20)
-	docker buildx build -f tui/Dockerfile --load \
+	uv run --locked $(LANE_TESTS) docker buildx build -f tui/Dockerfile --load \
 		--build-context fixture=docs/assets \
 		--build-context words=src/korapy/web/next \
 		--target build -t korapy-tui:local tui
@@ -126,4 +126,4 @@ tui: ## Build the TUI binary in Docker (docs/20)
 		code=$$?; docker rm "$$id" >/dev/null; exit $$code
 
 tui-check: ## The Rust gate: fmt, clippy as errors, tests
-	cd tui && cargo fmt --check && CARGO_BUILD_JOBS=2 cargo clippy --locked -- -D warnings && CARGO_BUILD_JOBS=2 cargo test --locked
+	uv run --locked $(LANE_TESTS) sh -c 'cd tui && cargo fmt --check && CARGO_BUILD_JOBS=2 cargo clippy --locked --offline -- -D warnings && CARGO_BUILD_JOBS=2 cargo test --locked --offline'

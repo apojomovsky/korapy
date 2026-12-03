@@ -56,6 +56,29 @@ class TuiReleaseExport(unittest.TestCase):
         self.assertIn("tui/target/korapy-tui", text)
 
 
+class TuiLane(unittest.TestCase):
+    """The Rust build runs under the host test lane (docs/20, section 7)."""
+
+    def test_make_tui_builds_under_the_test_lane(self):
+        """`make tui` takes the lane before compiling in Docker."""
+        text = MAKEFILE.read_text(encoding="utf-8")
+        match = re.search(r"^tui:.*\n((?:\t.*\n)+)", text, re.MULTILINE)
+        self.assertIsNotNone(match)
+        assert match is not None
+        self.assertIn("$(LANE_TESTS)", match.group(1))
+
+    def test_make_tui_check_runs_under_the_test_lane_offline(self):
+        """`make tui-check` queues on the lane and stays offline."""
+        text = MAKEFILE.read_text(encoding="utf-8")
+        match = re.search(r"^tui-check:.*\n((?:\t.*\n)+)", text, re.MULTILINE)
+        self.assertIsNotNone(match)
+        assert match is not None
+        recipe = match.group(1)
+        self.assertIn("$(LANE_TESTS)", recipe)
+        self.assertIn("--offline", recipe)
+        self.assertIn("--locked", recipe)
+
+
 class TuiBuiltFor(unittest.TestCase):
     def test_the_rust_constants_match_the_server(self):
         """The TUI builds for this API and schema, exactly."""

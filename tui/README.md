@@ -54,9 +54,9 @@ in `tui/src/constants.rs` match `serve.API_VERSION` and
 
 ## Install
 
-Installing is a separate step from building, and an approval gate:
-one approval covers one install of one built binary on one host,
-and a rebuilt binary is a new install.
+Installing is a separate step from building, and a maintainer
+approval gate: one maintainer approval covers one install of one
+built binary on one host, and a rebuilt binary is a new install.
 
 Copy the built binary to a directory already on the operator's
 PATH:
