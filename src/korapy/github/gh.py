@@ -1297,6 +1297,26 @@ def pacer_cooldown_remaining() -> float:
         return 0.0
 
 
+def default_branch(owner: str, repo: str, gh_run=None, cache=None) -> str:
+    """Default branch of ``owner/repo`` from the REST repo object.
+
+    The REST field is ``default_branch`` (snake case). ``""`` when the
+    answer is empty; a failed read raises, and the caller picks the
+    fallback. ``cache`` is a per-pass dict keyed by ``owner/repo``:
+    a hit costs no call, and only non-empty answers are stored. The
+    default-branch gate is the only caller: one repo-object read per
+    repository per pass, shared through the pass forge's cache.
+    """
+    key = f"{owner}/{repo}"
+    if cache is not None and cache.get(key):
+        return cache[key]
+    out = (gh_run or run)(["api", f"repos/{key}", "--jq", ".default_branch"])
+    branch = (out or "").strip()
+    if branch and cache is not None:
+        cache[key] = branch
+    return branch
+
+
 def normalize_pr_body(body: str) -> str:
     """Replace literal ``\\n`` escapes with real newlines.
 
