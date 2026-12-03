@@ -119,19 +119,9 @@ changelog: ## Regenerate only the Unreleased section of CHANGELOG.md from the hi
 # shared by `tui` and `tui-check` so the two Docker recipes agree.
 TUI_BUILD_CONTEXTS = --build-context fixture=docs/assets --build-context words=src/korapy/web/next
 
-# The target-dir cache key: every file compiled or read into the
-# image build, hashed so two trees with different sources never
-# share compiled artifacts (docs/20, section 7). The registry cache
-# stays shared: crates are content-addressed.
-TUI_IMAGE_INPUTS = $(shell find tui/Cargo.toml tui/Cargo.lock tui/README.md tui/src tui/tests docs/assets/dashboard-fixture.json src/korapy/web/next/words.js src/korapy/web/next/home.js -type f | LC_ALL=C sort)
-TUI_TARGET_CACHE_ID = korapy-tui-target-$(shell sha256sum $(TUI_IMAGE_INPUTS) | sha256sum | cut -c1-16)
-# Shared by `tui` and `tui-check` so the two Docker recipes agree.
-TUI_BUILD_ARGS = --build-arg TUI_TARGET_CACHE_ID=$(TUI_TARGET_CACHE_ID)
-
 tui: ## Build the TUI binary in Docker (docs/20)
 	uv run --locked $(LANE_TESTS) docker buildx build -f tui/Dockerfile --load \
 		$(TUI_BUILD_CONTEXTS) \
-		$(TUI_BUILD_ARGS) \
 		--target build -t korapy-tui:local tui
 	mkdir -p tui/target
 	id=$$(docker create korapy-tui:local) && \
@@ -142,5 +132,5 @@ tui: ## Build the TUI binary in Docker (docs/20)
 
 tui-check: ## The Rust gate: fmt, clippy as errors, tests, the image test stage when Docker is available, and the pty smoke test
 	uv run --locked $(LANE_TESTS) sh -c 'cd tui && cargo fmt --check && CARGO_BUILD_JOBS=2 cargo clippy --locked --offline -- -D warnings && CARGO_BUILD_JOBS=2 cargo test --locked --offline'
-	uv run --locked $(LANE_TESTS) sh -c 'command -v docker >/dev/null || { echo "tui-check: no docker on this host, image stage skipped"; exit 0; }; docker buildx build -f tui/Dockerfile $(TUI_BUILD_CONTEXTS) $(TUI_BUILD_ARGS) --target build tui'
+	uv run --locked $(LANE_TESTS) sh -c 'command -v docker >/dev/null || { echo "tui-check: no docker on this host, image stage skipped"; exit 0; }; docker buildx build -f tui/Dockerfile $(TUI_BUILD_CONTEXTS) --target build tui'
 	uv run --locked $(LANE_TESTS) python -m unittest tests.test_tui_smoke -v
