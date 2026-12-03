@@ -1065,6 +1065,24 @@ class PaginationTest(unittest.TestCase):
             ["repos/acme/app/issues?state=all&sort=updated&direction=asc&per_page=2"],
         )
 
+    def test_changes_exact_multiple_costs_no_second_walk(self):
+        # A listing whose total is an exact multiple of the page size
+        # ends in a terminal empty page: only the pages that returned
+        # entries count, so no second walk runs for nothing.
+        self.pages("acme/app", [item_payload(1), item_payload(2)], [])
+        found, _ = self.adapter.changes("acme/app", None)
+        self.assertEqual([item.number for item in found], [1, 2])
+        base = "repos/acme/app/issues?state=all&sort=updated&direction=asc&per_page=2"
+        self.assertEqual(self.gh.paths(), [base, f"{base}&page=2"])
+
+    def test_items_exact_multiple_costs_no_second_walk(self):
+        # Like the feed: an exact-multiple resync listing ends in a
+        # terminal empty page, which must not trigger a second walk.
+        self.pages("acme/app", [item_payload(1), item_payload(2)], [])
+        self.assertEqual([item.number for item in self.adapter.items("acme/app")], [1, 2])
+        base = "repos/acme/app/issues?state=all&sort=updated&direction=asc&per_page=2"
+        self.assertEqual(self.gh.paths(), [base, f"{base}&page=2"])
+
     def test_multipage_walk_without_shift_unions_and_keeps_newest_cursor(self):
         self.pages(
             "acme/app",
