@@ -42,8 +42,7 @@ pub fn is_dimmed(missed: u32) -> bool {
 fn error_of<T>(name: &str, section: &Option<Section<T>>) -> Option<(String, Option<String>)> {
     match section {
         Some(Section::Error { error }) => {
-            let error = clean(error);
-            let error = if error.is_empty() { None } else { Some(error) };
+            let error = error.as_deref().map(clean).filter(|text| !text.is_empty());
             Some((name.to_string(), error))
         }
         _ => None,
@@ -70,6 +69,16 @@ fn card_line(
     format!("{label}: {}", words::NOT_REPORTED)
 }
 
+/// Whether a card clause names the meter tick as its own word:
+/// `tickets`, `sticky`, `ticked` and friends name no tick, only the
+/// bare word counts (case-insensitively), so a sentence about the
+/// tick drops while any other clause survives.
+fn names_tick(clause: &str) -> bool {
+    clause
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|token| token.eq_ignore_ascii_case("tick"))
+}
+
 /// Drop the tick clause from a card sentence when the pane draws no
 /// meter for that card: a sentence about the tick must only appear
 /// where a meter is drawn, or the tick reference dangles. A sentence
@@ -78,7 +87,7 @@ fn card_line(
 fn without_tick_note(sentence: &str) -> String {
     let kept: Vec<&str> = sentence
         .split(". ")
-        .filter(|part| !part.to_lowercase().contains("tick"))
+        .filter(|part| !names_tick(part))
         .collect();
     let mut out = kept.join(". ");
     if sentence.ends_with('.') && !out.is_empty() && !out.ends_with('.') {
@@ -131,18 +140,13 @@ fn limit_lines(snapshot: &Snapshot, meter_drawn: bool) -> [String; 4] {
     let slots_missing = error_of("capacity", &snapshot.capacity)
         .or_else(|| error_of("drive", &snapshot.drive))
         .or_else(|| error_of("resources", &snapshot.resources));
-    let github_missing = snapshot.github.as_ref().and_then(|github| {
-        let body = github.as_object()?;
-        if body.len() == 1 && body.contains_key("error") {
-            let detail = body
-                .get("error")
-                .and_then(|error| error.as_str())
-                .map(clean)
-                .filter(|text| !text.is_empty());
-            Some(("github".to_string(), detail))
-        } else {
-            None
-        }
+    // The `github` panel's bare failure body, read through the one
+    // model helper (never re-checked here), cleaned at the card.
+    let github_missing = snapshot.github_error_detail().map(|detail| {
+        let detail = detail
+            .map(|text| clean(&text))
+            .filter(|text| !text.is_empty());
+        ("github".to_string(), detail)
     });
     [
         card_line(
@@ -292,7 +296,9 @@ pub fn pipeline_line(snapshot: &Snapshot) -> String {
     let Some(rows) = rows else {
         return format!("{}: {}", words::PIPELINE_LABEL, words::NOT_REPORTED);
     };
-    let mut counts = [0u64; 7];
+    // Sized from the stages table, never a second literal: a new
+    // stage compiles into a wider count, and `zip` can never drop it.
+    let mut counts = vec![0u64; words::STAGES.len()];
     for row in rows {
         let stage = row
             .get("stage")
@@ -428,6 +434,25 @@ mod t4_tests {
             None,
             "a lone tick clause leaves no sentence"
         );
+        assert_eq!(
+            card_sentence(
+                Some("Room for 4 more agents. 2 tickets wait on a limit."),
+                false
+            )
+            .as_deref(),
+            Some("Room for 4 more agents. 2 tickets wait on a limit."),
+            "tickets is no tick, got nothing dropped"
+        );
+        assert_eq!(
+            card_sentence(Some("The sticky queue holds. Ticked off the list."), false).as_deref(),
+            Some("The sticky queue holds. Ticked off the list."),
+            "sticky and ticked name no tick"
+        );
+        assert_eq!(
+            card_sentence(Some("Room for 4 more agents. The Tick marks 90%."), false).as_deref(),
+            Some("Room for 4 more agents."),
+            "the bare word drops in any case"
+        );
     }
 
     #[test]
@@ -532,6 +557,31 @@ mod t4_tests {
         assert!(
             provider_meters(&doc, false).is_empty(),
             "no reading means no meter"
+        );
+    }
+
+    #[test]
+    fn an_errored_github_panel_reads_as_the_github_note() {
+        // The card keeps the limits sentence while the panel reads;
+        // when the sentence is gone the panel's bare failure body
+        // reads as the card's note, through the one model helper.
+        let mut doc = fixture_with("github", serde_json::json!({"error": "boom"}));
+        if let Some(limits) = doc.limits.as_mut() {
+            limits.github.so_what = None;
+        }
+        let [_, github, _, _] = limit_lines(&doc, false);
+        assert_eq!(
+            github, "github: Data problem: The github section could not be read: boom",
+            "github card names its note, got {github:?}"
+        );
+        let mut unstringed = fixture_with("github", serde_json::json!({"error": 500}));
+        if let Some(limits) = unstringed.limits.as_mut() {
+            limits.github.so_what = None;
+        }
+        let [_, github, _, _] = limit_lines(&unstringed, false);
+        assert_eq!(
+            github, "github: Data problem: The github section could not be read.",
+            "a non-string body names no detail, got {github:?}"
         );
     }
 

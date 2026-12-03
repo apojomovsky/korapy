@@ -27,6 +27,11 @@ pub struct HomeState {
     /// The viewport height a half-screen motion covers, mirrored
     /// from the terminal size through `Event::Resize`.
     pub view_height: usize,
+    /// The viewport width the Tab cycle probes, mirrored from the
+    /// terminal size through `Event::Resize` beside the height: Tab
+    /// skips a pane that draws no block at the current size, and the
+    /// probe needs the real width to answer.
+    pub view_width: usize,
     /// Whether the `?` help overlay is open.
     pub show_help: bool,
 }
@@ -38,6 +43,7 @@ impl Default for HomeState {
             focus: Pane::NeedsYou,
             need_cursor: 0,
             view_height: 20,
+            view_width: 80,
             show_help: false,
         }
     }
@@ -551,6 +557,69 @@ fn focus_prev(pane: Pane) -> Pane {
     }
 }
 
+/// Whether Tab may park focus on the pane: the pane draws a block at
+/// the current size. The probe runs the real frame with the candidate
+/// focus, so the answer can never drift from what the screen shows.
+/// Row counts never depend on the glyph set or the footer age (both
+/// change text, never lines), so the probe fixes those and varies
+/// only the focus. `Peek` draws no pane until T3 and never takes
+/// focus; Needs you and Running now always draw at least a title
+/// (their fallback rows with no snapshot), while Limits hides when
+/// the body leaves it zero rows.
+fn pane_draws(
+    pane: Pane,
+    state: &HomeState,
+    snapshot: Option<&Snapshot>,
+    selected: Option<&str>,
+) -> bool {
+    if pane == Pane::Peek {
+        return false;
+    }
+    let mut probe = state.clone();
+    probe.focus = pane;
+    let height = state.view_height.min(u16::MAX as usize) as u16;
+    let frame = home_frame(
+        &probe,
+        snapshot,
+        selected,
+        0,
+        state.view_width.min(u16::MAX as usize) as u16,
+        height,
+        false,
+    );
+    match pane {
+        Pane::NeedsYou => !frame.needs_title.is_empty(),
+        Pane::Agents => !frame.agents_title.is_empty(),
+        Pane::Limits => !frame.limits_title.is_empty(),
+        Pane::Peek => false,
+    }
+}
+
+/// Step focus along the Tab cycle, skipping a pane that draws no
+/// block at the current size. At most a full cycle is tried; when no
+/// pane draws (the help overlay hides every block) the immediate
+/// next keeps today's behaviour and Tab still moves.
+fn advance_focus(
+    state: &HomeState,
+    selected: Option<&str>,
+    snapshot: Option<&Snapshot>,
+    step: fn(Pane) -> Pane,
+) -> Pane {
+    let first = step(state.focus);
+    let mut candidate = first;
+    for _ in 0..2 {
+        if pane_draws(candidate, state, snapshot, selected) {
+            return candidate;
+        }
+        candidate = step(candidate);
+    }
+    if pane_draws(candidate, state, snapshot, selected) {
+        candidate
+    } else {
+        first
+    }
+}
+
 /// Move the focused list by `delta` rows, clamped to its ends. The
 /// agent selection keys on ids, never row indexes; the needs-you
 /// cursor keys on the sent item order. Peek and Limits scrolling
@@ -649,8 +718,12 @@ pub fn on_action(
             state.fold_ended = !state.fold_ended;
             ensure_selection(state, selected, snapshot);
         }
-        Action::FocusNext => state.focus = focus_next(state.focus),
-        Action::FocusPrev => state.focus = focus_prev(state.focus),
+        Action::FocusNext => {
+            state.focus = advance_focus(state, selected.as_deref(), snapshot, focus_next);
+        }
+        Action::FocusPrev => {
+            state.focus = advance_focus(state, selected.as_deref(), snapshot, focus_prev);
+        }
         Action::JumpNeeds => state.focus = Pane::NeedsYou,
         Action::JumpAgents => state.focus = Pane::Agents,
         // Peek draws no pane until T3: the `gp` jump stays quiet
@@ -1415,6 +1488,52 @@ mod tests {
     }
 
     #[test]
+    fn tab_skips_a_limits_pane_that_draws_no_block() {
+        // The N1 mirror: an overflowing snapshot at a small size
+        // leaves the body no rows for Limits (the wide columns fill
+        // it), so Tab must skip it instead of parking focus where no
+        // rule can show.
+        let text = std::fs::read_to_string(repo_root().join("docs/assets/dashboard-fixture.json"))
+            .expect("fixture reads");
+        let mut value: serde_json::Value = serde_json::from_str(&text).expect("fixture parses");
+        for n in 0..30 {
+            value["agents"]
+                .as_array_mut()
+                .expect("agents read as an array")
+                .push(
+                    serde_json::json!({"id": format!("agent-overflow-{n}"), "status": "running"}),
+                );
+        }
+        let doc: Snapshot = serde_json::from_value(value).expect("overflow parses");
+        let mut state = HomeState::default();
+        // The app mirrors the terminal size into the state on
+        // Resize; the Tab probe reads the same mirror.
+        state.view_width = 100;
+        state.view_height = 10;
+        let hidden = home_frame(&state, Some(&doc), None, 0, 100, 10, false);
+        assert!(
+            hidden.limits_title.is_empty(),
+            "limits really draws nothing here, got {:?}",
+            hidden.limits_title
+        );
+        let mut selected = None;
+        state.focus = Pane::Agents;
+        on_action(&mut state, &mut selected, Some(&doc), Action::FocusNext);
+        assert_eq!(state.focus, Pane::NeedsYou, "Tab skips the hidden Limits");
+        on_action(&mut state, &mut selected, Some(&doc), Action::FocusPrev);
+        assert_eq!(state.focus, Pane::Agents, "Shift-Tab skips it back");
+        // And the framed screen still carries exactly one focus rule.
+        for pane in [Pane::NeedsYou, Pane::Agents] {
+            state.focus = pane;
+            let frame = home_frame(&state, Some(&doc), selected.as_deref(), 0, 100, 10, false);
+            let rules = usize::from(frame.needs_rule.is_some())
+                + usize::from(frame.agents_rule.is_some())
+                + usize::from(frame.limits_rule.is_some());
+            assert_eq!(rules, 1, "{pane:?} still marks one rule");
+        }
+    }
+
+    #[test]
     fn za_unfolds_and_folds_the_ended_rows() {
         let doc = fixture_doc();
         let mut state = state_on_agents();
@@ -1738,10 +1857,10 @@ mod tests {
         assert!(data_problems(&doc).is_empty());
         let mut broken = fixture_doc();
         broken.agents = Some(Section::Error {
-            error: "boom".to_string(),
+            error: Some("boom".to_string()),
         });
         broken.needs_you = Some(Section::Error {
-            error: "boom".to_string(),
+            error: Some("boom".to_string()),
         });
         let lines = data_problems(&broken);
         assert_eq!(lines.len(), 2, "got {lines:?}");

@@ -241,11 +241,13 @@ pub fn update(app: &mut App, event: Event) -> Vec<Effect> {
             app.quit = true;
             vec![Effect::Quit(0)]
         }
-        Event::Resize { height, .. } => {
+        Event::Resize { width, height } => {
             // The renderer learns the same size from the terminal;
             // the state mirrors it here so `Ctrl-d`/`Ctrl-u`/PgDn/PgUp
-            // move half of the real screen, not the default.
+            // move half of the real screen, not the default, and so
+            // the Tab cycle can skip a pane that draws no block.
             app.home.view_height = (height as usize).max(1);
+            app.home.view_width = (width as usize).max(1);
             Vec::new()
         }
     }
@@ -1081,6 +1083,7 @@ mod tests {
         app.home.focus = crate::layout::Pane::Agents;
         app.home.fold_ended = false;
         assert_eq!(app.home.view_height, 20, "the default before any size");
+        assert_eq!(app.home.view_width, 80, "the default before any size");
         assert_eq!(
             update(
                 &mut app,
@@ -1092,6 +1095,7 @@ mod tests {
             Vec::new()
         );
         assert_eq!(app.home.view_height, 12);
+        assert_eq!(app.home.view_width, 80);
         assert_eq!(press(&mut app, "Ctrl-d"), Vec::new());
         assert_eq!(
             app.selected.as_deref(),
