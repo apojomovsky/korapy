@@ -779,6 +779,22 @@ class PacerChargeTest(unittest.TestCase):
             with self.assertRaises(gh.GhError):
                 pacer.acquire(cost=1.0)
 
+    def test_take_floors_the_shared_tally_at_minus_capacity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pacer = gh.GraphqlPacer(
+                os.path.join(tmp, "pacing.json"), capacity=2.0, max_wait_s=0.0, now=lambda: 1000.0
+            )
+            # Debt on one resource (floored at -capacity by charge)
+            # must not let a take on the other push the shared tally
+            # below the floor.
+            pacer.charge(4.0)
+            pacer.acquire(cost=2.0, resource="core", priority=gh.AGENT_PRIORITY)
+            with open(os.path.join(tmp, "pacing.json")) as handle:
+                state = json.load(handle)
+            self.assertEqual(state["tokens"], -2.0)
+            self.assertEqual(state["core_tokens"], 0.0)
+            self.assertEqual(state["graphql_tokens"], -2.0)
+
 
 class NoteReportedTest(unittest.TestCase):
     def make_pacer(self, tmp, **kwargs):
@@ -1182,6 +1198,100 @@ class DriveCallLogTest(unittest.TestCase):
         self.assertEqual(rec["caller"], "drive")
         self.assertTrue(rec["throttled"])
         self.assertNotEqual(rec["exit"], 0)
+
+    def test_graphql_gh_error_logs_one_unthrottled_line(self):
+        before = self._record_count()
+        pacer = HeaderCaptureTest.RecordingPacer()
+
+        def run(args, **kwargs):
+            raise gh.GhError("other", "boom")
+
+        with self.assertRaises(gh.GhError):
+            gh.graphql("query { viewer { login } }", run=run, pacer=pacer)
+        (rec,) = self._new_records(before)
+        self.assertEqual(rec["caller"], "drive")
+        self.assertEqual(rec["shape"], "viewer")
+        self.assertNotEqual(rec["exit"], 0)
+        self.assertFalse(rec["throttled"])
+
+    def test_graphql_generic_error_logs_one_unthrottled_line(self):
+        before = self._record_count()
+        pacer = HeaderCaptureTest.RecordingPacer()
+
+        def run(args, **kwargs):
+            raise RuntimeError("boom")
+
+        with self.assertRaises(RuntimeError):
+            gh.graphql("query { viewer { login } }", run=run, pacer=pacer)
+        (rec,) = self._new_records(before)
+        self.assertEqual(rec["caller"], "drive")
+        self.assertNotEqual(rec["exit"], 0)
+        self.assertFalse(rec["throttled"])
+
+    def test_graphql_errors_payload_rate_limit_logs_throttled(self):
+        before = self._record_count()
+        pacer = HeaderCaptureTest.RecordingPacer()
+        payload = json.dumps(
+            {
+                "data": None,
+                "errors": [{"type": "RATE_LIMITED", "message": "API rate limit exceeded"}],
+            }
+        )
+
+        def run(args, **kwargs):
+            return payload
+
+        with self.assertRaises(gh.GhError) as caught:
+            gh.graphql("query { viewer { login } }", run=run, pacer=pacer)
+        self.assertEqual(caught.exception.kind, "unavailable")
+        (rec,) = self._new_records(before)
+        self.assertEqual(rec["caller"], "drive")
+        self.assertNotEqual(rec["exit"], 0)
+        self.assertTrue(rec["throttled"])
+
+    def test_graphql_errors_payload_logs_unthrottled(self):
+        before = self._record_count()
+        pacer = HeaderCaptureTest.RecordingPacer()
+        payload = json.dumps({"data": None, "errors": [{"message": "bad field"}]})
+
+        def run(args, **kwargs):
+            return payload
+
+        with self.assertRaises(gh.GhError) as caught:
+            gh.graphql("query { viewer { login } }", run=run, pacer=pacer)
+        self.assertEqual(caught.exception.kind, "other")
+        (rec,) = self._new_records(before)
+        self.assertEqual(rec["caller"], "drive")
+        self.assertNotEqual(rec["exit"], 0)
+        self.assertFalse(rec["throttled"])
+
+    def test_graphql_missing_data_logs_failure(self):
+        before = self._record_count()
+        pacer = HeaderCaptureTest.RecordingPacer()
+
+        def run(args, **kwargs):
+            return "{}"
+
+        with self.assertRaises(gh.GhError):
+            gh.graphql("query { viewer { login } }", run=run, pacer=pacer)
+        (rec,) = self._new_records(before)
+        self.assertEqual(rec["caller"], "drive")
+        self.assertNotEqual(rec["exit"], 0)
+        self.assertFalse(rec["throttled"])
+
+    def test_paced_run_generic_error_logs_one_unthrottled_line(self):
+        before = self._record_count()
+        pacer = HeaderCaptureTest.RecordingPacer()
+
+        def run(args, **kwargs):
+            raise RuntimeError("boom")
+
+        with self.assertRaises(RuntimeError):
+            gh.paced_run(["api", "x"], run=run, pacer=pacer)
+        (rec,) = self._new_records(before)
+        self.assertEqual(rec["caller"], "drive")
+        self.assertNotEqual(rec["exit"], 0)
+        self.assertFalse(rec["throttled"])
 
     def test_two_callers_share_one_log(self):
         from korapy import drivehub, trackers

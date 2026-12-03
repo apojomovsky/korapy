@@ -602,8 +602,11 @@ class GraphqlPacer:
         short = max(cost - state[key], 0.0)
         if short > 0.0:
             return short * 60.0 / self.refill_per_min
-        state["tokens"] -= cost
-        state[key] -= cost
+        # The debt stays bounded, like `charge`: debt another resource
+        # left (a charge floors the shared tally too) must not let a
+        # take here push it below the floor.
+        state["tokens"] = max(-self.capacity, state["tokens"] - cost)
+        state[key] = max(-self.capacity, state[key] - cost)
         return 0.0
 
     def _update(self, change) -> float:
@@ -1003,7 +1006,7 @@ def graphql(
             throttled=False,
         )
         raise
-    if payload.get("errors"):
+    if isinstance(payload, dict) and payload.get("errors"):
         errors = payload["errors"]
         text = json.dumps(errors)
         # Structured first: a RATE_LIMITED entry is rate limited even
@@ -1029,6 +1032,19 @@ def graphql(
             throttled=False,
         )
         raise GhError("other", text)
+    if not isinstance(payload, dict) or "data" not in payload:
+        # A valid-JSON body with neither `data` nor `errors` is a
+        # failure, and it must log as one instead of crashing after
+        # a success line.
+        _log_call(
+            args,
+            caller=caller,
+            shape=None,
+            exit_code=1,
+            duration_s=time.monotonic() - start,
+            throttled=False,
+        )
+        raise GhError("other", json.dumps(payload))
     _log_call(
         args,
         caller=caller,
