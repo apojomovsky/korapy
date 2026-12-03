@@ -98,7 +98,12 @@ def rolling_audit_limit(root=None) -> int:
     `root` adds the ops root's project file to the host setting;
     without one only the host setting resolves. A broken setting
     raises `settings.SettingsError`, so callers fail the pass as a
-    configuration error instead of silently changing the budget.
+    configuration error instead of silently changing the budget. The
+    fail-fast is deliberate, not an oversight: settings resolve
+    atomically, so one broken value fails every settings load and a
+    per-site fallback to `AUDIT_PER_PASS` could not keep any pass
+    alive past its next load; the typo surfaces once, named, at exit
+    4. Callers report the error instead of raising past their caller.
     """
     return settings.load(root=root)["sync.audit_per_pass"]
 

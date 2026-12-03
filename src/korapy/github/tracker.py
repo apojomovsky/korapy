@@ -507,8 +507,10 @@ class GithubTracker:
         mid-walk jumps to the tail and shifts the later offsets by one,
         so the first walk skips one item that would sit below the
         advanced cursor for good; the second walk runs on the settled
-        order and delivers it. A single-page walk costs no second walk,
-        and a failed re-walk fails closed, never partial. A first
+        order and delivers it. A single-page walk costs no second walk;
+        a multi-page walk costs one extra full walk (up to about twice
+        the page reads), and a failed re-walk fails closed, never
+        partial. A first
         sync (no cursor) lists everything on the agent class, like a
         resync: it waits for refill instead of failing at the loop
         reserve, so a fresh project syncs in one step; incremental
@@ -539,10 +541,10 @@ class GithubTracker:
         item updated mid-walk jumps to the tail and shifts the later
         offsets by one, so the first walk skips one item the resync
         would then wrongly mark absent. A single-page listing costs no
-        second walk. The listing runs on the agent class: a resync
-        takes what it needs (a listing of N pages costs about N
-        points) and waits for refill up to the pacing cap instead of
-        failing at the loop reserve.
+        second walk; a multi-page listing of N pages costs up to about
+        2N points for the extra full walk. The listing runs on the
+        agent class: a resync takes what it needs and waits for refill
+        up to the pacing cap instead of failing at the loop reserve.
         """
         found, multi_page = self._walk(repo, None, priority=AGENT_PRIORITY)
         if multi_page:
