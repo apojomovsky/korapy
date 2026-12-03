@@ -18,6 +18,7 @@ use korapy_tui::client::{Client, ClientError, SnapshotFetch};
 use korapy_tui::constants::{self, BUILT_API_VERSION, POLL_BACKOFF_MAX_S, POLL_S_DEFAULT};
 use korapy_tui::render::{self, footer_line};
 use korapy_tui::terminal::{self, TerminalGuard};
+use korapy_tui::theme::{self, Theme};
 use korapy_tui::words;
 
 /// Startup configuration from the version 1 flags.
@@ -269,6 +270,7 @@ fn decode_key(key: crossterm::event::KeyEvent) -> Option<String> {
         KeyCode::Char('c' | 'C') if ctrl => Some("Ctrl-C".to_string()),
         KeyCode::Char('d' | 'D') if ctrl => Some("Ctrl-d".to_string()),
         KeyCode::Char('u' | 'U') if ctrl => Some("Ctrl-u".to_string()),
+        KeyCode::Backspace if !ctrl => Some("Backspace".to_string()),
         KeyCode::Char(c) if !ctrl => Some(c.to_string()),
         _ => None,
     }
@@ -315,18 +317,19 @@ fn run_plain_poll(client: &Client, app: &mut App) {
     }
 }
 
-/// The `--plain` line and exit code for a finished app state:
+/// The `--plain` print and exit code for a finished app state:
 /// the refusal line on an API mismatch (exit 0, like the startup
-/// refusal), the wrong-token sentence when the snapshot poll said
-/// 401 (exit 3), the as-of line with data (exit 0), else the
-/// down/never line (exit 3). The wrong-token check sits before the
-/// empty-screen fallthrough so a 401 never prints as down.
-fn plain_result(app: &App) -> (String, i32) {
+/// refusal), the Home view once as plain lines with data (exit 0),
+/// the wrong-token sentence when the snapshot poll said 401
+/// (exit 3), else the down/never line (exit 3). The wrong-token
+/// check sits before the empty-screen fallthrough so a 401 never
+/// prints as down.
+fn plain_result(app: &App, ascii: bool) -> (String, i32) {
     if matches!(app.footer, Some(Footer::ApiMismatch { .. })) {
         return (footer_line(app), 0);
     }
     if app.snapshot.is_some() {
-        return (footer_line(app), 0);
+        return (render::plain_lines(app, ascii).join("\n"), 0);
     }
     if matches!(app.footer, Some(Footer::WrongToken)) {
         return (words::WRONG_TOKEN.to_string(), 3);
@@ -334,11 +337,13 @@ fn plain_result(app: &App) -> (String, i32) {
     (words::down_line(words::NEVER), 3)
 }
 
-fn run_plain(client: &Client) -> i32 {
+fn run_plain(client: &Client, ascii: bool, theme: Theme) -> i32 {
     let mut app = App {
         footer: Some(Footer::Waiting {
             addr: client.addr().to_string(),
         }),
+        ascii,
+        theme,
         ..Default::default()
     };
     match startup_version(client, &mut app) {
@@ -360,7 +365,7 @@ fn run_plain(client: &Client) -> i32 {
     // (`note_fetch` keeps it); a schema that moved between the two
     // reads re-checks the version route now, like the loop does.
     run_plain_poll(client, &mut app);
-    let (line, code) = plain_result(&app);
+    let (line, code) = plain_result(&app, ascii);
     println!("{line}");
     code
 }
@@ -385,11 +390,15 @@ fn main() {
             std::process::exit(4);
         }
     };
-    // --theme is parsed now and honored in T5.
-    let _ = config.theme;
+    // The theme flag wins, else `auto` reads `COLORFGBG`; the ASCII
+    // set applies on `--ascii` or its automatic fallback (a
+    // non-UTF-8 locale or `TERM=linux`). Nothing is persisted: every
+    // launch re-reads the flag and the environment.
+    let theme = theme::detect_theme(&config.theme);
+    let ascii = config.ascii || theme::auto_ascii();
     let plain = config.plain || !std::io::stdout().is_terminal();
     if plain {
-        std::process::exit(run_plain(&client));
+        std::process::exit(run_plain(&client, ascii, theme));
     }
 
     terminal::install_panic_hook();
@@ -408,6 +417,8 @@ fn main() {
         footer: Some(Footer::Waiting {
             addr: client.addr().to_string(),
         }),
+        ascii,
+        theme,
         ..Default::default()
     };
     // Seed the half-screen height from the real terminal size: the
@@ -459,7 +470,7 @@ fn main() {
                 std::process::exit(3);
             }
         };
-    let _ = render::draw_home(&mut terminal, &app, config.ascii);
+    let _ = render::draw_home(&mut terminal, &app, ascii);
 
     let (tx, rx): (Sender<Event>, Receiver<Event>) = mpsc::channel();
     let (wake_tx, wake_rx): (Sender<()>, Receiver<()>) = mpsc::channel();
@@ -477,7 +488,7 @@ fn main() {
     // the terminal) before the process exits with the quit code.
     let mut quit_code: Option<i32> = None;
     'events: for event in rx {
-        let pending = render::step(&mut app, event, &mut terminal, config.ascii);
+        let pending = render::step(&mut app, event, &mut terminal, ascii);
         // Mirror the authoritative tag into the worker's slot, so a
         // manual refetch is visible to the next worker poll, and the
         // sticky refusal into the worker's mode flag.
@@ -514,7 +525,7 @@ fn main() {
         // Follow-up effects land synchronously above (a version
         // re-check rewrites the footer), so the frame redraws with
         // them before the next event.
-        let _ = render::draw_home(&mut terminal, &app, config.ascii);
+        let _ = render::draw_home(&mut terminal, &app, ascii);
     }
     drop(_guard);
     if let Some(code) = quit_code {
@@ -555,6 +566,7 @@ mod tests {
             (Char('5'), plain, "5"),
             (Enter, plain, "Enter"),
             (Esc, plain, "Esc"),
+            (Backspace, plain, "Backspace"),
             (Tab, plain, "Tab"),
             (Up, plain, "Up"),
             (Down, plain, "Down"),
@@ -917,7 +929,7 @@ mod tests {
             startup_version(&client, &mut app),
             Startup::WrongToken
         ));
-        let (line, code) = plain_result(&app);
+        let (line, code) = plain_result(&app, false);
         assert_eq!(line, words::WRONG_TOKEN);
         assert_eq!(code, 3);
         handle.join().unwrap();
@@ -940,7 +952,7 @@ mod tests {
         run_plain_poll(&client, &mut app);
         assert_eq!(app.footer, Some(Footer::WrongToken));
         assert!(app.snapshot.is_none());
-        let (line, code) = plain_result(&app);
+        let (line, code) = plain_result(&app, false);
         assert_eq!(line, words::WRONG_TOKEN);
         assert_eq!(code, 3);
         handle.join().unwrap();
@@ -958,13 +970,73 @@ mod tests {
             }),
             ..Default::default()
         };
-        assert_eq!(plain_result(&waiting), (words::down_line(words::NEVER), 3));
+        assert_eq!(
+            plain_result(&waiting, false),
+            (words::down_line(words::NEVER), 3)
+        );
         waiting.footer = Some(Footer::WrongToken);
-        assert_eq!(plain_result(&waiting), (words::WRONG_TOKEN.to_string(), 3));
+        assert_eq!(
+            plain_result(&waiting, false),
+            (words::WRONG_TOKEN.to_string(), 3)
+        );
         let refusal = words::api_mismatch_line(1, 2);
         waiting.footer = Some(Footer::ApiMismatch {
             line: refusal.clone(),
         });
-        assert_eq!(plain_result(&waiting), (refusal, 0));
+        assert_eq!(plain_result(&waiting, false), (refusal, 0));
+    }
+
+    #[test]
+    fn plain_prints_home_once_with_data_and_names_down_when_stale() {
+        // A live read prints the Home view once as plain lines
+        // (exit 0): the verdict sentence and the server-sent rows,
+        // one line per row. A stale read keeps the panes and names
+        // the down age beside them (still exit 0, the data is real).
+        let built = constants::BUILT_SCHEMA_VERSION;
+        let (addr, handle) = fake_version_then_snapshot(built, built, built, 2);
+        let client = Client::loopback(&addr).unwrap();
+        let app = plain_app(&client);
+        let (text, code) = plain_result(&app, false);
+        assert_eq!(code, 0);
+        for marker in [
+            "unknown host",
+            "Needs you",
+            "Running now",
+            "The list failed to build.",
+        ] {
+            assert!(
+                text.contains(marker),
+                "plain prints the Home view, got {text:?}"
+            );
+        }
+        assert!(
+            !text.contains("Cannot reach the server"),
+            "a live read names no down age, got {text:?}"
+        );
+        handle.join().unwrap();
+        let mut stale = app_with_stale_read();
+        stale.footer = Some(Footer::Down { age_s: 40 });
+        let (text, code) = plain_result(&stale, false);
+        assert_eq!(code, 0);
+        assert!(
+            text.contains("Cannot reach the server") && text.contains("Running now"),
+            "a stale read keeps the panes and names the down age, got {text:?}"
+        );
+    }
+
+    fn app_with_stale_read() -> App {
+        use korapy_tui::model::{FleetHeader, Snapshot};
+        let mut app = App::default();
+        app.snapshot = Some(Snapshot {
+            fleet_header: Some(FleetHeader {
+                now: Some(1000.0),
+                now_iso: Some("2026-11-07T19:42:16.000000-03:00".to_string()),
+                host: Some("host-1".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        app.footer = Some(Footer::Ok { age_s: 40 });
+        app
     }
 }

@@ -174,14 +174,43 @@ pub fn step<B: Backend>(
     pending
 }
 
+/// The `--plain` print: the Home view once as plain lines (title,
+/// verdict, chips, data-problem lines, both panes and the hint
+/// bar), plus the footer sentence when the read is not live (down,
+/// warning, wrong token). With no snapshot at all the footer line
+/// stands alone, like the waiting screen does.
+pub fn plain_lines(app: &App, ascii: bool) -> Vec<String> {
+    let ascii = ascii || app.ascii;
+    let Some(snapshot) = app.snapshot.as_ref() else {
+        return vec![footer_line(app)];
+    };
+    let age_s = app.footer_age().unwrap_or(0);
+    let mut lines = crate::home::home_lines(
+        &app.home,
+        Some(snapshot),
+        app.selected.as_deref(),
+        age_s,
+        80,
+        u16::MAX,
+        ascii,
+    );
+    match &app.footer {
+        Some(crate::app::Footer::Ok { .. }) | None => {}
+        _ => lines.push(footer_line(app)),
+    }
+    lines
+}
+
 /// Draw Home: the one real draw path. The main loop calls this after
 /// every event (snapshot answers, resizes, ticks), and the snapshot
 /// screens exercise the same function, so the pinned buffers show
 /// what the terminal shows. The header rows and the hint bar stay
 /// fixed while a pane scrolls under its cursor; when content
-/// overflows, the hint bar pins to the bottom row. Focused pane
-/// titles draw bold beside their heavy rule, so focus is never
-/// colour alone.
+/// overflows, the hint bar pins to the bottom row. A search or
+/// command prompt takes the row above the hint bar while open.
+/// Focused pane titles draw bold beside their heavy rule, so focus
+/// is never colour alone. A runtime `:ascii` joins the flag and the
+/// automatic fallback here, so the redraw honors it at once.
 pub fn draw_home<B: Backend>(
     terminal: &mut Terminal<B>,
     app: &App,
@@ -198,6 +227,11 @@ pub fn draw_home<B: Backend>(
             );
             return;
         }
+        let ascii = ascii || app.ascii;
+        let prompt = app.prompt_line();
+        // Reserve the bottom row for the hint bar, plus one more for
+        // the prompt while a search or command line is open.
+        let reserved: u16 = if prompt.is_some() { 2 } else { 1 };
         let snapshot = app.snapshot.as_ref();
         let selected = app.selected.as_deref();
         let age_s = app.footer_age().unwrap_or(0);
@@ -215,9 +249,9 @@ pub fn draw_home<B: Backend>(
             buffer.set_string(x, y, truncate_line(line, max, ascii), style);
         };
         let mut y = 0u16;
-        // Reserve the bottom row for the hint bar.
+        // Reserve the bottom rows for the prompt and the hint bar.
         for line in &fr.header {
-            if y + 1 >= height {
+            if y + reserved >= height {
                 break;
             }
             put(0, y, line, width, plain);
@@ -230,7 +264,7 @@ pub fn draw_home<B: Backend>(
             let right_x = (fr.left_width as u16) + 1;
             let right_w = width.saturating_sub(right_x);
             for index in 0..rows {
-                if y + 1 >= height {
+                if y + reserved >= height {
                     break;
                 }
                 let l = left.get(index).map(String::as_str).unwrap_or("");
@@ -258,7 +292,7 @@ pub fn draw_home<B: Backend>(
                     continue;
                 }
                 for (index, line) in block.iter().enumerate() {
-                    if y + 1 >= height {
+                    if y + reserved >= height {
                         break;
                     }
                     let style = if index == 0 && fr.focus == pane {
@@ -272,6 +306,11 @@ pub fn draw_home<B: Backend>(
             }
         }
         if height > 0 {
+            if let Some(line) = &prompt {
+                if height > 1 {
+                    put(0, height - 2, line, width, plain);
+                }
+            }
             put(0, height - 1, &fr.hint, width, plain);
         }
     })?;
@@ -786,6 +825,95 @@ mod tests {
             "too-small wraps but names the real size, got {out:?}"
         );
         check_screen("too-small-39x12.txt", &out);
+    }
+
+    #[test]
+    fn plain_lines_carry_the_verdict_rows_and_the_live_hint() {
+        // T5: `--plain` prints the Home view once as plain lines.
+        // With data the verdict sentence and the server-sent rows
+        // all reach the print; with no snapshot the footer stands
+        // alone, like the waiting screen does.
+        let mut app = App::default();
+        app.snapshot = Some(fixture_snapshot());
+        app.footer = Some(Footer::Ok { age_s: 3 });
+        app.selected = Some("agent-b2".to_string());
+        let text = plain_lines(&app, false).join("\n");
+        for marker in [
+            "7 things need you (2 running, 1 waiting, 1 held).",
+            "data as of 19:42:16, 3 s old",
+            "Needs you (7)",
+            "Running now",
+            "repo-a#41",
+            "q quit",
+        ] {
+            assert!(
+                text.contains(marker),
+                "plain carries {marker:?}, got {text:?}"
+            );
+        }
+        let mut empty = App::default();
+        empty.footer = Some(Footer::Waiting {
+            addr: "127.0.0.1:8420".to_string(),
+        });
+        assert_eq!(
+            plain_lines(&empty, false),
+            vec!["no snapshot yet (trying 127.0.0.1:8420)".to_string()]
+        );
+    }
+
+    #[test]
+    fn plain_honors_a_runtime_ascii_switch() {
+        // `:ascii` flips the app flag after startup: the plain print
+        // honors it without the flag being re-parsed.
+        let mut app = App::default();
+        app.snapshot = Some(fixture_snapshot());
+        app.footer = Some(Footer::Ok { age_s: 3 });
+        app.ascii = true;
+        let text = plain_lines(&app, false).join("\n");
+        assert!(
+            text.contains("* running"),
+            "runtime ascii reaches the plain print, got {text:?}"
+        );
+        assert!(
+            !text.contains('\u{25cf}'),
+            "no unicode glyph survives the switch, got {text:?}"
+        );
+    }
+
+    #[test]
+    fn the_prompt_line_renders_above_the_hint_bar() {
+        // While `/` search edits, the buffer shows the query on the
+        // row above the hint bar; with no query the bar sits alone
+        // on the bottom row, exactly as the pinned screens show.
+        use crate::home::HomeState;
+        let mut app = App::default();
+        app.snapshot = Some(fixture_snapshot());
+        app.footer = Some(Footer::Ok { age_s: 3 });
+        app.home = HomeState::default();
+        let mut terminal = backend(80, 24);
+        draw_home(&mut terminal, &app, false).unwrap();
+        let plain_text = rendered(&terminal);
+        let plain_out: Vec<&str> = plain_text.lines().collect();
+        assert!(
+            !plain_out[22].starts_with('/'),
+            "no prompt row without a query, got {:?}",
+            plain_out[22]
+        );
+        crate::app::update(&mut app, crate::app::Event::Key { key: "/".into() });
+        crate::app::update(&mut app, crate::app::Event::Key { key: "a".into() });
+        draw_home(&mut terminal, &app, false).unwrap();
+        let out_text = rendered(&terminal);
+        let out: Vec<&str> = out_text.lines().collect();
+        assert!(
+            out[22].starts_with("/a"),
+            "the prompt sits above the hint bar, got {:?}",
+            out[22]
+        );
+        assert!(
+            out[23].contains("quit") && out[23].contains('?'),
+            "the hint bar keeps the bottom row, got {:?}",
+            out[23]
+        );
     }
 
     #[test]

@@ -1,10 +1,10 @@
 //! The one key table: every version 1 key mapped to an action.
 //!
 //! The hint bar and the help overlay are generated from this table,
-//! so the two can never disagree. The bar lists only keys that work
-//! now (the `:` line and `/` search belong to T5, so the table rows
-//! stay mapped but out of the bar until then). Handlers live in
-//! `app`: this module only names the mapping.
+//! so the two can never disagree. The bar lists the movement set;
+//! the `/` search and `:` command line live in the help overlay and
+//! on the prompt row while open. Handlers live in `app`: this
+//! module only names the mapping.
 
 /// Where a keypress applies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -307,11 +307,11 @@ fn first_key_for(action: Action) -> &'static str {
 /// The hint bar line for one focused pane, generated from the key
 /// table: one `key words` pair per pinned row, so the bar and the
 /// help overlay can never disagree. The move pair reads its keys
-/// from the table's own move rows; the verbs are the shared words
-/// (T5 renames the bar when its `:q :theme :ascii :help` line
-/// lands). Every bar names Tab and `?`; only the Needs-you bar
-/// names Enter, because Enter stays quiet on every other pane
-/// until T3 and T4 draw theirs.
+/// from the table's own move rows; the verbs are the shared words.
+/// The `/` search and `:` command line stay in the help overlay and
+/// on the prompt row instead of the bar. Every bar names Tab and
+/// `?`; only the Needs-you bar names Enter, because Enter stays
+/// quiet on every other pane until T3 and T4 draw theirs.
 pub fn hint_bar(focus: crate::layout::Pane) -> String {
     use crate::layout::Pane;
     let back = format!(

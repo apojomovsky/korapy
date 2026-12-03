@@ -7,6 +7,30 @@ It sends only GET requests and holds no write path. The full key map
 lives in `docs/20-tui-dashboard.md` section 3; press `?` in the TUI
 for the help overlay.
 
+## Keys
+
+Search and the command line:
+
+- `/` starts incremental search, `Enter` keeps the query, `n` / `N`
+  step to the next / previous match, `Esc` cancels. Matches highlight
+  and jump; rows are never hidden or re-sorted.
+- `:` opens the command line: `:q` quits, `:theme dark|light|auto`
+  switches the theme, `:ascii` switches to the ASCII glyphs, `:help`
+  opens the help overlay, and `:42` (or `:repo-a#41`) jumps to that
+  ticket's row. `Esc` drops the line; unknown commands stay quiet.
+
+## Display
+
+- `--plain` (or a stdout that is not a tty) prints the Home view once
+  as plain lines and exits: 0 with data, 3 when the server is
+  unreachable.
+- `--ascii` uses the ASCII glyph set; a non-UTF-8 locale or
+  `TERM=linux` falls back to it automatically.
+- `--theme dark|light|auto` picks the theme (`auto` reads
+  `COLORFGBG`, defaulting to dark). `NO_COLOR` drops colour entirely;
+  the meaning stays carried by glyphs and words. Nothing is
+  persisted: every launch re-reads the flag and the environment.
+
 ## Build
 
 Building needs Docker only (no Rust toolchain on the host). From the

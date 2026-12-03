@@ -54,7 +54,8 @@ pub const NEVER: &str = "never";
 pub const NO_SNAPSHOT_YET: &str = "no snapshot yet";
 /// The move word for the generated `j/k` hint-bar pair.
 pub const MOVE_WORD: &str = "move";
-/// The hint-bar words for keys that work now (T5 adds the `:` line).
+/// The hint-bar words: the movement set. Search and the command
+/// line live in the help overlay and on the prompt row instead.
 /// Home quits on `q`, so the bar says quit, not back.
 pub const BACK_WORD: &str = "quit";
 pub const PANES_WORD: &str = "panes";
