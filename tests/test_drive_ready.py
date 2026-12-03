@@ -89,12 +89,12 @@ class ReadySettingTest(unittest.TestCase):
     def test_top_level_ready_in_the_project_file_opts_in(self):
         tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="korapy-ready-"))
         project = ready_project(tmp)
-        self.assertEqual(drive.ready_labels_for([project]), {"blue": "ready"})
+        self.assertEqual(drive.ready_labels_for([project]), ({"blue": "ready"}, {}))
 
     def test_absent_setting_reads_as_empty(self):
         tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="korapy-ready-"))
         project = plain_project(tmp)
-        self.assertEqual(drive.ready_labels_for([project]), {"blue": ""})
+        self.assertEqual(drive.ready_labels_for([project]), ({"blue": ""}, {}))
 
     def test_broken_project_file_is_left_out(self):
         # Like the area configs: a project whose settings fail to load
@@ -107,8 +107,11 @@ class ReadySettingTest(unittest.TestCase):
         with open(os.path.join(root, "korapy.toml"), "w", encoding="utf-8") as handle:
             handle.write("not = [valid toml\n")
         project = projects_mod.Project(name="blue", unit_prefix="blue-agent-", root=root)
-        self.assertEqual(drive.ready_labels_for([project]), {})
-        self.assertNotIn("blue", drive.ready_labels_for([project]))
+        labels, errors = drive.ready_labels_for([project])
+        self.assertEqual(labels, {})
+        self.assertNotIn("blue", labels)
+        self.assertIn("blue", errors)
+        self.assertIn("korapy.toml", str(errors["blue"]))
 
 
 class ReadyGateTest(unittest.TestCase):
@@ -299,6 +302,50 @@ class HoldGateTest(unittest.TestCase):
         self.assertEqual(requested, set())
         self.assertEqual(len(problems), 1)
         self.assertIn("korapy.toml", problems[0])
+
+    def test_repaired_file_reports_captured_error_not_reread(self):
+        # The main-loop skip reports the already-captured snapshot
+        # error instead of re-loading the file, so a project file
+        # repaired between the snapshot and the main loop still
+        # reports the snapshot failure the gating decision used.
+        tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="korapy-ready-repaired-"))
+        root = os.path.join(tmp, "ops", "blue")
+        os.makedirs(root)
+        with open(os.path.join(root, "korapy.toml"), "w", encoding="utf-8") as handle:
+            handle.write("not = [valid toml\n")
+        project = projects_mod.Project(
+            name="blue",
+            unit_prefix="blue-agent-",
+            root=root,
+            eligibility="korapy.policies:basic",
+        )
+        labels, errors = drive.ready_labels_for([project])
+        self.assertEqual(labels, {})
+        self.assertIn("blue", errors)
+        with open(os.path.join(root, "korapy.toml"), "w", encoding="utf-8") as handle:
+            handle.write("[drive]\nperiod = '5min'\n")
+        out = io.StringIO()
+        gated, problems, requested, _, _, _, _ = drive._gate_all(
+            [board_item("app", 7, labels=[])],
+            [project],
+            out,
+            now=2000.0,
+            live_set=frozenset(),
+            limits=admission.Limits(total=4),
+            quota_for={"blue": drive.QuotaSource(chains={}, stale_after=10**12)},
+            pool=None,
+            ledger_data={},
+            read_labels=lambda kind, repo, number: [],
+            hold_label="hold",
+            ready_labels=labels,
+            ready_errors=errors,
+            driven={"blue": frozenset({"app"})},
+        )
+        self.assertEqual(gated, [])
+        self.assertEqual(requested, set())
+        self.assertEqual(len(problems), 1)
+        self.assertIn("korapy.toml", problems[0])
+        self.assertNotIn("missing", problems[0])
 
     def test_healthy_project_missing_from_injected_map_skips_loudly(self):
         # A project absent from a hand-threaded ready map is still
