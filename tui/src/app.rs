@@ -350,6 +350,10 @@ fn step_match(app: &mut App, forward: bool) -> Vec<Effect> {
     if hits.is_empty() {
         return Vec::new();
     }
+    // A refetch can shrink the hit list under a kept query: clamp
+    // the kept index before stepping, so the prompt never reads
+    // past the list (no `(3/1)`).
+    app.search.current = app.search.current.min(hits.len() - 1);
     app.search.current = if forward {
         search::next_index(hits.len(), app.search.current)
     } else {
@@ -634,12 +638,15 @@ impl App {
     /// is active: `:buffer` while the command line edits, `/query`
     /// while search edits, and `/query (i/N)` once a query is kept
     /// for `n` / `N`. `None` keeps the screen exactly as before T5.
+    /// Every word comes from the words module; the position clamps
+    /// a kept index a refetch shrank under, so the prompt never
+    /// reads past the list.
     pub fn prompt_line(&self) -> Option<String> {
         if self.command.editing {
-            return Some(format!(":{}", self.command.buffer));
+            return Some(words::command_line(&self.command.buffer));
         }
         if self.search.editing {
-            return Some(format!("/{}", self.search.query));
+            return Some(words::search_line(&self.search.query));
         }
         if self.search.query.is_empty() {
             return None;
@@ -650,13 +657,13 @@ impl App {
             self.home.fold_ended,
         );
         if hits.is_empty() {
-            return Some(format!("/{} (no matches)", self.search.query));
+            return Some(words::search_no_match_line(&self.search.query));
         }
-        Some(format!(
-            "/{} ({}/{})",
-            self.search.query,
-            self.search.current + 1,
-            hits.len()
+        let current = self.search.current.min(hits.len() - 1);
+        Some(words::search_kept_line(
+            &self.search.query,
+            current,
+            hits.len(),
         ))
     }
 
@@ -747,6 +754,19 @@ impl App {
                 // back to the first visible row, so the cursor never
                 // points past the list.
                 home::ensure_selection(&mut self.home, &mut self.selected, self.snapshot.as_ref());
+                // A refetch can shrink the `/` hit list under a kept
+                // query: reclamp the kept match index too, so the
+                // prompt never reads past the list (no `(3/1)`).
+                let hits = search::matches_for(
+                    self.snapshot.as_ref(),
+                    &self.search.query,
+                    self.home.fold_ended,
+                );
+                self.search.current = if hits.is_empty() {
+                    0
+                } else {
+                    self.search.current.min(hits.len() - 1)
+                };
                 if changed || !matches!(self.footer, Some(Footer::SchemaWarning { .. })) {
                     self.footer = Some(Footer::Ok { age_s: 0 });
                 }
@@ -1998,6 +2018,65 @@ mod tests {
         assert!(!app.search.editing);
         assert_eq!(app.prompt_line(), None);
         assert_eq!(press(&mut app, "n"), Vec::new(), "no query, no jump");
+    }
+
+    #[test]
+    fn a_refetch_clamps_a_kept_search_index() {
+        // A kept query matches five rows; `n` twice parks the cursor
+        // on the third hit. A poll that shrinks the snapshot to one
+        // match reclamps the kept index, so the prompt reads (1/1)
+        // instead of (3/1) until the next `n` wraps.
+        use crate::layout::Pane;
+        use crate::model::{AgentRow, Section};
+        let rows: Vec<AgentRow> = (1..=5)
+            .map(|n| AgentRow {
+                id: Some(format!("agent-w{n}")),
+                repo: Some("repo-w".to_string()),
+                number: Some(n),
+                role: Some("worker".to_string()),
+                status: Some("running".to_string()),
+                ..Default::default()
+            })
+            .collect();
+        let mut app = App {
+            snapshot: Some(Snapshot {
+                agents: Some(Section::Data(rows)),
+                ..Default::default()
+            }),
+            footer: Some(Footer::Ok { age_s: 0 }),
+            selected: Some("agent-w1".to_string()),
+            ..Default::default()
+        };
+        app.home.focus = Pane::Agents;
+        app.home.fold_ended = false;
+        assert_eq!(press(&mut app, "/"), Vec::new());
+        for key in ["w", "o", "r", "k", "e", "r"] {
+            assert_eq!(press(&mut app, key), Vec::new());
+        }
+        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert_eq!(press(&mut app, "n"), Vec::new());
+        assert_eq!(press(&mut app, "n"), Vec::new());
+        assert_eq!(app.search.current, 2);
+        assert_eq!(app.prompt_line().as_deref(), Some("/worker (3/5)"));
+        let small = Snapshot {
+            agents: Some(Section::Data(vec![AgentRow {
+                id: Some("agent-w1".to_string()),
+                repo: Some("repo-w".to_string()),
+                number: Some(1),
+                role: Some("worker".to_string()),
+                status: Some("running".to_string()),
+                ..Default::default()
+            }])),
+            ..Default::default()
+        };
+        app.note_fetch(Ok(SnapshotFetch::Fresh {
+            snapshot: Box::new(small),
+            etag: None,
+        }));
+        assert_eq!(app.search.current, 0);
+        assert_eq!(app.prompt_line().as_deref(), Some("/worker (1/1)"));
+        assert_eq!(press(&mut app, "n"), Vec::new());
+        assert_eq!(app.prompt_line().as_deref(), Some("/worker (1/1)"));
     }
 
     #[test]

@@ -391,11 +391,12 @@ fn main() {
         }
     };
     // The theme flag wins, else `auto` reads `COLORFGBG`; the ASCII
-    // set applies on `--ascii` or its automatic fallback (a
-    // non-UTF-8 locale or `TERM=linux`). Nothing is persisted: every
-    // launch re-reads the flag and the environment.
+    // set applies on `--ascii`, the runtime `:ascii` switch, or its
+    // automatic fallback (a non-UTF-8 locale or `TERM=linux`),
+    // through the one resolver every draw path shares. Nothing is
+    // persisted: every launch re-reads the flag and the environment.
     let theme = theme::detect_theme(&config.theme);
-    let ascii = config.ascii || theme::auto_ascii();
+    let ascii = theme::effective_ascii(config.ascii, false);
     let plain = config.plain || !std::io::stdout().is_terminal();
     if plain {
         std::process::exit(run_plain(&client, ascii, theme));

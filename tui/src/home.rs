@@ -638,6 +638,11 @@ pub struct HomeFrame {
     pub agents_rule: Option<String>,
     /// The visible Running-now rows (scrolled to the selection).
     pub agents_rows: Vec<String>,
+    /// The active `/` query, threaded from the app state so the draw
+    /// path styles every matched span. Empty while no query is kept;
+    /// the text flattening below carries no style, so plain output
+    /// stays clean.
+    pub highlight: String,
     /// The hint bar for the focused pane.
     pub hint: String,
     /// Which pane holds focus.
@@ -765,6 +770,7 @@ pub fn home_frame(
     width: u16,
     height: u16,
     ascii: bool,
+    highlight: &str,
 ) -> HomeFrame {
     let wide = breakpoint(width, height) == Breakpoint::Wide;
     // Side by side splits 60/40 for Needs you: its why lines stop
@@ -784,6 +790,7 @@ pub fn home_frame(
             agents_title: words::AGENTS_TITLE.to_string(),
             agents_rule: None,
             agents_rows: vec![words::AGENTS_FAILED.to_string()],
+            highlight: String::new(),
             hint,
             focus: state.focus,
             side_by_side: wide,
@@ -800,6 +807,7 @@ pub fn home_frame(
             agents_title: String::new(),
             agents_rule: None,
             agents_rows: Vec::new(),
+            highlight: String::new(),
             hint,
             focus: state.focus,
             side_by_side: false,
@@ -869,6 +877,7 @@ pub fn home_frame(
             agents_title,
             agents_rule: (state.focus == Pane::Agents).then(|| focus_rule(right_width, ascii)),
             agents_rows,
+            highlight: highlight.to_string(),
             hint,
             focus: state.focus,
             side_by_side: true,
@@ -910,6 +919,7 @@ pub fn home_frame(
         agents_title,
         agents_rule: (state.focus == Pane::Agents).then(|| focus_rule(width as usize, ascii)),
         agents_rows,
+        highlight: highlight.to_string(),
         hint,
         focus: state.focus,
         side_by_side: false,
@@ -933,11 +943,18 @@ pub fn home_lines(
     width: u16,
     height: u16,
     ascii: bool,
+    highlight: &str,
 ) -> Vec<String> {
     if breakpoint(width, height) == Breakpoint::TooSmall {
         return vec![words::too_small_line(width, height)];
     }
-    home_frame(state, snapshot, selected, age_s, width, height, ascii).flatten()
+    // The text flattening carries no style: matched spans are
+    // styled in the draw path from the threaded query, so the
+    // plain print stays clean while the screen highlights.
+    home_frame(
+        state, snapshot, selected, age_s, width, height, ascii, highlight,
+    )
+    .flatten()
 }
 
 #[cfg(test)]
@@ -1234,6 +1251,7 @@ mod tests {
                     width,
                     height,
                     false,
+                    "",
                 );
                 let rules = usize::from(frame.needs_rule.is_some())
                     + usize::from(frame.agents_rule.is_some());
@@ -1384,7 +1402,7 @@ mod tests {
         let mut selected = None;
         on_action(&mut state, &mut selected, Some(&doc), Action::Help);
         assert!(state.show_help);
-        let shown = home_lines(&state, Some(&doc), None, 0, 80, 24, false).join("\n");
+        let shown = home_lines(&state, Some(&doc), None, 0, 80, 24, false, "").join("\n");
         assert!(shown.contains("every version 1 key"), "got {shown:?}");
         assert!(shown.contains("refetch"), "got {shown:?}");
         assert!(shown.contains(&hint_bar(state.focus)));
@@ -1444,7 +1462,16 @@ mod tests {
         for width in [80u16, 120u16] {
             let mut state = HomeState::default();
             state.focus = Pane::Agents;
-            let shown = home_lines(&state, Some(&doc), Some("agent-b2"), 3, width, 24, false);
+            let shown = home_lines(
+                &state,
+                Some(&doc),
+                Some("agent-b2"),
+                3,
+                width,
+                24,
+                false,
+                "",
+            );
             let text = shown.join("\n");
             assert!(
                 text.contains("7 things need you (2 running, 1 waiting, 1 held)."),
@@ -1489,7 +1516,8 @@ mod tests {
         let doc = fixture_doc();
         let state = HomeState::default();
         assert_eq!(state.focus, Pane::NeedsYou);
-        let text = home_lines(&state, Some(&doc), Some("agent-b2"), 3, 80, 24, false).join("\n");
+        let text =
+            home_lines(&state, Some(&doc), Some("agent-b2"), 3, 80, 24, false, "").join("\n");
         assert!(
             text.contains("> \u{25c6} Decision"),
             "needs-you marks its cursor, got {text:?}"
@@ -1498,7 +1526,7 @@ mod tests {
             !text.contains("> \u{25cf}"),
             "agents stays unmarked while needs-you holds focus, got {text:?}"
         );
-        let frame = home_frame(&state, Some(&doc), Some("agent-b2"), 3, 80, 24, false);
+        let frame = home_frame(&state, Some(&doc), Some("agent-b2"), 3, 80, 24, false, "");
         assert!(frame.needs_rule.is_some());
         assert!(frame.agents_rule.is_none());
         assert!(
@@ -1513,10 +1541,10 @@ mod tests {
         );
         let mut agents = HomeState::default();
         agents.focus = Pane::Agents;
-        let frame = home_frame(&agents, Some(&doc), Some("agent-b2"), 3, 80, 24, false);
+        let frame = home_frame(&agents, Some(&doc), Some("agent-b2"), 3, 80, 24, false, "");
         assert!(frame.agents_rule.is_some());
         assert!(frame.needs_rule.is_none());
-        let ascii = home_frame(&agents, Some(&doc), Some("agent-b2"), 3, 80, 24, true);
+        let ascii = home_frame(&agents, Some(&doc), Some("agent-b2"), 3, 80, 24, true, "");
         assert!(
             ascii
                 .agents_rule
@@ -1527,7 +1555,8 @@ mod tests {
             "ASCII rule mirrors the heavy run, got {:?}",
             ascii.agents_rule
         );
-        let text = home_lines(&agents, Some(&doc), Some("agent-b2"), 3, 80, 24, false).join("\n");
+        let text =
+            home_lines(&agents, Some(&doc), Some("agent-b2"), 3, 80, 24, false, "").join("\n");
         assert!(
             text.contains("> \u{25cf} running repo-b#7"),
             "agents marks the selection on its focused pane, got {text:?}"
@@ -1545,7 +1574,17 @@ mod tests {
         let doc = fixture_doc();
         let mut state = HomeState::default();
         let mut selected = None;
-        let text = home_lines(&state, Some(&doc), selected.as_deref(), 3, 80, 12, false).join("\n");
+        let text = home_lines(
+            &state,
+            Some(&doc),
+            selected.as_deref(),
+            3,
+            80,
+            12,
+            false,
+            "",
+        )
+        .join("\n");
         assert!(
             text.contains("host-1  data as of"),
             "the title row stays fixed, got {text:?}"
@@ -1558,8 +1597,17 @@ mod tests {
             on_action(&mut state, &mut selected, Some(&doc), Action::MoveDown);
         }
         assert_eq!(state.need_cursor, 6);
-        let scrolled =
-            home_lines(&state, Some(&doc), selected.as_deref(), 3, 80, 12, false).join("\n");
+        let scrolled = home_lines(
+            &state,
+            Some(&doc),
+            selected.as_deref(),
+            3,
+            80,
+            12,
+            false,
+            "",
+        )
+        .join("\n");
         assert!(
             scrolled.contains("host-1  data as of"),
             "the title row stays fixed while scrolling, got {scrolled:?}"
@@ -1590,7 +1638,7 @@ mod tests {
         let doc = fixture_doc();
         let mut state = HomeState::default();
         state.fold_ended = false;
-        let frame = home_frame(&state, Some(&doc), None, 3, 60, 20, false);
+        let frame = home_frame(&state, Some(&doc), None, 3, 60, 20, false, "");
         assert!(!frame.side_by_side);
         let lines = frame.flatten();
         assert_eq!(
@@ -1639,7 +1687,7 @@ mod tests {
         let doc = fixture_doc();
         let mut state = state_on_agents();
         let mut selected = None;
-        let shown = home_lines(&state, Some(&doc), None, 0, 50, 20, false).join("\n");
+        let shown = home_lines(&state, Some(&doc), None, 0, 50, 20, false, "").join("\n");
         assert!(
             shown.contains("  \u{2715} lost repo-a#41"),
             "the first row keeps its head line, got {shown:?}"
@@ -1652,8 +1700,17 @@ mod tests {
         // brings the next whole row into view.
         on_action(&mut state, &mut selected, Some(&doc), Action::MoveDown);
         assert_eq!(selected.as_deref(), Some("agent-b2"));
-        let scrolled =
-            home_lines(&state, Some(&doc), selected.as_deref(), 0, 50, 20, false).join("\n");
+        let scrolled = home_lines(
+            &state,
+            Some(&doc),
+            selected.as_deref(),
+            0,
+            50,
+            20,
+            false,
+            "",
+        )
+        .join("\n");
         assert!(scrolled.contains("repo-b#7"), "got {scrolled:?}");
         assert!(
             scrolled.contains("    worker 20m"),
@@ -1664,7 +1721,16 @@ mod tests {
     #[test]
     fn under_40x12_names_the_real_size() {
         let doc = fixture_doc();
-        let shown = home_lines(&HomeState::default(), Some(&doc), None, 0, 39, 12, false);
+        let shown = home_lines(
+            &HomeState::default(),
+            Some(&doc),
+            None,
+            0,
+            39,
+            12,
+            false,
+            "",
+        );
         assert_eq!(
             shown,
             vec!["terminal too small: needs 40x12, has 39x12".to_string()]
@@ -1777,8 +1843,17 @@ mod tests {
                 first.status = Some("restless\x1b".to_string());
             }
         }
-        let shown =
-            home_lines(&HomeState::default(), Some(&doc), None, 0, 120, 40, false).join("\n");
+        let shown = home_lines(
+            &HomeState::default(),
+            Some(&doc),
+            None,
+            0,
+            120,
+            40,
+            false,
+            "",
+        )
+        .join("\n");
         assert!(shown.contains("pickoption"), "got {shown:?}");
         assert!(
             shown.contains("7 things need you (2 running)."),
@@ -1857,8 +1932,17 @@ mod tests {
             })),
             ..Default::default()
         };
-        let shown =
-            home_lines(&HomeState::default(), Some(&doc), None, 0, 80, 24, false).join("\n");
+        let shown = home_lines(
+            &HomeState::default(),
+            Some(&doc),
+            None,
+            0,
+            80,
+            24,
+            false,
+            "",
+        )
+        .join("\n");
         for banned in words::BANNED {
             assert!(
                 !shown.contains(banned),

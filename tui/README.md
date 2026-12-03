@@ -17,7 +17,9 @@ Search and the command line:
 - `:` opens the command line: `:q` quits, `:theme dark|light|auto`
   switches the theme, `:ascii` switches to the ASCII glyphs, `:help`
   opens the help overlay, and `:42` (or `:repo-a#41`) jumps to that
-  ticket's row. `Esc` drops the line; unknown commands stay quiet.
+  ticket's row (a prefix like `:4` jumps to the first row whose
+  ticket contains it). `Esc` drops the line; unknown commands stay
+  quiet.
 
 ## Display
 

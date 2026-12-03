@@ -79,6 +79,30 @@ pub fn age_old(age_s: u64) -> String {
     format!("{age_s} s old")
 }
 
+/// The kept-query word when a `/` query matches nothing.
+pub const NO_MATCHES: &str = "no matches";
+
+/// The `/` prompt while the search box edits.
+pub fn search_line(query: &str) -> String {
+    format!("/{query}")
+}
+
+/// The kept `/` query with its match position (`/q (2/5)`), the
+/// position counting from one like the screen rows do.
+pub fn search_kept_line(query: &str, current: usize, total: usize) -> String {
+    format!("/{query} ({}/{total})", current + 1)
+}
+
+/// The kept `/` query with no hits.
+pub fn search_no_match_line(query: &str) -> String {
+    format!("/{query} ({NO_MATCHES})")
+}
+
+/// The `:` prompt while the command line edits.
+pub fn command_line(buffer: &str) -> String {
+    format!(":{buffer}")
+}
+
 /// The down age phrase (`40 s ago`, design 2.4).
 pub fn age_ago(age_s: u64) -> String {
     format!("{age_s} s ago")
@@ -257,6 +281,7 @@ mod tests {
             PEEK_HELD,
             TERMINAL_TOO_SMALL,
             MOVE_WORD,
+            NO_MATCHES,
         ];
         for word in table {
             for banned in BANNED {
@@ -283,6 +308,9 @@ mod tests {
             PEEK_TITLE.to_string(),
             NO_SNAPSHOT_YET.to_string(),
             UNKNOWN_HOST.to_string(),
+            search_kept_line("worker", 0, 2),
+            search_no_match_line("zzz"),
+            command_line("41"),
         ];
         for line in lines {
             for banned in BANNED {
@@ -317,6 +345,14 @@ mod tests {
         );
         assert_eq!(ended_line(1), "1 ended");
         assert_eq!(ended_line(2), "2 ended");
+    }
+
+    #[test]
+    fn t5_prompt_lines_read_exactly() {
+        assert_eq!(search_line("worker"), "/worker");
+        assert_eq!(search_kept_line("worker", 1, 5), "/worker (2/5)");
+        assert_eq!(search_no_match_line("zzz"), "/zzz (no matches)");
+        assert_eq!(command_line("41"), ":41");
     }
 
     #[test]

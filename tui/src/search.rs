@@ -124,6 +124,32 @@ pub fn matches_for(snapshot: Option<&Snapshot>, query: &str, fold_ended: bool) -
     hits
 }
 
+/// The char-index ranges of every case-insensitive occurrence of
+/// `query` in `line`, non-overlapping and in order. The draw path
+/// styles these spans bold and reversed (never colour alone), so a
+/// match reads without colour too. An empty query matches nothing.
+pub fn match_spans(line: &str, query: &str) -> Vec<(usize, usize)> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let lower_line: Vec<char> = line.to_lowercase().chars().collect();
+    let needle: Vec<char> = query.to_lowercase().chars().collect();
+    if needle.is_empty() || needle.len() > lower_line.len() {
+        return Vec::new();
+    }
+    let mut spans = Vec::new();
+    let mut at = 0;
+    while at + needle.len() <= lower_line.len() {
+        if lower_line[at..at + needle.len()] == needle[..] {
+            spans.push((at, at + needle.len()));
+            at += needle.len();
+        } else {
+            at += 1;
+        }
+    }
+    spans
+}
+
 /// Step one match forward, wrapping around the list.
 pub fn next_index(len: usize, current: usize) -> usize {
     if len == 0 {
@@ -169,12 +195,24 @@ pub fn parse_command(input: &str) -> Command {
 }
 
 /// Resolve a go-to query to a visible agent id: `42` matches number
-/// 42 in any repo, `repo-a#41` matches that ticket exactly. The first
-/// visible row in snapshot order wins, so a worker and a reviewer on
-/// one ticket resolve to the worker, like `Enter` does.
+/// 42 in any repo, `repo-a#41` matches that ticket exactly. When no
+/// row matches exactly, a fuzzy substring pass runs instead: `4`
+/// matches the first visible row whose number contains `4`, and
+/// `repo#4` matches the first visible row whose repo contains `repo`
+/// and whose number contains `4`. The first visible row in snapshot
+/// order wins either way, so a worker and a reviewer on one ticket
+/// resolve to the worker, like `Enter` does.
 pub fn goto_target(snapshot: Option<&Snapshot>, query: &str, fold_ended: bool) -> Option<String> {
     let doc = snapshot?;
     let query = query.trim();
+    if let Some(id) = goto_exact(doc, query, fold_ended) {
+        return Some(id);
+    }
+    goto_fuzzy(doc, query, fold_ended)
+}
+
+/// The exact pass: a bare number, or a `repo#number` pair.
+fn goto_exact(doc: &crate::model::Snapshot, query: &str, fold_ended: bool) -> Option<String> {
     let (repo, number) = if let Some((repo, number)) = query.split_once('#') {
         (Some(repo), number.parse::<u64>().ok()?)
     } else {
@@ -188,6 +226,34 @@ pub fn goto_target(snapshot: Option<&Snapshot>, query: &str, fold_ended: bool) -
             if row.repo.as_deref() != Some(want) {
                 continue;
             }
+        }
+        if let Some(id) = row.id.clone() {
+            if !id.is_empty() {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
+/// The fuzzy pass: substring matching over the ticket ref, so a
+/// prefix like `4` still jumps instead of staying quiet.
+fn goto_fuzzy(doc: &crate::model::Snapshot, query: &str, fold_ended: bool) -> Option<String> {
+    if query.is_empty() {
+        return None;
+    }
+    let needle = query.to_lowercase();
+    for row in home::agent_rows(doc, fold_ended) {
+        let number = row.number.map(|n| n.to_string()).unwrap_or_default();
+        let repo = row.repo.as_deref().unwrap_or("").to_lowercase();
+        let matched = if let Some((repo_part, number_part)) = needle.split_once('#') {
+            (repo_part.is_empty() || repo.contains(repo_part))
+                && (number_part.is_empty() || number.contains(number_part))
+        } else {
+            number.contains(&needle) || format!("{repo}#{number}").contains(&needle)
+        };
+        if !matched {
+            continue;
         }
         if let Some(id) = row.id.clone() {
             if !id.is_empty() {
@@ -316,6 +382,16 @@ mod tests {
     }
 
     #[test]
+    fn match_spans_find_case_insensitive_occurrences() {
+        assert_eq!(match_spans("worker", "WORK"), vec![(0, 4)]);
+        assert_eq!(match_spans("repo-a#41 running", "repo"), vec![(0, 4)]);
+        assert_eq!(match_spans("aaa", "a"), vec![(0, 1), (1, 2), (2, 3)]);
+        assert_eq!(match_spans("worker", ""), Vec::new());
+        assert_eq!(match_spans("worker", "zzz"), Vec::new());
+        assert_eq!(match_spans("○ repo-a#40 ended", "repo-a#40"), vec![(2, 11)]);
+    }
+
+    #[test]
     fn next_and_prev_wrap_around() {
         assert_eq!(next_index(0, 0), 0);
         assert_eq!(prev_index(0, 0), 0);
@@ -404,5 +480,41 @@ mod tests {
             "unfolded rows resolve again"
         );
         assert_eq!(goto_target(None, "41", true), None);
+    }
+
+    #[test]
+    fn go_to_falls_back_to_fuzzy_substrings() {
+        let doc = doc();
+        assert_eq!(
+            goto_target(Some(&doc), "4", true),
+            Some("agent-a9".to_string()),
+            "a bare prefix jumps to the first visible row whose number contains it"
+        );
+        assert_eq!(
+            goto_target(Some(&doc), "repo-a#4", true),
+            Some("agent-a9".to_string()),
+            "a repo prefix with a number fragment jumps too"
+        );
+        assert_eq!(
+            goto_target(Some(&doc), "repo-b#", true),
+            Some("agent-b2".to_string()),
+            "a bare repo with an empty number part lists that repo first"
+        );
+        assert_eq!(
+            goto_target(Some(&doc), "7", true),
+            Some("agent-b2".to_string()),
+            "an exact number still wins over the fuzzy pass"
+        );
+        assert_eq!(
+            goto_target(Some(&doc), "40", true),
+            None,
+            "fuzzy never revives a folded ended row"
+        );
+        assert_eq!(
+            goto_target(Some(&doc), "zzz", true),
+            None,
+            "no candidate stays quiet"
+        );
+        assert_eq!(goto_target(Some(&doc), "", true), None);
     }
 }

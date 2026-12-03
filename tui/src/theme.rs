@@ -70,6 +70,15 @@ pub fn auto_ascii() -> bool {
     false
 }
 
+/// The one ASCII decision every draw path shares: the `--ascii`
+/// flag, the runtime `:ascii` switch, or the automatic fallback (a
+/// non-UTF-8 locale or `TERM=linux`). A second resolver for the
+/// same fact is a bug, so `main`, the plain print and the live draw
+/// all read this.
+pub fn effective_ascii(flag: bool, app_ascii: bool) -> bool {
+    flag || app_ascii || auto_ascii()
+}
+
 /// Pick the colour depth: a non-empty `NO_COLOR` wins over
 /// everything (an empty one must not disable colour, per the
 /// convention).
@@ -132,6 +141,7 @@ pub fn nearest_256(hex: &str) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Mutex, MutexGuard, OnceLock};
 
     #[test]
     fn flags_win_and_unreadable_picks_dark() {
@@ -139,19 +149,40 @@ mod tests {
         assert_eq!(detect_theme("light"), Theme::Light);
     }
 
+    /// The one lock for every test that mutates process-global
+    /// environment variables: Rust runs the tests in one binary on
+    /// parallel threads, so two tests setting `LANG` at once read
+    /// each other's values and fail spuriously. The guard holds
+    /// this for its whole lifetime, serialising the env-mutating
+    /// tests against each other.
+    fn env_lock() -> &'static Mutex<()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+    }
+
     /// Save the locale variables a test mutates and put them back
-    /// after, so parallel tests never see each other's locale.
+    /// after, holding the env lock so parallel tests never see each
+    /// other's locale.
     struct LocaleGuard {
         saved: Vec<(String, Option<String>)>,
+        _lock: MutexGuard<'static, ()>,
     }
 
     impl LocaleGuard {
         fn take() -> Self {
+            let lock = env_lock().lock().unwrap();
             let mut saved = Vec::new();
-            for key in ["TERM", "LC_ALL", "LC_CTYPE", "LANG", "COLORFGBG"] {
+            for key in [
+                "TERM",
+                "LC_ALL",
+                "LC_CTYPE",
+                "LANG",
+                "COLORFGBG",
+                "NO_COLOR",
+            ] {
                 saved.push((key.to_string(), std::env::var(key).ok()));
             }
-            LocaleGuard { saved }
+            LocaleGuard { saved, _lock: lock }
         }
 
         fn set(key: &str, value: Option<&str>) {
@@ -208,16 +239,35 @@ mod tests {
     }
 
     #[test]
+    fn effective_ascii_merges_flag_switch_and_fallback() {
+        let _guard = LocaleGuard::take();
+        assert!(effective_ascii(true, false), "the flag alone applies");
+        assert!(
+            effective_ascii(false, true),
+            "the runtime switch alone applies"
+        );
+        LocaleGuard::set("TERM", Some("xterm-256color"));
+        LocaleGuard::set("LC_ALL", None);
+        LocaleGuard::set("LC_CTYPE", None);
+        LocaleGuard::set("LANG", Some("en_US.UTF-8"));
+        assert!(
+            !effective_ascii(false, false),
+            "a UTF-8 locale keeps the unicode set"
+        );
+        LocaleGuard::set("TERM", Some("linux"));
+        assert!(
+            effective_ascii(false, false),
+            "TERM=linux falls back without any flag"
+        );
+    }
+
+    #[test]
     fn an_empty_no_color_keeps_colour() {
-        let saved = std::env::var("NO_COLOR").ok();
-        std::env::set_var("NO_COLOR", "");
+        let _guard = LocaleGuard::take();
+        LocaleGuard::set("NO_COLOR", Some(""));
         assert_ne!(detect_depth(), ColorDepth::None);
-        std::env::set_var("NO_COLOR", "1");
+        LocaleGuard::set("NO_COLOR", Some("1"));
         assert_eq!(detect_depth(), ColorDepth::None);
-        match saved {
-            Some(value) => std::env::set_var("NO_COLOR", value),
-            None => std::env::remove_var("NO_COLOR"),
-        }
     }
 
     #[test]
