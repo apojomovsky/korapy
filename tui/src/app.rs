@@ -207,8 +207,25 @@ pub fn update(app: &mut App, event: Event) -> Vec<Effect> {
                 }
             }
             // A failed version poll while refused keeps the refusal
-            // and the version-only cadence; a failed re-check after
-            // a schema change keeps the snapshot the poll just stored.
+            // and the version-only cadence. A failed re-check after
+            // a schema change keeps the snapshot the poll just
+            // stored but must not absorb the move: `note_fetch`
+            // already advanced `last_schema` to the new schema, so
+            // without a reset every later poll at that schema stays
+            // quiet and the newer-schema data renders under a
+            // permanent ok. Reset toward the built-for schema so the
+            // next fresh poll re-emits the re-check.
+            if !was_refused {
+                if let Some(snapshot) = &app.snapshot {
+                    let fresh = snapshot.schema_version;
+                    if fresh != BUILT_SCHEMA_VERSION
+                        && app.last_schema == Some(fresh)
+                        && !matches!(app.footer, Some(Footer::SchemaWarning { .. }))
+                    {
+                        app.last_schema = Some(BUILT_SCHEMA_VERSION);
+                    }
+                }
+            }
             Vec::new()
         }
         Event::Quit => {
@@ -906,6 +923,130 @@ mod tests {
         }));
         assert_eq!(quiet, Vec::new());
         assert_eq!(quiet_app.footer, Some(Footer::Ok { age_s: 0 }));
+    }
+
+    #[test]
+    fn a_failed_version_recheck_re_arms_the_next_poll() {
+        use crate::client::ClientError;
+        use crate::client::SnapshotFetch;
+        use crate::model::VersionDoc;
+        // Rolling upgrade between the startup version read and the
+        // first snapshot poll, with the server mid-restart when the
+        // re-check fires: the re-check fails, so the move must stay
+        // pending instead of settling on a permanent ok.
+        let mut app = App::default();
+        app.note_version(&VersionDoc {
+            api: BUILT_API_VERSION,
+            schema_version: BUILT_SCHEMA_VERSION,
+        });
+        let recheck = app.note_fetch(Ok(SnapshotFetch::Fresh {
+            snapshot: Box::new(Snapshot {
+                schema_version: BUILT_SCHEMA_VERSION + 1,
+                ..Default::default()
+            }),
+            etag: None,
+        }));
+        assert_eq!(recheck, vec![Effect::FetchVersion]);
+        assert_eq!(
+            update(&mut app, Event::Version { version: None }),
+            Vec::new()
+        );
+        assert!(app.snapshot.is_some(), "the stored data stays on screen");
+        assert_eq!(
+            app.last_schema,
+            Some(BUILT_SCHEMA_VERSION),
+            "a failed re-check resets toward the built-for schema"
+        );
+        // The next poll at the same schema re-emits the re-check,
+        // and the now-answering version route lands the warning.
+        let again = app.note_fetch(Ok(SnapshotFetch::Fresh {
+            snapshot: Box::new(Snapshot {
+                schema_version: BUILT_SCHEMA_VERSION + 1,
+                ..Default::default()
+            }),
+            etag: None,
+        }));
+        assert_eq!(again, vec![Effect::FetchVersion]);
+        update(
+            &mut app,
+            Event::Version {
+                version: Some(VersionDoc {
+                    api: BUILT_API_VERSION,
+                    schema_version: BUILT_SCHEMA_VERSION + 1,
+                }),
+            },
+        );
+        assert!(
+            matches!(app.footer, Some(Footer::SchemaWarning { .. })),
+            "the retried re-check warns, got {:?}",
+            app.footer
+        );
+        // A failed re-check at the built-for schema re-arms nothing:
+        // the next identical poll stays quiet.
+        let mut quiet = App::default();
+        quiet.note_version(&VersionDoc {
+            api: BUILT_API_VERSION,
+            schema_version: BUILT_SCHEMA_VERSION,
+        });
+        assert_eq!(
+            quiet.note_fetch(Ok(SnapshotFetch::Fresh {
+                snapshot: Box::new(Snapshot {
+                    schema_version: BUILT_SCHEMA_VERSION,
+                    ..Default::default()
+                }),
+                etag: None,
+            })),
+            Vec::new()
+        );
+        assert_eq!(
+            update(&mut quiet, Event::Version { version: None }),
+            Vec::new()
+        );
+        assert_eq!(
+            quiet.note_fetch(Ok(SnapshotFetch::Fresh {
+                snapshot: Box::new(Snapshot {
+                    schema_version: BUILT_SCHEMA_VERSION,
+                    ..Default::default()
+                }),
+                etag: None,
+            })),
+            Vec::new(),
+            "no spurious re-check at the built-for schema"
+        );
+        // A wrong token is not a version answer either, but the
+        // move must still re-arm through the same path.
+        let mut denied = App::default();
+        denied.note_version(&VersionDoc {
+            api: BUILT_API_VERSION,
+            schema_version: BUILT_SCHEMA_VERSION,
+        });
+        assert_eq!(
+            denied.note_fetch(Ok(SnapshotFetch::Fresh {
+                snapshot: Box::new(Snapshot {
+                    schema_version: BUILT_SCHEMA_VERSION + 1,
+                    ..Default::default()
+                }),
+                etag: None,
+            })),
+            vec![Effect::FetchVersion]
+        );
+        denied.note_fetch(Err(ClientError::Unauthorized));
+        assert_eq!(denied.footer, Some(Footer::WrongToken));
+        assert_eq!(
+            update(&mut denied, Event::Version { version: None }),
+            Vec::new()
+        );
+        assert_eq!(
+            denied.note_fetch(Ok(SnapshotFetch::Fresh {
+                snapshot: Box::new(Snapshot {
+                    schema_version: BUILT_SCHEMA_VERSION + 1,
+                    ..Default::default()
+                }),
+                etag: None,
+            })),
+            vec![Effect::FetchVersion],
+            "the move survives a 401 between the polls"
+        );
     }
 
     #[test]

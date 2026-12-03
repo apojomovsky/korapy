@@ -19,14 +19,13 @@ use crate::theme::Theme;
 use crate::words;
 
 /// Strip control and escape bytes so server text can never move the
-/// cursor or the terminal state. Peek (`client::strip_peek`), the
-/// footer below, and every stub renderer named for its slot ticket
-/// share this one function: T2, T3 and T5 format their rows through
-/// it too.
+/// cursor or the terminal state: no control byte passes, not even a
+/// tab (it would shift the one-line footer layout). Peek
+/// (`client::strip_peek`), the footer below, and every stub renderer
+/// named for its slot ticket share this one function: T2, T3 and T5
+/// format their rows through it too.
 pub fn clean(text: &str) -> String {
-    text.chars()
-        .filter(|c| !c.is_control() || *c == '\t')
-        .collect()
+    text.chars().filter(|c| !c.is_control()).collect()
 }
 
 /// The as-of line from the snapshot's own `now`, with the age the
@@ -313,6 +312,11 @@ mod tests {
     #[test]
     fn control_bytes_never_reach_the_screen() {
         assert_eq!(clean("a\x1bb\x00c"), "abc");
+        assert_eq!(clean("a\tb"), "ab", "not even a tab survives");
+        assert!(
+            clean("a\tb").chars().all(|c| !c.is_control()),
+            "no control byte passes the shared sanitiser"
+        );
         assert_eq!(clean("plain"), "plain");
         let mut app = app_with_read();
         app.snapshot

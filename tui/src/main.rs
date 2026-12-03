@@ -506,6 +506,60 @@ mod tests {
         (addr, handle)
     }
 
+    /// A fake server scripting the rolling-upgrade gap: the startup
+    /// version read reports the built schema, the snapshot already
+    /// carries one newer, the first version re-check fails (the
+    /// server is mid-restart), and the route answers again after.
+    fn fake_flaky_version_recheck(built: u32) -> (String, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap().to_string();
+        let handle = thread::spawn(move || {
+            let mut version_calls = 0;
+            // Startup version, snapshot, failed re-check, snapshot,
+            // successful re-check: five connections in order.
+            for _ in 0..5 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                if reader.read_line(&mut first).unwrap_or(0) == 0 {
+                    return;
+                }
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    if line.trim_end().is_empty() {
+                        break;
+                    }
+                }
+                let answer = if first.starts_with("GET /v1/version ") {
+                    version_calls += 1;
+                    if version_calls == 2 {
+                        response("500 Internal Server Error", "")
+                    } else if version_calls == 1 {
+                        response(
+                            "200 OK",
+                            &format!("{{\"api\":1,\"schema_version\":{built}}}"),
+                        )
+                    } else {
+                        response(
+                            "200 OK",
+                            &format!("{{\"api\":1,\"schema_version\":{}}}", built + 1),
+                        )
+                    }
+                } else {
+                    response("200 OK", &format!("{{\"schema_version\":{}}}", built + 1))
+                };
+                stream.write_all(&answer).unwrap();
+            }
+        });
+        (addr, handle)
+    }
+
     /// The `--plain` wiring short of printing: startup check, then
     /// the one poll with its version re-check folded in.
     fn plain_app(client: &Client) -> App {
@@ -555,6 +609,46 @@ mod tests {
             ),
             other => panic!("the startup warning stands, got {other:?}"),
         }
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_failed_recheck_re_arms_the_next_poll_through_the_wiring() {
+        // Rolling upgrade mid-restart, through the real wiring: the
+        // startup version read reports the built schema, the first
+        // snapshot already carries one newer, and the re-check hits
+        // a 500. The move must stay pending (last_schema reset
+        // toward the build) instead of settling on a permanent ok,
+        // so the next poll re-emits the re-check and the answering
+        // route lands the warning.
+        let built = constants::BUILT_SCHEMA_VERSION;
+        let (addr, handle) = fake_flaky_version_recheck(built);
+        let client = Client::loopback(&addr).unwrap();
+        let mut app = App {
+            footer: Some(Footer::Waiting {
+                addr: client.addr().to_string(),
+            }),
+            ..Default::default()
+        };
+        assert!(matches!(startup_version(&client, &mut app), Startup::Go));
+        run_plain_poll(&client, &mut app);
+        assert!(app.snapshot.is_some(), "the stored data stays on screen");
+        assert!(
+            matches!(app.footer, Some(Footer::Ok { .. })),
+            "a failed re-check cannot warn yet, got {:?}",
+            app.footer
+        );
+        assert_eq!(
+            app.last_schema,
+            Some(built),
+            "the failed re-check re-arms toward the build"
+        );
+        run_plain_poll(&client, &mut app);
+        assert!(
+            matches!(app.footer, Some(Footer::SchemaWarning { .. })),
+            "the retried re-check warns, got {:?}",
+            app.footer
+        );
         handle.join().unwrap();
     }
 

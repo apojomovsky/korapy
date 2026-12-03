@@ -125,4 +125,30 @@ mod tests {
     fn ascii_mirrors_unicode_one_for_one() {
         assert_eq!(GLYPHS.len(), 9);
     }
+
+    #[test]
+    fn every_server_status_has_a_glyph() {
+        // The server vocabulary (`words::AGENT_STATUSES`) and the
+        // glyph table key the same words: a status added or renamed
+        // on one side without the other fails here instead of
+        // rendering a bare word with no glyph. `GLYPHS` also covers
+        // UI-only cells (`held`, `needs-you`, `ok`, `warning`) that
+        // are not server statuses, so the agreement is a subset, not
+        // an equality.
+        use crate::words::AGENT_STATUSES;
+        for (status, _) in AGENT_STATUSES {
+            assert!(
+                glyph(status).is_some(),
+                "no glyph for server status {status:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_statuses_render_bare() {
+        // The `None` arm is the fail-closed fallback: an unknown
+        // word prints as itself, never with a borrowed glyph.
+        assert_eq!(cell("not-a-status", false), "not-a-status");
+        assert_eq!(cell("not-a-status", true), "not-a-status");
+    }
 }
