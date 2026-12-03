@@ -222,12 +222,14 @@ class FakeForge:
     def default_branch_green(self, repo):
         """The canned default-branch state, counting every read.
 
-        Staged through ``branch_green={repo: bool | None}``; None
-        stages no signal at all (unknown, like the adapter when the
-        status carries nothing and no check runs exist). A missing
-        repo or ``fail={"default_branch_green"}`` raises
-        ``ForgeError`` so callers fail closed, like the adapter on an
-        unreadable read.
+        Staged through ``branch_green={repo: bool | None | RUNNING}``;
+        None stages no signal at all (unknown, like the adapter when
+        the status carries nothing and no check runs exist), and
+        ``forge.RUNNING`` stages checks still in flight (running,
+        like the adapter when no run completed red but some run has
+        not completed). A missing repo or
+        ``fail={"default_branch_green"}`` raises ``ForgeError`` so
+        callers fail closed, like the adapter on an unreadable read.
         """
         self.branch_requested.append(repo)
         self._fail("default_branch_green")
@@ -239,6 +241,8 @@ class FakeForge:
             raise forge.ForgeError(f"no branch status for {repo}") from None
         if staged is None:
             return None
+        if staged == forge.RUNNING:
+            return forge.RUNNING
         return bool(staged)
 
     def _fail(self, name):
