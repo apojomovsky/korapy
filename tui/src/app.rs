@@ -387,9 +387,13 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
             Vec::new()
         }
         Some(Action::Refetch) => vec![Effect::FetchSnapshot],
-        Some(action @ (Action::PeekFollow | Action::JumpPeek)) => {
-            peek::on_action(&mut app.peek, action)
-        }
+        Some(Action::PeekFollow) => peek::on_action(&mut app.peek, Action::PeekFollow),
+        Some(Action::JumpPeek) => home::on_action(
+            &mut app.home,
+            &mut app.selected,
+            app.snapshot.as_ref(),
+            Action::JumpPeek,
+        ),
         // T5 owns the `:` command line: it replaces that arm with
         // its dispatcher. Unmapped keys stay quiet.
         Some(Action::CommandLine) | None => Vec::new(),
@@ -399,8 +403,8 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
             // five. Any other action spends the pending count by
             // resolving alone.
             let home_action = match (home_action, count) {
-                (Action::MoveUp, Some(n)) => Action::MoveCount(-(n as i32)),
-                (Action::MoveDown, Some(n)) => Action::MoveCount(n as i32),
+                (Action::MoveUp, Some(n)) => Action::MoveCount(-(n.min(i32::MAX as u32) as i32)),
+                (Action::MoveDown, Some(n)) => Action::MoveCount(n.min(i32::MAX as u32) as i32),
                 (action, _) => action,
             };
             home::on_action(
@@ -920,6 +924,53 @@ mod tests {
         assert!(app.home.fold_ended, "`za` folds them again");
         assert_eq!(press(&mut app, "p"), Vec::new());
         assert!(app.peek.following, "`p` pins peek to the selection");
+    }
+
+    #[test]
+    fn gp_jumps_to_peek_without_touching_the_follow_pin() {
+        // `g` then `p` resolves through the key table and lands
+        // focus on Peek, while bare `p` still pins the follow flag
+        // instead of moving focus.
+        use crate::layout::Pane;
+        let mut app = app_with_snapshot();
+        assert_eq!(app.home.focus, Pane::NeedsYou);
+        assert_eq!(press(&mut app, "g"), Vec::new());
+        assert_eq!(app.keys.prefix, Some('g'));
+        assert_eq!(press(&mut app, "p"), Vec::new());
+        assert_eq!(app.keys.prefix, None, "the prefix clears once used");
+        assert_eq!(app.home.focus, Pane::Peek, "`gp` jumps to Peek");
+        assert!(!app.peek.following, "the jump never toggles follow");
+        assert_eq!(press(&mut app, "p"), Vec::new());
+        assert!(app.peek.following, "bare `p` still pins follow");
+        assert_eq!(app.home.focus, Pane::Peek, "`p` moves no focus");
+    }
+
+    #[test]
+    fn a_huge_count_clamps_instead_of_wrapping() {
+        // Ten digits saturate the pending count: without a clamp
+        // the cast wraps and `j` would step up instead of clamping
+        // down to the last row.
+        let mut app = app_with_agents();
+        for digit in "5000000000".chars() {
+            assert_eq!(press(&mut app, &digit.to_string()), Vec::new());
+        }
+        assert_eq!(press(&mut app, "j"), Vec::new());
+        assert_eq!(
+            app.selected.as_deref(),
+            Some("agent-a3"),
+            "a huge count clamps to the last row"
+        );
+        let mut app = app_with_agents();
+        app.selected = Some("agent-a3".to_string());
+        for digit in "5000000000".chars() {
+            assert_eq!(press(&mut app, &digit.to_string()), Vec::new());
+        }
+        assert_eq!(press(&mut app, "k"), Vec::new());
+        assert_eq!(
+            app.selected.as_deref(),
+            Some("agent-a1"),
+            "a huge count clamps to the first row"
+        );
     }
 
     #[test]

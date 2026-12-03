@@ -51,16 +51,12 @@ pub fn row_status(row: &AgentRow) -> &str {
     }
 }
 
-/// The needs-you items in the order sent, dropping rows with no
-/// kind: a kind the words table never saw still renders under its
-/// raw kind text, so a new server kind never vanishes silently.
+/// The needs-you items in the order sent. A kind the words table
+/// never saw still renders under its raw kind text (even an empty
+/// one), so a new server kind never vanishes silently.
 pub fn needs_items(snapshot: &Snapshot) -> Vec<&NeedsYouItem> {
     match &snapshot.needs_you {
-        Some(Section::Data(needs)) => needs
-            .items
-            .iter()
-            .filter(|item| item.kind.as_deref().is_some_and(|k| !k.is_empty()))
-            .collect(),
+        Some(Section::Data(needs)) => needs.items.iter().collect(),
         _ => Vec::new(),
     }
 }
@@ -152,10 +148,10 @@ pub fn loop_chip(snapshot: &Snapshot) -> Option<String> {
     None
 }
 
-/// The error-capable sections in the web's `HOME_SECTIONS` order,
-/// plus `projects` last (`projects` errors but the web's Home list
-/// does not name it): one data-problem line per unreadable source
-/// behind the verdict and limits cards.
+/// The error-capable sections in `snapshot.ERROR_SECTIONS` order
+/// (the web reads the same set through its own `HOME_SECTIONS`
+/// list): one data-problem line per unreadable source behind the
+/// verdict and limits cards.
 const PROBLEM_ORDER: [&str; 9] = [
     "agents",
     "tickets",
@@ -189,15 +185,15 @@ pub fn format_age(since: Option<f64>, now: Option<f64>) -> String {
     }
     let secs = (at - stamp).max(0.0).round() as u64;
     if secs < 5 {
-        "just now".to_string()
+        words::JUST_NOW.to_string()
     } else if secs < 60 {
-        format!("{secs}s ago")
+        words::age_phrase(secs, words::AGE_SECONDS)
     } else if secs / 60 < 60 {
-        format!("{}m ago", secs / 60)
+        words::age_phrase(secs / 60, words::AGE_MINUTES)
     } else if secs / 3600 < 48 {
-        format!("{}h ago", secs / 3600)
+        words::age_phrase(secs / 3600, words::AGE_HOURS)
     } else {
-        format!("{}d ago", secs / 86_400)
+        words::age_phrase(secs / 86_400, words::AGE_DAYS)
     }
 }
 
@@ -213,15 +209,15 @@ pub fn format_duration(start: Option<f64>, now: Option<f64>) -> String {
     }
     let secs = (at - first).max(0.0).round() as u64;
     if secs < 5 {
-        "just now".to_string()
+        words::JUST_NOW.to_string()
     } else if secs < 60 {
-        format!("{secs}s")
+        words::duration_phrase(secs, words::AGE_SECONDS)
     } else if secs / 60 < 60 {
-        format!("{}m", secs / 60)
+        words::duration_phrase(secs / 60, words::AGE_MINUTES)
     } else if secs / 3600 < 48 {
-        format!("{}h", secs / 3600)
+        words::duration_phrase(secs / 3600, words::AGE_HOURS)
     } else {
-        format!("{}d", secs / 86_400)
+        words::duration_phrase(secs / 86_400, words::AGE_DAYS)
     }
 }
 
@@ -278,9 +274,8 @@ pub fn home_needs_block(
                 .verdict
                 .sentence
                 .as_deref()
+                .map(words::verdict_rest)
                 .unwrap_or("")
-                .trim_start_matches("Nothing needs you.")
-                .trim_start_matches('.')
                 .trim()
                 .to_string(),
             _ => String::new(),
@@ -302,11 +297,11 @@ pub fn home_needs_block(
         lines.push(format!("{mark}{}", need_head(item, now, ascii)));
         let why = crate::render::clean(item.why.as_deref().unwrap_or(""));
         if !why.is_empty() {
-            lines.push(format!("    why: {why}"));
+            lines.push(format!("    {}{why}", words::WHY_LABEL));
         }
         let task = crate::render::clean(item.do_.as_deref().unwrap_or(""));
         if !task.is_empty() {
-            lines.push(format!("    do: {task}"));
+            lines.push(format!("    {}{task}", words::DO_LABEL));
         }
     }
     lines
@@ -1091,6 +1086,57 @@ mod tests {
         assert_eq!(format_duration(Some(999_000.0), now), "16m");
         assert_eq!(format_duration(Some(900_000.0), now), "27h");
         assert_eq!(format_duration(Some(100_000.0), now), "10d");
+    }
+
+    #[test]
+    fn a_kind_less_item_stays_in_snapshot_order() {
+        // The pane shows the items list in order sent: a kind-less
+        // item renders under its raw kind instead of vanishing, and
+        // the header counts it.
+        use crate::model::{NeedsYou, NeedsYouItem};
+        let doc = Snapshot {
+            needs_you: Some(Section::Data(NeedsYou {
+                items: vec![
+                    NeedsYouItem {
+                        kind: None,
+                        ref_: Some("repo-a#1".to_string()),
+                        title: Some("First".to_string()),
+                        ..Default::default()
+                    },
+                    NeedsYouItem {
+                        kind: Some(String::new()),
+                        ref_: Some("repo-a#2".to_string()),
+                        title: Some("Second".to_string()),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        assert_eq!(needs_items(&doc).len(), 2);
+        let shown = home_needs_block(&HomeState::default(), &doc, None, false).join("\n");
+        assert!(shown.contains("Needs you (2)"), "got {shown:?}");
+        assert!(shown.contains("repo-a#1"), "got {shown:?}");
+        assert!(shown.contains("repo-a#2"), "got {shown:?}");
+    }
+
+    #[test]
+    fn the_empty_needs_rest_mirrors_the_web_cut_rule() {
+        // Mirrors the web's `sentence.replace(/^Nothing needs you\.?\s*/, "")`.
+        assert_eq!(
+            words::verdict_rest("Nothing needs you. (2 running)"),
+            "(2 running)"
+        );
+        assert_eq!(
+            words::verdict_rest("Nothing needs you (2 running)"),
+            "(2 running)"
+        );
+        assert_eq!(words::verdict_rest("Nothing needs you."), "");
+        assert_eq!(
+            words::verdict_rest("7 things need you (1 running)."),
+            "7 things need you (1 running)."
+        );
     }
 
     #[test]

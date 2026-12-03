@@ -125,6 +125,43 @@ pub fn down_line(age: &str) -> String {
     format!("{CANNOT_REACH}{age}.")
 }
 
+/// The fresh-stamp age word, mirroring the web's `formatAge` and
+/// `formatDuration` return for a stamp within five seconds.
+pub const JUST_NOW: &str = "just now";
+/// Age units, mirroring the web's `formatAge`/`formatDuration`.
+pub const AGE_SECONDS: &str = "s";
+pub const AGE_MINUTES: &str = "m";
+pub const AGE_HOURS: &str = "h";
+pub const AGE_DAYS: &str = "d";
+/// The needs-you detail labels.
+pub const WHY_LABEL: &str = "why: ";
+pub const DO_LABEL: &str = "do: ";
+
+/// An age phrase mirroring the web's `formatAge` (`40s ago`).
+pub fn age_phrase(secs: u64, unit: &str) -> String {
+    format!("{secs}{unit} ago")
+}
+
+/// A duration phrase mirroring the web's `formatDuration` (`40s`).
+pub fn duration_phrase(secs: u64, unit: &str) -> String {
+    format!("{secs}{unit}")
+}
+
+/// The rest of the verdict sentence past its `Nothing needs you.`
+/// lead, mirroring the web's
+/// `sentence.replace(/^Nothing needs you\.?\s*/, "")`: the lead with
+/// or without its dot and any following space goes away, anything
+/// else stays verbatim.
+pub fn verdict_rest(sentence: &str) -> &str {
+    let stem = NOTHING_NEEDS_YOU
+        .strip_suffix('.')
+        .unwrap_or(NOTHING_NEEDS_YOU);
+    let Some(after) = sentence.strip_prefix(stem) else {
+        return sentence.trim();
+    };
+    after.strip_prefix('.').unwrap_or(after).trim_start()
+}
+
 /// The API-major refusal line.
 pub fn api_mismatch_line(built_api: u32, server_api: u32) -> String {
     format!("this TUI was built for API {built_api}, the server reports API {server_api}")
