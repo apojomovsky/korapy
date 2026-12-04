@@ -614,6 +614,23 @@ class AgentPriorityWiringTest(unittest.TestCase):
         run(["api", "repos/acme/app/issues"])
         self.assertEqual(seen.get("priority"), gh.LOOP_PRIORITY)
 
+    def test_selected_run_board_mode_ignores_an_explicit_agent_priority(self):
+        from korapy.github import transport as ghtransport
+
+        carried = lambda args, **kwargs: "{}"  # noqa: E731 - one-line test fake
+        with mock.patch.object(ghtransport, "http_selected", return_value=True):
+            run = trackers._selected_run(
+                "board", object(), carried=carried, priority=gh.AGENT_PRIORITY
+            )
+        self.assertIs(run, carried)
+
+    def test_selected_run_board_mode_without_http_ignores_an_explicit_agent_priority(self):
+        from korapy.github import transport as ghtransport
+
+        with mock.patch.object(ghtransport, "http_selected", return_value=False):
+            run = trackers._selected_run("board", object(), priority=gh.AGENT_PRIORITY)
+        self.assertIsNone(run)
+
 
 class CallerTagWiringTest(unittest.TestCase):
     """Each production runner tags its own caller.

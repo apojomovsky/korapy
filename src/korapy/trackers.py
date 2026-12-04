@@ -469,7 +469,9 @@ def setup_entry(root, name, *, git) -> SetupEntry:
     )
 
 
-def setup_tracker(entry, *, run=None, pacer=None, caller="drive") -> iface.Tracker:
+def setup_tracker(
+    entry, *, run=None, pacer=None, caller="drive", priority=gh.AGENT_PRIORITY
+) -> iface.Tracker:
     """One entry's label-half tracker, built lazily inside the setup loop.
 
     A labels entry and a board entry with a table go through the one
@@ -479,12 +481,18 @@ def setup_tracker(entry, *, run=None, pacer=None, caller="drive") -> iface.Track
     provisioner. ``caller`` is the call-log tag the labels runner logs
     (the ``korapy github`` verbs read as ``github``, the board sweep as
     ``board``); a board entry with a table ignores it, the way the
-    passes' board readers tag ``board`` at their own sites. An unknown
-    variant raises ``ValueError``.
+    passes' board readers tag ``board`` at their own sites. ``priority``
+    is the bucket class the labels runner draws: it defaults to the
+    agent class because every caller is a setup verb (the verb modules
+    never name a bucket class themselves, keeping the ``gh`` adapter
+    behind this factory), spending the reserve the loop's own reads
+    stop at; a board entry with a table ignores it too, its reader
+    pacing on the loop class at its own sites. An unknown variant
+    raises ``ValueError``.
     """
     if entry.variant == "labels" or (entry.variant == "board" and entry.board is None):
         if run is None:
-            run = functools.partial(paced_run_with_reset_wait, caller=caller)
+            run = functools.partial(paced_run_with_reset_wait, caller=caller, priority=priority)
         return build_tracker(
             variant="labels",
             board=None,
@@ -758,7 +766,10 @@ def production_trackers(
     own sites. ``priority`` is the bucket class the labels runners
     draw: the drive pass keeps the loop default, while the operator
     verbs (`sync`, `mirror`, `profile`, `decision`) name the agent
-    class, spending the reserve the loop's own reads stop at.
+    class, spending the reserve the loop's own reads stop at. A board
+    entry ignores it: its reader paces its own GraphQL and per-item
+    REST on the loop class at its own sites, so a board-variant repo
+    still fails fast at the loop reserve even for an operator verb.
     """
     from korapy import settings, syncli
     from korapy.github import transport as ghtransport
