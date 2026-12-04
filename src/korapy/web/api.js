@@ -23,9 +23,19 @@ export function forgetToken() {
   }
 }
 
-// The snapshot poll cadence, in milliseconds. Named here (not in the
-// shell) so the suite can pin the number without a JS runner.
+// The snapshot poll cadence and failure backoff, in milliseconds.
+// One pure table: the delay after N consecutive failures is
+// BACKOFF_MS[N-1], capped at the last entry. Kept here (not in the
+// shell) so the suite can pin the numbers without a JS runner.
 export const POLL_MS = 5000;
+export const BACKOFF_MS = [POLL_MS, 15000, 30000, 60000];
+
+export function nextDelay(failures) {
+  if (failures <= 0) {
+    return POLL_MS;
+  }
+  return BACKOFF_MS[Math.min(failures - 1, BACKOFF_MS.length - 1)];
+}
 
 async function readJson(resp) {
   const text = await resp.text();
