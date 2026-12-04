@@ -391,7 +391,7 @@ Schema change, detected two ways and handled before rendering:
    differs from the last one seen, the TUI reads
    `GET /v1/version` and compares `api` and `schema_version`
    against the pair it was built for (API 1, schema 12 after
-   T0, named as constants in `model.rs` beside the types).
+   T0, named as constants in `constants.rs`).
 2. `api` different from the built-for major: the TUI refuses to
    render fleet data, shows this TUI was built for API 1, the
    server reports API N in the footer, and keeps polling the
@@ -760,7 +760,8 @@ built binary to a directory already on the operator's PATH
 (`~/.local/bin/korapy-tui`, the directory the runtime
 installers already use), with the version it was built for shown
 by `korapy-tui --version` (the crate version plus the API and
-schema pair it was built against). One approval covers one
+schema pair it was built against, rendered from the `constants.rs`
+built-for constants with no separate string). One approval covers one
 install of one built binary on one host; a rebuilt binary is a
 new install. The install is a file copy and nothing else: no
 systemd unit, no change to any home config, no `system-deps.toml`
@@ -845,9 +846,11 @@ tickets build on the detail line next.
   reads as the no-reading value; mutated fixtures pin the
   degraded shapes (a section replaced with `{"error": ...}`,
   `attention` and `plan` in their `unknown` string shapes, an
-  `idle_s` of `unknown`); fake-server tests pin the down, 401,
-  304 and schema-warning footer states; the built-for Python
-  test pins the constants. Call count: 1 version call at
+  `idle_s` of `unknown`); fake-server tests bind `127.0.0.1` port
+  `0`, assert the bound address is loopback, and pin the down, 401,
+  304 and schema-warning footer states (`tests/suiteguard.py` guards
+  only the Python suite, so the Rust tests pin loopback themselves);
+  the built-for Python test pins the constants. Call count: 1 version call at
   startup, then 1 snapshot call per poll; the tests make 0
   external calls.
 - **T2: Home, motions, focus, help.** The title bar, verdict,
@@ -896,15 +899,17 @@ tickets build on the detail line next.
   status cell asserting glyph and word text. Call count:
   unchanged.
 - **T6: release export, `--version`, dist and wheel checks.**
-  `--version` naming the crate version plus the API and schema
-  pair it was built against, proof the korapy wheel and sdist
+  `--version` rendering the crate version plus the API and schema
+  pair it was built against from the `constants.rs` built-for constants
+  (no separate string), proof the korapy wheel and sdist
   contain no `tui/` member (a test in the Python suite), and
   the install documented in `tui/README.md` as a
   maintainer-approved file copy (the ticket documents it; it
   does not install anything on any host). T6 runs in parallel
   with T2 to T4 after T1. Tests: `make tui` and `make
   tui-check` pass on a clean checkout in Docker; the
-  wheel-contents check runs in the Python suite. Call count: 0
+  wheel-contents check runs in the Python suite; a Rust test asserts
+  `--version` output equals the `constants.rs` constants. Call count: 0
   (the build calls no korapy API; the first image pull is the
   only network the build ever needs, UNVERIFIED until T6 runs
   it).
@@ -912,7 +917,8 @@ tickets build on the detail line next.
 Review gate for every TUI ticket: a separate reviewer reads the
 diff against AGENTS.md and this doc, asked one question (does
 the TUI format only what the snapshot sends, derive nothing,
-and stay inside the opt-in gate), with the reference-copy rule
+make no outside-world call, and stay inside the opt-in gate),
+with the reference-copy rule
 in section 9 as an explicit check. Findings follow the fix in
 place or file rule in AGENTS.md.
 

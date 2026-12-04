@@ -444,6 +444,11 @@ class ResolverGuard(unittest.TestCase):
         tree = ast.parse('repo = resolved.get("tracker.repo", None)\n')
         self.assertEqual(_default_offenders(tree, "snippet"), [])
 
+    def test_get_with_positional_key_and_keyword_default_is_flagged(self):
+        tree = ast.parse('repo = resolved.get("tracker.repo", default=name)\n')
+        self.assertEqual(_default_offenders(tree, "snippet"), ["snippet:1"])
+        self.assertEqual(_or_offenders(tree, "snippet"), [])
+
     def test_get_with_keyword_none_default_passes(self):
         tree = ast.parse('repo = resolved.get("tracker.repo", default=None)\n')
         self.assertEqual(_default_offenders(tree, "snippet"), [])
@@ -451,6 +456,14 @@ class ResolverGuard(unittest.TestCase):
     def test_get_with_keyword_key_and_none_default_passes(self):
         tree = ast.parse('repo = resolved.get(key="tracker.repo", default=None)\n')
         self.assertEqual(_default_offenders(tree, "snippet"), [])
+
+    def test_get_with_positional_literal_default_is_flagged(self):
+        tree = ast.parse('repo = resolved.get("tracker.repo", "tracker.repo")\n')
+        self.assertEqual(_default_offenders(tree, "snippet"), ["snippet:1"])
+
+    def test_get_with_keyword_key_and_literal_default_is_flagged(self):
+        tree = ast.parse('repo = resolved.get(key="tracker.repo", default="tracker.repo")\n')
+        self.assertEqual(_default_offenders(tree, "snippet"), ["snippet:1"])
 
     def test_ternary_with_subscript_fallback_is_flagged(self):
         tree = ast.parse('repo = resolved["tracker.repo"] if cond else fallback\n')
@@ -537,7 +550,7 @@ class ResolverGuard(unittest.TestCase):
         self.assertEqual(_or_offenders(tree, "snippet"), [])
         self.assertEqual(_default_offenders(tree, "snippet"), [])
 
-    def test_or_with_get_fallback_position_literal_passes(self):
+    def test_or_with_literal_only_in_default_slot_passes(self):
         tree = ast.parse('repo = resolved.get("other", "tracker.repo") or name\n')
         self.assertEqual(_or_offenders(tree, "snippet"), [])
         self.assertEqual(_default_offenders(tree, "snippet"), [])
