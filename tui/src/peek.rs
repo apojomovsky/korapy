@@ -27,9 +27,13 @@ pub const REFRESH: Duration = Duration::from_secs(3);
 pub const HALF_PAGE: usize = 10;
 
 /// The ticket and role the peek pane shows: the address of one
-/// `GET /v1/peek` call.
+/// `GET /v1/peek` call, keyed on the agent id so two agents sharing
+/// one repo, number and role stay two peeks (ticket 1547). The fetch
+/// still sends only repo, number and role; the id only keys the pane.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PeekTarget {
+    /// The selected agent id naming this peek.
+    pub id: String,
     /// The ticket repo.
     pub repo: String,
     /// The ticket number.
@@ -74,6 +78,12 @@ pub struct PeekState {
     /// by the post-event sync when no target resolves; the pane shows
     /// the unknown-agent line instead of stale text.
     pub unknown: bool,
+    /// A `G` tail request waiting out its retarget fetch: `G` after a
+    /// retarget sets the old tail for display and parks this, so the
+    /// fetch lands on the new tail instead of the top (the first `G`
+    /// reaches the tail, not the top). Any other scroll or re-pin
+    /// clears it.
+    pub want_tail: bool,
 }
 
 /// The worker's peek bookkeeping: what it last fetched, what changed
@@ -105,6 +115,7 @@ impl Default for PeekState {
             miss: false,
             fail: None,
             unknown: false,
+            want_tail: false,
         }
     }
 }
@@ -122,6 +133,7 @@ pub fn parse_selected(snapshot: &Snapshot, selected: &str) -> Option<PeekTarget>
         .iter()
         .find(|row| row.id.as_deref() == Some(selected))?;
     Some(PeekTarget {
+        id: selected.to_string(),
         repo: row.repo.clone()?,
         number: row.number?,
         role: row.role.clone(),
@@ -143,8 +155,11 @@ pub fn resolve_target(
 }
 
 /// The snapshot row one target addresses, when it is still listed:
-/// the repo, number and role all match, so a worker and a reviewer
-/// on one ticket stay two rows.
+/// the agent id when the target keys one (ticket 1547: two agents
+/// sharing one repo, number and role stay two peeks, so a failed
+/// agent never reads the ended row's word), else the repo, number
+/// and role all match, so a worker and a reviewer on one ticket
+/// stay two rows.
 pub fn row_for_target<'a>(
     snapshot: Option<&'a Snapshot>,
     target: &PeekTarget,
@@ -153,6 +168,14 @@ pub fn row_for_target<'a>(
         crate::model::Section::Data(rows) => rows,
         crate::model::Section::Error { .. } => return None,
     };
+    if !target.id.is_empty() {
+        // An id-keyed target never falls through to the triple: when
+        // the agent left, the pane must clear to unknown-agent instead
+        // of reading a surviving row's word (ticket 1547).
+        return rows
+            .iter()
+            .find(|row| row.id.as_deref() == Some(target.id.as_str()));
+    }
     rows.iter().find(|row| {
         row.repo.as_deref() == Some(target.repo.as_str())
             && row.number == Some(target.number)
@@ -244,6 +267,7 @@ pub fn agent_header(
     let target = row.and_then(|row| {
         let repo = row.repo.as_deref().filter(|repo| !repo.is_empty())?;
         Some(PeekTarget {
+            id: id.to_string(),
             repo: repo.to_string(),
             number: row.number?,
             role: row.role.clone(),
@@ -317,6 +341,7 @@ pub fn sync_shown(snapshot: Option<&Snapshot>, selected: Option<&str>, state: &m
                 state.fail = None;
                 state.scroll = 0;
                 state.unknown = true;
+                state.want_tail = false;
                 return;
             }
         }
@@ -345,6 +370,7 @@ pub fn sync_shown(snapshot: Option<&Snapshot>, selected: Option<&str>, state: &m
     state.fail = None;
     state.scroll = 0;
     state.unknown = unknown;
+    state.want_tail = false;
 }
 
 /// The worker's ask for one tick: the target to keep fresh, or `None`
@@ -391,6 +417,16 @@ pub fn refollow(state: &mut PeekState) {
     state.following = true;
 }
 
+/// Park a tail request and move the offset onto the tail: `G`
+/// reaches the tail from any focus, at once for a shown pane and
+/// on its fetch for a retarget still in flight. Scroll keys spend
+/// the park; fetches and invalidation spend it too.
+pub fn goto_tail(state: &mut PeekState, visible_body: usize) {
+    state.want_tail = true;
+    state.scroll = usize::MAX;
+    clamp_scroll(state, visible_body);
+}
+
 /// Fold one peek answer into the pane state. Pure: the caller
 /// performs the IO and hands the answer over. A stale answer (its
 /// target no longer the resolved one) is dropped; the worker's next
@@ -407,8 +443,16 @@ pub fn on_fetched(
     match result {
         Ok(doc) if doc.state == "ready" => {
             if state.shown.as_ref() != Some(target) {
-                state.scroll = 0;
+                // A retarget opens at the top, unless a `G` parked a
+                // tail request while the fetch was in flight: the
+                // first `G` after a retarget reaches the new tail.
+                if state.want_tail {
+                    state.scroll = usize::MAX;
+                } else {
+                    state.scroll = 0;
+                }
             }
+            state.want_tail = false;
             state.shown = Some(target.clone());
             state.doc = Some(doc);
             state.miss = false;
@@ -429,6 +473,7 @@ pub fn on_fetched(
             state.fail = None;
             state.unknown = false;
             state.scroll = 0;
+            state.want_tail = false;
         }
         Err(err) => {
             // A failed fetch degrades only this pane: the failure
@@ -440,6 +485,7 @@ pub fn on_fetched(
             state.fail = Some(err);
             state.unknown = false;
             state.scroll = 0;
+            state.want_tail = false;
         }
     }
 }
@@ -662,9 +708,10 @@ pub fn render(
 /// every row the pane may use, title included. The agent view calls
 /// this with the rows left under its header, where the visible height
 /// is known; Home windows `render_full` itself with the same clamp.
-/// `following` reads only while the tail is visible: a cut tail
-/// (rows below) on a tracking pane reads scrolled with the rows
-/// hidden above, and a held pane keeps its own paused word.
+/// `following` reads at the fresh top and with the tail
+/// visible: a cut tail below the top on a tracking pane reads
+/// scrolled with the rows hidden above, and a held pane keeps its
+/// own paused word.
 pub fn render_windowed(
     state: &PeekState,
     snapshot: Option<&Snapshot>,
@@ -683,7 +730,10 @@ pub fn render_windowed(
     let eff = clamp_visible(state.scroll, body.len(), visible_body);
     let end = (eff + visible_body).min(body.len());
     let mut title = title_line(state, snapshot, width, ascii);
-    if end != body.len() {
+    // A fresh top reads `following` until the person scrolls: the
+    // rewrite applies only once the offset leaves the top, so a
+    // retarget fetch landing at zero never reads scrolled.
+    if end != body.len() && eff != 0 {
         title = truncate(
             &crate::render::clean(&crate::words::peek_scrolled_title(&title, eff)),
             width,
@@ -713,6 +763,9 @@ fn truncate(line: &str, width: usize, ascii: bool) -> String {
 /// a stale overshoot (a shrunk document, a smaller pane) into the
 /// window, so every press moves the text from the first line.
 pub fn scroll_by(state: &mut PeekState, delta: i64, visible_body: usize) {
+    // Counted motions are never the `G` tail request: any pending
+    // tail parks only through `LastRow`.
+    state.want_tail = false;
     if delta < 0 {
         clamp_scroll(state, visible_body);
         state.scroll = state.scroll.saturating_sub(delta.unsigned_abs() as usize);
@@ -750,21 +803,27 @@ pub fn on_action(
         Action::PeekFollow => {
             // Pin follow to the selection: opening the pane pins it,
             // and `G` re-pins it wherever focus sits. Idempotent.
+            // A retarget opens at the top (the title reads `following`
+            // until the person scrolls); a held target keeps the
+            // reader's place.
             state.following = true;
             // Retargeting (or holding) is the worker's job: it sees
             // the resolved target change on its next tick.
             if current != state.shown.as_ref() {
                 state.scroll = 0;
+                state.want_tail = false;
             }
             Vec::new()
         }
         Action::MoveUp => {
             pause_for_up_scroll(state);
             scroll_by(state, -1, visible_body);
+            state.want_tail = false;
             Vec::new()
         }
         Action::MoveDown => {
             scroll_by(state, 1, visible_body);
+            state.want_tail = false;
             Vec::new()
         }
         Action::MoveCount(n) => {
@@ -772,25 +831,31 @@ pub fn on_action(
             // lines). Counted climbs arrive through `scroll_by`
             // instead, which keeps the direction dispatch resolved.
             scroll_by(state, n as i64, visible_body);
+            state.want_tail = false;
             Vec::new()
         }
         Action::FirstRow => {
             pause_for_up_scroll(state);
             state.scroll = 0;
+            state.want_tail = false;
             Vec::new()
         }
         Action::LastRow => {
-            state.scroll = usize::MAX;
-            clamp_scroll(state, visible_body);
+            // `G` reaches the tail: park the request so a retarget
+            // fetch landing after it still reaches the new tail (the
+            // first `G` after a retarget, not the second).
+            goto_tail(state, visible_body);
             Vec::new()
         }
         Action::HalfUp => {
             pause_for_up_scroll(state);
             scroll_by(state, -(HALF_PAGE as i64), visible_body);
+            state.want_tail = false;
             Vec::new()
         }
         Action::HalfDown => {
             scroll_by(state, HALF_PAGE as i64, visible_body);
+            state.want_tail = false;
             Vec::new()
         }
         _ => Vec::new(),
@@ -805,6 +870,7 @@ mod tests {
 
     fn target() -> PeekTarget {
         PeekTarget {
+            id: "agent-a9".to_string(),
             repo: "repo-a".to_string(),
             number: 41,
             role: Some("worker".to_string()),
@@ -897,6 +963,7 @@ mod tests {
         state.doc = Some(ready_doc(&["a", "b", "c"]));
         state.scroll = 2;
         let other = PeekTarget {
+            id: String::new(),
             repo: "repo-b".to_string(),
             number: 7,
             role: None,
@@ -943,6 +1010,7 @@ mod tests {
         assert_eq!(
             parse_selected(&snapshot, "agent-a9"),
             Some(PeekTarget {
+                id: "agent-a9".to_string(),
                 repo: "repo-a".to_string(),
                 number: 41,
                 role: Some("worker".to_string()),
@@ -954,6 +1022,80 @@ mod tests {
             parse_selected(&snapshot, "agent-b2").and_then(|t| t.role),
             Some("reviewer".to_string())
         );
+    }
+
+    #[test]
+    fn peek_keys_on_the_agent_id_not_just_the_ticket() {
+        // Ticket 1547: two agents share one repo, number and role (a
+        // failed agent beside an ended row). The peek keys on the
+        // agent id, so the failed agent's pane never reads `ended`.
+        let mut ended = agent_row("agent-ended", "repo-a", 41, "worker");
+        ended.status = Some("ended".to_string());
+        let mut failed = agent_row("agent-failed", "repo-a", 41, "worker");
+        failed.status = Some("failed".to_string());
+        // The ended row sorts first, like a folded-away row still
+        // listed: a triple match would read it first.
+        let snapshot = snapshot_with(vec![ended, failed]);
+        let target = parse_selected(&snapshot, "agent-failed").expect("failed resolves");
+        assert_eq!(target.id, "agent-failed", "the target keys the agent id");
+        let row = row_for_target(Some(&snapshot), &target).expect("the failed row resolves");
+        assert_eq!(
+            row.id.as_deref(),
+            Some("agent-failed"),
+            "the peek follows the id, not the first triple match"
+        );
+        assert_eq!(
+            crate::home::row_status(&row),
+            "failed",
+            "the failed agent never reads `ended`"
+        );
+        let other = parse_selected(&snapshot, "agent-ended").expect("ended resolves");
+        assert_ne!(target, other, "one ticket, one role, two peeks");
+    }
+
+    #[test]
+    fn a_departed_id_never_falls_through_to_the_triple() {
+        // Ticket 1547 finding 2: the failed agent leaves while the
+        // ended row with the same triple stays. The held peek must
+        // clear to unknown-agent instead of reading `ended`.
+        let mut ended = agent_row("agent-ended", "repo-a", 41, "worker");
+        ended.status = Some("ended".to_string());
+        let mut failed = agent_row("agent-failed", "repo-a", 41, "worker");
+        failed.status = Some("failed".to_string());
+        let full = snapshot_with(vec![ended.clone(), failed]);
+        let target = parse_selected(&full, "agent-failed").expect("failed resolves");
+        let gone = snapshot_with(vec![ended]);
+        assert!(
+            row_for_target(Some(&gone), &target).is_none(),
+            "no fallthrough to the surviving ended row"
+        );
+        let mut state = PeekState::default();
+        state.following = false;
+        state.shown = Some(target);
+        state.doc = Some(ready_doc(&["kept"]));
+        sync_shown(Some(&gone), Some("agent-ended"), &mut state);
+        assert!(state.unknown, "the held peek clears to unknown-agent");
+        assert!(state.shown.is_none());
+    }
+
+    #[test]
+    fn invalidating_the_pane_spends_a_parked_tail_request() {
+        // Ticket 1547 finding 3: a parked `G` must not survive the
+        // agent leaving. The next agent's fetch opens at the top.
+        let mut state = PeekState::default();
+        state.following = false;
+        state.shown = Some(target());
+        state.doc = Some(ready_doc(&["a", "b"]));
+        state.want_tail = true;
+        let gone = snapshot_with(vec![agent_row("agent-other", "repo-b", 7, "worker")]);
+        sync_shown(Some(&gone), Some("agent-other"), &mut state);
+        assert!(!state.want_tail, "the held-gone branch spends the tail");
+        let mut state = PeekState::default();
+        state.shown = Some(target());
+        state.doc = Some(ready_doc(&["a", "b"]));
+        state.want_tail = true;
+        sync_shown(Some(&gone), Some("agent-other"), &mut state);
+        assert!(!state.want_tail, "the shown-gone branch spends the tail");
     }
 
     #[test]
@@ -987,6 +1129,7 @@ mod tests {
         );
         state.following = false;
         state.shown = Some(PeekTarget {
+            id: String::new(),
             repo: "repo-b".to_string(),
             number: 7,
             role: None,
@@ -1081,6 +1224,7 @@ mod tests {
             let mut app = app_with_selection_on(screen);
             app.peek.following = false;
             app.peek.shown = Some(PeekTarget {
+                id: String::new(),
                 repo: "repo-b".to_string(),
                 number: 7,
                 role: None,
@@ -1248,6 +1392,7 @@ mod tests {
             let mut app = app_with_selection_on(screen);
             app.peek.following = false;
             app.peek.shown = Some(PeekTarget {
+                id: String::new(),
                 repo: "repo-b".to_string(),
                 number: 7,
                 role: None,
@@ -1418,17 +1563,27 @@ mod tests {
                 );
                 // One line up parks off the tail: the tracking
                 // title names the rows hidden above instead of
-                // claiming the hold.
+                // claiming the hold. At the exact top (zero above
+                // with a cut tail) the fresh top still reads
+                // following until the person scrolls.
                 if len > 1 && visible_body(visible) < len {
                     let above = len.saturating_sub(visible_body(visible) + 1);
                     state.scroll = above;
                     state.following = true;
                     let parked = render_windowed(&state, None, 80, false, visible);
-                    assert!(
-                        parked[0].contains(&format!("(scrolled, {above} above)")),
-                        "len={len} visible={visible}: a parked pane names its offset, got {:?}",
-                        parked[0]
-                    );
+                    if above == 0 {
+                        assert!(
+                            parked[0].contains("(following)"),
+                            "len={len} visible={visible}: the fresh top follows, got {:?}",
+                            parked[0]
+                        );
+                    } else {
+                        assert!(
+                            parked[0].contains(&format!("(scrolled, {above} above)")),
+                            "len={len} visible={visible}: a parked pane names its offset, got {:?}",
+                            parked[0]
+                        );
+                    }
                 }
             }
         }
@@ -1479,26 +1634,38 @@ mod tests {
                 let shown = render_windowed(&end, None, width, ascii, visible);
                 let full = title_for(Some(&target), true, None);
                 expect(&shown[0], &full, "(following)", width, ascii);
-                // Pinned off the tail: scrolled with the offset.
-                for above in [0usize, 3] {
-                    let mut parked = PeekState::default();
-                    parked.shown = Some(target.clone());
-                    parked.doc = Some(ready_doc(&refs));
-                    parked.scroll = above;
-                    let lines = render_windowed(&parked, None, width, ascii, visible);
-                    let full = format!(
-                        "{} (scrolled, {above} above)",
-                        title_for(Some(&target), true, None)
-                            .strip_suffix(" (following)")
-                            .unwrap_or("")
-                    );
-                    expect(&lines[0], &full, "(scrolled,", width, ascii);
-                    assert!(
-                        !lines[0].contains("paused"),
-                        "width={width} ascii={ascii}: a tracking pane never reads paused, got {:?}",
-                        lines[0]
-                    );
-                }
+                // Fresh at the top with a cut tail: following until
+                // the person scrolls, never scrolled with zero above.
+                let mut fresh = PeekState::default();
+                fresh.shown = Some(target.clone());
+                fresh.doc = Some(ready_doc(&refs));
+                fresh.scroll = 0;
+                let lines = render_windowed(&fresh, None, width, ascii, visible);
+                let full = title_for(Some(&target), true, None);
+                expect(&lines[0], &full, "(following)", width, ascii);
+                assert!(
+                    !lines[0].contains("scrolled"),
+                    "width={width} ascii={ascii}: a fresh top never reads scrolled, got {:?}",
+                    lines[0]
+                );
+                // Pinned off the top: scrolled with the offset.
+                let mut parked = PeekState::default();
+                parked.shown = Some(target.clone());
+                parked.doc = Some(ready_doc(&refs));
+                parked.scroll = 3;
+                let lines = render_windowed(&parked, None, width, ascii, visible);
+                let full = format!(
+                    "{} (scrolled, 3 above)",
+                    title_for(Some(&target), true, None)
+                        .strip_suffix(" (following)")
+                        .unwrap_or("")
+                );
+                expect(&lines[0], &full, "(scrolled,", width, ascii);
+                assert!(
+                    !lines[0].contains("paused"),
+                    "width={width} ascii={ascii}: a tracking pane never reads paused, got {:?}",
+                    lines[0]
+                );
                 // Held off the selection: paused at the tail and
                 // mid-document alike.
                 for at in [0usize, 4, 10 - body] {
@@ -1521,6 +1688,7 @@ mod tests {
         state.doc = Some(ready_doc(&["a", "b"]));
         state.scroll = 1;
         let other = PeekTarget {
+            id: String::new(),
             repo: "repo-b".to_string(),
             number: 7,
             role: None,
@@ -1528,6 +1696,89 @@ mod tests {
         on_fetched(&mut state, &other, Ok(ready_doc(&["x"])), Some(&other));
         assert_eq!(state.scroll, 0);
         assert_eq!(state.shown, Some(other));
+    }
+
+    #[test]
+    fn g_after_a_retarget_reaches_the_tail_on_fetch() {
+        // Ticket 1547: the first `G` after a retarget must reach the
+        // tail. `G` parks the request on the old tail; the fetch for
+        // the new target lands on the new tail instead of the top.
+        let mut state = PeekState::default();
+        state.shown = Some(target());
+        state.doc = Some(ready_doc(&["a", "b"]));
+        state.scroll = 0;
+        // One body row visible, so the tail window starts at line 1.
+        on_action(&mut state, Action::LastRow, None, 1);
+        assert!(state.want_tail, "`G` parks a tail request");
+        assert_eq!(state.scroll, 1, "`G` shows the old tail at once");
+        let other = PeekTarget {
+            id: String::new(),
+            repo: "repo-b".to_string(),
+            number: 7,
+            role: None,
+        };
+        on_fetched(
+            &mut state,
+            &other,
+            Ok(ready_doc(&["x", "y", "z"])),
+            Some(&other),
+        );
+        assert_eq!(state.shown, Some(other));
+        // The fetch parks past the end; the frame windows it onto the
+        // new tail (the last offset that still fills the pane).
+        assert_eq!(
+            clamp_visible(state.scroll, 3, 1),
+            2,
+            "the retarget fetch reaches the new tail"
+        );
+        assert!(!state.want_tail, "the request spends on its fetch");
+    }
+
+    #[test]
+    fn a_retarget_without_g_opens_at_the_top() {
+        // Opening and switching rows start at the top with
+        // `following` in the title until the person scrolls: no parked
+        // tail means a retarget fetch resets to zero even from an old
+        // tail.
+        let mut state = PeekState::default();
+        state.following = true;
+        state.shown = Some(target());
+        state.doc = Some(ready_doc(&["a", "b"]));
+        state.scroll = 1;
+        let other = PeekTarget {
+            id: String::new(),
+            repo: "repo-b".to_string(),
+            number: 7,
+            role: None,
+        };
+        on_fetched(
+            &mut state,
+            &other,
+            Ok(ready_doc(&["x", "y", "z"])),
+            Some(&other),
+        );
+        assert_eq!(state.scroll, 0, "a plain retarget opens at the top");
+        assert!(state.following, "a retarget stays following until a scroll");
+        assert_eq!(
+            title_for(Some(&other), state.following, None),
+            crate::words::peek_title("repo-b#7", true, None, None),
+            "the title reads following at the top"
+        );
+        // The windowed pane agrees with a cut tail: the fresh top
+        // reads following though nobody scrolled, never scrolled
+        // with zero above.
+        let mut long = PeekState::default();
+        long.shown = Some(other.clone());
+        long.doc = Some(ready_doc(&[
+            "one", "two", "three", "four", "five", "six", "seven", "eight",
+        ]));
+        long.scroll = 0;
+        let windowed = render_windowed(&long, None, 120, false, 4);
+        assert!(
+            windowed[0].contains("(following)"),
+            "the cut fresh top reads following, got {:?}",
+            windowed[0]
+        );
     }
 
     #[test]
@@ -1681,6 +1932,7 @@ mod tests {
         state.shown = Some(target());
         state.doc = Some(ready_doc(&["kept"]));
         let other = PeekTarget {
+            id: String::new(),
             repo: "repo-b".to_string(),
             number: 7,
             role: None,
@@ -1763,6 +2015,7 @@ mod tests {
         ]);
         let mut state = PeekState::default();
         state.shown = Some(PeekTarget {
+            id: String::new(),
             repo: "repo-a".to_string(),
             number: 41,
             role: Some("reviewer".to_string()),
@@ -1865,6 +2118,7 @@ mod tests {
         let first = Instant::now();
         assert_eq!(peek_due(&mut poll, Some(target()), first), None);
         let other = PeekTarget {
+            id: String::new(),
             repo: "repo-b".to_string(),
             number: 7,
             role: None,
@@ -1886,6 +2140,7 @@ mod tests {
         // through the miss line: it must come out clean.
         let mut state = PeekState::default();
         let dirty = PeekTarget {
+            id: String::new(),
             repo: "repo\u{1b}[2J-a".to_string(),
             number: 41,
             role: Some("work\u{0}er".to_string()),
@@ -1909,6 +2164,7 @@ mod tests {
     fn the_unavailable_line_never_carries_control_bytes() {
         let mut state = PeekState::default();
         let dirty = PeekTarget {
+            id: String::new(),
             repo: "repo\u{7}-a".to_string(),
             number: 41,
             role: None,

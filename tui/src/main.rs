@@ -971,8 +971,14 @@ fn main() {
                 // `PeekFetched` path, so a silent server never
                 // freezes the input and ticker. The worker owns the
                 // follow cadence otherwise.
-                Effect::FetchPeek { repo, number, role } => {
+                Effect::FetchPeek {
+                    id,
+                    repo,
+                    number,
+                    role,
+                } => {
                     *peek_refresh.lock().unwrap() = Some(korapy_tui::peek::PeekTarget {
+                        id: id.clone(),
                         repo: repo.clone(),
                         number: *number,
                         role: role.clone(),

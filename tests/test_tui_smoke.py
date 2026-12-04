@@ -35,6 +35,7 @@ fails every case up front instead of testing stale code: run
 
 import fcntl
 import http.server
+import json
 import os
 import pty
 import select

@@ -753,7 +753,9 @@ Ledger and meter marks, same fallback:
 Box-drawing and `●◆▲` are East Asian ambiguous width: on a
 terminal that renders them wide the columns drift, and `--ascii`
 is the way out. All width math uses display width (section 8,
-#1403).
+#1403). A zero-width-joiner family emoji measures 2 columns in
+display width but some terminals draw 4, so a row carrying one
+can drift; `--ascii` is the way out (ticket 1547).
 
 ## 5. Layouts
 

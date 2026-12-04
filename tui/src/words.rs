@@ -574,9 +574,9 @@ pub const WRONG_TOKEN: &str = "Wrong token: this server answered 401.";
 pub const FOLLOWING: &str = "following";
 pub const PEEK_HELD: &str = "paused, G to follow";
 /// The word for a peek pane that tracks the selected row while
-/// parked off the live tail: the reader scrolled (or the target
-/// just moved) but the pane still follows, so the title names the
-/// rows hidden above instead of claiming the hold.
+/// parked off the live tail: the reader scrolled off the top but
+/// the pane still follows, so the title names the rows hidden
+/// above instead of claiming the hold.
 pub const SCROLLED: &str = "scrolled";
 /// The peek pane line with no ticket addressed: the web's
 /// `NO_TICKET_TEXT` under the pane prefix (T3).
@@ -615,10 +615,10 @@ pub fn peek_title(
 /// The scrolled title for a peek pane that tracks the selected
 /// row while parked off the live tail: the exact `following`
 /// suffix reads as the scrolled word with the rows hidden above,
-/// so `following` shows only while the tail is visible and
-/// `paused, G to follow` only while the pane holds its target off
-/// the selection. Any other title (held, failure, no ticket)
-/// passes through untouched.
+/// so `following` shows at the fresh top and with the tail visible
+/// while `paused, G to follow` shows only while the pane holds its
+/// target off the selection. Any other title (held, failure, no
+/// ticket) passes through untouched.
 pub fn peek_scrolled_title(title: &str, above: usize) -> String {
     let suffix = format!(" ({FOLLOWING})");
     match title.strip_suffix(&suffix) {
