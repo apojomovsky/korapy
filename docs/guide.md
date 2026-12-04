@@ -967,7 +967,9 @@ Where state lives, so the copy covers it:
   drafts. Safe to drop; `korapy disk --apply` removes only safe
   `pr-body` and `session` rows and never worktrees.
 
-Contributor toolchain upgrades (ty, uv) ship in their own PR with the
-diagnostic diff in the body; the pinned rule set and the procedure live
-with the development workflow in `CONTRIBUTING.md` (Type check rules),
-which is the one source `tests/test_typecheck.py` pins.
+Contributor toolchain upgrades (ty, uv, ruff) ship in their own PR with
+the diagnostic diff in the body; the pinned rule set and the procedure
+live with the development workflow in `CONTRIBUTING.md` (Type check
+rules), which is the one source `tests/test_typecheck.py` pins. The
+lint gate is `make lint`: the format check plus `ruff check` with the
+measured rule set and the seam bans from `pyproject.toml`.
