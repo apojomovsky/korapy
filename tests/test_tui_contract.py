@@ -7,6 +7,7 @@ constants to the server's own versions (`serve.API_VERSION` and
 fails here first.
 """
 
+import os
 import re
 import shlex
 import unittest
@@ -639,6 +640,52 @@ class TuiSavedCopy(unittest.TestCase):
         self.assertIn("5 * 1024 * 1024", text, "the 5 MB cap moved")
         self.assertIn("7 * 24 * 3600", text, "the 7-day ignore moved")
         self.assertIn("WRITE_THROTTLE_S: u64 = 10", text, "the 10 s throttle moved")
+
+    def test_both_resolvers_build_byte_identical_paths(self):
+        from korapy import paths
+
+        cases = (
+            (
+                {"KORAPY_CACHE": "/o/cache"},
+                "127.0.0.1:8420",
+                "/o/cache/tui/snapshot-127.0.0.1_8420.json",
+            ),
+            (
+                {"XDG_CACHE_HOME": "/x/cache"},
+                "[::1]:8420",
+                "/x/cache/korapy/tui/snapshot-___1__8420.json",
+            ),
+            (
+                {},
+                "localhost:8420",
+                "/h/me/.cache/korapy/tui/snapshot-localhost_8420.json",
+            ),
+        )
+        old_home = os.environ.get("HOME")
+        os.environ["HOME"] = "/h/me"
+        try:
+            for env, addr, expected in cases:
+                self.assertEqual(
+                    paths.tui_saved_copy_path(addr, dict(env)),
+                    expected,
+                    f"python moved for {addr} under {env}",
+                )
+        finally:
+            if old_home is None:
+                del os.environ["HOME"]
+            else:
+                os.environ["HOME"] = old_home
+        text = (ROOT / "tui" / "src" / "saved.rs").read_text(encoding="utf-8")
+        for expected in (case[2] for case in cases):
+            self.assertIn(expected, text, f"rust no longer builds {expected}; see saved.rs")
+
+    def test_a_relative_override_is_an_error_not_a_fallback(self):
+        from korapy import paths
+
+        with self.assertRaises(paths.PathError):
+            paths.tui_saved_copy_path("127.0.0.1:8420", {"KORAPY_CACHE": "relative/dir"})
+        text = (ROOT / "tui" / "src" / "saved.rs").read_text(encoding="utf-8")
+        self.assertIn("override_refused", text, "rust must refuse the override, not fall through")
 
 
 if __name__ == "__main__":

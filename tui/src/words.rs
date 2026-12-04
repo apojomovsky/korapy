@@ -56,9 +56,6 @@ pub const SAVED_COPY: &str = "saved copy";
 /// screen shows the saved copy, so every row reads as a saved
 /// reading.
 pub const SAVED_MARK: &str = "saved";
-/// The answer-flow refusal while the screen shows the saved copy:
-/// the dashboard answer runs only against live state.
-pub const REFRESHING_FIRST: &str = "refreshing first";
 /// The cold down-state stem: no snapshot yet, so the header names
 /// the address it is trying and the poll interval before the next
 /// try. The address rides through `render::clean` at the call site,
@@ -957,6 +954,5 @@ mod tests {
         assert_eq!(compact_age(3600), "1h");
         assert_eq!(compact_age(7 * 24 * 3600), "7d");
         assert_eq!(SAVED_COPY, "saved copy");
-        assert_eq!(REFRESHING_FIRST, "refreshing first");
     }
 }

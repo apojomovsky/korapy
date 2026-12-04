@@ -454,10 +454,12 @@ renders at once: the header shows `saved copy, <age>` in place of
 the detail view names the saved age in its first line, so no row
 passes for live state. The first live answer replaces the copy with
 no residue; a failed first request keeps it and adds the down
-sentence with the retry countdown, and the age keeps counting while
+sentence with the retry countdown (the slow sentence with the
+elapsed read when the build outlasts the read timeout), and the age
+keeps counting while
 the copy stays on screen. `Enter` on a Decision shows the detail,
-`y` still yanks, the dashboard answer refuses with `refreshing
-first` until a live snapshot arrives, and `r` refetches at once. A
+`y` still yanks, the future dashboard answer flow must refuse
+while the copy shows, and `r` refetches at once. A
 missing, unreadable, corrupt, oversized (over 5 MB), future-dated,
 wrong-schema or wrong-API copy is ignored silently (one debug line
 under `--verbose`) and deleted when proved corrupt or stale; a copy

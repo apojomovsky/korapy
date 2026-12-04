@@ -121,9 +121,9 @@ pub struct App {
     pub snapshot: Option<Snapshot>,
     /// Whether the shown snapshot is a saved copy, not live state:
     /// a saved copy is never mistaken for live readings, so the
-    /// header labels its age, every row carries the saved mark, and
-    /// the dashboard answer flow refuses until a live snapshot
-    /// arrives.
+    /// header labels its age and every row carries the saved mark.
+    /// The future dashboard answer flow must refuse while the
+    /// screen shows a saved copy.
     pub is_saved: bool,
     /// The saved copy's build time: the shown saved age counts from
     /// here, never from the snapshot's own `now`.
@@ -1365,18 +1365,6 @@ impl App {
         self.arm_retry();
         home::ensure_selection(&mut self.home, &mut self.selected, self.snapshot.as_ref());
     }
-
-    /// The dashboard-answer guard: the answer flow runs only against
-    /// live state, so while the screen shows the saved copy it
-    /// refuses with the `refreshing first` line until a live
-    /// snapshot arrives.
-    pub fn answer_guard(&self) -> Option<&'static str> {
-        if self.is_saved {
-            Some(words::REFRESHING_FIRST)
-        } else {
-            None
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1905,7 +1893,7 @@ mod tests {
                 read_s: None
             })
         );
-        assert_eq!(app.answer_guard(), Some(words::REFRESHING_FIRST));
+        assert!(app.is_saved, "the guard input stays set while saved");
         update(&mut app, Event::Tick { now_epoch_s: 970 });
         assert_eq!(
             app.footer,
@@ -1955,7 +1943,6 @@ mod tests {
         }));
         assert!(!app.is_saved, "the first live answer clears the saved mark");
         assert_eq!(app.saved_built_at, None);
-        assert_eq!(app.answer_guard(), None);
         assert_eq!(
             app.footer,
             Some(Footer::Ok {

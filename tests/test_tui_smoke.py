@@ -25,6 +25,7 @@ import fcntl
 import http.server
 import os
 import pty
+import re
 import select
 import signal
 import struct
@@ -38,6 +39,23 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 BINARY = ROOT / "tui" / "target" / "korapy-tui"
 FIXTURE = ROOT / "docs" / "assets" / "dashboard-fixture.json"
+CONSTANTS = ROOT / "tui" / "src" / "constants.rs"
+
+
+def built_pair():
+    """The API and schema pair the TUI binary was built against.
+
+    Read from `tui/src/constants.rs` (the same file
+    `tests/test_tui_contract.py` pins to the server), so a version
+    bump cannot rot a literal here.
+    """
+    text = CONSTANTS.read_text(encoding="utf-8")
+    api = re.search(r"BUILT_API_VERSION\s*:\s*u\w+\s*=\s*(\d+)", text)
+    schema = re.search(r"BUILT_SCHEMA_VERSION\s*:\s*u\w+\s*=\s*(\d+)", text)
+    assert api is not None, "BUILT_API_VERSION missing in constants.rs"
+    assert schema is not None, "BUILT_SCHEMA_VERSION missing in constants.rs"
+    return int(api.group(1)), int(schema.group(1))
+
 
 ENTER_ALTERNATE = b"\x1b[?1049h"
 LEAVE_ALTERNATE = b"\x1b[?1049l"
@@ -49,7 +67,7 @@ class StubHandler(http.server.BaseHTTPRequestHandler):
 
     server_version = "stub"
     snapshot_body = FIXTURE.read_bytes()
-    version_body = b'{"api":1,"schema_version":12}'
+    version_body = b'{"api":%d,"schema_version":%d}' % built_pair()
     peek_body = (
         b'{"peek": {"state": "ready", "lines": [{"at": "t", "text": "x"}], "truncated": false}}'
     )
@@ -541,13 +559,13 @@ class TuiSmoke(unittest.TestCase):
     def test_saved_copy_starts_instantly_while_the_server_builds(self):
         """The saved copy renders at once, labelled with its age.
 
-        The stub sleeps 3 s before answering its first snapshot (a
-        large board still building, but inside the client's read
-        timeout), but a valid saved copy for this address renders in
-        under one second with `saved copy`. When the live answer
-        arrives it replaces the copy with no residue: the header
-        reads `data as of` and no later output repeats the saved
-        line.
+        The stub sleeps 8 s before answering a snapshot (a large
+        board still building, past the 5 s read timeout), but a
+        valid saved copy for this address renders in under one
+        second with `saved copy`. The timed-out first request adds
+        the slow sentence beside the saved line while the copy stays
+        on screen: no live answer replaces it, and the copy never
+        passes for live data.
         """
         import json
         import shutil
@@ -558,7 +576,7 @@ class TuiSmoke(unittest.TestCase):
         class SlowSnapshotStub(StubHandler):
             def do_GET(self):
                 if self.path == "/v1/snapshot":
-                    time.sleep(3)
+                    time.sleep(8)
                 super().do_GET()
 
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SlowSnapshotStub)
@@ -576,9 +594,15 @@ class TuiSmoke(unittest.TestCase):
         os.makedirs(os.path.dirname(saved))
         os.chmod(os.path.dirname(saved), 0o700)
         body = json.loads(FIXTURE.read_bytes())
+        api, schema = built_pair()
         with open(saved, "w", encoding="utf-8") as handle:
             json.dump(
-                {"api": 1, "schema_version": 12, "built_at": int(time.time()), "body": body},
+                {
+                    "api": api,
+                    "schema_version": schema,
+                    "built_at": int(time.time()),
+                    "body": body,
+                },
                 handle,
             )
         os.chmod(saved, 0o600)
@@ -599,15 +623,21 @@ class TuiSmoke(unittest.TestCase):
                 seen,
                 "every row carries the saved mark",
             )
-            # The live header lands as a terminal diff over the saved
-            # one (`d` then `ta as of ...`), so the needle is the
-            # contiguous `as of`, not the split `data as of`.
-            live = read_until(master, b"as of", timeout_s=30)
+            # The 8 s build outlasts the 5 s read timeout, so the
+            # first request times out: the slow sentence lands beside
+            # the saved line and the copy stays, with no live `data
+            # as of` header replacing it.
+            slow = read_until(master, b"Server slow", timeout_s=25)
             rest = self._drain(master, b"")
-            self.assertNotIn(
+            self.assertIn(
                 b"saved copy",
-                live + rest,
-                "the first live answer replaces the copy with no residue",
+                slow + rest,
+                "the timed-out first request keeps the copy on screen",
+            )
+            self.assertNotIn(
+                b"data as of",
+                slow + rest,
+                "no live header replaces the copy while the server builds",
             )
             os.write(master, b"q")
             code = proc.wait(timeout=10)
@@ -616,7 +646,7 @@ class TuiSmoke(unittest.TestCase):
                 proc.kill()
             except OSError:
                 pass
-        self.assertEqual(code, 0, "q still quits after the live answer")
+        self.assertEqual(code, 0, "q still quits while the copy shows")
 
 
 if __name__ == "__main__":

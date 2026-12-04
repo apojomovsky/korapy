@@ -80,10 +80,10 @@ renders at once with the header showing `saved copy, <age>` in place
 of `data as of ...`, and every pane title carries the `(saved)` mark;
 the first live answer replaces it with no residue, while a failed
 first request keeps it and adds the down sentence with the retry
-countdown. `Enter` on a Decision shows the detail with the saved age
-in its first line, `y` still works, and the dashboard answer refuses
-with `refreshing first` until a live snapshot arrives; `r` refetches
-at once. Pass `--no-saved-copy` (or set `KORAPY_TUI_NO_SAVED_COPY=1`,
+countdown (the slow sentence with the elapsed read when the build
+outlasts the read timeout). `Enter` on a Decision shows the detail with the saved age
+in its first line and `y` still works; the future dashboard answer
+flow must refuse while the copy shows, and `r` refetches at once. Pass `--no-saved-copy` (or set `KORAPY_TUI_NO_SAVED_COPY=1`,
 for shared machines) and the TUI neither reads nor writes the file.
 `korapy doctor` checks the saved-copy directory and file modes with
 its `tui-saved-copy` row.

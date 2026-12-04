@@ -62,14 +62,40 @@ pub(crate) fn saved_title(app: &App) -> String {
     )
 }
 
+/// The outage sentence for a saved screen, if the server is out:
+/// the existing down sentence with the retry countdown, or the
+/// slow sentence with the elapsed read when the build outlasts the
+/// read timeout. Home prints it below the saved title; the footer,
+/// agent and detail views pair it with the saved line through
+/// `down_sentence`, so every surface names the same sentence.
+fn saved_outage_sentence(app: &App) -> Option<String> {
+    match &app.footer {
+        Some(Footer::Down { .. }) => Some(words::cannot_reach_at_line(
+            &clean(&app.server_addr),
+            app.retry_in_s.max(1),
+        )),
+        Some(Footer::Slow { elapsed_s, .. }) => {
+            let age_s = app.footer_age().unwrap_or(0);
+            Some(words::slow_line(&words::age_ago(age_s), *elapsed_s))
+        }
+        _ => None,
+    }
+}
+
 /// Mark the Home frame as a saved reading: the header title names
 /// the saved copy and its age, and the Needs-you, Running-now and
 /// Limits titles carry the saved mark, so every row reads as a saved
-/// reading. The peek pane stays live (it fetches on its own
-/// cadence), so it carries no mark.
+/// reading. A failed or timed-out first request adds the outage
+/// sentence below the saved title, so the copy on screen never
+/// passes for live state. The peek pane stays live (it fetches on
+/// its own cadence), so it carries no mark.
 pub(crate) fn mark_saved_frame(app: &App, frame: &mut crate::home::HomeFrame) {
     if !frame.header.is_empty() {
         frame.header[0] = saved_title(app);
+    }
+    if let Some(sentence) = saved_outage_sentence(app) {
+        frame.header.push(sentence);
+        frame.header_tones.push(Tone::Err);
     }
     for title in [
         &mut frame.needs_title,
@@ -89,16 +115,17 @@ pub(crate) fn mark_saved_frame(app: &App, frame: &mut crate::home::HomeFrame) {
 /// it names the last-good age beside the elapsed read for slow.
 fn down_sentence(app: &App) -> Option<String> {
     // A failed first request keeps the saved copy on screen and adds
-    // the existing down sentence with the retry countdown: the saved
-    // line stays first, so the copy never passes for live data while
-    // down. The countdown names the worker's live retry, and the age
-    // keeps counting on the 1 Hz beat.
+    // the outage sentence below the saved line, so the copy never
+    // passes for live data while out: the existing down sentence
+    // with the retry countdown, or the slow sentence with the
+    // elapsed read for a timed-out first request (the 8 s build
+    // past the 5 s read timeout). The countdown names the worker's
+    // live retry, and the age keeps counting on the 1 Hz beat.
     if app.is_saved {
-        if let Some(Footer::Down { .. }) = &app.footer {
+        if let Some(sentence) = saved_outage_sentence(app) {
             return Some(format!(
-                "{}  {}",
-                words::saved_copy_line(app.footer_age().unwrap_or(0)),
-                words::cannot_reach_at_line(&clean(&app.server_addr), app.retry_in_s.max(1))
+                "{}  {sentence}",
+                words::saved_copy_line(app.footer_age().unwrap_or(0))
             ));
         }
         return None;
@@ -2246,6 +2273,48 @@ mod tests {
         assert!(
             out.contains("saved copy, 4m"),
             "the saved header survives the outage, got {out:?}"
+        );
+        assert!(
+            out.contains("Cannot reach the server at 127.0.0.1:8420; retrying in 5 s."),
+            "the drawn screen adds the down sentence below the saved title, got {out:?}"
+        );
+    }
+
+    #[test]
+    fn a_timed_out_first_request_adds_the_slow_sentence_beside_the_saved_line() {
+        // An 8 s server build outlasts the 5 s read timeout, so the
+        // first request times out: the copy stays on screen and the
+        // footer pairs the saved line with the slow sentence and its
+        // elapsed read, never the never-had-data line.
+        use crate::client::ClientError;
+        let mut app = saved_app();
+        app.note_fetch(Err(ClientError::Slow {
+            elapsed_s: 5,
+            detail: "read timed out".to_string(),
+        }));
+        let line = footer_line(&app);
+        assert!(
+            line.contains("saved copy, 4m"),
+            "the slow footer keeps the saved line, got {line:?}"
+        );
+        assert!(
+            line.contains("Server slow (5 s); showing data from 240 s ago."),
+            "the slow footer adds the slow sentence with the elapsed read, got {line:?}"
+        );
+        assert!(
+            !line.contains(words::NEVER),
+            "no never-had-data line beside a saved copy, got {line:?}"
+        );
+        let mut terminal = backend(80, 24);
+        draw_home(&mut terminal, &app, false).unwrap();
+        let out = rendered(&terminal);
+        assert!(
+            out.contains("saved copy, 4m"),
+            "the saved header survives the timeout, got {out:?}"
+        );
+        assert!(
+            out.contains("Server slow (5 s); showing data from 240 s ago."),
+            "the drawn screen adds the slow sentence below the saved title, got {out:?}"
         );
     }
 

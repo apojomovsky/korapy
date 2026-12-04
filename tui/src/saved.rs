@@ -88,9 +88,15 @@ pub fn disabled_from_env(env: &Env) -> bool {
 /// The cache base, mirroring `paths.cache_dir`: the absolute
 /// `KORAPY_CACHE` value used as given, else the absolute
 /// `XDG_CACHE_HOME` value plus `korapy`, else `~/.cache/korapy`. A
-/// relative override or a missing home reads as no base, so the
-/// caller skips the copy instead of writing somewhere surprising.
+/// set-but-unusable override reads as no base instead of falling
+/// through: Python reports it as a configuration error, and the TUI
+/// must never read or write a directory the configuration never
+/// named. An empty override counts as unset and falls through,
+/// like `paths._override`.
 fn cache_base(env: &Env) -> Option<PathBuf> {
+    if override_refused(env) {
+        return None;
+    }
     if let Some(dir) = absolute_var(env.korapy_cache.as_deref(), env.home.as_deref()) {
         return Some(dir.join(SUBDIR));
     }
@@ -134,6 +140,16 @@ fn absolute_var(value: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
         return None;
     }
     Some(path)
+}
+
+/// Whether `KORAPY_CACHE` is set but unusable: present and
+/// non-empty, yet neither absolute nor expandable against HOME.
+/// Python raises `PathError` for the same input; the TUI resolves
+/// to no base instead, so both sides agree never to use a
+/// directory the configuration never named.
+fn override_refused(env: &Env) -> bool {
+    matches!(env.korapy_cache.as_deref(), Some(raw) if !raw.is_empty())
+        && absolute_var(env.korapy_cache.as_deref(), env.home.as_deref()).is_none()
 }
 
 /// The file-safe form of a `--addr` value, mirroring
@@ -206,7 +222,18 @@ pub fn load(
     now_epoch_s: u64,
     verbose: bool,
 ) -> Result<(Snapshot, u64), LoadReject> {
-    let path = path_for(addr, env).ok_or(LoadReject::Missing)?;
+    let path = match path_for(addr, env) {
+        Some(path) => path,
+        None => {
+            if override_refused(env) {
+                debug(
+                    verbose,
+                    "saved copy skipped: KORAPY_CACHE is not an absolute path",
+                );
+            }
+            return Err(LoadReject::Missing);
+        }
+    };
     let size = std::fs::metadata(&path).map(|m| m.len()).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             return LoadReject::Missing;
@@ -335,11 +362,20 @@ pub fn write(
     let dir = path.parent().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "no saved-copy parent")
     })?;
-    std::fs::create_dir_all(dir)?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+        // The builder leaves an already-existing dir untouched, so
+        // a dir from an older release still lands owner-only.
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)?;
     }
     let doc = serde_json::json!({
         "api": BUILT_API_VERSION,
@@ -363,12 +399,22 @@ fn write_atomic(
     let temp = temp_path(dir);
     let result = (|| -> std::io::Result<()> {
         {
-            let mut file = std::fs::File::create(&temp)?;
+            // The temp file is born owner-only: creating it with
+            // the mode atomically (never create-then-chmod) keeps
+            // the snapshot body out of group and world reads under
+            // a permissive umask. `create_new` also refuses to
+            // clobber a name a previous writer owns.
             #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))?;
-            }
+            let mut file = {
+                use std::os::unix::fs::OpenOptionsExt;
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&temp)?
+            };
+            #[cfg(not(unix))]
+            let mut file = std::fs::File::create(&temp)?;
             file.write_all(bytes)?;
             file.flush()?;
             file.sync_all()?;
@@ -472,10 +518,23 @@ mod tests {
             ..Env::default()
         };
         assert_eq!(cache_base(&env).unwrap(), PathBuf::from("/o/cache/tui"));
-        // A relative override is refused.
+        // A relative override is refused outright, never fallen
+        // through to XDG: Python raises `PathError` for the same
+        // input, and neither side may use a directory the
+        // configuration never named.
         let home = fake_home("base");
         let env = Env {
             korapy_cache: Some("relative/cache".to_string()),
+            xdg_cache_home: Some("/x/cache".to_string()),
+            home: Some(home.to_str().unwrap().to_string()),
+            ..Env::default()
+        };
+        assert_eq!(cache_base(&env), None);
+        assert_eq!(path_for("127.0.0.1:8420", &env), None);
+        // An empty override counts as unset and falls through, like
+        // `paths._override`.
+        let env = Env {
+            korapy_cache: Some(String::new()),
             xdg_cache_home: Some("/x/cache".to_string()),
             home: Some(home.to_str().unwrap().to_string()),
             ..Env::default()
@@ -496,6 +555,39 @@ mod tests {
         );
         // No HOME means no base, never a relative surprise.
         assert_eq!(cache_base(&Env::default()), None);
+    }
+
+    #[test]
+    fn exact_paths_match_the_python_resolver() {
+        // The literals `tests/test_tui_contract.py` pins on the
+        // Python side: both resolvers build byte-identical paths
+        // for the same environment and address.
+        let env = Env {
+            korapy_cache: Some("/o/cache".to_string()),
+            ..Env::default()
+        };
+        assert_eq!(
+            path_for("127.0.0.1:8420", &env).unwrap(),
+            PathBuf::from("/o/cache/tui/snapshot-127.0.0.1_8420.json")
+        );
+        let home = fake_home("exact");
+        let env = Env {
+            xdg_cache_home: Some("/x/cache".to_string()),
+            home: Some(home.to_str().unwrap().to_string()),
+            ..Env::default()
+        };
+        assert_eq!(
+            path_for("[::1]:8420", &env).unwrap(),
+            PathBuf::from("/x/cache/korapy/tui/snapshot-___1__8420.json")
+        );
+        let env = Env {
+            home: Some("/h/me".to_string()),
+            ..Env::default()
+        };
+        assert_eq!(
+            path_for("localhost:8420", &env).unwrap(),
+            PathBuf::from("/h/me/.cache/korapy/tui/snapshot-localhost_8420.json")
+        );
     }
 
     #[test]
