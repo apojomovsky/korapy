@@ -61,35 +61,131 @@ _DECISION_SOURCES = ("label", "options")
 #: The needs-decision label, through `tracker`, the one owner of the name.
 _NEEDS_DECISION = tracker.NEEDS_DECISION
 
+#: At most 6 numbered lines per Options block: the decision
+#: protocol in `AGENTS.md` writes at most 6, one marked recommended.
+MAX_OPTIONS = 6
+
 _OPTION_HEADER = _re.compile(r"^\s*options\s*:\s*$", _re.IGNORECASE)
-_OPTION_LINE = _re.compile(r"^\s*\d+[.)]\s+\S")
+_OPTION_LINE = _re.compile(r"^\s*(\d+)[.)]\s+(\S.*)$")
 _RECOMMENDED = _re.compile(r"\(recommended\)", _re.IGNORECASE)
 
+#: Control bytes plus the bidirectional override range: the same
+#: ranges the web `cleanText` drops, so server text and displayed
+#: text agree, and the TUI `clean` (which drops every control) agrees
+#: on every control byte too.
+_CLEAN_RE = _re.compile(
+    "[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\x80-\x9f\u202a-\u202e\u2066-\u2069\u200e\u200f]"
+)
 
-def options_block(body):
-    """An Options block as `(count, recommended)`, else None. Pure.
 
-    The header is a line reading `Options:` (case-insensitive); the
-    options are the numbered lines (`1.` or `1)`) that follow it up to
-    the first blank or non-option line, like the decision protocol in
-    `AGENTS.md` writes them. `recommended` is whether any option line
-    carries `(recommended)`. A header with no option lines, or no
-    header at all, reads None, never a zero-option decision.
+def clean_text(text):
+    """`text` without control or bidirectional-override characters. Pure.
+
+    The one cleaner for external strings this module parses: every
+    option text goes through it, so hostile ticket text can never
+    smuggle cursor or override bytes past the snapshot.
     """
-    if not isinstance(body, str) or not body:
-        return None
+    if not isinstance(text, str) or not text:
+        return ""
+    return _CLEAN_RE.sub("", text)
+
+
+def _block_lines(text):
+    """The lines after the first Options header up to the blank line.
+
+    `(lines, started)`: `started` is whether any line read `Options:`
+    (case-insensitive); `lines` are the non-blank lines that follow it
+    up to the first blank line, like the decision protocol in `AGENTS.md`
+    writes them. Non-option lines stay in the list so the parser can
+    report each one instead of aborting the block on the first bad
+    line. No header, or a header with no lines after it, reads
+    `([], False)`, never a zero-option decision.
+    """
     found = None
-    for line in body.splitlines():
+    for line in text.splitlines():
         if found is None:
             if _OPTION_HEADER.match(line):
                 found = []
             continue
-        if not line.strip() or not _OPTION_LINE.match(line):
+        if not line.strip():
             break
         found.append(line)
     if not found:
-        return None
-    return (len(found), any(_RECOMMENDED.search(line) for line in found))
+        return [], False
+    return found, True
+
+
+def parse_options(*texts):
+    """One Options block as `(options, problems)`. Pure.
+
+    The one parser for Options blocks: each decision item carries its
+    result as `options`, a list of `{number, text, recommended}`. The
+    texts scan in order (the ticket body, then its comments) and the
+    first block yielding an option wins, so a block a maintainer
+    posted as a comment counts when the body carries only a stale
+    prose header. A started block yielding no option never wins: the
+    scan moves on to the next text instead of losing the decision to
+    a header with no options under it. `problems` accumulates across
+    every scanned started block, so a stale body header still reports
+    its lines beside the winning comment block's own reports; no
+    block anywhere reads `([], [])`, while a started block with no
+    option under it reads `([], problems)`. `text` is the option
+    words with the `(recommended)` marker removed and control bytes
+    stripped through `clean_text`; `number` is the written number.
+    A line with no option text lists nothing and is reported, so one
+    empty line can never ship an empty option. At most `MAX_OPTIONS`
+    options list: extras drop out and the drop is reported. The first
+    `(recommended)` marker wins; each extra marker is reported.
+    `problems` names each report; a clean block reads no problems.
+    """
+    seen = []
+    for text in texts:
+        if not isinstance(text, str) or not text:
+            continue
+        lines, started = _block_lines(text)
+        if not started:
+            continue
+        options = []
+        problems = []
+        winners = 0
+        valid = 0
+        for index, line in enumerate(lines, 1):
+            match = _OPTION_LINE.match(line)
+            if match is None:
+                problems.append(f"line {index} is not a numbered option; ignored")
+                continue
+            number = int(match.group(1))
+            raw = match.group(2)
+            words = clean_text(_RECOMMENDED.sub("", raw)).strip()
+            if not words:
+                problems.append(f"option {number} has no text; ignored")
+                continue
+            valid += 1
+            if valid > MAX_OPTIONS:
+                continue
+            recommended = bool(_RECOMMENDED.search(raw))
+            if recommended:
+                winners += 1
+                if winners > 1:
+                    problems.append(
+                        f"option {number} is also marked recommended; the first marker wins"
+                    )
+                    recommended = False
+            options.append(
+                {
+                    "number": number,
+                    "text": words,
+                    "recommended": recommended,
+                }
+            )
+        dropped = valid - len(options)
+        if dropped:
+            word = "option" if dropped == 1 else "options"
+            problems.append(f"{dropped} {word} past the first {MAX_OPTIONS} ignored")
+        if options:
+            return options, seen + problems
+        seen.extend(problems)
+    return [], seen
 
 
 def format_span(seconds):
@@ -186,7 +282,22 @@ def _ticket_key(repo, number):
     )
 
 
-def _decision_items(decisions):
+def _item_url(urls, repo, number):
+    """The forge address for one ticket row, cleaned, else empty. Pure.
+
+    `urls` maps `(repo, number)` to the tracker's address for the
+    ticket, as `gather` carries it; the tracker adapter is the only
+    code that knows the forge's URL shapes, and every external string
+    here reads through `clean_text`. A row with no ticket, or no
+    address on file, reads `""`, never a guess: the terminal shows
+    and yanks the address only when the server sent one.
+    """
+    if not isinstance(urls, dict):
+        return ""
+    return clean_text(urls.get((repo, number)))
+
+
+def _decision_items(decisions, urls=None):
     """The decision items from the gathered decision rows. Pure."""
     items = []
     if not isinstance(decisions, (list, tuple)):
@@ -208,13 +319,25 @@ def _decision_items(decisions):
         ref = f"{repo}#{number}"
         if source == "options":
             options = entry.get("options")
-            if isinstance(options, bool) or not isinstance(options, int) or options < 1:
+            if not isinstance(options, list) or not options:
                 continue
-            word = "option" if options == 1 else "options"
-            rec = ", one recommended" if entry.get("recommended") is True else ""
-            why = f"An Options block asks for a decision: {options} {word}{rec}."
+            count = len(options)
+            word = "option" if count == 1 else "options"
+            rec = (
+                ", one recommended"
+                if any(
+                    isinstance(option, dict) and option.get("recommended") is True
+                    for option in options
+                )
+                else ""
+            )
+            why = f"An Options block asks for a decision: {count} {word}{rec}."
         else:
             why = "The needs-decision label asks for a decision; the loop will not start it."
+            options = []
+        problems = entry.get("options_problems")
+        if not isinstance(problems, list):
+            problems = []
         items.append(
             {
                 "kind": "decision",
@@ -225,12 +348,15 @@ def _decision_items(decisions):
                 "do": "Answer on the ticket.",
                 "since": None,
                 "link": f"#/t/{repo}/{number}",
+                "url": _item_url(urls, repo, number),
+                "options": options if source == "options" else [],
+                "options_problems": [str(problem) for problem in problems],
             }
         )
     return items
 
 
-def _agent_items(agents, claims, repo_maps=None):
+def _agent_items(agents, claims, repo_maps=None, urls=None):
     """The agent-lost and agent-failed items from the agent rows. Pure."""
     items = []
     if not isinstance(agents, (list, tuple)):
@@ -259,6 +385,7 @@ def _agent_items(agents, claims, repo_maps=None):
         last_seen = row.get("last_seen")
         since = last_seen if _is_number(last_seen) else None
         link = f"#/a/{row.get('id')}" if isinstance(row.get("id"), str) else "#/"
+        url = _item_url(urls, repo, number)
         if state == "stale":
             why = "The process is gone and no exit was recorded."
             from korapy import repomaps
@@ -275,6 +402,7 @@ def _agent_items(agents, claims, repo_maps=None):
                     "do": "Resume it, or release the claim.",
                     "since": since,
                     "link": link,
+                    "url": url,
                 }
             )
         elif state == "finished" and derived == "timed-out":
@@ -288,6 +416,7 @@ def _agent_items(agents, claims, repo_maps=None):
                     "do": "Fix the cause and resume, or release the claim.",
                     "since": since,
                     "link": link,
+                    "url": url,
                 }
             )
         elif state == "finished" and derived == "failed":
@@ -301,12 +430,13 @@ def _agent_items(agents, claims, repo_maps=None):
                     "do": "Fix the cause and resume, or release the claim.",
                     "since": since,
                     "link": link,
+                    "url": url,
                 }
             )
     return items
 
 
-def _stuck_items(ticket_rows, now):
+def _stuck_items(ticket_rows, now, urls=None):
     """The stuck items: stage age over the per-stage constant. Pure.
 
     Thresholds read through `tickets.STUCK_AFTER_S`, the one owner of
@@ -350,12 +480,13 @@ def _stuck_items(ticket_rows, now):
                 "do": "Open the ticket's timeline for the cause.",
                 "since": since,
                 "link": f"#/t/{repo}/{number}",
+                "url": _item_url(urls, repo, number),
             }
         )
     return items
 
 
-def _ci_failed_items(ticket_rows, failed_checks, live_tickets, repo_maps=None):
+def _ci_failed_items(ticket_rows, failed_checks, live_tickets, repo_maps=None, urls=None):
     """The ci-failed items: shipping, failed checks, no agent. Pure.
 
     `failed_checks` maps `(tracker repo, number)` to the check failure
@@ -403,12 +534,13 @@ def _ci_failed_items(ticket_rows, failed_checks, live_tickets, repo_maps=None):
                 "do": "Fix the failing checks, then merge the pull request.",
                 "since": since,
                 "link": f"#/t/{repo}/{number}",
+                "url": _item_url(urls, repo, number),
             }
         )
     return items
 
 
-def _limit_blocked_items(ticket_rows, drive_view):
+def _limit_blocked_items(ticket_rows, drive_view, urls=None):
     """The limit-blocked items from the drive's named waits. Pure.
 
     Only waits whose skip code names a limit (`LIMIT_CODES`) list: a
@@ -464,6 +596,7 @@ def _limit_blocked_items(ticket_rows, drive_view):
                 "do": "Free the limit or wait for the reset.",
                 "since": None,
                 "link": "#/limits",
+                "url": _item_url(urls, row.get("repo"), row.get("number")),
             }
         )
     return items
@@ -494,6 +627,9 @@ def _doctor_items(failing):
                 "do": fix,
                 "since": None,
                 "link": "#/limits",
+                # A doctor item names a check, never a ticket: the
+                # address stays empty, like every item with no ticket.
+                "url": "",
             }
         )
     return items
@@ -574,12 +710,15 @@ def build_section(
     decisions = collected.get("decisions", [])
     claims = collected.get("claims", set())
     failed_checks = collected.get("failed_checks", {})
+    urls = collected.get("urls", {})
     if not isinstance(claims, (set, frozenset, list, tuple)):
         claims = set()
+    if not isinstance(urls, dict):
+        urls = {}
     items = []
-    items.extend(_decision_items(decisions))
+    items.extend(_decision_items(decisions, urls))
     if not (isinstance(agents, dict) and set(agents) == {"error"}):
-        items.extend(_agent_items(agents, claims, repo_maps))
+        items.extend(_agent_items(agents, claims, repo_maps, urls))
     live_tickets = set()
     if not (isinstance(agents, dict) and set(agents) == {"error"}):
         from korapy import repomaps as _repomaps
@@ -596,9 +735,9 @@ def build_section(
                     )
                 )
     if not (isinstance(tickets, dict) and set(tickets) == {"error"}):
-        items.extend(_stuck_items(tickets, now))
-        items.extend(_ci_failed_items(tickets, failed_checks, live_tickets, repo_maps))
-        items.extend(_limit_blocked_items(tickets, drive_view))
+        items.extend(_stuck_items(tickets, now, urls))
+        items.extend(_ci_failed_items(tickets, failed_checks, live_tickets, repo_maps, urls))
+        items.extend(_limit_blocked_items(tickets, drive_view, urls))
     items.extend(_doctor_items(doctor_failing(doctor_view)))
     rank = {kind: order for order, kind in enumerate(KINDS)}
     items.sort(
@@ -612,7 +751,7 @@ def build_section(
     return {"items": items, "verdict": _verdict(items, running, waiting, _held_count(holds))}
 
 
-def gather(*, store=None, project_by_repo=None):
+def gather(*, store=None, project_by_repo=None, comments_for=None):
     """The decision inputs from the host's board store.
 
     `store` is a board store (None opens the host's and closes it
@@ -621,13 +760,30 @@ def gather(*, store=None, project_by_repo=None):
     them. `project_by_repo` maps tracker
     repos to project names (None resolves it from the registered
     projects through `repomaps.production_repo_maps`, so the section
-    and the dispatch pass never disagree on who drives what). Only open
+    and the dispatch pass never disagree on who drives what).
+    `comments_for(repo, number)` reads one ticket's comment bodies
+    oldest first (None reads no comments: the snapshot stays offline
+    and a block a maintainer posted as a comment waits for a caller
+    that can read it). A `comments_for` throw propagates, and a
+    wrong-typed return raises, so a future wiring breaks closed as a
+    section error instead of silently reading the body only. The
+    Options block scans the body, then the comments, and the first
+    block yielding an option wins; a started block with no option
+    under it never wins, so a stale body header cannot shadow a
+    valid comment block. Only open
     tickets list: a closed ticket with the label is decided already. A
     tracker repo two projects drive reads as the first project by
-    name, so no decision double-counts. `failed_checks` reads empty:
-    no host writer records check state yet, so the kind stays wired
-    but quiet until one lands. Raises the store, settings or record
-    error for the caller to file as the section error.
+    name, so no decision double-counts. `urls` maps every ticket row
+    `(repo, number)` to the ticket's address on the forge, cleaned
+    through `clean_text`: the tracker adapter is the only code that
+    knows the forge's URL shapes, and `build_section` reads the map
+    for every item kind naming a ticket (empty when the item names
+    no ticket, or no address is on file). `options_problems` ride
+    only emitted items: a malformed-only block with no label emits
+    no item, so its problems list nowhere. `failed_checks` reads
+    empty: no host writer records check state yet, so the kind stays
+    wired but quiet until one lands. Raises the store, settings or
+    record error for the caller to file as the section error.
     """
     from korapy import board, projects, repomaps
 
@@ -635,9 +791,9 @@ def gather(*, store=None, project_by_repo=None):
         import os
 
         if not os.path.exists(board.db_path()):
-            return {"decisions": [], "claims": set(), "failed_checks": {}}
+            return {"decisions": [], "claims": set(), "failed_checks": {}, "urls": {}}
         with board.open_store() as owned:
-            return gather(store=owned, project_by_repo=project_by_repo)
+            return gather(store=owned, project_by_repo=project_by_repo, comments_for=comments_for)
     if project_by_repo is None:
         registered = projects.load_all()
         project_by_repo = {}
@@ -645,25 +801,37 @@ def gather(*, store=None, project_by_repo=None):
         for project in registered:
             for tracker in maps.get(project.name, {}).values():
                 project_by_repo.setdefault(tracker, project.name)
-    issues = [item for item in store.items(state="open") if board.is_ticket(item)]
+    issues = [item for item in store.items() if board.is_ticket(item)]
     decisions = []
     claims = set()
+    urls = {}
     for issue in issues:
+        urls[(issue.repo, issue.number)] = clean_text(issue.url)
+        if issue.state != "open":
+            continue
         # A broken claim read fails the collection, like `tickets.gather`:
         # the store is the same fact, so the two never disagree.
         held = store.claim_of(issue.repo, issue.number)
         if held is not None:
             claims.add((issue.repo, issue.number))
         labels = issue.labels if isinstance(issue.labels, list) else []
-        options = options_block(issue.body)
+        bodies = [issue.body]
+        if comments_for is not None:
+            comments = comments_for(issue.repo, issue.number)
+            if not isinstance(comments, (list, tuple)):
+                raise TypeError(
+                    "comments_for must return a list or tuple of comment bodies, "
+                    f"got {type(comments).__name__} for {issue.repo}#{issue.number}"
+                )
+            bodies.extend(comments)
+        options, problems = parse_options(*bodies)
         source = None
-        if options is not None:
+        if options:
             source = "options"
         elif _NEEDS_DECISION in labels:
             source = "label"
         if source is None:
             continue
-        count, recommended = options if options is not None else (0, False)
         decisions.append(
             {
                 "repo": issue.repo,
@@ -672,9 +840,9 @@ def gather(*, store=None, project_by_repo=None):
                 "title": issue.title if isinstance(issue.title, str) else "",
                 "project": project_by_repo.get(issue.repo),
                 "source": source,
-                "options": count,
-                "recommended": recommended,
+                "options": options,
+                "options_problems": problems,
             }
         )
     decisions.sort(key=lambda entry: (entry["project"] or "", entry["repo"], entry["number"]))
-    return {"decisions": decisions, "claims": claims, "failed_checks": {}}
+    return {"decisions": decisions, "claims": claims, "failed_checks": {}, "urls": urls}
