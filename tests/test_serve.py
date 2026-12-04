@@ -2614,6 +2614,10 @@ class TransitiveSeamClosure(unittest.TestCase):
             ): "socket.gethostname names launch records; the tail read never shells out",
             ("korapy.netbind", "socket"): "address-family constants for the loopback bind",
             (
+                "korapy.prose",
+                "subprocess",
+            ): "shared body-prose readers; the git seam takes fakes in tests",
+            (
                 "korapy.pushenv",
                 "subprocess",
             ): "the ssh-agent probe other verbs call; reads inject fakes instead",

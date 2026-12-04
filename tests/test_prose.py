@@ -528,5 +528,31 @@ class ProseCommandTest(unittest.TestCase):
             self.assertEqual(cli.main(["prose", "--verify"]), 0)
 
 
+class BodyProseTest(unittest.TestCase):
+    def test_fenced_blocks_are_dropped(self):
+        body = "Keep this.\n\n```\nDrop this.\n```\n\nAnd this.\n"
+        text = prose.body_text_outside_code(body)
+        self.assertIn("Keep this.", text)
+        self.assertIn("And this.", text)
+        self.assertNotIn("Drop this.", text)
+
+    def test_inline_code_spans_are_stripped(self):
+        text = prose.body_text_outside_code("Run `Closes #79` to link.\n")
+        self.assertNotIn("Closes #79", text)
+        self.assertIn("Run  to link.", text)
+
+    def test_tilde_fence_is_honoured(self):
+        body = "~~~\nDrop this.\n~~~\nKeep this.\n"
+        text = prose.body_text_outside_code(body)
+        self.assertIn("Keep this.", text)
+        self.assertNotIn("Drop this.", text)
+
+    def test_gh_reader_delegates_to_the_neutral_home(self):
+        from korapy.github import gh
+
+        self.assertIs(gh.body_text_outside_code, prose.body_text_outside_code)
+        self.assertIs(gh.split_outside_fences, prose.split_outside_fences)
+
+
 if __name__ == "__main__":
     unittest.main()
