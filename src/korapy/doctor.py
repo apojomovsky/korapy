@@ -45,6 +45,7 @@ from korapy import (
     merge,
     mergesetup,
     models,
+    ordering,
     paths,
     pause,
     pressure,
@@ -1647,7 +1648,7 @@ def check_ticket_lint(open_store) -> list[Check]:
                     repo=row.repo,
                     labels=tuple(row.labels or ()),
                     priority=row.priority if isinstance(row.priority, str) else "",
-                    milestone=extra.get("milestone"),
+                    milestone=ordering.milestone_title(extra),
                     tracker=lookup,
                     rules=_TICKET_LINT_RULES,
                 )

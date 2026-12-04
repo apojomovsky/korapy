@@ -21,6 +21,7 @@ import sys
 from types import SimpleNamespace
 from typing import NamedTuple
 
+from korapy import ordering
 from korapy import tracker as iface
 from korapy.github import gh
 
@@ -110,10 +111,13 @@ _HOST_RE = re.compile(
 #: An `@handle` mention outside an email address.
 _HANDLE_RE = re.compile(r"(?<![\w/@])@([\w-]+)")
 
-#: A quota or usage percentage tied to a deployment, either order.
+#: A quota or usage percentage tied to a deployment, either order. The
+#: number sits within a few words of the keyword: a percentage further
+#: out reads as prose the check cannot tie to a deployment (documented
+#: in `docs/ticketing.md` R1, the way host names are).
 _QUOTA_RE = re.compile(
-    r"(?i)\b(?:quota|usage)\b[^\n]{0,40}?\d+(?:\.\d+)?\s*%"
-    r"|\d+(?:\.\d+)?\s*%[^\n]{0,40}?\b(?:quota|usage)\b"
+    r"(?i)\b(?:quota|usage)\b[^\n]{0,12}?\d+(?:\.\d+)?\s*%"
+    r"|\d+(?:\.\d+)?\s*%[^\n]{0,12}?\b(?:quota|usage)\b"
 )
 
 
@@ -432,8 +436,9 @@ def r3_has_undeclared(body) -> bool:
     return any(not declares for _, declares in _r3_parts(body))
 
 
-#: Acceptance: any line naming it. Markers: words that say the work is
-#: not done yet.
+#: Acceptance: any line naming it, outside fenced code and inline code
+#: (read through `gh.body_text_outside_code`, like the marker scan).
+#: Markers: words that say the work is not done yet.
 _ACCEPT_RE = re.compile(r"(?i)\bacceptance\b")
 _MARKER_RE = re.compile(r"(?i)\b(todo|fixme|xxx|hack|tbd|wip)\b")
 
@@ -441,12 +446,12 @@ _MARKER_RE = re.compile(r"(?i)\b(todo|fixme|xxx|hack|tbd|wip)\b")
 def check_r4(body) -> Finding | None:
     """The R4 acceptance finding, or None when criteria exist and no work is open.
 
-    Markers read the text outside fenced code and inline code, one
-    line at a time so the line numbers stay true: a pasted snippet's
-    TODO comment is not unfinished work.
+    Acceptance and markers both read the text outside fenced code and
+    inline code (markers one line at a time so the line numbers stay
+    true): a pasted snippet is neither criteria nor unfinished work.
     """
     parts = []
-    if not _ACCEPT_RE.search(body or ""):
+    if not _ACCEPT_RE.search(gh.body_text_outside_code(body or "")):
         parts.append("no acceptance criteria found (add an '## Acceptance' section)")
     markers = []
     for lineno, (line, outside) in enumerate(gh.split_outside_fences(body or ""), start=1):
@@ -624,7 +629,7 @@ def cmd_lint(args: argparse.Namespace, *, tracker=None) -> int:
                 repo=repo,
                 labels=tuple(getattr(item, "labels", None) or ()),
                 priority=getattr(item, "priority", "") or "",
-                milestone=extra.get("milestone"),
+                milestone=ordering.milestone_title(extra),
                 tracker=tracker,
             )
         except Exception as err:  # noqa: BLE001 - a transport failure reads as unreachable

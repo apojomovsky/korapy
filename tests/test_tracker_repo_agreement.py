@@ -351,6 +351,10 @@ def _scan_offenders(root):
     not flagged. Tracking branch-to-assignment flow is a new design, so
     only expression-level fallbacks (`or`, `.get` defaults, ternaries)
     are covered.
+
+    One line overlapping two spellings (a `.get` default inside an `or`
+    or a ternary) reports once: the gate checks emptiness, and the scan
+    keeps a one-entry-per-fallback contract.
     """
     root = pathlib.Path(root)
     offenders = []
@@ -360,7 +364,7 @@ def _scan_offenders(root):
         offenders.extend(_or_offenders(tree, name))
         offenders.extend(_default_offenders(tree, name))
         offenders.extend(_ternary_offenders(tree, name))
-    return offenders
+    return list(dict.fromkeys(offenders))
 
 
 class ResolverGuard(unittest.TestCase):
@@ -482,6 +486,28 @@ class ResolverGuard(unittest.TestCase):
         with open(os.path.join(tmp.name, "mod.py"), "w", encoding="utf-8") as handle:
             handle.write('repo = resolved["tracker.repo"] if cond else name\n')
         self.assertEqual(_scan_offenders(tmp.name), ["mod.py:1"])
+
+    def test_scan_reports_ternary_overlapping_get_default_once(self):
+        tmp = tempfile.TemporaryDirectory(prefix="korapy-tracker-ternary-dedupe-")
+        self.addCleanup(tmp.cleanup)
+        with open(os.path.join(tmp.name, "mod.py"), "w", encoding="utf-8") as handle:
+            handle.write('repo = resolved.get("tracker.repo", fb) if c else other\n')
+        self.assertEqual(_scan_offenders(tmp.name), ["mod.py:1"])
+
+    def test_scan_reports_or_overlapping_get_default_once(self):
+        tmp = tempfile.TemporaryDirectory(prefix="korapy-tracker-or-dedupe-")
+        self.addCleanup(tmp.cleanup)
+        with open(os.path.join(tmp.name, "mod.py"), "w", encoding="utf-8") as handle:
+            handle.write('repo = resolved.get("tracker.repo", fb) or other\n')
+        self.assertEqual(_scan_offenders(tmp.name), ["mod.py:1"])
+
+    def test_scan_keeps_distinct_offenders(self):
+        tmp = tempfile.TemporaryDirectory(prefix="korapy-tracker-dedupe-keep-")
+        self.addCleanup(tmp.cleanup)
+        with open(os.path.join(tmp.name, "mod.py"), "w", encoding="utf-8") as handle:
+            handle.write('repo = resolved.get("tracker.repo", fb) or other\n')
+            handle.write('repo = resolved["tracker.repo"] if c else other\n')
+        self.assertEqual(_scan_offenders(tmp.name), ["mod.py:1", "mod.py:2"])
 
     def test_or_with_unrelated_keyword_literal_passes(self):
         tree = ast.parse('repo = label(mode="tracker.repo") or name\n')

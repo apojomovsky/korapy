@@ -290,6 +290,26 @@ The exact reading per case:
 There is no setting for this gate: red always pauses, running and
 unknown never do.
 
+## Coordinator invariants (proposed)
+
+Doc [`29-coordinator-wake.md`](29-coordinator-wake.md) declares the
+fleet-fed invariant table and its self-heal, all PROPOSED: one
+`[[coord.invariant]]` row per invariant (`name`, `grace_s`, `heal`,
+`escalate_after_s`), plus `coord.notify_after_s` (default 7200
+seconds), `coord.pr_idle_after_s` (default 7200 seconds),
+`coord.review_wait_after_s` (default 43200 seconds),
+`coord.day_cap_warn_pct` (default 80 percent),
+`coord.self_heal_max_per_pass` (default 3),
+`coord.self_heal_max_per_day` (default 10), and
+`coord.protected_labels` (default `design`, `security`,
+`public-interface`). None of these is registered yet, so the generated
+table below carries none of them; the implementing tickets in doc 29
+section 10 register each key and this subsection goes away when they
+land. The invariants reuse existing readings already in the table
+(`disk.min_free_gb`, `disk.min_free_pct`,
+`drive.max_starts_per_day`, `board.hold_label`, `drive.area_prefix`),
+which stay the single source for those facts.
+
 ## Settings
 
 One row per registered setting: the key, its built-in default, and
