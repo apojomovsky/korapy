@@ -2188,6 +2188,12 @@ mod tests {
         }
         assert_eq!(press(&mut app, "Enter"), Vec::new());
         assert_eq!(app.screen, Screen::Agents, "`:agents` opens the table");
+        assert_eq!(press(&mut app, "p"), Vec::new());
+        assert!(
+            app.peek.following,
+            "`p` pins the peek follow without opening a pane"
+        );
+        assert!(!app.peek.open, "no pane opens on the Agents screen");
         assert_eq!(
             press(&mut app, "y"),
             vec![Effect::Yank("repo-a#41".to_string())],
@@ -2213,6 +2219,22 @@ mod tests {
         assert_eq!(press(&mut app, "q"), Vec::new());
         assert_eq!(app.screen, Screen::Home, "`q` goes back Home");
         assert!(!app.quit, "`q` never quits from Agents");
+        assert_eq!(press(&mut app, "a"), Vec::new());
+        assert_eq!(press(&mut app, "/"), Vec::new());
+        for key in ["w", "o", "r", "k", "e", "r"] {
+            assert_eq!(press(&mut app, key), Vec::new());
+        }
+        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert_eq!(app.selected.as_deref(), Some("agent-a9"));
+        assert_eq!(app.prompt_line().as_deref(), Some("/worker (1/1)"));
+        assert_eq!(press(&mut app, "n"), Vec::new());
+        assert_eq!(app.selected.as_deref(), Some("agent-a9"));
+        assert_eq!(press(&mut app, "Esc"), Vec::new());
+        assert_eq!(
+            app.screen,
+            Screen::Home,
+            "Esc with a kept query still goes Home"
+        );
     }
 
     fn app_with_now(now: f64) -> App {

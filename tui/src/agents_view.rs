@@ -1297,6 +1297,39 @@ mod tests {
     }
 
     #[test]
+    fn the_frame_keeps_the_outage_title_words() {
+        // A down read names the outage in the title like Home, with
+        // the last-good age beside it, so a frozen table never passes
+        // for current.
+        let doc = doc_with(
+            vec![full_row(
+                "agent-1", "proj-a", "repo-a", 1, "worker", "running", 100.0, "A",
+            )],
+            1000.0,
+        );
+        let frame = agents_frame(
+            SortKey::Running,
+            true,
+            Some(&doc),
+            Some("agent-1"),
+            40,
+            crate::render::Outage::Down { cold: None },
+            80,
+            24,
+            1,
+            false,
+            false,
+            "hint".to_string(),
+            "",
+        );
+        assert!(
+            frame.lines[0].contains("Cannot reach the server"),
+            "the outage reads in the title, got {:?}",
+            frame.lines[0]
+        );
+    }
+
+    #[test]
     fn the_frame_marks_the_selected_row_and_counts_lines() {
         let doc = doc_with(
             vec![
