@@ -366,6 +366,32 @@ class StampPath(unittest.TestCase):
         makefile = Path(__file__).resolve().parent.parent / "Makefile"
         self.assertIn(checkstamp.STAMP_NAME, makefile.read_text(encoding="utf-8"))
 
+    def test_the_makefile_stamps_the_pinned_line_in_order(self):
+        makefile = (Path(__file__).resolve().parent.parent / "Makefile").read_text(encoding="utf-8")
+        self.assertRegex(
+            makefile,
+            r"printf '%s %s %s\\n' \"\$\$tree_before\" \"\$\(PINNED\)\" \"\$\$now\" "
+            r">\"\$\$cache/korapy-check-stamp-\$\$tree_before\"",
+        )
+
+    def test_the_makefile_stamps_the_matrix_line_in_order(self):
+        makefile = (Path(__file__).resolve().parent.parent / "Makefile").read_text(encoding="utf-8")
+        self.assertRegex(
+            makefile,
+            r"printf '%s %s %s\\n' \"\$\$tree_before\" \"\$\(PYTHONS\)\" \"\$\$now\" "
+            r">\"\$\$cache/korapy-check-stamp-\$\$tree_before\"",
+        )
+
+    def test_the_stamp_line_parses_as_tree_pythons_epoch(self):
+        self.assertEqual(
+            checkstamp.parse_stamp(checkstamp.format_stamp(TREE, PYTHONS, NOW)),
+            (TREE, sorted(PYTHONS), NOW),
+        )
+
+    def test_the_makefile_keeps_a_busy_lane_distinct(self):
+        makefile = (Path(__file__).resolve().parent.parent / "Makefile").read_text(encoding="utf-8")
+        self.assertIn("75", makefile)
+
     def test_the_makefile_passes_the_pinned_python_to_pre_pr_check(self):
         makefile = Path(__file__).resolve().parent.parent / "Makefile"
         self.assertIn('--pythons "$(PINNED)"', makefile.read_text(encoding="utf-8"))
