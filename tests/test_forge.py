@@ -377,6 +377,24 @@ class PullRequestTest(unittest.TestCase):
         )
         self.assertEqual(run.calls, [["api", "repos/acme/lib/pulls/7"]])
 
+    def test_opened_at_parses(self):
+        import datetime
+
+        pr, run = self.fetch(pr_payload(created_at="2026-10-28T12:00:00Z"))
+        self.assertEqual(
+            pr.opened_at,
+            datetime.datetime(2026, 10, 28, 12, tzinfo=datetime.timezone.utc).timestamp(),
+        )
+        self.assertEqual(run.calls, [["api", "repos/acme/lib/pulls/7"]])
+
+    def test_missing_created_at_reads_unknown(self):
+        pr, _ = self.fetch(pr_payload())
+        self.assertEqual(pr.opened_at, 0.0)
+
+    def test_malformed_created_at_raises(self):
+        with self.assertRaises(forge.ForgeError):
+            self.fetch(pr_payload(created_at="yesterday"))
+
     def test_fork_pr_counts_as_fork(self):
         payload = pr_payload()
         payload["head"]["repo"] = {"full_name": "someone/lib"}
