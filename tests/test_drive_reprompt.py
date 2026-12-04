@@ -284,6 +284,48 @@ class RepromptStepTest(unittest.TestCase):
         self.assertEqual(outcomes, {(REPO, NUMBER): "refused: the branch moved"})
         self.assertIn("moved", out)
 
+    def test_a_newer_reviewer_session_before_resume_requests_no_resume(self):
+        make_leaf(self.root, prompt=reviewer_prompt())
+        resume = FakeResume()
+        remote = FakeRemote([SHA_A, SHA_A, SHA_A])
+        landed = []
+
+        def reading(argv, env=None, timeout=None):
+            proc = remote(argv, env=env, timeout=timeout)
+            if not landed:
+                landed.append(proc)
+                # A rival reviewer session lands between planning and resume.
+                make_leaf(self.root, gen=2, prompt=reviewer_prompt())
+            return proc
+
+        outcomes, out = step(self.missing, resume, reading, self.root)
+        self.assertEqual(resume.calls, [])
+        self.assertEqual(outcomes, {(REPO, NUMBER): "refused: the reviewer session changed"})
+        self.assertIn("changed", out)
+        self.assertFalse(
+            os.path.isfile(os.path.join(self.root, f"{REPO}-{NUMBER}", "reviewer-1", ".reprompted"))
+        )
+
+    def test_a_corrupt_units_log_before_resume_requests_no_resume(self):
+        leaf = make_leaf(self.root, prompt=reviewer_prompt())
+        resume = FakeResume()
+        remote = FakeRemote([SHA_A, SHA_A, SHA_A])
+        damaged = []
+
+        def reading(argv, env=None, timeout=None):
+            proc = remote(argv, env=env, timeout=timeout)
+            if not damaged:
+                damaged.append(proc)
+                # The verified leaf's log turns non-UTF-8 after planning.
+                with open(os.path.join(leaf, units.UNITS_LOG), "wb") as handle:
+                    handle.write(b"review \xff\xfe the change\n")
+            return proc
+
+        outcomes, out = step(self.missing, resume, reading, self.root)
+        self.assertEqual(resume.calls, [])
+        self.assertEqual(outcomes, {(REPO, NUMBER): "refused: the reviewer session changed"})
+        self.assertIn("changed", out)
+
     def test_an_unreadable_tip_requests_no_resume(self):
         make_leaf(self.root, prompt=reviewer_prompt())
         resume = FakeResume()
@@ -904,3 +946,43 @@ class ProductionRepromptWiringTest(unittest.TestCase):
         )
         self.assertIsNone(mark)
         self.assertEqual(refusal[1], "the reviewer session is unknown")
+
+    def test_a_verified_leaf_stays_current_until_a_rival_lands(self):
+        leaf = make_leaf(self.root, prompt=reviewer_prompt())
+        tgt = make_tgt(self.root)
+        mark = os.path.join(leaf, drive.REPROMPT_MARK)
+        self.assertTrue(
+            drive._reprompt_leaf_current(
+                NUMBER, REVIEWER, tgt=tgt, mark=mark, sessions_root=self.root
+            )
+        )
+        make_leaf(self.root, gen=2, prompt=reviewer_prompt())
+        self.assertFalse(
+            drive._reprompt_leaf_current(
+                NUMBER, REVIEWER, tgt=tgt, mark=mark, sessions_root=self.root
+            )
+        )
+
+    def test_a_rewritten_units_log_no_longer_reads_as_current(self):
+        leaf = make_leaf(self.root, prompt=reviewer_prompt())
+        tgt = make_tgt(self.root)
+        mark = os.path.join(leaf, drive.REPROMPT_MARK)
+        with open(os.path.join(leaf, units.UNITS_LOG), "w", encoding="utf-8") as handle:
+            handle.write(RIVAL_REVIEWER + "\n")
+        self.assertFalse(
+            drive._reprompt_leaf_current(
+                NUMBER, REVIEWER, tgt=tgt, mark=mark, sessions_root=self.root
+            )
+        )
+
+    def test_a_non_utf8_units_log_no_longer_reads_as_current(self):
+        leaf = make_leaf(self.root, prompt=reviewer_prompt())
+        tgt = make_tgt(self.root)
+        mark = os.path.join(leaf, drive.REPROMPT_MARK)
+        with open(os.path.join(leaf, units.UNITS_LOG), "wb") as handle:
+            handle.write(b"review \xff\xfe the change\n")
+        self.assertFalse(
+            drive._reprompt_leaf_current(
+                NUMBER, REVIEWER, tgt=tgt, mark=mark, sessions_root=self.root
+            )
+        )

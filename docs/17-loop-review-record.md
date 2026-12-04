@@ -156,7 +156,11 @@ session leaf resolved by `prompts.newest_session`. The pass
 uses the finished reviewer unit from the registry, including
 when it released a drive claim in the same pass. It verifies
 that `units.log` in the leaf recorded that unit. If the leaf
-is absent or does not match, the skip stands. A bare ticket
+is absent or does not match, the skip stands. Just before the
+resume it re-verifies the same leaf is still the newest
+reviewer session and still records the unit, so a newer
+reviewer session landing between planning and resume keeps
+the skip instead of resuming the wrong session. A bare ticket
 root never receives a marker, since a direct child file could
 create a phantom legacy worker session. A recognized legacy
 reviewer session may use the ticket root as its leaf when it

@@ -1776,6 +1776,31 @@ def _reprompt_mark_for(repo, number, reviewer, *, tgt, sessions_root):
     )
 
 
+def _reprompt_leaf_current(number, reviewer, *, tgt, mark, sessions_root) -> bool:
+    """Whether the verified reviewer leaf is still the resume target. Reads only.
+
+    Re-resolves the newest reviewer session and confirms it is the leaf
+    the mark verified (the same dir) and still records the finished
+    unit. A newer reviewer leaf owned by another unit, a rewritten
+    units log, or an unreadable one (a non-UTF-8 log decodes as
+    ValueError, which `started_units` does not wrap) reads as False,
+    so the caller keeps the skip instead of resuming the wrong session
+    or crashing the pass.
+    """
+    try:
+        current = prompts.newest_session(
+            tgt.repo, number, reviewrecord.REVIEWER_ROLE, root=sessions_root
+        )
+    except paths.PathError:
+        return False
+    if current is None or current != os.path.dirname(mark):
+        return False
+    try:
+        return reviewer in units.started_units(current)
+    except (units.UnitsError, ValueError):
+        return False
+
+
 def _reprompt_one(repo, number, reviewer, *, title, tgt, mark, run):
     """The refusal or the pinned resume plan for one recordless reviewer.
 
@@ -1787,7 +1812,7 @@ def _reprompt_one(repo, number, reviewer, *, title, tgt, mark, run):
     between the two reads refuses rather than double-resuming. Any
     failure is a `(outcome, reason)` refusal and the skip stands;
     success is `("ok", tip, branch, message, mark)`, and the caller
-    revalidates the tip before it resumes.
+    revalidates the tip and the reviewer leaf before it resumes.
     """
     if os.path.isfile(mark):
         return "refused: already reprompted", "already reprompted"
@@ -1850,8 +1875,9 @@ def reprompt_missing_reviews(
     read or written: the skips stand, exactly as before.
 
     Per ticket: resolve the mark, refuse through `needs_reprompt`
-    when marked, pin the tip, revalidate it before the resume (a
-    move spends no resume), write the mark, resume through the seam
+    when marked, pin the tip, revalidate the tip and the reviewer
+    leaf before the resume (a move or a newer leaf spends no mark
+    and no resume), write the mark, resume through the seam
     (a refusal keeps the skip), then revalidate after (a move just
     proceeds: the mark is spent and the next pass orders a fresh
     review of the new tip). Every refusal fails closed to today's
@@ -1928,6 +1954,15 @@ def reprompt_missing_reviews(
             outcomes[key] = "refused: the branch moved"
             print(
                 f"{repo}#{number}: review reprompt refused (the branch moved), skipped",
+                file=stream,
+            )
+            continue
+        if not _reprompt_leaf_current(
+            number, reviewer, tgt=tgt, mark=mark, sessions_root=sessions_root
+        ):
+            outcomes[key] = "refused: the reviewer session changed"
+            print(
+                f"{repo}#{number}: review reprompt refused (the reviewer session changed), skipped",
                 file=stream,
             )
             continue
