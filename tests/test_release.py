@@ -895,6 +895,148 @@ class RealRun(unittest.TestCase):
         self.assertIn(("commit", "-m", "chore(release): v0.2.0"), [c for c, _ in git.calls])
         self.assertNotIn("release: push with:", out)
 
+    def test_a_failed_lock_restores_the_half_applied_tree(self):
+        seams, git, stored, runner = seams_for(
+            git={
+                ("rev-parse", "--abbrev-ref", "HEAD"): (0, "master\n"),
+                ("status", "--porcelain"): (0, ""),
+                ("rev-parse", "HEAD"): (0, "abc123\n"),
+                ("rev-parse", "HEAD^{tree}"): (0, TREE + "\n"),
+                ("rev-list", "--count", "HEAD..origin/master"): (0, "0\n"),
+                ("rev-list", "--count", "origin/master..HEAD"): (0, "0\n"),
+                ("tag", "--list", "v*"): (0, "v0.1.0\n"),
+            },
+            files={
+                "/repo/CHANGELOG.md": CHANGELOG,
+                "/repo/pyproject.toml": '[project]\nversion = "0.1.0"\n',
+            },
+            stamp=fresh_stamp(),
+            run={("uv", "lock"): (1, "error: the lockfile is out of date\n")},
+        )
+        code, out, err = run_main(["0.2.0"], seams)
+        self.assertEqual(code, 1)
+        self.assertIn("release: uv lock failed", err)
+        calls = [call for call, _ in git.calls]
+        self.assertIn(("reset", "HEAD", "--", "pyproject.toml", "uv.lock"), calls)
+        self.assertIn(("checkout", "--", "pyproject.toml", "uv.lock"), calls)
+        self.assertIn("git checkout -- pyproject.toml uv.lock", err)
+        self.assertNotIn("release: push with:", out)
+
+    def test_a_failed_add_restores_the_half_applied_tree(self):
+        seams, git, stored, runner = seams_for(
+            git={
+                ("rev-parse", "--abbrev-ref", "HEAD"): (0, "master\n"),
+                ("status", "--porcelain"): (0, ""),
+                ("rev-parse", "HEAD"): (0, "abc123\n"),
+                ("rev-parse", "HEAD^{tree}"): (0, TREE + "\n"),
+                ("rev-list", "--count", "HEAD..origin/master"): (0, "0\n"),
+                ("rev-list", "--count", "origin/master..HEAD"): (0, "0\n"),
+                ("tag", "--list", "v*"): (0, "v0.1.0\n"),
+                ("add", "pyproject.toml", "uv.lock"): (1, "fatal: pathspec failed\n"),
+            },
+            files={
+                "/repo/CHANGELOG.md": CHANGELOG,
+                "/repo/pyproject.toml": '[project]\nversion = "0.1.0"\n',
+            },
+            stamp=fresh_stamp(),
+        )
+        code, out, err = run_main(["0.2.0"], seams)
+        self.assertEqual(code, 1)
+        self.assertIn("release: git add pyproject.toml uv.lock failed", err)
+        calls = [call for call, _ in git.calls]
+        self.assertIn(("reset", "HEAD", "--", "pyproject.toml", "uv.lock"), calls)
+        self.assertIn(("checkout", "--", "pyproject.toml", "uv.lock"), calls)
+        self.assertIn("git checkout -- pyproject.toml uv.lock", err)
+        self.assertNotIn("release: push with:", out)
+
+    def test_a_failed_restore_warns_instead_of_claiming(self):
+        seams, git, stored, runner = seams_for(
+            git={
+                ("rev-parse", "--abbrev-ref", "HEAD"): (0, "master\n"),
+                ("status", "--porcelain"): (0, ""),
+                ("rev-parse", "HEAD"): (0, "abc123\n"),
+                ("rev-parse", "HEAD^{tree}"): (0, TREE + "\n"),
+                ("rev-list", "--count", "HEAD..origin/master"): (0, "0\n"),
+                ("rev-list", "--count", "origin/master..HEAD"): (0, "0\n"),
+                ("tag", "--list", "v*"): (0, "v0.1.0\n"),
+                ("checkout", "--", "pyproject.toml", "uv.lock"): (
+                    1,
+                    "fatal: could not restore\n",
+                ),
+            },
+            files={
+                "/repo/CHANGELOG.md": CHANGELOG,
+                "/repo/pyproject.toml": '[project]\nversion = "0.1.0"\n',
+            },
+            stamp=fresh_stamp(),
+            run={("uv", "lock"): (1, "error: the lockfile is out of date\n")},
+        )
+        code, out, err = run_main(["0.2.0"], seams)
+        self.assertEqual(code, 1)
+        self.assertIn("release: uv lock failed", err)
+        self.assertIn("may still be dirty", err)
+        self.assertNotIn("to restore the half-applied tree", err)
+        self.assertNotIn("release: push with:", out)
+
+    def test_a_failed_commit_restores_the_staged_tree(self):
+        seams, git, stored, runner = seams_for(
+            git={
+                ("rev-parse", "--abbrev-ref", "HEAD"): (0, "master\n"),
+                ("status", "--porcelain"): (0, ""),
+                ("rev-parse", "HEAD"): (0, "abc123\n"),
+                ("rev-parse", "HEAD^{tree}"): (0, TREE + "\n"),
+                ("rev-list", "--count", "HEAD..origin/master"): (0, "0\n"),
+                ("rev-list", "--count", "origin/master..HEAD"): (0, "0\n"),
+                ("tag", "--list", "v*"): (0, "v0.1.0\n"),
+                ("add", "pyproject.toml", "uv.lock"): (0, ""),
+                ("commit", "-m", "chore(release): v0.2.0"): (1, "fatal: hook declined\n"),
+            },
+            files={
+                "/repo/CHANGELOG.md": CHANGELOG,
+                "/repo/pyproject.toml": '[project]\nversion = "0.1.0"\n',
+            },
+            stamp=fresh_stamp(),
+        )
+        code, out, err = run_main(["0.2.0"], seams)
+        self.assertEqual(code, 1)
+        self.assertIn("release: git commit failed", err)
+        calls = [call for call, _ in git.calls]
+        self.assertIn(("reset", "HEAD", "--", "pyproject.toml", "uv.lock"), calls)
+        self.assertIn(("checkout", "--", "pyproject.toml", "uv.lock"), calls)
+        self.assertIn("git checkout -- pyproject.toml uv.lock", err)
+        self.assertNotIn("release: push with:", out)
+
+    def test_a_failed_tag_prints_the_reset_unwind(self):
+        seams, git, stored, runner = seams_for(
+            git={
+                ("rev-parse", "--abbrev-ref", "HEAD"): (0, "master\n"),
+                ("status", "--porcelain"): (0, ""),
+                ("rev-parse", "HEAD"): (0, "abc123\n"),
+                ("rev-parse", "HEAD^{tree}"): (0, TREE + "\n"),
+                ("rev-list", "--count", "HEAD..origin/master"): (0, "0\n"),
+                ("rev-list", "--count", "origin/master..HEAD"): (0, "0\n"),
+                ("tag", "--list", "v*"): (0, "v0.1.0\n"),
+                ("add", "pyproject.toml", "uv.lock"): (0, ""),
+                ("commit", "-m", "chore(release): v0.2.0"): (0, ""),
+                ("tag", "-a", "v0.2.0", "-m", "v0.2.0"): (
+                    128,
+                    "fatal: tag 'v0.2.0' already exists\n",
+                ),
+            },
+            files={
+                "/repo/CHANGELOG.md": CHANGELOG,
+                "/repo/pyproject.toml": '[project]\nversion = "0.1.0"\n',
+            },
+            stamp=fresh_stamp(),
+        )
+        code, out, err = run_main(["0.2.0"], seams)
+        self.assertEqual(code, 2)
+        self.assertIn("release: git tag v0.2.0 failed", err)
+        self.assertIn("git reset --hard HEAD~1", err)
+        calls = [call for call, _ in git.calls]
+        self.assertNotIn(("checkout", "--", "pyproject.toml", "uv.lock"), calls)
+        self.assertNotIn("release: push with:", out)
+
     def test_a_vanished_version_line_refuses_with_exit_1(self):
         seams, git, stored, runner = seams_for(
             git={

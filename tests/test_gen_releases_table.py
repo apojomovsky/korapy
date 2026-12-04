@@ -33,6 +33,7 @@ render = _script.render
 run = _script.run
 scope_of = _script.scope_of
 table_in = _script.table_in
+unknown_titles = _script.unknown_titles
 without_date = _script.without_date
 
 
@@ -207,6 +208,67 @@ class MissingMarkers(unittest.TestCase):
         self.assertEqual(code, 4)
         fetch.assert_not_called()
         self.assertEqual(len(message.strip().splitlines()), 1)
+
+
+class UnknownScope(unittest.TestCase):
+    def _doc_with(self, body):
+        tmp = tempfile.NamedTemporaryFile(mode="w", suffix=".md", delete=False, encoding="utf-8")
+        tmp.write(f"before\n{TABLE_START}\n{body}{TABLE_END}\nafter\n")
+        tmp.close()
+        return tmp.name
+
+    def _run_main(self, argv, rows):
+        stored = render(rows, as_of="2026-01-02")
+        path = self._doc_with(stored)
+        err = io.StringIO()
+        try:
+            with mock.patch.object(_script, "DOC", Path(path)):
+                with mock.patch.object(_script, "fetch_milestones", return_value=rows):
+                    with contextlib.redirect_stderr(err):
+                        code = main(argv)
+        finally:
+            Path(path).unlink()
+        return code, err.getvalue()
+
+    def test_known_titles_report_nothing_unknown(self):
+        self.assertEqual(
+            unknown_titles([entry("v0.2.0 Safe and cheap"), entry("Housekeeping")]),
+            [],
+        )
+
+    def test_retitled_milestone_is_reported_once_by_name(self):
+        rows = [entry("v0.3.0 Showcase"), entry("v0.3.0 Showcase"), entry("Housekeeping")]
+        self.assertEqual(unknown_titles(rows), ["v0.3.0 Showcase"])
+
+    def test_write_warns_naming_the_unknown_title(self):
+        rows = [entry("v0.3.0 Showcase", "2026-12-14T00:00:00Z", opened=1)]
+        code, message = self._run_main([], rows)
+        self.assertEqual(code, 0)
+        self.assertIn("v0.3.0 Showcase", message)
+
+    def test_check_warns_naming_the_unknown_title(self):
+        rows = [entry("v0.3.0 Showcase", "2026-12-14T00:00:00Z", opened=1)]
+        stored = render(rows, as_of="2026-01-02")
+        path = self._doc_with(stored)
+        err = io.StringIO()
+        try:
+            with mock.patch.object(_script, "DOC", Path(path)):
+                with mock.patch.object(_script, "fetch_milestones", return_value=rows):
+                    with mock.patch.object(_script, "render", wraps=render) as wrapped:
+                        wrapped.side_effect = lambda milestones, as_of=None: render(
+                            milestones, as_of="2026-12-01"
+                        )
+                        with contextlib.redirect_stderr(err):
+                            self.assertEqual(main(["--check"]), 0)
+        finally:
+            Path(path).unlink()
+        self.assertIn("v0.3.0 Showcase", err.getvalue())
+
+    def test_write_stays_quiet_for_known_titles(self):
+        rows = [entry("Housekeeping", opened=3)]
+        code, message = self._run_main([], rows)
+        self.assertEqual(code, 0)
+        self.assertEqual(message, "")
 
 
 class RunExitCode(unittest.TestCase):
