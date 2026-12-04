@@ -58,6 +58,8 @@ from korapy import (
     quotacli,
     registry,
     repodoctor,
+    repomaps,
+    reviewrecord,
     resourcedoctor,
     resources,
     settings,
@@ -71,6 +73,19 @@ from korapy import board as store
 OK, UNREACHABLE, USAGE = 0, 3, 4
 
 SCHEMA_VERSION = 1
+
+
+#: Seconds a claimed ticket in the worker stage may sit with no live
+#: agent entry before the attention row names it.
+DEFAULT_WORKER_STALLED_AFTER_S = 1800
+
+settings.register(
+    "doctor.worker_stalled_after_s",
+    int,
+    DEFAULT_WORKER_STALLED_AFTER_S,
+    "seconds a claimed ticket in the worker stage may sit with no live "
+    "agent entry before the doctor names it",
+)
 
 
 class Check(NamedTuple):
@@ -333,6 +348,10 @@ class Env(NamedTuple):
     #: Seconds a held ticket may sit unchanged before the
     #: `held-tickets` row names it, resolved once by production.
     held_max_age_s: int = hold.DEFAULT_HOLD_MAX_AGE_S
+    #: Seconds a claimed ticket in the worker stage may sit with no
+    #: live agent entry before the `worker-stalled` row names it,
+    #: resolved once by production.
+    worker_stalled_max_age_s: int = DEFAULT_WORKER_STALLED_AFTER_S
     #: Why the hygiene rules are unusable, or None. Set means the
     #: report carries a failing `hygiene` row; None with `hygiene_uncovered`
     #: None means no reading and no row.
@@ -360,6 +379,11 @@ class Env(NamedTuple):
     #: count, or None. None means the settings never resolved, and
     #: then the report carries no `backfill` row.
     backfill_view: Mapping[str, object] | None = None
+    #: Per-project short-to-tracker maps for the `worker-stalled` row's
+    #: store join, or None for the raw spelling join. None means the
+    #: caller has no reading, and then known short spellings never match
+    #: their tracker rows.
+    repo_maps: Mapping[str, object] | None = None
 
 
 def _check_deps(results: Sequence[deps.Result], error: str | None = None) -> list[Check]:
@@ -1506,6 +1530,137 @@ def check_read_starvation(view: Mapping[str, object] | None) -> list[Check]:
     return rows
 
 
+#: The managed-holder namespace the dispatch loop mints. Mirrors
+#: `drive.MANAGED_PREFIX` (the loop owns that namespace; this module
+#: sits below it, so the value is repeated here and a test pins the
+#: copies, the way `sync.RESERVED_AGENT_PREFIXES` does).
+MANAGED_AGENT_PREFIX = "drive-"
+
+#: How many stalled tickets one `worker-stalled` row names before counting the rest.
+_SHOWN_STALLED = 5
+
+
+def _is_managed_holder(holder) -> bool:
+    """Whether `holder` names an id the dispatch loop minted. Pure.
+
+    Mirrors `drive.is_managed_agent` over the mirrored prefix above:
+    only the prefix decides, never the rest of the id.
+    """
+    return isinstance(holder, str) and holder.startswith(MANAGED_AGENT_PREFIX)
+
+
+def check_worker_stalled(
+    open_store, registry_rows, *, max_age_s, now, repo_maps=None
+) -> list[Check]:
+    """The `worker-stalled` attention row: claimed work with no live agent. Pure reads.
+
+    No row without a store seam. A store read that fails fails the row,
+    like the board rows. Otherwise one warn row names the open claimed
+    tickets in the worker stage (a managed holder whose ticket's newest
+    entry is not a reviewer, so reviewer rounds never land here) with no
+    live registry entry, claimed longer than `max_age_s` ago, each with
+    its last run's terminal state (the newest finished outcome, `no
+    finished run` when the run never recorded one, or `no registry
+    entry` when the ticket names no entry at all), or one ok row when
+    nothing qualifies. `repo_maps` is the per-project short-to-tracker
+    maps the store join reads through (None reads the raw spelling, as
+    before): a registry ticket the maps do not know never matches a
+    store row. Liveness reads from the registry: a dead unit stops
+    heartbeating, so its entry leaves `live` and the row fires.
+    Warn-only, so the row never flips the exit code on its own.
+    """
+
+    def store_key(entry):
+        ticket = registry.ticket_of(entry)
+        project = (entry.get("ticket") or {}).get("project") or None
+        if repo_maps is None or ticket is None:
+            return ticket
+        return repomaps.project_tracker_key(project, ticket, repo_maps)
+
+    if isinstance(max_age_s, bool) or not isinstance(max_age_s, (int, float)):
+        max_age_s = DEFAULT_WORKER_STALLED_AFTER_S
+    if max_age_s <= 0:
+        max_age_s = DEFAULT_WORKER_STALLED_AFTER_S
+    if open_store is None:
+        return []
+    fail = "make the state dir usable, then run `korapy doctor` again"
+    try:
+        with open_store() as handle:
+            claimed_rows = []
+            for item in handle.items(state="open"):
+                claim = handle.claim_of(item.repo, item.number)
+                if claim is None or not claim.agent:
+                    continue
+                claimed_rows.append((item.repo, item.number, claim.agent, claim.claimed_at))
+    except Exception as err:
+        return [Check("worker-stalled", "fail", f"cannot read the board store: {err}", fail)]
+    live = set()
+    newest = {}
+    for entry, state in registry_rows or ():
+        if not isinstance(entry, Mapping):
+            continue
+        key = store_key(entry)
+        if key is None:
+            continue
+        if state == registry.LIVE:
+            live.add(key)
+        try:
+            end = entry.get("ended_at") or entry.get("last_seen") or 0
+        except AttributeError:
+            continue
+        prior = newest.get(key)
+        if prior is None or end > prior[0]:
+            newest[key] = (end, entry.get("role") or "", entry.get("outcome"))
+    stalled = []
+    for repo, number, holder, claimed_at in claimed_rows:
+        if not _is_managed_holder(holder):
+            continue
+        key = (repo, number)
+        if key in live:
+            continue
+        if (
+            isinstance(claimed_at, bool)
+            or not isinstance(claimed_at, (int, float))
+            or now - claimed_at < max_age_s
+        ):
+            continue
+        info = newest.get(key)
+        if info is None:
+            terminal = "no registry entry"
+        elif info[1] == reviewrecord.REVIEWER_ROLE:
+            continue
+        elif info[2]:
+            terminal = f"last run {info[2]}"
+        else:
+            terminal = "no finished run"
+        stalled.append((key, now - claimed_at, terminal))
+    if not stalled:
+        return [
+            Check(
+                "worker-stalled",
+                "ok",
+                "no claimed worker ticket sits without a live agent",
+                "",
+            )
+        ]
+    stalled.sort()
+    shown = "; ".join(
+        f"{repo}#{number} ({_format_span(age)} ago, {terminal})"
+        for (repo, number), age, terminal in stalled[:_SHOWN_STALLED]
+    )
+    rest = len(stalled) - _SHOWN_STALLED
+    tail = f" and {rest} more" if rest > 0 else ""
+    tickets = "ticket" if len(stalled) == 1 else "tickets"
+    return [
+        Check(
+            "worker-stalled",
+            "warn",
+            f"{len(stalled)} claimed worker {tickets} with no live agent: {shown}{tail}",
+            "read `korapy why REPO N` for each stalled ticket, then resume or release its worker",
+        )
+    ]
+
+
 #: How many flagged tickets one `held-tickets` row names before counting the rest.
 _SHOWN_HELD = 5
 
@@ -2513,6 +2668,13 @@ def run_checks(env: Env, *, now: float | None = None) -> list[Check]:
             env.board_open_store,
             env.journal_tail,
         ),
+        *check_worker_stalled(
+            env.board_open_store,
+            env.registry_rows,
+            max_age_s=env.worker_stalled_max_age_s,
+            now=moment,
+            repo_maps=env.repo_maps,
+        ),
         *check_backfill_duplicates(
             env.board_open_store,
             hold_label=env.held_label,
@@ -2866,6 +3028,27 @@ def production_board_issue_refs(board_config: settings.BoardConfig) -> object:
     from korapy.github import gh
 
     return trackers.board_issue_refs_for(board_config, run=gh.run)
+
+
+def load_repo_maps(*, git) -> dict | None:
+    """Per-project short-to-tracker maps for the live report, or None.
+
+    Resolves every registered project through the shared short-map
+    resolver, so the `worker-stalled` row joins registry tickets to
+    store rows exactly like the pass. A registry that does not load,
+    or a project whose repos do not resolve, is None (the check falls
+    back to the raw spelling join), never a guess and never a
+    traceback. `git` is the required origin seam (tests pass a fake).
+    Only the CLI calls this; tests inject `repo_maps` directly.
+    """
+    try:
+        registered = projects.load_all()
+    except (projects.ProjectsError, paths.PathError, settings.SettingsError, OSError):
+        return None
+    try:
+        return dict(repomaps.production_repo_maps(registered, git=git))
+    except (settings.SettingsError, OSError):
+        return None
 
 
 def load_board_sites(settings_error: str | None, *, git) -> tuple[tuple, str | None]:
@@ -4344,6 +4527,7 @@ def production_env() -> Env:
         push_probe=push_probe,
     )
     project_problems, project_policies = load_project_report()
+    repo_maps = load_repo_maps(git=production_git)
     operator_problems = load_operator_problems(git=production_git)
     hold_label_problems = load_hold_label_problems(git=production_git)
     area_sites = load_area_report()
@@ -4375,6 +4559,14 @@ def production_env() -> Env:
         )
     except KeyError:
         held_max_age_s = hold.DEFAULT_HOLD_MAX_AGE_S
+    try:
+        worker_stalled_max_age_s = (
+            resolved["doctor.worker_stalled_after_s"]
+            if resolved is not None
+            else DEFAULT_WORKER_STALLED_AFTER_S
+        )
+    except KeyError:
+        worker_stalled_max_age_s = DEFAULT_WORKER_STALLED_AFTER_S
     hub_url = _production_hub_url(resolved)
     hub_token = read_hub_token() if hub_url else None
     hub_auth = load_hub_auth(hub_url)
@@ -4435,7 +4627,9 @@ def production_env() -> Env:
         pause_max_age_s=pause_max_age_s,
         held_label=held_label,
         held_max_age_s=held_max_age_s,
+        worker_stalled_max_age_s=worker_stalled_max_age_s,
         journal_tail=load_journal_tail(),
+        repo_maps=repo_maps,
         backfill_view=load_backfill_view(roots=registered_roots),
         hub_url=hub_url or None,
         hub_auth=hub_auth,
