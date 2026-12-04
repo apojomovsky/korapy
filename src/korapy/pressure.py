@@ -10,6 +10,7 @@ Only the two threshold readings land here: per-slice use and the
 pressure-stall files feed the doctor and the snapshot, which own them.
 """
 
+import math
 import os
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -66,7 +67,9 @@ def _mem_total_kb(fields):
         total = float(fields["MemTotal"][0])
     except (KeyError, ValueError, IndexError):
         return None
-    return total if total > 0 else None
+    if not math.isfinite(total) or total <= 0:
+        return None
+    return total
 
 
 def _meminfo_kb(text):
