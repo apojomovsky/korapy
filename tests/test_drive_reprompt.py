@@ -97,7 +97,15 @@ class FakeLaunchResume:
     def __call__(self, tgt, number, message, *, role=None, hold_reason_fn=None, **kwargs):
         from korapy import launch
 
-        self.calls.append({"tgt": tgt, "number": number, "message": message, "role": role})
+        self.calls.append(
+            {
+                "tgt": tgt,
+                "number": number,
+                "message": message,
+                "role": role,
+                "started_by": kwargs.get("started_by"),
+            }
+        )
         reason = hold_reason_fn(tgt, number) if hold_reason_fn is not None else None
         if reason is not None:
             raise launch.LaunchError(reason)
@@ -845,6 +853,7 @@ class ProductionRepromptWiringTest(unittest.TestCase):
         self.assertEqual(call["number"], NUMBER)
         self.assertEqual(call["message"], "record this")
         self.assertEqual(call["role"], "reviewer")
+        self.assertEqual(call["started_by"], "loop")
 
     def test_a_held_ticket_raises_without_a_resumed_unit(self):
         from korapy import launch

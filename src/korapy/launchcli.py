@@ -331,6 +331,7 @@ def cmd_launch(args, seams: Seams) -> int:
         store=seams.store,
         tracker=tracker,
         controllers_read=seams.controllers_read,
+        started_by=args.started_by,
     )
     print(f"launched {unit} in {workdir}{note}")
     return OK
@@ -397,6 +398,7 @@ def cmd_resume(
         store=seams.store,
         tracker=_profile_tracker(seams, args, tgt),
         controllers_read=seams.controllers_read,
+        started_by=args.started_by,
     )
     print(f"resumed as {unit} in {workdir}{note}")
     return OK
@@ -414,6 +416,10 @@ def _cmd_resume_pause(args, *, pause_file, hard_pause_file, freeze_file) -> int:
     if getattr(args, "role", prompts.DEFAULT_ROLE) != prompts.DEFAULT_ROLE:
         raise launch.LaunchError(
             "korapy resume: --role needs REPO N; bare `korapy resume` clears a pause"
+        )
+    if getattr(args, "started_by", "hand") != "hand":
+        raise launch.LaunchError(
+            "korapy resume: --started-by needs REPO N; bare `korapy resume` clears a pause"
         )
     return pausecli.cmd_resume(
         args,
@@ -488,6 +494,11 @@ def add_parser(sub, seams: Seams) -> None:
     )
     p.add_argument("--profile", default=None, help="the agent profile for this launch only")
     p.add_argument("--runtime-config", default=None, help="a JSON object file, the runtime config")
+    p.add_argument(
+        "--started-by",
+        default="hand",
+        help="who starts this agent: loop, coordinator or hand (default: %(default)s)",
+    )
     p.set_defaults(func=_verb(cmd_launch, seams))
 
     p = sub.add_parser(
@@ -512,6 +523,11 @@ def add_parser(sub, seams: Seams) -> None:
         default=prompts.DEFAULT_ROLE,
         choices=list(prompts.ROLES),
         help="which role's newest session to resume (default: %(default)s)",
+    )
+    p.add_argument(
+        "--started-by",
+        default="hand",
+        help="who resumes this agent: loop, coordinator or hand (default: %(default)s)",
     )
     p.set_defaults(func=_verb(cmd_resume, seams))
 

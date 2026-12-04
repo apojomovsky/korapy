@@ -522,6 +522,227 @@ class ModelAndRoleTest(OpsCase):
         self.assertEqual(found["model"], "provider-a/model-1")
 
 
+class StartedByTest(OpsCase):
+    """Ticket 1542: every launch and resume records who started the agent.
+
+    `--started-by loop|coordinator|hand` (default `hand`) lands in the
+    registry entry next to the role and in the unit's environment, for
+    every role; an invalid value refuses (exit 4) before anything is
+    made. The loop's own handoff passes `loop` (production_launcher),
+    a person's CLI call reads `hand`, and a coordinator passes
+    `coordinator` through the same flag.
+    """
+
+    def start(self, number=5, **kwargs):
+        kwargs.setdefault("title", "feat: add the thing")
+        unit, workdir, _ = launch.launch(
+            self.target("lib"),
+            number,
+            "do the thing",
+            list_fn=self.system.list_fn,
+            run=self.system.run,
+            usage=roomy,
+            host_ledger_fn=self.system.host_ledger_fn,
+            **kwargs,
+        )
+        return unit, workdir
+
+    def entry(self, unit):
+        (found,) = [item for item in registry.load_all() if item["id"] == unit]
+        return found
+
+    def setenv(self, argv):
+        found = {}
+        for item in argv:
+            if item.startswith("--setenv="):
+                key, _, value = item[len("--setenv=") :].partition("=")
+                found[key] = value
+        return found
+
+    def test_a_hand_launch_is_the_default(self):
+        unit, _ = self.start()
+        self.assertEqual(self.entry(unit)["started_by"], "hand")
+        env = self.setenv(self.system.started[-1])
+        self.assertEqual(env[launch.STARTED_BY_VAR], "hand")
+
+    def test_a_loop_launch_records_the_loop(self):
+        unit, _ = self.start(started_by="loop")
+        self.assertEqual(self.entry(unit)["started_by"], "loop")
+        env = self.setenv(self.system.started[-1])
+        self.assertEqual(env[launch.STARTED_BY_VAR], "loop")
+
+    def test_a_coordinator_launch_records_the_coordinator(self):
+        unit, _ = self.start(started_by="coordinator")
+        self.assertEqual(self.entry(unit)["started_by"], "coordinator")
+        env = self.setenv(self.system.started[-1])
+        self.assertEqual(env[launch.STARTED_BY_VAR], "coordinator")
+
+    def test_every_role_exports_the_starter(self):
+        for role in ("worker", "reviewer", "research", "triage", "coordinator"):
+            with self.subTest(role=role):
+                unit, _ = self.start(
+                    number=5,
+                    role=None if role == "worker" else role,
+                    started_by="loop",
+                )
+                self.assertEqual(self.entry(unit)["started_by"], "loop")
+                env = self.setenv(self.system.started[-1])
+                self.assertEqual(env[launch.STARTED_BY_VAR], "loop")
+                # The generation ends: the next launch closes its entry
+                # and the host cap never fills across subtests.
+                self.system.finish(unit)
+
+    def test_an_unknown_starter_refuses_before_anything_is_made(self):
+        before = len(self.system.started)
+        with self.assertRaisesRegex(launch.LaunchError, "unknown started-by") as ctx:
+            self.start(started_by="person")
+        self.assertEqual(ctx.exception.exit_code, 4)
+        self.assertEqual(len(self.system.started), before)
+        self.assertEqual(registry.load_all(), [])
+
+    def prepare_resume(self, number=5, **kwargs):
+        unit, _ = self.start(number=number, **kwargs)
+        with open(os.path.join(self.leaf("lib", number), "chat.jsonl"), "w", encoding="utf-8"):
+            pass
+        self.system.finish(unit)
+        return unit
+
+    def test_a_resume_records_the_starter(self):
+        self.prepare_resume(started_by="loop")
+        resumed, _, _ = launch.resume(
+            self.target("lib"),
+            5,
+            "keep going",
+            hold_reason_fn=_free_hold,
+            list_fn=self.system.list_fn,
+            run=self.system.run,
+            usage=roomy,
+            host_ledger_fn=self.system.host_ledger_fn,
+            started_by="loop",
+        )
+        self.assertEqual(self.entry(resumed)["started_by"], "loop")
+        env = self.setenv(self.system.started[-1])
+        self.assertEqual(env[launch.STARTED_BY_VAR], "loop")
+
+    def test_a_resume_defaults_to_hand(self):
+        self.prepare_resume()
+        resumed, _, _ = launch.resume(
+            self.target("lib"),
+            5,
+            "keep going",
+            hold_reason_fn=_free_hold,
+            list_fn=self.system.list_fn,
+            run=self.system.run,
+            usage=roomy,
+            host_ledger_fn=self.system.host_ledger_fn,
+        )
+        self.assertEqual(self.entry(resumed)["started_by"], "hand")
+
+    def test_a_resume_with_an_unknown_starter_refuses(self):
+        self.prepare_resume()
+        before = len(self.system.started)
+        with self.assertRaises(launch.LaunchError) as ctx:
+            launch.resume(
+                self.target("lib"),
+                5,
+                "keep going",
+                hold_reason_fn=_free_hold,
+                list_fn=self.system.list_fn,
+                run=self.system.run,
+                usage=roomy,
+                host_ledger_fn=self.system.host_ledger_fn,
+                started_by="person",
+            )
+        self.assertEqual(ctx.exception.exit_code, 4)
+        self.assertEqual(len(self.system.started), before)
+
+    def cli(self, argv, seams):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+            code = launchcli.run_verb(argv, seams)
+        return code, out.getvalue(), err.getvalue()
+
+    def write_tracker_repo(self):
+        toml_path = os.path.join(self.root, settings.PROJECT_FILE)
+        with open(toml_path, encoding="utf-8") as handle:
+            text = handle.read()
+        text = text.replace(
+            'name = "lib"\nclone = { path = "clones/lib" }',
+            'name = "lib"\nclone = { path = "clones/lib" }\ntracker.repo = "example/lib"',
+        )
+        with open(toml_path, "w", encoding="utf-8") as handle:
+            handle.write(text)
+
+    def test_the_cli_flag_records_the_starter(self):
+        code, _, _ = self.cli(
+            [
+                "launch",
+                "lib",
+                "5",
+                "--role",
+                "worker",
+                "--title",
+                "feat: add the thing",
+                "--started-by",
+                "loop",
+                "--root",
+                self.root,
+            ],
+            self.system.seams(),
+        )
+        self.assertEqual(code, 0)
+        (found,) = [e for e in registry.load_all() if e["id"] == "korapy-agent-lib-5"]
+        self.assertEqual(found["started_by"], "loop")
+
+    def test_the_cli_flag_refuses_an_unknown_starter_with_exit_4(self):
+        code, _, err = self.cli(
+            [
+                "launch",
+                "lib",
+                "5",
+                "--role",
+                "worker",
+                "--title",
+                "feat: add the thing",
+                "--started-by",
+                "person",
+                "--root",
+                self.root,
+            ],
+            self.system.seams(),
+        )
+        self.assertEqual(code, 4)
+        self.assertIn("unknown started-by", err)
+        self.assertEqual(self.system.started, [])
+
+    def test_the_cli_resume_flag_records_the_starter(self):
+        self.write_tracker_repo()
+        self.prepare_resume()
+        seams = self.system.seams()
+        code, _, _ = self.cli(
+            [
+                "resume",
+                "lib",
+                "5",
+                "--message",
+                "go",
+                "--started-by",
+                "coordinator",
+                "--root",
+                self.root,
+            ],
+            seams,
+        )
+        self.assertEqual(code, 0)
+        (found,) = [e for e in registry.load_all() if e["id"] == "korapy-agent-lib-5-r1"]
+        self.assertEqual(found["started_by"], "coordinator")
+
+    def test_a_bare_resume_with_the_flag_clears_no_pause(self):
+        code, _, err = self.cli(["resume", "--started-by", "loop"], self.system.seams())
+        self.assertEqual(code, 4)
+        self.assertIn("--started-by needs REPO N", err)
+
+
 class AdmitTest(OpsCase):
     def test_a_free_host_admits_the_ticket(self):
         launch.admit(

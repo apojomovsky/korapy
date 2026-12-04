@@ -1227,7 +1227,11 @@ class _Handler(BaseHTTPRequestHandler):
         else:
             self._send_json(
                 200,
-                {"fleet_header": doc.get("fleet_header"), "agents": doc.get("agents")},
+                {
+                    "fleet_header": doc.get("fleet_header"),
+                    "agents": doc.get("agents"),
+                    "agents_summary": doc.get("agents_summary"),
+                },
                 self._stale_headers(etag, now, age, error),
             )
 

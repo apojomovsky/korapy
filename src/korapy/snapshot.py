@@ -71,12 +71,27 @@ OK, UNREACHABLE, USAGE = 0, 3, 4
 #: reads comment bodies for callers that pass them, but the snapshot
 #: stays offline and reads the body only)
 #: and `options_problems` naming the block's data problems.
-SCHEMA_VERSION = 12
+#: Version 13 adds the agent starter (`started_by`: `loop`,
+#: `coordinator` or `hand`, absent when the entry predates it), the
+#: screen-safe `activity` phrase (`dashboard.activity` over `doing`),
+#: the `typical_s`/`long` long-runner verdict over the registry's
+#: ended runs, and the `agents_summary` counts per role and per
+#: status, computed once by `dashboard.agents_summary` over the rows
+#: so both dashboards read the same field instead of counting rows
+#: themselves. `doing` stays for the web agent pane; terminal screens
+#: read `activity` and never print a raw command line.
+SCHEMA_VERSION = 13
 
 #: Sections whose `{"error"}` body marks the server degraded.
 #: The one owner of the section names; `serve` reads through this.
+#: `agents_summary` is the computed roll-up, not a collected section:
+#: it counts the built agent rows once (`dashboard.agents_summary`,
+#: so both dashboards read its field instead of counting rows), and
+#: mirrors the agents error body when the rows never built, like
+#: `pipeline` mirrors the tickets one.
 ERROR_SECTIONS = (
     "agents",
+    "agents_summary",
     "quota",
     "capacity",
     "resources",
@@ -199,6 +214,38 @@ def _quiet_after_s(stale_s):
     return stale_s
 
 
+def _ended_runs(registry_view):
+    """`[(project, role, duration_s, ended_at)]` of ended runs, oldest first (pure).
+
+    One entry per registry entry that recorded both stamps with a
+    positive span: the histories the long-runner verdict reads. Runs
+    with unreadable or non-positive spans never judge a live one.
+    """
+    runs = []
+    for entry, _state in registry_view or ():
+        if not isinstance(entry, dict):
+            continue
+        started = entry.get("started_at")
+        ended = entry.get("ended_at")
+        if (
+            isinstance(started, bool)
+            or not isinstance(started, (int, float))
+            or not math.isfinite(started)
+            or isinstance(ended, bool)
+            or not isinstance(ended, (int, float))
+            or not math.isfinite(ended)
+        ):
+            continue
+        duration = float(ended) - float(started)
+        if duration <= 0:
+            continue
+        ticket = entry.get("ticket")
+        project = ticket.get("project") if isinstance(ticket, dict) else None
+        runs.append((project, entry.get("role"), duration, float(ended)))
+    runs.sort(key=lambda run: run[3])
+    return runs
+
+
 def _agent_row(
     entry,
     state,
@@ -209,18 +256,27 @@ def _agent_row(
     trees=None,
     host=None,
     quiet_after_s=None,
+    histories=(),
 ):
     """One agent row from a registry entry and its status (pure).
 
     Fields missing on the entry read as null, never absent, except the
-    profile: entries from before profile records display `default`.
-    The panel facts (`derived`, `idle_s`, `doing`) come from the one
-    reader `dashboard.agent_state`, timed against `now`; without `now`
-    the row is timed against its own `last_seen`, so only callers that
-    own no clock pass nothing. `command`/`command_age_s` name the
-    command a live, busy unit is blocked on and its age in seconds
-    (through `trees` and `host`, null when idle, dead or unread); the
-    row's `doing` then reads the command instead of the stale note.
+    profile (entries from before profile records display `default`)
+    and the starter: `started_by` reads the recorded starter and stays
+    absent when the entry predates it, so absent always means unknown
+    and `?` is never sent. The panel facts (`derived`, `idle_s`,
+    `doing`) come from the one reader `dashboard.agent_state`, timed
+    against `now`; without `now` the row is timed against its own
+    `last_seen`, so only callers that own no clock pass nothing.
+    `command`/`command_age_s` name the command a live, busy unit is
+    blocked on and its age in seconds (through `trees` and `host`,
+    null when idle, dead or unread); the row's `doing` then reads the
+    command instead of the stale note. `activity` is the screen-safe
+    phrase (`dashboard.activity` over `doing`): the tool or verb plus
+    a basename, for screens that must never print a raw command line.
+    `typical_s`/`long` is the long-runner verdict
+    (`dashboard.long_running` over the running time and `histories`,
+    the ended runs `_ended_runs` collects once per row set).
     `title` is the ticket's board title
     through `_row_title` (null when the ticket is unknown); `project` is
     the ticket's project, so an agent on a known ticket is never grouped
@@ -249,13 +305,28 @@ def _agent_row(
             panel = dashboard.agent_state(entry, state, moment, command=command)
     except Exception:  # noqa: BLE001 - a broken note never breaks the row
         panel = {"derived": "unknown", "idle_s": "unknown", "doing": "unknown"}
+    project = ticket.get("project") or None
+    role = entry.get("role")
+    own = [run[2] for run in histories if run[0] == project and run[1] == role]
+    wide = [run[2] for run in histories if run[1] == role]
+    started = entry.get("started_at")
+    if (
+        isinstance(moment, bool)
+        or not isinstance(moment, (int, float))
+        or isinstance(started, bool)
+        or not isinstance(started, (int, float))
+    ):
+        running_s = None
+    else:
+        running_s = max(0.0, float(moment) - float(started))
+    typical_s, is_long = dashboard.long_running(running_s, own, wide, entry.get("max_time_s"))
     row = {
         "id": entry.get("id"),
-        "project": ticket.get("project") or None,
+        "project": project,
         "repo": held[0] if held else None,
         "number": held[1] if held else None,
         "runtime": entry.get("runtime"),
-        "role": entry.get("role"),
+        "role": role,
         "profile": entry.get("profile") or profiles.DEFAULT_PROFILE_NAME,
         "model": entry.get("model"),
         "title": _row_title(entry, board_titles, repo_maps),
@@ -263,12 +334,17 @@ def _agent_row(
         "derived": panel.get("derived"),
         "idle_s": panel.get("idle_s"),
         "doing": panel.get("doing"),
+        "activity": dashboard.activity(panel.get("doing")),
         "command": command.get("name") if isinstance(command, dict) else None,
         "command_age_s": command.get("age_s") if isinstance(command, dict) else None,
         "started_at": entry.get("started_at"),
         "last_seen": entry.get("last_seen"),
         "note": entry.get("note"),
+        "typical_s": typical_s,
+        "long": is_long,
     }
+    if entry.get("started_by") in registry.STARTED_BY:
+        row["started_by"] = entry.get("started_by")
     row["status"] = dashboard.agent_status(row, bound)
     return row
 
@@ -346,6 +422,7 @@ def _agents_and_header(
     quiet_after_s=None,
 ):
     """`(fleet_header, agents)`: both error when the registry cannot be read."""
+    histories = _ended_runs(registry_view)
     rows = [
         _agent_row(
             entry,
@@ -356,6 +433,7 @@ def _agents_and_header(
             trees=trees,
             host=host,
             quiet_after_s=quiet_after_s,
+            histories=histories,
         )
         for entry, state in registry_view
     ]
@@ -830,10 +908,15 @@ def build(
             "slots": {"so_what": None},
             "disk": {"so_what": None},
         }
-    return {
+    if isinstance(agents, list):
+        summary: dict = dashboard.agents_summary(agents)
+    else:
+        summary = dict(agents)
+    doc = {
         "schema_version": SCHEMA_VERSION,
         "fleet_header": header,
         "agents": agents,
+        "agents_summary": summary,
         "quota": quota,
         "capacity": capacity,
         "resources": resources,
@@ -849,6 +932,7 @@ def build(
         "holds": holds,
         "limits": limits_section,
     }
+    return doc
 
 
 def _all_failed(doc):
@@ -1445,7 +1529,7 @@ def add_parser(sub) -> None:
     """Register `snapshot` on the top-level subparsers."""
     p = sub.add_parser(
         "snapshot",
-        help="one read-only view of the host: agents, quota, capacity, resources, disks, drive, github, tickets, pipeline, projects, needs_you, attention, plan, holds and limits",
+        help="one read-only view of the host: agents, agents_summary, quota, capacity, resources, disks, drive, github, tickets, pipeline, projects, needs_you, attention, plan, holds and limits",
     )
     p.add_argument("--json", action="store_true", help="print the stable machine-readable document")
     p.set_defaults(func=cmd_snapshot)

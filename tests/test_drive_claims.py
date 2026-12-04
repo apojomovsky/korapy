@@ -901,6 +901,22 @@ class ProductionLauncherStartTest(unittest.TestCase):
         ticket = entries[0]["ticket"]
         self.assertEqual((ticket["repo"], ticket["number"], ticket["project"]), ("app", 7, "blue"))
 
+    def test_loop_starts_record_the_loop_starter(self):
+        from korapy import launch
+
+        project = projects_mod.Project(name="blue", unit_prefix="blue-agent-", root=self.root)
+        launcher = drive.production_launcher([project])
+        agent = drive.mint_agent("acme/app", 7, host="host-1", now=2000.0)
+        unit, _ = launcher("blue", "acme/app", 7, "start", agent, "Title 7", now=2000.0)
+        (entry,) = [item for item in registry.load_all() if item["id"] == unit]
+        self.assertEqual(entry["started_by"], "loop")
+        env = {}
+        for item in self.started[-1]:
+            if item.startswith("--setenv="):
+                key, _, value = item[len("--setenv=") :].partition("=")
+                env[key] = value
+        self.assertEqual(env[launch.STARTED_BY_VAR], "loop")
+
     def test_research_runs_a_unit_with_the_research_role(self):
         project = projects_mod.Project(name="blue", unit_prefix="blue-agent-", root=self.root)
         launcher = drive.production_launcher([project])

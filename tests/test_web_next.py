@@ -266,6 +266,16 @@ class NextSourceDiscipline(unittest.TestCase):
             self.assertNotIn(".style", text, name)
             self.assertNotIn("style=", text, name)
 
+    def test_running_now_prefers_the_server_summary(self):
+        # The card reads the snapshot's agents_summary tallies, never
+        # counting what the server did not send; row counting stays as
+        # the fallback for older servers and malformed summaries.
+        home = next_bytes("home.js").decode("utf-8")
+        self.assertIn("agents_summary", home)
+        self.assertIn("summaryCounts(doc)", home)
+        self.assertIn("by_status", home)
+        self.assertIn('rowStatus(row) === "running"', home)
+
     def test_token_key_has_a_single_resolver(self):
         app = next_bytes("app.js").decode("utf-8")
         imports = re.findall(r'import\s*\{([^}]*)\}\s*from\s*"\.\./api\.js"', app)

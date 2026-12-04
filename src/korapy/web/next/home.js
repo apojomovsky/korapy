@@ -346,6 +346,34 @@ function ticketRef(row) {
   return "no ticket";
 }
 
+// The server-sent agent counts, when they read well formed; counting
+// rows is the fallback for older servers. The snapshot computes the
+// tallies once (`agents_summary`), so this card never counts what the
+// server already counted.
+function summaryCounts(doc) {
+  const summary = doc !== null && typeof doc === "object" ? doc.agents_summary : null;
+  if (summary === null || typeof summary !== "object" || Array.isArray(summary)) {
+    return null;
+  }
+  const byStatus = summary.by_status;
+  if (byStatus === null || typeof byStatus !== "object" || Array.isArray(byStatus)) {
+    return null;
+  }
+  const counts = {};
+  for (const key of ["running", "quiet", "lost", "failed", "ended"]) {
+    const value = byStatus[key];
+    if (value === undefined) {
+      counts[key] = 0;
+      continue;
+    }
+    if (typeof value !== "number" || !Number.isFinite(value)) {
+      return null;
+    }
+    counts[key] = value;
+  }
+  return counts;
+}
+
 function statusText(status, row, nowMs) {
   if (status === "quiet") {
     const idle = typeof row.idle_s === "number" ? row.idle_s : null;
@@ -401,9 +429,26 @@ function runningSection(doc, nowMs) {
   const ended = Array.isArray(rows)
     ? rows.filter((row) => row && typeof row === "object" && rowStatus(row) === "ended")
     : [];
-  const active = listed === null ? 0 : listed.filter((row) => rowStatus(row) === "running" || rowStatus(row) === "quiet").length;
-  const lost = listed === null ? 0 : listed.filter((row) => rowStatus(row) === "lost").length;
-  const failed = listed === null ? 0 : listed.filter((row) => rowStatus(row) === "failed").length;
+  const counted = listed === null ? null : summaryCounts(doc);
+  const active =
+    counted !== null
+      ? counted.running + counted.quiet
+      : listed === null
+        ? 0
+        : listed.filter((row) => rowStatus(row) === "running" || rowStatus(row) === "quiet")
+            .length;
+  const lost =
+    counted !== null
+      ? counted.lost
+      : listed === null
+        ? 0
+        : listed.filter((row) => rowStatus(row) === "lost").length;
+  const failed =
+    counted !== null
+      ? counted.failed
+      : listed === null
+        ? 0
+        : listed.filter((row) => rowStatus(row) === "failed").length;
   let meta = active + " running";
   if (lost > 0) {
     meta += ", " + lost + " lost";

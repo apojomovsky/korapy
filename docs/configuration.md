@@ -174,6 +174,12 @@ the lane instead of queueing silently. This covers `make test`, `make
 test-pinned`, `make test-matrix`, `make tui`, `make tui-check` and the
 suite phase of `make pre-pr-check` (`TEST=1`).
 
+Every agent unit's environment also exports `KORAPY_STARTED_BY`
+(`loop`, `coordinator` or `hand`, from the launch's `--started-by`),
+so the agent's hooks can tell a loop start from a hand start without
+reading the registry; the same value is recorded in the registry entry
+and sent in the snapshot's agent rows as `started_by`.
+
 ## Private terms
 
 The ops root's `korapy.toml` may list private terms that must never
