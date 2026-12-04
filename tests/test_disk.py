@@ -538,6 +538,20 @@ class ApplyTest(DiskCase):
         self.assertFalse(os.path.exists(target))
         self.assertTrue(os.path.isdir(outside))
 
+    def test_real_production_remove_refuses_a_sibling_prefix(self):
+        remove = _REAL_PRODUCTION_REMOVE(self.roots)
+        real_roots = tuple(os.path.realpath(r) for r in self.roots)
+        sibling = os.path.realpath(self.cache) + "-evil"
+        os.makedirs(sibling, exist_ok=True)
+        self.addCleanup(shutil.rmtree, sibling, True)
+        target = os.path.join(sibling, "x")
+        with open(target, "w", encoding="utf-8") as handle:
+            handle.write("x")
+        self.assertFalse(disk._inside(os.path.realpath(target), real_roots))
+        with self.assertRaises(gc.GcError):
+            remove(target)
+        self.assertTrue(os.path.isfile(target))
+
 
 class RefusalTest(DiskCase):
     def resolved(self, pct=10, gb=5):
