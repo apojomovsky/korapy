@@ -18,8 +18,12 @@ No highlights recorded yet.
 - doctor: warn when no host budget is set and admission prices nothing ([#819](../../issues/819))
 - api: needs-you list and verdict across projects ([#845](../../issues/845))
 - api: merged activity feed and shipped list ([#849](../../issues/849))
+- web: show per-project tracker mode in tickets lanes ([#852](../../issues/852))
+- web: record 861 QA verdicts, pin lowercase freshness wording ([#861](../../issues/861))
 - hub: operate the heartbeat between passes ([#865](../../issues/865))
-- release: a changelog generator and CHANGELOG.md from Conventional Commits ([#907](../../issues/907))
+- doctor: warn on a backed-up outbox before a variant flip ([#1046](../../issues/1046))
+- lint: run ruff check with a measured rule set ([#1173](../../issues/1173))
+- drive: release held low tickets when slots sit idle ([#1363](../../issues/1363))
 
 #### github
 
@@ -29,34 +33,269 @@ No highlights recorded yet.
 
 ### Fixed
 
-- github: harden the read cache review findings ([#738](../../issues/738))
+- merge: degrade when the forge has no pending_checks ([#596](../../issues/596))
+- pressure: share the resources load-per-CPU resolver ([#747](../../issues/747))
+- eligibility: read over-qualified refs in the R3 lint ([#759](../../issues/759))
+- freeze: narrow owned-pause delete, close fd on fdopen failure ([#779](../../issues/779))
 - projects: review fixes for the fleet share verb ([#793](../../issues/793))
-- sync: keep the rolling audit out of the exit and make its batch a setting ([#809](../../issues/809))
-- drive: refuse a shared tracker repo with disagreeing operator lists ([#816](../../issues/816))
-- drive: keep the start journal and day count across a mid-pass crash ([#817](../../issues/817))
 - paths: route host writers through ensure_dir with parent modes ([#820](../../issues/820))
-- board: keep a backup this run did not write on VACUUM failure ([#821](../../issues/821))
-- cli: why reads sessions through prompts and fails closed on journal errors ([#822](../../issues/822))
+- setup: exit 4 on a hold label colliding with a bootstrap label ([#824](../../issues/824))
 - layering: allow hold the board and tracker reads its attention rows need ([#826](../../issues/826))
-- web: track the merged snapshot schema ([#844](../../issues/844))
-- api: record the transport path rate limits in the budget cache ([#846](../../issues/846))
-- github: cost gh writes behind leading globals and repo archive/rename ([#873](../../issues/873))
+- hooks: run full suite on test assets, clarify pushed-refs comment ([#835](../../issues/835))
+- hub: route unknown methods through the Host-checked 405 fallback ([#864](../../issues/864))
+- hub: one heartbeat seam, clean --once interrupt ([#880](../../issues/880))
+- test: reset cached retry bound before patched-budget tests ([#890](../../issues/890))
+- holds: read prefixless rows through the repo maps ([#901](../../issues/901))
+- git: add toolchain and cache steps to the CI mergiraf install ([#902](../../issues/902))
+- git: name the attributes restore, drop the duplicated row, pin setup exits ([#922](../../issues/922))
+- new: report an unreadable hold label instead of silently defaulting ([#964](../../issues/964))
+- needsyou: resolve joins through short-to-tracker maps ([#970](../../issues/970))
+- needsyou: read the drive limit skip codes through drivestate ([#988](../../issues/988))
+- takeoff: resolve review HEAD through mergeup.resolve_commit ([#997](../../issues/997))
+- dist: clean stale artifacts before uv build ([#1031](../../issues/1031))
+- ci: tail the failing leg's log and keep a single launch module ([#1032](../../issues/1032))
+- takeoff: read body prose through prose, not gh ([#1042](../../issues/1042))
+- lane: warn on journal failure and trim old rows ([#1087](../../issues/1087))
+- dashboard: keep ticket goldens and schema stamp after master merge ([#1089](../../issues/1089))
+- units: read only services after -- in the held-worktree guard ([#1103](../../issues/1103))
+- pressure: share the resources load-per-CPU resolver ([#1114](../../issues/1114))
+- docs: pin commands.md flags and exit codes to the verb manifest ([#1137](../../issues/1137))
+- dashboard: bound the CPU watermark age to the stale window ([#1145](../../issues/1145))
+- lint: clear review lows on the star-import mirror, locked ruff and guide ([#1197](../../issues/1197))
+- typecheck: mistyped token, port and repo stay fail-closed ([#1200](../../issues/1200))
+- freeze: cover fdopen-failure cleanup, note empty-pause scope ([#1246](../../issues/1246))
+- new: fail fast on deterministic hold-label read errors ([#1303](../../issues/1303))
+- answer: build verb trackers on the agent share ([#1406](../../issues/1406))
+
+#### api
+
+- record the transport path rate limits in the budget cache ([#846](../../issues/846))
+- close the 849 review lows on activity feed and shipped list ([#904](../../issues/904))
+- pin the budget write failure and clarify the version 6 note ([#931](../../issues/931))
+
+#### board
+
+- drop orphan milestone due and flag without a title ([#774](../../issues/774))
+- keep a backup this run did not write on VACUUM failure ([#821](../../issues/821))
+- keep the winners backup on a reworded VACUUM conflict ([#968](../../issues/968))
+- verify the kept backup on a code-only VACUUM conflict ([#1278](../../issues/1278))
+
+#### cli
+
+- why reads sessions through prompts and fails closed on journal errors ([#822](../../issues/822))
+- close the 822 review lows on why exits and plan JSON ([#993](../../issues/993))
+- label paths and hub export write in the verb manifest ([#1101](../../issues/1101))
+
+#### doctor
+
+- clamp negative hold window to the default ([#985](../../issues/985))
+- read a zero hold window as the default ([#1000](../../issues/1000))
+- read a non-finite hold window as the default ([#1282](../../issues/1282))
+- read a NaN hold window as the default ([#1319](../../issues/1319))
+
+#### drive
+
+- list merged pulls for unclaimed tickets with a bounded older-of cutoff ([#688](../../issues/688))
+- refuse per-project maps in reviewrecord pairs ([#770](../../issues/770))
+- close the 776 review lows on plan start rows ([#776](../../issues/776))
+- refuse a shared tracker repo with disagreeing operator lists ([#816](../../issues/816))
+- keep the start journal and day count across a mid-pass crash ([#817](../../issues/817))
+- hard pause kind reaches the dashboard, gate and resume recovery ([#833](../../issues/833))
+- count the plan band down from the configured period ([#869](../../issues/869))
+- spell the reviewer role through reviewrecord.REVIEWER_ROLE ([#884](../../issues/884))
+- find reprompt sessions by their recorded unit ([#918](../../issues/918))
+- read linked pull holds from the repository ([#919](../../issues/919))
+- count only orphan releases in drive status ([#939](../../issues/939))
+- cover the operator refusal paths and name same-project entries ([#953](../../issues/953))
+- unify pass_end skip counts and close the pass on interrupt ([#954](../../issues/954))
+- read no-signal success as unknown and drop the dead branch cache ([#1001](../../issues/1001))
+- fail the drive-cap doctor row so the attention seam carries it ([#1043](../../issues/1043))
+- mark repos with a refused feed or board read as unverified ([#1045](../../issues/1045))
+- warn on pre-reporter units and keep starvation across failures ([#1100](../../issues/1100))
+- qualify the gate's merged-pull listing bound ([#1271](../../issues/1271))
+- read a still-running default branch as running, never red ([#1306](../../issues/1306))
+- a transient refusal never holds a ticket for a human ([#1417](../../issues/1417))
+- keep backfill setting keys as subscript reads ([#1435](../../issues/1435))
+- one resolver for the backfill settings ([#1470](../../issues/1470))
+- the backfill counts proceeding rows against free slots instead of standing down for any of them ([#1478](../../issues/1478))
+
+#### github
+
+- harden the read cache review findings ([#738](../../issues/738))
+- floor take debt, mirror parents check, cover spent budget ([#760](../../issues/760))
+- close the 781 review lows on pacer spend isolation ([#781](../../issues/781))
+- cover the coordinator role in the gh shim allow list ([#803](../../issues/803))
+- re-read stored fork flags live so a guessed external heals ([#818](../../issues/818))
+- review lows on the five script verbs ([#830](../../issues/830))
+- log data-less graphql bodies as failures, cover log branches ([#859](../../issues/859))
+- run the gh token fetch past the agent shim ([#872](../../issues/872))
+- cost gh writes behind leading globals and repo archive/rename ([#873](../../issues/873))
+- condition etags on exact URLs, nest flags, print revalidated ([#895](../../issues/895))
+- keep the reported reset in TrackerRateLimited.retry_after past give-up ([#910](../../issues/910))
+- route operator verbs to the agent share and pin the 806 review lows ([#936](../../issues/936))
+- draw the merge-gate review read on the agent share ([#949](../../issues/949))
+- tag pull-label, setup and sweep reads with their own callers ([#961](../../issues/961))
+- thread the caller tag through the board two-alias read ([#962](../../issues/962))
+- board-mode per-item REST reads bypass pacing, the per-pass cap, and the call log ([#1044](../../issues/1044))
+- forward run keywords through the drive pass runners ([#1108](../../issues/1108))
+- rotate starved order, count labels reads, cache refill rate ([#1142](../../issues/1142))
+- log the gh token fetch past the agent shim ([#1157](../../issues/1157))
+- size the pacer bucket to a full pass and hold the cursor on a cut-short resync ([#1210](../../issues/1210))
+- route setup and launch re-reads to the agent share ([#1252](../../issues/1252))
+- surface agent pacer waits and count the pass budget once ([#1301](../../issues/1301))
+- mirror the merge parent check in the verbs fake ([#1312](../../issues/1312))
+- log the token-fetch resolution failure past the shim ([#1434](../../issues/1434))
+
+#### hygiene
+
+- unify tree-wide relative clone-path resolution ([#665](../../issues/665))
+- plan no image candidates when the listing is unreadable ([#1102](../../issues/1102))
+- fail closed on bare tag lines and pin the tag form ([#1139](../../issues/1139))
+- re-resolve live tags, share the inside check, surface skip notes ([#1149](../../issues/1149))
+- fail closed on whitespace tag lines ([#1163](../../issues/1163))
+- transient worktree notes skip usage refusal, split EROFS reason, skip symlinks in root-owned audit ([#1353](../../issues/1353))
+
+#### launch
+
+- fail a flagged resume that carries extras onto another runtime ([#458](../../issues/458))
+- close held-worktree guard gaps from review ([#1050](../../issues/1050))
+- close held-worktree review lows from #1050 ([#1073](../../issues/1073))
+
+#### policies
+
+- close main-loop fail-open on board.ready with pre-seeded quotas ([#885](../../issues/885))
+- close main-loop fail-open on board.ready with pre-seeded quotas ([#1220](../../issues/1220))
+- close main-loop fail-open on board.ready with pre-seed ([#1221](../../issues/1221))
+
+#### release
+
+- address round-3 review findings on the changelog generator ([#907](../../issues/907))
+- close round-5 review gaps on exit codes, fetch, and dist hermeticity ([#908](../../issues/908))
+- date-stable table check, exit 3 on gh failure, bare-low retriage ([#909](../../issues/909))
+- exit 4 with one line when table markers are missing ([#1026](../../issues/1026))
+
+#### resources
+
+- share one MemTotal MB resolver with heavy ([#783](../../issues/783))
+- exempt borrowed idle share from slice drift ([#1051](../../issues/1051))
+- reject non-finite MemTotal as unknown ([#1148](../../issues/1148))
+
+#### sync
+
+- harden board poll snapshot fallback and gating docs ([#782](../../issues/782))
+- keep the rolling audit out of the exit and make its batch a setting ([#809](../../issues/809))
+- pin three schema-cache edges from review ([#947](../../issues/947))
+- close the 809 review lows on audit and paging ([#979](../../issues/979))
+- close the 980 review lows on re-walk cost and audit ([#980](../../issues/980))
+- close review lows on snapshot fallback and gating docs ([#1150](../../issues/1150))
+
+#### tickets
+
+- pin pulls_index agreement, show mixed refs, document merged-today ([#921](../../issues/921))
+- clear round-5 lint findings on missing, markers and the doctor filter ([#1143](../../issues/1143))
+- clear round-5 review lows on acceptance, quota and milestone ([#1170](../../issues/1170))
+
+#### tui
+
+- keep the schema warning across a failed poll ([#1174](../../issues/1174))
+- keep gp quiet until Peek draws and prove agent rows fit ([#1175](../../issues/1175))
+- size the overflow peek from the leftover rows ([#1176](../../issues/1176))
+- keep the data-problem stem in the header only ([#1177](../../issues/1177))
+- close the round-2 UI review findings on theme purity and candidates ([#1178](../../issues/1178))
+- pin the version proof, literal version test and atomic export ([#1179](../../issues/1179))
+- document the image test stage in the tui-check gate docs ([#1338](../../issues/1338))
+- take the terminal in TerminalGuard take ([#1343](../../issues/1343))
+- exit 128 plus signal after restoring the terminal ([#1344](../../issues/1344))
+- harden the cold outage smoke tests and pin cold screens ([#1350](../../issues/1350))
+- drop the image target cache so trees never share artifacts ([#1351](../../issues/1351))
+- pin the image-prune capture source ([#1354](../../issues/1354))
+- show and yank the server-sent ticket URL on the detail view ([#1397](../../issues/1397))
+- whole-string width math for emoji and capped bottom labels ([#1403](../../issues/1403))
+
+#### web
+
+- validate doctor statuses and harden peek window ([#771](../../issues/771))
+- sync shipped next copies with the ui-redesign originals ([#843](../../issues/843))
+- track the merged snapshot schema ([#844](../../issues/844))
+- share one agent classifier and quiet bound across next views ([#850](../../issues/850))
+- agent pane review findings on focus return, tap targets and durations ([#851](../../issues/851))
+- limits review findings on held errors and stale wording ([#853](../../issues/853))
+- retry failed log loads on poll, count filtered matches ([#854](../../issues/854))
+- wire palette combobox and recapture theme screenshots ([#855](../../issues/855))
+- restore the token prompt the switch dropped ([#856](../../issues/856))
+- name stale data in the next-shell 401 banner ([#900](../../issues/900))
+- close the 913 review lows on UTC clock, agent nav and style guard ([#913](../../issues/913))
+- close the 1086 review lows on agent nouns, timeline race and stage overflow ([#1086](../../issues/1086))
+- close the 1124 review lows on palette ring, phone help and sheet shot ([#1124](../../issues/1124))
+- clear the stale memory token and back off failing polls ([#1138](../../issues/1138))
+- harden the 401 banner test against swapped branches ([#1269](../../issues/1269))
+
+#### why
+
+- return no review on a non-plain repo name ([#1002](../../issues/1002))
+- close round-1 review findings on setup reads and stamp shape ([#1129](../../issues/1129))
+- gate the plan row on the default-branch status like --plan ([#1267](../../issues/1267))
+- close review lows on the plan-gate wording and forge setup ([#1388](../../issues/1388))
 
 ### Security
 
 - serve: count shipped rounds through reviewrecord.all_records ([#892](../../issues/892))
+- serve: close review round 2 on needs-you urls and option blocks ([#1402](../../issues/1402))
+
+### Changed
+
+- drive: drop dead aliases, public git seam, hub docstring ([#878](../../issues/878))
 
 ### Documentation
 
+- 645: drop premature follow-up issue number from docs/17 ([#645](../../issues/645))
+- 17: pin the post-resume tip-move test to its fake run ([#653](../../issues/653))
+- tests: recount survey modules, re-source shape rows in docs/21 ([#772](../../issues/772))
 - 792: address round-2 review findings on the notifier design ([#792](../../issues/792))
 - onboarding: fix round-2 review findings in getting started design ([#794](../../issues/794))
+- 795: match focus path-startable to the gate on cross-repo refs ([#795](../../issues/795))
 - 813: honest status lines and the real project contract ([#813](../../issues/813))
+- quote the branch-green counter in the quickstart summaries ([#827](../../issues/827))
+- architecture: file AR-7 and AR-17 jointly under #807 ([#834](../../issues/834))
+- loop: resolve review lows on docs/22 ([#860](../../issues/860))
+- usage: resolve review lows on doc 23 ([#866](../../issues/866))
+- 27: close the review lows from #840 ([#875](../../issues/875))
 - tui: sync dashboard schema version to 6 ([#886](../../issues/886))
-- web: use absolute theme script path in ui-redesign headers ([#894](../../issues/894))
 - 29: wake the coordinator with a budgeted periodic check ([#905](../../issues/905))
-- changelog: record the built status on the changelog design doc
+- onboarding: add stop row to getting-started stage table ([#923](../../issues/923))
+- 09: conditional unset-budget doctor warning after 819 ([#937](../../issues/937))
+- commands: name the drive crash-path exit code 4 ([#940](../../issues/940))
+- 990: address review lows on the notifier design ([#990](../../issues/990))
+- 31: fix round-4 review findings on trust design ([#1029](../../issues/1029))
+- 17: name the filed takeoff-HEAD follow-up as #997 ([#1039](../../issues/1039))
+- 09: name the zero-project case in the unset-budget warning ([#1055](../../issues/1055))
+- 20: revise the TUI design to the current tree and the reviewed interface ([#1180](../../issues/1180))
+- 20: fix review lows on served agent fields and stage words ([#1196](../../issues/1196))
+- 21: recount totals after master merge ([#1217](../../issues/1217))
+- 29: address review findings on invariants and self-healing ([#1362](../../issues/1362))
+- commands: name the plain lane name rule on the lane row Refs #1133.
 
-- 6 test, build, chore and ci commits.
+#### 28
+
+- fix round-6 review findings on touch sets, unwind replay, stubbed check ([#903](../../issues/903))
+- fix review lows on conflict-free flow ([#927](../../issues/927))
+- fix review lows on conflict-free flow ([#1024](../../issues/1024))
+- fix round-4 review lows on conflict-free flow ([#1028](../../issues/1028))
+
+#### github
+
+- fold the acquire-raise note into docs/19 ([#733](../../issues/733))
+- small GitHub-accounting cleanups ([#1047](../../issues/1047))
+- five low notes on the GitHub-calls design (docs/19) ([#1202](../../issues/1202))
+- name the acquire-raise fallback when no reset was read ([#1208](../../issues/1208))
+
+#### web
+
+- resolve 857 review lows in redesign spec ([#857](../../issues/857))
+- use absolute theme script path in ui-redesign headers ([#894](../../issues/894))
+- cite the alias-removal follow-up in the redesign spec Refs #1251.
+
+- 42 test, build, chore and ci commits.
 <!-- changelog:generated:end -->
 
 ## [0.1.0] - 2026-11-30
