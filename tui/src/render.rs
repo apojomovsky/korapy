@@ -2070,6 +2070,53 @@ mod tests {
         agents_screen(120, 40, false, true, "agents-120x40-nocolor.txt");
     }
 
+    #[test]
+    fn agents_selection_draws_a_full_width_reverse_bar() {
+        // Selection on the Agents screen is a full-width reverse
+        // bar, never colour alone: every cell of the selected row
+        // carries REVERSED in the buffer, and no cell of another
+        // agent row does. The symbol dump cannot see modifiers, so
+        // this reads the buffer the main loop draws.
+        let mut app = App::default();
+        app.snapshot = Some(fixture_snapshot());
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
+        app.screen = crate::app::Screen::Agents;
+        app.selected = Some("agent-b2".to_string());
+        let mut terminal = backend(120, 40);
+        draw_home(&mut terminal, &app, false).unwrap();
+        let out = rendered(&terminal);
+        let buffer = terminal.backend().buffer().clone();
+        let selected = out
+            .lines()
+            .find(|row| row.contains("repo-b#7"))
+            .expect("the selected row draws");
+        let y = out.lines().position(|row| row == selected).unwrap() as u16;
+        assert!(
+            !selected.is_empty(),
+            "the selected row draws wide, got {out:?}"
+        );
+        for x in 0..selected.chars().count() as u16 {
+            assert!(
+                buffer[(x, y)].modifier.contains(Modifier::REVERSED),
+                "every selected cell reverses, got {selected:?}"
+            );
+        }
+        let plain = out
+            .lines()
+            .find(|row| row.contains("po-a#42"))
+            .expect("another agent row draws");
+        let y = out.lines().position(|row| row == plain).unwrap() as u16;
+        for x in 0..plain.chars().count() as u16 {
+            assert!(
+                !buffer[(x, y)].modifier.contains(Modifier::REVERSED),
+                "no reversed cell reaches an unselected row, got {plain:?}"
+            );
+        }
+    }
+
     /// A down app: the fixture snapshot with the last-good age, so
     /// the outage screens read what the terminal reads.
     fn down_app() -> App {

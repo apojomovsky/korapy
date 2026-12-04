@@ -1036,7 +1036,13 @@ pub fn agents_frame(
                 });
             }
             let tone = crate::theme::tone_for_status(&line.status);
-            let first = format!("{} {} {}", line.ticket, line.role, line.running);
+            let first = format!(
+                "{} {} {}{}",
+                line.ticket,
+                line.role,
+                ColumnId::long_mark(line, ascii),
+                line.running
+            );
             let title = if line.live {
                 line.title.clone()
             } else {
@@ -1576,6 +1582,43 @@ mod tests {
         let (rows, _) = visible_lines(&plain, SortKey::Running, false, true);
         assert_eq!(ColumnId::Running.cell(&rows[0], false), "15m");
         assert_eq!(ColumnId::Running.cell(&rows[0], true), "15m");
+    }
+
+    #[test]
+    fn narrow_rows_keep_the_long_mark_on_the_first_line() {
+        let mut long = full_row(
+            "agent-1", "proj-a", "repo-a", 1, "worker", "running", 100.0, "A",
+        );
+        long.long = Some(true);
+        let doc = doc_with(vec![long], 1000.0);
+        for (ascii, mark) in [(false, "▲ 15m"), (true, "^ 15m")] {
+            let frame = agents_frame(
+                SortKey::Running,
+                false,
+                true,
+                Some(&doc),
+                Some("agent-1"),
+                0,
+                crate::render::Outage::Live { read_s: None },
+                50,
+                24,
+                1,
+                ascii,
+                false,
+                "hint".to_string(),
+                "",
+                &[],
+            );
+            let first = frame
+                .lines
+                .iter()
+                .find(|line| line.contains("repo-a#1"))
+                .unwrap_or_else(|| panic!("the narrow row draws, got {:?}", frame.lines));
+            assert!(
+                first.contains(mark),
+                "the narrow first line keeps the long mark {mark:?}, got {first:?}"
+            );
+        }
     }
 
     #[test]
@@ -2189,6 +2232,79 @@ mod tests {
         assert!(
             text.find("repo-a#1").unwrap() < text.find("repo-a#3").unwrap(),
             "live rows list before the lost ones, got {text:?}"
+        );
+    }
+
+    #[test]
+    fn a_novel_status_word_groups_under_its_own_bare_divider() {
+        // A word the table never saw groups under itself, borrowing
+        // no glyph: the divider renders the bare word and count.
+        assert_eq!(divider_text("migrating", 1, false), "migrating (1)");
+        assert_eq!(divider_text("migrating", 2, true), "migrating (2)");
+        let doc = doc_with(
+            vec![
+                full_row(
+                    "agent-live",
+                    "proj-a",
+                    "repo-a",
+                    1,
+                    "worker",
+                    "running",
+                    900.0,
+                    "New",
+                ),
+                full_row(
+                    "agent-new",
+                    "proj-a",
+                    "repo-a",
+                    2,
+                    "worker",
+                    "migrating",
+                    800.0,
+                    "Moved",
+                ),
+            ],
+            1000.0,
+        );
+        let frame = agents_frame(
+            SortKey::Running,
+            false,
+            true,
+            Some(&doc),
+            Some("agent-live"),
+            0,
+            crate::render::Outage::Live { read_s: None },
+            120,
+            40,
+            1,
+            false,
+            false,
+            "hint".to_string(),
+            "",
+            &[],
+        );
+        let text = frame.lines.join("\n");
+        assert!(
+            text.contains("● running (1)"),
+            "the known group keeps its divider, got {text:?}"
+        );
+        assert!(
+            text.contains("migrating (1)"),
+            "the novel word divides under itself, got {text:?}"
+        );
+        assert!(
+            !text.contains("● migrating") && !text.contains("✕ migrating"),
+            "the novel divider borrows no glyph, got {text:?}"
+        );
+        let running = text.find("● running (1)").unwrap();
+        let novel = text.find("migrating (1)").unwrap();
+        assert!(
+            running < novel,
+            "the novel group lists after the known live one, got {text:?}"
+        );
+        assert!(
+            text.find("repo-a#2").unwrap() > novel,
+            "the novel row lists under its divider, got {text:?}"
         );
     }
 
