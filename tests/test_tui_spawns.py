@@ -69,19 +69,49 @@ class TuiSpawnAllowlist(unittest.TestCase):
 
     def test_the_child_stdin_closes_and_its_exit_is_read(self):
         text = (SRC / "clipboard.rs").read_text(encoding="utf-8")
-        for snippet in ("Stdio::piped()", ".stdin.take()", ".wait()"):
+        for snippet in ("Stdio::piped()", ".stdin.take()", ".wait()", "try_wait()", ".kill()"):
             self.assertIn(
                 snippet,
                 text,
-                f"the clipboard seam closes stdin and reads the exit ({snippet})",
+                f"the clipboard seam closes stdin and reads the exit on a bounded wait ({snippet})",
+            )
+
+    def test_no_dynamic_spawn_hides_behind_the_allowlist(self):
+        # The allowlist test above only sees literal binaries, so a
+        # dynamic binary (Command::new(&bin), Command::new(format!(...)))
+        # would pass it while spawning anything. Strip the one
+        # allowed literal, pinned to exactly one site, and prove no
+        # other Command::new( call remains in any file.
+        text = (SRC / "clipboard.rs").read_text(encoding="utf-8")
+        self.assertEqual(
+            text.count('Command::new("tmux")'),
+            1,
+            "the one tmux spawn lives at exactly one site in the clipboard seam",
+        )
+        stripped = text.replace('Command::new("tmux")', "ALLOWLISTED_SPAWN", 1)
+        self.assertNotIn(
+            "Command::new(",
+            stripped,
+            "clipboard.rs builds no other command: a dynamic binary would evade the literal allowlist",
+        )
+        for path in rust_sources():
+            if path.name == "clipboard.rs":
+                continue
+            self.assertNotIn(
+                "Command::new(",
+                path.read_text(encoding="utf-8"),
+                f"{path.name} spawns no process",
             )
 
     def test_no_other_spawn_api_reaches_a_process(self):
         for path in rust_sources():
             text = path.read_text(encoding="utf-8")
+            if path.name == "clipboard.rs":
+                # The one allowed spawn, already pinned to its literal
+                # and argv above, leaves the scan: anything else built
+                # on process::Command still fails here.
+                text = text.replace('Command::new("tmux")', "ALLOWLISTED_SPAWN", 1)
             for api in ("process::Command", "tokio::process", "popen(", "libc::system"):
-                if path.name == "clipboard.rs" and api == "process::Command":
-                    continue
                 self.assertNotIn(
                     api,
                     text,

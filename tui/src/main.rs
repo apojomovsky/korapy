@@ -803,8 +803,10 @@ fn main() {
     let _input = spawn_input(tx.clone());
     // Whether the copy route starts at tmux: resolved once at
     // startup from the environment, like the theme and the ASCII
-    // fallback, so the loop never re-reads it per copy.
-    let in_tmux = std::env::var_os("TMUX").is_some();
+    // fallback, so the loop never re-reads it per copy. An empty
+    // TMUX reads as unset, so a leaked empty variable never sends
+    // a copy down the tmux route.
+    let in_tmux = std::env::var("TMUX").is_ok_and(|v| !v.is_empty());
     // Quits break out of the loop so `TerminalGuard` drops (restoring
     // the terminal) before the process exits with the quit code.
     let mut quit_code: Option<i32> = None;

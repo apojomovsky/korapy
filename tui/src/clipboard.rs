@@ -5,8 +5,8 @@
 //! owns the clipboard write, which works with the stock
 //! `allow-passthrough off` plus `set-clipboard` set on tmux 3.2 or
 //! newer (the `-w` flag needs 3.2). The child's stdin is closed
-//! and its exit read, so a missing or old tmux fails the route
-//! instead of blocking the TUI. When that fails the plain OSC 52
+//! and its exit read on a bounded wait, so a missing, old or
+//! wedged tmux fails the route instead of blocking the TUI. When that fails the plain OSC 52
 //! sequence goes to the terminal, and when that fails the same
 //! sequence wrapped in tmux's DCS passthrough goes out (which
 //! needs `allow-passthrough on`). Outside tmux only the plain
@@ -109,13 +109,20 @@ pub fn copy_to_clipboard(
     CopyOutcome::Failed(CopyReason::NoRoute)
 }
 
+/// How long the clipboard seam waits for `tmux load-buffer` to
+/// exit before giving up on it: a wedged server must fail the
+/// route, never stall the event loop.
+pub const TMUX_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// The one subprocess the TUI runs: pipe `text` into
 /// `tmux load-buffer -w -` on stdin. Argv only, never a shell
 /// string; tmux then owns the clipboard write. The child's stdin
-/// is closed and its exit read, so a missing tmux (spawn error)
-/// or an old one (a nonzero exit for the unknown `-w` flag)
-/// fails the route instead of blocking the TUI. `main` passes
-/// this as the `run_tmux` runner; tests inject fakes instead.
+/// is closed and its exit read on a bounded wait, so a missing
+/// tmux (spawn error), an old one (a nonzero exit for the unknown
+/// `-w` flag) or a wedged server (no exit before the timeout,
+/// killed and reaped) fails the route instead of blocking the
+/// TUI. `main` passes this as the `run_tmux` runner; tests inject
+/// fakes instead.
 pub fn run_tmux_load_buffer(text: &str) -> io::Result<()> {
     use std::io::Write;
     use std::process::{Command, Stdio};
@@ -129,11 +136,24 @@ pub fn run_tmux_load_buffer(text: &str) -> io::Result<()> {
         Some(mut stdin) => stdin.write_all(text.as_bytes()).is_ok(),
         None => false,
     };
-    let exited_ok = child.wait().map(|status| status.success()).unwrap_or(false);
-    if wrote && exited_ok {
-        Ok(())
-    } else {
-        Err(io::Error::other("tmux load-buffer refused the copy"))
+    let deadline = std::time::Instant::now() + TMUX_WAIT_TIMEOUT;
+    loop {
+        match child.try_wait()? {
+            Some(status) => {
+                if wrote && status.success() {
+                    return Ok(());
+                }
+                return Err(io::Error::other("tmux load-buffer refused the copy"));
+            }
+            None => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(io::Error::other("tmux load-buffer timed out"));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
     }
 }
 

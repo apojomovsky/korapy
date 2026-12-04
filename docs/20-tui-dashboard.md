@@ -240,8 +240,9 @@ The one exception to read-only is the copy key. `y` runs
 `tmux load-buffer -w -` (only inside tmux, only on `y`), piping
 the shown URL on stdin through the one injected clipboard seam
 (`tui/src/clipboard.rs`): argv only, never a shell string, with
-the child's stdin closed and its exit read, so a missing or old
-tmux fails the route instead of blocking the TUI. When that
+the child's stdin closed and its exit read on a bounded wait
+(2 s, killed on expiry), so a missing, old or wedged tmux fails
+the route instead of blocking the TUI. When that
 fails the TUI falls back to terminal OSC 52 writes (plain, then
 the DCS-wrapped passthrough, which needs `allow-passthrough`
 on); outside tmux only the plain OSC 52 write runs. Tmux owns
