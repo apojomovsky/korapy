@@ -147,9 +147,13 @@ a wait past `lanes.wait_s` exits 75. `make check` and `make
 pre-pr-check` run their test phases through the lane, and one green
 proof per tree (the pinned interpreter locally, the matrix with
 `MATRIX=1` in CI) is written once and reused by the takeoff, the gate
-and the ship. No fresh agent starts while the one-minute load per cpu
-sits above `admission.max_load_factor` (default 1.2); the `load` skip
-reads like any other refusal in `drive --plan` and the pass summary.
+and the ship. The drive pass refuses fresh starts while the one-minute
+load per cpu sits above `admission.max_load_factor` (default 1.2);
+the `load` skip reads like any other refusal in `drive --plan` and
+the pass summary. The launch re-check enforces caps without
+re-reading load. Each distinct `--name` leaves its own lock files
+under `<state>/lanes/`: only the journal trims old rows, so ad-hoc
+names litter the state dir.
 `korapy doctor` carries a `test-lane` row saying whether the host can
 carry a higher agent count.
 
