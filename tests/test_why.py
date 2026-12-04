@@ -18,6 +18,7 @@ from unittest import mock
 from korapy import admission, board, drive, drivehub, pressure, prompts, reviewrecord
 from korapy import projects as projects_mod
 from korapy import why
+from tests.test_drive_branch_green import FakeBranchForge
 
 
 def stored(path, items):
@@ -585,6 +586,95 @@ class SetupErrorTest(unittest.TestCase):
         self.assertIn("foreign launcher", found["reason"])
 
 
+class ProductionPlanRowBranchGreenTest(unittest.TestCase):
+    """`why` gates the ticket on the default-branch status, like `--plan`.
+
+    The hermetic pass below reads the ops root and the board store from
+    temporary directories with every host read faked, exactly like the
+    `--plan` tests; the only GitHub reader is the injected branch-green
+    double, so a red default branch must refuse the startable ticket.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-why-branch-green-")
+        self.addCleanup(self.tmp.cleanup)
+        self.state = os.path.join(self.tmp.name, "state")
+        self.config = os.path.join(self.tmp.name, "config")
+        self.ops = os.path.join(self.tmp.name, "ops")
+        os.makedirs(os.path.join(self.config, "projects.d"))
+        os.makedirs(self.ops)
+        self.store = stored(os.path.join(self.state, "board.sqlite"), [("acme/app", 7, "open")])
+        self.addCleanup(self.store.close)
+        with open(os.path.join(self.ops, "korapy.toml"), "w", encoding="utf-8") as handle:
+            handle.write('[[repo]]\nname = "app"\ntracker.repo = "acme/app"\n')
+        policy = os.path.join(self.ops, "policy.py")
+        with open(policy, "w", encoding="utf-8") as handle:
+            handle.write(policy_source([("acme/app", 7, "start")]))
+        self.project = projects_mod.Project(
+            name="blue",
+            unit_prefix="blue-agent-",
+            root=self.ops,
+            eligibility=policy + ":eligible",
+        )
+        env_patch = mock.patch.dict(
+            os.environ, {"KORAPY_STATE": self.state, "KORAPY_CONFIG": self.config}
+        )
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        units_patch = mock.patch("korapy.units.list_units", return_value=[])
+        units_patch.start()
+        self.addCleanup(units_patch.stop)
+
+    def setup_with(self, forge):
+        return why.Setup(
+            store=self.store,
+            registered=[self.project],
+            pairs=[("app", "acme/app")],
+            inputs={
+                "agent_states": {},
+                "finished_for": {},
+                "agent_roles": {},
+                "agent_tickets": {},
+                "live_units": frozenset(),
+                "held_worktrees": {},
+                "repo_map": {"blue": {"app": "acme/app"}},
+                "review_reader": None,
+                "driven": {"blue": ["acme/app"]},
+            },
+            forge=forge,
+        )
+
+    def test_red_branch_names_the_branch_green_reason(self):
+        forge = FakeBranchForge(red={"acme/app"})
+        found = why._production_plan_row(self.setup_with(forge), ["acme/app"], 7)
+        self.assertIsNotNone(found)
+        assert found is not None
+        self.assertEqual(found["verdict"], "skip")
+        self.assertIn("default branch is red", found["reason"])
+        self.assertEqual(forge.calls, ["acme/app"])
+
+    def test_green_branch_leaves_the_startable_ticket_alone(self):
+        forge = FakeBranchForge(green={"acme/app"})
+        found = why._production_plan_row(self.setup_with(forge), ["acme/app"], 7)
+        self.assertIsNotNone(found)
+        assert found is not None
+        self.assertEqual(found["verdict"], "start")
+        self.assertEqual(forge.calls, ["acme/app"])
+
+    def test_production_setup_threads_the_pass_forge(self):
+        store = mock.Mock()
+        inputs = {"registered": [], "repo_map": {}}
+        sentinel = object()
+        with (
+            mock.patch.object(board, "open_store", return_value=store),
+            mock.patch.object(drive, "production_plan_inputs", return_value=(inputs, None, None)),
+            mock.patch.object(drive, "pause_reason", return_value=None),
+            mock.patch.object(why, "_production_forge", return_value=sentinel),
+        ):
+            setup = why._production_setup()
+        self.assertIs(setup.forge, sentinel)
+
+
 class ProductionSessionTest(unittest.TestCase):
     def test_newest_leaf_wins_through_the_session_reader(self):
         tmp = tempfile.TemporaryDirectory(prefix="korapy-why-session-")
@@ -625,6 +715,7 @@ class ProductionSetupPauseTest(unittest.TestCase):
             mock.patch.object(board, "open_store", return_value=store),
             mock.patch.object(drive, "production_plan_inputs", return_value=(inputs, None, None)),
             mock.patch.object(drive, "pause_reason", side_effect=fake_reason),
+            mock.patch.object(why, "_production_forge", return_value=None),
         ):
             setup = why._production_setup()
         self.assertEqual(setup.paused, "protect the budget")
