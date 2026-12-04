@@ -462,6 +462,21 @@ class ProductionTrackerCallerTagTest(unittest.TestCase):
             self.assertIs(profilecli._production_tracker("ops-root", "repo"), sentinel)
         self.assertEqual(seen.get("caller"), "profile")
 
+    def test_production_tracker_draws_the_agent_share(self):
+        from korapy import profilecli, trackers
+        from korapy.github import gh
+
+        seen = {}
+        sentinel = object()
+
+        def fake_trackers(root, names, **kwargs):
+            seen.update(kwargs)
+            return ({names[0]: SimpleNamespace(tracker=sentinel)}, None)
+
+        with mock.patch.object(trackers, "production_trackers", side_effect=fake_trackers):
+            self.assertIs(profilecli._production_tracker("ops-root", "repo"), sentinel)
+        self.assertEqual(seen.get("priority"), gh.AGENT_PRIORITY)
+
 
 class RunVerb(unittest.TestCase):
     def run_cli(self, argv, tmp, **over):

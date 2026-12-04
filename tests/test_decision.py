@@ -306,7 +306,7 @@ class CliTest(unittest.TestCase):
         with redirect_stdout(out), redirect_stderr(err):
             code = decisioncli.cmd_record(
                 args,
-                tracker_factory=lambda root, names, git: ({REPO: entry}, None),
+                tracker_factory=lambda root, names, git, **kwargs: ({REPO: entry}, None),
                 coord_root=self.coords,
                 now=T0,
             )
@@ -331,6 +331,37 @@ class CliTest(unittest.TestCase):
         code, _, err = self.run_record(self.args(repo="nope"))
         self.assertEqual(code, 4)
         self.assertIn("nope", err)
+
+    def test_record_builds_verb_trackers_on_the_agent_share(self):
+        import io
+
+        from contextlib import redirect_stdout
+        from korapy import trackers
+        from korapy.github import gh
+
+        seen = {}
+        entry = trackers.RepoTracker(
+            name=REPO,
+            tracker_repo=TRACKER_REPO,
+            operators=[],
+            variant="labels",
+            tracker=self.fake,
+        )
+
+        def factory(root, names, git, **kwargs):
+            seen.update(kwargs)
+            return ({REPO: entry}, None)
+
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = decisioncli.cmd_record(
+                self.args(),
+                tracker_factory=factory,
+                coord_root=self.coords,
+                now=T0,
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(seen.get("priority"), gh.AGENT_PRIORITY)
 
 
 class ExactSlugTest(unittest.TestCase):
@@ -815,7 +846,7 @@ class NewlineRejectionTest(unittest.TestCase):
         with redirect_stdout(out), redirect_stderr(err):
             code = decisioncli.cmd_record(
                 args,
-                tracker_factory=lambda root, names, git: ({REPO: entry}, None),
+                tracker_factory=lambda root, names, git, **kwargs: ({REPO: entry}, None),
                 coord_root=coords,
                 now=T0,
             )

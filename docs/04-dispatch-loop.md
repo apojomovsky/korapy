@@ -733,6 +733,14 @@ re-check below.
   ticket with a live unit keeps its claim instead, whatever the
   eligibility says. A failed decision write keeps the claim for a
   later pass.
+- Transient refusals never hold: a restart refused for a transient
+  admission reason (repo cap, host cap, cpu or memory share, the daily
+  start cap, the GitHub pacer, the quota gate) keeps its claim and is
+  retried on the next pass, journaling a `waiting` event the way
+  `korapy why` and the `held-transient` doctor row read it. Only a
+  permanent reason holds a ticket for a human, through the give-up
+  above, whose comment names what was observed and that removing the
+  `needs-decision` label retries the ticket.
 
 Research tickets: some tickets are questions, not changes, and finish
 as a written finding with no pull request. A ticket carrying the
