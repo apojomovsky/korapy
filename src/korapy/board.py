@@ -353,6 +353,11 @@ def _migrate_6_to_7(conn):
 _VACUUM_TARGET_TAKEN_CODES = frozenset({1, 14})
 
 
+def _vacuum_message_taken(err):
+    """Whether ``err`` says the ``VACUUM INTO`` target name is taken."""
+    return "already exists" in str(err).lower()
+
+
 def _vacuum_target_taken(err):
     """Whether ``err`` lost a backup-name race against a concurrent opener.
 
@@ -361,9 +366,28 @@ def _vacuum_target_taken(err):
     lands on the code. The attribute is missing on hand-built errors,
     so it is read leniently.
     """
-    if "already exists" in str(err).lower():
+    if _vacuum_message_taken(err):
         return True
     return getattr(err, "sqlite_errorcode", None) in _VACUUM_TARGET_TAKEN_CODES
+
+
+def _backup_candidate_is_database(path):
+    """Whether ``path`` opens as a SQLite database, read-only.
+
+    A code-only conflict match is weak: the generic code also covers
+    genuine mid-copy failures that leave a partial file. The kept
+    target must prove it is the winner's database before it stays.
+    """
+    try:
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=_BUSY_TIMEOUT_MS / 1000)
+    except sqlite3.Error:
+        return False
+    with contextlib.closing(conn):
+        try:
+            conn.execute("PRAGMA user_version").fetchone()
+        except sqlite3.Error:
+            return False
+    return True
 
 
 @contextlib.contextmanager
@@ -1271,15 +1295,21 @@ class Store:
         winner's backup intact, since ``VACUUM INTO`` never overwrites
         an existing file and only our own partial may go. The race is
         read from the error message and the stable error code together,
-        so a reworded message still keeps the winner's backup. Raises
-        ``StoreError`` when the snapshot cannot be written or protected.
+        so a reworded message still keeps the winner's backup. A
+        code-only match is weak, since the generic code also covers
+        genuine mid-copy failures, so the kept target must open as a
+        database or it goes too. Raises ``StoreError`` when the snapshot
+        cannot be written or protected.
         """
         literal = "'" + str(path).replace("'", "''") + "'"
         existed = os.path.exists(path)
         try:
             self._conn.execute(f"VACUUM INTO {literal}")
         except sqlite3.Error as err:
-            if not existed and not _vacuum_target_taken(err):
+            if not existed and (
+                not _vacuum_target_taken(err)
+                or (not _vacuum_message_taken(err) and not _backup_candidate_is_database(path))
+            ):
                 try:
                     os.remove(path)
                 except OSError:
