@@ -541,7 +541,7 @@ def cmd_drive(args: argparse.Namespace) -> int:
             hub_url = host_settings["hub.url"]
             quota_refresh_override = quota.refresh_override(host_settings)
             try:
-                backfill_config = drive.backfill.config_from_mapping(host_settings)
+                backfill_config = drive.backfill.resolve_config(host_settings)
             except drive.backfill.BackfillError as problem:
                 print(f"korapy drive: {problem}", file=sys.stderr)
                 return drive.USAGE

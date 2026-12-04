@@ -2123,6 +2123,20 @@ class LoadBackfillView(unittest.TestCase):
             )
         self.assertIn("error", view)
 
+    def test_view_resolves_through_the_one_resolver(self):
+        from korapy import backfill
+
+        with tempfile.TemporaryDirectory(prefix="korapy-backfill-view-") as tmp:
+            path = os.path.join(tmp, "backfill-day.json")
+            with mock.patch.object(
+                doctor.backfill,
+                "resolve_config",
+                side_effect=backfill.BackfillError("boom"),
+            ) as resolve:
+                view = doctor.load_backfill_view(self.mapping(), day_path=path, today="2026-12-03")
+        self.assertIn("error", view)
+        resolve.assert_called_once_with(self.mapping())
+
 
 def outbox_with(directory, *specs):
     """A temp store holding queued writes: specs are (number, age_s[, repo])."""

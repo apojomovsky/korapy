@@ -609,28 +609,24 @@ def _production_starvation():
 def _host_backfill_config():
     """The host backfill config, or None when unreadable. Fail-soft read.
 
-    `why` never fails on backfill settings: a broken host file reads
-    as no line, while the drive pass itself still fails closed on the
-    same values.
+    The one resolver (`backfill.resolve_config`) over the host layer,
+    so `why` reports what the pass would act on: an ops root setting
+    the same keys never moves this line off the pass. `why` never
+    fails on backfill settings: a broken host file reads as no line,
+    while the drive pass itself still fails closed on the same values.
     """
     try:
-        table = settings.read_host()
-    except Exception:
+        resolved = settings.load(root=None)
+    except (settings.SettingsError, paths.PathError):
         return None, None
-    if not isinstance(table, dict):
-        return None, None
-    hold_label = table.get("board.hold_label")
-    if not isinstance(hold_label, str) or not hold_label:
-        hold_label = None
-    mapping = {}
-    for key, setting in settings.REGISTRY.items():
-        if not key.startswith("drive.backfill."):
-            continue
-        mapping[key] = table.get(key, setting.default)
     try:
-        return backfill.config_from_mapping(mapping), hold_label
+        config = backfill.resolve_config(resolved)
     except backfill.BackfillError:
         return None, None
+    hold_label = resolved["board.hold_label"]
+    if not isinstance(hold_label, str) or not hold_label:
+        hold_label = None
+    return config, hold_label
 
 
 def _production_backfill(setup, trackers, number, plan):

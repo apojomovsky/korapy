@@ -12,6 +12,7 @@ import os
 import tempfile
 import unittest
 from typing import Any
+from unittest import mock
 
 from korapy import admission, backfill, board, drive, settings
 from korapy import tracker as iface
@@ -78,6 +79,93 @@ class SettingsTest(unittest.TestCase):
             backfill.parse_classes("low, urgent-ish")
         with self.assertRaises(ValueError):
             backfill.parse_classes("")
+
+
+class ResolveConfigTest(unittest.TestCase):
+    def host(self, **over):
+        """Host-layer settings with the backfill keys set, ops shape."""
+        values = {
+            "enabled": True,
+            "min_free_slots": 1,
+            "max_per_pass": 3,
+            "max_per_day": 20,
+            "classes": "low",
+            "require_green_default_branch": True,
+        }
+        values.update(over)
+        return settings.resolve(host={"drive": {"backfill": values}}, env={})
+
+    def test_resolves_the_six_keys_from_host_settings(self):
+        resolved = self.host()
+        config = backfill.resolve_config(resolved)
+        self.assertEqual(
+            config,
+            backfill.BackfillConfig(
+                enabled=True,
+                min_free_slots=1,
+                max_per_pass=3,
+                max_per_day=20,
+                classes=("low",),
+                require_green=True,
+            ),
+        )
+
+    def test_loads_the_host_layer_when_nothing_passed(self):
+        seen = {}
+
+        def fake_load(**kwargs):
+            seen.update(kwargs)
+            return self.host()
+
+        with mock.patch.object(backfill.settings, "load", fake_load):
+            config = backfill.resolve_config()
+        self.assertEqual(seen, {"root": None})
+        self.assertTrue(config.enabled)
+
+    def test_key_set_matches_the_registered_settings(self):
+        self.assertEqual(
+            backfill.BACKFILL_KEYS,
+            (
+                "drive.backfill.enabled",
+                "drive.backfill.min_free_slots",
+                "drive.backfill.max_per_pass",
+                "drive.backfill.max_per_day",
+                "drive.backfill.classes",
+                "drive.backfill.require_green_default_branch",
+            ),
+        )
+
+    def test_ops_root_file_never_moves_the_host_resolver(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-backfill-layer-") as tmp:
+            ops = os.path.join(tmp, "ops")
+            config_dir = os.path.join(tmp, "config")
+            os.makedirs(ops)
+            os.makedirs(config_dir)
+            with open(os.path.join(ops, "korapy.toml"), "w", encoding="utf-8") as handle:
+                handle.write("[drive.backfill]\nenabled = true\n")
+            with open(os.path.join(config_dir, "config.toml"), "w", encoding="utf-8") as handle:
+                handle.write("[drive.backfill]\nenabled = false\n")
+            env = {key: value for key, value in os.environ.items() if not key.startswith("KORAPY_")}
+            env["KORAPY_CONFIG"] = config_dir
+            with mock.patch.dict(os.environ, env, clear=True):
+                resolved = backfill.resolve_config()
+        self.assertFalse(resolved.enabled)
+
+    def test_bad_value_raises_backfill_error(self):
+        mapping = {
+            "drive.backfill.enabled": True,
+            "drive.backfill.min_free_slots": 0,
+            "drive.backfill.max_per_pass": 3,
+            "drive.backfill.max_per_day": 20,
+            "drive.backfill.classes": "low",
+            "drive.backfill.require_green_default_branch": True,
+        }
+        with self.assertRaises(backfill.BackfillError):
+            backfill.resolve_config(mapping)
+
+    def test_missing_key_raises_backfill_error_not_key_error(self):
+        with self.assertRaises(backfill.BackfillError):
+            backfill.resolve_config({})
 
 
 class EligibilityTest(unittest.TestCase):

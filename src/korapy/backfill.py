@@ -207,6 +207,33 @@ def parse_classes(raw) -> tuple:
     return names
 
 
+#: The backfill settings the one resolver reads, derived from the
+#: registry so a new `drive.backfill.*` setting cannot silently drop
+#: out of the resolver: the pass, `doctor` and `why` share them, so
+#: the three never disagree about the layer.
+BACKFILL_KEYS = tuple(key for key in settings.REGISTRY if key.startswith("drive.backfill."))
+
+
+def resolve_config(resolved=None) -> BackfillConfig:
+    """The one resolver for the backfill settings: the host layer.
+
+    `resolved` is already-loaded host settings (the `settings.load`
+    mapping with `root=None`); None loads it here. The pass, `doctor`
+    and `why` all read through this, so an ops root setting the same
+    keys never moves the read-only commands off the pass: the loop is
+    host-wide, and only the host layer names its bounds. Raises
+    BackfillError naming the bad value; a broken host file raises
+    settings.SettingsError from the load.
+    """
+    if resolved is None:
+        resolved = settings.load(root=None)
+    try:
+        mapping = {key: resolved[key] for key in BACKFILL_KEYS}
+    except (KeyError, TypeError) as err:
+        raise BackfillError(f"backfill settings are unusable: {err}") from err
+    return config_from_mapping(mapping)
+
+
 def config_from_mapping(mapping) -> BackfillConfig:
     """One resolved config from the host settings mapping. Pure reads.
 

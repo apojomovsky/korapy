@@ -1813,27 +1813,17 @@ def load_backfill_view(resolved=None, *, day_path=None, today=None):
     `{"enabled", "min_free_slots", "max_per_pass", "max_per_day",
     "classes", "require_green", "used", "cap", "day"}` on success,
     `{"error": ...}` when the config or the day count is unreadable,
-    None when the settings never resolved (the settings row owns
-    that failure). Only the CLI calls this; tests inject the view
+    None when the host settings never resolved (the settings row owns
+    that failure). `resolved` is the host-layer settings (see
+    `backfill.resolve_config`, the one resolver the pass and `why`
+    share); an ops root setting the same keys never moves this row
+    off the pass. Only the CLI calls this; tests inject the view
     directly.
     """
     if resolved is None:
         return None
-    mapping = {}
     try:
-        for key in (
-            "drive.backfill.enabled",
-            "drive.backfill.min_free_slots",
-            "drive.backfill.max_per_pass",
-            "drive.backfill.max_per_day",
-            "drive.backfill.classes",
-            "drive.backfill.require_green_default_branch",
-        ):
-            mapping[key] = resolved[key]
-    except (KeyError, TypeError) as err:
-        return {"error": f"backfill settings are missing: {err}"}
-    try:
-        config = backfill.config_from_mapping(mapping)
+        config = backfill.resolve_config(resolved)
     except backfill.BackfillError as err:
         return {"error": str(err)}
     path = day_path if day_path is not None else drivestate.backfill_day_path()
@@ -4195,6 +4185,10 @@ def production_env() -> Env:
     or an unusable state dir is a failing row, never a traceback.
     """
     resolved, settings_error = _production_settings()
+    try:
+        host_resolved = settings.load(root=None)
+    except (settings.SettingsError, paths.PathError):
+        host_resolved = None
     if resolved is not None:
         prefix = str(resolved["agents.unit_prefix"])
         try:
@@ -4342,7 +4336,7 @@ def production_env() -> Env:
         held_label=held_label,
         held_max_age_s=held_max_age_s,
         journal_tail=load_journal_tail(),
-        backfill_view=load_backfill_view(resolved),
+        backfill_view=load_backfill_view(host_resolved),
         hub_url=hub_url or None,
         hub_auth=hub_auth,
         hub_probe=hub_probe,

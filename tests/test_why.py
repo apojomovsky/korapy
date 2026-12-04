@@ -952,7 +952,14 @@ def backfill_setup(store):
     return why.Setup(store=store, registered=[], pairs=[], note=None)
 
 
-HOST_ON = {"drive.backfill.enabled": True}
+def host_backfill_on():
+    """Host-layer settings with the backfill enabled, nested file shape."""
+    return settings.resolve(host={"drive": {"backfill": {"enabled": True}}}, env={})
+
+
+def host_backfill_off():
+    """Host-layer settings with the backfill defaults (disabled)."""
+    return settings.resolve(host={}, env={})
 
 
 class BackfillLineTest(unittest.TestCase):
@@ -993,7 +1000,7 @@ class BackfillLineTest(unittest.TestCase):
             tmp.name,
             [("owner/app", 13, ["hold", "priority:low"], "low", "Finding", "body 13")],
         )
-        with mock.patch.object(why.settings, "read_host", lambda: dict(HOST_ON)):
+        with mock.patch.object(why.settings, "load", lambda **kwargs: host_backfill_on()):
             line = why._production_backfill(backfill_setup(store), ["owner/app"], 13, None)
         self.assertEqual(line, "held: eligible for backfill, waiting for slot")
 
@@ -1004,7 +1011,7 @@ class BackfillLineTest(unittest.TestCase):
             tmp.name,
             [("owner/app", 13, ["hold", "priority:low", "design"], "low", "Finding", "body 13")],
         )
-        with mock.patch.object(why.settings, "read_host", lambda: dict(HOST_ON)):
+        with mock.patch.object(why.settings, "load", lambda **kwargs: host_backfill_on()):
             line = why._production_backfill(backfill_setup(store), ["owner/app"], 13, None)
         self.assertIn("design", line)
 
@@ -1018,7 +1025,7 @@ class BackfillLineTest(unittest.TestCase):
                 ("owner/app", 14, ["priority:low"], "low", "Same", "same body"),
             ],
         )
-        with mock.patch.object(why.settings, "read_host", lambda: dict(HOST_ON)):
+        with mock.patch.object(why.settings, "load", lambda **kwargs: host_backfill_on()):
             line = why._production_backfill(backfill_setup(store), ["owner/app"], 13, None)
         self.assertIn("duplicate", line)
 
@@ -1029,7 +1036,7 @@ class BackfillLineTest(unittest.TestCase):
             tmp.name,
             [("owner/app", 13, ["priority:low"], "low", "Finding", "body 13")],
         )
-        with mock.patch.object(why.settings, "read_host", lambda: dict(HOST_ON)):
+        with mock.patch.object(why.settings, "load", lambda **kwargs: host_backfill_on()):
             line = why._production_backfill(backfill_setup(store), ["owner/app"], 13, None)
         self.assertIsNone(line)
 
@@ -1040,9 +1047,38 @@ class BackfillLineTest(unittest.TestCase):
             tmp.name,
             [("owner/app", 13, ["hold", "priority:low"], "low", "Finding", "body 13")],
         )
-        with mock.patch.object(why.settings, "read_host", lambda: {}):
+        with mock.patch.object(why.settings, "load", lambda **kwargs: host_backfill_off()):
             line = why._production_backfill(backfill_setup(store), ["owner/app"], 13, None)
         self.assertIsNone(line)
+
+    def test_production_line_reads_nested_host_settings(self):
+        tmp = tempfile.TemporaryDirectory(prefix="korapy-why-backfill-")
+        self.addCleanup(tmp.cleanup)
+        store = backfill_store(
+            tmp.name,
+            [("owner/app", 13, ["hold", "priority:low"], "low", "Finding", "body 13")],
+        )
+        with mock.patch.object(why.settings, "load", lambda **kwargs: host_backfill_on()):
+            line = why._production_backfill(backfill_setup(store), ["owner/app"], 13, None)
+        self.assertEqual(line, "held: eligible for backfill, waiting for slot")
+
+    def test_host_config_loads_the_host_layer(self):
+        tmp = tempfile.TemporaryDirectory(prefix="korapy-why-backfill-")
+        self.addCleanup(tmp.cleanup)
+        store = backfill_store(
+            tmp.name,
+            [("owner/app", 13, ["hold", "priority:low"], "low", "Finding", "body 13")],
+        )
+        seen = {}
+
+        def fake_load(**kwargs):
+            seen.update(kwargs)
+            return host_backfill_on()
+
+        with mock.patch.object(why.settings, "load", fake_load):
+            line = why._production_backfill(backfill_setup(store), ["owner/app"], 13, None)
+        self.assertEqual(seen, {"root": None})
+        self.assertEqual(line, "held: eligible for backfill, waiting for slot")
 
     def test_backfill_line_marks_the_ticket_known(self):
         doc = why.explain("app", 13, plan=None, now=T0, backfill="held: x")
@@ -1086,7 +1122,7 @@ def backfill_context(*, free=3, used=0, branch_ok=None, claimed=None, prefix="")
 def backfill_patched(store, *, context, journal=()):
     full = backfill_full_setup(store)
     patches = [
-        mock.patch.object(why.settings, "read_host", lambda: dict(HOST_ON)),
+        mock.patch.object(why.settings, "load", lambda **kwargs: host_backfill_on()),
         mock.patch.object(why.drive, "backfill_ticket_context", lambda **_kw: context),
         mock.patch("korapy.doctor.load_journal_tail", lambda *a, **k: list(journal)),
     ]
@@ -1157,7 +1193,7 @@ class BackfillVerdictTest(unittest.TestCase):
         )
         setup = backfill_full_setup(store)
         patches = [
-            mock.patch.object(why.settings, "read_host", lambda: dict(HOST_ON)),
+            mock.patch.object(why.settings, "load", lambda **kwargs: host_backfill_on()),
             mock.patch.object(
                 why.drive,
                 "backfill_ticket_context",
