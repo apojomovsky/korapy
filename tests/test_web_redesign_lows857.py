@@ -48,7 +48,8 @@ class ReviewLows857(unittest.TestCase):
 
     def test_next_alias_removal_has_an_owner(self):
         body = section(SPEC.read_text(encoding="utf-8"), 8)
-        self.assertIn("T14 files the alias-removal follow-up", body)
+        self.assertIn("alias-removal follow-up (#1383)", body)
+        self.assertIn("owns removing it", body)
 
 
 if __name__ == "__main__":
