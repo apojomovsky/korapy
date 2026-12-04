@@ -487,7 +487,12 @@ fn overlay_labels(
         let mut cap = line.len().saturating_sub(1);
         for j in (k + 1)..labels.len() {
             if !labels[j].is_empty() {
-                cap = starts[j].saturating_add_signed(shift).saturating_sub(1);
+                // One fill stays before the next label's junction,
+                // like the top border (ticket 1547).
+                cap = starts[j]
+                    .saturating_add_signed(shift)
+                    .saturating_sub(2)
+                    .max(at);
                 break;
             }
         }
@@ -754,13 +759,20 @@ pub fn pair_bottom(
     for k in 0..left_labels.len() {
         let at = starts[k].saturating_add_signed(shift);
         // The shared junction always caps a left label; a nearer
-        // non-empty left label caps it further.
+        // non-empty left label caps it further. One fill stays
+        // before the junction either way (ticket 1547).
         let mut cap = starts[shared + 1]
             .saturating_add_signed(shift)
-            .saturating_sub(1);
+            .saturating_sub(2)
+            .max(at);
         for j in (k + 1)..left_labels.len() {
             if !left_labels[j].is_empty() {
-                cap = cap.min(starts[j].saturating_add_signed(shift).saturating_sub(1));
+                cap = cap.min(
+                    starts[j]
+                        .saturating_add_signed(shift)
+                        .saturating_sub(2)
+                        .max(at),
+                );
                 break;
             }
         }
@@ -773,7 +785,8 @@ pub fn pair_bottom(
             if !right_labels[j].is_empty() {
                 cap = starts[shared + 1 + j]
                     .saturating_add_signed(shift)
-                    .saturating_sub(1);
+                    .saturating_sub(2)
+                    .max(at);
                 break;
             }
         }
@@ -1260,6 +1273,16 @@ mod tests {
                 fill,
                 "one fill before the shared junction, got {pair:?}"
             );
+            // Bottom labels keep the same dash: a long first label
+            // caps before the mid junction instead of touching it.
+            let bottom = bottom_border(&["Needs you (39) and more", "1 more"], &[10, 10], ascii);
+            let chars: Vec<char> = bottom.chars().collect();
+            assert_eq!(
+                chars[1 + 12 - 1],
+                fill,
+                "one fill before the bottom junction, got {bottom:?}"
+            );
+            assert_eq!(display_width(bottom.as_str()), 10 + 10 + 7, "{bottom:?}");
         }
     }
 

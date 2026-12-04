@@ -169,12 +169,12 @@ pub fn row_for_target<'a>(
         crate::model::Section::Error { .. } => return None,
     };
     if !target.id.is_empty() {
-        if let Some(row) = rows
+        // An id-keyed target never falls through to the triple: when
+        // the agent left, the pane must clear to unknown-agent instead
+        // of reading a surviving row's word (ticket 1547).
+        return rows
             .iter()
-            .find(|row| row.id.as_deref() == Some(target.id.as_str()))
-        {
-            return Some(row);
-        }
+            .find(|row| row.id.as_deref() == Some(target.id.as_str()));
     }
     rows.iter().find(|row| {
         row.repo.as_deref() == Some(target.repo.as_str())
@@ -327,6 +327,7 @@ pub fn sync_shown(snapshot: Option<&Snapshot>, selected: Option<&str>, state: &m
                 state.fail = None;
                 state.scroll = 0;
                 state.unknown = true;
+                state.want_tail = false;
                 return;
             }
         }
@@ -355,6 +356,7 @@ pub fn sync_shown(snapshot: Option<&Snapshot>, selected: Option<&str>, state: &m
     state.fail = None;
     state.scroll = 0;
     state.unknown = unknown;
+    state.want_tail = false;
 }
 
 /// The worker's ask for one tick: the target to keep fresh, or `None`
@@ -913,6 +915,51 @@ mod tests {
         );
         let other = parse_selected(&snapshot, "agent-ended").expect("ended resolves");
         assert_ne!(target, other, "one ticket, one role, two peeks");
+    }
+
+    #[test]
+    fn a_departed_id_never_falls_through_to_the_triple() {
+        // Ticket 1547 finding 2: the failed agent leaves while the
+        // ended row with the same triple stays. The held peek must
+        // clear to unknown-agent instead of reading `ended`.
+        let mut ended = agent_row("agent-ended", "repo-a", 41, "worker");
+        ended.status = Some("ended".to_string());
+        let mut failed = agent_row("agent-failed", "repo-a", 41, "worker");
+        failed.status = Some("failed".to_string());
+        let full = snapshot_with(vec![ended.clone(), failed]);
+        let target = parse_selected(&full, "agent-failed").expect("failed resolves");
+        let gone = snapshot_with(vec![ended]);
+        assert!(
+            row_for_target(Some(&gone), &target).is_none(),
+            "no fallthrough to the surviving ended row"
+        );
+        let mut state = PeekState::default();
+        state.following = false;
+        state.shown = Some(target);
+        state.doc = Some(ready_doc(&["kept"]));
+        sync_shown(Some(&gone), Some("agent-ended"), &mut state);
+        assert!(state.unknown, "the held peek clears to unknown-agent");
+        assert!(state.shown.is_none());
+    }
+
+    #[test]
+    fn invalidating_the_pane_spends_a_parked_tail_request() {
+        // Ticket 1547 finding 3: a parked `G` must not survive the
+        // agent leaving. The next agent's fetch opens at the top.
+        let mut state = PeekState::default();
+        state.following = false;
+        state.shown = Some(target());
+        state.doc = Some(ready_doc(&["a", "b"]));
+        state.want_tail = true;
+        let gone = snapshot_with(vec![agent_row("agent-other", "repo-b", 7, "worker")]);
+        sync_shown(Some(&gone), Some("agent-other"), &mut state);
+        assert!(!state.want_tail, "the held-gone branch spends the tail");
+        let mut state = PeekState::default();
+        state.shown = Some(target());
+        state.doc = Some(ready_doc(&["a", "b"]));
+        state.want_tail = true;
+        sync_shown(Some(&gone), Some("agent-other"), &mut state);
+        assert!(!state.want_tail, "the shown-gone branch spends the tail");
     }
 
     #[test]

@@ -260,8 +260,11 @@ pub enum Effect {
     /// Re-read `GET /v1/version`: a fresh snapshot carried a
     /// `schema_version` different from the last one seen.
     FetchVersion,
-    /// Fetch peek for one ticket and role.
+    /// Fetch peek for one ticket, role and agent id (the fetch sends
+    /// only repo, number and role; the id keys the fold).
     FetchPeek {
+        /// The agent id naming this peek.
+        id: String,
         /// The ticket repo.
         repo: String,
         /// The ticket number.
@@ -959,6 +962,7 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
             let mut effects = vec![Effect::FetchSnapshot];
             if let Some(target) = peek::ask_for(app) {
                 effects.push(Effect::FetchPeek {
+                    id: target.id,
                     repo: target.repo,
                     number: target.number,
                     role: target.role,
@@ -2493,13 +2497,50 @@ mod tests {
         assert_eq!(effects.len(), 2);
         assert_eq!(effects[0], Effect::FetchSnapshot);
         match &effects[1] {
-            Effect::FetchPeek { repo, number, role } => {
+            Effect::FetchPeek {
+                id,
+                repo,
+                number,
+                role,
+            } => {
+                assert_eq!(id, "agent-a9");
                 assert_eq!(repo, "repo-a");
                 assert_eq!(*number, 41);
                 assert_eq!(role.as_deref(), Some("worker"));
             }
             other => panic!("an explicit refresh refetches peek, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn an_explicit_refresh_parks_the_id_keyed_target() {
+        // Ticket 1547 finding 1: the parked `r` refresh must carry the
+        // agent id, or the worker's answer folds as stale and drops.
+        let mut app = app_with_snapshot();
+        app.snapshot = Some(snapshot_with_agent("agent-a9", "repo-a", 41, "worker"));
+        app.peek.open = true;
+        app.home.focus = Pane::Peek;
+        let effects = press(&mut app, "r");
+        assert_eq!(effects.len(), 2);
+        let parked = match &effects[1] {
+            Effect::FetchPeek {
+                id,
+                repo,
+                number,
+                role,
+            } => crate::peek::PeekTarget {
+                id: id.clone(),
+                repo: repo.clone(),
+                number: *number,
+                role: role.clone(),
+            },
+            other => panic!("an explicit refresh refetches peek, got {other:?}"),
+        };
+        assert_eq!(
+            Some(parked),
+            crate::peek::ask_for(&app),
+            "the parked refresh matches the fold's current"
+        );
     }
 
     #[test]
