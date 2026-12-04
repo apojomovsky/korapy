@@ -13,18 +13,18 @@ pipeline: queued 2 │ blocked 1 │ working 2 │ in review 1 │ fixing 1 │ 
 │ ‖ Limit blocked   repo-a#41    Sync the board twice                                ·   Free the limit or wait for t… │
 │ ▲ Doctor          deps:exam…   deps:example-tool                                   ·   install example-tool, then r… │
 │ why An Options block asks for a decision: 3 options, one recommended.  do Answer on the ticket.  options: 1) cache … │
-└─────────────────┴────────────┴───────────────────────────────────────────────┴───────┴───────────────────────────────┘
-├─ Running now (5) ─────┬──────────┬─────────────────────┬───────┬ Limits ─────┬───────────────────────────┬──────────┤
-│ STATUS    │ REF       │ ROLE     │ DOING               │   AGE │  NAME         │ READING                   │ NOTE    …
-├───────────┼───────────┼──────────┼─────────────────────┼───────┼ ────────────┼───────────────────────────┼──────────┤
-│ ✕ lost      repo-a#41   worker     waiting on checks       50m │  ✓ provider-a   ████░░░░╎░ 42%              weekly  …
-│ ● running   repo-b#7    worker     running the board …     20m │  ▲ provider-b   ████████╎░ 88%, old data    daily   …
-│ ● running   repo-a#42   reviewer   reviewing the dash…     30m │    provider     New starts use provider-a. The tick……
-│ ○ ended     repo-a#40   worker     landed the fix           1h │    github       Pacing is normal.                   …
-│ ✕ failed    repo-a#40   worker     running the checks       1h │    slots        Room for 4 more agents.             …
-│                                                                │    disk         The /state disk is 45% full.        …
-│                                                                │  4 of 50 starts today                               …
-└───────────┴───────────┴──────────┴─────────────────────┴───────┴ ────────────┴───────────────────────────┴──────────┘
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+├─ Running now (5) ─────┬──────────┬─────────────────────┬───────┬─ Limits ─────┬───────────────────────────┬──────────┤
+│ STATUS    │ REF       │ ROLE     │ DOING               │   AGE │ NAME         │ READING                   │ NOTE     │
+├───────────┴───────────┴──────────┴─────────────────────┴───────┼──────────────┴───────────────────────────┴──────────┤
+│ ✕ lost      repo-a#41   worker     waiting on checks       50m │ ✓ provider-a   ████░░░░╎░ 42%              weekly   │
+│ ● running   repo-b#7    worker     running the board …     20m │ ▲ provider-b   ████████╎░ 88%, old data    daily    │
+│ ● running   repo-a#42   reviewer   reviewing the dash…     30m │   provider     New starts use provider-a. The tick… │
+│ ○ ended     repo-a#40   worker     landed the fix           1h │   github       Pacing is normal.                    │
+│ ✕ failed    repo-a#40   worker     running the checks       1h │   slots        Room for 4 more agents.              │
+│                                                                │   disk         The /state disk is 45% full.         │
+└────────────────────────────────────────────────────────────────┴─────────────────────────────────────────────────────┘
+
 
 
 

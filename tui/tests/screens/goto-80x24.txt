@@ -13,10 +13,10 @@ pipeline: queued 2 │ blocked 1 │ working 2 │ in review 1 │ fixing 1 │ 
 │ ‖ Limit blocked   repo-a#41    Sync the board twice                        · │
 │ ▲ Doctor          deps:exam…   deps:example-tool                           · │
 │ why An Options block asks for a decision: 3 options, one recommended.  do A… │
-└─────────────────┴────────────┴───────────────────────────────────────┴───────┘
-├─ Running now (4) ─────┬──────────┬───────┬ Limits ─────┬────────────────────┤
-│ STATUS    │ REF       │ ROLE     │   AGE │  NAME         │ READING           …
-├───────────┼───────────┼──────────┼───────┼ ────────────┼────────────────────┤
+└──────────────────────────────────────────────────────────────────────────────┘
+├─ Running now (4) ─────┬──────────┬───────┬─ Limits ─────┬────────────────────┤
+│ STATUS    │ REF       │ ROLE     │   AGE │ NAME         │ READING            │
+├───────────┴───────────┴──────────┴───────┼──────────────┴────────────────────┤
 repo-a#40 agent-a8
 repo-a#42 agent-a1
 repo-a#41 agent-a9
