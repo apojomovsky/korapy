@@ -242,9 +242,13 @@ def _profile_tracker(seams, args, tgt):
     if not tgt.resolved.profiles and not args.profile:
         return None
     from korapy import trackers
+    from korapy.github import gh
 
+    # The re-read is productive (it backs an operator launch), so it
+    # draws the agent class like the direct launch reads do, spending
+    # the reserve the loop's own reads stop at.
     mapping, problem = trackers.production_trackers(
-        tgt.root, [tgt.repo], git=worktrees.git, caller="launch"
+        tgt.root, [tgt.repo], git=worktrees.git, caller="launch", priority=gh.AGENT_PRIORITY
     )
     if problem is not None:
         raise launch.LaunchError(problem)

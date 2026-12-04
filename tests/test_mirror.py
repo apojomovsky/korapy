@@ -744,5 +744,50 @@ class MirrorLockTest(MirrorCliTest):
         self.assertEqual(len(self.store.queued_writes()), 1)
 
 
+class CmdMirrorVerbShareTest(unittest.TestCase):
+    """`korapy mirror` builds its trackers on the agent share.
+
+    The mirror pushes queued writes (productive calls the reserve
+    exists to protect), so one `cmd_mirror` run into a recording
+    factory asserts ``AGENT_PRIORITY`` reaches
+    ``production_trackers`` instead of the drive default.
+    """
+
+    def test_cmd_mirror_builds_verb_trackers_on_the_agent_share(self):
+        import argparse
+        from unittest import mock
+
+        from korapy import trackers
+        from korapy.github import gh
+
+        seen = {}
+        entry = trackers.RepoTracker(
+            name="app",
+            tracker_repo="acme/app",
+            operators=["alice"],
+            variant="labels",
+            tracker=FakeTracker([]),
+        )
+
+        def fake_trackers(root, names, **kwargs):
+            seen.update(kwargs)
+            return ({"app": entry}, None)
+
+        args = argparse.Namespace(repo=[], limit=None, json=False)
+        store = mock.MagicMock()
+        with mock.patch("korapy.settings.find_root", return_value="/ops"):
+            with mock.patch("korapy.board.open_store", return_value=store):
+                with mock.patch("korapy.settings.repo_names", return_value=["app"]):
+                    with mock.patch(
+                        "korapy.trackers.production_trackers", side_effect=fake_trackers
+                    ):
+                        with mock.patch.object(mirrorcli, "mirror_root", return_value=0):
+                            with mock.patch(
+                                "korapy.drivestate.lock_path", return_value="/tmp/test.lock"
+                            ):
+                                self.assertEqual(mirrorcli.cmd_mirror(args), 0)
+        self.assertEqual(seen.get("priority"), gh.AGENT_PRIORITY)
+
+
 if __name__ == "__main__":
     unittest.main()

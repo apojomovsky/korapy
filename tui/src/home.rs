@@ -1004,16 +1004,11 @@ impl HomeFrame {
 }
 
 /// Pad a line with spaces to a column width (never cuts: the
-/// renderer truncates to the real width with its marker).
+/// renderer truncates to the real width with its marker). Widths
+/// count display columns through [`crate::table::pad_to`], so wide
+/// glyphs never push the right-hand pane out of alignment.
 fn pad_to(line: &str, width: usize) -> String {
-    let len = line.chars().count();
-    if len >= width {
-        line.to_string()
-    } else {
-        let mut out = line.to_string();
-        out.extend(std::iter::repeat_n(' ', width - len));
-        out
-    }
+    crate::table::pad_to(line, width)
 }
 
 /// The window of rows keeping the cursor line visible: from the top

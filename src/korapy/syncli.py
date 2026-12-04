@@ -634,6 +634,7 @@ def _sync_body(
 
 def cmd_sync(args: argparse.Namespace) -> int:
     from korapy import drivestate, trackers
+    from korapy.github import gh
 
     root = settings.find_root(os.getcwd())
     if root is None:
@@ -652,8 +653,10 @@ def cmd_sync(args: argparse.Namespace) -> int:
     except settings.SettingsError as problem:
         _err(str(problem), sys.stderr)
         return USAGE
+    # The sync reads are productive operator calls, so they draw the
+    # agent class, spending the reserve the loop's own reads stop at.
     mapping, problem = trackers.production_trackers(
-        root, args.repo or wanted, git=_git, etags=store
+        root, args.repo or wanted, git=_git, etags=store, priority=gh.AGENT_PRIORITY
     )
     if problem is not None:
         _err(problem, sys.stderr)

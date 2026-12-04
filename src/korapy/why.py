@@ -24,7 +24,7 @@ import time
 from dataclasses import dataclass
 from typing import Callable
 
-from korapy import board, drive, freeze, paths, prompts, registry, reviewrecord, settings
+from korapy import backfill, board, drive, freeze, paths, prompts, registry, reviewrecord, settings
 
 OK, NO, USAGE = 0, 1, 4
 
@@ -90,6 +90,58 @@ def _age(value, now):
     return max(0, int(now - value))
 
 
+def waiting_from_journal(journal, number, now):
+    """The transient wait for one ticket from its journal rows, or None. Pure.
+
+    The journal rows are already filtered to the ticket's trackers, so
+    rows match on the exact `#N` tail (tracker spellings vary, but a
+    row for ticket 12 never matches ticket 2). A waiting event, or a
+    skip event with a transient gate or launch refusal (the one
+    classifier in `starve`), opens or extends the wait; any other row
+    for the ticket (a start, restart, release or give-up) ends it, so
+    an old wait cannot outlive the retry that cleared it. Returns
+    `{"reason", "age_s"}` from the latest note and the first note's
+    clock, with `age_s` None when neither clock reads.
+    """
+    from korapy import starve
+
+    want = str(number)
+    first_at = None
+    note = None
+    for row in journal or ():
+        if not isinstance(row, dict):
+            continue
+        ticket = row.get("ticket")
+        if not isinstance(ticket, str):
+            continue
+        _head, sep, tail = ticket.rpartition("#")
+        if not sep or tail != want:
+            continue
+        event = row.get("event")
+        if event == "waiting" and isinstance(row.get("reason"), str) and row["reason"]:
+            current = row["reason"]
+        elif event == "skip":
+            current = starve.transient_note(row.get("code"), row.get("reason"))
+            if current is None:
+                note = None
+                first_at = None
+                continue
+        else:
+            note = None
+            first_at = None
+            continue
+        at = row.get("at")
+        if first_at is None and isinstance(at, (int, float)) and not isinstance(at, bool):
+            first_at = float(at)
+        note = current
+    if note is None:
+        return None
+    age_s = None
+    if first_at is not None and isinstance(now, (int, float)) and not isinstance(now, bool):
+        age_s = max(0, int(now - first_at))
+    return {"reason": note, "age_s": age_s}
+
+
 def explain(
     repo,
     number,
@@ -104,6 +156,7 @@ def explain(
     journal=(),
     now=0.0,
     fleet=None,
+    backfill=None,
 ):
     """The ticket's joined document from plain reader data. Pure.
 
@@ -114,10 +167,13 @@ def explain(
     but it is often why nothing moves. `fleet` is the starvation
     reading (the active episode, or the loader's error): it never
     marks the ticket known either, but names the fleet state when a
-    waiting ticket's reason is idle capacity.
+    waiting ticket's reason is idle capacity. `backfill` is the
+    backfill line for a held ticket (eligible-and-waiting or the
+    static reason it is not): it never marks the ticket known either.
     """
     agents = [dict(entry, age_s=_age(entry.get("last_seen"), now)) for entry in agents or ()]
     journal = list(journal or ())
+    waiting = waiting_from_journal(journal, number, now)
     if claim is not None:
         claim = dict(claim, age_s=_age(claim.get("claimed_at"), now))
     if session is not None:
@@ -143,6 +199,8 @@ def explain(
         "merge": merge,
         "journal": journal,
         "fleet": fleet,
+        "backfill": backfill,
+        "waiting": waiting,
     }
     return doc
 
@@ -189,6 +247,15 @@ def render_text(doc):
         lines.append("plan: none")
     else:
         lines.append(f"plan: {plan['project']} {plan['verdict']} ({plan['reason']})")
+    backfill = doc.get("backfill")
+    if isinstance(backfill, str) and backfill:
+        lines.append(f"backfill: {backfill}")
+    waiting = doc.get("waiting")
+    if isinstance(waiting, dict) and waiting.get("reason"):
+        line = f"waiting: {waiting['reason']}, retried each pass"
+        if isinstance(waiting.get("age_s"), int) and not isinstance(waiting.get("age_s"), bool):
+            line += f" (waiting {waiting['age_s']}s)"
+        lines.append(line)
     claim = doc.get("claim")
     if claim is None:
         lines.append("claim: none")
@@ -316,6 +383,10 @@ class Seams:
     #: The fleet starvation reading (`doctor.load_starvation_view` in
     #: production, plain data in tests): None reads as no fleet line.
     starvation: Callable[[], object] = lambda: None
+    #: The backfill line for a held ticket
+    #: (`_production_backfill` in production, plain data in tests):
+    #: None reads as no backfill line.
+    backfill: Callable[[Setup, list, int, object], object] = lambda _s, _t, _n, _p: None
 
 
 def _production_forge():
@@ -510,6 +581,96 @@ def _production_starvation():
         return {"error": f"starvation check unavailable: {problem}"}
 
 
+def _host_backfill_config():
+    """The host backfill config, or None when unreadable. Fail-soft read.
+
+    `why` never fails on backfill settings: a broken host file reads
+    as no line, while the drive pass itself still fails closed on the
+    same values.
+    """
+    try:
+        table = settings.read_host()
+    except Exception:
+        return None, None
+    if not isinstance(table, dict):
+        return None, None
+    hold_label = table.get("board.hold_label")
+    if not isinstance(hold_label, str) or not hold_label:
+        hold_label = None
+    mapping = {}
+    for key, setting in settings.REGISTRY.items():
+        if not key.startswith("drive.backfill."):
+            continue
+        mapping[key] = table.get(key, setting.default)
+    try:
+        return backfill.config_from_mapping(mapping), hold_label
+    except backfill.BackfillError:
+        return None, None
+
+
+def _production_backfill(setup, trackers, number, plan):
+    """The backfill line for a held ticket from the store rows, else None.
+
+    Read-only: store rows only, never the tracker. Any unreadable
+    input reads as no line, so a missing store or host config never
+    fails `why`.
+    """
+    config, hold_label = _host_backfill_config()
+    if config is None or not config.enabled:
+        return None
+    try:
+        rows = setup.store.items(state="open")
+    except Exception:
+        return None
+    want = set(trackers or ())
+    mine = None
+    keys = []
+    for item in rows or ():
+        repo = getattr(item, "repo", "")
+        if repo not in want:
+            continue
+        try:
+            num = int(getattr(item, "number", 0))
+        except (TypeError, ValueError):
+            continue
+        title = getattr(item, "title", "")
+        body = getattr(item, "body", "")
+        keys.append(
+            backfill.OpenTicket(
+                repo=repo,
+                number=num,
+                title=title if isinstance(title, str) else "",
+                body_hash=backfill.body_hash(body),
+            )
+        )
+        if num == number and mine is None:
+            mine = item
+    if mine is None:
+        return None
+    labels = getattr(mine, "labels", None) or ()
+    if (hold_label or backfill.iface.HOLD_LABEL) not in list(labels):
+        return None
+    label_priority = getattr(mine, "priority", "")
+    extra = getattr(mine, "extra", None)
+    priority = board.effective_priority(
+        label_priority if isinstance(label_priority, str) else "",
+        extra if isinstance(extra, dict) else {},
+    )
+    title = getattr(mine, "title", "")
+    ticket = backfill.HeldTicket(
+        project="",
+        repo=mine.repo,
+        number=number,
+        priority=priority,
+        labels=tuple(labels),
+        areas=(),
+        title=title if isinstance(title, str) else "",
+        body_hash=backfill.body_hash(getattr(mine, "body", "")),
+    )
+    dup_keys = {group.key for group in backfill.duplicate_groups(keys)}
+    return backfill.static_why_line(ticket, config, duplicate_keys=dup_keys, hold_label=hold_label)
+
+
 def production_seams():
     """The live readers: store, local state and the default-branch gate.
 
@@ -527,6 +688,7 @@ def production_seams():
         journal=_production_journal,
         now=time.time,
         starvation=_production_starvation,
+        backfill=_production_backfill,
     )
 
 
@@ -565,11 +727,12 @@ def cmd_why(args, seams=None):
         if setup.note is not None:
             print(f"korapy why: {setup.note}", file=sys.stderr)
         moment = seams.now()
+        plan = seams.plan_row(setup, trackers, number)
         doc = explain(
             repo,
             number,
             paused=setup.paused,
-            plan=seams.plan_row(setup, trackers, number),
+            plan=plan,
             claim=seams.claim(setup, trackers, number),
             agents=seams.agents(setup, repo, number, trackers, local),
             session=seams.session(setup, local, number),
@@ -578,6 +741,7 @@ def cmd_why(args, seams=None):
             journal=seams.journal(setup, trackers, number, last),
             now=moment,
             fleet=seams.starvation(),
+            backfill=seams.backfill(setup, trackers, number, plan),
         )
     except SetupError as problem:
         print(f"korapy why: {problem}", file=sys.stderr)

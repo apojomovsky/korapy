@@ -5,7 +5,9 @@ provably-dead claims, joins every registered project's eligibility
 requests to the store rows, runs the section 3 gate order over the
 candidates, claims the proceeding ones through the store transaction,
 hands the starts to the existing launch path, drains the mirror
-backlog, and prints the verdict table. In hub mode (`hub.url` set)
+backlog, releases held low tickets through the backfill when slots
+sit idle and nothing else can start, and prints the verdict table.
+In hub mode (`hub.url` set)
 the pass reconciles with the hub first and each fresh claim is
 proposed to the hub before the store adopts the receipt's epoch;
 with no hub configured the pass makes zero hub calls.
@@ -39,6 +41,7 @@ from typing import NamedTuple
 from korapy import (
     accounts,
     admission,
+    backfill,
     board,
     boardsweep,
     boardstatus,
@@ -108,6 +111,7 @@ pause_path = drivestate.pause_path
 hard_pause_path = drivestate.hard_pause_path
 day_path = drivestate.day_path
 starve_path = drivestate.starve_path
+backfill_day_path = drivestate.backfill_day_path
 starve_state_path = drivestate.starve_state_path
 read_starvation_path = drivestate.read_starvation_path
 pacer_starvation_path = drivestate.pacer_starvation_path
@@ -4541,7 +4545,9 @@ def give_up_body(repo, number, *, observed, restarts):
         f"korapy drive gave up on {ref}: {observed}. "
         f"It used {restarts} stop-plus-launch restarts in the last 24h "
         f"(budget {RESTART_BUDGET}). A human should take it from here; "
-        "the loop released its claim."
+        "the loop released its claim and will not retry it on its own. "
+        "Once decided, remove the needs-decision label and the loop "
+        "picks the ticket up again."
     )
 
 
@@ -5306,6 +5312,10 @@ def handle_stuck(
         except Exception as problem:
             unrecord()
             print(f"{ref}: restart stop failed ({problem}), claim kept", file=out)
+            if events is not None:
+                note = starve.transient_text(str(problem))
+                if note is not None:
+                    events.append({"event": "waiting", "at": now, "ticket": ref, "reason": note})
             continue
         title = item.title if item.title else ref
         restart_kind = "research" if iface.RESEARCH in (item.labels or ()) else "start"
@@ -5316,6 +5326,10 @@ def handle_stuck(
         except Exception as problem:
             unrecord()
             print(f"{ref}: restart launch failed ({problem}), claim kept", file=out)
+            if events is not None:
+                note = starve.transient_text(str(problem))
+                if note is not None:
+                    events.append({"event": "waiting", "at": now, "ticket": ref, "reason": note})
             continue
         print(
             f"{ref}: restarted {unit}{note} with the same agent id"
@@ -8111,6 +8125,217 @@ def _record_paused_starvation(*, log_path, state_path, reason, now, passes, reno
     )
 
 
+def run_backfill(
+    *,
+    config,
+    items,
+    gated,
+    started,
+    live_set,
+    limits,
+    driven,
+    hold_label,
+    hold_labels,
+    branch_green,
+    area_configs,
+    tracker_factory,
+    backfill_path,
+    today,
+    now,
+    out,
+    err,
+    note,
+) -> int:
+    """Release held low tickets when slots sit idle and nothing can start. Impure.
+
+    Returns the releases this pass made. A silent no-op (0, nothing
+    printed) unless every gate holds: the backfill enabled, a tracker
+    factory to release through, no proceeding row (every final verdict
+    is a skip) and nothing launched. Released tickets unhold for the
+    next pass; this pass never starts them, and the exit code never
+    changes. Tracker and day-count failures warn on `err` and continue
+    with the next ticket, so one bad repo never blocks the rest.
+    """
+    if config is None or not config.enabled:
+        return 0
+    if tracker_factory is None:
+        return 0
+    if started or any(getattr(row, "verdict", "") != "skip" for row in gated or ()):
+        return 0
+    if backfill_path is not None and today is not None:
+        try:
+            used_today = backfill.read_used(backfill_path, today)
+        except (backfill.BackfillError, OSError) as problem:
+            print(f"korapy drive: backfill: cannot read the day count: {problem}", file=err)
+            return 0
+    else:
+        used_today = 0
+    labels_by_project = hold_labels if isinstance(hold_labels, dict) else {}
+    configs = area_configs if isinstance(area_configs, dict) else {}
+    live = list(live_set or ())
+    live_total = len({tuple(entry) for entry in live})
+    total_cap = getattr(limits, "total", None)
+    ceilings = getattr(limits, "projects", None)
+    if not isinstance(ceilings, dict):
+        ceilings = {}
+    free_slots = {}
+    for project in driven or ():
+        live_project = sum(1 for entry in live if list(entry)[:1] == [project])
+        entry = ceilings.get(project)
+        ceiling = entry.get("ceiling") if isinstance(entry, dict) else None
+        free_slots[project] = backfill.free_slots(
+            live_project, live_total, ceiling=ceiling, total_cap=total_cap
+        )
+    tickets = []
+    open_keys = []
+    for item in items or ():
+        repo = getattr(item, "repo", "")
+        project = driving_project(driven, repo)
+        if not project:
+            continue
+        try:
+            number = int(getattr(item, "number", 0))
+        except (TypeError, ValueError):
+            continue
+        state = getattr(item, "state", "")
+        title = getattr(item, "title", "")
+        body = getattr(item, "body", "")
+        if state == "open":
+            open_keys.append(
+                backfill.OpenTicket(
+                    repo=repo,
+                    number=number,
+                    title=title if isinstance(title, str) else "",
+                    body_hash=backfill.body_hash(body),
+                )
+            )
+        if state != "open":
+            continue
+        label = labels_by_project.get(project, hold_label)
+        if not isinstance(label, str) or not label:
+            label = hold_label
+        item_labels = getattr(item, "labels", None) or ()
+        if label not in list(item_labels):
+            continue
+        label_priority = getattr(item, "priority", "")
+        extra = getattr(item, "extra", None)
+        prefix = configs.get(project, ("", True, False))[0]
+        tickets.append(
+            backfill.HeldTicket(
+                project=project,
+                repo=repo,
+                number=number,
+                priority=board.effective_priority(
+                    label_priority if isinstance(label_priority, str) else "",
+                    extra if isinstance(extra, dict) else {},
+                ),
+                labels=tuple(item_labels),
+                areas=tuple(eligibility.area_paths(list(item_labels), prefix=prefix or "")),
+                title=title if isinstance(title, str) else "",
+                body_hash=backfill.body_hash(body),
+                updated_at=getattr(item, "tracker_updated_at", 0.0),
+                hold=label if isinstance(label, str) else "",
+            )
+        )
+    claimed: dict = {}
+    for item in items or ():
+        if not getattr(item, "agent", ""):
+            continue
+        project = driving_project(driven, getattr(item, "repo", ""))
+        if not project:
+            continue
+        prefix = configs.get(project, ("", True, False))[0]
+        item_labels = getattr(item, "labels", None) or ()
+        claimed.setdefault(project, set()).update(
+            eligibility.area_paths(list(item_labels), prefix=prefix or "")
+        )
+    branch_ok = branch_green if isinstance(branch_green, dict) else {}
+    found = backfill.pick(
+        tickets,
+        open_keys,
+        config=config,
+        free_slots=free_slots,
+        startable_exists=False,
+        branch_ok=branch_ok,
+        claimed_areas=claimed,
+        used_today=used_today,
+        hold_label=hold_label,
+    )
+    released = 0
+    for ticket in found.picked:
+        try:
+            tracker = tracker_factory(ticket.repo)
+        except KeyError:
+            print(
+                f"korapy drive: backfill: {ticket.repo}: no tracker for this repo, skipped",
+                file=err,
+            )
+            continue
+        try:
+            outcome = backfill.release(
+                tracker,
+                ticket.repo,
+                ticket.number,
+                hold_label=ticket.hold or hold_label,
+                free_slots=free_slots.get(ticket.project, 0),
+            )
+        except (iface.TrackerError, ValueError) as problem:
+            print(
+                f"korapy drive: backfill: cannot release {ticket.repo}#{ticket.number}: {problem}",
+                file=err,
+            )
+            continue
+        if outcome != "released":
+            continue
+        released += 1
+        print(
+            f"backfill: released {ticket.repo}#{ticket.number} "
+            f"({free_slots.get(ticket.project, 0)} free slots, no startable work)",
+            file=out,
+        )
+        note(
+            {
+                "event": "backfill-release",
+                "ticket": f"{ticket.repo}#{ticket.number}",
+                "project": ticket.project,
+                "free": free_slots.get(ticket.project, 0),
+                "at": now,
+            }
+        )
+        if backfill_path is not None and today is not None:
+            try:
+                backfill.record_release(backfill_path, today)
+            except (backfill.BackfillError, OSError) as problem:
+                print(
+                    f"korapy drive: backfill: cannot record the release: {problem}",
+                    file=err,
+                )
+    for group in found.duplicate_groups:
+        held_refs = sorted(
+            {
+                f"{ticket.repo}#{ticket.number}"
+                for ticket in tickets
+                if group.key == (ticket.title, ticket.body_hash)
+            }
+        )
+        if not held_refs:
+            continue
+        print(
+            f"backfill: duplicate group {group.key[0]!r}: "
+            f"{', '.join(group.refs)} stays held ({', '.join(held_refs)} held)",
+            file=out,
+        )
+        note(
+            {
+                "event": "backfill-duplicates",
+                "title": group.key[0],
+                "refs": list(group.refs),
+                "at": now,
+            }
+        )
+    return released
+
+
 def _launching_pass(
     store,
     out,
@@ -8195,6 +8420,9 @@ def _launching_pass(
     project_budgets=None,
     read_starvation_path=None,
     pacer_starvation_path=None,
+    backfill_config=None,
+    backfill_day_path=None,
+    backfill_today=None,
 ) -> int:
     """One claiming pass: sync, release, gate, claim, launch, merge, mirror, print.
 
@@ -8300,6 +8528,9 @@ def _launching_pass(
             project_budgets=project_budgets,
             read_starvation_path=read_starvation_path,
             pacer_starvation_path=pacer_starvation_path,
+            backfill_config=backfill_config,
+            backfill_day_path=backfill_day_path,
+            backfill_today=backfill_today,
         )
     except BaseException as problem:
         print(f"korapy drive: pass failed: {problem}", file=err)
@@ -8410,6 +8641,9 @@ def _launching_pass_body(
     project_budgets=None,
     read_starvation_path=None,
     pacer_starvation_path=None,
+    backfill_config=None,
+    backfill_day_path=None,
+    backfill_today=None,
 ) -> int:
     """One claiming pass: sync, release, gate, claim, launch, merge, mirror, print.
 
@@ -9203,6 +9437,32 @@ def _launching_pass_body(
         attention = drivestate.day_cap_attention(used=total, cap=day_cap, held=held)
         if attention is not None:
             print(f"korapy drive: {attention['detail']}", file=err)
+    run_backfill(
+        config=backfill_config,
+        items=_items,
+        gated=final_rows,
+        started=started,
+        live_set=live_set,
+        limits=limits,
+        driven=driven,
+        hold_label=hold_label,
+        hold_labels=hold_labels,
+        branch_green=branch_green,
+        area_configs=area_configs,
+        tracker_factory=tracker_factory,
+        backfill_path=(
+            backfill_day_path if backfill_day_path is not None else drivestate.backfill_day_path()
+        ),
+        today=(
+            backfill_today
+            if backfill_today is not None
+            else (day_today if day_today is not None else drivestate._day_string(now))
+        ),
+        now=now,
+        out=out,
+        err=err,
+        note=note,
+    )
     skipped = _skipped_by_reason(journal if journal is not None else [])
     if starve_log is not None or starve_state is not None:
         try:
@@ -9421,6 +9681,9 @@ def run_pass(
     project_budgets=None,
     read_starvation_path=None,
     pacer_starvation_path=None,
+    backfill_config=None,
+    backfill_day_path=None,
+    backfill_today=None,
 ) -> int:
     """One pass: gate and print, or sync, claim, launch, merge, mirror and print.
 
@@ -9733,6 +9996,9 @@ def run_pass(
                 project_budgets=project_budgets,
                 read_starvation_path=read_starvation_path,
                 pacer_starvation_path=pacer_starvation_path,
+                backfill_config=backfill_config,
+                backfill_day_path=backfill_day_path,
+                backfill_today=backfill_today,
                 **args,
             )
     except LockHeld as held:
