@@ -299,6 +299,65 @@ class FreezeStartTest(unittest.TestCase):
         with self.assertRaises(OSError):
             os.fstat(opened[0])
 
+    def test_pause_fdopen_failure_suppresses_close_and_remove_errors(self):
+        from unittest import mock
+
+        real_fdopen = os.fdopen
+        real_open = os.open
+        real_close = os.close
+        real_remove = os.remove
+        opened = []
+        close_attempts = {"pause": 0}
+        remove_attempts = {"pause": 0}
+
+        def tracking_open(path, flags, *args, **kwargs):
+            fd = real_open(path, flags, *args, **kwargs)
+            if path == self.paths["pause_file"]:
+                opened.append(fd)
+            return fd
+
+        def raising_fdopen(fd, *args, **kwargs):
+            if kwargs.get("encoding") == "utf-8":
+                raise OSError("fd table full")
+            return real_fdopen(fd, *args, **kwargs)
+
+        def flaky_close(fd, *args, **kwargs):
+            if opened and fd == opened[0]:
+                close_attempts["pause"] += 1
+                if close_attempts["pause"] == 1:
+                    try:
+                        real_close(fd)
+                    except OSError:
+                        pass
+                    raise OSError("close busy")
+            return real_close(fd, *args, **kwargs)
+
+        def flaky_remove(path, *args, **kwargs):
+            if path == self.paths["pause_file"]:
+                remove_attempts["pause"] += 1
+                if remove_attempts["pause"] == 1:
+                    raise OSError("pause busy")
+            return real_remove(path, *args, **kwargs)
+
+        with (
+            mock.patch("os.open", tracking_open),
+            mock.patch("os.fdopen", raising_fdopen),
+            mock.patch("os.close", flaky_close),
+            mock.patch("os.remove", flaky_remove),
+        ):
+            code, _, err, _ = self.run_start(start_args(), [0])
+        self.assertEqual(code, 4)
+        self.assertIn("fd table full", err)
+        self.assertNotIn("close busy", err)
+        self.assertNotIn("pause busy", err)
+        self.assertEqual(close_attempts["pause"], 1)
+        self.assertGreaterEqual(remove_attempts["pause"], 2)
+        self.assertFalse(os.path.exists(self.paths["freeze_file"]))
+        self.assertFalse(os.path.exists(self.paths["pause_file"]))
+        self.assertEqual(len(opened), 1)
+        with self.assertRaises(OSError):
+            os.fstat(opened[0])
+
     def test_adoption_rewrite_failure_rolls_back_and_keeps_operator_pause(self):
         from unittest import mock
 
