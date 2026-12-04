@@ -126,6 +126,13 @@ class CmdRun(unittest.TestCase):
         self.assertEqual(self.drive("--", "make", "check", wait_s="-2"), 4)
         self.assertEqual(self.drive("--", "make", "check", wait_s="soon"), 4)
 
+    def test_a_non_plain_name_is_usage_and_runs_nothing(self):
+        for name in ("a/b", ".", ".."):
+            with self.subTest(name=name):
+                before = len(self.fake.seen)
+                self.assertEqual(self.drive("--", "make", "check", name=name), 4)
+                self.assertEqual(len(self.fake.seen), before)
+
 
 class Parser(unittest.TestCase):
     def test_lane_run_takes_a_lane_name(self):
