@@ -4545,7 +4545,9 @@ def give_up_body(repo, number, *, observed, restarts):
         f"korapy drive gave up on {ref}: {observed}. "
         f"It used {restarts} stop-plus-launch restarts in the last 24h "
         f"(budget {RESTART_BUDGET}). A human should take it from here; "
-        "the loop released its claim."
+        "the loop released its claim and will not retry it on its own. "
+        "Once decided, remove the needs-decision label and the loop "
+        "picks the ticket up again."
     )
 
 
@@ -5310,6 +5312,10 @@ def handle_stuck(
         except Exception as problem:
             unrecord()
             print(f"{ref}: restart stop failed ({problem}), claim kept", file=out)
+            if events is not None:
+                note = starve.transient_text(str(problem))
+                if note is not None:
+                    events.append({"event": "waiting", "at": now, "ticket": ref, "reason": note})
             continue
         title = item.title if item.title else ref
         restart_kind = "research" if iface.RESEARCH in (item.labels or ()) else "start"
@@ -5320,6 +5326,10 @@ def handle_stuck(
         except Exception as problem:
             unrecord()
             print(f"{ref}: restart launch failed ({problem}), claim kept", file=out)
+            if events is not None:
+                note = starve.transient_text(str(problem))
+                if note is not None:
+                    events.append({"event": "waiting", "at": now, "ticket": ref, "reason": note})
             continue
         print(
             f"{ref}: restarted {unit}{note} with the same agent id"
