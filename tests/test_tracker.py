@@ -1251,6 +1251,22 @@ class PacerPriorityTest(unittest.TestCase):
         self.assertEqual([item.number for item in found], [1])
         self.assertEqual(len(calls), 1)
 
+    def test_budget_wrapper_counts_once_when_terminal_lacks_priority(self):
+        from korapy import trackers
+
+        calls = []
+
+        def terminal(args):
+            calls.append(list(args))
+            return json.dumps([item_payload(1)])
+
+        budget = trackers.RestBudget(10)
+        wrapped = budget.wrap(terminal)
+        found, _ = ghtracker.GithubTracker(wrapped).changes("acme/app", None)
+        self.assertEqual([item.number for item in found], [1])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(budget.spent, 1)
+
 
 class DecisionRecordTest(unittest.TestCase):
     """The fake Tracker records both decision-seam calls."""
