@@ -641,8 +641,8 @@ One UI at a time, per the cutover rule.
 3. **Delete the old code in the same PR as the switch.** The old
    `index.html`, `app.js`, `views.js`, `app.css` and their tests go;
    `/next` stays one release as a redirect-free alias (it simply
-   serves the same files); T14 files the alias-removal follow-up,
-   which removes it. No two UIs after the switch.
+   serves the same files); the alias-removal follow-up (#1383)
+   owns removing it. No two UIs after the switch.
 
 Doc 12 stays as the record of the stack, serving and auth decisions;
 its sections 2 and 9 are marked superseded by this doc in the switch
