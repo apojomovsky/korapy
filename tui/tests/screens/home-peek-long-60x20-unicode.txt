@@ -1,20 +1,20 @@
-host-1  data as of 19:42:16, 3 s old
-7 things need you (2 running, 1 waiting, 1 held).
-[Loop running, next pass in 3 min] [2 tickets wait on a lim…
-Needs you (7)
-  ◆ Decision repo-a#38 Choose a cache layout (not reported)
-  ◆ Agent lost repo-a#41 Sync the board twice (16m ago)
-  ◆ Agent failed repo-a#40 Land the dashboard fix (5m ago)
-  ◆ Stuck repo-a#44 Board says review, no pull open (30h ag…
-  ◆ CI failed repo-b#5 Ship the quota tile (50m ago)
-  ◆ Limit blocked repo-a#41 Sync the board twice (not repor…
-  ◆ Doctor deps:example-tool (not reported)
-Running now (4)
-  ✕ lost repo-a#41 worker 50m
-> ● running repo-b#7 worker 20m
-  ● running repo-a#42 reviewer 30m
-  ✕ failed repo-a#40 worker 1h
-Peek: repo-b#7 worker running m1 (following)
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-19:40:00 tail line 0
-q Tab p Esc / : r ?
+host-1  data as of 19:42:16, 3 s old  ● Loop running, next …
+◆ 7 things need you (2 running, 1 waiting, 1 held).
+▲ 2 tickets wait on a limit   ▲ 1 reading too old to trust …
+pipeline: queued 2 │ blocked 1 │ working 2 │ in review 1 │ …
+┌─ Needs you (7) ─┬────────────┬───────────────────┬───────┐
+│ KIND            │ REF        │ TITLE             │   AGE │
+├─────────────────┴────────────┴───────────────────┴───────┤
+│ ◆ Decision        repo-a#38    Choose a cache l…       · │
+│ ✕ Agent lost      repo-a#41    Sync the board t…     16m │
+└─ 5 more below ───────────────────────────────────────────┘
+┌─ Running now (4) ─────────────┬──────────────┬───────────┐
+│ STATUS        │ REF           │ ROLE         │       AGE │
+┝━━━━━━━━━━━━━━━┷━━━━━━━━━━━━━━━┷━━━━━━━━━━━━━━┷━━━━━━━━━━━┥
+│ ● running       repo-b#7        worker               20m │
+└─ ○ 1 ended, za to unfold  1 above, 2 below ──────────────┘
+┌─ Limits ─────┬───────────────────────────────────────────┐
+│ NAME         │ READING                                   │
+├──────────────┴───────────────────────────────────────────┤
+└─ 7 more below ───────────────────────────────────────────┘
+q Tab j/k Enter za / : r ?

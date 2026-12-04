@@ -165,7 +165,7 @@ HOST_ONLY_READS: dict[str, str] = {}
 #: `.join("...")` arguments that are formatting, not paths. Any
 #: other argument must map below, so a new path read fails here
 #: until the Dockerfile carries it or it lands in `HOST_ONLY_READS`.
-KNOWN_FORMAT_JOINS = {" ", ". ", "\\n"}
+KNOWN_FORMAT_JOINS = {" ", "  ", "   ", ". ", "; ", "\\n"}
 
 JOIN_ARG = re.compile(r'\.join\("([^"]+)"\)')
 REPO_PATH_LITERAL = re.compile(r'"((?:src|docs)/[^"\s]+)"')

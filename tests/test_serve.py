@@ -1442,7 +1442,12 @@ class FilteredViews(ServeCase):
         status, _, body = self.fetch(server, "GET", "/v1/agents")
         self.assertEqual(status, 200)
         self.assertEqual(
-            json.loads(body), {"fleet_header": doc["fleet_header"], "agents": doc["agents"]}
+            json.loads(body),
+            {
+                "fleet_header": doc["fleet_header"],
+                "agents": doc["agents"],
+                "agents_summary": doc.get("agents_summary"),
+            },
         )
 
     def test_quota_capacity_and_disks_carry_now(self):

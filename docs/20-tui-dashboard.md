@@ -29,10 +29,10 @@ generic stand-ins (`host-1`, `repo-a`, `provider-a`) come from the
 committed fixture.
 
 Built-for pair, one statement: `serve.API_VERSION` is 1 and
-`snapshot.SCHEMA_VERSION` is 12 in the tree (the fixture carries
-`schema_version` 12). Ticket T0, the first implementation ticket,
+`snapshot.SCHEMA_VERSION` is 13 in the tree (the fixture carries
+`schema_version` 13). Ticket T0, the first implementation ticket,
 adds one status word per agent row on the server and bumps the
-schema to 11; the TUI is built for API 1, schema 12, and every
+schema to 11; the TUI is built for API 1, schema 13, and every
 reference below to the per-agent status word assumes T0 has landed.
 Ticket 1402, the ledger Home prerequisite, adds the pipeline
 counts section and the parsed decision options, and bumps the schema
@@ -232,7 +232,7 @@ exactly these routes, all GET, all read-only:
 
 | Route | When | What the TUI does with it |
 | --- | --- | --- |
-| `GET /v1/version` | once at startup, once after any schema warning | reads `{api, schema_version}` (built for API 1, schema 12 after T0) and compares with the pair it was built for |
+| `GET /v1/version` | once at startup, once after any schema warning | reads `{api, schema_version}` (built for API 1, schema 13 after T0) and compares with the pair it was built for |
 | `GET /v1/snapshot` | every poll (default 5 s, section 2.2) | the one document Home formats |
 | `GET /v1/peek?repo=&number=&role=` | on peek focus, selection change, or explicit refresh while peeked | plain text into the peek pane; `last` at most the server cap (`peek.MAX_LINES`, 50; larger values clamp, section 1 of the API design) |
 
@@ -390,13 +390,21 @@ The never-derive rule, enforced there:
   words always come from the document). It never ports the web's
   `agentStatus` classifier: T0 moves that decision to the server
   once, and both clients print the word it sends. It never counts
-  what the server did not send.
+  what the server did not send: the Running now title counts the
+  listed (server-sent) agent rows, and role tallies will come from
+  `agents_summary` in the Agents screen, never from row counting.
+- The schema-13 agent fields travel parsed but unprinted: the
+  screen-safe phrase `activity`, the starter `started_by`, the
+  long-runner verdict `typical_s` and `long`, and the
+  `agents_summary` counts. The model carries them for the coming
+  Agents screen, which renders them in a follow-up; until then
+  Running now keeps its current columns and title.
 - Unknown fields are ignored (the additive-only rule in
   `05-dashboard-api.md` section 4), missing fields deserialize
   as null or absent and render as the no-reading wording in
   section 1.1, and no field is renamed on the way to the screen.
 - The fixture is the contract test: `docs/assets/dashboard-fixture.json`
-  (schema version 12 in the tree) must deserialize into the model
+  (schema version 13 in the tree) must deserialize into the model
   with no error and no field silently dropped that a pane shows
   (section 7).
 
@@ -430,7 +438,7 @@ Schema change, detected two ways and handled before rendering:
 1. At startup, and again whenever a snapshot's `schema_version`
    differs from the last one seen, the TUI reads
    `GET /v1/version` and compares `api` and `schema_version`
-   against the pair it was built for (API 1, schema 12 after
+   against the pair it was built for (API 1, schema 13 after
    T0, named as constants in `constants.rs`).
 2. `api` different from the built-for major: the TUI refuses to
    render fleet data, shows this TUI was built for API 1, the
@@ -545,9 +553,10 @@ Nothing else invents wording: a new screen word needs a
 ticket that names it.
 
 TUI-only words, used nowhere on the web: `following` (a peek
-pinned to the selected row), `paused, G to follow` (peek held
-while the selection moves), and `terminal too small` (section
-5).
+pinned to the selected row and scrolled to the tail),
+`scrolled, N above` (a pinned peek parked off the live tail),
+`paused, G to follow` (peek held while the selection moves),
+and `terminal too small` (section 5).
 
 Meters are neutral and change tone only from a state the server
 sent (a quota fraction colors against the allowance tick the

@@ -275,8 +275,9 @@ class TuiSmoke(unittest.TestCase):
         dashboard_url = f"http://127.0.0.1:{port}/#/t/repo-a/38".encode()
         proc, master = self._spawn_tui(port)
         try:
-            read_until(master, ENTER_ALTERNATE)
-            read_until(master, b"data as of", timeout_s=30)
+            seen = read_until(master, ENTER_ALTERNATE)
+            if b"data as of" not in seen:
+                read_until(master, b"data as of", timeout_s=30)
             os.write(master, b"\r")
             seen = read_until(master, b"Ticket URL: ", timeout_s=10)
             seen = self._drain(master, seen)
@@ -544,8 +545,9 @@ class TuiSmoke(unittest.TestCase):
         port = server.server_address[1]
         proc, master = self._spawn_tui(port, poll_s=poll_s)
         try:
-            read_until(master, ENTER_ALTERNATE)
-            read_until(master, b"data as of", timeout_s=30)
+            seen = read_until(master, ENTER_ALTERNATE)
+            if b"data as of" not in seen:
+                read_until(master, b"data as of", timeout_s=30)
             stopped_at = time.monotonic()
             server.shutdown()
             server.server_close()
