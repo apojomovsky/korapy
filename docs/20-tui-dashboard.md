@@ -318,8 +318,8 @@ The never-derive rule, enforced there:
 - Every field the server sends arrives ready made and is only
   formatted: the per-agent status word (new in T0, section 1.1),
   `derived`, `idle_s`, `doing`, `command` and `command_age_s`
-  per agent, `stale` and confidence facts, `fleet_header.stale_s`
-  (the registry's quiet bound in seconds), the `needs_you`
+  per agent, `state` (which may read `stale`),
+  `fleet_header.stale_s` (the registry's quiet bound in seconds), the `needs_you`
   verdict and items, the `plan` waits and countdown, the `holds`
   loop record, the pipeline-counts object and each Decision
   item's `options` list (both new in #1402), board `drift` is not
