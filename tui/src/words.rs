@@ -684,13 +684,20 @@ pub fn agent_title(ref_or_id: &str, role: &str) -> String {
 /// The agent view facts: the server's status word, the model and the
 /// stage text, comma separated (`agent.js` shows Doing, Stage,
 /// Running for and Model; the TUI carries the words the review
-/// names: status, model, stage).
+/// names: status, model, stage, plus the doing line below).
 pub fn agent_facts(status: &str, model: &str, stage: Option<&str>) -> String {
     let mut facts = format!("{status}, model {model}");
     if let Some(stage) = stage {
         facts.push_str(&format!(", stage {stage}"));
     }
     facts
+}
+
+/// The agent view doing line: the screen-safe `activity` phrase under
+/// the doing word, or the empty dot with no reading. The caller
+/// passes the already cleaned phrase or the dot for its glyph set.
+pub fn doing_line(activity: &str) -> String {
+    format!("doing {activity}")
 }
 pub const TERMINAL_TOO_SMALL: &str = "terminal too small";
 

@@ -20,7 +20,7 @@ pipeline: queued 2 │ blocked 1 │ working 2 │ in review 1 │ fixing 1 │ 
 │ ● running   repo-a#42   reviewer   reviewing the dash…     30m │   provider     New starts use provider-a. The tick… │
 │ ✕ failed    repo-a#40   worker     running the checks       1h │   github       Pacing is normal.                    │
 │                                                                │   slots        Room for 4 more agents.              │
-│                                                                │   disk         The /state disk is 45% full.         │
+│                                                                │   disk         The state disk is 45% full.          │
 └─ ○ 1 ended, za to unfold ──────────────────────────────────────┴─────────────────────────────────────────────────────┘
 ┌─ Peek: repo-b#7 worker running m1 (following) ───────────────────────────────────────────────────────────────────────┐
 ┝━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┥

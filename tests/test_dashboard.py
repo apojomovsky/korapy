@@ -1086,6 +1086,19 @@ class ActivityPhrase(unittest.TestCase):
         got = dashboard.activity("review deadbeef0123")
         self.assertIn("deadbeef0123", got)
 
+    def test_a_forty_char_hex_token_is_dropped(self):
+        token = "abcdef1234" * 4
+        self.assertEqual(len(token), 40)
+        self.assertEqual(dashboard.activity(token), "unknown")
+        got = dashboard.activity(f"run {token} dothing")
+        self.assertNotIn(token, got)
+        self.assertEqual(got, "run dothing")
+
+    def test_a_thirty_two_char_mixed_token_is_dropped(self):
+        token = "abcdef1234" * 3 + "ab"
+        self.assertEqual(len(token), 32)
+        self.assertEqual(dashboard.activity(token), "unknown")
+
     def test_windows_paths_keep_only_the_basename(self):
         got = dashboard.activity("python -m pytest C:\\Users\\someone\\proj\\test_x.py")
         self.assertEqual(got, "python -m pytest test_x.py")

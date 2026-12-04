@@ -1352,12 +1352,13 @@ class BackfillVerdictTest(unittest.TestCase):
         branch_ok=None,
         journal=(),
         context=None,
+        priority="low",
     ):
         tmp = tempfile.TemporaryDirectory(prefix="korapy-why-verdict-")
         self.addCleanup(tmp.cleanup)
         store = backfill_store(
             tmp.name,
-            [("owner/app", 13, list(labels), "low", "Finding", "body 13")],
+            [("owner/app", 13, list(labels), priority, "Finding", "body 13")],
         )
         if context is None:
             context = backfill_context(free=free, used=used, branch_ok=branch_ok)
@@ -1369,6 +1370,12 @@ class BackfillVerdictTest(unittest.TestCase):
 
     def test_eligible_line_reports_pass_context(self):
         self.assertEqual(self.verdict(), "held: eligible for backfill, waiting for slot")
+
+    def test_bare_low_label_reads_eligible(self):
+        self.assertEqual(
+            self.verdict(labels=("hold", "bug", "low"), priority=""),
+            "held: eligible for backfill, waiting for slot",
+        )
 
     def test_full_slots_refuse_with_the_numbers(self):
         line = self.verdict(free=0)

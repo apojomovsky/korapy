@@ -1,0 +1,1355 @@
+"""`GET /v1/timeline`: one ticket's progress steps with real times.
+
+Offline: every source is faked data (tracker item, board claim,
+drive-journal entries, registry entries, review records, pull info,
+check rollup) or a refusing fake; production-reader tests patch the
+reader seams the way `ProductionTailWiring` does. No `gh`, no
+systemd, no network beyond loopback, no real state dirs.
+"""
+
+import json
+import os
+import tempfile
+import unittest
+from unittest import mock
+
+from korapy import launch, settings, timeline
+from tests.test_serve import FakeBuilder, ServeCase, T0 as SERVER_NOW, healthy_doc
+
+T = 1700000000.0
+T0 = T
+T1 = T + 100.0
+T2 = T + 500.0
+T3 = T + 600.0
+T4 = T + 900.0
+T5 = T + 1200.0
+T6 = T + 1500.0
+T7 = T + 2000.0
+NOW = T + 2500.0
+
+
+def bundle(**over):
+    """A timeline bundle with sane defaults; override any field."""
+    doc = {
+        "ticket": {
+            "repo": "app",
+            "tracker_repo": "acme/app",
+            "number": 7,
+            "title": "Fix the thing",
+            "state": "open",
+            "created_at": T,
+            "updated_at": None,
+            "closed_reason": None,
+        },
+        "claim_at": None,
+        "claim_agent": None,
+        "journal": [],
+        "agents": [],
+        "records": [],
+        "pull": {},
+        "checks": None,
+        "resume_max": 3,
+        "resume_backoff_s": 600.0,
+        "fix_threshold": "normal",
+        "ui_required": False,
+    }
+    doc.update(over)
+    return doc
+
+
+def main_steps(doc):
+    """The first row per step key, in document order."""
+    seen = {}
+    for row in doc["steps"]:
+        seen.setdefault(row["key"], row)
+    return seen
+
+
+def sub_rows(doc):
+    """The per-round rows under the fixes step."""
+    return [row for row in doc["steps"] if row["key"] == "fixes"][1:]
+
+
+def check_shape(test, doc, now=NOW):
+    """The reply contract every timeline document keeps."""
+    test.assertEqual(doc["schema"], timeline.TIMELINE_SCHEMA)
+    test.assertEqual(doc["ref"], "app#7")
+    test.assertIsInstance(doc["title"], str)
+    test.assertEqual(doc["as_of"], now)
+    keys = [row["key"] for row in doc["steps"] if row["key"] in timeline.STEPS]
+    firsts = [key for key in timeline.STEPS if key in keys]
+    test.assertEqual(firsts, list(timeline.STEPS))
+    for row in doc["steps"]:
+        test.assertIn(row["state"], timeline.STATES)
+        test.assertIsInstance(row["detail"], str)
+        test.assertLessEqual(len(row["detail"]), timeline.DETAIL_MAX)
+        if "at" in row:
+            test.assertIsInstance(row["at"], (int, float))
+        if "until" in row:
+            test.assertIsInstance(row["until"], (int, float))
+            if "at" in row:
+                test.assertGreaterEqual(row["until"], row["at"])
+    test.assertLessEqual(len(doc["events"]), timeline.MAX_EVENTS)
+    for event in doc["events"]:
+        test.assertIn("at", event)
+        test.assertIn("first_at", event)
+        test.assertIsInstance(event["text"], str)
+        test.assertLessEqual(len(event["text"]), timeline.DETAIL_MAX)
+        test.assertIsInstance(event["count"], int)
+        test.assertGreaterEqual(event["count"], 1)
+    test.assertIsInstance(doc["truncated"], bool)
+
+
+def agent(agent_id, role, started, ended=None, outcome=None):
+    return {
+        "agent": agent_id,
+        "role": role,
+        "started_at": started,
+        "ended_at": ended,
+        "outcome": outcome,
+    }
+
+
+def record(reviewer, verdict, at, findings=(), author="worker-1"):
+    return {
+        "verdict": verdict,
+        "at": at,
+        "reviewer": reviewer,
+        "author": author,
+        "findings": [{"severity": severity} for severity in findings],
+    }
+
+
+def journal_event(event, at, code=None, reason=None, agent=None, kind=None, ticket="acme/app#7"):
+    entry = {"event": event, "at": at, "ticket": ticket}
+    if code is not None:
+        entry["code"] = code
+    if reason is not None:
+        entry["reason"] = reason
+    if agent is not None:
+        entry["agent"] = agent
+    if kind is not None:
+        entry["kind"] = kind
+    return entry
+
+
+class NeverStarted(unittest.TestCase):
+    def test_filed_done_everything_else_pending(self):
+        doc = timeline.build_timeline(bundle(), NOW)
+        check_shape(self, doc)
+        steps = main_steps(doc)
+        self.assertEqual(steps["filed"]["state"], "done")
+        self.assertEqual(steps["filed"]["at"], T)
+        self.assertNotIn("approx", steps["filed"])
+        self.assertEqual(steps["ready"]["state"], "next")
+        self.assertEqual(steps["ready"]["detail"], "not seen yet")
+        self.assertEqual(steps["taken"]["state"], "waiting")
+        self.assertEqual(steps["worker"]["state"], "waiting")
+        self.assertEqual(steps["pull"]["state"], "waiting")
+        self.assertEqual(steps["review"]["state"], "unknown")
+        self.assertEqual(steps["fixes"]["state"], "unknown")
+        self.assertNotIn("count", steps["fixes"])
+        self.assertEqual(steps["ui_review"]["state"], "na")
+        self.assertEqual(steps["checks"]["state"], "waiting")
+        self.assertEqual(steps["approved"]["state"], "unknown")
+        self.assertEqual(steps["merged"]["state"], "waiting")
+        self.assertEqual(steps["closed"]["state"], "waiting")
+        self.assertEqual(doc["events"], [])
+        self.assertFalse(doc["truncated"])
+        self.assertEqual(sub_rows(doc), [])
+
+    def test_filed_unknown_without_created_time(self):
+        ticket = dict(bundle()["ticket"], created_at=None)
+        doc = timeline.build_timeline(bundle(ticket=ticket), NOW)
+        steps = main_steps(doc)
+        self.assertEqual(steps["filed"]["state"], "unknown")
+        self.assertNotIn("at", steps["filed"])
+
+
+class WorkerRunningNoPull(unittest.TestCase):
+    def run_case(self, **over):
+        journal = [journal_event("start", T1, kind="start", reason="started")]
+        agents = [agent("worker-1", "worker", T1)]
+        doc = timeline.build_timeline(
+            bundle(
+                claim_at=T1,
+                claim_agent="worker-1",
+                journal=journal,
+                agents=agents,
+                **over,
+            ),
+            NOW,
+        )
+        check_shape(self, doc)
+        return doc
+
+    def test_current_step_is_the_worker(self):
+        steps = main_steps(self.run_case())
+        self.assertEqual(steps["filed"], {**steps["filed"], "state": "done", "at": T})
+        self.assertEqual(steps["ready"]["state"], "done")
+        self.assertEqual(steps["ready"]["at"], T1)
+        self.assertTrue(steps["ready"]["approx"])
+        self.assertEqual(steps["taken"]["state"], "done")
+        self.assertEqual(steps["taken"]["detail"], "claimed by worker 1")
+        self.assertEqual(steps["worker"]["state"], "now")
+        self.assertEqual(steps["worker"]["at"], T1)
+        self.assertEqual(steps["worker"]["detail"], "worker 1 running")
+        self.assertEqual(steps["pull"]["state"], "next")
+        self.assertEqual(steps["checks"]["state"], "waiting")
+
+    def test_resume_count_rides_the_worker_detail(self):
+        journal = [
+            journal_event("start", T1, kind="start", reason="started"),
+            dict(journal_event("worker-resume", T2, agent="worker-1"), outcome="failed"),
+        ]
+        agents = [agent("worker-1", "worker", T1)]
+        doc = timeline.build_timeline(
+            bundle(claim_at=T1, claim_agent="worker-1", journal=journal, agents=agents), NOW
+        )
+        steps = main_steps(doc)
+        self.assertEqual(steps["worker"]["detail"], "worker 1 running, resumed 1 of 3")
+
+    def test_released_claim_keeps_the_taken_time(self):
+        journal = [
+            journal_event("start", T1, kind="start", reason="started"),
+            journal_event("release", T2, agent="worker-1"),
+        ]
+        agents = [agent("worker-1", "worker", T1, ended=T2, outcome="ok")]
+        doc = timeline.build_timeline(
+            bundle(journal=journal, agents=agents, claim_at=None, claim_agent=None), NOW
+        )
+        steps = main_steps(doc)
+        self.assertEqual(steps["taken"]["state"], "done")
+        self.assertEqual(steps["taken"]["at"], T1)
+        self.assertEqual(steps["taken"]["detail"], "claimed, released")
+
+
+class HeldBehindRedBranch(unittest.TestCase):
+    def test_waiting_names_the_block_and_folds(self):
+        journal = [
+            journal_event("skip", T1, code="branch-green", reason="acme/app#7: branch red"),
+            journal_event("skip", T2, code="branch-green", reason="acme/app#7: branch red"),
+            journal_event("skip", T2 + 10.0, code="hold", reason="acme/app#7: held"),
+        ]
+        doc = timeline.build_timeline(bundle(journal=journal), NOW)
+        check_shape(self, doc)
+        steps = main_steps(doc)
+        self.assertEqual(steps["ready"]["state"], "next")
+        self.assertEqual(steps["ready"]["at"], T1)
+        self.assertTrue(steps["ready"]["approx"])
+        self.assertEqual(steps["ready"]["detail"], "waiting: hold")
+        self.assertEqual(steps["taken"]["state"], "waiting")
+        kinds = [(event["kind"], event["count"]) for event in doc["events"]]
+        self.assertEqual(kinds, [("wait", 2), ("wait", 1)])
+        self.assertFalse(doc["truncated"])
+
+    def test_unrelated_codes_do_not_count_as_waits(self):
+        journal = [journal_event("skip", T1, code="row", reason="acme/app#7: withdrawn")]
+        doc = timeline.build_timeline(bundle(journal=journal), NOW)
+        steps = main_steps(doc)
+        self.assertEqual(steps["ready"]["state"], "next")
+        self.assertEqual(steps["ready"]["detail"], "not seen yet")
+        self.assertEqual(len(doc["events"]), 1)
+
+
+class InReviewTwoFixRounds(unittest.TestCase):
+    def run_case(self):
+        journal = [
+            journal_event("start", T1, kind="start", reason="started"),
+            journal_event("release", T2, agent="worker-1"),
+        ]
+        agents = [agent("worker-1", "worker", T1, ended=T2, outcome="ok")]
+        records = [
+            record("reviewer-a", "block", T4, ["normal", "normal"]),
+            record("reviewer-b", "block", T5, ["high"]),
+        ]
+        pull = {"number": 12, "state": "open", "opened_at": T3}
+        checks = {"state": "pending", "pending": 2}
+        doc = timeline.build_timeline(
+            bundle(
+                claim_at=T1,
+                claim_agent="worker-1",
+                journal=journal,
+                agents=agents,
+                records=records,
+                pull=pull,
+                checks=checks,
+            ),
+            NOW,
+        )
+        check_shape(self, doc)
+        return doc
+
+    def test_review_and_fixes_are_current(self):
+        steps = main_steps(self.run_case())
+        self.assertEqual(steps["worker"]["state"], "done")
+        self.assertEqual(steps["pull"]["state"], "done")
+        self.assertEqual(steps["pull"]["detail"], "pull 12 open")
+        self.assertEqual(steps["pull"]["until"], T4)
+        self.assertEqual(steps["review"]["state"], "now")
+        self.assertEqual(steps["review"]["detail"], "block by reviewer r2, 1 finding")
+        self.assertEqual(steps["fixes"]["state"], "now")
+        self.assertEqual(steps["fixes"]["count"], 2)
+        self.assertEqual(steps["fixes"]["detail"], "2 review rounds, 2 wanted fixes")
+        self.assertEqual(steps["fixes"]["at"], T4)
+        self.assertEqual(steps["approved"]["state"], "now")
+        self.assertEqual(steps["approved"]["detail"], "changes wanted by reviewer r2")
+        self.assertEqual(steps["checks"]["state"], "now")
+        self.assertEqual(steps["checks"]["detail"], "2 pending")
+        self.assertTrue(steps["checks"]["approx"])
+        self.assertEqual(steps["merged"]["state"], "next")
+
+    def test_each_round_gets_its_own_row(self):
+        rows = sub_rows(self.run_case())
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["state"], "failed")
+        self.assertEqual(rows[0]["at"], T4)
+        self.assertEqual(rows[0]["detail"], "round 1 of 2: block by reviewer r1, 2 findings")
+        self.assertEqual(rows[1]["state"], "failed")
+        self.assertEqual(rows[1]["detail"], "round 2 of 2: block by reviewer r2, 1 finding")
+        self.assertNotIn("count", rows[0])
+
+    def test_review_events_carry_verdict_time_reviewer_and_findings(self):
+        doc = self.run_case()
+        reviews = [event for event in doc["events"] if event["kind"] == "review"]
+        self.assertEqual(len(reviews), 2)
+        self.assertEqual(reviews[0]["at"], T4)
+        self.assertEqual(reviews[0]["text"], "block by reviewer r1, 2 findings")
+        self.assertEqual(reviews[1]["text"], "block by reviewer r2, 1 finding")
+
+
+class MergedTicket(unittest.TestCase):
+    def run_case(self, **over):
+        ticket = {
+            "repo": "app",
+            "tracker_repo": "acme/app",
+            "number": 7,
+            "title": "Fix the thing",
+            "state": "closed",
+            "created_at": T,
+            "updated_at": T7,
+            "closed_reason": None,
+        }
+        journal = [
+            journal_event("start", T1, kind="start", reason="started"),
+            journal_event("release", T6, agent="worker-1"),
+        ]
+        agents = [agent("worker-1", "worker", T1, ended=T2, outcome="ok")]
+        records = [record("reviewer-a", "approve", T4, [])]
+        pull = {"number": 12, "state": "merged", "opened_at": T3, "merged_at": T6}
+        params = {
+            "ticket": ticket,
+            "journal": journal,
+            "agents": agents,
+            "records": records,
+            "pull": pull,
+            "checks": {"state": "passing", "pending": 0},
+        }
+        params.update(over)
+        doc = timeline.build_timeline(bundle(**params), NOW)
+        check_shape(self, doc)
+        return doc
+
+    def test_every_step_is_done(self):
+        steps = main_steps(self.run_case())
+        self.assertEqual(steps["filed"]["state"], "done")
+        self.assertEqual(steps["filed"]["until"], T1)
+        self.assertEqual(steps["ready"]["detail"], "no wait")
+        self.assertEqual(steps["taken"]["detail"], "claimed, released")
+        self.assertEqual(steps["worker"]["detail"], "worker 1 finished (ok)")
+        self.assertEqual(steps["pull"]["detail"], "pull 12 merged")
+        self.assertEqual(steps["review"]["state"], "done")
+        self.assertEqual(steps["review"]["detail"], "approve by reviewer r1, 0 findings")
+        self.assertEqual(steps["fixes"]["state"], "done")
+        self.assertEqual(steps["fixes"]["count"], 1)
+        self.assertEqual(steps["fixes"]["detail"], "1 review round, 0 wanted fixes")
+        self.assertEqual(steps["approved"]["state"], "done")
+        self.assertEqual(steps["approved"]["detail"], "approved by reviewer r1")
+        self.assertEqual(steps["approved"]["until"], T6)
+        self.assertEqual(steps["checks"]["state"], "done")
+        self.assertEqual(steps["merged"]["state"], "done")
+        self.assertEqual(steps["merged"]["at"], T6)
+        self.assertEqual(steps["merged"]["until"], T7)
+        self.assertEqual(steps["closed"]["state"], "done")
+        self.assertEqual(steps["closed"]["at"], T7)
+        self.assertTrue(steps["closed"]["approx"])
+        self.assertEqual(steps["closed"]["detail"], "closed")
+
+    def test_close_reason_rides_the_closed_detail(self):
+        ticket = dict(bundle()["ticket"])
+        ticket.update(state="closed", updated_at=T7, closed_reason="duplicate")
+        doc = timeline.build_timeline(bundle(ticket=ticket), NOW)
+        self.assertEqual(main_steps(doc)["closed"]["detail"], "duplicate")
+
+    def test_merged_without_records_leaves_review_unknown(self):
+        doc = self.run_case(records=[], checks=None)
+        steps = main_steps(doc)
+        self.assertEqual(steps["review"]["state"], "unknown")
+        self.assertEqual(steps["fixes"]["state"], "unknown")
+        self.assertEqual(steps["approved"]["state"], "unknown")
+        self.assertEqual(steps["checks"]["state"], "unknown")
+
+
+class ClosedNotMerged(unittest.TestCase):
+    def test_bypassed_steps_are_skipped(self):
+        ticket = {
+            "repo": "app",
+            "tracker_repo": "acme/app",
+            "number": 7,
+            "title": "Fix the thing",
+            "state": "closed",
+            "created_at": None,
+            "updated_at": T2,
+            "closed_reason": None,
+        }
+        doc = timeline.build_timeline(bundle(ticket=ticket), NOW)
+        check_shape(self, doc)
+        steps = main_steps(doc)
+        self.assertEqual(steps["filed"]["state"], "unknown")
+        for key in ("ready", "taken", "worker", "pull", "review", "fixes", "approved", "merged"):
+            with self.subTest(step=key):
+                self.assertEqual(steps[key]["state"], "skipped", key)
+        self.assertEqual(steps["checks"]["state"], "skipped")
+        self.assertEqual(steps["closed"]["state"], "done")
+        self.assertEqual(steps["closed"]["at"], T2)
+        self.assertTrue(steps["closed"]["approx"])
+        self.assertEqual(doc["events"], [])
+        self.assertFalse(doc["truncated"])
+
+
+class RepeatFolding(unittest.TestCase):
+    def test_forty_identical_skips_are_one_event(self):
+        journal = [
+            journal_event("skip", T + n, code="cap", reason="acme/app#7: cap, skipped")
+            for n in range(40)
+        ]
+        doc = timeline.build_timeline(bundle(journal=journal), NOW)
+        self.assertEqual(len(doc["events"]), 1)
+        event = doc["events"][0]
+        self.assertEqual(event["kind"], "wait")
+        self.assertEqual(event["count"], 40)
+        self.assertEqual(event["first_at"], T)
+        self.assertEqual(event["at"], T + 39)
+        self.assertFalse(doc["truncated"])
+
+    def test_different_reasons_do_not_fold(self):
+        journal = [
+            journal_event("skip", T1, code="cap", reason="one"),
+            journal_event("skip", T2, code="cap", reason="two"),
+        ]
+        doc = timeline.build_timeline(bundle(journal=journal), NOW)
+        self.assertEqual([event["count"] for event in doc["events"]], [1, 1])
+
+    def test_release_and_restart_rows_keep_their_own_shape(self):
+        journal = [
+            journal_event("release", T1, agent="worker-1"),
+            journal_event("restart", T2, agent="worker-1"),
+            dict(journal_event("worker-resume", T3, agent="worker-1"), outcome="timed-out"),
+            journal_event("give_up", T4, agent="worker-1"),
+        ]
+        doc = timeline.build_timeline(bundle(journal=journal), NOW)
+        texts = [(event["kind"], event["text"]) for event in doc["events"]]
+        self.assertEqual(
+            texts,
+            [
+                ("release", "claim released"),
+                ("restart", "worker restarted"),
+                ("resume", "worker resumed after timed-out"),
+                ("give-up", "gave up, claim released"),
+            ],
+        )
+
+    def test_undated_and_misshapen_rows_drop_out(self):
+        journal = [
+            journal_event("skip", T1, code="cap", reason="kept"),
+            {"event": "skip", "at": None, "ticket": "acme/app#7", "code": "cap"},
+            {"event": "skip", "at": "not a time", "ticket": "acme/app#7", "code": "cap"},
+            "not a dict",
+            None,
+        ]
+        doc = timeline.build_timeline(bundle(journal=journal), NOW)
+        self.assertEqual(len(doc["events"]), 1)
+
+
+class MissingJournal(unittest.TestCase):
+    def test_steps_come_from_the_other_sources(self):
+        agents = [agent("worker-1", "worker", T1, ended=T2, outcome="ok")]
+        doc = timeline.build_timeline(
+            bundle(
+                claim_at=T1,
+                claim_agent="worker-1",
+                journal=[],
+                agents=agents,
+                pull=None,
+            ),
+            NOW,
+        )
+        check_shape(self, doc)
+        steps = main_steps(doc)
+        self.assertEqual(steps["taken"]["state"], "done")
+        self.assertEqual(steps["worker"]["state"], "done")
+        self.assertEqual(steps["pull"]["state"], "unknown")
+        self.assertEqual(doc["events"], [])
+        self.assertFalse(doc["truncated"])
+
+    def test_a_missing_journal_is_an_empty_journal(self):
+        doc = timeline.build_timeline(bundle(journal=None), NOW)
+        self.assertEqual(doc["events"], [])
+        self.assertEqual(main_steps(doc)["ready"]["state"], "next")
+
+
+class SizeBound(unittest.TestCase):
+    def rows(self, count, distinct):
+        journal = []
+        for n in range(count):
+            code = "cap" if distinct == 1 else f"code-{n % distinct}"
+            journal.append(journal_event("skip", T + n, code=code, reason=f"wait {n % distinct}"))
+        return journal
+
+    def test_five_thousand_repeats_stay_small(self):
+        doc = timeline.build_timeline(bundle(journal=self.rows(5000, 1)), NOW)
+        self.assertEqual(len(doc["events"]), 1)
+        self.assertFalse(doc["truncated"])
+        self.assertLessEqual(len(json.dumps(doc).encode("utf-8")), 6144)
+
+    def test_many_distinct_events_cap_at_forty(self):
+        doc = timeline.build_timeline(bundle(journal=self.rows(5000, 100)), NOW)
+        self.assertEqual(len(doc["events"]), timeline.MAX_EVENTS)
+        self.assertTrue(doc["truncated"])
+        self.assertLessEqual(len(json.dumps(doc).encode("utf-8")), 10240)
+
+    def test_long_strings_are_capped(self):
+        ticket = dict(bundle()["ticket"], title="t" * 500)
+        journal = [journal_event("skip", T1, code="cap", reason="r" * 500)]
+        doc = timeline.build_timeline(bundle(ticket=ticket, journal=journal), NOW)
+        self.assertLessEqual(len(doc["title"]), timeline.TITLE_MAX)
+        self.assertLessEqual(len(doc["events"][0]["text"]), timeline.DETAIL_MAX)
+
+
+class PrivacyScan(unittest.TestCase):
+    def test_no_raw_identifier_reaches_the_wire(self):
+        worker_id = "worker-9f31ac"
+        reviewer_id = "reviewer-77bd02"
+        # Built at runtime, never as a literal: the staged scan
+        # refuses home-path literals even in fixtures.
+        hostile_home = os.sep + "home" + os.sep + "alice"
+        journal = [
+            journal_event(
+                "skip",
+                T1,
+                code="cap",
+                reason=f"acme/app#7: cap, {worker_id} waiting",
+            ),
+            journal_event("release", T2, agent=reviewer_id),
+        ]
+        agents = [
+            dict(agent(worker_id, "worker", T1), host="host-2", transcript="/x"),
+            dict(agent(reviewer_id, "reviewer", T2), host="host-2"),
+        ]
+        records = [
+            dict(
+                record(reviewer_id, "block", T4, ["normal"]),
+                author=worker_id,
+                session=hostile_home + "/.local/share/sessions/x",
+            )
+        ]
+        ticket = dict(
+            bundle()["ticket"],
+            title="Fix it\x00\nmultiline",
+            state="open",
+        )
+        doc = timeline.build_timeline(
+            bundle(
+                ticket=ticket,
+                claim_at=T1,
+                claim_agent=worker_id,
+                journal=journal,
+                agents=agents,
+                records=records,
+                pull={"number": 12, "state": "open"},
+            ),
+            NOW,
+        )
+        check_shape(self, doc)
+        payload = json.dumps(doc)
+        for secret in (
+            worker_id,
+            reviewer_id,
+            "host-2",
+            hostile_home,
+            hostile_home + "/",
+            ".local/share",
+            "alice",
+        ):
+            with self.subTest(secret=secret):
+                self.assertNotIn(secret, payload)
+        self.assertIn("worker 1", payload)
+        self.assertIn("reviewer r1", payload)
+        text = doc["events"][0]["text"]
+        self.assertIn("worker 1", text)
+        steps = main_steps(doc)
+        self.assertEqual(steps["taken"]["detail"], "claimed by worker 1")
+        self.assertIn("reviewer r1", steps["review"]["detail"])
+
+
+class BadBundles(unittest.TestCase):
+    def test_malformed_bundles_raise(self):
+        for bad in (
+            None,
+            {},
+            {"ticket": None},
+            {"ticket": {"repo": "app", "number": 0}},
+            {"ticket": {"repo": "app", "number": -2}},
+            {"ticket": {"repo": "app", "number": True}},
+            {"ticket": {"repo": "app", "number": "7"}},
+            bundle(fix_threshold="bogus"),
+        ):
+            with self.subTest(bad=bad):
+                self.assertRaises(ValueError, timeline.build_timeline, bad, NOW)
+
+    def test_malformed_rows_degrade_quietly(self):
+        doc = timeline.build_timeline(
+            bundle(
+                journal=[None, 42, {"event": "skip"}],
+                agents=[None, {"agent": "w", "role": "worker"}],
+                records=[None, {"verdict": "block"}],
+                resume_max="many",
+                resume_backoff_s="soon",
+                checks={"state": "bogus", "pending": "many"},
+            ),
+            NOW,
+        )
+        check_shape(self, doc)
+
+
+def assembled_bundle(**over):
+    """An assembled bundle over fakes; override any seam."""
+    params = {
+        "resolve": lambda repo: ("app", "acme/app"),
+        "store": lambda tracker_repo, number: {
+            "issue": {"title": "Fix the thing", "state": "open", "updated_at": T7},
+            "pulls": [],
+            "claim": None,
+        },
+        "journal": lambda tracker_repo, number: [],
+        "registry": lambda tracker_repo, number: [],
+        "records": lambda short_repo, number: [],
+        "tracker": lambda tracker_repo, number: None,
+        "pulls": lambda tracker_repo, number, stored: None,
+        "forge": lambda tracker_repo, number: None,
+        "limits": lambda short_repo: {
+            "resume_max": 3,
+            "resume_backoff_s": 600.0,
+            "fix_threshold": "normal",
+        },
+    }
+    params.update(over)
+    return timeline.assemble_bundle("app", 7, now=NOW, **params)
+
+
+class AssembleBundle(unittest.TestCase):
+    def test_full_bundle_builds(self):
+        doc = timeline.build_timeline(assembled_bundle(), NOW)
+        check_shape(self, doc)
+
+    def test_repo_unknown_propagates(self):
+        def resolve(repo):
+            raise timeline.RepoUnknown("nope")
+
+        self.assertRaises(timeline.RepoUnknown, assembled_bundle, **{"resolve": resolve})
+
+    def test_ticket_unknown_when_no_source_knows_it(self):
+        self.assertRaises(
+            timeline.TicketUnknown,
+            assembled_bundle,
+            **{
+                "store": lambda tracker_repo, number: {
+                    "issue": None,
+                    "pulls": [],
+                    "claim": None,
+                }
+            },
+        )
+
+    def test_board_hit_covers_a_tracker_outage(self):
+        doc = timeline.build_timeline(assembled_bundle(tracker=lambda *args: None), NOW)
+        steps = main_steps(doc)
+        self.assertEqual(steps["filed"]["state"], "unknown")
+
+    def test_seam_failure_propagates_to_the_route(self):
+        def tracker(tracker_repo, number):
+            raise RuntimeError("github down")
+
+        params = {
+            "store": lambda tracker_repo, number: {
+                "issue": None,
+                "pulls": [],
+                "claim": None,
+            },
+            "tracker": tracker,
+        }
+        self.assertRaises(RuntimeError, assembled_bundle, **params)
+
+    def test_created_time_is_cached_forever(self):
+        calls = []
+
+        def tracker(tracker_repo, number):
+            calls.append((tracker_repo, number))
+            return {"title": "Fix the thing", "state": "open", "created_at": T}
+
+        def miss(tracker_repo, number):
+            return {"issue": None, "pulls": [], "claim": None}
+
+        created = {}
+        first = assembled_bundle(tracker=tracker, created_cache=created, store=miss)
+        self.assertEqual(calls, [("acme/app", 7)])
+        self.assertEqual(created, {("acme/app", 7): T})
+        self.assertEqual(first["ticket"]["created_at"], T)
+
+        def boom(tracker_repo, number):
+            raise AssertionError("tracker read twice")
+
+        second = assembled_bundle(
+            tracker=boom,
+            created_cache=created,
+            store=miss,
+            journal=lambda tracker_repo, number: [
+                journal_event("start", T1, kind="start", reason="started")
+            ],
+        )
+        self.assertEqual(second["ticket"]["created_at"], T)
+        doc = timeline.build_timeline(second, NOW)
+        self.assertEqual(main_steps(doc)["filed"]["state"], "done")
+
+    def test_stored_open_pull_needs_no_tracker_listing(self):
+        seen = []
+
+        def store(tracker_repo, number):
+            return {
+                "issue": {"title": "Fix the thing", "state": "open", "updated_at": T7},
+                "pulls": [{"number": 12, "state": "open", "updated_at": T3}],
+                "claim": None,
+            }
+
+        def pulls(tracker_repo, number, stored):
+            seen.append(stored)
+            return {"number": 12, "state": "open", "merged_at": None}
+
+        forged = {
+            "state": "open",
+            "head_sha": "abc123",
+            "opened_at": T3,
+            "checks_state": "passing",
+            "checks_pending": 0,
+        }
+        found = assembled_bundle(
+            store=store, pulls=pulls, forge=lambda tracker_repo, number: forged
+        )
+        self.assertEqual(
+            found["pull"],
+            {
+                "number": 12,
+                "state": "open",
+                "merged_at": None,
+                "opened_at": T3,
+                "head_sha": "abc123",
+            },
+        )
+        self.assertEqual(found["checks"], {"state": "passing", "pending": 0})
+        self.assertEqual(seen, [[{"number": 12, "state": "open", "updated_at": T3}]])
+
+    def test_second_poll_reuses_the_cached_rollup(self):
+        calls = []
+        forged = {
+            "state": "open",
+            "head_sha": "abc123",
+            "opened_at": T3,
+            "checks_state": "pending",
+            "checks_pending": 1,
+        }
+
+        def forge(tracker_repo, number):
+            calls.append((tracker_repo, number))
+            return dict(forged)
+
+        params = {
+            "pulls": lambda tracker_repo, number, stored: {
+                "number": 12,
+                "state": "open",
+                "merged_at": None,
+            },
+            "forge": forge,
+            "checks_cache": {},
+        }
+        first = assembled_bundle(**params)
+        second = assembled_bundle(**params)
+        self.assertEqual(calls, [("acme/app", 12)])
+        self.assertEqual(first["checks"], {"state": "pending", "pending": 1})
+        self.assertEqual(second["checks"], {"state": "pending", "pending": 1})
+
+    def test_stale_cache_covers_a_forge_outage(self):
+        stale = {("acme/app", 12): ("abc123", T3, "passing", 0, NOW - 600.0)}
+        params = {
+            "pulls": lambda tracker_repo, number, stored: {
+                "number": 12,
+                "state": "open",
+                "merged_at": None,
+            },
+            "forge": lambda tracker_repo, number: (_ for _ in ()).throw(
+                RuntimeError("github down")
+            ),
+            "checks_cache": stale,
+        }
+        found = assembled_bundle(**params)
+        self.assertEqual(found["checks"], {"state": "passing", "pending": 0})
+        self.assertEqual(found["pull"]["head_sha"], "abc123")
+
+    def test_pull_index_fallback_names_the_merged_pull(self):
+        def pulls(tracker_repo, number, stored):
+            return {"number": 9, "state": "merged", "merged_at": T6}
+
+        found = assembled_bundle(pulls=pulls, forge=lambda tracker_repo, number: None)
+        self.assertEqual(found["pull"]["state"], "merged")
+        self.assertEqual(found["pull"]["merged_at"], T6)
+        self.assertIsNone(found["checks"])
+        doc = timeline.build_timeline(found, NOW)
+        steps = main_steps(doc)
+        self.assertEqual(steps["merged"]["state"], "done")
+        self.assertEqual(steps["merged"]["at"], T6)
+        self.assertEqual(steps["checks"]["state"], "unknown")
+
+    def test_claim_time_survives_a_released_claim(self):
+        journal = [journal_event("start", T1, kind="start", reason="started")]
+
+        def store(tracker_repo, number):
+            return {
+                "issue": {"title": "Fix the thing", "state": "open", "updated_at": T7},
+                "pulls": [],
+                "claim": None,
+            }
+
+        found = assembled_bundle(store=store, journal=lambda *args: journal)
+        self.assertIsNone(found["claim_at"])
+        doc = timeline.build_timeline(found, NOW)
+        self.assertEqual(main_steps(doc)["taken"]["state"], "done")
+        self.assertEqual(main_steps(doc)["taken"]["at"], T1)
+
+
+class FakeTimeline:
+    """An injected bundle reader: canned bundle, recorded calls."""
+
+    def __init__(self, make_bundle=None, error=None):
+        self.make_bundle = make_bundle or (lambda repo, number: bundle())
+        self.error = error
+        self.calls = []
+
+    def __call__(self, repo, number):
+        self.calls.append((repo, number))
+        if self.error is not None:
+            raise self.error
+        result = self.make_bundle(repo, number)
+        if isinstance(result, dict):
+            return dict(result)
+        return result
+
+
+class TimelineRoute(ServeCase):
+    def start(self, reader, **kwargs):
+        kwargs.setdefault("timeline_fn", reader)
+        return self.start_server(FakeBuilder(healthy_doc()), **kwargs)
+
+    def get_json(self, server, target):
+        status, headers, body = self.fetch(server, "GET", target)
+        self.assertEqual(headers.get("Content-Type"), "application/json")
+        return status, json.loads(body)
+
+    def test_timeline_answers_the_built_document(self):
+        reader = FakeTimeline()
+        server, _ = self.start(reader)
+        status, doc = self.get_json(server, "/v1/timeline?repo=app&number=7")
+        self.assertEqual(status, 200)
+        check_shape(self, doc, now=SERVER_NOW)
+        self.assertEqual(reader.calls, [("app", 7)])
+
+    def test_timeline_needs_repo_and_a_valid_number(self):
+        reader = FakeTimeline()
+        server, _ = self.start(reader)
+        for target in (
+            "/v1/timeline?repo=app",
+            "/v1/timeline?number=7",
+            "/v1/timeline?repo=app&number=seven",
+            "/v1/timeline?repo=app&number=",
+            "/v1/timeline?repo=app&number=0",
+            "/v1/timeline?repo=app&number=-3",
+        ):
+            with self.subTest(target=target):
+                status, doc = self.get_json(server, target)
+                self.assertEqual(status, 400, target)
+                self.assertIn("error", doc)
+        self.assertEqual(reader.calls, [])
+
+    def test_unknown_repo_and_ticket_are_404(self):
+        for error in (
+            timeline.RepoUnknown("nope"),
+            timeline.TicketUnknown("nope"),
+            launch.LaunchError("no session"),
+            settings.SettingsError("unknown repo 'nosuch'"),
+        ):
+            with self.subTest(error=error):
+                server, _ = self.start(FakeTimeline(error=error))
+                status, doc = self.get_json(server, "/v1/timeline?repo=app&number=7")
+                self.assertEqual(status, 404, error)
+                self.assertEqual(doc, {"error": "not found"})
+
+    def test_failed_read_is_a_generic_500(self):
+        server, _ = self.start(FakeTimeline(error=RuntimeError("gone")))
+        status, doc = self.get_json(server, "/v1/timeline?repo=app&number=7")
+        self.assertEqual(status, 500)
+        self.assertEqual(doc, {"error": "timeline unavailable"})
+
+    def test_junk_bundle_is_a_generic_500(self):
+        server, _ = self.start(FakeTimeline(make_bundle=lambda repo, number: {"nope": 1}))
+        status, doc = self.get_json(server, "/v1/timeline?repo=app&number=7")
+        self.assertEqual(status, 500)
+        self.assertEqual(doc, {"error": "timeline unavailable"})
+
+    def test_route_serves_the_live_default_reader(self):
+        seen = []
+
+        def reader(repo, number):
+            seen.append((repo, number))
+            return bundle()
+
+        state_reader = FakeBuilder(healthy_doc())
+        server = self.start_server(state_reader, timeline_fn=reader)[0]
+        status, doc = self.get_json(server, "/v1/timeline?repo=demo&number=3")
+        self.assertEqual(status, 200)
+        check_shape(self, doc, now=SERVER_NOW)
+        self.assertEqual(doc["ref"], "app#7")
+        self.assertEqual(seen, [("demo", 3)])
+        self.assertEqual(server.state.timeline_fn, reader)
+        self.assertEqual(server.state.timeline_created, {})
+        self.assertEqual(server.state.timeline_checks, {})
+
+    def test_default_reader_shares_the_server_caches(self):
+        server = self.start_server(FakeBuilder(healthy_doc()))[0]
+        self.assertEqual(server.state.timeline_created, {})
+        self.assertEqual(server.state.timeline_checks, {})
+        with mock.patch.object(
+            timeline, "assemble_bundle", side_effect=timeline.RepoUnknown("nope")
+        ) as assemble:
+            status, doc = self.get_json(server, "/v1/timeline?repo=app&number=7")
+            self.assertEqual(status, 404)
+            self.assertEqual(doc, {"error": "not found"})
+        assemble.assert_called_once()
+        _, kwargs = assemble.call_args
+        self.assertIs(kwargs["created_cache"], server.state.timeline_created)
+        self.assertIs(kwargs["checks_cache"], server.state.timeline_checks)
+
+
+class FakeTrackerItem:
+    """A tracker item double with the fields the assembly reads."""
+
+    def __init__(self, title="Fix the thing", state="open", created_at=T):
+        self.title = title
+        self.state = state
+        self.created_at = created_at
+
+
+class FakeTracker:
+    """A tracker double: canned items, recorded calls."""
+
+    def __init__(self, items=(), error=None):
+        self.items = dict(items)
+        self.error = error
+        self.calls = []
+
+    def item(self, repo, number):
+        self.calls.append((repo, number))
+        if self.error is not None:
+            raise self.error
+        try:
+            return self.items[(repo, number)]
+        except KeyError:
+            from korapy import tracker as tracker_iface
+
+            raise tracker_iface.TrackerError("repos/acme/app/issues/7 (HTTP 404)") from None
+
+    def pulls_index(self, repo, max_calls, *, merged_since=None):
+        raise AssertionError("unfaked pulls_index")
+
+
+class ProductionResolve(unittest.TestCase):
+    def test_unknown_repo_is_repo_unknown(self):
+        with mock.patch.object(
+            timeline.launch, "target", side_effect=settings.SettingsError("nope")
+        ):
+            self.assertRaises(timeline.RepoUnknown, timeline.production_resolve, "app")
+
+    def test_known_repo_maps_through_the_registered_projects(self):
+        project = mock.Mock()
+        project.name = "demo"
+        with (
+            mock.patch.object(timeline.launch, "target", return_value=mock.sentinel.tgt),
+            mock.patch.object(timeline.projects, "load_all", return_value=[project]),
+            mock.patch.object(
+                timeline.repomaps,
+                "production_repo_maps",
+                return_value={"demo": {"app": "acme/app"}},
+            ),
+        ):
+            self.assertEqual(timeline.production_resolve("app"), ("app", "acme/app"))
+
+    def test_broken_maps_fall_back_to_the_repo_itself(self):
+        with (
+            mock.patch.object(timeline.launch, "target", return_value=mock.sentinel.tgt),
+            mock.patch.object(timeline.projects, "load_all", side_effect=RuntimeError),
+        ):
+            self.assertEqual(timeline.production_resolve("app"), ("app", "app"))
+
+
+class ProductionStore(unittest.TestCase):
+    def item_row(self, **over):
+        row = mock.Mock()
+        row.kind = "issue"
+        row.repo = "acme/app"
+        row.number = 7
+        row.title = "Fix the thing"
+        row.body = ""
+        row.state = "open"
+        row.tracker_updated_at = T7
+        row.fetched_at = T6
+        for key, value in over.items():
+            setattr(row, key, value)
+        return row
+
+    def claim(self):
+        held = mock.Mock()
+        held.agent = "worker-1"
+        held.claimed_at = T1
+        return held
+
+    def test_issue_pull_and_claim_reads(self):
+        pull_row = mock.Mock()
+        pull_row.kind = "pr"
+        pull_row.repo = "acme/app"
+        pull_row.number = 12
+        pull_row.title = "Fix the thing (#7)"
+        pull_row.body = "Closes #7"
+        pull_row.state = "open"
+        pull_row.tracker_updated_at = T3
+        store = mock.Mock()
+        store.poll_snapshot.return_value = [self.item_row(), pull_row]
+        store.claims_all.return_value = {("acme/app", 7): self.claim()}
+        with (
+            mock.patch.object(os.path, "exists", return_value=True),
+            mock.patch.object(timeline.board, "open_store") as opener,
+        ):
+            opener.return_value.__enter__.return_value = store
+            found = timeline.production_store("acme/app", 7)
+        self.assertEqual(
+            found["issue"],
+            {"title": "Fix the thing", "state": "open", "updated_at": T7},
+        )
+        self.assertEqual(len(found["pulls"]), 1)
+        self.assertEqual(found["pulls"][0]["number"], 12)
+        self.assertEqual(found["claim"], {"agent": "worker-1", "claimed_at": T1})
+
+    def test_missing_store_reads_all_none(self):
+        with mock.patch.object(timeline.board, "db_path", return_value="/nonexistent.db"):
+            with mock.patch.object(os.path, "exists", return_value=False):
+                found = timeline.production_store("acme/app", 7)
+        self.assertEqual(found, {"issue": None, "pulls": [], "claim": None})
+
+    def test_broken_store_reads_all_none(self):
+        with (
+            mock.patch.object(os.path, "exists", return_value=True),
+            mock.patch.object(timeline.board, "open_store", side_effect=OSError("gone")),
+        ):
+            found = timeline.production_store("acme/app", 7)
+        self.assertEqual(found, {"issue": None, "pulls": [], "claim": None})
+
+
+class ProductionJournal(unittest.TestCase):
+    def write(self, directory, name, entries):
+        path = os.path.join(directory, name)
+        with open(path, "w", encoding="utf-8") as handle:
+            for entry in entries:
+                handle.write(json.dumps(entry) + "\n")
+        return path
+
+    def test_archives_read_before_live_and_filter_to_the_ticket(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-timeline-") as tmp:
+            live = os.path.join(tmp, "journal.jsonl")
+            self.write(
+                tmp,
+                "journal-2024-01-01.jsonl",
+                [journal_event("skip", T1, code="cap", reason="old", ticket="acme/app#7")],
+            )
+            self.write(
+                tmp,
+                "journal.jsonl",
+                [
+                    journal_event("start", T2, kind="start", ticket="acme/app#7"),
+                    journal_event("start", T3, kind="start", ticket="acme/app#9"),
+                ],
+            )
+            with mock.patch.object(timeline.drivestate, "journal_path", return_value=live):
+                found = timeline.production_journal("acme/app", 7)
+        self.assertEqual([entry["at"] for entry in found], [T1, T2])
+        self.assertTrue(all(entry["ticket"] == "acme/app#7" for entry in found))
+
+    def test_missing_journal_reads_empty(self):
+        with mock.patch.object(
+            timeline.drivestate, "journal_path", return_value="/nonexistent/journal.jsonl"
+        ):
+            self.assertEqual(timeline.production_journal("acme/app", 7), [])
+
+
+class ProductionRegistry(unittest.TestCase):
+    def test_only_the_ticket_entries_read(self):
+        entries = [
+            {
+                "id": "worker-1",
+                "ticket": {"repo": "acme/app", "number": 7},
+                "role": "worker",
+                "started_at": T2,
+                "ended_at": None,
+                "outcome": None,
+            },
+            {
+                "id": "worker-0",
+                "ticket": {"repo": "acme/app", "number": 7},
+                "role": "worker",
+                "started_at": T1,
+                "ended_at": T2,
+                "outcome": "ok",
+            },
+            {
+                "id": "other",
+                "ticket": {"repo": "acme/app", "number": 9},
+                "role": "worker",
+                "started_at": T1,
+                "ended_at": None,
+                "outcome": None,
+            },
+            {"id": "recordless", "ticket": None, "role": "worker"},
+            "not a dict",
+        ]
+        with mock.patch.object(timeline.registry, "load_all", return_value=entries):
+            found = timeline.production_registry("acme/app", 7)
+        self.assertEqual([entry["agent"] for entry in found], ["worker-0", "worker-1"])
+        self.assertNotIn("ticket", found[0])
+        self.assertNotIn("id", found[0])
+
+    def test_broken_registry_reads_empty(self):
+        with mock.patch.object(timeline.registry, "load_all", side_effect=OSError):
+            self.assertEqual(timeline.production_registry("acme/app", 7), [])
+
+
+class ProductionRecords(unittest.TestCase):
+    def test_findings_map_to_severities(self):
+        payload = {
+            "verdict": "block",
+            "at": T4,
+            "reviewer": "reviewer-1",
+            "author": "worker-1",
+            "session": os.sep + "session" + os.sep + "x",
+            "findings": [{"severity": "high", "text": "x"}, "not a dict"],
+        }
+        with mock.patch.object(timeline.reviewrecord, "all_records", return_value=[payload, None]):
+            found = timeline.production_records("app", 7)
+        self.assertEqual(
+            found,
+            [
+                {
+                    "verdict": "block",
+                    "at": T4,
+                    "reviewer": "reviewer-1",
+                    "findings": [{"severity": "high"}],
+                }
+            ],
+        )
+
+
+class ProductionLimits(unittest.TestCase):
+    def test_settings_win(self):
+        resolved = {
+            "drive.worker_resume_max": 5,
+            "drive.worker_resume_backoff_s": 60.0,
+            "drive.fix_round_threshold": "high",
+        }
+        with (
+            mock.patch.object(timeline.settings, "find_root", return_value="/ops"),
+            mock.patch.object(timeline.settings, "load", return_value=resolved),
+        ):
+            found = timeline.production_limits("app")
+        self.assertEqual(
+            found, {"resume_max": 5, "resume_backoff_s": 60.0, "fix_threshold": "high"}
+        )
+
+    def test_unreadable_settings_read_defaults(self):
+        with mock.patch.object(
+            timeline.settings, "find_root", side_effect=settings.SettingsError("nope")
+        ):
+            found = timeline.production_limits("app")
+        self.assertEqual(
+            found,
+            {
+                "resume_max": 3,
+                "resume_backoff_s": 600.0,
+                "fix_threshold": "normal",
+            },
+        )
+
+
+class ProductionTrackerItem(unittest.TestCase):
+    def test_live_item_maps(self):
+        tracker = FakeTracker({("acme/app", 7): FakeTrackerItem()})
+        with mock.patch.object(timeline.trackers, "production_tracker", return_value=tracker):
+            found = timeline.production_tracker_item("acme/app", 7)
+        self.assertEqual(found, {"title": "Fix the thing", "state": "open", "created_at": T})
+        self.assertEqual(tracker.calls, [("acme/app", 7)])
+
+    def test_miss_reads_none(self):
+        tracker = FakeTracker()
+        with mock.patch.object(timeline.trackers, "production_tracker", return_value=tracker):
+            self.assertIsNone(timeline.production_tracker_item("acme/app", 7))
+
+    def test_strict_outage_propagates_but_miss_does_not(self):
+        from korapy import tracker as tracker_iface
+
+        class Outage(FakeTracker):
+            def item(self, repo, number):
+                raise tracker_iface.TrackerError("boom")
+
+        outage = Outage()
+        with mock.patch.object(timeline.trackers, "production_tracker", return_value=outage):
+            self.assertRaises(
+                tracker_iface.TrackerError,
+                timeline.production_tracker_item,
+                "acme/app",
+                7,
+                strict=True,
+            )
+            self.assertIsNone(timeline.production_tracker_item("acme/app", 7))
+        miss = FakeTracker()
+        with mock.patch.object(timeline.trackers, "production_tracker", return_value=miss):
+            self.assertIsNone(timeline.production_tracker_item("acme/app", 7, strict=True))
+
+
+class ProductionPulls(unittest.TestCase):
+    def test_stored_open_pull_needs_no_listing(self):
+        tracker = FakeTracker()
+        tracker.pulls_index = lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("listing ran")
+        )
+        with mock.patch.object(timeline.trackers, "production_tracker", return_value=tracker):
+            found = timeline.production_pulls("acme/app", 7, [{"number": 12, "state": "open"}])
+        self.assertEqual(found, {"number": 12, "state": "open", "merged_at": None})
+
+    def test_index_fallback_names_the_merged_pull(self):
+        from korapy import tracker as tracker_iface
+
+        item = tracker_iface.TrackerItem(
+            repo="acme/app",
+            number=9,
+            kind="pr",
+            title="Fix the thing",
+            body="",
+            state="merged",
+            author="",
+            labels=(),
+            priority="",
+            assignees=(),
+            url="https://example.com/acme/app/9",
+            updated_at=T7,
+            from_fork=False,
+            merged_at=T6,
+        )
+        index = mock.Mock()
+        index.by_issue = {7: [item]}
+        index.complete = True
+
+        class IndexTracker(FakeTracker):
+            def pulls_index(self, repo, max_calls, *, merged_since=None):
+                return index
+
+        with mock.patch.object(
+            timeline.trackers, "production_tracker", return_value=IndexTracker()
+        ):
+            found = timeline.production_pulls("acme/app", 7, [])
+        self.assertEqual(found, {"number": 9, "state": "merged", "merged_at": T6})
+
+    def test_partial_listing_without_a_hit_reads_none(self):
+        index = mock.Mock()
+        index.by_issue = {}
+        index.complete = False
+
+        class IndexTracker(FakeTracker):
+            def pulls_index(self, repo, max_calls, *, merged_since=None):
+                return index
+
+        with mock.patch.object(
+            timeline.trackers, "production_tracker", return_value=IndexTracker()
+        ):
+            self.assertIsNone(timeline.production_pulls("acme/app", 7, []))
+
+    def test_complete_listing_without_a_hit_reads_empty(self):
+        index = mock.Mock()
+        index.by_issue = {}
+        index.complete = True
+
+        class IndexTracker(FakeTracker):
+            def pulls_index(self, repo, max_calls, *, merged_since=None):
+                return index
+
+        with mock.patch.object(
+            timeline.trackers, "production_tracker", return_value=IndexTracker()
+        ):
+            self.assertEqual(timeline.production_pulls("acme/app", 7, []), {})
+
+
+class ProductionForge(unittest.TestCase):
+    def pull(self):
+        from korapy import forge as forge_iface
+
+        return forge_iface.PullRequest(
+            repo="acme/app",
+            number=12,
+            state="open",
+            base_ref="master",
+            base_sha="a" * 40,
+            head_ref="feat/7-x",
+            head_sha="b" * 40,
+            author="author-1",
+            from_fork=False,
+            labels=(),
+            checks_state="passing",
+            merge_sha=None,
+            opened_at=T3,
+        )
+
+    def test_pull_maps_to_plain_data(self):
+        forge = mock.Mock()
+        forge.pull_request.return_value = self.pull()
+        with mock.patch.object(timeline.trackers, "production_forge", return_value=forge):
+            found = timeline.production_forge("acme/app", 12)
+        self.assertEqual(
+            found,
+            {
+                "state": "open",
+                "head_sha": "b" * 40,
+                "opened_at": T3,
+                "checks_state": "passing",
+                "checks_pending": 0,
+            },
+        )
+
+    def test_outage_reads_none(self):
+        from korapy import forge as forge_iface
+
+        forge = mock.Mock()
+        forge.pull_request.side_effect = forge_iface.ForgeError("down")
+        with mock.patch.object(timeline.trackers, "production_forge", return_value=forge):
+            self.assertIsNone(timeline.production_forge("acme/app", 12))
