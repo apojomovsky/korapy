@@ -2530,36 +2530,35 @@ def render(
     return "\n".join(lines) + "\n"
 
 
-def render_json(rows, *, label, pulls_calls=0, pulls_limited=False, branch_calls=0):
+def render_json(rows, *, label, pulls_calls=0, pulls_limited=False, branch_calls=0, backfill=None):
     """The candidate table as a JSON document, same rows as `render`.
 
     One object per row in table order, plus the pulls accounting and
     the default-branch gate reads the summary line carries, so a
-    coordinator parses one shape instead of the table text. Pure.
+    coordinator parses one shape instead of the table text. `backfill`
+    carries the plan preview document when the plan evaluated the
+    backfill (absent otherwise, so older readers keep working). Pure.
     """
-    return (
-        json.dumps(
+    document = {
+        "label": label,
+        "candidates": [
             {
-                "label": label,
-                "candidates": [
-                    {
-                        "project": row.project,
-                        "repo": row.repo,
-                        "number": row.number,
-                        "kind": row.kind,
-                        "verdict": row.verdict,
-                        "reason": row.reason,
-                    }
-                    for row in rows
-                ],
-                "pulls_calls": pulls_calls,
-                "pulls_limited": pulls_limited,
-                "branch_calls": branch_calls,
-            },
-            sort_keys=True,
-        )
-        + "\n"
-    )
+                "project": row.project,
+                "repo": row.repo,
+                "number": row.number,
+                "kind": row.kind,
+                "verdict": row.verdict,
+                "reason": row.reason,
+            }
+            for row in rows
+        ],
+        "pulls_calls": pulls_calls,
+        "pulls_limited": pulls_limited,
+        "branch_calls": branch_calls,
+    }
+    if backfill is not None:
+        document["backfill"] = backfill
+    return json.dumps(document, sort_keys=True) + "\n"
 
 
 def _read_inputs(
@@ -3455,6 +3454,9 @@ def _pass(
     max_load_factor=None,
     project_order=None,
     read_starvation_path=None,
+    backfill_config=None,
+    backfill_day_path=None,
+    backfill_today=None,
 ) -> int:
     """One read-only pass: join eligibility to store rows, gate, print.
 
@@ -3494,7 +3496,14 @@ def _pass(
     `project_order` (None prints no order line) is the stated project
     sequence the plan shows, boosted by the projects the
     `read_starvation_path` record names as starved last pass; the plan
-    reads that record only, never writes it.
+    reads that record only, never writes it. `backfill_config` (None
+    prints no preview) is the backfill setup the preview decides
+    through, with `backfill_day_path` and `backfill_today` feeding
+    its daily count read (both None read zero, so tests pin the
+    count without touching the host); the preview prints what the
+    next pass would release plus the summary line, and `--plan
+    --json` carries the same preview as the document's `backfill`
+    key, all without releasing anything.
     """
     table, problems, pulls_calls, pulls_limited, branch_calls, branch_map, fatal = plan_rows(
         store,
@@ -3534,6 +3543,32 @@ def _pass(
         shown = ordered_projects(list(project_order), starved_first=starred)
         if shown:
             print(f"korapy drive: sync order: {', '.join(shown)}", file=err)
+    preview_lines: list = []
+    preview_doc = None
+    if backfill_config is not None:
+        previewed = plan_backfill_preview(
+            store=store,
+            out=out,
+            err=err,
+            now=now,
+            gated=table,
+            projects_fn=projects_fn,
+            live=live,
+            limits=limits,
+            quotas=quotas,
+            ledger=ledger,
+            read_labels=read_labels,
+            hold_label=hold_label,
+            pool=pool,
+            repo_map=repo_map,
+            driven=driven,
+            branch_green=branch_map,
+            config=backfill_config,
+            day_path=backfill_day_path,
+            today=backfill_today,
+        )
+        if previewed is not None:
+            preview_lines, preview_doc = previewed
     if as_json:
         out.write(
             render_json(
@@ -3542,6 +3577,7 @@ def _pass(
                 pulls_calls=pulls_calls,
                 pulls_limited=pulls_limited,
                 branch_calls=branch_calls,
+                backfill=preview_doc,
             )
         )
     else:
@@ -3555,6 +3591,8 @@ def _pass(
                 branch_green=branch_map,
             )
         )
+        for line in preview_lines:
+            out.write(line + "\n")
     for problem in problems:
         print(problem, file=err)
     return USAGE if problems else OK
@@ -8126,53 +8164,13 @@ def _record_paused_starvation(*, log_path, state_path, reason, now, passes, reno
     )
 
 
-def run_backfill(
-    *,
-    config,
-    items,
-    gated,
-    started,
-    live_set,
-    limits,
-    driven,
-    hold_label,
-    hold_labels,
-    branch_green,
-    area_configs,
-    tracker_factory,
-    backfill_path,
-    today,
-    now,
-    out,
-    err,
-    note,
-) -> int:
-    """Release held low tickets when slots sit idle and nothing can start. Impure.
+def backfill_free_slots(live_set, limits, driven) -> dict:
+    """Free slots per driven project under its ceiling and the host cap. Pure.
 
-    Returns the releases this pass made. A silent no-op (0, nothing
-    printed) unless every gate holds: the backfill enabled, a tracker
-    factory to release through, no proceeding row (every final verdict
-    is a skip) and nothing launched. Released tickets unhold for the
-    next pass; this pass never starts them, and the exit code never
-    changes. Tracker and day-count failures warn on `err` and continue
-    with the next ticket, so one bad repo never blocks the rest.
+    The one resolver for the backfill's slot reading: the claiming
+    pass and the plan preview share it, so the preview names the
+    same numbers the next pass would act on.
     """
-    if config is None or not config.enabled:
-        return 0
-    if tracker_factory is None:
-        return 0
-    if started or any(getattr(row, "verdict", "") != "skip" for row in gated or ()):
-        return 0
-    if backfill_path is not None and today is not None:
-        try:
-            used_today = backfill.read_used(backfill_path, today)
-        except (backfill.BackfillError, OSError) as problem:
-            print(f"korapy drive: backfill: cannot read the day count: {problem}", file=err)
-            return 0
-    else:
-        used_today = 0
-    labels_by_project = hold_labels if isinstance(hold_labels, dict) else {}
-    configs = area_configs if isinstance(area_configs, dict) else {}
     live = list(live_set or ())
     live_total = len({tuple(entry) for entry in live})
     total_cap = getattr(limits, "total", None)
@@ -8187,6 +8185,18 @@ def run_backfill(
         free_slots[project] = backfill.free_slots(
             live_project, live_total, ceiling=ceiling, total_cap=total_cap
         )
+    return free_slots
+
+
+def backfill_candidates(items, *, driven, hold_label, hold_labels, area_configs):
+    """`(tickets, open_keys, claimed)`: the pick inputs from store rows. Pure.
+
+    The one assembly for the backfill's candidates: the claiming
+    pass and the plan preview share it, so the preview judges the
+    same rows the next pass would judge.
+    """
+    labels_by_project = hold_labels if isinstance(hold_labels, dict) else {}
+    configs = area_configs if isinstance(area_configs, dict) else {}
     tickets = []
     open_keys = []
     for item in items or ():
@@ -8250,18 +8260,293 @@ def run_backfill(
         claimed.setdefault(project, set()).update(
             eligibility.area_paths(list(item_labels), prefix=prefix or "")
         )
+    return tickets, open_keys, claimed
+
+
+def startable_for_backfill(gated, started) -> bool:
+    """Whether startable work stands the backfill down. Pure.
+
+    A launched ticket or a proceeding row (any verdict but a skip)
+    stands the pass down: the backfill only releases when nothing
+    else can start.
+    """
+    if started:
+        return True
+    return any(getattr(row, "verdict", "") != "skip" for row in gated or ())
+
+
+def decide_backfill(
+    items,
+    *,
+    gated,
+    started,
+    live_set,
+    limits,
+    driven,
+    hold_label,
+    hold_labels,
+    area_configs,
+    branch_green,
+    config,
+    used_today,
+):
+    """`(found, free_slots, startable)`: one backfill decision. Pure reads.
+
+    The decision the claiming pass releases through and the plan
+    preview prints: same candidates, same slots, same verdicts, so
+    the preview names what the next pass would do. Never releases.
+    """
+    free_slots = backfill_free_slots(live_set, limits, driven)
+    tickets, open_keys, claimed = backfill_candidates(
+        items,
+        driven=driven,
+        hold_label=hold_label,
+        hold_labels=hold_labels,
+        area_configs=area_configs,
+    )
+    startable = startable_for_backfill(gated, started)
     branch_ok = branch_green if isinstance(branch_green, dict) else {}
     found = backfill.pick(
         tickets,
         open_keys,
         config=config,
         free_slots=free_slots,
-        startable_exists=False,
+        startable_exists=startable,
         branch_ok=branch_ok,
         claimed_areas=claimed,
         used_today=used_today,
         hold_label=hold_label,
     )
+    return found, free_slots, startable
+
+
+def backfill_ticket_context(
+    *, registered, repo_map, driven, repo, rows, forge, day_path=None, today=None
+):
+    """`(project, free_slots, used_today, branch_ok, claimed_areas, prefix)`.
+
+    The read-only pass context one held ticket's backfill verdict
+    reports through: the project driving `repo`, the free slots per
+    project, today's used count, the branch reading for `repo`, the
+    claimed areas of the ticket's project and its area prefix.
+    Reads only (registry live set, admission limits, day count,
+    branch forge, store rows); raises on anything unresolvable, and
+    the caller reports the static verdict instead. Never the
+    tracker, never a write.
+    """
+    mapping = driven if isinstance(driven, dict) else {}
+    project = driving_project(mapping, repo)
+    if not project:
+        raise ValueError(f"no project drives {repo}")
+    live_set = _default_live(registered, mapping=repo_map)
+    limits, _ = _default_host_inputs(registered)
+    free_slots = backfill_free_slots(live_set, limits, mapping)
+    path = day_path if day_path is not None else drivestate.backfill_day_path()
+    day = today if today is not None else drivestate._day_string(time.time())
+    used_today = backfill.read_used(path, day)
+    if forge is not None:
+        branch_ok, _ = branch_green_map([repo], forge)
+    else:
+        branch_ok = {}
+    configs = area_configs_for(registered or [])
+    prefix = configs.get(project, ("", True, False))[0]
+    claimed: set = set()
+    for row in rows or ():
+        if not getattr(row, "agent", ""):
+            continue
+        if driving_project(mapping, getattr(row, "repo", "")) != project:
+            continue
+        row_labels = getattr(row, "labels", None) or ()
+        claimed.update(eligibility.area_paths(list(row_labels), prefix=prefix or ""))
+    return project, free_slots, used_today, branch_ok, {project: claimed}, prefix
+
+
+def plan_backfill_preview(
+    *,
+    store,
+    out,
+    err,
+    now,
+    gated,
+    projects_fn,
+    live,
+    limits,
+    quotas,
+    ledger,
+    read_labels,
+    hold_label,
+    pool,
+    repo_map,
+    driven,
+    branch_green,
+    config,
+    day_path,
+    today,
+):
+    """`(lines, doc)`: the read-only `--plan` backfill preview, or None.
+
+    One `would release` line per ticket the next pass would release
+    plus the summary line with the skip counts, or None when the
+    preview is unavailable (the cause is already on `err`). Pure
+    reads through the same resolvers as the claiming pass: the
+    store rows, the host settings, the branch map the plan just
+    read and the day count. Never the tracker, never the journal,
+    never a write.
+    """
+    ctx, fatal = _read_inputs(
+        store,
+        out,
+        err,
+        now=now,
+        projects_fn=projects_fn,
+        live=live,
+        limits=limits,
+        quotas=quotas,
+        ledger=ledger,
+        read_labels=read_labels,
+        hold_label=hold_label,
+        pool=pool,
+        repo_map=repo_map,
+    )
+    if fatal is not None or ctx is None:
+        return None
+    items, registered, live_set, resolved_limits, resolved_hold_label, _, _, _, _ = ctx
+    if day_path is not None and today is not None:
+        try:
+            used_today = backfill.read_used(day_path, today)
+        except (backfill.BackfillError, OSError) as problem:
+            print(f"korapy drive: backfill: cannot read the day count: {problem}", file=err)
+            return None
+    else:
+        used_today = 0
+    hold_labels, _ = hold_labels_for(registered)
+    area_configs = area_configs_for(registered)
+    found, free_slots, _ = decide_backfill(
+        items,
+        gated=gated,
+        started=0,
+        live_set=live_set,
+        limits=resolved_limits,
+        driven=driven,
+        hold_label=resolved_hold_label,
+        hold_labels=hold_labels,
+        area_configs=area_configs,
+        branch_green=branch_green,
+        config=config,
+        used_today=used_today,
+    )
+    lines = [
+        f"backfill: preview: would release {ticket.repo}#{ticket.number} "
+        f"({free_slots.get(ticket.project, 0)} free slots, no startable work)"
+        for ticket in found.picked
+    ]
+    lines.append(
+        backfill.summary_line(
+            found,
+            free_slots=free_slots,
+            config=config,
+            used_today=used_today,
+            preview=True,
+        )
+    )
+    doc = {
+        "would_release": [
+            {"project": ticket.project, "repo": ticket.repo, "number": ticket.number}
+            for ticket in found.picked
+        ],
+        "summary": backfill.summary_event(
+            found,
+            free_slots=free_slots,
+            config=config,
+            used_today=used_today,
+            released=0,
+            at=now,
+        ),
+    }
+    return lines, doc
+
+
+def run_backfill(
+    *,
+    config,
+    items,
+    gated,
+    started,
+    live_set,
+    limits,
+    driven,
+    hold_label,
+    hold_labels,
+    branch_green,
+    area_configs,
+    tracker_factory,
+    backfill_path,
+    today,
+    now,
+    out,
+    err,
+    note,
+) -> int:
+    """Release held low tickets when slots sit idle and nothing else can start. Impure.
+
+    Returns the releases this pass made. Every pass that evaluates
+    the backfill logs one summary line (held, released, the skip
+    counts per reason, the free slots per project, the daily bound
+    with its count) and journals the same decision as a
+    `backfill-summary` event, even when it releases nothing, so a
+    silent no-op never hides why. Released tickets unhold for the
+    next pass; this pass never starts them, and the exit code never
+    changes. Tracker and day-count failures warn on `err` and continue
+    with the next ticket, so one bad repo never blocks the rest.
+    """
+    if config is None:
+        return 0
+    if backfill_path is not None and today is not None:
+        try:
+            used_today = backfill.read_used(backfill_path, today)
+        except (backfill.BackfillError, OSError) as problem:
+            print(f"korapy drive: backfill: cannot read the day count: {problem}", file=err)
+            return 0
+    else:
+        used_today = 0
+    found, free_slots, startable = decide_backfill(
+        items,
+        gated=gated,
+        started=started,
+        live_set=live_set,
+        limits=limits,
+        driven=driven,
+        hold_label=hold_label,
+        hold_labels=hold_labels,
+        area_configs=area_configs,
+        branch_green=branch_green,
+        config=config,
+        used_today=used_today,
+    )
+    print(
+        backfill.summary_line(found, free_slots=free_slots, config=config, used_today=used_today),
+        file=out,
+    )
+
+    def summarize(released):
+        note(
+            backfill.summary_event(
+                found,
+                free_slots=free_slots,
+                config=config,
+                used_today=used_today,
+                released=released,
+                at=now,
+            )
+        )
+
+    if tracker_factory is None:
+        print("korapy drive: backfill: no tracker factory, releases skipped", file=err)
+        summarize(0)
+        return 0
+    if startable:
+        summarize(0)
+        return 0
     released = 0
     for ticket in found.picked:
         try:
@@ -8315,7 +8600,7 @@ def run_backfill(
         held_refs = sorted(
             {
                 f"{ticket.repo}#{ticket.number}"
-                for ticket in tickets
+                for ticket in list(found.picked) + [row for row, _ in found.skipped]
                 if group.key == (ticket.title, ticket.body_hash)
             }
         )
@@ -8334,6 +8619,7 @@ def run_backfill(
                 "at": now,
             }
         )
+    summarize(released)
     return released
 
 
@@ -9919,6 +10205,9 @@ def run_pass(
             max_load_factor=max_load_factor,
             project_order=project_order,
             read_starvation_path=read_starvation_path,
+            backfill_config=backfill_config,
+            backfill_day_path=backfill_day_path,
+            backfill_today=backfill_today,
             **args,
         )
     try:

@@ -168,8 +168,9 @@ def explain(
     reading (the active episode, or the loader's error): it never
     marks the ticket known either, but names the fleet state when a
     waiting ticket's reason is idle capacity. `backfill` is the
-    backfill line for a held ticket (eligible-and-waiting or the
-    static reason it is not): it never marks the ticket known either.
+    backfill line for a held ticket (eligible-and-waiting or the one
+    reason it is not, with the numbers): the store holds a row for
+    the ticket, so it marks the ticket known.
     """
     agents = [dict(entry, age_s=_age(entry.get("last_seen"), now)) for entry in agents or ()]
     journal = list(journal or ())
@@ -189,6 +190,7 @@ def explain(
             or review is not None
             or merge is not None
             or journal
+            or backfill is not None
         ),
         "paused": paused,
         "plan": plan,
@@ -611,9 +613,12 @@ def _host_backfill_config():
 def _production_backfill(setup, trackers, number, plan):
     """The backfill line for a held ticket from the store rows, else None.
 
-    Read-only: store rows only, never the tracker. Any unreadable
-    input reads as no line, so a missing store or host config never
-    fails `why`.
+    Read-only: store rows plus local pass context (the registry
+    live set, the admission limits, the day count, the branch forge
+    and the last pass summary), never the tracker. Any unreadable
+    input reads as no line, and any unresolvable pass context falls
+    back to the static verdict, so a missing store or host config
+    never fails `why`.
     """
     config, hold_label = _host_backfill_config()
     if config is None or not config.enabled:
@@ -668,7 +673,95 @@ def _production_backfill(setup, trackers, number, plan):
         body_hash=backfill.body_hash(getattr(mine, "body", "")),
     )
     dup_keys = {group.key for group in backfill.duplicate_groups(keys)}
-    return backfill.static_why_line(ticket, config, duplicate_keys=dup_keys, hold_label=hold_label)
+    static = backfill.static_why_line(
+        ticket, config, duplicate_keys=dup_keys, hold_label=hold_label
+    )
+    try:
+        return _full_backfill_line(
+            setup, mine, rows, config, hold_label=hold_label, duplicate_keys=dup_keys
+        )
+    except Exception:
+        return static
+
+
+def _last_backfill_standdown():
+    """Whether the last pass stood the backfill down for startable work.
+
+    Reads the last `backfill-summary` journal event's stand-down
+    bucket; anything unreadable reads False, so the verdict falls
+    back to the other pass context instead of claiming a stand-down
+    it cannot see.
+    """
+    try:
+        from korapy import doctor
+
+        tail = doctor.load_journal_tail()
+    except Exception:
+        return False
+    for entry in reversed(tail or ()):
+        if not isinstance(entry, dict) or entry.get("event") != "backfill-summary":
+            continue
+        skipped = entry.get("skipped")
+        if not isinstance(skipped, dict):
+            return False
+        value = skipped.get("startable-exists", 0)
+        return isinstance(value, int) and not isinstance(value, bool) and value > 0
+    return False
+
+
+def _full_backfill_line(setup, mine, rows, config, *, hold_label, duplicate_keys):
+    """The pass-context verdict for one held row, else raise to go static.
+
+    Resolves the free slots (registry live set against the admission
+    limits), the day count, the branch reading (through the pass
+    forge) and the claimed areas from local state, then reports the
+    same words the pass would log. Anything unresolvable raises, and
+    the caller reports the static verdict instead: a read-only
+    command never claims a slot, branch or area reading it cannot
+    see.
+    """
+    from korapy import eligibility
+
+    inputs = getattr(setup, "inputs", None)
+    if not isinstance(inputs, dict):
+        raise ValueError("no plan inputs to resolve the project")
+    project, free_slots, used, branch_ok, claimed, prefix = drive.backfill_ticket_context(
+        registered=setup.registered,
+        repo_map=inputs.get("repo_map"),
+        driven=inputs.get("driven"),
+        repo=getattr(mine, "repo", ""),
+        rows=rows,
+        forge=setup.forge,
+    )
+    labels = getattr(mine, "labels", None) or ()
+    title = getattr(mine, "title", "")
+    label_priority = getattr(mine, "priority", "")
+    extra = getattr(mine, "extra", None)
+    ticket = backfill.HeldTicket(
+        project=project,
+        repo=getattr(mine, "repo", ""),
+        number=int(getattr(mine, "number", 0)),
+        priority=board.effective_priority(
+            label_priority if isinstance(label_priority, str) else "",
+            extra if isinstance(extra, dict) else {},
+        ),
+        labels=tuple(labels),
+        areas=tuple(eligibility.area_paths(list(labels), prefix=prefix or "")),
+        title=title if isinstance(title, str) else "",
+        body_hash=backfill.body_hash(getattr(mine, "body", "")),
+        hold=hold_label if isinstance(hold_label, str) else "",
+    )
+    return backfill.why_line(
+        ticket,
+        config,
+        free_slots=free_slots,
+        startable_exists=_last_backfill_standdown(),
+        branch_ok=branch_ok,
+        claimed_areas=claimed,
+        used_today=used,
+        duplicate_keys=duplicate_keys,
+        hold_label=hold_label,
+    )
 
 
 def production_seams():
