@@ -124,6 +124,31 @@ class HubProbe(NamedTuple):
     hub_schema: int = 0
 
 
+class ServeSnapshot(NamedTuple):
+    """The served snapshot's build cost, gathered once by production.
+
+    `build_s` is the last background build's duration, `age_s` the age
+    the server is serving at, `error` the last rebuild failure while
+    the server keeps serving the last good build (None when the last
+    rebuild succeeded). Tests inject values; only production probes
+    the local health route.
+    """
+
+    build_s: float | None
+    age_s: float | None
+    error: str | None
+
+
+#: Seconds a snapshot build may take before the `serve-snapshot` row
+#: warns: the TUI names its own read time past this bound, so a slower
+#: build means a slow dashboard, never just a number.
+SERVE_SNAPSHOT_WARN_S = 2.0
+
+#: Seconds the doctor waits for the local serve health route: a bound
+#: on the report, never a second slow read beside the server's own.
+SERVE_SNAPSHOT_TIMEOUT_S = 2.0
+
+
 class HubAuth(NamedTuple):
     """This host's hub token file, gathered once by production, as data.
 
@@ -237,6 +262,10 @@ class Env(NamedTuple):
     #: The hub version probe. None means the caller has no reading, and
     #: then the report carries no `hub` row.
     hub_probe: HubProbe | None = None
+    #: The serve-snapshot reading: the probed `/v1/health` build cost,
+    #: or the exception reading it raised. None means the caller has
+    #: no reading, and then the report carries no `serve-snapshot` row.
+    serve_snapshot_view: ServeSnapshot | Exception | None = None
     #: The profile readings. None means the caller has no reading, and
     #: then the report carries no profile row.
     profile_state: ProfileState | None = None
@@ -693,6 +722,52 @@ def _check_readers(errors: Sequence[tuple[str, str, str]]) -> list[Check]:
             )
         )
     return named
+
+
+def check_serve_snapshot(view: ServeSnapshot | Exception | None) -> list[Check]:
+    """The `serve-snapshot` row, pure over the probed health reading.
+
+    None means the caller has no reading (the server is not running
+    under this report): no row. An exception is one failing row: the
+    health route answered wrongly. A build slower than
+    `SERVE_SNAPSHOT_WARN_S` warns with its duration, and a served
+    stale build warns with the rebuild failure, so a 6 s build reads
+    as slow, never as unreachable. Anything else reads ok with the
+    build time and the served age.
+    """
+    if view is None:
+        return []
+    if isinstance(view, Exception):
+        return [
+            Check(
+                "serve-snapshot",
+                "fail",
+                f"serve health unreadable: {view}",
+                "check that `korapy serve` is running and serves `/v1/health`",
+            )
+        ]
+    build = f"{view.build_s:.3f} s" if view.build_s is not None else "unknown"
+    age = f"{view.age_s:.0f} s" if view.age_s is not None else "unknown"
+    if view.error is not None:
+        return [
+            Check(
+                "serve-snapshot",
+                "warn",
+                f"serving last good build (age {age}) while the rebuild fails: {view.error}",
+                "check the server log; the next background rebuild retries",
+            )
+        ]
+    if view.build_s is not None and view.build_s > SERVE_SNAPSHOT_WARN_S:
+        return [
+            Check(
+                "serve-snapshot",
+                "warn",
+                f"snapshot build {build} is slower than the {SERVE_SNAPSHOT_WARN_S} s read bound",
+                "profile the snapshot build and bound the slow sections;"
+                " `serve.snapshot_ttl_s` only spaces rebuilds",
+            )
+        ]
+    return [Check("serve-snapshot", "ok", f"snapshot build {build}, serving age {age}", "")]
 
 
 def check_quota(view: Mapping[str, object] | Exception | None) -> list[Check]:
@@ -2517,6 +2592,7 @@ def run_checks(env: Env, *, now: float | None = None) -> list[Check]:
         *_check_resources(env),
         *_check_hub_auth(env.hub_url, env.hub_auth),
         *_check_hub(env.hub_url, env.hub_probe),
+        *check_serve_snapshot(env.serve_snapshot_view),
         *(
             check_profiles(env.profile_state, env.dep_results)
             if env.profile_state is not None
@@ -4115,6 +4191,72 @@ def _typed_version_refusal(err: urllib.error.HTTPError) -> HubProbe | None:
     return None
 
 
+def _serve_health_reader(addr, timeout):
+    """The local `/v1/health` document from a loopback serve.
+
+    The production health read behind `load_serve_snapshot_view`;
+    tests inject `fetch` instead. Raises `OSError` when no server
+    listens (or the read times out) and `ValueError` when the route
+    answers wrongly, so the loader maps silence to no row and a wrong
+    answer to a failing one, never a traceback.
+    """
+    import http.client
+    import json as json_mod
+
+    host, port = addr
+    if ":" in str(host) and not str(host).startswith("["):
+        host = f"[{host}]"
+    conn = http.client.HTTPConnection(str(host), int(port), timeout=timeout)
+    try:
+        conn.request("GET", "/v1/health", headers={"Accept": "application/json"})
+        resp = conn.getresponse()
+        status, raw = resp.status, resp.read(65536)
+    finally:
+        conn.close()
+    if status != 200:
+        raise ValueError(f"serve health answered HTTP {status}")
+    try:
+        payload = json_mod.loads(raw.decode("utf-8"))
+    except ValueError as err:
+        raise ValueError(f"serve health is not JSON: {err}") from err
+    if not isinstance(payload, dict):
+        raise ValueError("serve health is not a JSON object")
+    return payload
+
+
+def load_serve_snapshot_view(resolved, fetch=None):
+    """The serve-snapshot reading, or None without a local server.
+
+    Probes the loopback `/v1/health` the resolved `serve.bind` and
+    `serve.port` name: refusal or timeout reads None (no row, like an
+    unconfigured hub), a wrong answer returns the exception (a failing
+    row). Only the CLI calls this with the default reader; tests pass
+    `fetch` or inject the view directly.
+    """
+    if resolved is None:
+        return None
+    try:
+        addr = (resolved["serve.bind"], resolved["serve.port"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    reader = fetch if fetch is not None else _serve_health_reader
+    try:
+        payload = reader(addr, SERVE_SNAPSHOT_TIMEOUT_S)
+    except OSError:
+        return None
+    except Exception as err:  # noqa: BLE001 - a wrong answer is report data, never a traceback
+        return err
+    if isinstance(payload, Exception):
+        return payload
+    if not isinstance(payload, dict):
+        return ValueError("serve health is not a JSON object")
+    return ServeSnapshot(
+        build_s=payload.get("snapshot_build_s"),
+        age_s=payload.get("snapshot_age_s"),
+        error=payload.get("snapshot_error"),
+    )
+
+
 def load_hub_probe(url: str | None, token: str | None) -> HubProbe | None:
     """Probe the hub's version route once, or None without a hub.
 
@@ -4320,6 +4462,7 @@ def production_env() -> Env:
     hub_token = read_hub_token() if hub_url else None
     hub_auth = load_hub_auth(hub_url)
     hub_probe = load_hub_probe(hub_url, hub_token)
+    serve_snapshot_view = load_serve_snapshot_view(resolved)
     hygiene_error, hygiene_uncovered, hygiene_shadowed = load_hygiene_view(settings_error)
     hygiene_root_owned = load_root_owned_view(settings_error)
     profile_state = load_profile_state(resolved, settings_error)
@@ -4380,6 +4523,7 @@ def production_env() -> Env:
         hub_url=hub_url or None,
         hub_auth=hub_auth,
         hub_probe=hub_probe,
+        serve_snapshot_view=serve_snapshot_view,
         profile_state=profile_state,
         quota_view=load_quota_view(resolved),
         github_transport=github_transport,

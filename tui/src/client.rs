@@ -15,10 +15,14 @@ use crate::model::{PeekDoc, PeekResponse, Snapshot, VersionDoc};
 
 /// The body cap: the largest reply the client will read.
 pub const BODY_CAP: usize = 512 * 1024;
+/// Connect timeout in seconds for every call (`--connect-timeout-s`).
+pub const CONNECT_TIMEOUT_S: u64 = 3;
+/// Read timeout in seconds for every call (`--read-timeout-s`).
+pub const READ_TIMEOUT_S: u64 = 5;
 /// Connect timeout for every call.
-pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(CONNECT_TIMEOUT_S);
 /// Read timeout for every call.
-pub const READ_TIMEOUT: Duration = Duration::from_secs(5);
+pub const READ_TIMEOUT: Duration = Duration::from_secs(READ_TIMEOUT_S);
 
 /// The raw answer to one GET: status, headers, capped body.
 pub type RawResponse = (u16, Vec<(String, String)>, Vec<u8>);
@@ -26,10 +30,12 @@ pub type RawResponse = (u16, Vec<(String, String)>, Vec<u8>);
 /// What a snapshot fetch answered.
 #[derive(Debug, Clone)]
 pub enum SnapshotFetch {
-    /// A fresh document and its new ETag (when the server sent one).
+    /// A fresh document, its new ETag (when the server sent one),
+    /// and the whole-call read time in seconds for the slow-read line.
     Fresh {
         snapshot: Box<Snapshot>,
         etag: Option<String>,
+        read_s: u64,
     },
     /// 304: the server says our copy is still current.
     NotModified,
@@ -38,8 +44,15 @@ pub enum SnapshotFetch {
 /// What the client reports instead of panicking.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ClientError {
-    /// Connection refused, timeout, reset, or a 5xx / bad body.
+    /// Connection refused, timed out or reset, or a 5xx / bad body:
+    /// the server never answered at all.
     Down(String),
+    /// The server answered TCP but the reply never arrived in time:
+    /// the footer says slow with the elapsed time, never unreachable.
+    Slow { elapsed_s: u64, detail: String },
+    /// The server is up but has no build yet (503 warming): the
+    /// footer keeps waiting instead of reading down.
+    Warming,
     /// The server answered 401 (a non-loopback setup or a stray token).
     Unauthorized,
     /// The server answered 421 (non-loopback Host).
@@ -52,6 +65,10 @@ impl std::fmt::Display for ClientError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ClientError::Down(msg) => write!(f, "cannot reach the server: {msg}"),
+            ClientError::Slow { elapsed_s, detail } => {
+                write!(f, "slow server: {detail} (took {elapsed_s} s)")
+            }
+            ClientError::Warming => write!(f, "server warming up"),
             ClientError::Unauthorized => write!(f, "Wrong token: this server answered 401."),
             ClientError::Misdirected => write!(f, "server refused a non-loopback host (421)"),
             ClientError::UnexpectedNotModified => write!(f, "unexpected 304 with no ETag"),
@@ -122,7 +139,34 @@ impl Client {
         &self.addr
     }
 
+    /// Override the flag timeouts: a test or a tuned operator call.
+    pub fn with_timeouts(mut self, connect_timeout: Duration, read_timeout: Duration) -> Self {
+        self.connect_timeout = connect_timeout;
+        self.read_timeout = read_timeout;
+        self
+    }
+
+    /// The connect timeout this call uses.
+    pub fn connect_timeout(&self) -> Duration {
+        self.connect_timeout
+    }
+
+    /// The read timeout this call uses.
+    pub fn read_timeout(&self) -> Duration {
+        self.read_timeout
+    }
+
     fn get(&self, path: &str, etag: Option<&str>) -> Result<RawResponse, ClientError> {
+        // Slow versus down splits on the connect: a refused or
+        // unresolvable address never reached the server, while any
+        // failure after TCP connected means the server is up but its
+        // reply never arrived, so the footer says slow with the time
+        // the call already spent.
+        let started = std::time::Instant::now();
+        let slow = |e: std::io::Error| ClientError::Slow {
+            elapsed_s: started.elapsed().as_secs(),
+            detail: e.to_string(),
+        };
         let mut addrs = self
             .addr
             .to_socket_addrs()
@@ -134,7 +178,7 @@ impl Client {
             .map_err(|e| ClientError::Down(e.to_string()))?;
         stream
             .set_read_timeout(Some(self.read_timeout))
-            .map_err(|e| ClientError::Down(e.to_string()))?;
+            .map_err(slow)?;
         let host_header = self.addr.clone();
         let mut request = format!(
             "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\nAccept: application/json\r\n"
@@ -143,14 +187,10 @@ impl Client {
             request.push_str(&format!("If-None-Match: {tag}\r\n"));
         }
         request.push_str("\r\n");
-        stream
-            .write_all(request.as_bytes())
-            .map_err(|e| ClientError::Down(e.to_string()))?;
+        stream.write_all(request.as_bytes()).map_err(slow)?;
         let mut reader = BufReader::new(stream);
         let mut status_line = String::new();
-        reader
-            .read_line(&mut status_line)
-            .map_err(|e| ClientError::Down(e.to_string()))?;
+        reader.read_line(&mut status_line).map_err(slow)?;
         let status: u16 = status_line
             .split_whitespace()
             .nth(1)
@@ -159,9 +199,7 @@ impl Client {
         let mut headers = Vec::new();
         loop {
             let mut line = String::new();
-            reader
-                .read_line(&mut line)
-                .map_err(|e| ClientError::Down(e.to_string()))?;
+            reader.read_line(&mut line).map_err(slow)?;
             let trimmed = line.trim_end().to_string();
             if trimmed.is_empty() {
                 break;
@@ -174,7 +212,7 @@ impl Client {
         reader
             .take((BODY_CAP + 1) as u64)
             .read_to_end(&mut body)
-            .map_err(|e| ClientError::Down(e.to_string()))?;
+            .map_err(slow)?;
         if body.len() > BODY_CAP {
             return Err(ClientError::Down("body over the cap".to_string()));
         }
@@ -202,7 +240,9 @@ impl Client {
 
     /// `GET /v1/snapshot`, ETag aware: 304 keeps the current screen.
     pub fn snapshot(&self, etag: Option<&str>) -> Result<SnapshotFetch, ClientError> {
+        let started = std::time::Instant::now();
         let (status, headers, body) = self.get("/v1/snapshot", etag)?;
+        let read_s = started.elapsed().as_secs();
         match status {
             200 => {
                 let snapshot: Snapshot =
@@ -210,6 +250,7 @@ impl Client {
                 Ok(SnapshotFetch::Fresh {
                     snapshot: Box::new(snapshot),
                     etag: Self::etag_of(&headers),
+                    read_s,
                 })
             }
             // A 304 with no prior ETag answers nothing: report it
@@ -221,6 +262,9 @@ impl Client {
                     Err(ClientError::UnexpectedNotModified)
                 }
             }
+            // Warming means the server is up: keep waiting instead
+            // of reading down.
+            503 if is_warming(&body) => Err(ClientError::Warming),
             401 => Err(ClientError::Unauthorized),
             421 => Err(ClientError::Misdirected),
             _ => Err(ClientError::Down(format!("snapshot answered {status}"))),
@@ -274,6 +318,16 @@ impl Client {
             _ => Err(ClientError::Down(format!("peek answered {status}"))),
         }
     }
+}
+
+/// Whether a 503 body is the warming answer: the server is up but
+/// has no build yet. Anything else stays a plain failure.
+fn is_warming(body: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|value| value.get("error").cloned())
+        .and_then(|error| error.as_str().map(str::to_string))
+        .is_some_and(|error| error == "warming")
 }
 
 /// Strip control and escape bytes so peek text can never move the
@@ -407,7 +461,7 @@ mod tests {
         ));
         let client = Client::loopback(&addr).unwrap();
         match client.snapshot(None).unwrap() {
-            SnapshotFetch::Fresh { snapshot, etag } => {
+            SnapshotFetch::Fresh { snapshot, etag, .. } => {
                 assert_eq!(snapshot.schema_version, 10);
                 assert_eq!(etag.as_deref(), Some("\"abc\""));
             }
@@ -536,9 +590,97 @@ mod tests {
     }
 
     #[test]
-    fn a_peek_server_that_never_replies_reads_as_down() {
+    fn timeouts_are_flags_with_documented_defaults() {
+        assert_eq!(CONNECT_TIMEOUT_S, 3);
+        assert_eq!(READ_TIMEOUT_S, 5);
+        let client = Client::loopback("127.0.0.1:8420")
+            .unwrap()
+            .with_timeouts(Duration::from_secs(1), Duration::from_secs(2));
+        assert_eq!(client.connect_timeout(), Duration::from_secs(1));
+        assert_eq!(client.read_timeout(), Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_stalled_snapshot_reads_as_slow_with_the_elapsed_time() {
+        // The server accepts and then stays silent: the read timeout
+        // bounds the call and the footer says slow, never unreachable.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap().to_string();
+        let handle = thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                if line.trim_end().is_empty() {
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_secs(30));
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
+        });
+        let client = Client::loopback(&addr)
+            .unwrap()
+            .with_timeouts(Duration::from_secs(3), Duration::from_millis(300));
+        match client.snapshot(None).unwrap_err() {
+            ClientError::Slow { elapsed_s, .. } => {
+                assert!(elapsed_s < 10, "the slow read names its elapsed time");
+            }
+            other => panic!("a stalled read is slow, never unreachable, got {other:?}"),
+        }
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_refused_server_stays_unreachable_not_slow() {
+        let client = Client::loopback("127.0.0.1:1").unwrap();
+        assert!(matches!(
+            client.version().unwrap_err(),
+            ClientError::Down(_)
+        ));
+    }
+
+    #[test]
+    fn a_warming_server_reads_as_warming() {
+        let body = "{\"error\": \"warming\"}";
+        let (addr, handle) = fake_server(response(
+            "503 Service Unavailable",
+            &[("Content-Type", "application/json"), ("Retry-After", "1")],
+            body,
+        ));
+        let client = Client::loopback(&addr).unwrap();
+        assert_eq!(client.snapshot(None).unwrap_err(), ClientError::Warming);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_ready_snapshot_carries_its_read_time() {
+        let body = r#"{"schema_version":10,"needs_you":{"items":[],"verdict":{"sentence":"Nothing needs you (0 running, 0 waiting, 0 held)."}}}"#;
+        let (addr, handle) = fake_server(response(
+            "200 OK",
+            &[("Content-Type", "application/json"), ("ETag", "\"abc\"")],
+            body,
+        ));
+        let client = Client::loopback(&addr).unwrap();
+        match client.snapshot(None).unwrap() {
+            SnapshotFetch::Fresh { read_s, .. } => {
+                assert!(read_s < 5, "a loopback read takes well under 5 s");
+            }
+            SnapshotFetch::NotModified => panic!("expected a fresh body"),
+        }
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_peek_server_that_never_replies_reads_as_slow() {
         // The server accepts and then stays silent: the read timeout
         // bounds the call and the pane degrades instead of hanging.
+        // A stall is slow, never unreachable: the server answered TCP.
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let addr = listener.local_addr().unwrap().to_string();
         let handle = thread::spawn(move || {
@@ -562,7 +704,7 @@ mod tests {
         let client = Client::loopback(&addr).unwrap();
         assert!(matches!(
             client.peek("repo-a", 41, Some("worker"), None).unwrap_err(),
-            ClientError::Down(_)
+            ClientError::Slow { .. }
         ));
         handle.join().unwrap();
     }

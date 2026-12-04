@@ -2743,9 +2743,13 @@ function markOffline(needsToken) {
 
 // Consecutive snapshot-poll failures, for the capped backoff in
 // api.js: a good poll resets, every other outcome counts, so a down
-// server or a wrong token polls less often until it recovers.
+// server or a wrong token polls less often until it recovers. The
+// last served ETag rides the next poll, so an unchanged snapshot
+// answers 304 with no body; a warming server (503 before the first
+// build lands) counts as neither success nor failure.
 let pollFailures = 0;
 let pollTimer = null;
+let snapshotEtag = null;
 
 function schedulePoll() {
   if (pollTimer !== null) {
@@ -2766,6 +2770,15 @@ async function pollTick() {
   }
 }
 
+// The served build's age in whole seconds, from the `Age`
+// header the server stamps on every snapshot answer, so old builds
+// read as old instead of passing for current.
+function servedAge(res) {
+  const raw = res.headers.get("Age");
+  const age = Number.parseInt(raw, 10);
+  return Number.isFinite(age) && age >= 0 ? age : 0;
+}
+
 async function poll() {
   let res;
   try {
@@ -2773,6 +2786,9 @@ async function poll() {
     const token = readToken();
     if (token) {
       headers["Authorization"] = "Bearer " + token;
+    }
+    if (snapshotEtag !== null) {
+      headers["If-None-Match"] = snapshotEtag;
     }
     res = await fetch("/v1/snapshot", { headers });
   } catch {
@@ -2784,6 +2800,23 @@ async function poll() {
     pollFailures += 1;
     markOffline(true);
     showToken("This server needs a token.");
+    return;
+  }
+  // Warming means the server is up but has no build yet: keep the
+  // waiting screen without counting a failure, exactly like the
+  // TUI keeps waiting instead of reading down.
+  if (res.status === 503) {
+    return;
+  }
+  // An unchanged snapshot keeps the screen: reset the failures,
+  // take the served age, and skip the body there is none of.
+  if (res.status === 304) {
+    pollFailures = 0;
+    state.ageS = servedAge(res);
+    state.offline = false;
+    state.needsToken = false;
+    renderFreshness();
+    renderOffline();
     return;
   }
   if (!res.ok) {
@@ -2806,9 +2839,13 @@ async function poll() {
     return;
   }
   pollFailures = 0;
+  const etag = res.headers.get("ETag");
+  if (typeof etag === "string" && etag !== "") {
+    snapshotEtag = etag;
+  }
   state.doc = doc;
   state.snapshotNowS = nowS;
-  state.ageS = 0;
+  state.ageS = servedAge(res);
   state.offline = false;
   state.needsToken = false;
   hideToken();

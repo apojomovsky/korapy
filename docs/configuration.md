@@ -435,7 +435,7 @@ what it means. Do not edit this table by hand.
 | `serve.max_streams` | `20` | concurrent stream connections before the server sheds with 503 |
 | `serve.origins` | `[]` | dashboard origins allowed cross-origin (exact match, never *) |
 | `serve.port` | `8420` | port to bind (default 8420, a fixed unprivileged port with no common clash; 0 picks a free port for a second or throwaway instance) |
-| `serve.snapshot_ttl_s` | `2` | seconds one built snapshot is shared between requests |
+| `serve.snapshot_ttl_s` | `2` | seconds between background snapshot rebuilds; every request serves the last good build instantly and says how old it is |
 | `serve.tail_max` | `200` | maximum activity lines one tail read returns |
 | `starvation.passes` | `3` | consecutive pressuring passes before the watchdog calls the fleet starved (a pass pressures while startable work waits and the live count stays below the smaller of the cap and the waiting count) |
 | `starvation.renotify` | `7200` | seconds between starvation notifications while one episode stays active |
