@@ -10,12 +10,15 @@ the doc in the order the ticket names them. Reading the file touches
 nothing outside the tree.
 """
 
+import json
 import re
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 DOC = ROOT / "docs" / "20-tui-dashboard.md"
+WORDS = ROOT / "src" / "korapy" / "web" / "next" / "words.js"
+FIXTURE = ROOT / "docs" / "assets" / "dashboard-fixture.json"
 
 #: Boxed-ledger lines start with one of these; title, verdict, chip,
 #: strip and hint lines are unboxed and only need to fit.
@@ -158,6 +161,39 @@ class LedgerDocContent(unittest.TestCase):
 
     def test_the_server_owns_counts_and_options(self):
         self.assertIn("never counts what the server did not send", self.flat)
+
+    def test_the_never_derive_rule_names_only_served_agent_fields(self):
+        """Low 1196/1: the snapshot sends no `stale` or `confidence` key.
+
+        Agent rows carry `state` (which may read `stale`); `confidence`
+        lives only in the board store, out of version 1 scope. Naming
+        either as a server-sent agent field sends the T1 implementer
+        at a fixture that has neither key.
+        """
+        fixture = json.loads(FIXTURE.read_text(encoding="utf-8"))
+        keys = set()
+        for row in fixture["agents"]:
+            keys.update(row)
+        self.assertIn("state", keys)
+        self.assertNotIn("stale", keys)
+        self.assertNotIn("confidence", keys)
+        self.assertNotIn("`stale` and confidence facts", self.flat)
+        self.assertIn("`state` (which may read `stale`)", self.flat)
+
+    def test_the_pipeline_strip_prints_the_stage_words(self):
+        """Low 1196/2: counts print `in review`, never a renamed `review`.
+
+        The stage word is `in review` (`STAGES` in `words.js`, docs/05
+        tickets section), and the doc's own section 2.3 rule renames no
+        field on the way to the screen.
+        """
+        self.assertIn('"in review"', WORDS.read_text(encoding="utf-8"))
+        strip = [line for line in self.text.splitlines() if "queued" in line]
+        self.assertTrue(strip)
+        for line in strip:
+            with self.subTest(line=line[:24]):
+                self.assertIn("in review", line)
+                self.assertIsNone(re.search(r"(?<!in )review \d", line))
 
 
 if __name__ == "__main__":
