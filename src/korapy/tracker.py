@@ -215,6 +215,10 @@ class TrackerItem(NamedTuple):
     # reads the merge time, not the last activity, so a comment after
     # the merge never re-arms the withdrawal.
     merged_at: float = 0.0
+    # Epoch seconds of the ticket's creation, else 0.0: the timeline
+    # reads the filed time from here, never from a sync stamp. A
+    # missing or null creation stamp reads as unknown, never a guess.
+    created_at: float = 0.0
 
 
 class PullsIndex(NamedTuple):
