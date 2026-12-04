@@ -369,6 +369,17 @@ class UnchangedSkipTest(unittest.TestCase):
             self.assertEqual(single_issue_numbers(run), ["1"])
             self.assertEqual(found[0].title, "Title 1")
 
+    def test_missing_issue_time_with_kind_mismatched_row_reads_live(self):
+        # A row of the other kind never covers the node: the kind check
+        # returns before the issue-time check, so the gate is skipped
+        # and the item reads live instead of failing closed.
+        run = BoardFakeRun()
+        rest_issue(run, 1, updated_at=ISSUE_T)
+        stored = {(REPO, 1): stored_row(1, kind="pr")}
+        found, _ = poll_with(run, [item_node(1, repo=REPO, updated=ISSUE_T)], stored)
+        self.assertEqual(single_issue_numbers(run), ["1"])
+        self.assertEqual(found[0].title, "Title 1")
+
 
 class QuietPassBudgetTest(unittest.TestCase):
     """A quiet 400-item board pass costs a constant number of REST calls.
@@ -637,6 +648,22 @@ class SnapshotWiringTest(unittest.TestCase):
         self.assertEqual(reader.calls[0]["stored"], None)
         self.assertEqual(result.errors, ())
         self.assertEqual(result.items_seen, 1)
+
+    def test_seed_forks_ignores_low_level_snapshot_read_failure(self):
+        # The fork seeding reads the same snapshot: a low-level sqlite
+        # failure seeds nothing instead of crashing the step with a
+        # traceback. The tracker double exposes the seam, so the
+        # widened except in _seed_forks itself is what returns quietly.
+        self.seed(1, T0)
+        broken = _FailingSnapshotStore(self.store, sqlite3.DatabaseError("disk I/O error"))
+        seeded = {}
+
+        class SeedingTracker:
+            def seed_forks(self, known):
+                seeded.update(known)
+
+        sync._seed_forks(broken, SeedingTracker(), SYNC_REPO)
+        self.assertEqual(seeded, {})
 
     def test_stale_pr_on_cold_reader_rereads_the_fork_flag_live(self):
         other = "example/other"
