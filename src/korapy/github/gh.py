@@ -616,7 +616,8 @@ class GraphqlPacer:
                 raise GhError(
                     "unavailable",
                     f"GraphQL pacing: {cost:g} points unavailable for "
-                    f"{waited + wait:.0f}s; retry later",
+                    f"{waited + wait:.0f}s; retry later "
+                    f"(loop share exhausted, shared bucket empty)",
                 )
             nap = min(wait, _PACING_NAP_S)
             self.sleep(nap)

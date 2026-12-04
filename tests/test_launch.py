@@ -4207,6 +4207,28 @@ class ProfileTrackerCallerTagTest(unittest.TestCase):
             self.assertIs(launchcli._profile_tracker(seams, args, tgt), sentinel)
         self.assertEqual(seen.get("caller"), "launch")
 
+    def test_profile_tracker_draws_the_agent_share(self):
+        from korapy import trackers
+        from korapy.github import gh
+
+        seen = {}
+        sentinel = object()
+
+        def fake_trackers(root, names, **kwargs):
+            seen.update(kwargs)
+            return ({names[0]: SimpleNamespace(tracker=sentinel)}, None)
+
+        seams = SimpleNamespace(tracker=None)
+        args = SimpleNamespace(profile=None)
+        tgt = SimpleNamespace(
+            resolved=SimpleNamespace(profiles={"default": {}}),
+            root="ops-root",
+            repo="repo",
+        )
+        with mock.patch.object(trackers, "production_trackers", side_effect=fake_trackers):
+            self.assertIs(launchcli._profile_tracker(seams, args, tgt), sentinel)
+        self.assertEqual(seen.get("priority"), gh.AGENT_PRIORITY)
+
 
 if __name__ == "__main__":
     unittest.main()

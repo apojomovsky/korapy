@@ -391,7 +391,9 @@ def _production_tracker(root, repo):
 
     The call log tag is `profile`, apart from the drive loop's own
     `drive`, so `gh-calls` attributes the `show --ticket` re-read on
-    its own, the way the launch re-read logs `launch`.
+    its own, the way the launch re-read logs `launch`. The re-read is
+    productive, so it draws the agent class, spending the reserve the
+    loop's own reads stop at.
     """
     if root is None:
         raise profiles.ProfileError(
@@ -399,9 +401,10 @@ def _production_tracker(root, repo):
             "run it inside a project clone"
         )
     from korapy import trackers, worktrees
+    from korapy.github import gh
 
     mapping, problem = trackers.production_trackers(
-        root, [repo], git=worktrees.git, caller="profile"
+        root, [repo], git=worktrees.git, caller="profile", priority=gh.AGENT_PRIORITY
     )
     if problem is not None:
         raise profiles.ProfileError(f"show: {problem}")
