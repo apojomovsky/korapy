@@ -128,17 +128,18 @@ ALLOWED = {
     # The host caps live in settings; the admit verdict itself is pure.
     "admission": {"settings"},
     # The board hold label lives in settings; the predicate is pure.
-    # The held-ticket attention rows read the effective priority
-    # through board and the rank bar from the shared tracker
-    # vocabulary; both stay function-deferred, so hold still loads
+    # The held-ticket attention rows read the priority class through
+    # the one resolver in the shared tracker vocabulary (and the rank
+    # bar from it); both stay function-deferred, so hold still loads
     # without the GitHub adapters.
-    "hold": {"settings", "board", "tracker"},
+    "hold": {"settings", "tracker"},
     # The freshness default lives in accounts, the gate knobs in
     # settings; the provider and role states are pure.
     "quota": {"accounts", "settings"},
     # The loader seam runs through accounts; the policy view reads
-    # board items without calling the tracker.
-    "eligibility": {"accounts", "board"},
+    # board items through the one priority-class resolver in the
+    # shared tracker vocabulary, so bare-low labels resolve there.
+    "eligibility": {"accounts", "board", "tracker"},
     # Request types come from eligibility; ranks and labels follow the
     # shared tracker vocabulary.
     "policies": {"eligibility", "tracker"},

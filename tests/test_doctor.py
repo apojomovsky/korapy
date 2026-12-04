@@ -1953,6 +1953,93 @@ class BackfillDuplicates(unittest.TestCase):
         self.assertEqual(doctor.exit_code(checks), 1)
 
 
+def conflict_store_with(directory, *specs):
+    """A temp store holding open rows: specs are (number, labels, priority[, extra])."""
+    from korapy import board as store
+
+    handle = open_temp_store(directory)
+    try:
+        for spec in specs:
+            number, labels, priority = spec[0], spec[1], spec[2]
+            extra = spec[3] if len(spec) > 3 else {}
+            handle.upsert_item(
+                store.Item(
+                    repo="app",
+                    number=number,
+                    author="op",
+                    state="open",
+                    labels=list(labels),
+                    priority=priority,
+                    title=f"Finding {number}",
+                    body=f"body {number}",
+                    tracker_updated_at=NOW,
+                    extra=dict(extra),
+                ),
+                operators=["op"],
+                now=NOW,
+            )
+    finally:
+        handle.close()
+
+
+def conflict_row(checks):
+    return next(check for check in checks if check.name == "priority-labels")
+
+
+class PriorityLabels(unittest.TestCase):
+    def test_no_reading_means_no_row(self):
+        self.assertNotIn("priority-labels", names(doctor.run_checks(env())))
+
+    def test_conflicting_labels_warn_once_naming_the_ticket(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-conflict-") as directory:
+            conflict_store_with(
+                directory,
+                (7, ["hold", "low"], ""),
+                (8, ["hold", "priority:low", "low"], "low"),
+                (9, ["hold", "priority:normal", "low"], "normal"),
+            )
+            checks = doctor.run_checks(held_env(directory), now=NOW)
+        row = conflict_row(checks)
+        self.assertEqual(row.status, "warn")
+        self.assertIn("app#9", row.detail)
+        self.assertIn("priority:normal", row.detail)
+        self.assertEqual(doctor.exit_code(checks), 0)
+
+    def test_no_conflict_reads_ok(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-conflict-") as directory:
+            conflict_store_with(
+                directory,
+                (7, ["hold", "low"], ""),
+                (8, ["hold", "priority:low", "low"], "low"),
+            )
+            checks = doctor.run_checks(held_env(directory), now=NOW)
+        row = conflict_row(checks)
+        self.assertEqual(row.status, "ok")
+        self.assertEqual(doctor.exit_code(checks), 0)
+
+    def test_board_rank_override_warns_with_the_resolved_class(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-conflict-") as directory:
+            conflict_store_with(
+                directory,
+                (7, ["hold", "low"], "", {"priority": "high"}),
+            )
+            checks = doctor.run_checks(held_env(directory), now=NOW)
+        row = conflict_row(checks)
+        self.assertEqual(row.status, "warn")
+        self.assertIn("app#7", row.detail)
+        self.assertIn("resolves to 'high'", row.detail)
+        self.assertEqual(doctor.exit_code(checks), 0)
+
+    def test_unreadable_store_fails(self):
+        def broken():
+            raise OSError("no store")
+
+        checks = doctor.run_checks(held_env("unused", board_open_store=broken), now=NOW)
+        row = conflict_row(checks)
+        self.assertEqual(row.status, "fail")
+        self.assertEqual(doctor.exit_code(checks), 1)
+
+
 def backfill_view(**overrides):
     view = {
         "enabled": True,
