@@ -189,6 +189,24 @@ class GuideTest(unittest.TestCase):
             with self.subTest(snippet=snippet):
                 self.assertIn(snippet, self.text)
 
+    def test_the_guide_states_the_fresh_starts_cap_rule(self):
+        flat = " ".join(self.text.split())
+        for snippet in (
+            "only `start` and `research` launches count",
+            "never a resume, fix, review or restart",
+            "plans never count",
+            "`0` disables",
+            "quota gate and the host budget are the real brakes",
+        ):
+            with self.subTest(snippet=snippet):
+                self.assertIn(snippet, flat)
+        for stale in (
+            "real starts per UTC calendar day",
+            "Resumes and plans never count toward it",
+        ):
+            with self.subTest(stale=stale):
+                self.assertNotIn(stale, flat)
+
     def test_the_guide_documents_the_repo_rename_verb(self):
         self.assertNotIn("There is no rename verb", self.text)
         for snippet in (
