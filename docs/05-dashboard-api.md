@@ -35,7 +35,7 @@ touched by a read (section 6).
 ## 1. What the API serves, and what it does not
 
 The single source of truth is the `korapy snapshot --json` document
-(schema version 11 today): `schema_version`, `fleet_header` (host, now,
+(schema version 12 today): `schema_version`, `fleet_header` (host, now,
 `tz_offset_s` and `now_iso` carrying the machine's local offset, `stale_s`
 carrying the registry's quiet bound in seconds, the bound the `status`
 word reads,
@@ -56,7 +56,13 @@ while a silent, idle row past `registry.stale_s` reads `stalled`, so
 a long suite shows what it runs, never stalled), `tickets` rows
 (repo, number, title, project, pipeline `stage`, `round`, open
 `blocked_by` refs, linked `pull`, `since`, the drive's latest `wait`,
-board `board_status` with `board_matches`),
+board `board_status` with `board_matches`), `pipeline` (the pipeline
+counts as one object: `total` per stage plus `by_project` per
+project per stage, each keyed by the seven `tickets.STAGES` words in
+pipeline order and computed once by `tickets.pipeline_counts` over
+the tickets rows, so both dashboards read the same field instead of
+counting rows; it mirrors the tickets error body when the rows never
+built),
 `quota` (per
 provider state, windows, read_at, stale, mark, reader, error, plus the
 honest-panel facts `source`, `read_failed` and `error_trimmed`),
@@ -187,7 +193,7 @@ the snapshot only summarizes:
   over the journal, the event queue, and a snapshot generation
   counter. The `events` and `journal` topics follow one project
   (`?project=`); without it only `snapshot` streams.
-- `GET /v1/version`: `{api: 1, schema_version: 11}` for change
+- `GET /v1/version`: `{api: 1, schema_version: 12}` for change
   detection (section 4).
 - `GET /v1/health`: `{ok, host, now, uptime_s, requests_total,
   requests_304, degraded}` where `ok` is false exactly when
@@ -250,15 +256,30 @@ items, which name no ticket), `ref` (`repo#n`, or the check name for
 doctor items), `title`, `why` (the cause in one sentence), `do` (what
 to do in one sentence), `since` (epoch seconds behind the item, null
 when the cause carries no time: decisions, limit waits and doctor
-rows), and `link` (the hash route that shows the cause: the ticket
+rows), `link` (the hash route that shows the cause: the ticket
 detail `#/t/<repo>/<n>`, the agent pane `#/a/<id>`, or `#/limits` for
-limits and doctor rows).
+limits and doctor rows), and `url` (the ticket's address on the
+forge, built by the tracker adapter and cleaned like every external
+string; empty on doctor items, which name no ticket, and on items
+whose ticket carries no address on file). Decision items also carry
+`options` (the parsed `Options:` block as a list of `{number, text,
+recommended}`, empty on label-sourced decisions) and
+`options_problems` (the block's data problems: a skipped line, an
+empty option, an extra `(recommended)` marker, options past the
+sixth; empty when the block parsed clean; problems ride only emitted
+items, so a malformed-only block with no label lists nothing).
 
 The kinds, each from local evidence only, never a GitHub call:
 
 - `decision`: an open ticket with an Options block (an `Options:` line
   followed by numbered options, with a `(recommended)` marker when the
-  author names one) or the needs-decision label. The loop will not
+  author names one; the block scans the body, then the comments, and
+  the first block yielding an option wins, so a stale body header
+  cannot shadow a valid comment block; parsed once by
+  `needsyou.parse_options`, which also reads comment bodies for
+  callers that pass them, though the snapshot stays offline and
+  reads the body only)
+  or the needs-decision label. The loop will not
   start it; only the human's answer moves it.
 - `agent-lost`: a stale registry entry (the process is gone, no exit
   recorded). The `why` adds that the ticket is still claimed, so

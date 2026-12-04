@@ -292,35 +292,32 @@ pub fn starts_line(snapshot: &Snapshot) -> Option<String> {
     Some(words::starts_line(&today, &max))
 }
 
-/// The pipeline counts from the tickets stages, in `STAGES` pipeline
-/// order. A stage the table never saw counts nowhere, never as a
-/// guessed row. An unreadable or missing tickets section reads as
-/// the no-reading value, never as guessed counts.
+/// The pipeline counts from the server's pipeline section, in
+/// `STAGES` pipeline order. The server computes the counts once and
+/// the terminal reads the same field as the web dashboard, never
+/// counting rows itself, so no count shows that the server did not
+/// send. A stage the server never saw reads nowhere, never as a
+/// guessed row. A missing, errored or partial section reads as the
+/// no-reading value, never as guessed counts.
 pub fn pipeline_line(snapshot: &Snapshot) -> String {
-    let rows = match snapshot.tickets.as_ref() {
-        Some(Section::Data(value)) => value.as_array(),
+    let not_reported = format!("{}: {}", words::PIPELINE_LABEL, words::NOT_REPORTED);
+    let total = match snapshot.pipeline.as_ref() {
+        Some(Section::Data(value)) => value.get("total"),
         _ => None,
     };
-    let Some(rows) = rows else {
-        return format!("{}: {}", words::PIPELINE_LABEL, words::NOT_REPORTED);
+    let Some(total) = total.and_then(|total| total.as_object()) else {
+        return not_reported;
     };
     // Sized from the stages table, never a second literal: a new
-    // stage compiles into a wider count, and `zip` can never drop it.
-    let mut counts = vec![0u64; words::STAGES.len()];
-    for row in rows {
-        let stage = row
-            .get("stage")
-            .and_then(|stage| stage.as_str())
-            .unwrap_or("");
-        if let Some(index) = words::STAGES.iter().position(|known| *known == stage) {
-            counts[index] += 1;
+    // stage compiles into a wider read, and an unknown sent stage
+    // counts nowhere.
+    let mut parts = Vec::with_capacity(words::STAGES.len());
+    for stage in words::STAGES {
+        match total.get(stage).and_then(|value| value.as_u64()) {
+            Some(count) => parts.push(format!("{stage} {count}")),
+            None => return not_reported,
         }
     }
-    let parts: Vec<String> = words::STAGES
-        .iter()
-        .zip(counts)
-        .map(|(stage, count)| format!("{stage} {count}"))
-        .collect();
     format!("{}: {}", words::PIPELINE_LABEL, parts.join(" "))
 }
 
@@ -690,12 +687,9 @@ mod t4_tests {
     }
 
     #[test]
-    fn pipeline_line_ignores_stages_the_table_never_saw() {
+    fn pipeline_line_ignores_stages_the_server_never_saw() {
         let mut value = fixture_value();
-        value["tickets"]
-            .as_array_mut()
-            .unwrap()
-            .push(serde_json::json!({"stage": "limbo"}));
+        value["pipeline"]["total"]["limbo"] = serde_json::json!(9);
         let doc: Snapshot = serde_json::from_value(value).expect("unknown stage parses");
         assert_eq!(
             pipeline_line(&doc),
@@ -705,19 +699,36 @@ mod t4_tests {
     }
 
     #[test]
-    fn errored_tickets_read_as_no_pipeline_reading() {
-        let doc = fixture_with("tickets", serde_json::json!({"error": "boom"}));
+    fn an_unreadable_pipeline_reads_as_no_reading() {
+        let doc = fixture_with("pipeline", serde_json::json!({"error": "boom"}));
         assert_eq!(
             pipeline_line(&doc),
             "pipeline: not reported",
             "no guessed counts on an unreadable pipeline"
         );
         let mut missing = fixture_snapshot();
-        missing.tickets = None;
+        missing.pipeline = None;
         assert_eq!(
             pipeline_line(&missing),
             "pipeline: not reported",
             "no guessed counts on a missing pipeline"
+        );
+    }
+
+    #[test]
+    fn a_partial_pipeline_reads_as_no_reading() {
+        // A total missing one stage is not a count the server sent:
+        // the line reads as no reading instead of guessing the gap.
+        let mut value = fixture_value();
+        value["pipeline"]["total"]
+            .as_object_mut()
+            .unwrap()
+            .remove("queued");
+        let doc: Snapshot = serde_json::from_value(value).expect("partial pipeline parses");
+        assert_eq!(
+            pipeline_line(&doc),
+            "pipeline: not reported",
+            "no guessed counts on a partial pipeline"
         );
     }
 

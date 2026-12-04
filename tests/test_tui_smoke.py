@@ -49,7 +49,7 @@ class StubHandler(http.server.BaseHTTPRequestHandler):
 
     server_version = "stub"
     snapshot_body = FIXTURE.read_bytes()
-    version_body = b'{"api":1,"schema_version":11}'
+    version_body = b'{"api":1,"schema_version":12}'
     peek_body = (
         b'{"peek": {"state": "ready", "lines": [{"at": "t", "text": "x"}], "truncated": false}}'
     )
