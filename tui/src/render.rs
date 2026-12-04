@@ -324,16 +324,17 @@ fn draw_agent(frame: &mut ratatui::Frame<'_>, app: &App, ascii: bool, width: u16
 /// lines fold onto the rows below instead. Only a word longer than
 /// the width itself is cut, marked with the shared cut marker. The
 /// line carries no control bytes (the builder cleans every part),
-/// so cells count straight.
+/// so cells count straight. Widths go through
+/// [`crate::table::display_width`], the one display-column ruler.
 fn wrap_detail_line(line: &str, width: u16, ascii: bool) -> Vec<String> {
-    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+    use unicode_width::UnicodeWidthChar;
     let width = (width as usize).max(1);
     let mut rows = vec![String::new()];
     let mut taken = 0usize;
     // A blank line stays one blank row; leading and repeated spaces
     // never open empty rows.
     for word in line.split(' ').filter(|word| !word.is_empty()) {
-        let cells = UnicodeWidthStr::width(word);
+        let cells = crate::table::display_width(word);
         if taken + usize::from(taken > 0) + cells > width {
             if cells > width {
                 // A word longer than the width is the only thing
@@ -344,7 +345,7 @@ fn wrap_detail_line(line: &str, width: u16, ascii: bool) -> Vec<String> {
                     rows.push(String::new());
                 }
                 let mut rest = word;
-                while UnicodeWidthStr::width(rest) > width {
+                while crate::table::display_width(rest) > width {
                     let room = width.saturating_sub(1).max(1);
                     let mut cut = String::new();
                     let mut used = 0usize;
@@ -371,7 +372,7 @@ fn wrap_detail_line(line: &str, width: u16, ascii: bool) -> Vec<String> {
                     }
                 }
                 rows.last_mut().expect("a row reads").push_str(rest);
-                taken = UnicodeWidthStr::width(rows.last().expect("a row reads").as_str());
+                taken = crate::table::display_width(rows.last().expect("a row reads"));
                 continue;
             }
             rows.push(String::new());
