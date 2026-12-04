@@ -575,7 +575,10 @@ def _production_session(setup, local, number):
 
 
 def _production_review(setup, local, number):
-    record = reviewrecord.latest_record(local, number)
+    try:
+        record = reviewrecord.latest_record(local, number)
+    except paths.PathError:
+        return None
     if record is None:
         return None
     kept = {
