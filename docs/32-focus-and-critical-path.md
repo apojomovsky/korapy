@@ -1,4 +1,4 @@
-# 26: a declared top priority (focus) that shapes scheduling along the critical path
+# 32: a declared top priority (focus) that shapes scheduling along the critical path
 
 Status: design, awaiting maintainer approval (no product code ships with this doc).
 
