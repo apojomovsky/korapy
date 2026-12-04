@@ -283,6 +283,7 @@ class ModuleExitCodeScanTest(unittest.TestCase):
     #: (`cli` hosts seven verbs; `launchcli` four).
     GROUPS = {
         "agent": (("agentcli", None),),
+        "answer": (("answercli", None),),
         "board": (("boardcli", None),),
         "budget": (("cli", "cmd_budget"),),
         "config": (("cli", "cmd_config"),),

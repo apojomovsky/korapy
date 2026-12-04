@@ -192,12 +192,18 @@ class FakeTracker:
         """Record one loop-owned label removal; programmed errors raise.
 
         Removing a label the item does not carry is a no-op, the way
-        the adapter reads a 404 answer.
+        the adapter reads a 404 answer. A stored item reads back without
+        the removed label, the way a live re-read does after the
+        adapter's delete.
         """
         self.calls.append(("remove_label", repo, number, label))
         if (repo, number) in self.remove_errors:
             raise self.remove_errors[(repo, number)]
         self.repo_labels.setdefault(repo, set()).discard(label)
+        found = self.by_key.get((repo, number))
+        if found is not None:
+            kept = tuple(name for name in found.labels if name != label)
+            self.by_key[(repo, number)] = found._replace(labels=kept)
 
     def missing_labels(self, repo, *, hold_label=None):
         """Names of the bootstrap labels absent on ``repo``; a programmed error raises.
@@ -1305,6 +1311,24 @@ class DecisionRecordTest(unittest.TestCase):
         fake.label_errors[("acme/app", 7)] = tracker.TrackerError("down")
         with self.assertRaises(tracker.TrackerError):
             fake.add_label("acme/app", 7, "needs-decision")
+
+    def test_remove_label_drops_the_label_from_later_item_reads(self):
+        fake = FakeTracker([reading(labels=("ready", "needs-decision"))])
+        fake.remove_label("acme/app", 7, "needs-decision")
+        self.assertEqual(fake.calls[-1], ("remove_label", "acme/app", 7, "needs-decision"))
+        self.assertEqual(fake.item("acme/app", 7).labels, ("ready",))
+
+    def test_remove_label_of_an_absent_label_is_a_no_op(self):
+        fake = FakeTracker([reading(labels=("ready",))])
+        fake.remove_label("acme/app", 7, "needs-decision")
+        self.assertEqual(fake.item("acme/app", 7).labels, ("ready",))
+
+    def test_scripted_remove_error_raises_without_dropping_the_label(self):
+        fake = FakeTracker([reading(labels=("ready", "needs-decision"))])
+        fake.remove_errors[("acme/app", 7)] = tracker.TrackerError("down")
+        with self.assertRaises(tracker.TrackerError):
+            fake.remove_label("acme/app", 7, "needs-decision")
+        self.assertEqual(fake.item("acme/app", 7).labels, ("ready", "needs-decision"))
 
 
 class DecisionAdapterTest(unittest.TestCase):
