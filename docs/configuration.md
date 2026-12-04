@@ -296,7 +296,9 @@ Doc [`29-coordinator-wake.md`](29-coordinator-wake.md) declares the
 fleet-fed invariant table and its self-heal, all PROPOSED: one
 `[[coord.invariant]]` row per invariant (`name`, `grace_s`, `heal`,
 `escalate_after_s`), plus `coord.notify_after_s` (default 7200
-seconds), `coord.day_cap_warn_pct` (default 80 percent),
+seconds), `coord.pr_idle_after_s` (default 7200 seconds),
+`coord.review_wait_after_s` (default 43200 seconds),
+`coord.day_cap_warn_pct` (default 80 percent),
 `coord.self_heal_max_per_pass` (default 3),
 `coord.self_heal_max_per_day` (default 10), and
 `coord.protected_labels` (default `design`, `security`,

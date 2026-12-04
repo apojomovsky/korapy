@@ -332,7 +332,10 @@ error, exit 4); the `grace_s` it may stay violated before it counts
 (per-name default below); the `heal` action (`none`, or the one named
 action in version one; an unknown action is exit 4); and
 `escalate_after_s` (default PROPOSED `coord.notify_after_s`, 7200
-seconds). Thresholds that are not graces come from the settings each
+seconds). The predicate threshold and `grace_s` are always distinct:
+the threshold names when the condition holds, and `grace_s` names how
+long it must hold before it counts as a violation. Thresholds that are
+not graces come from the settings each
 invariant names; every key below is resolved only through `settings`
 like every `drive.*` and `quota.*` key, and every refusal or release
 lands one journal line naming the invariant and its evidence.
@@ -348,22 +351,31 @@ the network, a launch, or a model.
 
 The first set:
 
-1. `slots_held_work`: admission and the host budget would admit a
-   start while startable held work waits. Evidence: the free slots and
-   the waiting held refs. Heal: `release-held-lows` (below). Default
-   `grace_s` 600.
-2. `review_wait`: a ticket waits on a required review beyond N minutes.
-   The N is owned by the follow-up design on required reviews; until
-   it lands the row default is 43200 seconds. Evidence: the ticket
-   ref and the waiter age. Heal: `none`.
+1. `slots_held_work`: free slots exist while startable held work
+   waits, and the existing pure admission core (`admission.admit`)
+   over the same inputs plus the host budget reading would admit a
+   start: `evaluate` calls that core and never re-derives the verdict,
+   so a later admission change cannot disagree with the drive pass.
+   Evidence: the free slots and the waiting held refs. Heal:
+   `release-held-lows` (below). Default `grace_s` 600.
+2. `review_wait`: a ticket waits on a required review longer than
+   PROPOSED `coord.review_wait_after_s` (default 43200 seconds). The
+   shape of a required review is owned by the follow-up design on
+   required reviews; until it lands the default above applies to the
+   waiter age. Evidence: the ticket ref and the waiter age. Default
+   `grace_s` 0 past the threshold. Heal: `none`.
 3. `pr_idle`: a linked pull request shows no update for longer than
-   the row's `grace_s` (default 7200). Evidence: the pull ref and the
-   idle age. Heal: `none`.
-4. `worker_overtime`: a live unit runs past twice its expected time,
-   where expected is the dispatch's stated duration recorded at launch
-   (the review-budget expectation for reviewer runs, the launch plan's
-   estimate otherwise). Evidence: the unit id with run time against
-   expected. Default `grace_s` 900 past the twice line. Heal: `none`.
+   PROPOSED `coord.pr_idle_after_s` (default 7200 seconds). Evidence:
+   the pull ref and the idle age. Default `grace_s` 0 past the
+   threshold. Heal: `none`.
+4. `worker_overtime`: a live unit runs past twice its expected time.
+   Expected is the dispatch's stated duration, recorded at launch
+   through one helper on the launch path (the review-budget
+   expectation for reviewer runs, the launch plan's estimate
+   otherwise), so the snapshot only reads what launch wrote. A unit
+   with no recorded expectation never fires this invariant. Evidence:
+   the unit id with run time against expected. Default `grace_s` 900
+   past the twice line. Heal: `none`.
 5. `disk_low`: free disk under the floor, reusing the existing
    `disk.min_free_gb` and `disk.min_free_pct` readings (whichever trips
    first, the same reading the doctor uses). Evidence: the free
@@ -371,8 +383,10 @@ The first set:
 6. `day_cap`: the day spend passes PROPOSED `coord.day_cap_warn_pct`
    (default 80 percent) of `drive.max_starts_per_day` while startable
    work still waits. Evidence: the spent and allowed counts with the
-   waiting refs. Default `grace_s` 0; it fires once per day per waiting
-   set. Heal: `none`.
+   waiting refs. Default `grace_s` 0; it fires once per calendar day
+   per invariant (the episode is keyed on the invariant name, not on
+   the waiting set's contents, so queue churn starts no new episode).
+   Heal: `none`.
 
 Evaluation runs on events and on the timer, never on a nightly cron: a
 pull request merged, an agent unit exited, a ticket changed state, and
@@ -386,7 +400,11 @@ no agent, only where the row names a heal), then a wake whose verdict
 and brief carry the violated invariants with their evidence and whose
 prompt is generated from them (T4), then one notification through the
 notifier's per-key regime (doc 24 section 2) when the violation is
-still present after `escalate_after_s`. A cleared invariant sends the
+still present after `escalate_after_s`. Dedup is split: the evaluator
+owns the episode (once per day per invariant for `day_cap`, one open
+violation otherwise), and repeat suppression inside an open episode is
+the notifier's own per-key regime (doc 24 section 2), which the wake
+calls instead of re-notifying. A cleared invariant sends the
 notifier's recovery line and is forgotten; a re-appearing cause starts
 a new episode.
 
@@ -398,14 +416,17 @@ when the conflict radar from doc 28 ships, also require no file overlap
 with in-flight work, else area labels alone decide. Candidates carry
 the hold label (`board.hold_label`) and `priority:low`; each release
 removes the hold through the loop's own outbox (one batched write)
-with one journal line naming the invariant, the ticket and the bound
-consumed. Bounded per pass (PROPOSED `coord.self_heal_max_per_pass`,
+with one journal line naming the invariant, the ticket, the per-pass
+count and the per-day count, so either bound reads off the line.
+Bounded per pass (PROPOSED `coord.self_heal_max_per_pass`,
 default 3) and per day (PROPOSED `coord.self_heal_max_per_day`,
 default 10, counted beside the wake state). Never: a ticket carrying a
 protected label (PROPOSED `coord.protected_labels`, default
 `design`, `security`, `public-interface`); a pass whose default-branch
-reading is red (the gate from the configuration reference decides;
-the skip records `self-heal-held: red-branch`). Exit codes are
+reading is red or unreadable (unknown counts as unreadable, fail
+closed like the drive gate for fresh starts; the skip records
+`self-heal-held: red-branch` or `self-heal-held: branch-unreadable`).
+Exit codes are
 unchanged; releases count in the pass summary beside the other
 self-heal counts.
 
@@ -428,13 +449,19 @@ budget every later ticket must keep.
   invariants from section 9. Acceptance: each invariant fires once with
   its evidence; a quiet snapshot violates nothing; an unknown name or
   heal refuses at load with exit 4; the evaluator runs with refusing
-  network and launch fakes and calls through neither.
+  network and launch fakes and calls through neither. The `review_wait`
+  case is provisional on the follow-up required-reviews design landing:
+  it pins only the default threshold above until that design fixes the
+  predicate shape.
 - T3: the event hooks plus the self-heal. Evaluation on a merged pull
   request, an exited unit, a changed ticket and the timer tick; the
+  launch path records the stated duration through one helper for
+  `worker_overtime` (a unit with none recorded never fires); the
   `release-held-lows` heal inside the pass with its per-pass and
-  per-day bounds, the protected labels, and the red-branch refusal.
-  Acceptance: each event re-evaluates over the fresh snapshot; bounds
-  refuse with counters; a protected ticket and a red branch release
+  per-day bounds, the protected labels, and the red-or-unreadable
+  branch refusal. Acceptance: each event re-evaluates over the fresh
+  snapshot; bounds refuse with both counters on the journal line; a
+  protected ticket, a red branch and an unreadable branch each release
   nothing, each with its recorded reason; the order per violation is
   self-heal, then wake, then notifier past `escalate_after_s` through
   a fake notifier seam.
