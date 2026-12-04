@@ -2724,6 +2724,16 @@ class WorktreeHolderTest(OpsCase):
         self.assertIn("invalid option", str(caught.exception))
         self.assertEqual(self.system.started, [])
 
+    def test_launch_refuses_when_the_holder_read_is_unreachable(self):
+        def run(argv, timeout=None):
+            raise OSError("no bus")
+
+        self.system.run = run
+        with self.assertRaises(units.Unreachable) as caught:
+            self.start()
+        self.assertEqual(caught.exception.exit_code, 3)
+        self.assertEqual(self.system.started, [])
+
     def test_resume_refused_when_a_foreign_live_unit_holds_the_worktree(self):
         unit, _ = self.start()
         self.system.finish(unit)
