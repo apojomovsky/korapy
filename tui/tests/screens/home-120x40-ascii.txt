@@ -13,7 +13,6 @@ pipeline: queued 2 | blocked 1 | working 2 | in review 1 | fixing 1 | shipping 1
 | = Limit blocked   repo-a#41    Sync the board twice                                -   Free the limit or wait for t~ |
 | ^ Doctor          deps:exam~   deps:example-tool                                   -   install example-tool, then r~ |
 | why An Options block asks for a decision: 3 options, one recommended.  do Answer on the ticket.  options: 1) cache ~ |
-+----------------------------------------------------------------------------------------------------------------------+
 +- Running now (5) -----+----------+---------------------+-------+- Limits -----+---------------------------+----------+
 | STATUS    | REF       | ROLE     | DOING               |   AGE | NAME         | READING                   | NOTE     |
 +-----------+-----------+----------+---------------------+-------+--------------+---------------------------+----------+
@@ -24,6 +23,7 @@ pipeline: queued 2 | blocked 1 | working 2 | in review 1 | fixing 1 | shipping 1
 | x failed    repo-a#40   worker     running the checks       1h |   slots        Room for 4 more agents.              |
 |                                                                |   disk         The /state disk is 45% full.         |
 +----------------------------------------------------------------+-----------------------------------------------------+
+
 
 
 

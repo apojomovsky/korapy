@@ -8,7 +8,7 @@ pipeline: queued 2 │ blocked 1 │ working 2 │ in review 1 │ fixing 1 │ 
 │ ◆ Decision        repo-a#38    Choose a cache layout                               ·   Answer on the ticket.         │
 │ ✕ Agent lost      repo-a#41    Sync the board twice                              16m   Resume it, or release the cl… │
 └─ 5 more below ───────────────────────────────────────────────────────────────────────────────────────────────────────┘
-├─ Running now (4) ─────┬──────────┬─────────────────────┬───────┬─ Limits ─────┬───────────────────────────┬──────────┤
+┌─ Running now (4) ─────┬──────────┬─────────────────────┬───────┬─ Limits ─────┬───────────────────────────┬──────────┐
 │ STATUS    │ REF       │ ROLE     │ DOING               │   AGE │ NAME         │ READING                   │ NOTE     │
 ├───────────┴───────────┴──────────┴─────────────────────┴───────┼──────────────┴───────────────────────────┴──────────┤
 │ ● running   repo-b#7    worker     running the board …     20m │ ✓ provider-a   ████░░░░╎░ 42%              weekly   │

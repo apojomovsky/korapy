@@ -13,12 +13,12 @@ pipeline: queued 2 | blocked 1 | working 2 | in review 1 | fixing 1 | shipping 1
 | = Limit blocked   repo-a#41    Sync the board twice                        - |
 | ^ Doctor          deps:exam~   deps:example-tool                           - |
 | why An Options block asks for a decision: 3 options, one recommended.  do A~ |
-+------------------------------------------------------------------------------+
-+- Running now (5) -----+----------+-------+- Limits -----+--------------------+
++- Running now (4) -----+----------+-------+- Limits -----+--------------------+
 | STATUS    | REF       | ROLE     |   AGE | NAME         | READING            |
 +-----------+-----------+----------+-------+--------------+--------------------+
 | x lost      repo-a#41   worker       50m | v provider-a   ####....:. 42% we~ |
 | * running   repo-b#7    worker       20m | ^ provider-b   ########:. 88% da~ |
 | * running   repo-a#42   reviewer     30m |   provider     New starts use pr~ |
-+- 2 more below ---------------------------+- 4 more below --------------------+
+| x failed    repo-a#40   worker        1h |   github       Pacing is normal.  |
++- - 1 ended, za to unfold ----------------+- 3 more below --------------------+
 q quit Tab panes j/k move Enter details y yank / search : command ? help

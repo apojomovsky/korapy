@@ -12,7 +12,6 @@ pipeline: queued 2 | blocked 1 | working 2 | in review 1 | fixing 1 | shipping 1
 | x CI failed       repo-b#5     Ship the quota tile                               50m   Fix the failing checks, then~ |
 | = Limit blocked   repo-a#41    Sync the board twice                                -   Free the limit or wait for t~ |
 | ^ Doctor          deps:exam~   deps:example-tool                                   -   install example-tool, then r~ |
-+----------------------------------------------------------------------------------------------------------------------+
 +- Running now (4) -----+----------+---------------------+-------+- Limits -----+---------------------------+----------+
 | STATUS    | REF       | ROLE     | DOING               |   AGE | NAME         | READING                   | NOTE     |
 +-----------+-----------+----------+---------------------+-------+--------------+---------------------------+----------+
@@ -30,6 +29,7 @@ pipeline: queued 2 | blocked 1 | working 2 | in review 1 | fixing 1 | shipping 1
 | 19:40:02 waiting on the checks                                                                                       |
 | Older lines are in the session file.                                                                                 |
 +----------------------------------------------------------------------------------------------------------------------+
+
 
 
 
