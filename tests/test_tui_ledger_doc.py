@@ -178,22 +178,126 @@ class LedgerDocContent(unittest.TestCase):
         self.assertNotIn("stale", keys)
         self.assertNotIn("confidence", keys)
         self.assertNotIn("`stale` and confidence facts", self.flat)
-        self.assertIn("`state` (which may read `stale`)", self.flat)
+        self.assertIn("`state` (which may read `stale`", self.flat)
 
     def test_the_pipeline_strip_prints_the_stage_words(self):
         """Low 1196/2: counts print `in review`, never a renamed `review`.
 
         The stage word is `in review` (`STAGES` in `words.js`, docs/05
         tickets section), and the doc's own section 2.3 rule renames no
-        field on the way to the screen.
+        field on the way to the screen. Only ruled strip lines count:
+        prose may wrap the stage list across lines.
         """
         self.assertIn('"in review"', WORDS.read_text(encoding="utf-8"))
-        strip = [line for line in self.text.splitlines() if "queued" in line]
+        strip = [
+            line
+            for line in self.text.splitlines()
+            if "queued" in line and ("│" in line or "|" in line)
+        ]
         self.assertTrue(strip)
         for line in strip:
             with self.subTest(line=line[:24]):
                 self.assertIn("in review", line)
                 self.assertIsNone(re.search(r"(?<!in )review \d", line))
+
+    def test_the_status_word_names_its_key(self):
+        """Low 1431/1: the never-derive rule names the `status` key.
+
+        The per-agent status word is the served `status` field (new in
+        T0, the only agent state word the TUI prints). Naming it only as a
+        "status word" sends the T1 implementer at the fixture, whose
+        rows carry `state`, `derived` and `status` side by side.
+        """
+        fixture = json.loads(FIXTURE.read_text(encoding="utf-8"))
+        keys = set()
+        for row in fixture["agents"]:
+            keys.update(row)
+        self.assertIn("status", keys)
+        self.assertIn("the per-agent status word `status`", self.flat)
+
+    def test_stale_s_is_optional_and_absent_from_the_fixture(self):
+        """Low 1431/2: `fleet_header.stale_s` is stamped, not always sent.
+
+        `snapshot.build` only stamps the key when the collector passes
+        a bound; the committed fixture header carries no `stale_s`.
+        The doc must say when it is there instead of listing it as an
+        always-served field.
+        """
+        fixture = json.loads(FIXTURE.read_text(encoding="utf-8"))
+        self.assertNotIn("stale_s", fixture["fleet_header"])
+        build = (ROOT / "src" / "korapy" / "snapshot.py").read_text(encoding="utf-8")
+        self.assertIn("if stale_s is not None:", build)
+        self.assertIn('header["stale_s"] = stale_s', build)
+        self.assertIn("when the snapshot stamps it", self.flat)
+
+    def test_state_and_derived_are_read_but_never_printed(self):
+        """Low 1431/3: `state`/`derived` feed `status`, never the screen.
+
+        A row may read `state: stale` with `derived: stalled`, and both
+        words sit under the section 2.5 ban. The never-derive rule must
+        say they are read but never printed, with `status` the only
+        agent state word the TUI prints.
+        """
+        fixture = json.loads(FIXTURE.read_text(encoding="utf-8"))
+        states = {row["state"] for row in fixture["agents"]}
+        derived = {row["derived"] for row in fixture["agents"]}
+        self.assertIn("stale", states)
+        self.assertIn("stalled", derived)
+        self.assertIn("read but never printed", self.flat)
+        self.assertIn("the only agent state word the TUI prints", self.flat)
+
+    def test_the_pipeline_strip_names_its_two_sources(self):
+        """Low 1431/4: stages come from `pipeline`, starts from `drive`.
+
+        The seven `STAGES` words print from the pipeline-counts object
+        (`pipeline.total`); `starts today` is the drive day-cap count
+        (`drive.starts_today` over `drive.max_starts_per_day`), never a
+        pipeline key. The strip bullet must name both sources instead of
+        reading every item from the one pipeline-counts object.
+        """
+        fixture = json.loads(FIXTURE.read_text(encoding="utf-8"))
+        self.assertEqual(
+            set(fixture["pipeline"]["total"]),
+            {
+                "queued",
+                "blocked",
+                "working",
+                "in review",
+                "fixing",
+                "shipping",
+                "merged",
+            },
+        )
+        self.assertNotIn("starts today", fixture["pipeline"]["total"])
+        self.assertIn("starts_today", fixture["drive"])
+        for word in ("pipeline.total", "drive.starts_today"):
+            with self.subTest(word=word):
+                self.assertIn(word, self.flat)
+        self.assertIn("tickets.STAGES", self.flat)
+
+    def test_the_120_strip_shows_merged_and_starts_today(self):
+        """Low 1431/5: the wide reference proves what fits at 120.
+
+        Section 5 promises the 120 strip adds the `merged` and
+        `starts today` items the 80 strip drops for width. The 120
+        mockup must draw a ruled strip line carrying both, or the T4
+        implementer ships the 80 six-stage strip at every width.
+        """
+        blocks = ledger_blocks(DOC.read_text(encoding="utf-8"))
+        wide = [lines for _info, lines in blocks if max(map(display_width, lines)) == 120]
+        self.assertTrue(wide)
+        strip = [
+            line
+            for lines in wide
+            for line in lines
+            if "queued" in line and ("│" in line or "|" in line)
+        ]
+        self.assertTrue(strip)
+        for line in strip:
+            with self.subTest(line=line[:24]):
+                self.assertIn("merged", line)
+                self.assertIn("starts today", line)
+                self.assertIn("in review", line)
 
 
 if __name__ == "__main__":
