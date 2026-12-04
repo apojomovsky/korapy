@@ -160,11 +160,13 @@ pub fn loop_chip(snapshot: &Snapshot) -> Option<String> {
 }
 
 /// The sections the Home data-problem list checks, in web Home
-/// order (`HOME_SECTIONS` in `home.js`): the nine `ERROR_SECTIONS`
-/// plus the `github` panel, which the web checks for an `{"error"}`
-/// body too. `projects` has no web slot, so it prints last. The
-/// other panels (`attention`, `plan`, `holds`, `limits`) never error
-/// and never print.
+/// order (`HOME_SECTIONS` in `home.js`): the `ERROR_SECTIONS` plus
+/// the `github` panel, which the web checks for an `{"error"}`
+/// body too, minus `pipeline`, whose error always rides with the
+/// tickets error it mirrors, so one line names the outage. `projects`
+/// has no web slot, so it prints last. The other panels
+/// (`attention`, `plan`, `holds`, `limits`) never error and never
+/// print.
 const HOME_SECTIONS: [&str; 10] = [
     "agents",
     "tickets",
@@ -2867,11 +2869,12 @@ mod tests {
 
     #[test]
     fn every_error_section_reports_its_data_problem_line_in_order() {
-        // The nine `ERROR_SECTIONS` from `snapshot.py`: each error
-        // body deserializes as the error variant and names its line.
-        // `github` rides along in its `HOME_SECTIONS` position (the
-        // web checks it for an error body too), so a joint failure
-        // prints quota before github.
+        // The `ERROR_SECTIONS` from `snapshot.py` minus `pipeline`,
+        // whose error always rides with the tickets error it
+        // mirrors: each error body deserializes as the error variant
+        // and names its line. `github` rides along in its
+        // `HOME_SECTIONS` position (the web checks it for an error
+        // body too), so a joint failure prints quota before github.
         for section in [
             "agents",
             "quota",

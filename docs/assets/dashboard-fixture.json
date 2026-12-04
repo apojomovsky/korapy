@@ -1,5 +1,5 @@
 {
- "schema_version": 11,
+ "schema_version": 12,
  "fleet_header": {
   "host": "host-1",
   "now": 1794091336.6496754,
@@ -388,6 +388,37 @@
    "board_matches": true
   }
  ],
+ "pipeline": {
+  "total": {
+   "queued": 2,
+   "blocked": 1,
+   "working": 2,
+   "in review": 1,
+   "fixing": 1,
+   "shipping": 1,
+   "merged": 1
+  },
+  "by_project": {
+   "proj-a": {
+    "queued": 2,
+    "blocked": 0,
+    "working": 1,
+    "in review": 1,
+    "fixing": 1,
+    "shipping": 0,
+    "merged": 1
+   },
+   "proj-b": {
+    "queued": 0,
+    "blocked": 1,
+    "working": 1,
+    "in review": 0,
+    "fixing": 0,
+    "shipping": 1,
+    "merged": 0
+   }
+  }
+ },
  "projects": [
   {
    "name": "proj-a",
@@ -408,7 +439,26 @@
     "why": "An Options block asks for a decision: 3 options, one recommended.",
     "do": "Answer on the ticket.",
     "since": null,
-    "link": "#/t/repo-a/38"
+    "link": "#/t/repo-a/38",
+    "url": "https://example.com/repo-a/38",
+    "options": [
+     {
+      "number": 1,
+      "text": "cache on disk",
+      "recommended": false
+     },
+     {
+      "number": 2,
+      "text": "cache in memory",
+      "recommended": true
+     },
+     {
+      "number": 3,
+      "text": "no cache",
+      "recommended": false
+     }
+    ],
+    "options_problems": []
   },
   {
     "kind": "agent-lost",
@@ -418,7 +468,8 @@
     "why": "The process is gone and no exit was recorded.",
     "do": "Resume it, or release the claim.",
     "since": 1794090336.6496754,
-    "link": "#/a/agent-a9"
+    "link": "#/a/agent-a9",
+    "url": "https://example.com/repo-a/41"
   },
   {
     "kind": "agent-failed",
@@ -428,7 +479,8 @@
     "why": "The worker exited with an error.",
     "do": "Fix the cause and resume, or release the claim.",
     "since": 1794091036.6496754,
-    "link": "#/a/agent-a8"
+    "link": "#/a/agent-a8",
+    "url": "https://example.com/repo-a/40"
   },
   {
     "kind": "stuck",
@@ -438,7 +490,8 @@
     "why": "In 'queued' for 30 h; tickets usually leave 'queued' in under 24 h.",
     "do": "Open the ticket's timeline for the cause.",
     "since": 1793983336.6496754,
-    "link": "#/t/repo-a/44"
+    "link": "#/t/repo-a/44",
+    "url": "https://example.com/repo-a/44"
   },
   {
     "kind": "ci-failed",
@@ -448,7 +501,8 @@
     "why": "Its checks failed and no agent is on the ticket.",
     "do": "Fix the failing checks, then merge the pull request.",
     "since": 1794088336.6496754,
-    "link": "#/t/repo-b/5"
+    "link": "#/t/repo-b/5",
+    "url": "https://example.com/repo-b/5"
   },
   {
     "kind": "limit-blocked",
@@ -458,7 +512,8 @@
     "why": "A limit said no: day cap reached (4 of 50 today), not started (the daily start cap).",
     "do": "Free the limit or wait for the reset.",
     "since": null,
-    "link": "#/limits"
+    "link": "#/limits",
+    "url": "https://example.com/repo-a/41"
   },
   {
     "kind": "doctor",
@@ -468,7 +523,8 @@
     "why": "example-tool is not installed",
     "do": "install example-tool, then run `korapy doctor` again",
     "since": null,
-    "link": "#/limits"
+    "link": "#/limits",
+    "url": ""
   }
   ],
   "verdict": {
