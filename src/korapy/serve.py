@@ -175,7 +175,7 @@ def _err(text: str) -> None:
     print(f"korapy serve: {text}", file=sys.stderr)
 
 
-def check_bind(bind: str, port: int, *, allow_remote: bool, has_token: bool) -> str | None:
+def check_bind(bind: str, port: object, *, allow_remote: bool, has_token: bool) -> str | None:
     """Why the server must refuse to start, or None when it may listen.
 
     Section 3 refusal order: a bad port, then a non-loopback bind without
@@ -183,9 +183,9 @@ def check_bind(bind: str, port: int, *, allow_remote: bool, has_token: bool) -> 
     A loopback bind needs no token file: every request must instead
     carry a loopback Host, or it answers 421 before routing or auth.
     """
-    # `port` is a validated `int` (argparse): only the bool case (a
-    # subclass) and the range need checks here.
-    if isinstance(port, bool) or port < 0 or port > 65535:
+    # `object` on purpose: misuse reads as a refused port (fail closed),
+    # never a bare `TypeError`, and the guard below stays live, not dead.
+    if isinstance(port, bool) or not isinstance(port, int) or port < 0 or port > 65535:
         return f"serve port {port!r} must be 0-65535"
     if not is_loopback(bind) and not allow_remote:
         return f"non-loopback bind {bind!r} needs --allow-remote and a token file"
