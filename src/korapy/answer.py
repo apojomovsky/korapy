@@ -4,9 +4,10 @@ A ticket carrying `needs-decision` waits on a human; the loop never
 starts it. The maintainer answers with the option number from the
 ticket's `Options:` block, with free text, or with both (an option
 plus a note). The verb posts one comment carrying the maintainer
-marker the loop recognises, removes `needs-decision` so the loop
-picks the ticket back up, and the next `korapy sync` (or drive pass)
-refreshes the ticket from the tracker write.
+marker (the idempotency key the retry matches on), removes
+`needs-decision` so the loop picks the ticket back up, and the next
+`korapy sync` (or drive pass) refreshes the ticket from the tracker
+write.
 
 Idempotent like the `github comment --expect` verb: the marker line
 is the key, matched as a whole comment line, so answering twice posts
@@ -70,8 +71,8 @@ def parse_ref(text):
 def comment_body(*, marker, chosen=None, option=None, total=None, note=None):
     """The one ticket comment for an answer. Pure.
 
-    The first line is the marker: the whole-line key the retry and
-    the loop match on. The chosen option rides verbatim on its own
+    The first line is the marker: the whole-line idempotency key the
+    retry matches on. The chosen option rides verbatim on its own
     line when one was picked; the free text rides as the answer, or
     as a note beside an option.
     """
