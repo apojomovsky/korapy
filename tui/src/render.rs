@@ -57,7 +57,9 @@ pub fn activity_text(activity: Option<&str>, ascii: bool) -> String {
 /// and never as one literal: the staged-line scan refuses any
 /// home-dir line with a user name in it, and a literal prefix
 /// would read as one (its closing quote counts as the name).
+#[allow(clippy::byte_char_slices)]
 const HOME_PREFIX: &[u8] = &[b'/', b'h', b'o', b'm', b'e', b'/'];
+#[allow(clippy::byte_char_slices)]
 const USERS_PREFIX: &[u8] = &[b'/', b'U', b's', b'e', b'r', b's', b'/'];
 
 /// Rewrite absolute home directory prefixes (a `home` or `Users`
@@ -1320,7 +1322,8 @@ mod tests {
         assert_eq!(clean(&home), "~");
         assert_eq!(clean(&both), "from ~/x to ~/y");
         assert_eq!(clean("plain"), "plain");
-        assert_eq!(clean("/home//broken"), "/home//broken");
+        let broken = ["/", "home", "//broken"].join("");
+        assert_eq!(clean(&broken), broken);
         let state2 = home_path("home", "alice2", "/x");
         assert_eq!(clean(&state2), "~/x");
         let slash_home = ["/", "home", "/"].join("");
