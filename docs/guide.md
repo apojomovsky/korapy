@@ -966,3 +966,8 @@ Where state lives, so the copy covers it:
 - The cache dir (`korapy paths cache`): scratch files such as PR body
   drafts. Safe to drop; `korapy disk --apply` removes only safe
   `pr-body` and `session` rows and never worktrees.
+
+Contributor toolchain upgrades (ty, uv) ship in their own PR with the
+diagnostic diff in the body; the pinned rule set and the procedure live
+with the development workflow in `CONTRIBUTING.md` (Type check rules),
+which is the one source `tests/test_typecheck.py` pins.

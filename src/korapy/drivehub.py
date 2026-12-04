@@ -540,6 +540,11 @@ def cmd_drive(args: argparse.Namespace) -> int:
             hold_label = host_settings["board.hold_label"]
             hub_url = host_settings["hub.url"]
             quota_refresh_override = quota.refresh_override(host_settings)
+            try:
+                backfill_config = drive.backfill.config_from_mapping(host_settings)
+            except drive.backfill.BackfillError as problem:
+                print(f"korapy drive: {problem}", file=sys.stderr)
+                return drive.USAGE
         except settings.SettingsError as problem:
             print(f"korapy drive: {problem}", file=sys.stderr)
             return drive.USAGE
@@ -796,6 +801,7 @@ def cmd_drive(args: argparse.Namespace) -> int:
             project_budgets=project_budgets,
             read_starvation_path=drive.read_starvation_path(),
             pacer_starvation_path=drive.pacer_starvation_path(),
+            backfill_config=backfill_config,
             reclaim_make_remove=diskcli.production_remove,
             reclaim_remove_image=diskcli.production_remove_image,
             reclaim_scan=diskcli.production_scan,

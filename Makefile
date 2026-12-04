@@ -119,10 +119,24 @@ changelog: ## Regenerate only the Unreleased section of CHANGELOG.md from the hi
 # shared by `tui` and `tui-check` so the two Docker recipes agree.
 TUI_BUILD_CONTEXTS = --build-context fixture=docs/assets --build-context words=src/korapy/web/next
 
+# The prune step shared by `tui` and `tui-check` so the two Docker recipes
+# agree: `TUI_PRUNE_PRE` records the image ID the tag points to before the
+# build; `TUI_PRUNE_POST` (with `$$code` and `$$prev` set) removes that ID
+# by ID after a successful retag, never forced and never by tag, so only
+# the latest TUI image is kept. A failed or skipped build removes nothing;
+# a refused removal prints a note and never fails the build; the build
+# cache layers are left to the daemon.
+TUI_PRUNE_PRE = prev=$$(docker image inspect korapy-tui:local --format "{{.Id}}" 2>/dev/null || true)
+TUI_PRUNE_POST = new=$$(docker image inspect korapy-tui:local --format "{{.Id}}" 2>/dev/null || true); if [ "$$code" = "0" ] && [ -n "$$prev" ] && [ -n "$$new" ] && [ "$$prev" != "$$new" ]; then docker image rm "$$prev" >/dev/null 2>&1 || echo "tui: leaving previous image $$prev in place"; fi
+
 tui: ## Build the TUI binary in Docker (docs/20)
+	$(TUI_PRUNE_PRE); \
 	uv run --locked $(LANE_TESTS) docker buildx build -f tui/Dockerfile --load \
 		$(TUI_BUILD_CONTEXTS) \
-		--target build -t korapy-tui:local tui
+		--target build -t korapy-tui:local tui; \
+	code=$$?; \
+	$(TUI_PRUNE_POST); \
+	if [ "$$code" != "0" ]; then exit $$code; fi
 	mkdir -p tui/target
 	id=$$(docker create korapy-tui:local) && \
 		docker cp "$$id:/repo/korapy-tui" tui/target/korapy-tui.tmp; \
@@ -132,5 +146,5 @@ tui: ## Build the TUI binary in Docker (docs/20)
 
 tui-check: ## The Rust gate: fmt, clippy as errors, tests, the image test stage when Docker is available, and the pty smoke test
 	uv run --locked $(LANE_TESTS) sh -c 'cd tui && cargo fmt --check && CARGO_BUILD_JOBS=2 cargo clippy --locked --offline -- -D warnings && CARGO_BUILD_JOBS=2 cargo test --locked --offline'
-	uv run --locked $(LANE_TESTS) sh -c 'command -v docker >/dev/null || { echo "tui-check: no docker on this host, image stage skipped"; exit 0; }; docker buildx build -f tui/Dockerfile $(TUI_BUILD_CONTEXTS) --target build tui'
+	uv run --locked $(LANE_TESTS) sh -c 'command -v docker >/dev/null || { echo "tui-check: no docker on this host, image stage skipped"; exit 0; }; $(TUI_PRUNE_PRE); docker buildx build -f tui/Dockerfile $(TUI_BUILD_CONTEXTS) --target build -t korapy-tui:local --load tui; code=$$?; if [ "$$code" != "0" ]; then exit $$code; fi; $(TUI_PRUNE_POST)'
 	uv run --locked $(LANE_TESTS) python -m unittest tests.test_tui_smoke -v

@@ -720,8 +720,11 @@ Makefile variable;
 `make tui-check` also runs `cargo fmt --check` and clippy with
 warnings as errors, plus the image's own test stage when Docker is
 available, so the container suite gates TUI work, and each TUI
-ticket pastes its `make tui-check` output in its `## Review`; the
-wheel and the sdist contain no `tui/` member (a test).
+ticket pastes its `make tui-check` output in its `## Review`; the wheel and the
+sdist contain no `tui/` member (a test); only the latest TUI image is kept:
+`make tui` and the `make tui-check` image stage record the image ID the tag
+pointed to before the build and remove that ID after the retag, because one
+build would otherwise leave a 2 GB toolchain layer set behind on the host.
 The reference-copy rule
 (section 9) stays an explicit review check; never copy any
 private project's code or text.

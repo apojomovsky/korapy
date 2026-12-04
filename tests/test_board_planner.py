@@ -185,6 +185,12 @@ class EffectiveSpecTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 iface.effective_spec(variant="board", board=None, repo=repo)
 
+    def test_mistyped_repo_refused_not_a_bare_attribute_error(self):
+        for repo in (None, 123, ["example/demo"]):
+            with self.subTest(repo=repo):
+                with self.assertRaises(ValueError):
+                    iface._split_spec_repo(repo)
+
     def test_config_names_win_over_standard(self):
         config = table(
             status_column="State",
