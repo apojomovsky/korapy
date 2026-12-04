@@ -368,12 +368,16 @@ every ticket below: the radar and the integrator are all local git).
    each reported; fresh real overlap absent from needs-you, aged
    overlap present; over-cap pairs read as unknown in sorted pair
    order (assert the exact unknown pairs), stay visible in
-   the row, and stay off needs-you. Cost: n plus at most
+   the row, and stay off needs-you; assert
+   `drive.conflict_pair_cap` is registered in `settings.py` with
+   default 30. Cost: n plus at most
    m(m-1)/2 local merge-trees under the cap, zero GitHub calls.
 3. Idle-branch integrator. Merge-up with drivers and rerere, the fast
    check (type check plus affected tests), keep-or-abort with the
    branch byte-identical on abort, and the journal plus snapshot
-   record. Tests in temp repos with a stubbed fast check: clean
+   record. The git runner is an injectable seam shaped like
+   `mergeup._git`, a required argument with no default (fails
+   closed). Tests in temp repos with a stubbed fast check: clean
    merge kept, conflicting merge aborted with the record, failing
    fast check aborts (including a strictly-behind branch where the
    fast check fails: the head stays unmoved). Cost: one
@@ -402,8 +406,11 @@ every ticket below: the radar and the integrator are all local git).
    (a conflicting pop stops the unwind as a precise task under
    section 2),
    re-merge on rework, squash composition through the default branch.
-   Tests in temp repos for each case, including unwind with own
-   post-stack commits replayed onto the pre-stack head. Zero GitHub calls.
+   The git runner (merge, reset, stash pop) is an injectable seam
+   shaped like `mergeup._git`, a required argument with no default
+   (fails closed). Tests in temp repos for each case, including
+   unwind with own post-stack commits replayed onto the pre-stack
+   head. Zero GitHub calls.
 7. Ship step and CI auto-update. Merge-before-push ordering, the
    behind-tip derivation from the checks read, automatic merge-up
    plus push plus rerun with no human or agent step. Tests with a
