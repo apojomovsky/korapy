@@ -258,10 +258,12 @@ pub const AGE_DAYS: &str = "d";
 pub const WHY_LABEL: &str = "why: ";
 pub const DO_LABEL: &str = "do: ";
 /// The detail view labels: the full title, the ticket ref, the
-/// dashboard route the snapshot sent for it, the label that put a
-/// decision here, its age, and the one command that answers it.
+/// server-sent ticket URL, the dashboard route the snapshot sent
+/// for it, the label that puts a decision here, its age, and the
+/// one command that answers it.
 pub const DETAIL_TITLE_LABEL: &str = "Title: ";
 pub const DETAIL_TICKET_LABEL: &str = "Ticket: ";
+pub const DETAIL_TICKET_URL_LABEL: &str = "Ticket URL: ";
 pub const DETAIL_DASHBOARD_LABEL: &str = "Dashboard: ";
 pub const DETAIL_LABEL_LABEL: &str = "Label: ";
 pub const DETAIL_AGE_LABEL: &str = "Age: ";
@@ -297,6 +299,19 @@ pub fn answer_command(reference: &str) -> String {
     match ticket_parts(reference) {
         Some((repo, number)) => format!("gh issue view {number} -R {repo}"),
         None => format!("gh issue view {reference}"),
+    }
+}
+
+/// The gate for a server-sent ticket URL: only `http://` and
+/// `https://` display or yank. Anything else (empty, a hash route,
+/// a tool name, another scheme) reads as no ticket URL, and the
+/// caller falls back to the dashboard route. The text rides
+/// through `render::clean` at the call site, never raw.
+pub fn ticket_url(url: &str) -> Option<&str> {
+    if url.starts_with("http://") || url.starts_with("https://") {
+        Some(url)
+    } else {
+        None
     }
 }
 
@@ -610,6 +625,8 @@ mod tests {
             NOTHING_TO_YANK.to_string(),
             answer_command("repo-a#38"),
             yanked_line("#/t/repo-a/38"),
+            DETAIL_TICKET_URL_LABEL.to_string(),
+            yanked_line("https://example.com/repo-a/38"),
         ];
         for line in lines {
             for banned in BANNED {
@@ -678,6 +695,32 @@ mod tests {
             dashboard_url("localhost:8420", "#/limits"),
             "http://localhost:8420/#/limits"
         );
+    }
+
+    #[test]
+    fn the_ticket_url_gate_keeps_only_http() {
+        // The server-sent ticket URL shows and yanks only on an
+        // `http(s)` scheme: hash routes, tool names, other schemes
+        // and the empty string read as no ticket URL, so the detail
+        // and the yank fall back to the dashboard route.
+        assert_eq!(
+            ticket_url("https://example.com/repo-a/38"),
+            Some("https://example.com/repo-a/38")
+        );
+        assert_eq!(
+            ticket_url("http://example.com/repo-a/38"),
+            Some("http://example.com/repo-a/38")
+        );
+        for bad in [
+            "",
+            "#/t/repo-a/38",
+            "deps:example-tool",
+            "ftp://example.com/repo-a/38",
+            "javascript:alert(1)",
+            "HTTP://example.com/repo-a/38",
+        ] {
+            assert_eq!(ticket_url(bad), None, "{bad:?} reads as no ticket URL");
+        }
     }
 
     #[test]

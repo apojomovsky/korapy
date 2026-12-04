@@ -124,8 +124,8 @@ rows name the keys that act on a ticket:
 | Key | What it does |
 | --- | --- |
 | `Enter` on a needs-you item | open what the row names: jump to its agent row first (`Enter open`), open the detail view for an item with no agent row (`Enter details`), park on Limits for a limit item (`Enter limits`); where Enter does nothing the hint bar names no Enter |
-| the detail view | shows the full title, the ticket ref and its dashboard URL (under the polled address), the why and do lines in full, the label that put a decision here, its age, and `gh issue view <number> -R <repo>`; `Enter` stays quiet there, `Esc` returns |
-| `y` | yank the selected ticket's dashboard URL through OSC 52, flashing the URL on the prompt row for ten seconds where the terminal refuses the sequence |
+| the detail view | shows the full title, the ticket ref, the ticket URL the server sends (only `http(s)`, never a built forge URL) above the dashboard URL (under the polled address), the why and do lines in full, the label that put a decision here, its age, and `gh issue view <number> -R <repo>`; `Enter` stays quiet there, `Esc` returns |
+| `y` | yank the selected ticket's URL (the ticket URL the server sends, else the dashboard URL under the polled address) through OSC 52, flashing the URL on the prompt row for ten seconds where the terminal refuses the sequence |
 
 ## Release
 

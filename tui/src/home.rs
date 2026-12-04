@@ -622,13 +622,14 @@ pub fn need_detail_for(snapshot: Option<&Snapshot>, cursor: usize) -> Option<Nee
     })
 }
 
-/// The dashboard URL one detail identity names: the route the
-/// snapshot sent for it, cleaned sent text, under the server address
-/// the TUI polls. `None` when the item left the snapshot or names
-/// no route: the yank flashes that instead of copying an invented
-/// URL. The TUI never builds forge URLs itself: until the server
-/// sends a real ticket URL, the dashboard address is the only URL
-/// it can show or yank.
+/// The URL one detail identity names for the yank: the ticket URL
+/// the server sent when it parses as one (cleaned sent text, shown
+/// on the matching detail line), else the snapshot's route under
+/// the polled server address. `None` when the item left the
+/// snapshot or names neither: the yank flashes that instead of
+/// copying an invented URL. The TUI never builds forge URLs
+/// itself: without a server-sent ticket URL, the dashboard address
+/// is the only URL it can show or yank.
 pub fn need_link_for(
     snapshot: Option<&Snapshot>,
     detail: &NeedDetail,
@@ -640,6 +641,10 @@ pub fn need_link_for(
         item.kind.as_deref().unwrap_or_default() == detail.kind
             && item.ref_.as_deref().unwrap_or_default() == detail.ref_
     })?;
+    let url = crate::render::clean(item.url.as_deref().unwrap_or(""));
+    if let Some(ticket) = words::ticket_url(&url) {
+        return Some(ticket.to_string());
+    }
     let link = crate::render::clean(item.link.as_deref().unwrap_or(""));
     if link.is_empty() {
         None
@@ -649,16 +654,17 @@ pub fn need_link_for(
 }
 
 /// The one-screen detail lines for a needs-you item: the kind and
-/// ref, the full title, the dashboard URL for the route the snapshot
-/// sent (under the polled server address, never a forge URL), the
-/// why and do lines in full, the label that put a decision here, its
-/// age, and the one command that answers it. The Ticket and Answer
-/// lines read only when the ref parses as `repo#number`: a doctor
-/// finding names a tool, not a ticket, so its own `do` text carries
-/// the command instead. Every part is cleaned sent text, and nothing
-/// truncates: the draw path wraps these lines instead. An item that
-/// left the snapshot reads as the pane's miss line, never a stale
-/// ticket.
+/// ref, the full title, the ticket URL the server sent (only an
+/// `http(s)` one, never a built forge URL), the dashboard URL for
+/// the route the snapshot sent (under the polled server address),
+/// the why and do lines in full, the label that put a decision
+/// here, its age, and the one command that answers it. The Ticket
+/// and Answer lines read only when the ref parses as `repo#number`:
+/// a doctor finding names a tool, not a ticket, so its own `do`
+/// text carries the command instead. Every part is cleaned sent
+/// text, and nothing truncates: the draw path wraps these lines
+/// instead. An item that left the snapshot reads as the pane's miss
+/// line, never a stale ticket.
 pub fn need_detail_lines(
     snapshot: Option<&Snapshot>,
     detail: &NeedDetail,
@@ -690,6 +696,10 @@ pub fn need_detail_lines(
     let ticket = words::ticket_parts(&reference);
     if ticket.is_some() {
         lines.push(format!("{}{reference}", words::DETAIL_TICKET_LABEL));
+    }
+    let url = clean(item.url.as_deref().unwrap_or(""));
+    if let Some(ticket) = words::ticket_url(&url) {
+        lines.push(format!("{}{ticket}", words::DETAIL_TICKET_URL_LABEL));
     }
     let link = clean(item.link.as_deref().unwrap_or(""));
     lines.push(format!(
@@ -2806,8 +2816,18 @@ mod tests {
             "the ticket ref shows, got {text:?}"
         );
         assert!(
+            text.contains("Ticket URL: https://example.com/repo-a/38"),
+            "the server-sent ticket URL shows, got {text:?}"
+        );
+        assert!(
             text.contains("Dashboard: http://127.0.0.1:8420/#/t/repo-a/38"),
-            "the dashboard URL shows, got {text:?}"
+            "the dashboard URL still shows below it, got {text:?}"
+        );
+        let ticket_pos = text.find("Ticket URL:").expect("ticket URL reads");
+        let dash_pos = text.find("Dashboard:").expect("dashboard reads");
+        assert!(
+            ticket_pos < dash_pos,
+            "the ticket URL reads above the dashboard line, got {text:?}"
         );
         assert!(
             text.contains("why: An Options block asks for a decision: 3 options, one recommended."),
@@ -2899,14 +2919,68 @@ mod tests {
     }
 
     #[test]
-    fn the_shown_link_follows_the_polled_address() {
-        // The dashboard URL rides on the `--addr` base: the default
-        // and a custom one, with an unbracketed IPv6 host bracketed.
+    fn the_shown_link_prefers_the_ticket_url() {
+        // The fixture decision sends a ticket URL: the yank copies
+        // it exactly, on any `--addr` base, and the base never leaks
+        // into it.
         let doc = fixture_doc();
         let detail = NeedDetail {
             kind: "decision".to_string(),
             ref_: "repo-a#38".to_string(),
         };
+        for addr in [crate::constants::DEFAULT_ADDR, "127.0.0.1:9999", "::1:8420"] {
+            assert_eq!(
+                need_link_for(Some(&doc), &detail, addr).as_deref(),
+                Some("https://example.com/repo-a/38"),
+                "the ticket URL yanks on {addr:?}"
+            );
+        }
+        assert_eq!(need_link_for(None, &detail, "127.0.0.1:8420"), None);
+        let gone = NeedDetail {
+            kind: "decision".to_string(),
+            ref_: "repo-a#404".to_string(),
+        };
+        assert_eq!(
+            need_link_for(Some(&doc), &gone, "127.0.0.1:8420"),
+            None,
+            "an item that left the snapshot links nowhere"
+        );
+    }
+
+    #[test]
+    fn the_dashboard_link_follows_the_polled_address() {
+        // An item that sends no ticket URL falls back to its route
+        // on the `--addr` base: the default and a custom one, with
+        // an unbracketed IPv6 host bracketed.
+        use crate::model::{NeedsYou, NeedsYouItem};
+        let doc = Snapshot {
+            needs_you: Some(Section::Data(NeedsYou {
+                items: vec![NeedsYouItem {
+                    kind: Some("decision".to_string()),
+                    ref_: Some("repo-a#38".to_string()),
+                    title: Some("Choose a cache layout".to_string()),
+                    link: Some("#/t/repo-a/38".to_string()),
+                    url: None,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let detail = NeedDetail {
+            kind: "decision".to_string(),
+            ref_: "repo-a#38".to_string(),
+        };
+        let addr = crate::constants::DEFAULT_ADDR;
+        let text = need_detail_lines(Some(&doc), &detail, None, addr).join("\n");
+        assert!(
+            !text.contains("Ticket URL:"),
+            "no sent URL reads as no ticket URL line, got {text:?}"
+        );
+        assert!(
+            text.contains("Dashboard: http://127.0.0.1:8420/#/t/repo-a/38"),
+            "the dashboard URL still shows, got {text:?}"
+        );
         assert_eq!(
             need_link_for(Some(&doc), &detail, crate::constants::DEFAULT_ADDR).as_deref(),
             Some("http://127.0.0.1:8420/#/t/repo-a/38")
@@ -2919,16 +2993,98 @@ mod tests {
             need_link_for(Some(&doc), &detail, "::1:8420").as_deref(),
             Some("http://[::1]:8420/#/t/repo-a/38")
         );
-        assert_eq!(need_link_for(None, &detail, "127.0.0.1:8420"), None);
-        let gone = NeedDetail {
-            kind: "decision".to_string(),
-            ref_: "repo-a#404".to_string(),
+    }
+
+    #[test]
+    fn a_hostile_ticket_url_cleans_before_it_shows_or_yanks() {
+        // Control bytes in a server-sent URL never reach the detail
+        // or the clipboard: the line and the yank carry the cleaned
+        // text, and the yank copies exactly the line shown.
+        use crate::model::{NeedsYou, NeedsYouItem};
+        let hostile = "https://example.com/repo-a/\u{1b}[2J38";
+        let doc = Snapshot {
+            needs_you: Some(Section::Data(NeedsYou {
+                items: vec![NeedsYouItem {
+                    kind: Some("decision".to_string()),
+                    ref_: Some("repo-a#38".to_string()),
+                    link: Some("#/t/repo-a/38".to_string()),
+                    url: Some(hostile.to_string()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })),
+            ..Default::default()
         };
-        assert_eq!(
-            need_link_for(Some(&doc), &gone, "127.0.0.1:8420"),
-            None,
-            "an item that left the snapshot links nowhere"
+        let detail = NeedDetail {
+            kind: "decision".to_string(),
+            ref_: "repo-a#38".to_string(),
+        };
+        let addr = crate::constants::DEFAULT_ADDR;
+        let lines = need_detail_lines(Some(&doc), &detail, None, addr);
+        for line in &lines {
+            assert!(
+                line.chars().all(|c| !c.is_control()),
+                "no control byte reaches the detail, got {line:?}"
+            );
+        }
+        let text = lines.join("\n");
+        assert!(
+            text.contains("Ticket URL: https://example.com/repo-a/[2J38"),
+            "the cleaned URL shows, got {text:?}"
         );
+        let yanked = need_link_for(Some(&doc), &detail, addr)
+            .expect("a hostile but well-schemed URL still yanks");
+        assert_eq!(yanked, "https://example.com/repo-a/[2J38");
+        assert!(
+            text.contains(&format!("Ticket URL: {yanked}")),
+            "the yank copies exactly the line shown, got {text:?}"
+        );
+    }
+
+    #[test]
+    fn a_ticket_url_outside_http_never_shows() {
+        // Only `http://` and `https://` display or yank: a hash
+        // route, a tool name, or another scheme in `url` reads as no
+        // ticket URL, and the dashboard route still reads below.
+        use crate::model::{NeedsYou, NeedsYouItem};
+        for bad in [
+            "#/t/repo-a/38",
+            "deps:example-tool",
+            "ftp://example.com/repo-a/38",
+            "javascript:alert(1)",
+            "",
+            "   ",
+            "HTTP://example.com/repo-a/38",
+        ] {
+            let doc = Snapshot {
+                needs_you: Some(Section::Data(NeedsYou {
+                    items: vec![NeedsYouItem {
+                        kind: Some("decision".to_string()),
+                        ref_: Some("repo-a#38".to_string()),
+                        link: Some("#/t/repo-a/38".to_string()),
+                        url: Some(bad.to_string()),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                })),
+                ..Default::default()
+            };
+            let detail = NeedDetail {
+                kind: "decision".to_string(),
+                ref_: "repo-a#38".to_string(),
+            };
+            let addr = crate::constants::DEFAULT_ADDR;
+            let text = need_detail_lines(Some(&doc), &detail, None, addr).join("\n");
+            assert!(
+                !text.contains("Ticket URL:"),
+                "{bad:?} reads as no ticket URL, got {text:?}"
+            );
+            assert_eq!(
+                need_link_for(Some(&doc), &detail, addr).as_deref(),
+                Some("http://127.0.0.1:8420/#/t/repo-a/38"),
+                "{bad:?} falls back to the dashboard link"
+            );
+        }
     }
 
     #[test]

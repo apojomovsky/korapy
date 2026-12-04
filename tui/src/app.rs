@@ -810,13 +810,14 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
             Vec::new()
         }
         Some(Action::Yank) => {
-            // `y` copies the dashboard URL: the cursor item's route
-            // on Needs you, the shown item's on the detail view, each
-            // under the polled server address. The effect writes the
+            // `y` copies the shown ticket URL: the server-sent ticket
+            // URL when one reads, else the cursor item's route on
+            // Needs you (the shown item's on the detail view) under
+            // the polled server address. The effect writes the
             // OSC 52 sequence; the prompt-row flash carries the same
             // URL for ten seconds where the terminal refuses it.
             // Anywhere else `y` stays quiet, and an item with no
-            // route flashes that instead of copying nothing.
+            // URL flashes that instead of copying nothing.
             let detail = if app.screen == Screen::Detail {
                 app.need_detail.clone()
             } else if app.screen == Screen::Home && app.home.focus == crate::layout::Pane::NeedsYou
@@ -1445,8 +1446,9 @@ mod tests {
 
     #[test]
     fn yank_on_the_detail_view_copies_the_shown_url() {
-        // `y` on the detail view copies the shown item's route, not
-        // the cursor's: the two agree until a refetch moves the list.
+        // `y` on the detail view copies the shown item's ticket URL,
+        // not the cursor's dashboard route: the two agree until a
+        // refetch moves the list.
         use crate::model::Section;
         let mut app = app_with_snapshot();
         app.snapshot = Some(crate::model::Snapshot {
@@ -1455,6 +1457,7 @@ mod tests {
                     kind: Some("decision".to_string()),
                     ref_: Some("repo-a#38".to_string()),
                     link: Some("#/t/repo-a/38".to_string()),
+                    url: Some("https://example.com/repo-a/38".to_string()),
                     ..Default::default()
                 }],
                 ..Default::default()
@@ -1465,13 +1468,11 @@ mod tests {
         assert_eq!(app.screen, Screen::Detail);
         assert_eq!(
             press(&mut app, "y"),
-            vec![Effect::Yank(
-                "http://127.0.0.1:8420/#/t/repo-a/38".to_string()
-            )]
+            vec![Effect::Yank("https://example.com/repo-a/38".to_string())]
         );
         assert_eq!(
             app.prompt_line().as_deref(),
-            Some("yanked http://127.0.0.1:8420/#/t/repo-a/38")
+            Some("yanked https://example.com/repo-a/38")
         );
     }
 

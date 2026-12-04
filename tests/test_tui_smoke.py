@@ -224,20 +224,22 @@ class TuiSmoke(unittest.TestCase):
         """Enter on a Decision opens its detail; y copies its URL.
 
         Needs you opens with the decision row selected, so one Enter
-        shows the detail with the ticket ref, its dashboard URL and
-        the answer command; ``y`` then emits the OSC 52 copy of the
-        URL, and Esc returns to Home with ``q`` quitting cleanly.
+        shows the detail with the ticket ref, its ticket URL above
+        the dashboard URL, and the answer command; ``y`` then emits
+        the OSC 52 copy of the ticket URL, and Esc returns to Home
+        with ``q`` quitting cleanly.
         """
         import base64
 
         port = self._stub_port()
-        url = f"http://127.0.0.1:{port}/#/t/repo-a/38".encode()
+        ticket_url = b"https://example.com/repo-a/38"
+        dashboard_url = f"http://127.0.0.1:{port}/#/t/repo-a/38".encode()
         proc, master = self._spawn_tui(port)
         try:
             read_until(master, ENTER_ALTERNATE)
             read_until(master, b"data as of", timeout_s=30)
             os.write(master, b"\r")
-            seen = read_until(master, b"#/t/repo-a/38", timeout_s=10)
+            seen = read_until(master, b"Ticket URL: ", timeout_s=10)
             seen = self._drain(master, seen)
             self.assertIn(
                 b"Answer: gh issue view 38 -R repo-a",
@@ -245,17 +247,22 @@ class TuiSmoke(unittest.TestCase):
                 "the detail shows the command that answers the ticket",
             )
             self.assertIn(
-                b"Dashboard: " + url,
+                b"Ticket URL: " + ticket_url,
+                seen,
+                "the detail shows the server-sent ticket URL",
+            )
+            self.assertIn(
+                b"Dashboard: " + dashboard_url,
                 seen,
                 "the detail shows the dashboard URL under the polled address",
             )
             os.write(master, b"y")
             seen = read_until(master, b"\x1b]52;c;", timeout_s=10)
-            payload = base64.b64encode(url)
+            payload = base64.b64encode(ticket_url)
             self.assertIn(
                 payload,
                 seen,
-                "yank copies the dashboard URL through OSC 52",
+                "yank copies the ticket URL through OSC 52",
             )
             os.write(master, b"\x1b")
             time.sleep(0.5)

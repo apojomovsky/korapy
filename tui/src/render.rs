@@ -1522,12 +1522,14 @@ mod tests {
         draw_home(&mut terminal, &app, false).unwrap();
         let out = rendered(&terminal);
         // The ticket facts reach the buffer: the header, the full
-        // title, the ref and its dashboard URL, and the answer
-        // command that pastes, plus the yank key on the pinned bar.
+        // title, the ref, the server-sent ticket URL above the
+        // dashboard URL, and the answer command that pastes, plus
+        // the yank key on the pinned bar.
         for marker in [
             "Decision repo-a#38",
             "Choose a cache layout",
             "Ticket: repo-a#38",
+            "Ticket URL: https://example.com/repo-a/38",
             "Dashboard: http://127.0.0.1:8420/#/t/repo-a/38",
             "Answer: gh issue view 38 -R repo-a",
             "y yank",
