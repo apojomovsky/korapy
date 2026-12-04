@@ -5,8 +5,9 @@ provably-dead claims, joins every registered project's eligibility
 requests to the store rows, runs the section 3 gate order over the
 candidates, claims the proceeding ones through the store transaction,
 hands the starts to the existing launch path, drains the mirror
-backlog, releases held low tickets through the backfill when slots
-sit idle and nothing else can start, and prints the verdict table.
+backlog, releases held low tickets through the backfill into the
+slots the pass's proceeding rows leave free, and prints the verdict
+table.
 In hub mode (`hub.url` set)
 the pass reconciles with the hub first and each fresh claim is
 proposed to the hub before the store adopts the receipt's epoch;
@@ -8281,23 +8282,35 @@ def backfill_candidates(items, *, driven, hold_label, hold_labels, area_configs)
     return tickets, open_keys, claimed
 
 
-def startable_for_backfill(gated, started) -> bool:
-    """Whether startable work stands the backfill down. Pure.
+def proceeding_counts(gated) -> dict:
+    """Proceeding rows per project: each takes one backfill slot. Pure.
 
-    A launched ticket or a proceeding row (any verdict but a skip)
-    stands the pass down: the backfill only releases when nothing
-    else can start.
+    Every gated row with a verdict other than a skip (a fresh
+    start, a research launch, a resume, a fix round or a review)
+    will hold a slot, so the backfill counts each against the
+    project's free slots instead of standing down for any of them.
+    Rows without a project count nowhere. Only the pass's gated
+    rows count here: a stuck-sweep restart keeps the slot its live
+    unit already holds (counted through `live_set`), while reviving
+    a claim whose unit is already gone can take one slot past the
+    room, and that path answers to the restart budget, not to this
+    count.
     """
-    if started:
-        return True
-    return any(getattr(row, "verdict", "") != "skip" for row in gated or ())
+    counts: dict = {}
+    for row in gated or ():
+        if getattr(row, "verdict", "") == "skip":
+            continue
+        project = getattr(row, "project", "")
+        if not project:
+            continue
+        counts[project] = counts.get(project, 0) + 1
+    return counts
 
 
 def decide_backfill(
     items,
     *,
     gated,
-    started,
     live_set,
     limits,
     driven,
@@ -8308,11 +8321,12 @@ def decide_backfill(
     config,
     used_today,
 ):
-    """`(found, free_slots, startable)`: one backfill decision. Pure reads.
+    """`(found, free_slots, proceeding)`: one backfill decision. Pure reads.
 
     The decision the claiming pass releases through and the plan
-    preview prints: same candidates, same slots, same verdicts, so
-    the preview names what the next pass would do. Never releases.
+    preview prints: same candidates, same slots, same proceeding
+    counts, so the preview names what the next pass would do. Never
+    releases.
     """
     free_slots = backfill_free_slots(live_set, limits, driven)
     tickets, open_keys, claimed = backfill_candidates(
@@ -8322,20 +8336,20 @@ def decide_backfill(
         hold_labels=hold_labels,
         area_configs=area_configs,
     )
-    startable = startable_for_backfill(gated, started)
+    proceeding = proceeding_counts(gated)
     branch_ok = branch_green if isinstance(branch_green, dict) else {}
     found = backfill.pick(
         tickets,
         open_keys,
         config=config,
         free_slots=free_slots,
-        startable_exists=startable,
+        proceeding=proceeding,
         branch_ok=branch_ok,
         claimed_areas=claimed,
         used_today=used_today,
         hold_label=hold_label,
     )
-    return found, free_slots, startable
+    return found, free_slots, proceeding
 
 
 def backfill_ticket_context(
@@ -8439,10 +8453,9 @@ def plan_backfill_preview(
         used_today = 0
     hold_labels, _ = hold_labels_for(registered)
     area_configs = area_configs_for(registered)
-    found, free_slots, _ = decide_backfill(
+    found, free_slots, proceeding = decide_backfill(
         items,
         gated=gated,
-        started=0,
         live_set=live_set,
         limits=resolved_limits,
         driven=driven,
@@ -8455,13 +8468,16 @@ def plan_backfill_preview(
     )
     lines = [
         f"backfill: preview: would release {ticket.repo}#{ticket.number} "
-        f"({free_slots.get(ticket.project, 0)} free slots, no startable work)"
+        f"with {backfill.release_room(free_slots.get(ticket.project, 0), proceeding.get(ticket.project, 0))} "
+        f"release room ({free_slots.get(ticket.project, 0)} free slots "
+        f"minus {proceeding.get(ticket.project, 0)} proceeding rows)"
         for ticket in found.picked
     ]
     lines.append(
         backfill.summary_line(
             found,
             free_slots=free_slots,
+            proceeding=proceeding,
             config=config,
             used_today=used_today,
             preview=True,
@@ -8475,6 +8491,7 @@ def plan_backfill_preview(
         "summary": backfill.summary_event(
             found,
             free_slots=free_slots,
+            proceeding=proceeding,
             config=config,
             used_today=used_today,
             released=0,
@@ -8489,7 +8506,6 @@ def run_backfill(
     config,
     items,
     gated,
-    started,
     live_set,
     limits,
     driven,
@@ -8505,17 +8521,18 @@ def run_backfill(
     err,
     note,
 ) -> int:
-    """Release held low tickets when slots sit idle and nothing else can start. Impure.
+    """Release held low tickets into the leftover slots. Impure.
 
     Returns the releases this pass made. Every pass that evaluates
     the backfill logs one summary line (held, released, the skip
-    counts per reason, the free slots per project, the daily bound
-    with its count) and journals the same decision as a
-    `backfill-summary` event, even when it releases nothing, so a
-    silent no-op never hides why. Released tickets unhold for the
-    next pass; this pass never starts them, and the exit code never
-    changes. Tracker and day-count failures warn on `err` and continue
-    with the next ticket, so one bad repo never blocks the rest.
+    counts per reason, the free slots, the proceeding rows and the
+    release room per project, the daily bound with its count) and
+    journals the same decision as a `backfill-summary` event, even
+    when it releases nothing, so a silent no-op never hides why.
+    Released tickets unhold for the next pass; this pass never
+    starts them, and the exit code never changes. Tracker and
+    day-count failures warn on `err` and continue with the next
+    ticket, so one bad repo never blocks the rest.
     """
     if config is None:
         return 0
@@ -8527,10 +8544,9 @@ def run_backfill(
             return 0
     else:
         used_today = 0
-    found, free_slots, startable = decide_backfill(
+    found, free_slots, proceeding = decide_backfill(
         items,
         gated=gated,
-        started=started,
         live_set=live_set,
         limits=limits,
         driven=driven,
@@ -8542,7 +8558,13 @@ def run_backfill(
         used_today=used_today,
     )
     print(
-        backfill.summary_line(found, free_slots=free_slots, config=config, used_today=used_today),
+        backfill.summary_line(
+            found,
+            free_slots=free_slots,
+            proceeding=proceeding,
+            config=config,
+            used_today=used_today,
+        ),
         file=out,
     )
 
@@ -8551,6 +8573,7 @@ def run_backfill(
             backfill.summary_event(
                 found,
                 free_slots=free_slots,
+                proceeding=proceeding,
                 config=config,
                 used_today=used_today,
                 released=released,
@@ -8560,9 +8583,6 @@ def run_backfill(
 
     if tracker_factory is None:
         print("korapy drive: backfill: no tracker factory, releases skipped", file=err)
-        summarize(0)
-        return 0
-    if startable:
         summarize(0)
         return 0
     released = 0
@@ -8582,6 +8602,7 @@ def run_backfill(
                 ticket.number,
                 hold_label=ticket.hold or hold_label,
                 free_slots=free_slots.get(ticket.project, 0),
+                proceeding=proceeding.get(ticket.project, 0),
             )
         except (iface.TrackerError, ValueError) as problem:
             print(
@@ -8594,7 +8615,9 @@ def run_backfill(
         released += 1
         print(
             f"backfill: released {ticket.repo}#{ticket.number} "
-            f"({free_slots.get(ticket.project, 0)} free slots, no startable work)",
+            f"with {backfill.release_room(free_slots.get(ticket.project, 0), proceeding.get(ticket.project, 0))} "
+            f"release room ({free_slots.get(ticket.project, 0)} free slots "
+            f"minus {proceeding.get(ticket.project, 0)} proceeding rows)",
             file=out,
         )
         note(
@@ -8603,6 +8626,10 @@ def run_backfill(
                 "ticket": f"{ticket.repo}#{ticket.number}",
                 "project": ticket.project,
                 "free": free_slots.get(ticket.project, 0),
+                "proceeding": proceeding.get(ticket.project, 0),
+                "room": backfill.release_room(
+                    free_slots.get(ticket.project, 0), proceeding.get(ticket.project, 0)
+                ),
                 "at": now,
             }
         )
@@ -9746,7 +9773,6 @@ def _launching_pass_body(
         config=backfill_config,
         items=_items,
         gated=final_rows,
-        started=started,
         live_set=live_set,
         limits=limits,
         driven=driven,

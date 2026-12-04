@@ -1,9 +1,10 @@
-"""The drive backfill: release held low tickets when slots sit idle.
+"""The drive backfill: release held low tickets into leftover slots.
 
 The loop holds low-priority review findings with the hold label so a
-burst of them cannot collide; when slots sit idle and nothing else can
-start, the backfill releases a bounded few per pass through the tracker
-interface. Fakes only: no tracker, no store, no network.
+burst of them cannot collide; when release room remains after the
+pass's proceeding rows take their slots, the backfill releases a
+bounded few per pass through the tracker interface. Fakes only: no
+tracker, no store, no network.
 """
 
 import hashlib
@@ -50,10 +51,10 @@ def config(**over):
 
 
 def base(**over):
-    """One pick context with idle slots and nothing startable."""
+    """One pick context with idle slots and no proceeding rows."""
     params: dict[str, Any] = {
         "free_slots": {"acme": 8},
-        "startable_exists": False,
+        "proceeding": {},
         "branch_ok": {"acme/app": True},
         "claimed_areas": {"acme": set()},
         "used_today": 0,
@@ -166,16 +167,55 @@ class PickTest(unittest.TestCase):
         self.assertEqual(found.picked, ())
         self.assertTrue(any("daily" in reason for _, reason in found.skipped))
 
-    def test_startable_work_stands_the_pass_down(self):
+    def test_proceeding_rows_consume_slots_but_leave_the_remainder(self):
+        tickets = [held(n) for n in (7, 8, 9, 10)]
+        found = backfill.pick(
+            tickets,
+            [backfill.open_of(t) for t in tickets],
+            config=config(),
+            **base(free_slots={"acme": 5}, proceeding={"acme": 2}),
+        )
+        self.assertEqual([t.number for t in found.picked], [7, 8, 9])
+        self.assertEqual(len(found.skipped), 1)
+        self.assertIn("no room", found.skipped[0][1])
+        self.assertEqual(backfill.skip_category(found.skipped[0][1]), "no-room")
+
+    def test_proceeding_rows_equal_to_the_free_slots_release_nothing(self):
         tickets = [held(7)]
         found = backfill.pick(
             tickets,
             [backfill.open_of(t) for t in tickets],
             config=config(),
-            **base(startable_exists=True),
+            **base(free_slots={"acme": 2}, proceeding={"acme": 2}),
         )
         self.assertEqual(found.picked, ())
-        self.assertTrue(any("startable" in reason for _, reason in found.skipped))
+        self.assertIn("no room", found.skipped[0][1])
+        self.assertEqual(backfill.skip_category(found.skipped[0][1]), "no-room")
+
+    def test_proceeding_rows_above_the_free_slots_release_nothing(self):
+        tickets = [held(7)]
+        found = backfill.pick(
+            tickets,
+            [backfill.open_of(t) for t in tickets],
+            config=config(),
+            **base(free_slots={"acme": 1}, proceeding={"acme": 3}),
+        )
+        self.assertEqual(found.picked, ())
+        self.assertIn("no room", found.skipped[0][1])
+        self.assertIn("3 proceeding rows", found.skipped[0][1])
+
+    def test_releases_consume_the_room(self):
+        tickets = [held(n) for n in (7, 8, 9, 10)]
+        found = backfill.pick(
+            tickets,
+            [backfill.open_of(t) for t in tickets],
+            config=config(max_per_pass=10),
+            **base(free_slots={"acme": 2}),
+        )
+        self.assertEqual([t.number for t in found.picked], [7, 8])
+        self.assertEqual(len(found.skipped), 2)
+        for _, reason in found.skipped:
+            self.assertEqual(backfill.skip_category(reason), "no-room")
 
     def test_no_free_slots_releases_nothing(self):
         tickets = [held(7)]
@@ -252,20 +292,53 @@ class FreeSlotsTest(unittest.TestCase):
         )
 
 
+class ReleaseRoomTest(unittest.TestCase):
+    def test_room_subtracts_proceeding_rows_from_free_slots(self):
+        self.assertEqual(backfill.release_room(5, 2), 3)
+        self.assertEqual(backfill.release_room(2, 2), 0)
+
+    def test_bad_readings_count_as_no_slots(self):
+        for have, taken, want in (
+            (None, 2, -2),
+            ("x", 2, -2),
+            (True, 2, -2),
+            (5, None, 5),
+            (5, "x", 5),
+            (5, True, 5),
+            (5, -1, 5),
+        ):
+            with self.subTest(have=have, taken=taken):
+                self.assertEqual(backfill.release_room(have, taken), want)
+
+
 class ReleaseTest(unittest.TestCase):
     def test_release_comments_and_removes_the_hold(self):
         tracker = FakeTracker(items=[reading(number=7, labels=["hold", "priority:low"])])
-        outcome = backfill.release(tracker, "acme/app", 7, hold_label="hold", free_slots=8)
+        outcome = backfill.release(
+            tracker, "acme/app", 7, hold_label="hold", free_slots=8, proceeding=0
+        )
         self.assertEqual(outcome, "released")
         self.assertEqual(
             tracker.posted_comments[("acme/app", 7)],
-            ["released by backfill: 8 free slots, no startable work"],
+            ["released by backfill with 8 release room (8 free slots minus 0 proceeding rows)"],
         )
         self.assertIn(("remove_label", "acme/app", 7, "hold"), tracker.calls)
 
+    def test_release_comment_names_the_proceeding_rows(self):
+        self.assertEqual(
+            backfill.release_comment_text(5, 2),
+            "released by backfill with 3 release room (5 free slots minus 2 proceeding rows)",
+        )
+        self.assertEqual(
+            backfill.release_comment_text("bad", "worse"),
+            "released by backfill with 0 release room (0 free slots minus 0 proceeding rows)",
+        )
+
     def test_rerun_without_the_hold_is_a_noop(self):
         tracker = FakeTracker(items=[reading(number=7, labels=["priority:low"])])
-        outcome = backfill.release(tracker, "acme/app", 7, hold_label="hold", free_slots=8)
+        outcome = backfill.release(
+            tracker, "acme/app", 7, hold_label="hold", free_slots=8, proceeding=0
+        )
         self.assertEqual(outcome, "already-released")
         self.assertNotIn(("acme/app", 7), tracker.posted_comments)
         self.assertNotIn(("remove_label", "acme/app", 7, "hold"), tracker.calls)
@@ -273,9 +346,11 @@ class ReleaseTest(unittest.TestCase):
     def test_rerun_with_the_comment_posted_skips_the_comment(self):
         tracker = FakeTracker(items=[reading(number=7, labels=["hold", "priority:low"])])
         tracker.comment_bodies[("acme/app", 7)] = [
-            "released by backfill: 8 free slots, no startable work"
+            "released by backfill with 8 release room (8 free slots minus 0 proceeding rows)"
         ]
-        outcome = backfill.release(tracker, "acme/app", 7, hold_label="hold", free_slots=8)
+        outcome = backfill.release(
+            tracker, "acme/app", 7, hold_label="hold", free_slots=8, proceeding=0
+        )
         self.assertEqual(outcome, "released")
         self.assertNotIn(("acme/app", 7), tracker.posted_comments)
         self.assertIn(("remove_label", "acme/app", 7, "hold"), tracker.calls)
@@ -284,7 +359,7 @@ class ReleaseTest(unittest.TestCase):
         tracker = FakeTracker(items=[reading(number=7, labels=["hold", "priority:low"])])
         tracker.comment_errors[("acme/app", 7)] = iface.TrackerError("boom")
         with self.assertRaises(iface.TrackerError):
-            backfill.release(tracker, "acme/app", 7, hold_label="hold", free_slots=8)
+            backfill.release(tracker, "acme/app", 7, hold_label="hold", free_slots=8, proceeding=0)
 
 
 class WhyTest(unittest.TestCase):
@@ -428,6 +503,10 @@ def each_reason_ticket():
         (held(13, labels=("priority:low",)), "not-held"),
         (held(14, areas=(("ci",),)), "area-overlap"),
         (held(15, title="Shared", body_hash=backfill.body_hash("shared")), "duplicate"),
+        (
+            held(23, project="tight", repo="acme/tight", title="Tight 23"),
+            "no-room",
+        ),
     ]
 
 
@@ -436,7 +515,12 @@ class SkipCategoryTest(unittest.TestCase):
         tickets = [held(21)]
         tickets.extend(ticket for ticket, _ in each_reason_ticket())
         tickets.append(held(22, title="Shared", body_hash=backfill.body_hash("shared")))
-        ctx = base(claimed_areas={"acme": {("ci",)}})
+        ctx = base(
+            claimed_areas={"acme": {("ci",)}, "tight": set()},
+            free_slots={"acme": 8, "tight": 1},
+            proceeding={"tight": 1},
+            branch_ok={"acme/app": True, "acme/tight": True},
+        )
         found = backfill.pick(
             tickets, [backfill.open_of(t) for t in tickets], config=config(), **ctx
         )
@@ -446,11 +530,17 @@ class SkipCategoryTest(unittest.TestCase):
         counts = backfill.skip_counts(found)
         self.assertEqual(sum(counts.values()), len(found.skipped))
         self.assertEqual(total, len(tickets))
+        for ticket, want in each_reason_ticket():
+            with self.subTest(ticket=(ticket.project, ticket.number)):
+                reasons = [reason for row, reason in found.skipped if row.number == ticket.number]
+                self.assertEqual(len(reasons), 1)
+                self.assertEqual(backfill.skip_category(reasons[0]), want)
 
     def test_buckets_pin_their_text(self):
         cases = {
             "backfill disabled, held for a human": "disabled",
-            "startable work exists, backfill stands down": "startable-exists",
+            "project acme has no room for a release: 5 free slots "
+            "with 5 proceeding rows, backfill needs 1": "no-room",
             "project acme has 0 free slots, backfill needs 1": "no-free-slot",
             "daily bound exhausted (used 20 of 20)": "daily-bound",
             "duplicate of another open ticket, reported once as a group": "duplicate",
@@ -513,6 +603,41 @@ class SummaryLineTest(unittest.TestCase):
             found, free_slots={"other": 2, "acme": 8}, config=config(), used_today=0
         )
         self.assertIn("free=acme:8,other:2", line)
+
+    def test_summary_names_proceeding_rows_and_release_room(self):
+        found = self.run_pick(proceeding={"acme": 2})
+        line = backfill.summary_line(
+            found,
+            free_slots={"acme": 5},
+            proceeding={"acme": 2},
+            config=config(),
+            used_today=0,
+        )
+        self.assertIn("free=acme:5", line)
+        self.assertIn("proceeding=acme:2", line)
+        self.assertIn("release_room=acme:3", line)
+
+    def test_summary_names_release_room_per_project(self):
+        found = self.run_pick(
+            free_slots={"acme": 5, "other": 1}, proceeding={"acme": 2, "other": 1}
+        )
+        line = backfill.summary_line(
+            found,
+            free_slots={"acme": 5, "other": 1},
+            proceeding={"acme": 2, "other": 1},
+            config=config(),
+            used_today=0,
+        )
+        self.assertIn("release_room=acme:3,other:0", line)
+
+    def test_summary_without_projects_reads_dashes(self):
+        found = self.run_pick(free_slots={})
+        line = backfill.summary_line(
+            found, free_slots={}, proceeding={}, config=config(), used_today=0
+        )
+        self.assertIn("free=-", line)
+        self.assertIn("proceeding=-", line)
+        self.assertIn("release_room=-", line)
 
     def test_summary_names_daily_bound_with_used_and_cap(self):
         found = self.run_pick(used_today=20)
@@ -580,6 +705,30 @@ class SummaryEventTest(unittest.TestCase):
 
         json.dumps(event)
 
+    def test_event_carries_proceeding_rows_and_release_room(self):
+        tickets = [held(7), held(8)]
+        found = backfill.pick(
+            tickets,
+            [backfill.open_of(t) for t in tickets],
+            config=config(),
+            **base(free_slots={"acme": 5}, proceeding={"acme": 2}),
+        )
+        event = backfill.summary_event(
+            found,
+            free_slots={"acme": 5},
+            proceeding={"acme": 2},
+            config=config(),
+            used_today=1,
+            released=1,
+            at=1796236800.0,
+        )
+        self.assertEqual(event["proceeding"], {"acme": 2})
+        self.assertEqual(event["release_room"], {"acme": 3})
+        self.assertEqual(event["free"], {"acme": 5})
+        import json
+
+        json.dumps(event)
+
     def test_event_without_skips_has_no_top_reason(self):
         tickets = [held(7)]
         found = backfill.pick(
@@ -608,7 +757,6 @@ class RunBackfillTest(unittest.TestCase):
             "config": config(),
             "items": [bitem(7)],
             "gated": [bskip()],
-            "started": 0,
             "live_set": set(),
             "limits": blimits(),
             "driven": {"acme": ["acme/app"]},
@@ -632,7 +780,11 @@ class RunBackfillTest(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="korapy-backfill-step-") as tmp:
             released, out, err, events = self.run_step(tmp)
         self.assertEqual(released, 1)
-        self.assertIn("backfill: released acme/app#7 (4 free slots", out)
+        self.assertIn(
+            "backfill: released acme/app#7 with 4 release room "
+            "(4 free slots minus 0 proceeding rows)",
+            out,
+        )
         self.assertEqual(err, "")
         kinds = [entry["event"] for entry in events]
         self.assertIn("backfill-release", kinds)
@@ -644,7 +796,7 @@ class RunBackfillTest(unittest.TestCase):
             self.assertEqual(released, 1)
             self.assertEqual(
                 tracker.posted_comments[("acme/app", 7)],
-                ["released by backfill: 4 free slots, no startable work"],
+                ["released by backfill with 4 release room (4 free slots minus 0 proceeding rows)"],
             )
             self.assertEqual(
                 backfill.read_used(os.path.join(tmp, "backfill-day.json"), "2026-12-03"), 1
@@ -658,18 +810,87 @@ class RunBackfillTest(unittest.TestCase):
         self.assertEqual(err, "")
         self.assertEqual(len([e for e in events if e.get("event") == "backfill-summary"]), 1)
 
-    def test_proceeding_rows_stand_the_pass_down(self):
+    def test_proceeding_rows_consume_their_slots(self):
         with tempfile.TemporaryDirectory(prefix="korapy-backfill-step-") as tmp:
             released, out, _, events = self.run_step(tmp, gated=[bskip(verdict="start", code="")])
-        self.assertEqual(released, 0)
-        self.assertIn("startable-exists:1", out)
+        self.assertEqual(released, 1)
+        self.assertIn("backfill: released acme/app#7", out)
+        self.assertIn(
+            "with 3 release room (4 free slots minus 1 proceeding rows)",
+            out,
+        )
+        self.assertIn("proceeding=acme:1", out)
+        self.assertIn("release_room=acme:3", out)
         self.assertEqual(len([e for e in events if e.get("event") == "backfill-summary"]), 1)
 
-    def test_started_pass_releases_nothing(self):
+    def test_proceeding_rows_equal_to_the_free_slots_release_nothing(self):
         with tempfile.TemporaryDirectory(prefix="korapy-backfill-step-") as tmp:
-            released, out, _, _ = self.run_step(tmp, started=1)
+            live = {("acme", "acme/app", n) for n in range(1, 4)}
+            released, out, _, _ = self.run_step(
+                tmp, live_set=live, gated=[bskip(verdict="start", code="")]
+            )
         self.assertEqual(released, 0)
         self.assertIn("backfill: summary: held=1 released=0", out)
+        self.assertIn("no-room:1", out)
+        self.assertIn("release_room=acme:0", out)
+
+    def test_project_at_its_ceiling_releases_nothing(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-backfill-step-") as tmp:
+            live = {("acme", "acme/app", n) for n in range(1, 5)}
+            released, out, _, _ = self.run_step(tmp, live_set=live)
+        self.assertEqual(released, 0)
+        self.assertIn("backfill: summary: held=1 released=0", out)
+        self.assertIn("no-free-slot:1", out)
+
+    def test_host_cap_binds_before_the_project_ceiling(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-backfill-step-") as tmp:
+            limits = admission.Limits(total=2, projects={"acme": {"floor": 0, "ceiling": 4}})
+            items = [bitem(n) for n in (7, 8, 9)]
+            tracker = FakeTracker(
+                items=[btracker(n, title=f"Finding {n}", body=f"body {n}") for n in (7, 8, 9)]
+            )
+            released, out, _, _ = self.run_step(
+                tmp,
+                items=items,
+                limits=limits,
+                tracker_factory=lambda repo: tracker,
+                config=config(max_per_pass=10),
+            )
+        self.assertEqual(released, 2)
+        self.assertIn("backfill: summary: held=3 released=2", out)
+        self.assertIn("no-room:1", out)
+
+    def test_two_projects_count_proceeding_rows_separately(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-backfill-step-") as tmp:
+            limits = admission.Limits(
+                total=10,
+                projects={
+                    "acme": {"floor": 0, "ceiling": 5},
+                    "other": {"floor": 0, "ceiling": 1},
+                },
+            )
+            other_item = bitem(8, repo="acme/other", title="Finding 8", body="body 8")
+            live = {("other", "acme/other", 1)}
+            tracker = FakeTracker(
+                items=[
+                    btracker(7),
+                    btracker(8, repo="acme/other", title="Finding 8", body="body 8"),
+                ]
+            )
+            released, out, _, _ = self.run_step(
+                tmp,
+                items=[bitem(7), other_item],
+                gated=[bskip(verdict="start", code=""), bskip(8, project="other")],
+                live_set=live,
+                limits=limits,
+                driven={"acme": ["acme/app"], "other": ["acme/other"]},
+                branch_green={"acme/app": True, "acme/other": True},
+                tracker_factory=lambda repo: tracker,
+            )
+        self.assertEqual(released, 1)
+        self.assertIn("backfill: released acme/app#7", out)
+        self.assertIn("release_room=acme:4,other:0", out)
+        self.assertIn("proceeding=acme:1,other:0", out)
 
     def test_full_host_releases_nothing(self):
         with tempfile.TemporaryDirectory(prefix="korapy-backfill-step-") as tmp:
@@ -770,15 +991,20 @@ class RunBackfillTest(unittest.TestCase):
         self.assertEqual(summaries[0]["released"], 0)
         self.assertEqual(summaries[0]["top"], "disabled")
 
-    def test_startable_standdown_still_logs_a_summary(self):
+    def test_no_room_standdown_still_logs_a_summary(self):
         with tempfile.TemporaryDirectory(prefix="korapy-backfill-step-") as tmp:
-            released, out, _, events = self.run_step(tmp, gated=[bskip(verdict="start", code="")])
+            live = {("acme", "acme/app", n) for n in range(1, 4)}
+            released, out, _, events = self.run_step(
+                tmp, live_set=live, gated=[bskip(verdict="start", code="")]
+            )
         self.assertEqual(released, 0)
         self.assertIn("backfill: summary: held=1 released=0", out)
-        self.assertIn("startable-exists:1", out)
+        self.assertIn("no-room:1", out)
         summaries = [e for e in events if e.get("event") == "backfill-summary"]
         self.assertEqual(len(summaries), 1)
-        self.assertEqual(summaries[0]["top"], "startable-exists")
+        self.assertEqual(summaries[0]["top"], "no-room")
+        self.assertEqual(summaries[0]["proceeding"], {"acme": 1})
+        self.assertEqual(summaries[0]["release_room"], {"acme": 0})
 
     def test_no_free_slots_logs_counts_and_free_slots(self):
         with tempfile.TemporaryDirectory(prefix="korapy-backfill-step-") as tmp:
@@ -812,46 +1038,71 @@ def stored_backfill(path, items):
     return store
 
 
+def decide(**over):
+    """One decide_backfill call with idle defaults."""
+    params: dict[str, Any] = {
+        "items": [bitem(7)],
+        "gated": [bskip()],
+        "live_set": set(),
+        "limits": blimits(),
+        "driven": {"acme": ["acme/app"]},
+        "hold_label": "hold",
+        "hold_labels": {},
+        "area_configs": {},
+        "branch_green": {"acme/app": True},
+        "config": config(),
+        "used_today": 0,
+    }
+    params.update(over)
+    return drive.decide_backfill(**params)
+
+
 class DecideBackfillTest(unittest.TestCase):
-    def test_startable_rows_stand_the_decision_down(self):
-        found, free, startable = drive.decide_backfill(
-            [bitem(7)],
-            gated=[bskip(verdict="start", code="")],
-            started=0,
-            live_set=set(),
-            limits=blimits(),
-            driven={"acme": ["acme/app"]},
-            hold_label="hold",
-            hold_labels={},
-            area_configs={},
-            branch_green={"acme/app": True},
-            config=config(),
-            used_today=0,
-        )
-        self.assertTrue(startable)
-        self.assertEqual(found.picked, ())
-        self.assertEqual(len(found.skipped), 1)
-        self.assertEqual(backfill.skip_category(found.skipped[0][1]), "startable-exists")
+    def test_proceeding_rows_consume_the_room(self):
+        found, free, proceeding = decide(gated=[bskip(verdict="start", code="")])
+        self.assertEqual(proceeding, {"acme": 1})
+        self.assertEqual([t.number for t in found.picked], [7])
         self.assertEqual(free, {"acme": 4})
 
     def test_idle_decision_picks_the_held_ticket(self):
-        found, free, startable = drive.decide_backfill(
-            [bitem(7)],
-            gated=[bskip()],
-            started=0,
-            live_set=set(),
-            limits=blimits(),
-            driven={"acme": ["acme/app"]},
-            hold_label="hold",
-            hold_labels={},
-            area_configs={},
-            branch_green={"acme/app": True},
-            config=config(),
-            used_today=0,
-        )
-        self.assertFalse(startable)
+        found, free, proceeding = decide()
+        self.assertEqual(proceeding, {})
         self.assertEqual([t.number for t in found.picked], [7])
         self.assertEqual(free, {"acme": 4})
+
+    def test_rows_without_a_project_count_nowhere(self):
+        found, free, proceeding = decide(gated=[bskip(project="", verdict="start", code="")])
+        self.assertEqual(proceeding, {})
+        self.assertEqual([t.number for t in found.picked], [7])
+        self.assertEqual(free, {"acme": 4})
+
+    def test_host_cap_binds_before_the_project_ceiling(self):
+        found, free, proceeding = decide(
+            limits=admission.Limits(total=2, projects={"acme": {"floor": 0, "ceiling": 4}})
+        )
+        self.assertEqual(free, {"acme": 2})
+        self.assertEqual(proceeding, {})
+        self.assertEqual([t.number for t in found.picked], [7])
+
+    def test_two_projects_split_free_slots_and_proceeding_rows(self):
+        other_item = bitem(8, repo="acme/other", title="Finding 8", body="body 8")
+        found, free, proceeding = decide(
+            items=[bitem(7), other_item],
+            gated=[bskip(verdict="start", code=""), bskip(verdict="review", code="")],
+            live_set={("other", "acme/other", 1)},
+            limits=admission.Limits(
+                total=10,
+                projects={
+                    "acme": {"floor": 0, "ceiling": 5},
+                    "other": {"floor": 0, "ceiling": 1},
+                },
+            ),
+            driven={"acme": ["acme/app"], "other": ["acme/other"]},
+            branch_green={"acme/app": True, "acme/other": True},
+        )
+        self.assertEqual(free, {"acme": 5, "other": 0})
+        self.assertEqual(proceeding, {"acme": 2})
+        self.assertEqual([(t.project, t.number) for t in found.picked], [("acme", 7)])
 
 
 class TicketContextTest(unittest.TestCase):
@@ -985,7 +1236,8 @@ class PlanPreviewTest(unittest.TestCase):
             code, out, err, rows = self.run_plan(tmp)
         self.assertEqual(code, 0)
         self.assertIn(
-            "backfill: preview: would release acme/app#7 (4 free slots, no startable work)",
+            "backfill: preview: would release acme/app#7 with 4 release room "
+            "(4 free slots minus 0 proceeding rows)",
             out,
         )
         self.assertIn("backfill: preview: held=1 would-release=1", out)
@@ -994,6 +1246,58 @@ class PlanPreviewTest(unittest.TestCase):
         self.assertEqual([sorted(item.labels) for item in rows], [["hold", "priority:low"]])
         self.assertFalse(os.path.exists(os.path.join(tmp, "backfill-day.json")))
         self.assertNotIn("backfill", err)
+
+    def test_plan_preview_counts_proceeding_rows_like_the_pass(self):
+        from korapy import projects as projects_mod
+
+        with tempfile.TemporaryDirectory(prefix="korapy-backfill-plan-") as tmp:
+            store = stored_backfill(tmp, [bitem(7)])
+            out, err = io.StringIO(), io.StringIO()
+            gated = [bskip(verdict="start", code="")]
+            result = drive.plan_backfill_preview(
+                store=store,
+                out=out,
+                err=err,
+                now=1796236800.0,
+                gated=gated,
+                projects_fn=lambda: [
+                    projects_mod.Project(
+                        name="acme",
+                        unit_prefix="acme-agent-",
+                        root=os.path.join(tmp, "ops"),
+                        eligibility=None,
+                    )
+                ],
+                live=frozenset(),
+                limits=blimits(),
+                quotas={},
+                ledger={},
+                read_labels=lambda kind, repo, number: [],
+                hold_label="hold",
+                pool={},
+                repo_map=None,
+                driven={"acme": ["acme/app"]},
+                branch_green={"acme/app": True},
+                config=config(),
+                day_path=os.path.join(tmp, "backfill-day.json"),
+                today="2026-12-03",
+            )
+            store.close()
+        self.assertIsNotNone(result)
+        lines, doc = result
+        text = "\n".join(lines)
+        self.assertIn("backfill: preview: would release acme/app#7", text)
+        self.assertIn(
+            "with 3 release room (4 free slots minus 1 proceeding rows)",
+            text,
+        )
+        self.assertIn("proceeding=acme:1", text)
+        self.assertIn("release_room=acme:3", text)
+        found, _, _ = decide(gated=gated)
+        self.assertEqual(
+            [ticket.number for ticket in found.picked],
+            [row["number"] for row in doc["would_release"]],
+        )
 
     def test_plan_with_disabled_backfill_shows_disabled_preview(self):
         with tempfile.TemporaryDirectory(prefix="korapy-backfill-plan-") as tmp:

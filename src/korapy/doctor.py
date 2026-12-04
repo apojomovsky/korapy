@@ -1741,7 +1741,7 @@ def check_backfill(view, journal_tail) -> list[Check]:
                 "backfill",
                 "ok",
                 "backfill disabled: held tickets wait for a human"
-                " (enable `drive.backfill.enabled` to release them when slots sit idle)",
+                " (enable `drive.backfill.enabled` to release them into the release room)",
                 "",
             )
         ]
