@@ -606,7 +606,7 @@ def cmd_drive(args: argparse.Namespace) -> int:
                 held_worktrees=inputs["held_worktrees"],
                 load_per_cpu=load_per_cpu,
                 max_load_factor=max_load_factor,
-                worker_resumes=inputs["worker_resumes"],
+                worker_resumes=inputs.get("worker_resumes"),
                 worker_resume_max=host_settings["drive.worker_resume_max"],
                 worker_resume_backoff_s=host_settings["drive.worker_resume_backoff_s"],
                 project_order=drive.ordered_projects(
