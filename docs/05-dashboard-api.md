@@ -50,7 +50,9 @@ ticket's board title, null when the ticket is unknown; `command`
 names the command a live, busy unit is blocked on and `command_age_s`
 its age in seconds, both null when the unit is idle, dead or unread;
 busy means a child younger than the heartbeat, or tree CPU time
-advanced since the previous sample (lifetime CPU alone never counts);
+advanced since a recent previous sample within `registry.stale_s`
+(lifetime CPU alone never counts, and neither does a sample older
+than the stale window);
 a busy row reads `working` with the command and its age as `doing`,
 while a silent, idle row past `registry.stale_s` reads `stalled`, so
 a long suite shows what it runs, never stalled), `tickets` rows

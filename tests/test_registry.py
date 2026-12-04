@@ -501,6 +501,19 @@ class BusyCommandTest(unittest.TestCase):
         self.assertIsNone(reg.busy_command(procs, 900, prev=("hot", T0 - 300), now=T0))
         self.assertIsNone(reg.busy_command(procs, 900, prev=(100.0, T0 - 300), now=None))
 
+    def test_cpu_advance_rejects_a_sample_older_than_the_stale_window(self):
+        procs = [self.proc(2000, cpu_s=300.0)]
+        self.assertIsNone(
+            reg.busy_command(procs, 900, prev=(100.0, T0 - 3600), now=T0, stale_s=600)
+        )
+        got = reg.busy_command(procs, 900, prev=(100.0, T0 - 300), now=T0, stale_s=600)
+        self.assertEqual(got, {"name": "make check", "age_s": 2000, "pid": 101})
+
+    def test_cpu_advance_without_a_bound_keeps_any_age_sample(self):
+        procs = [self.proc(2000, cpu_s=300.0)]
+        got = reg.busy_command(procs, 900, prev=(100.0, T0 - 3600), now=T0)
+        self.assertEqual(got, {"name": "make check", "age_s": 2000, "pid": 101})
+
     def test_cold_old_child_is_idle(self):
         self.assertIsNone(reg.busy_command([self.proc(2000, cpu_s=1)], 900))
 
@@ -575,6 +588,23 @@ class UnitLivenessTest(RegistryCase):
         old = {"pid": 101, "age_s": 2000.0, "cpu_s": 300.0, "argv": ["make", "check"]}
         trees = {self.UNIT: self.tree(procs=[old])}
         self.assertEqual(self.states(T0 + 900, trees=trees), {self.UNIT: reg.LIVE})
+
+    def test_advancing_cpu_from_a_sample_older_than_stale_stays_stale(self):
+        self.register_unit()
+        stamped = reg.record_tree_cpu(
+            reg.load_all(self.path),
+            {
+                self.UNIT: self.tree(
+                    procs=[{"pid": 101, "age_s": 1100.0, "cpu_s": 100.0, "argv": ["make", "check"]}]
+                )
+            },
+            T0,
+            path=self.path,
+        )
+        self.assertEqual(stamped, 1)
+        old = {"pid": 101, "age_s": 2000.0, "cpu_s": 300.0, "argv": ["make", "check"]}
+        trees = {self.UNIT: self.tree(procs=[old])}
+        self.assertEqual(self.states(T0 + 900, trees=trees), {self.UNIT: reg.STALE})
 
     def test_recorded_watermark_survives_reregister_but_not_a_fresh_run(self):
         self.register_unit()
