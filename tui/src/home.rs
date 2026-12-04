@@ -527,20 +527,20 @@ pub fn chip_line(snapshot: &Snapshot) -> Option<String> {
 }
 
 /// The title line: the host plus the as-of freshness the ticker
-/// keeps, or the no-snapshot wording before the first read. Down,
-/// the host stays beside the down sentence with the last-good age,
-/// so the header tells the outage instead of an ever-growing age.
-/// Before the first read the cold address rides along instead: the
-/// header names the tried address and the live retry countdown.
+/// keeps, or the no-snapshot wording before the first read. Down or
+/// slow, the host stays beside the outage sentence with the
+/// last-good age, so the header tells the outage instead of an
+/// ever-growing age. Before the first read the cold address rides
+/// along instead: the header names the tried address and the live
+/// retry countdown.
 pub fn title_line(
     snapshot: Option<&Snapshot>,
     age_s: u64,
-    down: bool,
-    cold: Option<(&str, u64)>,
+    outage: crate::render::Outage<'_>,
 ) -> String {
     match snapshot {
-        Some(_) => crate::render::title_for(snapshot, age_s, down, cold),
-        None if down => crate::render::title_for(snapshot, age_s, down, cold),
+        Some(_) => crate::render::title_for(snapshot, age_s, outage),
+        None if outage.is_outage() => crate::render::title_for(snapshot, age_s, outage),
         None => words::NO_SNAPSHOT_YET.to_string(),
     }
 }
@@ -794,8 +794,7 @@ fn pane_draws(
         snapshot,
         selected,
         0,
-        false,
-        None,
+        crate::render::Outage::Live { read_s: None },
         state.view_width.min(u16::MAX as usize) as u16,
         height,
         false,
@@ -1233,8 +1232,7 @@ pub fn home_frame(
     snapshot: Option<&Snapshot>,
     selected: Option<&str>,
     age_s: u64,
-    down: bool,
-    cold: Option<(&str, u64)>,
+    outage: crate::render::Outage<'_>,
     width: u16,
     height: u16,
     ascii: bool,
@@ -1268,13 +1266,17 @@ pub fn home_frame(
     let hint = hint_text(state.focus, width, enter_word);
     // The header rows and their tones stay aligned through every
     // push below, so the text path and the draw path show the same
-    // rows. Down, the title reads in the error tone beside the
+    // rows. Out, the title reads in the error tone beside the
     // unchanged panes: the last good data stays visible, marked.
     // Before the first read the cold title reads in the error tone
     // too, with the tunnel hint below it and no list-fallback
     // lines: those name a different, wrong failure for this state.
-    let title_tone = if down { Tone::Err } else { Tone::Text };
-    let mut header = vec![(title_line(snapshot, age_s, down, cold), title_tone)];
+    let title_tone = if outage.is_outage() {
+        Tone::Err
+    } else {
+        Tone::Text
+    };
+    let mut header = vec![(title_line(snapshot, age_s, outage), title_tone)];
     let empty_peek = || (String::new(), None, Vec::new());
     let Some(doc) = snapshot else {
         if state.show_help {
@@ -1307,7 +1309,7 @@ pub fn home_frame(
                 peek_rows,
             };
         }
-        if down && cold.is_some() {
+        if outage.cold().is_some() {
             header.push((words::TUNNEL_HINT.to_string(), Tone::Text));
             let (header, header_tones) = split_rows(header);
             let (peek_title, peek_rule, peek_rows) = empty_peek();
@@ -1703,8 +1705,7 @@ pub fn home_lines(
     snapshot: Option<&Snapshot>,
     selected: Option<&str>,
     age_s: u64,
-    down: bool,
-    cold: Option<(&str, u64)>,
+    outage: crate::render::Outage<'_>,
     width: u16,
     height: u16,
     ascii: bool,
@@ -1718,7 +1719,7 @@ pub fn home_lines(
     // styled in the draw path from the threaded query, so the
     // plain print stays clean while the screen highlights.
     home_frame(
-        state, snapshot, selected, age_s, down, cold, width, height, ascii, peek, highlight,
+        state, snapshot, selected, age_s, outage, width, height, ascii, peek, highlight,
     )
     .flatten()
 }
@@ -1732,8 +1733,7 @@ pub fn home_plain_lines(
     snapshot: Option<&Snapshot>,
     selected: Option<&str>,
     age_s: u64,
-    down: bool,
-    cold: Option<(&str, u64)>,
+    outage: crate::render::Outage<'_>,
     ascii: bool,
 ) -> Vec<String> {
     home_frame(
@@ -1741,8 +1741,7 @@ pub fn home_plain_lines(
         snapshot,
         selected,
         age_s,
-        down,
-        cold,
+        outage,
         80,
         u16::MAX,
         ascii,
@@ -1806,7 +1805,7 @@ mod tests {
     fn the_down_title_keeps_the_host_and_names_the_last_good_age() {
         let doc = fixture_doc();
         assert_eq!(
-            title_line(Some(&doc), 40, true, None),
+            title_line(Some(&doc), 40, crate::render::Outage::Down { cold: None }),
             "host-1  Cannot reach the server; showing data from 40 s ago."
         );
     }
@@ -1815,8 +1814,37 @@ mod tests {
     fn the_live_title_keeps_the_as_of_freshness() {
         let doc = fixture_doc();
         assert_eq!(
-            title_line(Some(&doc), 3, false, None),
+            title_line(Some(&doc), 3, crate::render::Outage::Live { read_s: None }),
             "host-1  data as of 19:42:16, 3 s old"
+        );
+    }
+
+    #[test]
+    fn the_slow_title_names_the_elapsed_read_beside_the_age() {
+        let doc = fixture_doc();
+        assert_eq!(
+            title_line(
+                Some(&doc),
+                40,
+                crate::render::Outage::Slow {
+                    elapsed_s: 6,
+                    cold: None
+                }
+            ),
+            "host-1  Server slow (6 s); showing data from 40 s ago."
+        );
+    }
+
+    #[test]
+    fn the_read_title_names_a_slow_read() {
+        let doc = fixture_doc();
+        assert_eq!(
+            title_line(
+                Some(&doc),
+                3,
+                crate::render::Outage::Live { read_s: Some(3) }
+            ),
+            "host-1  data as of 19:42:16, 3 s old (read 3 s)"
         );
     }
 
@@ -1828,16 +1856,28 @@ mod tests {
         // shared sanitiser. Waiting (no failure yet) keeps the
         // bare wording.
         assert_eq!(
-            title_line(None, 0, true, Some(("127.0.0.1:8420", 2))),
+            title_line(
+                None,
+                0,
+                crate::render::Outage::Down {
+                    cold: Some(("127.0.0.1:8420", 2))
+                }
+            ),
             "Cannot reach the server at 127.0.0.1:8420; retrying in 2 s."
         );
         assert_eq!(
-            title_line(None, 0, true, Some(("127.0.0.1:84\x1b[2J20", 5))),
+            title_line(
+                None,
+                0,
+                crate::render::Outage::Down {
+                    cold: Some(("127.0.0.1:84\x1b[2J20", 5))
+                }
+            ),
             "Cannot reach the server at 127.0.0.1:84[2J20; retrying in 5 s.",
             "the address rides through render::clean"
         );
         assert_eq!(
-            title_line(None, 0, false, None),
+            title_line(None, 0, crate::render::Outage::Live { read_s: None }),
             words::NO_SNAPSHOT_YET,
             "waiting keeps the bare wording"
         );
@@ -1859,8 +1899,7 @@ mod tests {
             Some(&doc),
             Some("agent-b2"),
             40,
-            true,
-            None,
+            crate::render::Outage::Down { cold: None },
             80,
             24,
             false,
@@ -1898,8 +1937,7 @@ mod tests {
             Some(&doc),
             Some("agent-b2"),
             3,
-            false,
-            None,
+            crate::render::Outage::Live { read_s: None },
             80,
             24,
             false,
@@ -1930,8 +1968,9 @@ mod tests {
             None,
             None,
             0,
-            true,
-            Some(("127.0.0.1:8420", 2)),
+            crate::render::Outage::Down {
+                cold: Some(("127.0.0.1:8420", 2)),
+            },
             80,
             24,
             false,
@@ -1977,8 +2016,7 @@ mod tests {
             None,
             None,
             0,
-            false,
-            None,
+            crate::render::Outage::Live { read_s: None },
             80,
             24,
             false,
@@ -2006,8 +2044,7 @@ mod tests {
             Some(&doc),
             Some("agent-b2"),
             40,
-            true,
-            None,
+            crate::render::Outage::Down { cold: None },
             80,
             24,
             false,
@@ -2040,8 +2077,9 @@ mod tests {
             None,
             None,
             0,
-            true,
-            Some(("127.0.0.1:8420", 2)),
+            crate::render::Outage::Down {
+                cold: Some(("127.0.0.1:8420", 2)),
+            },
             80,
             24,
             false,
@@ -2449,8 +2487,7 @@ mod tests {
                         Some(&doc),
                         selected.as_deref(),
                         3,
-                        false,
-                        None,
+                        crate::render::Outage::Live { read_s: None },
                         width,
                         height,
                         false,
@@ -2498,8 +2535,7 @@ mod tests {
             Some(&doc),
             None,
             0,
-            false,
-            None,
+            crate::render::Outage::Live { read_s: None },
             100,
             10,
             false,
@@ -2537,8 +2573,7 @@ mod tests {
                 Some(&doc),
                 selected.as_deref(),
                 0,
-                false,
-                None,
+                crate::render::Outage::Live { read_s: None },
                 100,
                 10,
                 false,
@@ -2565,8 +2600,7 @@ mod tests {
                 Some(&doc),
                 Some("agent-b2"),
                 3,
-                false,
-                None,
+                crate::render::Outage::Live { read_s: None },
                 width,
                 height,
                 false,
@@ -2604,8 +2638,7 @@ mod tests {
             Some(&doc),
             Some("agent-b2"),
             3,
-            false,
-            None,
+            crate::render::Outage::Live { read_s: None },
             120,
             40,
             false,
@@ -3200,8 +3233,7 @@ mod tests {
             Some(&doc),
             None,
             0,
-            false,
-            None,
+            crate::render::Outage::Live { read_s: None },
             80,
             24,
             false,
@@ -3563,8 +3595,7 @@ mod tests {
                 Some(&doc),
                 Some("agent-b2"),
                 3,
-                false,
-                None,
+                crate::render::Outage::Live { read_s: None },
                 width,
                 24,
                 false,
@@ -3620,8 +3651,7 @@ mod tests {
             Some(&doc),
             Some("agent-b2"),
             3,
-            false,
-            None,
+            crate::render::Outage::Live { read_s: None },
             80,
             24,
             false,
@@ -3642,8 +3672,7 @@ mod tests {
             Some(&doc),
             Some("agent-b2"),
             3,
-            false,
-            None,
+            crate::render::Outage::Live { read_s: None },
             80,
             24,
             false,
@@ -3669,8 +3698,7 @@ mod tests {
             Some(&doc),
             Some("agent-b2"),
             3,
-            false,
-            None,
+            crate::render::Outage::Live { read_s: None },
             80,
             24,
             false,
@@ -3684,8 +3712,7 @@ mod tests {
             Some(&doc),
             Some("agent-b2"),
             3,
-            false,
-            None,
+            crate::render::Outage::Live { read_s: None },
             80,
             24,
             true,
@@ -3707,8 +3734,7 @@ mod tests {
             Some(&doc),
             Some("agent-b2"),
             3,
-            false,
-            None,
+            crate::render::Outage::Live { read_s: None },
             80,
             24,
             false,
@@ -3738,8 +3764,7 @@ mod tests {
             Some(&doc),
             selected.as_deref(),
             3,
-            false,
-            None,
+            crate::render::Outage::Live { read_s: None },
             80,
             12,
             false,
@@ -3764,8 +3789,7 @@ mod tests {
             Some(&doc),
             selected.as_deref(),
             3,
-            false,
-            None,
+            crate::render::Outage::Live { read_s: None },
             80,
             12,
             false,
@@ -3809,8 +3833,7 @@ mod tests {
             Some(&doc),
             None,
             3,
-            false,
-            None,
+            crate::render::Outage::Live { read_s: None },
             80,
             24,
             false,
@@ -3849,8 +3872,7 @@ mod tests {
             Some(&doc),
             None,
             3,
-            false,
-            None,
+            crate::render::Outage::Live { read_s: None },
             60,
             20,
             false,
@@ -3905,8 +3927,7 @@ mod tests {
             Some(&doc),
             None,
             0,
-            false,
-            None,
+            crate::render::Outage::Live { read_s: None },
             50,
             20,
             false,
@@ -3931,8 +3952,7 @@ mod tests {
             Some(&doc),
             selected.as_deref(),
             0,
-            false,
-            None,
+            crate::render::Outage::Live { read_s: None },
             50,
             20,
             false,
@@ -3955,8 +3975,7 @@ mod tests {
             Some(&doc),
             None,
             0,
-            false,
-            None,
+            crate::render::Outage::Live { read_s: None },
             39,
             12,
             false,
@@ -4080,8 +4099,7 @@ mod tests {
             Some(&doc),
             None,
             0,
-            false,
-            None,
+            crate::render::Outage::Live { read_s: None },
             120,
             40,
             false,
@@ -4172,8 +4190,7 @@ mod tests {
             Some(&doc),
             None,
             0,
-            false,
-            None,
+            crate::render::Outage::Live { read_s: None },
             80,
             24,
             false,
@@ -4224,8 +4241,7 @@ mod tests {
                             Some(&doc),
                             Some("agent-b2"),
                             3,
-                            false,
-                            None,
+                            crate::render::Outage::Live { read_s: None },
                             width,
                             height,
                             false,
@@ -4303,8 +4319,7 @@ mod tests {
                     Some(&doc),
                     Some("agent-b2"),
                     3,
-                    false,
-                    None,
+                    crate::render::Outage::Live { read_s: None },
                     60,
                     20,
                     false,
@@ -4388,8 +4403,7 @@ mod tests {
             Some(&doc),
             Some("agent-b2"),
             3,
-            false,
-            None,
+            crate::render::Outage::Live { read_s: None },
             80,
             24,
             false,
@@ -4414,8 +4428,7 @@ mod tests {
                 Some(&doc),
                 Some("agent-b2"),
                 3,
-                false,
-                None,
+                crate::render::Outage::Live { read_s: None },
                 80,
                 24,
                 false,
@@ -4480,8 +4493,7 @@ mod tests {
                 Some(&doc),
                 Some("agent-b2"),
                 3,
-                false,
-                None,
+                crate::render::Outage::Live { read_s: None },
                 60,
                 20,
                 false,
@@ -4531,7 +4543,10 @@ mod tests {
         fn open_app() -> App {
             let mut app = App::default();
             app.snapshot = Some(fixture_doc());
-            app.footer = Some(crate::app::Footer::Ok { age_s: 3 });
+            app.footer = Some(crate::app::Footer::Ok {
+                age_s: 3,
+                read_s: None,
+            });
             app.selected = Some("agent-b2".to_string());
             app.peek.open = true;
             app.home = HomeState {
@@ -4580,8 +4595,7 @@ mod tests {
                     app.snapshot.as_ref(),
                     app.selected.as_deref(),
                     3,
-                    false,
-                    None,
+                    crate::render::Outage::Live { read_s: None },
                     width,
                     height,
                     false,
@@ -4618,8 +4632,7 @@ mod tests {
                 closed.snapshot.as_ref(),
                 closed.selected.as_deref(),
                 3,
-                false,
-                None,
+                crate::render::Outage::Live { read_s: None },
                 width,
                 height,
                 false,

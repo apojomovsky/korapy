@@ -294,7 +294,7 @@ def default_board_titles():
     from korapy import board
 
     with board.open_store() as store:
-        return {(item.repo, item.number): item.title for item in store.items()}
+        return store.titles()
 
 
 def default_repo_maps(registered):
