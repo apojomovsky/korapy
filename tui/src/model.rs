@@ -13,7 +13,12 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// A section that may arrive as the server's bare failure body.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+///
+/// The wire shape is the bare body either way (a ready document or
+/// exactly `{"error": ...}`), so `Serialize` emits exactly what the
+/// custom `Deserialize` below accepts: the saved copy round-trips a
+/// snapshot through `serde_json::to_value` with no wrapper.
+#[derive(Debug, Clone, PartialEq)]
 pub enum Section<T> {
     /// The ready shape.
     Data(T),
@@ -46,6 +51,26 @@ where
         T::deserialize(value)
             .map(Section::Data)
             .map_err(serde::de::Error::custom)
+    }
+}
+
+impl<T> Serialize for Section<T>
+where
+    T: Serialize,
+{
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self {
+            Section::Data(inner) => inner.serialize(serializer),
+            Section::Error { error } => {
+                use serde::ser::SerializeMap;
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry("error", error)?;
+                map.end()
+            }
+        }
     }
 }
 
@@ -860,5 +885,56 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(missing.peek.state, "not-available");
+    }
+
+    #[test]
+    fn a_section_serializes_as_the_bare_body_it_deserializes_from() {
+        // The saved copy round-trips a snapshot through
+        // `serde_json::to_value`: the ready shape must emit the bare
+        // document (never a wrapper), and the error shape the bare
+        // `{"error": ...}` body, so the copy reads back as live data.
+        let rows = vec![AgentRow {
+            id: Some("agent-a9".to_string()),
+            ..Default::default()
+        }];
+        let data: Section<Vec<AgentRow>> = Section::Data(rows);
+        let value = serde_json::to_value(&data).unwrap();
+        assert!(
+            value.is_array(),
+            "the ready shape serializes bare, got {value}"
+        );
+        assert_eq!(
+            serde_json::from_value::<Section<Vec<AgentRow>>>(value).unwrap(),
+            data,
+            "the ready shape reads back as the same section"
+        );
+        let named: Section<Vec<AgentRow>> = Section::Error {
+            error: Some("boom".to_string()),
+        };
+        assert_eq!(
+            serde_json::to_value(&named).unwrap(),
+            serde_json::json!({"error": "boom"}),
+            "the named error serializes bare"
+        );
+        let unnamed: Section<Vec<AgentRow>> = Section::Error { error: None };
+        let back: Section<Vec<AgentRow>> =
+            serde_json::from_value(serde_json::to_value(&unnamed).unwrap())
+                .expect("the unnamed error reads back");
+        assert_eq!(back, Section::Error { error: None });
+    }
+
+    #[test]
+    fn a_snapshot_value_round_trips_through_the_saved_copy_shape() {
+        // The ticket's failing scenario: a copy the TUI writes must
+        // read back, so the fixture goes `Snapshot` to `Value` to
+        // `Snapshot` and lands identical, error sections included.
+        let mut value: serde_json::Value =
+            serde_json::from_str(&fixture_text()).expect("fixture parses");
+        value["drive"] = serde_json::json!({"error": "boom"});
+        let doc: Snapshot = serde_json::from_value(value).expect("fixture deserializes");
+        let back: Snapshot =
+            serde_json::from_value(serde_json::to_value(&doc).expect("snapshot serializes"))
+                .expect("the written shape reads back as a snapshot");
+        assert_eq!(back, doc, "the saved body reads back as the same snapshot");
     }
 }

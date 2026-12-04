@@ -234,7 +234,11 @@ pub fn load(
             return Err(LoadReject::Missing);
         }
     };
-    let size = std::fs::metadata(&path).map(|m| m.len()).map_err(|e| {
+    // The lstat never follows a symlink: a link at the copy path
+    // is hostile (it points wherever the planter chose), so it is
+    // never read. The next write replaces it with the rename, which
+    // swaps the link itself, never its target.
+    let meta = std::fs::symlink_metadata(&path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             return LoadReject::Missing;
         }
@@ -244,7 +248,44 @@ pub fn load(
         );
         LoadReject::Unreadable
     })?;
-    if size > MAX_BYTES {
+    if meta.file_type().is_symlink() {
+        debug(
+            verbose,
+            &format!("saved copy is a symlink: {}", path.display()),
+        );
+        return Err(LoadReject::Unreadable);
+    }
+    if !meta.file_type().is_file() {
+        debug(
+            verbose,
+            &format!("saved copy is not a regular file: {}", path.display()),
+        );
+        return Err(LoadReject::Unreadable);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // A copy our writer did not make (a hand-planted 0644, a file
+        // another user left behind) is never read: only the
+        // owner-only shape the atomic write lands counts as ours.
+        if meta.mode() & 0o777 != 0o600 {
+            debug(
+                verbose,
+                &format!("saved copy has unexpected modes: {}", path.display()),
+            );
+            return Err(LoadReject::Unreadable);
+        }
+        // SAFETY: `geteuid` takes no arguments and has no effects
+        // beyond returning the caller: no invalid input exists.
+        if meta.uid() != unsafe { libc::geteuid() } {
+            debug(
+                verbose,
+                &format!("saved copy is not owned by this user: {}", path.display()),
+            );
+            return Err(LoadReject::Unreadable);
+        }
+    }
+    if meta.len() > MAX_BYTES {
         delete(&path);
         debug(
             verbose,
@@ -252,7 +293,10 @@ pub fn load(
         );
         return Err(LoadReject::TooBig);
     }
-    let bytes = std::fs::read(&path).map_err(|_| {
+    // The no-follow open closes the swap window between the checks
+    // above and the read: a link planted in between fails here
+    // instead of reading its target.
+    let bytes = read_no_follow(&path).map_err(|_| {
         debug(
             verbose,
             &format!("saved copy unreadable: {}", path.display()),
@@ -326,6 +370,28 @@ fn parse(bytes: &[u8]) -> Option<SavedDoc> {
 /// failure, so it never reports.
 fn delete(path: &std::path::Path) {
     let _ = std::fs::remove_file(path);
+}
+
+/// Read the copy without following a final symlink: the checks in
+/// `load` already refused links, and this closes the swap window
+/// between the checks and the read.
+fn read_no_follow(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::read(path)
+    }
 }
 
 /// One debug line, only under `--verbose`.
@@ -644,6 +710,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Plant one copy file the way the atomic write lands it:
+    /// owner-only, so the hostile-shape checks below read the shape
+    /// under test instead of refusing the modes first.
+    fn plant(file: &std::path::Path, bytes: &[u8]) {
+        if let Some(parent) = file.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(file, bytes).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+
     #[test]
     fn each_reject_case_reads_as_no_copy() {
         let (env, root) = test_env("reject");
@@ -656,71 +737,158 @@ mod tests {
         assert_eq!(load(addr, &env, 2000, false), Err(LoadReject::Missing));
 
         // Corrupt JSON is deleted.
-        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        std::fs::write(&file, b"not json").unwrap();
+        plant(&file, b"not json");
         assert_eq!(load(addr, &env, 2000, false), Err(LoadReject::Corrupt));
         assert!(!file.exists(), "a corrupt copy must be deleted");
 
         // Oversized is deleted.
         let mut big = doc_bytes(BUILT_API_VERSION, BUILT_SCHEMA_VERSION, 1000, &body);
         big.resize((MAX_BYTES + 1) as usize, b'x');
-        std::fs::write(&file, &big).unwrap();
+        plant(&file, &big);
         assert_eq!(load(addr, &env, 2000, false), Err(LoadReject::TooBig));
         assert!(!file.exists(), "an oversized copy must be deleted");
 
         // Wrong schema is deleted.
-        std::fs::write(
+        plant(
             &file,
-            doc_bytes(BUILT_API_VERSION, BUILT_SCHEMA_VERSION + 1, 1000, &body),
-        )
-        .unwrap();
+            &doc_bytes(BUILT_API_VERSION, BUILT_SCHEMA_VERSION + 1, 1000, &body),
+        );
         assert_eq!(load(addr, &env, 2000, false), Err(LoadReject::WrongSchema));
         assert!(!file.exists(), "a wrong-schema copy must be deleted");
 
         // Wrong API is deleted.
-        std::fs::write(
+        plant(
             &file,
-            doc_bytes(BUILT_API_VERSION + 1, BUILT_SCHEMA_VERSION, 1000, &body),
-        )
-        .unwrap();
+            &doc_bytes(BUILT_API_VERSION + 1, BUILT_SCHEMA_VERSION, 1000, &body),
+        );
         assert_eq!(load(addr, &env, 2000, false), Err(LoadReject::WrongApi));
         assert!(!file.exists(), "a wrong-API copy must be deleted");
 
         // Future-dated is ignored but kept (clock skew, not corruption).
-        std::fs::write(
+        plant(
             &file,
-            doc_bytes(BUILT_API_VERSION, BUILT_SCHEMA_VERSION, 3000, &body),
-        )
-        .unwrap();
+            &doc_bytes(BUILT_API_VERSION, BUILT_SCHEMA_VERSION, 3000, &body),
+        );
         assert_eq!(load(addr, &env, 2000, false), Err(LoadReject::Future));
         assert!(file.exists(), "a future-dated copy must be kept");
 
         // Older than 7 days is ignored.
-        std::fs::write(
+        plant(
             &file,
-            doc_bytes(BUILT_API_VERSION, BUILT_SCHEMA_VERSION, 1000, &body),
-        )
-        .unwrap();
+            &doc_bytes(BUILT_API_VERSION, BUILT_SCHEMA_VERSION, 1000, &body),
+        );
         assert_eq!(
             load(addr, &env, 1000 + MAX_AGE_S + 1, false),
             Err(LoadReject::TooOld)
         );
 
         // A body that is not a snapshot is corrupt.
-        std::fs::write(
+        plant(
             &file,
-            doc_bytes(
+            &doc_bytes(
                 BUILT_API_VERSION,
                 BUILT_SCHEMA_VERSION,
                 1000,
                 &serde_json::json!({"nope": true}),
             ),
-        )
-        .unwrap();
+        );
         // `{"nope": true}` still parses as a default snapshot (every
         // field is optional), so this reads as a copy: the corrupt
         // case is unparseable JSON, pinned above.
         let _ = load(addr, &env, 2000, false);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn hostile_shapes_are_never_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let (env, root) = test_env("hostile");
+        let _ = std::fs::remove_dir_all(&root);
+        let addr = "127.0.0.1:8420";
+        let body = fixture_body();
+        let file = path_for(addr, &env).unwrap();
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let good = doc_bytes(BUILT_API_VERSION, BUILT_SCHEMA_VERSION, 1000, &body);
+
+        // A symlink at the copy path is never followed: the link
+        // reads as no copy even when its target is a valid copy the
+        // test controls, and the target stays intact. A sibling temp
+        // name (not a repo read) holds the target.
+        let target = file.with_file_name("target.json");
+        plant(&target, &good);
+        std::os::unix::fs::symlink(&target, &file).unwrap();
+        assert_eq!(load(addr, &env, 2000, false), Err(LoadReject::Unreadable));
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            good,
+            "a refused link never touches its target"
+        );
+        std::fs::remove_file(&file).unwrap();
+
+        // A directory at the copy path is never read.
+        std::fs::create_dir(&file).unwrap();
+        assert_eq!(load(addr, &env, 2000, false), Err(LoadReject::Unreadable));
+        std::fs::remove_dir(&file).unwrap();
+
+        // A group-readable file is not ours: the writer lands 0600,
+        // so a 0644 file is never read (and never repaired in place).
+        std::fs::write(&file, &good).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(load(addr, &env, 2000, false), Err(LoadReject::Unreadable));
+        assert_eq!(
+            std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o644,
+            "a refused file is left for the next write to replace"
+        );
+
+        // A file owned by another user is never read: the modes go
+        // back to owner-only first, so the shape under test is the
+        // ownership, and the chown only lands when the test runs
+        // privileged, otherwise the case skips instead of failing
+        // for its setup.
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        use std::os::unix::ffi::OsStrExt;
+        let nobody = 65534u32;
+        // SAFETY: `chown` on a test-owned temp file with numeric ids
+        // cannot touch anything outside the test dir; a failed call
+        // is the unprivileged skip, never a test failure.
+        let changed = unsafe {
+            let path = std::ffi::CString::new(file.as_os_str().as_bytes()).unwrap();
+            libc::chown(path.as_ptr(), nobody, u32::MAX) == 0
+        };
+        if changed {
+            assert_eq!(load(addr, &env, 2000, false), Err(LoadReject::Unreadable));
+            // SAFETY: same test-owned temp file, restoring ownership.
+            unsafe {
+                let path = std::ffi::CString::new(file.as_os_str().as_bytes()).unwrap();
+                libc::chown(path.as_ptr(), libc::geteuid(), u32::MAX);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_typed_snapshot_writes_and_reads_back() {
+        // The failing scenario the screen depends on: the fixture
+        // parses to a `Snapshot`, the writer stores its value shape,
+        // and the load reads back the same snapshot (never the
+        // wrapper the derived `Serialize` once emitted).
+        let text = std::fs::read_to_string(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .unwrap()
+                .join("docs/assets/dashboard-fixture.json"),
+        )
+        .expect("fixture reads");
+        let snapshot: Snapshot = serde_json::from_str(&text).expect("fixture deserializes");
+        let body = serde_json::to_value(&snapshot).expect("snapshot serializes");
+        let (env, root) = test_env("typed-roundtrip");
+        let _ = std::fs::remove_dir_all(&root);
+        write("127.0.0.1:8420", &env, &body, 1000).unwrap();
+        let (back, built_at) = load("127.0.0.1:8420", &env, 1060, false).unwrap();
+        assert_eq!(built_at, 1000);
+        assert_eq!(back, snapshot, "the copy reads back as the snapshot");
         let _ = std::fs::remove_dir_all(&root);
     }
 
