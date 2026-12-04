@@ -255,12 +255,12 @@ row.
 
 ## Default-branch gate
 
-Each dispatch pass reads every driven repository's default-branch
-status once (the branch name, the combined commit status and the
-check-runs pages: one repo-object read, one combined-status read,
-and one check-runs page per 100 runs on the head) and pauses fresh
-starts and
-auto-merge for a repository while its default branch is red. The
+Each dispatch pass reads every driven repository with rows in the
+pass's default-branch status once (the branch name, the combined
+commit status and the check-runs pages: one repo-object read, one
+combined-status read, and one check-runs page per 100 runs on the
+head) and pauses fresh starts and auto-merge for a repository while
+its default branch is red. The
 head alone decides: earlier commits are never consulted, so a still
 running head reads as running even when the previous commit was red.
 The exact reading per case:

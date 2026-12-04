@@ -3,10 +3,12 @@
 Joins the ticket's plan row (the eligibility verdict and skip reason
 the dispatch pass would print), its store claim, its live agents, its
 newest session and its age, its latest review record, the merge gate
-rows and the last journal rows, each from its existing reader. Makes
-no GitHub calls by default: the plan row runs the pulls-less plan
-gate, the claim, agents, session, review and journal read local
-state, and the merge rows stay unavailable without a forge read.
+rows and the last journal rows, each from its existing reader. The
+plan row runs the pulls-less plan gate but reads the default-branch
+status through the pass forge, like `drive --plan`, so a red default
+branch shows the same skip reason here; the claim, agents, session,
+review and journal read local state, and the merge rows stay
+unavailable without a merge read.
 
 Exit codes: 0 the ticket is known to at least one reader, 1 it is
 well-formed but no reader knows it, 4 usage (a bad repo or number,
@@ -29,10 +31,10 @@ OK, NO, USAGE = 0, 1, 4
 #: Journal rows shown without `--last`.
 DEFAULT_LAST = 10
 
-#: What an unavailable merge section reports: no forge read by default.
+#: What an unavailable merge section reports: no merge read.
 MERGE_UNAVAILABLE = (
-    "no forge read; why makes no GitHub calls by default "
-    "(run `korapy merge REPO N --pr P --plan` for the gate rows)"
+    "no merge read; why reads the default-branch gate but never "
+    "the merge checks (run `korapy merge REPO N --pr P --plan` for the gate rows)"
 )
 
 
@@ -42,7 +44,12 @@ class SetupError(Exception):
 
 @dataclass(frozen=True)
 class Setup:
-    """The production handles `cmd_why` reads through, closed afterwards."""
+    """The production handles `cmd_why` reads through, closed afterwards.
+
+    `forge` is the pass forge the plan row gates through (None reads
+    nothing, disabling the default-branch check exactly like the
+    pass with no forge).
+    """
 
     store: object
     registered: list
@@ -50,6 +57,7 @@ class Setup:
     inputs: object = None
     note: object = None
     paused: object = None
+    forge: object = None
     close: Callable[[], None] = lambda: None
 
 
@@ -295,11 +303,12 @@ def read_ticket_journal(trackers, number, last, *, directory=None, live_path=Non
 class Seams:
     """Every reader `cmd_why` joins, injected for tests.
 
-    `setup` opens the store, loads the projects and their
-    short-to-tracker pairs; each reader takes that setup plus the
-    resolved spellings. `now` stamps every age. The production merge
-    reader reports no rows: the gate needs a forge read, and `why`
-    makes no GitHub calls by default.
+    `setup` opens the store, loads the projects, their
+    short-to-tracker pairs and the pass forge; each reader takes that
+    setup plus the resolved spellings. `now` stamps every age. The
+    production plan row gates through the setup forge, like `--plan`;
+    the production merge reader still reports no rows: the merge
+    checks need their own read, which `why` never runs.
     """
 
     setup: Callable[[], Setup]
@@ -318,6 +327,18 @@ class Seams:
     #: (`_production_backfill` in production, plain data in tests):
     #: None reads as no backfill line.
     backfill: Callable[[Setup, list, int, object], object] = lambda _s, _t, _n, _p: None
+
+
+def _production_forge():
+    """The pass forge `drive --plan` gates the default branch through.
+
+    Built like the plan path's own forge, so `why` and `--plan` gate
+    the same rows on the same readings. A builder (not a value) so
+    tests inject a double without touching the network.
+    """
+    from korapy.drivehub import in_pass_forge
+
+    return in_pass_forge(resolved=settings.load(root=None))
 
 
 def _production_setup():
@@ -339,6 +360,11 @@ def _production_setup():
     if problem is not None:
         store.close()
         raise SetupError(problem)
+    try:
+        forge = _production_forge()
+    except settings.SettingsError as problem:
+        store.close()
+        raise SetupError(str(problem)) from None
     registered = inputs["registered"]
     pairs = [
         (short, tracker)
@@ -359,6 +385,7 @@ def _production_setup():
         inputs=inputs,
         note=note,
         paused=paused,
+        forge=forge,
         close=store.close,
     )
 
@@ -388,6 +415,7 @@ def _production_plan_row(setup, trackers, number):
         repo_map=inputs["repo_map"],
         review_reader=inputs["review_reader"],
         driven=inputs["driven"],
+        forge=setup.forge,
         held_worktrees=inputs["held_worktrees"],
     )
     if fatal is not None or table is None:
@@ -584,7 +612,11 @@ def _production_backfill(setup, trackers, number, plan):
 
 
 def production_seams():
-    """The live readers: store and local state only, never GitHub."""
+    """The live readers: store, local state and the default-branch gate.
+
+    The plan row gates through the pass forge like `drive --plan`;
+    the merge reader still reads nothing.
+    """
     return Seams(
         setup=_production_setup,
         plan_row=_production_plan_row,
@@ -674,7 +706,9 @@ def cmd_why(args, seams=None):
 
 def add_parser(sub, seams=None):
     """Register `why` on the top-level subparsers."""
-    p = sub.add_parser("why", help="explain why one ticket is stuck, from local state only")
+    p = sub.add_parser(
+        "why", help="explain why one ticket is stuck, from the plan gate and local state"
+    )
     p.add_argument("repo", help="the repository's name in korapy.toml")
     p.add_argument("number", type=int, help="the ticket number")
     p.add_argument("--json", action="store_true", help="print the machine-readable document")

@@ -17,6 +17,7 @@ from korapy import forge as forge_iface
 from korapy import githubcli
 from korapy import merge
 from korapy import tracker as track_iface
+from korapy.github import forge as ghforge
 
 REPO = "acme/app"
 NUMBER = 7
@@ -65,12 +66,19 @@ def make_item(labels=("ready",)):
 
 
 class FakeForge:
-    """A forge double with a programmed PR, merge refusal and failure."""
+    """A forge double with a programmed PR, merge refusal and failure.
 
-    def __init__(self, pr=None, *, pr_error=None, merge_error=None):
+    ``commits`` stages ``{sha: parents}`` for the merge-commit parent
+    check, mirroring the adapter: a merge-commit short-circuit
+    re-verifies the recorded parents include the pinned head, like
+    ``GithubForge.merge`` does. A squash never reads commits.
+    """
+
+    def __init__(self, pr=None, *, pr_error=None, merge_error=None, commits=None):
         self.pr = pr
         self.pr_error = pr_error
         self.merge_error = merge_error
+        self.commits = dict(commits or {})
         self.requested = []
         self.merges = []
 
@@ -93,10 +101,36 @@ class FakeForge:
         if self.pr.state == forge_iface.MERGED:
             if self.pr.head_sha != head_sha:
                 raise forge_iface.ForgeRefused(f"PR {number} head moved")
+            if self.pr.merge_sha is None:
+                raise forge_iface.ForgeRefused(f"PR {number} is merged with no recorded merge sha")
+            if method == "merge":
+                self._check_merge_parents(number, self.pr.merge_sha, head_sha)
             return self.pr.merge_sha
         if self.pr.state != forge_iface.OPEN or self.pr.head_sha != head_sha:
             raise forge_iface.ForgeRefused(f"PR {number} is {self.pr.state}")
+        if method == "merge":
+            self.commits[MERGE_SHA] = (self.pr.base_sha, head_sha)
+            self._check_merge_parents(number, MERGE_SHA, head_sha)
         return MERGE_SHA
+
+    def _check_merge_parents(self, number, reported, head_sha):
+        """Require the recorded merge commit's parents to include the head.
+
+        The fake's analog of the adapter's commit read: an unrecorded
+        commit, or parents skipping the pinned head, is ``ForgeError``,
+        never a refusal, as in production.
+        """
+        try:
+            parents = self.commits[reported]
+        except KeyError:
+            raise forge_iface.ForgeError(
+                f"PR {number} merge unverified: no recorded parents for {reported}"
+            ) from None
+        shas = [ghforge._sha(parent, f"PR {number} merge parent") for parent in parents]
+        if head_sha not in shas:
+            raise forge_iface.ForgeError(
+                f"PR {number} merge unverified: {head_sha} is no parent of {reported}"
+            )
 
 
 class FakeTracker:
@@ -260,6 +294,72 @@ class PrMergeTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("refused", err)
         self.assertEqual(len(forge.merges), 1)
+
+    def test_an_already_merged_merge_commit_with_head_parent_reports_merged(self):
+        forge = FakeForge(
+            make_pr(state=forge_iface.MERGED),
+            commits={MERGE_SHA: ("c" * 40, HEAD)},
+        )
+        code, out, _ = run_pr_merge(
+            REPO, NUMBER, head=HEAD, method="merge", forge=forge, locker=FakeLock()
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(out, f"merged {MERGE_SHA}\n")
+
+    def test_an_already_merged_merge_commit_without_head_parent_is_unreachable(self):
+        forge = FakeForge(
+            make_pr(state=forge_iface.MERGED),
+            commits={MERGE_SHA: ("c" * 40, "d" * 40)},
+        )
+        code, _, err = run_pr_merge(
+            REPO, NUMBER, head=HEAD, method="merge", forge=forge, locker=FakeLock()
+        )
+        self.assertEqual(code, 3)
+        self.assertIn("unverified", err)
+
+    def test_an_already_merged_merge_commit_without_recorded_parents_is_unreachable(self):
+        forge = FakeForge(make_pr(state=forge_iface.MERGED))
+        code, _, err = run_pr_merge(
+            REPO, NUMBER, head=HEAD, method="merge", forge=forge, locker=FakeLock()
+        )
+        self.assertEqual(code, 3)
+        self.assertIn("unverified", err)
+
+    def test_a_squash_short_circuit_never_checks_parents(self):
+        forge = FakeForge(make_pr(state=forge_iface.MERGED))
+        code, out, _ = run_pr_merge(
+            REPO, NUMBER, head=HEAD, method="squash", forge=forge, locker=FakeLock()
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(out, f"merged {MERGE_SHA}\n")
+
+    def test_a_fresh_merge_commit_reports_the_sha(self):
+        forge = FakeForge(make_pr())
+        code, out, _ = run_pr_merge(
+            REPO, NUMBER, head=HEAD, method="merge", forge=forge, locker=FakeLock()
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(out, f"merged {MERGE_SHA}\n")
+
+    def test_an_already_merged_pr_without_a_merge_sha_is_refused(self):
+        for method in ("squash", "merge"):
+            forge = FakeForge(make_pr(state=forge_iface.MERGED, sha=None))
+            code, _, err = run_pr_merge(
+                REPO, NUMBER, head=HEAD, method=method, forge=forge, locker=FakeLock()
+            )
+            self.assertEqual(code, 1)
+            self.assertIn("refused", err)
+
+    def test_a_malformed_staged_parent_is_unreachable(self):
+        forge = FakeForge(
+            make_pr(state=forge_iface.MERGED),
+            commits={MERGE_SHA: (HEAD, "short")},
+        )
+        code, _, err = run_pr_merge(
+            REPO, NUMBER, head=HEAD, method="merge", forge=forge, locker=FakeLock()
+        )
+        self.assertEqual(code, 3)
+        self.assertIn("merge parent", err)
 
     def test_a_missing_pr_is_exit_1(self):
         lock = FakeLock()
