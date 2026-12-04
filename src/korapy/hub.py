@@ -295,9 +295,11 @@ def add_host(conn: sqlite3.Connection, host_id: str) -> str:
     return token
 
 
-def verify_token(conn: sqlite3.Connection, presented: str | None) -> str | None:
+def verify_token(conn: sqlite3.Connection, presented: object) -> str | None:
     """The host id for a presented token, or None. Constant-time compare."""
-    if not presented:
+    # `object` on purpose: misuse reads as no token (fail closed), never a
+    # bare `TypeError`, and the guard below stays a live check, not a dead one.
+    if not isinstance(presented, str) or not presented:
         return None
     rows = conn.execute("SELECT host_id, token_salt, token_hash FROM hosts").fetchall()
     for host_id, salt, digest in rows:

@@ -542,6 +542,13 @@ class BindCheckTest(unittest.TestCase):
                     serve.check_bind("127.0.0.1", port, allow_remote=False, has_token=False)
                 )
 
+    def test_mistyped_port_is_refused_not_a_bare_type_error(self):
+        for port in ("80", None, 80.5, [80], True, False):
+            with self.subTest(port=port):
+                problem = serve.check_bind("127.0.0.1", port, allow_remote=False, has_token=False)
+                self.assertIsNotNone(problem)
+                self.assertIn("must be 0-65535", str(problem))
+
     def test_remote_bind_needs_flag_and_token(self):
         problem = serve.check_bind("8.8.8.8", 0, allow_remote=False, has_token=True)
         self.assertIn("--allow-remote", str(problem))
