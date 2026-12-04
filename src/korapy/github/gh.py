@@ -243,7 +243,27 @@ def run_past_shim(
     start = time.monotonic()
     try:
         binary = _real_gh()
-    except GhError:
+    except GhError as err:
+        _log_call(
+            argv,
+            caller=caller,
+            shape=shape,
+            exit_code=1,
+            duration_s=time.monotonic() - start,
+            throttled=is_rate_limited(str(err)),
+            paced=False,
+        )
+        raise
+    except Exception:
+        _log_call(
+            argv,
+            caller=caller,
+            shape=shape,
+            exit_code=1,
+            duration_s=time.monotonic() - start,
+            throttled=False,
+            paced=False,
+        )
         raise
     try:
         stdout, stderr, returncode = _exec(binary, argv, timeout)
