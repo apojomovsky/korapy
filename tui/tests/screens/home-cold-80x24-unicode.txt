@@ -21,4 +21,4 @@ Is the dashboard server running, or the SSH tunnel up?
 
 
 
-q quit Tab panes j/k move Enter jump za fold / search : command r refetch ? help
+q quit Tab panes j/k move y yank / search : command ? help

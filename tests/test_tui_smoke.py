@@ -220,6 +220,63 @@ class TuiSmoke(unittest.TestCase):
             "raw mode is off after exit: echo and canonical mode are back",
         )
 
+    def test_enter_on_a_decision_shows_the_ticket_and_y_copies_its_url(self):
+        """Enter on a Decision opens its detail; y copies its URL.
+
+        Needs you opens with the decision row selected, so one Enter
+        shows the detail with the ticket ref, its ticket URL above
+        the dashboard URL, and the answer command; ``y`` then emits
+        the OSC 52 copy of the ticket URL, and Esc returns to Home
+        with ``q`` quitting cleanly.
+        """
+        import base64
+
+        port = self._stub_port()
+        ticket_url = b"https://example.com/repo-a/38"
+        dashboard_url = f"http://127.0.0.1:{port}/#/t/repo-a/38".encode()
+        proc, master = self._spawn_tui(port)
+        try:
+            read_until(master, ENTER_ALTERNATE)
+            read_until(master, b"data as of", timeout_s=30)
+            os.write(master, b"\r")
+            seen = read_until(master, b"Ticket URL: ", timeout_s=10)
+            seen = self._drain(master, seen)
+            self.assertIn(
+                b"Answer: gh issue view 38 -R repo-a",
+                seen,
+                "the detail shows the command that answers the ticket",
+            )
+            self.assertIn(
+                b"Ticket URL: " + ticket_url,
+                seen,
+                "the detail shows the server-sent ticket URL",
+            )
+            self.assertIn(
+                b"Dashboard: " + dashboard_url,
+                seen,
+                "the detail shows the dashboard URL under the polled address",
+            )
+            os.write(master, b"y")
+            seen = read_until(master, b"\x1b]52;c;", timeout_s=10)
+            payload = base64.b64encode(ticket_url)
+            self.assertIn(
+                payload,
+                seen,
+                "yank copies the ticket URL through OSC 52",
+            )
+            os.write(master, b"\x1b")
+            time.sleep(0.5)
+            os.write(master, b"q")
+            code = proc.wait(timeout=10)
+            seen = self._drain(master, seen)
+        finally:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        self.assertEqual(code, 0, "q quits from Home after Esc")
+        self.assertIn(LEAVE_ALTERNATE, seen, "exit leaves the alternate screen")
+
     def test_header_names_a_dead_server_and_recovers(self):
         """The Home header tells the outage, then clears on recovery.
 

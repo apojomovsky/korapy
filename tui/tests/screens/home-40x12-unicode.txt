@@ -9,4 +9,4 @@ Running now (5)
   ✕ lost repo-a#41
     worker 50m
 Limits
-q Tab j/k Enter za / : r ?
+q Tab j/k Enter y za / : r ?

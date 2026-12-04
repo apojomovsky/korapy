@@ -13,6 +13,8 @@ pub enum Mode {
     Home,
     /// The full-screen agent view.
     Agent,
+    /// The one-screen needs-you detail view.
+    Detail,
     /// The help overlay.
     Help,
     /// The `:` command line.
@@ -48,6 +50,10 @@ pub enum Action {
     FocusPrev,
     /// Open: jump to the agent row, or open the agent view.
     Open,
+    /// Yank the selected ticket's URL through OSC 52, flashing it on
+    /// the prompt row so it stays visible where the terminal refuses
+    /// the sequence.
+    Yank,
     /// Close overlays and the agent view; never quits.
     Close,
     /// Pin or unpin peek to the selected row.
@@ -195,6 +201,12 @@ pub const KEY_TABLE: &[KeyBinding] = &[
     },
     KeyBinding {
         mode: Mode::Home,
+        key: "y",
+        help: "yank the ticket URL",
+        action: Action::Yank,
+    },
+    KeyBinding {
+        mode: Mode::Home,
         key: "Esc",
         help: "close overlays",
         action: Action::Close,
@@ -309,10 +321,16 @@ fn first_key_for(action: Action) -> &'static str {
 /// help overlay can never disagree. The move pair reads its keys
 /// from the table's own move rows; the verbs are the shared words.
 /// Every bar names `/` search and the `:` command line at 80
-/// columns and up (the design lists the keys), plus Tab and `?`;
-/// Needs you names Enter for the jump, Running now for the agent
-/// view (T4 names its own Enter when Limits draws).
-pub fn hint_bar(focus: crate::layout::Pane) -> String {
+/// columns and up (the design lists the keys), plus Tab and `?`.
+/// `enter_word` names what Enter does on the selected row
+/// (`details`, `open` or `limits` from the words table): where Enter
+/// stays quiet the pair is gone, so a silent key is never
+/// advertised. Needs you drops the fold pair (it folds Running now
+/// rows, advertised on the Running now bar) and the refetch pair
+/// (refetch works from anywhere, advertised on every other bar and
+/// in `?` help) so the per-row Enter verb and the yank pair still
+/// fit at 80 columns.
+pub fn hint_bar(focus: crate::layout::Pane, enter_word: Option<&str>) -> String {
     use crate::layout::Pane;
     let back = format!(
         "{} {}",
@@ -330,19 +348,10 @@ pub fn hint_bar(focus: crate::layout::Pane) -> String {
         first_key_for(Action::MoveUp),
         crate::words::MOVE_WORD
     );
-    // Enter jumps from Needs you and opens the agent view from
-    // Running now (T4 names its own Enter when Limits draws), so
-    // Peek names no Enter: it stays quiet there.
-    let jump = format!(
-        "{} {}",
-        first_key_for(Action::Open),
-        crate::words::JUMP_WORD
-    );
-    let open = format!(
-        "{} {}",
-        first_key_for(Action::Open),
-        crate::words::OPEN_WORD
-    );
+    // Enter says what it does on the selected row: the caller maps
+    // the row's target to the words verb, and a quiet row passes
+    // `None` so no Enter pair shows.
+    let enter = enter_word.map(|word| format!("{} {word}", first_key_for(Action::Open)));
     let fold = format!(
         "{} {}",
         first_key_for(Action::FoldEnded),
@@ -351,15 +360,37 @@ pub fn hint_bar(focus: crate::layout::Pane) -> String {
     let search = format!("{} {}", first_key_for(Action::Search), help_for("/"));
     let command = format!("{} {}", first_key_for(Action::CommandLine), help_for(":"));
     let refetch = format!("{} {}", first_key_for(Action::Refetch), help_for("r"));
+    let yank = format!(
+        "{} {}",
+        first_key_for(Action::Yank),
+        crate::words::YANK_WORD
+    );
     let help = format!("{} {}", first_key_for(Action::Help), help_for("?"));
-    // Single spaces between pairs: the ten pairs must still fit at
-    // 80 columns, where double spaces would cut the trailing keys.
+    // Single spaces between pairs: the pairs must still fit at 80
+    // columns, where double spaces would cut the trailing keys.
     match focus {
         Pane::NeedsYou => {
-            format!("{back} {panes} {moves} {jump} {fold} {search} {command} {refetch} {help}")
+            let mut parts = vec![back, panes, moves];
+            if let Some(enter) = enter {
+                parts.push(enter);
+            }
+            parts.push(yank);
+            parts.push(search);
+            parts.push(command);
+            parts.push(help);
+            parts.join(" ")
         }
         Pane::Agents => {
-            format!("{back} {panes} {moves} {open} {fold} {search} {command} {refetch} {help}")
+            let mut parts = vec![back, panes, moves];
+            if let Some(enter) = enter {
+                parts.push(enter);
+            }
+            parts.push(fold);
+            parts.push(search);
+            parts.push(command);
+            parts.push(refetch);
+            parts.push(help);
+            parts.join(" ")
         }
 
         Pane::Peek => {
@@ -385,8 +416,11 @@ pub fn hint_bar(focus: crate::layout::Pane) -> String {
 
 /// The compact hint bar for narrow terminals (under 80 columns):
 /// the same table keys with no words, so `?` survives the cut. The
-/// words drop before the keys: `/` and `:` stay listed.
-pub fn hint_bar_compact(focus: crate::layout::Pane) -> String {
+/// words drop before the keys: `/` and `:` stay listed. A quiet Enter
+/// stays out like its words do. Needs you keeps the fold key (it
+/// still folds from there): only the words pair moves to Running
+/// now, where the fold acts.
+pub fn hint_bar_compact(focus: crate::layout::Pane, enter: bool) -> String {
     use Action::*;
     let moves = format!("{}/{}", first_key_for(MoveDown), first_key_for(MoveUp));
     let mut keys = vec![
@@ -396,12 +430,17 @@ pub fn hint_bar_compact(focus: crate::layout::Pane) -> String {
     match focus {
         crate::layout::Pane::NeedsYou => {
             keys.push(moves);
-            keys.push(first_key_for(Open).to_string());
+            if enter {
+                keys.push(first_key_for(Open).to_string());
+            }
+            keys.push(first_key_for(Yank).to_string());
             keys.push(first_key_for(FoldEnded).to_string());
         }
         crate::layout::Pane::Agents => {
             keys.push(moves);
-            keys.push(first_key_for(Open).to_string());
+            if enter {
+                keys.push(first_key_for(Open).to_string());
+            }
             keys.push(first_key_for(FoldEnded).to_string());
         }
         crate::layout::Pane::Peek => {
@@ -419,11 +458,14 @@ pub fn hint_bar_compact(focus: crate::layout::Pane) -> String {
 
 /// The hint bar text for a size: the full `key words` pairs where
 /// they fit (80 columns and over), the keys alone below that.
-pub fn hint_text(focus: crate::layout::Pane, width: u16) -> String {
+/// `enter_word` names what Enter does on the selected row, or is
+/// `None` where Enter stays quiet; the compact bar keeps the key for
+/// the same rows.
+pub fn hint_text(focus: crate::layout::Pane, width: u16, enter_word: Option<&str>) -> String {
     if (width as usize) < 80 {
-        hint_bar_compact(focus)
+        hint_bar_compact(focus, enter_word.is_some())
     } else {
-        hint_bar(focus)
+        hint_bar(focus, enter_word)
     }
 }
 
@@ -454,6 +496,40 @@ pub fn hint_text_agent(width: u16) -> String {
         )
     } else {
         hint_bar_agent()
+    }
+}
+
+/// The hint bar for the needs-you detail view: back out, close, yank
+/// the shown URL, refetch and help, all from the key table like the
+/// Home bars.
+pub fn hint_bar_detail() -> String {
+    format!(
+        "{} back  {} close  {} {}  {} {}  {} {}",
+        first_key_for(Action::BackOrQuit),
+        first_key_for(Action::Close),
+        first_key_for(Action::Yank),
+        crate::words::YANK_WORD,
+        first_key_for(Action::Refetch),
+        help_for("r"),
+        first_key_for(Action::Help),
+        help_for("?"),
+    )
+}
+
+/// The detail-view hint bar text for a size: the full pairs where
+/// they fit, the keys alone below that.
+pub fn hint_text_detail(width: u16) -> String {
+    if (width as usize) < 80 {
+        format!(
+            "{} {} {} {} {}",
+            first_key_for(Action::BackOrQuit),
+            first_key_for(Action::Close),
+            first_key_for(Action::Yank),
+            first_key_for(Action::Refetch),
+            first_key_for(Action::Help),
+        )
+    } else {
+        hint_bar_detail()
     }
 }
 
@@ -491,6 +567,7 @@ mod tests {
             "h",
             "l",
             "Enter",
+            "y",
             "Esc",
             "p",
             "za",
@@ -524,7 +601,8 @@ mod tests {
     #[test]
     fn the_hint_bar_names_the_table_move_keys() {
         use crate::layout::Pane;
-        let bar = hint_bar(Pane::NeedsYou);
+        use crate::words;
+        let bar = hint_bar(Pane::NeedsYou, Some(words::DETAILS_WORD));
         assert!(
             bar.contains("j/k move"),
             "the move pair comes from the table, got {bar:?}"
@@ -545,7 +623,7 @@ mod tests {
             "the T5 command preview stays out of the bar, got {bar:?}"
         );
         for focus in [Pane::Agents, Pane::Peek, Pane::Limits] {
-            let bar = hint_bar(focus);
+            let bar = hint_bar(focus, Some(words::OPEN_WORD));
             assert!(
                 bar.contains("/ search") && bar.contains(": command"),
                 "{focus:?}: every bar lists search and command, got {bar:?}"
@@ -556,11 +634,18 @@ mod tests {
     #[test]
     fn every_hint_bar_names_tab_enter_and_help() {
         use crate::layout::Pane;
-        // Needs you acts on Enter (the jump) and Running now acts
-        // on it too (the agent view); Peek and Limits stay quiet
-        // until their later tickets. Every bar names Tab and `?`.
-        for focus in [Pane::NeedsYou, Pane::Agents, Pane::Peek, Pane::Limits] {
-            let bar = hint_bar(focus);
+        use crate::words;
+        // Needs you and Running now say what Enter does on the
+        // selected row (details, open or limits); Peek and Limits
+        // stay quiet until their later tickets. Every bar names Tab
+        // and `?`.
+        for (focus, enter) in [
+            (Pane::NeedsYou, Some(words::DETAILS_WORD)),
+            (Pane::Agents, Some(words::OPEN_WORD)),
+            (Pane::Peek, None),
+            (Pane::Limits, None),
+        ] {
+            let bar = hint_bar(focus, enter);
             for key in ["Tab", "?"] {
                 assert!(
                     bar.contains(key),
@@ -569,26 +654,71 @@ mod tests {
             }
         }
         assert!(
-            hint_bar(Pane::NeedsYou).contains("Enter jump"),
-            "needs-you jumps, got {:?}",
-            hint_bar(Pane::NeedsYou)
+            hint_bar(Pane::NeedsYou, Some(words::DETAILS_WORD)).contains("Enter details"),
+            "a row with no agent row opens the detail view, got {:?}",
+            hint_bar(Pane::NeedsYou, Some(words::DETAILS_WORD))
         );
         assert!(
-            hint_bar(Pane::Agents).contains("Enter open"),
+            hint_bar(Pane::NeedsYou, Some(words::OPEN_WORD)).contains("Enter open"),
+            "a row with an agent row jumps first, got {:?}",
+            hint_bar(Pane::NeedsYou, Some(words::OPEN_WORD))
+        );
+        assert!(
+            hint_bar(Pane::NeedsYou, Some(words::LIMITS_WORD)).contains("Enter limits"),
+            "a limit row parks on Limits, got {:?}",
+            hint_bar(Pane::NeedsYou, Some(words::LIMITS_WORD))
+        );
+        assert!(
+            hint_bar(Pane::Agents, Some(words::OPEN_WORD)).contains("Enter open"),
             "running now opens the agent view, got {:?}",
-            hint_bar(Pane::Agents)
+            hint_bar(Pane::Agents, Some(words::OPEN_WORD))
         );
         for focus in [Pane::Peek, Pane::Limits] {
             assert!(
-                !hint_bar(focus).contains("Enter"),
+                !hint_bar(focus, None).contains("Enter"),
                 "{focus:?}: Enter stays quiet, got {:?}",
-                hint_bar(focus)
+                hint_bar(focus, None)
             );
         }
         assert!(
-            hint_bar(Pane::NeedsYou).contains("q quit"),
+            !hint_bar(Pane::NeedsYou, None).contains("Enter"),
+            "a quiet Enter row advertises no Enter, got {:?}",
+            hint_bar(Pane::NeedsYou, None)
+        );
+        for enter in [
+            Some(words::DETAILS_WORD),
+            Some(words::OPEN_WORD),
+            Some(words::LIMITS_WORD),
+            None,
+        ] {
+            let bar = hint_bar(Pane::NeedsYou, enter);
+            assert!(
+                bar.contains("y yank"),
+                "the needs-you bar names the yank pair, got {bar:?}"
+            );
+            assert!(
+                !bar.contains("refetch"),
+                "the needs-you bar drops refetch for room, got {bar:?}"
+            );
+        }
+        // The per-row verb still fits the 80-column bar: every
+        // Needs you wording rides the bottom row uncut.
+        for enter in [
+            Some(words::DETAILS_WORD),
+            Some(words::OPEN_WORD),
+            Some(words::LIMITS_WORD),
+            None,
+        ] {
+            let bar = hint_bar(Pane::NeedsYou, enter);
+            assert!(
+                bar.len() <= 80,
+                "the needs-you bar fits 80 columns with {enter:?}, got {bar:?}"
+            );
+        }
+        assert!(
+            hint_bar(Pane::NeedsYou, Some(words::DETAILS_WORD)).contains("q quit"),
             "home quits on q, got {:?}",
-            hint_bar(Pane::NeedsYou)
+            hint_bar(Pane::NeedsYou, Some(words::DETAILS_WORD))
         );
     }
 
@@ -612,10 +742,13 @@ mod tests {
     #[test]
     fn compact_hint_drops_words_but_keeps_every_working_key() {
         use crate::layout::Pane;
+        use crate::words;
         // Under 80 columns the bar is keys alone, so `?` survives
-        // the cut; the working-key set matches the full bar.
+        // the cut; every working key stays listed (the full
+        // Needs-you bar drops the refetch pair for room, the
+        // compact bar keeps it).
         for focus in [Pane::NeedsYou, Pane::Agents, Pane::Peek, Pane::Limits] {
-            let bar = hint_bar_compact(focus);
+            let bar = hint_bar_compact(focus, true);
             for key in ["q", "Tab", "r", "?"] {
                 assert!(
                     bar.contains(key),
@@ -629,22 +762,31 @@ mod tests {
                 );
             }
         }
-        assert!(hint_bar_compact(Pane::NeedsYou).contains("Enter"));
-        assert!(hint_bar_compact(Pane::Agents).contains("Enter"));
+        assert!(hint_bar_compact(Pane::NeedsYou, true).contains("Enter"));
+        assert!(hint_bar_compact(Pane::Agents, true).contains("Enter"));
+        assert!(!hint_bar_compact(Pane::NeedsYou, false).contains("Enter"));
+        assert!(
+            hint_bar_compact(Pane::NeedsYou, true).contains('y'),
+            "the compact needs-you bar keeps the yank key, got {:?}",
+            hint_bar_compact(Pane::NeedsYou, true)
+        );
         // Words drop before keys below 80 columns, but `/` and `:`
         // stay listed.
         for focus in [Pane::NeedsYou, Pane::Agents, Pane::Peek, Pane::Limits] {
-            let bar = hint_bar_compact(focus);
+            let bar = hint_bar_compact(focus, true);
             assert!(
                 bar.contains('/') && bar.contains(':'),
                 "{focus:?}: the compact bar keeps / and :, got {bar:?}"
             );
         }
         assert_eq!(
-            hint_text(Pane::NeedsYou, 79),
-            hint_bar_compact(Pane::NeedsYou)
+            hint_text(Pane::NeedsYou, 79, Some(words::DETAILS_WORD)),
+            hint_bar_compact(Pane::NeedsYou, true)
         );
-        assert_eq!(hint_text(Pane::NeedsYou, 80), hint_bar(Pane::NeedsYou));
+        assert_eq!(
+            hint_text(Pane::NeedsYou, 80, Some(words::DETAILS_WORD)),
+            hint_bar(Pane::NeedsYou, Some(words::DETAILS_WORD))
+        );
     }
 
     #[test]
@@ -652,7 +794,8 @@ mod tests {
         // `p` closes the open pane now (not follow), and Esc returns
         // focus to the list: both ride the Peek bar.
         use crate::layout::Pane;
-        let bar = hint_bar(Pane::Peek);
+        use crate::words;
+        let bar = hint_bar(Pane::Peek, Some(words::OPEN_WORD));
         assert!(
             bar.contains("p peek"),
             "the peek bar names the closer, got {bar:?}"
@@ -665,7 +808,7 @@ mod tests {
             !bar.contains("close"),
             "Esc on Home only returns focus, never closes, got {bar:?}"
         );
-        let compact = hint_bar_compact(Pane::Peek);
+        let compact = hint_bar_compact(Pane::Peek, true);
         assert!(compact.contains("p"), "compact keeps `p`, got {compact:?}");
         assert!(
             compact.contains("Esc"),
@@ -680,14 +823,54 @@ mod tests {
     }
 
     #[test]
+    fn yank_copies_the_ticket_url() {
+        // `y` rides the one key table like every other key, so the
+        // help overlay documents it with no extra wiring.
+        assert_eq!(lookup(Mode::Home, "y"), Some(Action::Yank));
+        let help = help_text();
+        assert!(
+            help.contains("yank the ticket URL"),
+            "the help overlay documents the yank key, got {help:?}"
+        );
+    }
+
+    #[test]
+    fn the_detail_bar_names_back_close_yank_refetch_and_help() {
+        // The detail view backs out on `q`, closes on Esc, yanks on
+        // `y` and refetches on `r`: all from the key table like the
+        // Home bars.
+        let bar = hint_bar_detail();
+        for pair in ["q back", "Esc close", "y yank", "r refetch", "? help"] {
+            assert!(
+                bar.contains(pair),
+                "the detail bar names {pair}, got {bar:?}"
+            );
+        }
+        assert!(
+            bar.len() <= 80,
+            "the detail bar fits 80 columns, got {bar:?}"
+        );
+        assert_eq!(hint_text_detail(80), bar);
+        assert_eq!(hint_text_detail(79), "q Esc y r ?");
+        assert!(
+            !hint_text_detail(79).contains("yank"),
+            "the compact detail bar drops words, got {:?}",
+            hint_text_detail(79)
+        );
+    }
+
+    #[test]
     fn hint_and_help_come_from_the_same_table() {
         use crate::layout::Pane;
+        use crate::words;
         let help = help_text();
         assert!(help.contains("j"));
         assert!(help.contains("refetch"));
-        let bar = hint_bar(Pane::NeedsYou);
-        assert!(bar.contains(help_for("r")));
+        let bar = hint_bar(Pane::NeedsYou, Some(words::DETAILS_WORD));
+        assert!(bar.contains(words::YANK_WORD));
         assert!(bar.contains(help_for("?")));
+        let agents = hint_bar(Pane::Agents, Some(words::OPEN_WORD));
+        assert!(agents.contains(help_for("r")));
         let keys: HashSet<&str> = KEY_TABLE.iter().map(|b| b.key).collect();
         assert!(keys.contains("?"));
     }
