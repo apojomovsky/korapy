@@ -299,7 +299,9 @@ class NextSourceDiscipline(unittest.TestCase):
         self.assertIsNone(re.search(r"(const|let|var)\s+POLL_MS\s*=", app))
         self.assertIsNone(re.search(r"POLL_MS\s*=\s*\d+", app))
 
-    def test_only_the_theme_preference_touches_storage(self):
+    def test_only_literal_storage_keys_are_the_theme_preference(self):
+        # Literal keys only: at runtime the shell also reads korapy.token
+        # through the imported TOKEN_KEY, pinned by the resolver test.
         found = set()
         for name in ("app.js", "home.js", "words.js", "theme.js", "index.html"):
             text = next_bytes(name).decode("utf-8")
@@ -361,11 +363,43 @@ class NextSourceDiscipline(unittest.TestCase):
         self.assertIn("aria-current", app)
         self.assertIn("Unknown view", app)
 
+    def test_views_table_matches_the_shell_nav_and_titles(self):
+        # VIEWS feeds the command palette while index.html carries two
+        # navs, placeholderView its own titles map and parseRoute its own
+        # branches: a view added to one copy but not the others fails
+        # here instead of drifting silently.
+        app = next_bytes("app.js").decode("utf-8")
+        match = re.search(r"const VIEWS = \[(.*?)\];", app, re.S)
+        self.assertIsNotNone(match, "the VIEWS table")
+        assert match is not None
+        entries = re.findall(
+            r'\{\s*id:\s*"([^"]+)",\s*title:\s*"([^"]+)",\s*hash:\s*"([^"]+)"\s*\}',
+            match.group(1),
+        )
+        self.assertEqual(len(entries), 4)
+        shell = next_bytes("index.html").decode("utf-8")
+        titles = function_body(app, "placeholderView")
+        routes = function_body(app, "parseRoute")
+        for view_id, title, hash_ in entries:
+            self.assertEqual(shell.count(f'data-view="{view_id}"'), 2, view_id)
+            self.assertIn(f'href="{hash_}" data-view="{view_id}"', shell, view_id)
+            self.assertIn(f'{view_id}: "{title}"', titles, view_id)
+            self.assertIn(f'"{hash_}"', routes, hash_)
+
     def test_offline_state_greys_the_page(self):
         app = next_bytes("app.js").decode("utf-8")
         self.assertIn("data-offline", app)
         shell = next_bytes("index.html").decode("utf-8")
         self.assertIn('role="alert"', shell)
+        # The greying itself lives in CSS: without the rule below,
+        # setting data-offline would leave a connected-looking page.
+        css = next_bytes("components.css").decode("utf-8")
+        at = css.find('[data-offline="true"]')
+        self.assertGreater(at, -1, "the offline rule still greys the page")
+        self.assertIn("grayscale", css[at : at + 300])
+        # The banner names the data age, so stale data reads as stale.
+        self.assertIn("showing data from ", app)
+        self.assertIn(" ago.", function_body(app, "renderOffline"))
 
     def test_needs_token_banner_names_stale_data(self):
         # A 401 after good polls leaves the last snapshot on screen,
