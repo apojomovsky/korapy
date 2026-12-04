@@ -119,7 +119,9 @@ the suite).
 `korapy-tui` is the read-only terminal dashboard for `korapy serve`
 (designed in [`20-tui-dashboard.md`](20-tui-dashboard.md)). It sends
 only GET requests, never opens a browser, and quits from Home with
-`q`, except the `y` copy path named in section 2.1. The full key map
+`q`, except the `y` copy path named in section 2.1. `korapy-tui agents`
+opens the Agents screen instead of Home; with `--plain` it prints the
+Agents table and exits. The full key map
 lives in the design doc's section 3; these
 rows name the keys that act on a ticket:
 

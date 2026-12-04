@@ -27,7 +27,7 @@ The Agents screen:
   list. Under 60 columns each row becomes two lines.
   `korapy-tui --plain agents` prints the same table once with
   lowercase heads, group dividers and uncut values, for pasting
-  into a chat.
+  into a chat. `korapy-tui agents` opens the table instead of Home.
 
 Search and the command line:
 
@@ -100,7 +100,7 @@ Every flag, as `korapy-tui --help` prints:
 ```text
 korapy-tui: the read-only terminal dashboard for `korapy serve`
 
-Usage: korapy-tui [--addr HOST:PORT] [--poll-s SECS] [--plain [agents]] [--ascii]
+Usage: korapy-tui [--addr HOST:PORT] [--poll-s SECS] [--plain] [--ascii] [agents]
                    [--theme dark|light|auto] [--version] [--help]
 
 Flags:
@@ -108,8 +108,10 @@ Flags:
   --poll-s SECS     snapshot poll interval in seconds (default 5)
   --connect-timeout-s SECS  connect timeout in seconds (default 3)
   --read-timeout-s SECS    read timeout in seconds (default 5)
-  --plain [agents]  print once as plain lines and exit (Home, or the
+  --plain           print once as plain lines and exit (Home, or the
                     agents table with `agents`)
+  agents            open the Agents screen instead of Home (with
+                    `--plain`, print its table and exit)
   --ascii           use the ASCII glyph set
   --theme dark|light|auto
                     pick the theme (default auto)

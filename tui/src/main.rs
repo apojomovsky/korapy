@@ -53,7 +53,7 @@ fn help_text() -> String {
     [
         "korapy-tui: the read-only terminal dashboard for `korapy serve`".to_string(),
         String::new(),
-        "Usage: korapy-tui [--addr HOST:PORT] [--poll-s SECS] [--plain [agents]] [--ascii]"
+        "Usage: korapy-tui [--addr HOST:PORT] [--poll-s SECS] [--plain] [--ascii] [agents]"
             .to_string(),
         "                   [--theme dark|light|auto] [--version] [--help]".to_string(),
         String::new(),
@@ -74,8 +74,10 @@ fn help_text() -> String {
             "  --read-timeout-s SECS    read timeout in seconds (default {})",
             korapy_tui::client::READ_TIMEOUT_S
         ),
-        "  --plain [agents]  print once as plain lines and exit (Home, or the".to_string(),
+        "  --plain           print once as plain lines and exit (Home, or the".to_string(),
         "                    agents table with `agents`)".to_string(),
+        "  agents            open the Agents screen instead of Home (with".to_string(),
+        "                    `--plain`, print its table and exit)".to_string(),
         "  --ascii           use the ASCII glyph set".to_string(),
         "  --theme dark|light|auto".to_string(),
         "                    pick the theme (default auto)".to_string(),

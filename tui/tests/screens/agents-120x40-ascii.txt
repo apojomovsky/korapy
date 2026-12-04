@@ -4,8 +4,8 @@ host-1  data as of 19:42:16, 3 s old
 | TICKET   | PROJECT    | ROLE     | STARTED BY  | RUNNING | DOING                 | TITLE                             |
 +==========+============+==========+=============+=========+=======================+===================================+
 | * running (2)                                                                                                        |
-| ~po-a#42   proj-a       reviewer   loop              30m   reviewing the dashbo~   Rework the overview cards         |
-| repo-b#7   proj-b       worker     loop              20m   running the board sy~   Add the capacity meter            |
+| ~po-a#42   proj-a       reviewer   coordinator       30m   reviewing the dashbo~   Rework the overview cards         |
+| repo-b#7   proj-b       worker     hand              20m   running the board sy~   Add the capacity meter            |
 | x lost (1)                                                                                                           |
 | ~po-a#41   proj-a       worker     loop              50m   waiting on checks       x lost Fix the board sync retry   |
 | x failed (1)                                                                                                         |

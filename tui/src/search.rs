@@ -103,7 +103,7 @@ fn agent_haystack(row: &crate::model::AgentRow) -> String {
         crate::render::clean(&crate::home::ticket_ref(row)),
         crate::render::clean(row.project.as_deref().unwrap_or("")),
         crate::render::clean(row.role.as_deref().unwrap_or("")),
-        crate::agents_view::started_by(row.id.as_deref()).to_string(),
+        crate::agents_view::resolve_started_by(row.started_by.as_deref(), row.id.as_deref()),
         crate::render::clean(row.title.as_deref().unwrap_or("")),
     ]
     .join(" ")
@@ -562,6 +562,35 @@ mod tests {
             matches_for(Some(&doc), "mystery", true),
             Vec::new(),
             "an unknown starter matches no row"
+        );
+    }
+
+    #[test]
+    fn the_server_starter_word_is_searchable_over_the_prefix() {
+        // A hand launch under a loop-shaped id answers to "hand",
+        // the snapshot's word, not the prefix the id suggests.
+        let doc = Snapshot {
+            agents: Some(Section::Data(vec![AgentRow {
+                id: Some("agent-a9".to_string()),
+                project: Some("proj-a".to_string()),
+                repo: Some("repo-a".to_string()),
+                number: Some(41),
+                role: Some("worker".to_string()),
+                status: Some("running".to_string()),
+                started_by: Some("hand".to_string()),
+                ..Default::default()
+            }])),
+            ..Default::default()
+        };
+        assert_eq!(
+            matches_for(Some(&doc), "hand", true),
+            vec![Hit::Agent("agent-a9".to_string())],
+            "the server starter word matches over the id prefix"
+        );
+        assert_eq!(
+            matches_for(Some(&doc), "loop", true),
+            Vec::new(),
+            "the misleading prefix word matches nothing"
         );
     }
 

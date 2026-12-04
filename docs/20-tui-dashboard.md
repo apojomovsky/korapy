@@ -201,7 +201,8 @@ help, the Agents screen, and nothing else.
 
 ### 1.3 The Agents screen: one table of every agent
 
-`a` opens the Agents screen from Home (`:agents` does the same);
+`a` opens the Agents screen from Home (`:agents` does the same,
+as does a bare `korapy-tui agents` at startup);
 `Esc` and `q` go back Home, never quitting. It is one ruled table
 of every agent, answering what every agent is doing right now and
 since when:
@@ -215,10 +216,11 @@ since when:
   append `▲ 2 running long` (`^` under `--ascii`). Failed and
   lost agents count as rows;
   ended agents fold under `za` exactly like on Home. The header
-  counts what the snapshot sends today; per-role and per-project
-  counts from the server (and its slot cap word) light up when
-  the server ticket lands, without the TUI counting anything
-  itself.
+  tallies the rows it lists (the cap reads from the snapshot when
+  it carries one): the server's `agents_summary` covers only rows
+  whose state is not finished, while this screen lists finished
+  rows too, so the summary cannot source a header that agrees
+  with its own table.
 - **Columns.** `TICKET` (8, the short ref, cut from the left so the
   number survives), `PROJECT` (10, cut at the end), `ROLE` (8),
   `STARTED BY` (11), `RUNNING` (7, right-aligned, `▲ ` plus at
@@ -264,9 +266,10 @@ since when:
 - **Empty.** Zero agents reads `No agents running.` plus the
   `Next starts` list from the plan (`0 agents` stays in the
   counts line, with the cap when the snapshot carries it).
-- **STARTED BY.** The starter word reads one prefix table over
-  the agent id: the longest matching prefix wins, and an id no
-  prefix opens reads `?`:
+- **STARTED BY.** The starter word prefers the snapshot's
+  `started_by` word when it sends one (schema 13), else one prefix
+  table over the agent id: the longest matching prefix wins, and an
+  id no prefix opens (with no server word) reads `?`:
 
   | Prefix | Starter |
   | --- | --- |

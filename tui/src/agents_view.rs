@@ -4,8 +4,9 @@
 //! back Home. The table formats only what the snapshot sends: every
 //! field comes from the snapshot's agent items, `RUNNING` counts the
 //! snapshot's own `now` minus `started_at` (never the machine
-//! clock), and `STARTED BY` reads the unit-name prefix table below,
-//! `?` for an id it does not recognise. Failed and lost agents are
+//! clock), and `STARTED BY` prefers the snapshot's `started_by`
+//! word when it sends one, else the unit-name prefix table below,
+//! `?` when neither knows. Failed and lost agents are
 //! rows too, marked with the glyph and word Home uses and listed
 //! after the live ones; ended agents fold under `za` exactly like on
 //! Home.
@@ -17,13 +18,14 @@ use crate::{glyphs, words};
 
 /// Who started the agent, by unit-name prefix.
 ///
-/// The snapshot carries no starter field: the loop, a coordinator
-/// and a hand launch all register plain agent entries, so the screen
-/// reads the agent id's prefix through this table instead. When
-/// several prefixes open an id, the longest wins. An id no prefix
-/// opens reads `?`: the screen never invents a starter. The
-/// maintainer edits this table (and its `docs/20` copy) when a new
-/// launcher arrives.
+/// The snapshot's `started_by` word wins when it sends one (schema
+/// 13): the loop, a coordinator and a hand launch all register plain
+/// agent entries on older schemas, so the screen falls back to the
+/// agent id's prefix through this table instead. When several
+/// prefixes open an id, the longest wins. An id no prefix opens (and
+/// no server word) reads `?`: the screen never invents a starter.
+/// The maintainer edits this table (and its `docs/20` copy) when a
+/// new launcher arrives.
 pub const STARTED_BY_PREFIXES: &[(&str, &str)] = &[
     ("korapy-coord-", "coordinator"),
     ("korapy-hand-", "hand"),
@@ -32,6 +34,19 @@ pub const STARTED_BY_PREFIXES: &[(&str, &str)] = &[
     ("hand-", "hand"),
     ("agent-", "loop"),
 ];
+
+/// The starter word for one agent: the snapshot's `started_by`
+/// word when it sends a non-empty one, else the id-prefix table,
+/// `?` when neither knows (including a missing id). The server word
+/// is cleaned like every other cell, so a hostile value can never
+/// move the cursor; an empty server word falls back to the prefix.
+pub fn resolve_started_by(server: Option<&str>, id: Option<&str>) -> String {
+    let word = crate::render::clean(server.unwrap_or(""));
+    if !word.is_empty() {
+        return word;
+    }
+    started_by(id).to_string()
+}
 
 /// The starter word for one agent id, or `?` for an id no prefix
 /// opens (including a missing one).
@@ -173,8 +188,8 @@ pub struct AgentLine {
     pub project: String,
     /// The agent role, or `role not recorded` with no reading.
     pub role: String,
-    /// The starter word from [`started_by`], `?` when unknown.
-    pub started_by: &'static str,
+    /// The starter word from [`resolve_started_by`], `?` when unknown.
+    pub started_by: String,
     /// The run time in whole seconds, when both stamps read.
     pub running_secs: Option<u64>,
     /// The server's `started_at` stamp, when it sends one.
@@ -233,7 +248,7 @@ pub fn build_lines(snapshot: &Snapshot) -> Vec<AgentLine> {
                     .map(crate::render::clean)
                     .filter(|text| !text.is_empty())
                     .unwrap_or_else(|| words::ROLE_NOT_RECORDED.to_string()),
-                started_by: started_by(row.id.as_deref()),
+                started_by: resolve_started_by(row.started_by.as_deref(), row.id.as_deref()),
                 running_secs: running_secs(row.started_at, now),
                 started_at: row.started_at.filter(|stamp| stamp.is_finite()),
                 last_seen: row.last_seen.filter(|stamp| stamp.is_finite()),
@@ -455,9 +470,14 @@ fn role_part(role: &str, count: usize) -> String {
 /// The header counts line: `9 agents (of 10): 7 workers, 2 reviewers
 /// | proj-a 7, proj-b 2`. Roles lead sorted by count then name,
 /// projects follow the same order. `0 agents` names no parts; the
-/// host cap reads only when the snapshot carries it. Rows the server
-/// marks running-long append `▲ 2 running long` (`^` under
-/// `--ascii`); with no long row the line carries no such clause.
+/// host cap reads only when the snapshot carries it. The tallies
+/// count the listed rows: the server's `agents_summary` covers only
+/// rows whose state is not finished, while this screen lists finished
+/// rows too (failed rows show, ended rows fold but count), so the
+/// summary cannot source a header that agrees with its own table.
+/// Rows the server marks running-long append `▲ 2 running long`
+/// (`^` under `--ascii`); with no long row the line carries no such
+/// clause.
 pub fn header_line(snapshot: &Snapshot, ascii: bool) -> String {
     let lines = build_lines(snapshot);
     let total = lines.len();
@@ -516,7 +536,7 @@ pub enum ColumnId {
     Project,
     /// The agent role.
     Role,
-    /// The starter word from [`started_by`].
+    /// The starter word from [`resolve_started_by`].
     StartedBy,
     /// The run time (`41m`, `2h05`).
     Running,
@@ -639,7 +659,7 @@ impl ColumnId {
             ColumnId::Ticket => line.ticket.clone(),
             ColumnId::Project => line.project.clone(),
             ColumnId::Role => line.role.clone(),
-            ColumnId::StartedBy => line.started_by.to_string(),
+            ColumnId::StartedBy => line.started_by.clone(),
             ColumnId::Running => format!("{}{}", Self::long_mark(line, ascii), line.running),
             ColumnId::Model => line.model.clone(),
             ColumnId::Doing => {
@@ -1331,6 +1351,79 @@ mod tests {
         assert_eq!(started_by(Some("mystery-9")), "?");
         assert_eq!(started_by(Some("")), "?");
         assert_eq!(started_by(None), "?");
+    }
+
+    #[test]
+    fn the_server_starter_word_wins_over_the_id_prefix() {
+        // A hand launch under a loop-shaped id still reads hand:
+        // the snapshot's word is authoritative, the prefix only a
+        // fallback for older schemas.
+        assert_eq!(
+            resolve_started_by(Some("hand"), Some("agent-a9")),
+            "hand".to_string()
+        );
+        assert_eq!(
+            resolve_started_by(Some("coordinator"), Some("mystery-9")),
+            "coordinator".to_string()
+        );
+    }
+
+    #[test]
+    fn an_empty_server_starter_falls_back_to_the_prefix() {
+        assert_eq!(
+            resolve_started_by(Some(""), Some("agent-a9")),
+            "loop".to_string()
+        );
+        assert_eq!(
+            resolve_started_by(None, Some("coord-7")),
+            "coordinator".to_string()
+        );
+        assert_eq!(resolve_started_by(None, Some("mystery-9")), "?".to_string());
+        assert_eq!(resolve_started_by(None, None), "?".to_string());
+    }
+
+    #[test]
+    fn a_hostile_server_starter_rides_through_clean() {
+        assert_eq!(
+            resolve_started_by(Some("hand\x1b[2J"), Some("mystery-9")),
+            "hand[2J".to_string()
+        );
+    }
+
+    #[test]
+    fn built_lines_carry_the_server_starter_word() {
+        let mut hand_row = full_row(
+            "agent-a9", "proj-a", "repo-a", 41, "worker", "running", 100.0, "Work",
+        );
+        hand_row.started_by = Some("hand".to_string());
+        let doc = doc_with(vec![hand_row], 1000.0);
+        let (rows, _) = visible_lines(&doc, SortKey::Running, false, true);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].started_by, "hand".to_string());
+    }
+
+    #[test]
+    fn the_header_tallies_the_listed_rows_not_the_server_summary() {
+        // The summary covers only rows whose state is not finished,
+        // while the screen lists finished rows too: the header must
+        // agree with its own table, so it tallies the listed rows
+        // even when the server sends a narrower roll-up.
+        let mut doc = doc_with(
+            vec![
+                full_row(
+                    "agent-1", "proj-a", "repo-a", 1, "worker", "running", 100.0, "A",
+                ),
+                full_row(
+                    "agent-2", "proj-a", "repo-a", 2, "worker", "running", 100.0, "B",
+                ),
+            ],
+            1000.0,
+        );
+        doc.agents_summary = Some(Section::Data(serde_json::json!({
+            "by_role": {"reviewer": 3, "worker": 1},
+            "by_status": {"running": 4},
+        })));
+        assert_eq!(header_line(&doc, false), "2 agents: 2 workers | proj-a 2");
     }
 
     #[test]
