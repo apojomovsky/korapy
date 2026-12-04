@@ -1426,6 +1426,11 @@ class MergedSinceTest(unittest.TestCase):
         )
         self.assertEqual(seen, {"app": now - drive.MERGED_SINCE_HORIZON_DAYS * 86400})
 
+    def test_the_gate_doc_names_the_hard_maximum_listing_exception(self):
+        doc = drive._gate_all.__doc__ or ""
+        self.assertIn("every merge the scope", doc)
+        self.assertIn("except merges older than the hard maximum", doc)
+
     def test_the_pass_time_is_a_required_keyword(self):
         for func in (drive.merged_since_for, drive.linked_pulls_map):
             param = inspect.signature(func).parameters["now"]
