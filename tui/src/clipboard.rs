@@ -95,11 +95,24 @@ pub fn wrapped_sequence(text: &str) -> String {
     format!("\x1bPtmux;{inner}\x1b\\")
 }
 
-/// Map a `load-buffer` failure to its reason. A wait that kills
-/// the child reports a timeout; every other failure (missing tmux,
-/// a nonzero exit for the unknown `-w` flag) reads as an old tmux.
+/// Why the one tmux seam failed. The variants ride out of
+/// `run_tmux` typed, never matched from a message string, so a
+/// rewording or a foreign `ETIMEDOUT` can never flip the reason:
+/// refused (missing tmux, or a nonzero exit for the unknown `-w`
+/// flag: likely older than 3.2) or never answered before the
+/// deadline (killed and reaped).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TmuxFailure {
+    TooOld,
+    NoAnswer,
+}
+
+/// Map a `load-buffer` failure to its reason. The seam reports a
+/// killed wait with the timed-out kind; every other failure
+/// (missing tmux, a nonzero exit for the unknown `-w` flag) reads
+/// as an old tmux.
 fn tmux_failure_reason(error: &io::Error) -> CopyReason {
-    if error.to_string().contains("timed out") {
+    if error.kind() == io::ErrorKind::TimedOut {
         CopyReason::TmuxNoAnswer
     } else {
         CopyReason::TmuxTooOld
@@ -177,18 +190,24 @@ const TMUX_ARGV_LOAD: &[&str] = &["load-buffer", "-w", "-"];
 const TMUX_ARGV_SHOW: &[&str] = &["show-options", "-gv", "set-clipboard"];
 
 /// The one subprocess the TUI runs, behind one spawn site: run
-/// `tmux` with `argv`, piping `stdin_text` when one is given, and
-/// return what it wrote to stdout. The child's stdin is closed and
-/// its exit read on a bounded wait, so a missing tmux (a spawn
+/// `program` with `argv`, piping `stdin_text` when one is given,
+/// and return what it wrote to stdout. The child's stdin is closed
+/// and its exit read on a bounded wait, so a missing tmux (a spawn
 /// error), an old one (a nonzero exit for the unknown `-w` flag)
-/// or a wedged server (no exit before the timeout, killed and
-/// reaped) fails instead of blocking. `main` reaches this only
-/// through the wrappers below; tests inject fakes instead and
-/// never touch this site.
-fn run_tmux(argv: &[&str], stdin_text: Option<&str>) -> io::Result<Vec<u8>> {
-    use std::io::{Read, Write};
+/// or a wedged server (no write and no exit before the timeout,
+/// killed and reaped) fails instead of blocking. `main` reaches
+/// this only through the wrappers below, always with `program`
+/// `"tmux"`; tests inject fakes instead and never touch this
+/// site, except the deadline test, which passes a non-reading
+/// stand-in.
+fn run_tmux(
+    program: &str,
+    argv: &[&str],
+    stdin_text: Option<&str>,
+) -> Result<Vec<u8>, TmuxFailure> {
+    use std::io::Read;
     use std::process::{Command, Stdio};
-    let mut child = Command::new("tmux")
+    let mut child = Command::new(program)
         .args(argv)
         .stdin(if stdin_text.is_some() {
             Stdio::piped()
@@ -197,16 +216,40 @@ fn run_tmux(argv: &[&str], stdin_text: Option<&str>) -> io::Result<Vec<u8>> {
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .spawn()?;
-    let wrote = match (child.stdin.take(), stdin_text) {
-        (Some(mut stdin), Some(text)) => stdin.write_all(text.as_bytes()).is_ok(),
-        (None, None) => true,
-        _ => false,
+        .spawn()
+        .map_err(|_| TmuxFailure::TooOld)?;
+    // The stdin write rides its own thread under the same
+    // deadline: a wedged server that never reads would otherwise
+    // block `write_all` on a full pipe (past ~64 KB) forever,
+    // starving the bounded `try_wait` loop below, so the loop
+    // watches the writer and the child together.
+    let mut writer = match (child.stdin.take(), stdin_text) {
+        (Some(mut stdin), Some(text)) => {
+            let owned = text.to_string();
+            Some(std::thread::spawn(move || {
+                use std::io::Write;
+                stdin.write_all(owned.as_bytes()).is_ok()
+            }))
+        }
+        _ => None,
     };
+    let mut wrote = writer.is_none();
     let deadline = std::time::Instant::now() + TMUX_WAIT_TIMEOUT;
     loop {
-        match child.try_wait()? {
+        if writer.as_ref().is_some_and(|handle| handle.is_finished()) {
+            wrote = writer
+                .take()
+                .map(|handle| handle.join().unwrap_or(false))
+                .unwrap_or(false);
+        }
+        match child.try_wait().map_err(|_| TmuxFailure::TooOld)? {
             Some(status) => {
+                // The child is gone, so its read end is closed and
+                // a still-running write fails fast: join it before
+                // reading the verdict.
+                if let Some(handle) = writer.take() {
+                    wrote = handle.join().unwrap_or(false);
+                }
                 let mut out = Vec::new();
                 if let Some(mut stdout) = child.stdout.take() {
                     let _ = stdout.read_to_end(&mut out);
@@ -214,13 +257,19 @@ fn run_tmux(argv: &[&str], stdin_text: Option<&str>) -> io::Result<Vec<u8>> {
                 if wrote && status.success() {
                     return Ok(out);
                 }
-                return Err(io::Error::other("tmux refused the copy"));
+                return Err(TmuxFailure::TooOld);
             }
             None => {
                 if std::time::Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(io::Error::other("tmux load-buffer timed out"));
+                    // The pipe died with the child, so the writer
+                    // is done: join it instead of leaking a thread
+                    // per wedged copy.
+                    if let Some(handle) = writer.take() {
+                        let _ = handle.join();
+                    }
+                    return Err(TmuxFailure::NoAnswer);
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
@@ -233,7 +282,9 @@ fn run_tmux(argv: &[&str], stdin_text: Option<&str>) -> io::Result<Vec<u8>> {
 /// `main` passes this as the `run_load` runner; tests inject
 /// fakes instead.
 pub fn run_tmux_load_buffer(text: &str) -> io::Result<()> {
-    run_tmux(TMUX_ARGV_LOAD, Some(text)).map(|_| ())
+    run_tmux("tmux", TMUX_ARGV_LOAD, Some(text))
+        .map(|_| ())
+        .map_err(tmux_io_error)
 }
 
 /// Ask the server for `set-clipboard` (`tmux show-options -gv
@@ -242,8 +293,20 @@ pub fn run_tmux_load_buffer(text: &str) -> io::Result<()> {
 /// passes this as the `read_clipboard` runner; tests inject fakes
 /// instead.
 pub fn tmux_clipboard_setting() -> io::Result<String> {
-    let out = run_tmux(TMUX_ARGV_SHOW, None)?;
+    let out = run_tmux("tmux", TMUX_ARGV_SHOW, None).map_err(tmux_io_error)?;
     String::from_utf8(out).map_err(|_| io::Error::other("tmux set-clipboard is not text"))
+}
+
+/// The runner-shaped face of a seam failure: a killed wait keeps
+/// the timed-out kind, so `tmux_failure_reason` needs no message
+/// string to tell it from a refusal.
+fn tmux_io_error(failure: TmuxFailure) -> io::Error {
+    match failure {
+        TmuxFailure::TooOld => io::Error::other("tmux refused the copy"),
+        TmuxFailure::NoAnswer => {
+            io::Error::new(io::ErrorKind::TimedOut, "tmux load-buffer timed out")
+        }
+    }
 }
 
 /// Write one clipboard sequence to the terminal the loop draws
@@ -299,7 +362,10 @@ mod tests {
                 if ok {
                     Ok(())
                 } else if timeout {
-                    Err(io::Error::other("tmux load-buffer timed out"))
+                    Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "tmux load-buffer timed out",
+                    ))
                 } else {
                     Err(io::Error::other("tmux refused the copy"))
                 }
@@ -573,6 +639,51 @@ mod tests {
         );
         assert_eq!(fakes.load_calls.get(), 1, "the tmux route ran");
         assert_eq!(fakes.terminal_calls.get(), 2, "both terminal writes ran");
+    }
+
+    #[test]
+    fn inside_tmux_a_silent_server_with_no_terminal_route_names_no_answer() {
+        // The missing matrix cell: a killed wait (timed-out kind)
+        // plus two refused terminal writes ends in a failed copy
+        // naming no answer, never an old tmux.
+        let mut fakes = Fakes::succeeding();
+        fakes.load_ok = false;
+        fakes.load_timeout = true;
+        fakes.plain_ok = false;
+        fakes.wrapped_ok = false;
+        assert_eq!(
+            fakes.copy("https://example.com/repo-a/38", true),
+            CopyOutcome::Failed(CopyReason::TmuxNoAnswer),
+            "total failure after a killed wait names no answer"
+        );
+        assert_eq!(fakes.load_calls.get(), 1, "the tmux route ran");
+        assert_eq!(
+            fakes.terminal_calls.get(),
+            2,
+            "both terminal writes ran before failing"
+        );
+    }
+
+    #[test]
+    fn the_stdin_write_shares_the_wait_deadline() {
+        // The review's failing case: a wedged server that never
+        // reads stdin. Past the pipe buffer (~64 KB) `write_all`
+        // blocks forever outside a bound, so the deadline must
+        // cover the write too. `sleep` never reads and never
+        // exits, so the seam must kill it and report no answer.
+        let big = "u".repeat(128 * 1024);
+        let started = std::time::Instant::now();
+        let outcome = run_tmux("sleep", &["30"], Some(&big));
+        assert_eq!(
+            outcome.map(|_| ()),
+            Err(TmuxFailure::NoAnswer),
+            "a non-reading child fails the route at the deadline"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "the write never blocks past the deadline, took {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

@@ -214,12 +214,17 @@ pub enum Event {
     },
     /// A copy finished: the main loop performed `Yank` through
     /// the clipboard routes and hands the outcome back, and the
-    /// core flashes the status line from it.
+    /// core flashes the status line from it. The loop carries the
+    /// sequence id the copy was issued with and drops answers that
+    /// do not match the latest `y`, so a slow copy can never
+    /// overwrite a fresh flash.
     CopyDone {
         /// The copied (or refused) URL.
         url: String,
         /// How the copy went.
         outcome: CopyOutcome,
+        /// The sequence id the loop issued this copy with.
+        seq: u64,
     },
     /// The terminal size changed (or was read at startup): the
     /// Home half-screen motions derive from this, never from a
@@ -364,9 +369,12 @@ fn update_event(app: &mut App, event: Event) -> Vec<Effect> {
             app.quit = true;
             vec![Effect::Quit(0)]
         }
-        Event::CopyDone { url, outcome } => {
+        Event::CopyDone { url, outcome, .. } => {
             // The loop performed the copy; the flash names the
-            // outcome, so a copy never reads as silent.
+            // outcome, so a copy never reads as silent. Stale
+            // answers never reach this fold: the loop drops any
+            // `CopyDone` whose sequence id is not the latest `y`
+            // before stepping.
             app.yank = Some(YankFlash {
                 line: copy_status_line(&url, &outcome),
                 ticks_left: YANK_TICKS,
@@ -1496,6 +1504,7 @@ mod tests {
             Event::CopyDone {
                 url: url.clone(),
                 outcome: CopyOutcome::SentToTerminal,
+                seq: 1,
             },
         );
         assert_eq!(
@@ -1514,6 +1523,7 @@ mod tests {
             Event::CopyDone {
                 url: url.clone(),
                 outcome: CopyOutcome::SentToTerminal,
+                seq: 1,
             },
         );
         assert!(app.prompt_line().is_some());
@@ -1578,6 +1588,7 @@ mod tests {
                 Event::CopyDone {
                     url: url.clone(),
                     outcome,
+                    seq: 1,
                 },
             );
             assert_eq!(app.prompt_line().as_deref(), Some(line));
@@ -1617,6 +1628,7 @@ mod tests {
             Event::CopyDone {
                 url: "https://example.com/repo-a/38".to_string(),
                 outcome: CopyOutcome::ViaTmux,
+                seq: 1,
             },
         );
         assert_eq!(

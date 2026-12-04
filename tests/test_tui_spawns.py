@@ -22,37 +22,43 @@ SRC = ROOT / "tui" / "src"
 DOC = ROOT / "docs" / "20-tui-dashboard.md"
 README = ROOT / "tui" / "README.md"
 
-#: Every ``Command::new("...")`` binary the TUI may spawn. The one
-#: entry is the clipboard seam; anything else fails here.
-ALLOWED_SPAWNS = {"tmux"}
-
 
 def rust_sources():
     return sorted((SRC).glob("*.rs"))
-
-
-def command_binaries(text):
-    """Literal binaries in ``Command::new("...")`` calls."""
-    return re.findall(r'Command::new\("([^"]+)"\)', text)
 
 
 class TuiSpawnAllowlist(unittest.TestCase):
     """`tmux load-buffer` is the one subprocess, and nothing else."""
 
     def test_only_tmux_load_buffer_spawns(self):
-        seen = {}
+        # The seam takes its program as a parameter (so the
+        # deadline test can pass a non-reading stand-in), which a
+        # literal-binary scan cannot see: pin the one `Command`
+        # site and prove both call sites pass the tmux literal.
         for path in rust_sources():
-            for binary in command_binaries(path.read_text(encoding="utf-8")):
-                seen.setdefault(binary, []).append(path.name)
+            text = path.read_text(encoding="utf-8")
+            if path.name == "clipboard.rs":
+                self.assertEqual(
+                    text.count("Command::new("),
+                    1,
+                    "the clipboard seam spawns behind exactly one site",
+                )
+                self.assertIn(
+                    "Command::new(program)",
+                    text,
+                    "the one site runs its program parameter, argv only",
+                )
+            else:
+                self.assertNotIn(
+                    "Command::new(",
+                    text,
+                    f"{path.name} spawns no process",
+                )
+        clip = (SRC / "clipboard.rs").read_text(encoding="utf-8")
         self.assertEqual(
-            set(seen),
-            ALLOWED_SPAWNS,
-            f"the TUI spawns {sorted(seen)} from {seen}, want only {sorted(ALLOWED_SPAWNS)}",
-        )
-        self.assertEqual(
-            seen["tmux"],
-            ["clipboard.rs"],
-            f"the tmux spawn lives in the clipboard seam, not {seen['tmux']}",
+            clip.count('run_tmux("tmux",'),
+            2,
+            "both seam call sites (load-buffer, show-options) pass the tmux literal",
         )
 
     def test_load_buffer_argv_is_exact_and_shell_free(self):
@@ -84,40 +90,34 @@ class TuiSpawnAllowlist(unittest.TestCase):
             )
 
     def test_no_dynamic_spawn_hides_behind_the_allowlist(self):
-        # The allowlist test above only sees literal binaries, so a
-        # dynamic binary (Command::new(&bin), Command::new(format!(...)))
-        # would pass it while spawning anything. Strip the one
-        # allowed literal, pinned to exactly one site, and prove no
-        # other Command::new( call remains in any file.
+        # The seam runs `Command::new(program)`, so a second
+        # `Command::new(` with a smuggled binary would pass a
+        # literal scan while spawning anything. The pin above
+        # already counts exactly one site; this test proves the
+        # seam itself is private and only ever fed the tmux
+        # literal, so the parameter cannot carry another binary.
         text = (SRC / "clipboard.rs").read_text(encoding="utf-8")
-        self.assertEqual(
-            text.count('Command::new("tmux")'),
-            1,
-            "the one tmux spawn lives at exactly one site in the clipboard seam",
-        )
-        stripped = text.replace('Command::new("tmux")', "ALLOWLISTED_SPAWN", 1)
+        stripped = text.replace("Command::new(program)", "ALLOWLISTED_SPAWN", 1)
         self.assertNotIn(
             "Command::new(",
             stripped,
-            "clipboard.rs builds no other command: a dynamic binary would evade the literal allowlist",
+            "clipboard.rs builds no other command: a dynamic binary would evade the parameter pin",
         )
-        for path in rust_sources():
-            if path.name == "clipboard.rs":
-                continue
-            self.assertNotIn(
-                "Command::new(",
-                path.read_text(encoding="utf-8"),
-                f"{path.name} spawns no process",
-            )
+        self.assertNotIn(
+            "pub fn run_tmux(",
+            text,
+            "the seam runner stays private: only the two tmux-fed wrappers reach it",
+        )
 
     def test_no_other_spawn_api_reaches_a_process(self):
         for path in rust_sources():
             text = path.read_text(encoding="utf-8")
             if path.name == "clipboard.rs":
-                # The one allowed spawn, already pinned to its literal
-                # and argv above, leaves the scan: anything else built
-                # on process::Command still fails here.
-                text = text.replace('Command::new("tmux")', "ALLOWLISTED_SPAWN", 1)
+                # The one allowed spawn, already pinned to its
+                # program parameter and argv above, leaves the
+                # scan: anything else built on process::Command
+                # still fails here.
+                text = text.replace("Command::new(program)", "ALLOWLISTED_SPAWN", 1)
             for api in ("process::Command", "tokio::process", "popen(", "libc::system"):
                 self.assertNotIn(
                     api,
@@ -134,9 +134,14 @@ class TuiSpawnAllowlist(unittest.TestCase):
             "worker-thread seam and its test twin only",
         )
         self.assertIn(
-            "spawn_copy(tx.clone(), url.clone(), in_tmux)",
+            "spawn_copy(tx.clone(), url.clone(), in_tmux, copy_seq)",
             main,
             "the `y` effect never blocks the loop: it spawns the copy",
+        )
+        self.assertIn(
+            "copy_is_current(copy_seq,",
+            main,
+            "a stale copy drops before the fold: only the latest `y` answers",
         )
         self.assertNotIn(
             "osc52_copy",

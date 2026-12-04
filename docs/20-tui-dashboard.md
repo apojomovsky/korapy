@@ -246,7 +246,10 @@ never a shell string, with the child's stdin closed and its exit
 read on a bounded wait (1.5 s, killed on expiry), and the copy
 itself runs on a worker thread posting `CopyDone` back through
 the one channel, so a missing, old or wedged tmux fails the
-route instead of blocking keys, redraws or the flash. When the
+route instead of blocking keys, redraws or the flash. Each copy
+carries a sequence id, and an answer for an older `y` drops
+before the fold, so a slow copy never overwrites a fresh flash.
+When the
 tmux route fails the TUI still sends terminal OSC 52 writes
 (plain, then the DCS-wrapped passthrough, which needs
 `allow-passthrough` on); outside tmux only the plain OSC 52
