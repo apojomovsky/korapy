@@ -66,6 +66,7 @@ from korapy import (
     starve,
     syncli,
     ticketlint,
+    tracker,
     units,
 )
 from korapy import board as store
@@ -1970,6 +1971,67 @@ def check_backfill_duplicates(open_store, *, hold_label) -> list[Check]:
     ]
 
 
+#: How many conflicting tickets one `priority-labels` row names before counting the rest.
+_SHOWN_PRIORITY_CONFLICTS = 5
+
+
+def check_priority_labels(open_store) -> list[Check]:
+    """The `priority-labels` attention row from the store's open tickets.
+
+    No row without a store seam. A store read that fails fails the
+    row, like the board rows. Otherwise one warn row names the open
+    tickets carrying both the bare `low` label and a different
+    `priority:*` label (the prefixed rank wins through the one class
+    resolver in `tracker`, so the bare label can never release them),
+    or one ok row when no ticket mixes the two. Warn-only, so the
+    row never flips the exit code on its own.
+    """
+    if open_store is None:
+        return []
+    try:
+        with open_store() as handle:
+            rows = [
+                {
+                    "repo": item.repo,
+                    "number": item.number,
+                    "labels": list(item.labels or []),
+                    "priority": item.priority if isinstance(item.priority, str) else "",
+                }
+                for item in handle.items(state="open")
+            ]
+    except Exception as err:
+        return [
+            Check(
+                "priority-labels",
+                "fail",
+                f"cannot read the board store: {err}",
+                "make the state dir usable, then run `korapy doctor` again",
+            )
+        ]
+    conflicts = sorted(
+        f"{row['repo']}#{row['number']} carries both "
+        f"'priority:{row['priority']}' and 'low' "
+        f"(resolves to '{tracker.priority_class(row['labels'], row['priority'])}')"
+        for row in rows
+        if "low" in row["labels"] and row["priority"] and row["priority"] != "low"
+    )
+    if not conflicts:
+        return [Check("priority-labels", "ok", "no conflicting priority labels", "")]
+    shown = "; ".join(conflicts[:_SHOWN_PRIORITY_CONFLICTS])
+    rest = len(conflicts) - _SHOWN_PRIORITY_CONFLICTS
+    tail = f" and {rest} more" if rest > 0 else ""
+    tickets = "ticket" if len(conflicts) == 1 else "tickets"
+    return [
+        Check(
+            "priority-labels",
+            "warn",
+            f"{len(conflicts)} conflicting {tickets} mix a bare 'low' label "
+            f"with a priority label: {shown}{tail}",
+            "remove the bare 'low' label where a 'priority:*' label names the class",
+        )
+    ]
+
+
 #: How many consecutive zero-release backfill summaries trigger the
 #: quiet warning while held tickets and free slots coexist.
 BACKFILL_QUIET_PASSES = 3
@@ -2775,6 +2837,7 @@ def run_checks(env: Env, *, now: float | None = None) -> list[Check]:
             env.board_open_store,
             hold_label=env.held_label,
         ),
+        *check_priority_labels(env.board_open_store),
         *check_backfill(env.backfill_view, env.journal_tail),
         *check_ticket_lint(env.board_open_store),
         *_check_readers(env.reader_errors),
