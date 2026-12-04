@@ -6115,7 +6115,11 @@ mod tests {
         let lines = data_problems(&broken);
         assert_eq!(lines.len(), 2, "got {lines:?}");
         assert!(lines[0].contains("agents"), "got {lines:?}");
-        assert!(lines[1].contains("needs_you"), "got {lines:?}");
+        assert!(lines[1].contains("needs you"), "got {lines:?}");
+        assert!(
+            !lines[1].contains("needs_you"),
+            "no raw section key reaches the screen, got {lines:?}"
+        );
         let needs = home_needs_block(&HomeState::default(), &broken, None, false, false).join("\n");
         assert!(needs.contains(words::LIST_FAILED), "got {needs:?}");
         let agents =
@@ -6165,8 +6169,12 @@ mod tests {
                 "{section} names exactly one line, got {lines:?}"
             );
             assert!(
-                lines[0].contains(section),
+                lines[0].contains(words::section_word(section)),
                 "{section} error names its section, got {lines:?}"
+            );
+            assert!(
+                !lines[0].contains("needs_you"),
+                "no raw section key reaches the screen, got {lines:?}"
             );
         }
         let text = std::fs::read_to_string(repo_root().join("docs/assets/dashboard-fixture.json"))

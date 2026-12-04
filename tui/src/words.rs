@@ -285,10 +285,24 @@ pub const DATA_PROBLEM: &str = "Data problem";
 /// meter whose reading the server marks stale carries it.
 pub const OLD_DATA: &str = "old data";
 
+/// The display word for a snapshot section key in the data-problem
+/// line: `needs_you` reads as words, so no raw key with an
+/// underscore ever reaches the screen. Any other key prints as
+/// itself, mirroring `kind_title`'s unknown-kind fallback.
+pub fn section_word(section: &str) -> &str {
+    match section {
+        "needs_you" => "needs you",
+        _ => section,
+    }
+}
+
 /// One data-problem line per unreadable source behind the verdict
-/// and limits cards (the web's `problemNotices` sentence).
+/// and limits cards (the web's `problemNotices` sentence, with the
+/// section key mapped through `section_word` so no raw key reaches
+/// the screen).
 pub fn data_problem_line(section: &str) -> String {
-    format!("{DATA_PROBLEM}: the {section} section failed to build; its numbers are missing below.")
+    let word = section_word(section);
+    format!("{DATA_PROBLEM}: the {word} section failed to build; its numbers are missing below.")
 }
 
 /// The folded ended-rows line: one line for every ended row (`za`
@@ -883,6 +897,15 @@ mod tests {
         assert_eq!(
             data_problem_line("agents"),
             "Data problem: the agents section failed to build; its numbers are missing below."
+        );
+        assert_eq!(section_word("needs_you"), "needs you");
+        assert_eq!(
+            data_problem_line("needs_you"),
+            "Data problem: the needs you section failed to build; its numbers are missing below."
+        );
+        assert!(
+            !data_problem_line("needs_you").contains("needs_you"),
+            "no raw section key reaches the screen"
         );
         assert_eq!(ended_line(1), "1 ended");
         assert_eq!(ended_line(2), "2 ended");
