@@ -311,6 +311,11 @@ pub fn load(
                     verbose,
                     "saved copy skipped: KORAPY_CACHE is not an absolute path",
                 );
+            } else {
+                debug(
+                    verbose,
+                    "saved copy missing: no cache base for this address",
+                );
             }
             return Err(LoadReject::Missing);
         }
@@ -321,6 +326,7 @@ pub fn load(
     // swaps the link itself, never its target.
     let meta = std::fs::symlink_metadata(&path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
+            debug(verbose, &format!("saved copy missing: {}", path.display()));
             return LoadReject::Missing;
         }
         debug(
@@ -857,8 +863,14 @@ mod tests {
         let body = fixture_body();
         let file = path_for(addr, &env).unwrap();
 
-        // Missing.
+        // Missing, quiet or verbose: the debug line never changes the verdict.
         assert_eq!(load(addr, &env, 2000, false), Err(LoadReject::Missing));
+        assert_eq!(load(addr, &env, 2000, true), Err(LoadReject::Missing));
+        let no_base = Env {
+            home: None,
+            ..Env::default()
+        };
+        assert_eq!(load(addr, &no_base, 2000, true), Err(LoadReject::Missing));
 
         // Corrupt JSON is deleted.
         plant(&file, b"not json");

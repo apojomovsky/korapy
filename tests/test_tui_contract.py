@@ -697,6 +697,35 @@ class TuiSavedCopy(unittest.TestCase):
         text = (ROOT / "tui" / "src" / "saved.rs").read_text(encoding="utf-8")
         self.assertIn("override_refused", text, "rust must refuse the override, not fall through")
 
+    def test_home_unset_is_a_pinned_difference(self):
+        """With HOME unset the two sides deliberately disagree, fail-safe.
+
+        Python expands the `~/.cache` default through the passwd
+        fallback, so it still resolves a dir; the Rust copy resolves
+        to no base and skips the copy entirely. Either direction is
+        safe (never a relative surprise), and this test pins the
+        difference so a future edit cannot silently reunite them.
+        """
+        from korapy import paths
+
+        old_home = os.environ.pop("HOME", None)
+        try:
+            resolved = paths.tui_saved_copy_path("127.0.0.1:8420", {})
+            self.assertTrue(
+                os.path.isabs(resolved),
+                f"python must still resolve without HOME: {resolved}",
+            )
+            self.assertTrue(resolved.endswith(".json"))
+        finally:
+            if old_home is not None:
+                os.environ["HOME"] = old_home
+        text = (ROOT / "tui" / "src" / "saved.rs").read_text(encoding="utf-8")
+        self.assertIn(
+            "No HOME means no base",
+            text,
+            "rust must pin skipping the copy without HOME",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
