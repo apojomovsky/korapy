@@ -186,13 +186,17 @@ class LedgerDocContent(unittest.TestCase):
         The stage word is `in review` (`STAGES` in `words.js`, docs/05
         tickets section), and the doc's own section 2.3 rule renames no
         field on the way to the screen. Only ruled strip lines count:
-        prose may wrap the stage list across lines.
+        prose may wrap the stage list across lines, boxed table rows
+        may mention review, so the pin keys on `review` in an unboxed
+        ruled line instead of on `queued`.
         """
         self.assertIn('"in review"', WORDS.read_text(encoding="utf-8"))
         strip = [
             line
             for line in self.text.splitlines()
-            if "queued" in line and ("│" in line or "|" in line)
+            if "review" in line
+            and ("│" in line or "|" in line)
+            and not line.startswith(BORDER_OPENERS)
         ]
         self.assertTrue(strip)
         for line in strip:
@@ -290,7 +294,9 @@ class LedgerDocContent(unittest.TestCase):
             line
             for lines in wide
             for line in lines
-            if "queued" in line and ("│" in line or "|" in line)
+            if "review" in line
+            and ("│" in line or "|" in line)
+            and not line.startswith(BORDER_OPENERS)
         ]
         self.assertTrue(strip)
         for line in strip:
