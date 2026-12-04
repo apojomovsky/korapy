@@ -20,6 +20,7 @@ CONFIGURATION = Path(__file__).resolve().parent.parent / "docs" / "configuration
 DOCS_DIR = Path(__file__).resolve().parent.parent / "docs"
 DOCS_INDEX = DOCS_DIR / "README.md"
 DISPATCH_LOOP = Path(__file__).resolve().parent.parent / "docs" / "04-dispatch-loop.md"
+GUIDE = Path(__file__).resolve().parent.parent / "docs" / "guide.md"
 RELEASES = Path(__file__).resolve().parent.parent / "docs" / "30-releases.md"
 README = Path(__file__).resolve().parent.parent / "README.md"
 
@@ -450,6 +451,52 @@ class DispatchLoopDefaults(unittest.TestCase):
                         start = max(0, match.start() - 40)
                         bare.append(flat[start : match.end() + 60].strip())
                 self.assertEqual(bare, [], f"{key} has mentions without the default pointer")
+
+
+class DayCapCountsFreshStarts(unittest.TestCase):
+    """The guide and the dispatch loop state the fresh-starts-only day cap.
+
+    Only fresh `start`/`research` launches count toward
+    `drive.max_starts_per_day`; resume, fix, review and restart
+    launches are exempt and `0` disables the cap. The guide paragraph
+    once subjected restarts to the cap and the dispatch-loop bullet
+    once counted restarts in, contradicting the pass, the
+    configuration table and the command row.
+    """
+
+    FRESH_GUIDE = "only fresh `start` and `research` launches count"
+    FRESH_LOOP = "incremented only by fresh `start`/`research` launches"
+    EXEMPT = "resume, fix, review and restart launches are exempt"
+
+    @staticmethod
+    def flat(path):
+        """The doc as one line: newlines and indent collapse to one space."""
+        return " ".join(path.read_text(encoding="utf-8").split())
+
+    def test_guide_restarts_paragraph_counts_only_fresh_starts(self):
+        flat = self.flat(GUIDE)
+        self.assertIn(self.FRESH_GUIDE, flat)
+        self.assertIn(self.EXEMPT, flat)
+        self.assertNotIn("subject to `drive.max_starts_per_day`", flat)
+
+    def test_dispatch_loop_safety_bullet_counts_only_fresh_starts(self):
+        flat = self.flat(DISPATCH_LOOP)
+        self.assertIn(self.FRESH_LOOP, flat)
+        self.assertIn(self.EXEMPT, flat)
+        self.assertIn("`0` disables the cap", flat)
+        self.assertNotIn("restarts included", flat)
+
+    def test_dispatch_loop_criteria_counts_only_fresh_starts(self):
+        flat = self.flat(DISPATCH_LOOP)
+        self.assertIn("cap counts only fresh `start`/`research` launches", flat)
+
+    def test_dispatch_loop_transient_restart_refusals_exclude_the_day_cap(self):
+        flat = self.flat(DISPATCH_LOOP)
+        start = flat.find("Transient refusals never hold")
+        end = flat.find("Only a permanent reason holds")
+        self.assertNotEqual(start, -1)
+        self.assertNotEqual(end, -1)
+        self.assertNotIn("daily start cap", flat[start:end])
 
 
 class SnapshotSections(unittest.TestCase):

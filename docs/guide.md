@@ -539,10 +539,12 @@ for the coordinator to file as issues. A fresh start never launches on
 a ticket with an open linked pull request.
 
 Restarts and the budget close the loop. The pass restarts work whose
-agent died, subject to `drive.max_starts_per_day` (default 50): real
-starts per UTC calendar day. Resumes and plans never count toward it.
-Once the cap stops a start the pass exits 1; the counter lives in the
-state dir (`drive.starts.json`) beside the journal
+agent died against the restart budget, never the daily start cap:
+only fresh `start` and `research` launches count toward
+`drive.max_starts_per_day` (default 50) per UTC calendar day;
+resume, fix, review and restart launches are exempt, and plans never
+count. Once the cap stops a start the pass exits 1; the counter lives
+in the state dir (`drive.starts.json`) beside the journal
 (`drive/journal.jsonl`).
 
 ### Areas: one lane per label path
