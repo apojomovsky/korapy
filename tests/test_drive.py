@@ -2199,6 +2199,40 @@ class ReclaimSweepTest(unittest.TestCase):
                 entries=[],
             )
 
+    def test_apply_recomputes_live_tags_before_removing(self):
+        image_id = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+        images = [
+            hygiene.ImageEntry(
+                repository="acme-dev",
+                tag="aa00001",
+                id=image_id,
+                created=NOW - 8 * 24 * HOUR,
+                size=2_000_000_000,
+            )
+        ]
+        seen = []
+
+        def resolve_tags(script, checkouts):
+            seen.append(list(checkouts))
+            if len(seen) == 1:
+                return set()
+            return {"acme-dev:aa00001"}
+
+        outcome, removed, _seen = self.sweep(
+            self.write_ops(IMAGE_OPS_TOML),
+            list_images=lambda prefix: list(images),
+            list_containers=lambda: [],
+            resolve_tags=resolve_tags,
+            entries=[],
+        )
+        self.assertTrue(outcome.swept)
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(removed, [])
+        self.assertTrue(
+            any("is live" in reason for _path, reason in outcome.kept),
+            f"no live-tag keep: {outcome.kept}",
+        )
+
     def test_roots_sharing_ground_are_all_skipped(self):
         first = os.path.join(self.tmp.name, "ops-a")
         second = os.path.join(self.tmp.name, "ops-b")
@@ -2500,6 +2534,25 @@ class ReclaimPassTest(unittest.TestCase):
             body = handle.read()
         self.assertIn('"event": "reclaim"', body)
         self.assertIn(target, body)
+
+    def test_pass_surfaces_reclaim_skip_notes(self):
+        with open(os.path.join(self.ops, "korapy.toml"), "w", encoding="utf-8") as handle:
+            handle.write('[hygiene.x]\nrepo = "acme"\nkind = "dir"\n')
+        target = self.old_build_dir()
+        store = stored(self.db, [])
+        self.addCleanup(store.close)
+        project = project_named("proj", root=self.ops)
+        fields = self.seams(target, [])
+        fields.pop("removed")
+        journal_path = os.path.join(self.state, "journal.jsonl")
+        code, _out, err = self.run_pass(
+            store, [project], journal_path=journal_path, now=NOW, **fields
+        )
+        self.assertIn("reclaim skipped", err)
+        self.assertTrue(os.path.exists(target))
+        with open(journal_path, encoding="utf-8") as handle:
+            body = handle.read()
+        self.assertIn("reclaim skipped", body)
 
     def test_fresh_stamp_skips_the_sweep(self):
         target = self.old_build_dir()
