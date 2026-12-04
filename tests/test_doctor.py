@@ -2396,5 +2396,184 @@ class HygieneShadowedCheck(unittest.TestCase):
         )
 
 
+def stalled_store_with(directory, *specs):
+    """A temp store holding claimed rows: specs are (number, agent, age_s[, repo])."""
+    from korapy import board as store
+
+    handle = open_temp_store(directory)
+    try:
+        for spec in specs:
+            number, agent, age_s = spec[:3]
+            repo = spec[3] if len(spec) > 3 else "app"
+            handle.upsert_item(
+                store.Item(
+                    repo=repo,
+                    number=number,
+                    author="op",
+                    state="open",
+                    labels=[],
+                    priority="low",
+                    title=f"Title {number}",
+                    body="Body",
+                    tracker_updated_at=NOW,
+                ),
+                operators=["op"],
+                now=NOW,
+            )
+            handle.claim(repo, number, agent, "host-1", now=NOW - age_s)
+    finally:
+        handle.close()
+
+
+def stalled_env(directory, **overrides):
+    fields = {"board_open_store": lambda: open_temp_store(directory)}
+    fields.update(overrides)
+    return env(**fields)
+
+
+def stalled_row(checks):
+    return next(check for check in checks if check.name == "worker-stalled")
+
+
+def stalled_entry(outcome, *, role="worker", state="finished", repo="app", number=7, project=""):
+    return (
+        {
+            "id": f"unit-{number}",
+            "role": role,
+            "outcome": outcome,
+            "ended_at": NOW - 7200.0,
+            "ticket": {"project": project, "repo": repo, "number": number},
+        },
+        state,
+    )
+
+
+class WorkerStalled(unittest.TestCase):
+    def test_managed_prefix_mirrors_the_loop(self):
+        from korapy import drive
+
+        self.assertEqual(doctor.MANAGED_AGENT_PREFIX, drive.MANAGED_PREFIX)
+
+    def test_no_reading_means_no_row(self):
+        self.assertNotIn("worker-stalled", names(doctor.run_checks(env())))
+
+    def test_an_unclaimed_store_reads_ok(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-stalled-") as directory:
+            store_with(directory, (7, [], "low", 100))
+            checks = doctor.run_checks(stalled_env(directory), now=NOW)
+        row = stalled_row(checks)
+        self.assertEqual(row.status, "ok")
+
+    def test_a_failed_worker_with_no_live_entry_warns_with_its_terminal_state(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-stalled-") as directory:
+            stalled_store_with(directory, (7, "drive-aaa-7", 7200))
+            checks = doctor.run_checks(
+                stalled_env(
+                    directory,
+                    registry_rows=[stalled_entry("failed")],
+                    worker_stalled_max_age_s=1800,
+                ),
+                now=NOW,
+            )
+        row = stalled_row(checks)
+        self.assertEqual(row.status, "warn")
+        self.assertIn("app#7", row.detail)
+        self.assertIn("last run failed", row.detail)
+        self.assertEqual(doctor.exit_code(checks), 0)
+
+    def test_a_live_entry_clears_the_warning(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-stalled-") as directory:
+            stalled_store_with(directory, (7, "drive-aaa-7", 7200))
+            live = (
+                {
+                    "id": "unit-7",
+                    "role": "worker",
+                    "ticket": {"project": "", "repo": "app", "number": 7},
+                },
+                registry.LIVE,
+            )
+            checks = doctor.run_checks(
+                stalled_env(directory, registry_rows=[live, stalled_entry("failed")]), now=NOW
+            )
+        self.assertEqual(stalled_row(checks).status, "ok")
+
+    def test_a_young_claim_stays_quiet(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-stalled-") as directory:
+            stalled_store_with(directory, (7, "drive-aaa-7", 100))
+            checks = doctor.run_checks(
+                stalled_env(directory, registry_rows=[stalled_entry("failed")]), now=NOW
+            )
+        self.assertEqual(stalled_row(checks).status, "ok")
+
+    def test_a_reviewer_holder_never_lands_here(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-stalled-") as directory:
+            stalled_store_with(directory, (7, "drive-aaa-7", 7200))
+            checks = doctor.run_checks(
+                stalled_env(directory, registry_rows=[stalled_entry("ok", role="reviewer")]),
+                now=NOW,
+            )
+        self.assertEqual(stalled_row(checks).status, "ok")
+
+    def test_a_foreign_holder_never_lands_here(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-stalled-") as directory:
+            stalled_store_with(directory, (7, "manual-9", 7200))
+            checks = doctor.run_checks(
+                stalled_env(directory, registry_rows=[stalled_entry("failed")]), now=NOW
+            )
+        self.assertEqual(stalled_row(checks).status, "ok")
+
+    def test_a_ticket_with_no_entry_names_it(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-stalled-") as directory:
+            stalled_store_with(directory, (7, "drive-aaa-7", 7200))
+            checks = doctor.run_checks(stalled_env(directory, registry_rows=[]), now=NOW)
+        row = stalled_row(checks)
+        self.assertEqual(row.status, "warn")
+        self.assertIn("no registry entry", row.detail)
+
+    def test_a_run_without_an_outcome_names_it(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-stalled-") as directory:
+            stalled_store_with(directory, (7, "drive-aaa-7", 7200))
+            entry, state = stalled_entry("failed")
+            entry = dict(entry, outcome=None)
+            checks = doctor.run_checks(
+                stalled_env(directory, registry_rows=[(entry, state)]), now=NOW
+            )
+        row = stalled_row(checks)
+        self.assertEqual(row.status, "warn")
+        self.assertIn("no finished run", row.detail)
+
+    def test_a_broken_store_fails_the_row(self):
+        def broken():
+            raise OSError("no store")
+
+        checks = doctor.run_checks(stalled_env("unused", board_open_store=broken), now=NOW)
+        row = stalled_row(checks)
+        self.assertEqual(row.status, "fail")
+        self.assertEqual(doctor.exit_code(checks), 1)
+
+    def test_a_short_spelling_joins_through_the_repo_maps(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-stalled-") as directory:
+            stalled_store_with(directory, (7, "drive-aaa-7", 7200, "owner/app"))
+            rows = [stalled_entry("failed", repo="app", project="blue")]
+            maps = {"blue": {"app": "owner/app"}}
+            checks = doctor.run_checks(
+                stalled_env(directory, registry_rows=rows, repo_maps=maps), now=NOW
+            )
+        row = stalled_row(checks)
+        self.assertEqual(row.status, "warn")
+        self.assertIn("owner/app#7", row.detail)
+        self.assertIn("last run failed", row.detail)
+
+    def test_a_mapped_live_entry_clears_the_warning(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-stalled-") as directory:
+            stalled_store_with(directory, (7, "drive-aaa-7", 7200, "owner/app"))
+            live = stalled_entry("failed", repo="app", project="blue", state=registry.LIVE)
+            maps = {"blue": {"app": "owner/app"}}
+            checks = doctor.run_checks(
+                stalled_env(directory, registry_rows=[live], repo_maps=maps), now=NOW
+            )
+        self.assertEqual(stalled_row(checks).status, "ok")
+
+
 if __name__ == "__main__":
     unittest.main()

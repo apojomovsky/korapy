@@ -209,6 +209,7 @@ def fake_seams(doc, *, pairs=PAIRS, paused=None, note=None):
         merge=lambda _setup, _repo, _number: doc["merge"],
         journal=lambda _setup, _trackers, _number, _last: list(doc["journal"])[:_last],
         now=lambda: T0,
+        worker=lambda _setup, _repo, _number, _trackers, _local: doc.get("worker"),
     )
 
 
@@ -1042,6 +1043,112 @@ class BackfillLineTest(unittest.TestCase):
         with mock.patch.object(why.settings, "read_host", lambda: {}):
             line = why._production_backfill(backfill_setup(store), ["owner/app"], 13, None)
         self.assertIsNone(line)
+
+
+class WorkerLineTest(unittest.TestCase):
+    def failed_agents(self, outcome="failed", role="worker", state="finished", last_seen=None):
+        return [
+            {
+                "id": "unit-1",
+                "state": state,
+                "role": role,
+                "outcome": outcome,
+                "note": "",
+                "last_seen": T0 - 10 if last_seen is None else last_seen,
+            }
+        ]
+
+    def section(self, **fields):
+        values = {
+            "agents": self.failed_agents(),
+            "worker_resumes": {
+                ("owner/app", 12): {"agent": "agent-1", "count": 1, "at": T0 - 100.0}
+            },
+            "spellings": ["app", "owner/app"],
+            "number": 12,
+            "holder": "agent-1",
+            "resume_max": 3,
+            "backoff_s": 600,
+            "now": T0,
+        }
+        values.update(fields)
+        return why.worker_section(**values)
+
+    def test_a_failed_worker_counts_its_resumes_and_next_try(self):
+        section = self.section()
+        self.assertEqual(section, {"outcome": "failed", "resumed": 1, "of": 3, "next_in_s": 500.0})
+
+    def test_a_timed_out_worker_counts_too(self):
+        section = self.section(agents=self.failed_agents(outcome="timed-out"))
+        self.assertEqual(section["outcome"], "timed-out")
+
+    def test_an_ok_worker_shows_no_line(self):
+        self.assertIsNone(self.section(agents=self.failed_agents(outcome="ok")))
+
+    def test_a_finished_reviewer_shows_no_line(self):
+        self.assertIsNone(self.section(agents=self.failed_agents(role="reviewer")))
+
+    def test_a_live_worker_shows_no_line(self):
+        self.assertIsNone(self.section(agents=self.failed_agents(state="live")))
+
+    def test_a_resume_for_another_holder_reads_as_no_resume_yet(self):
+        section = self.section(holder="agent-9")
+        self.assertEqual(section, {"outcome": "failed", "resumed": 0, "of": 3, "next_in_s": None})
+
+    def test_a_spent_budget_names_no_next_try(self):
+        section = self.section(
+            worker_resumes={("owner/app", 12): {"agent": "agent-1", "count": 3, "at": T0 - 100.0}}
+        )
+        self.assertEqual(section, {"outcome": "failed", "resumed": 3, "of": 3, "next_in_s": None})
+
+    def test_newest_failed_run_wins(self):
+        section = self.section(
+            agents=self.failed_agents(outcome="ok")
+            + self.failed_agents(outcome="failed", last_seen=T0 - 5),
+        )
+        self.assertEqual(section["outcome"], "failed")
+
+    def test_explain_carries_the_worker_line(self):
+        doc = why.explain(
+            "app",
+            12,
+            claim={"agent": "agent-1", "host": "host-1", "epoch": 3, "claimed_at": T0 - 90},
+            agents=self.failed_agents(),
+            now=T0,
+            worker={"outcome": "failed", "resumed": 1, "of": 3, "next_in_s": 500.0},
+        )
+        self.assertEqual(
+            doc["worker"], {"outcome": "failed", "resumed": 1, "of": 3, "next_in_s": 500.0}
+        )
+        self.assertIn(
+            "worker failed: failed, resumed 1 of 3, next try in 8 min", why.render_text(doc)
+        )
+
+    def test_exhausted_line_names_no_next_try(self):
+        doc = why.explain(
+            "app",
+            12,
+            now=T0,
+            worker={"outcome": "failed", "resumed": 3, "of": 3, "next_in_s": None},
+        )
+        self.assertIn("worker failed: failed, resumed 3 of 3", why.render_text(doc))
+        self.assertNotIn("next try", why.render_text(doc))
+
+    def test_worker_alone_marks_nothing_known(self):
+        doc = why.explain(
+            "app",
+            12,
+            now=T0,
+            worker={"outcome": "failed", "resumed": 0, "of": 3, "next_in_s": None},
+        )
+        self.assertFalse(doc["known"])
+
+    def test_cmd_why_prints_the_worker_line(self):
+        doc = dict(held_doc())
+        doc["worker"] = {"outcome": "failed", "resumed": 1, "of": 3, "next_in_s": 500.0}
+        code, out, _ = run_why(doc, "why", "app", "13")
+        self.assertEqual(code, 0)
+        self.assertIn("worker failed: failed, resumed 1 of 3, next try in 8 min", out)
 
 
 if __name__ == "__main__":

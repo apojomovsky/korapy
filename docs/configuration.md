@@ -347,6 +347,7 @@ what it means. Do not edit this table by hand.
 | `disk.min_free_gb` | `5` | free gigabytes under which the disk reads low |
 | `disk.min_free_pct` | `10` | free-space percent under which the disk reads low |
 | `disk.session_retention_days` | `14` | days before a finished ticket's session dir is a reclaim candidate |
+| `doctor.worker_stalled_after_s` | `1800` | seconds a claimed ticket in the worker stage may sit with no live agent entry before the doctor names it |
 | `drive.agent_host` | `''` | display name for the host segment of minted agent ids (empty hashes the hostname) |
 | `drive.area_fail_open` | `False` | area lock reads claim-held areas only during a pulls outage: unreadable linked pulls stop holding other tickets |
 | `drive.area_hold_until_merged` | `True` | area lock holds through the merge window: an open linked pull on another ticket keeps overlapping areas locked |
@@ -363,6 +364,8 @@ what it means. Do not edit this table by hand.
 | `drive.pulls_max_calls` | `20` | max GitHub calls one pass spends listing open pulls plus recently updated closed pulls (tickets past the cap fail closed) |
 | `drive.rest_max_calls` | `300` | max REST calls one pass spends through its trackers (loop reads and writes; agent and forge-action calls draw the reserved share instead; the rest carries to the next pass) |
 | `drive.sync_order` | `0` | this project's position in the pass's sync order (lower syncs first; ties and the default 0 keep the registration order) |
+| `drive.worker_resume_backoff_s` | `600` | seconds a failed worker waits between resumes (a resume inside the window waits for its next try instead) |
+| `drive.worker_resume_max` | `3` | max resumes of one failed worker run (a run that ends failed or timed out) before the loop holds the ticket for a human |
 | `eligibility.milestone_first` | `False` | order one project's start requests by milestone first (earliest due date, then version title, unmilestoned and closed-milestone last) instead of by priority alone |
 | `freeze.max_age_s` | `86400` | age in seconds after which a standing freeze warns in doctor instead of silently blocking starts |
 | `git.branch` | `'{type}/{issue}-{slug}'` | branch name template |

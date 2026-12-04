@@ -593,6 +593,9 @@ def cmd_drive(args: argparse.Namespace) -> int:
                 held_worktrees=inputs["held_worktrees"],
                 load_per_cpu=load_per_cpu,
                 max_load_factor=max_load_factor,
+                worker_resumes=inputs["worker_resumes"],
+                worker_resume_max=host_settings["drive.worker_resume_max"],
+                worker_resume_backoff_s=host_settings["drive.worker_resume_backoff_s"],
                 project_order=drive.ordered_projects(
                     [project.name for project in registered],
                     orders=drive.sync_order_for(registered),
@@ -826,6 +829,11 @@ def cmd_drive(args: argparse.Namespace) -> int:
             starve_state=drive.starve_state_path(),
             starve_passes=host_settings["starvation.passes"],
             starve_renotify_s=host_settings["starvation.renotify"],
+            worker_resume_max=host_settings["drive.worker_resume_max"],
+            worker_resume_backoff_s=host_settings["drive.worker_resume_backoff_s"],
+            worker_resume_state_path=drive.worker_resume_path(),
+            resume_worktree_of=drive.production_resume_worktree_of(registered, driven, repo_map),
+            review_tip_of=drive.production_review_tip_of(registered, driven, repo_map),
         )
         if pass_transport is not None:
             # The pass owned its keep-alive set; drop it now rather

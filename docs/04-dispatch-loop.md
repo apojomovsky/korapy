@@ -346,7 +346,17 @@ Per-candidate gate order, cheapest first:
      (section 5). The finished worker keeps its claim until the
      reviewer takes it over, so there is never a window where the
      row is unclaimed and a fresh worker could start on finished
-     work. Foreign holders never take over.
+     work. Foreign holders never take over. A finished worker whose
+     newest entry ended `failed` or `timed-out` never takes over:
+     the row diverts to a worker `resume` with the failure named,
+     bounded by `drive.worker_resume_max` resumes (default in [`configuration.md`](configuration.md)) spaced
+     `drive.worker_resume_backoff_s` (default in [`configuration.md`](configuration.md)) apart; a resume inside the
+     backoff window skips with code `worker-retry` naming its next
+     try, and a spent budget still gates as `resume` so the claiming
+     pass holds the row for a human. The resume journals the ticket
+     worktree's uncommitted state (file and line counts) first, never
+     resets or cleans the tree, and tells the worker to commit what
+     is there before any new work.
    - Claimed row plus `resume`, `fix` or restart: proceed only when
      the holder is a managed agent, meaning an id this loop minted
      (recognized by its `drive-` prefix; every other reader still
@@ -584,7 +594,13 @@ States and who moves them:
   design: eligibility returns `StartRequest`s, never a reviewer
   pool, and each reviewer id is minted fresh at start time, so there
   is nothing to compare a row against. No `author` field is added to
-  `TicketRow` because scheduling never needs it.
+  `TicketRow` because scheduling never needs it. A reviewer never
+  starts while the branch tip equals the base or is unreadable: the
+  row reads `waiting: worker has not committed` with the claim age,
+  and the worker claim is kept, so an empty branch never reaches a
+  reviewer. The tip read needs the remote, so the read-only plan and
+  the `why` plan row do not run it: they still show the takeover
+  verdict the launching pass would refuse.
 - Changes requested: the review record's findings decide. A finding
   at or above the `drive.fix_round_threshold` setting (default in [`configuration.md`](configuration.md)), or a `block` verdict, schedules a fix round as `resume`
   when the worker's unit or registry entry is still usable, else a
