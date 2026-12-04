@@ -2310,7 +2310,9 @@ mod tests {
                 } else {
                     Vec::new()
                 };
-                let frame = home::home_frame(
+                // The scrolled offset rides with the pre-scrolled rows,
+                // the same pair the draw path assembles.
+                let frame = home::home_frame_with_scroll(
                     &app.home,
                     app.snapshot.as_ref(),
                     app.selected.as_deref(),
@@ -2321,6 +2323,7 @@ mod tests {
                     height,
                     false,
                     &peek,
+                    app.peek.scroll,
                     "",
                 );
                 let rules = usize::from(frame.needs_heavy)

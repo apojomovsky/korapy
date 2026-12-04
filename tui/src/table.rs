@@ -488,6 +488,31 @@ fn overlay_labels(
     }
 }
 
+/// The attached top border: a full-width table opening directly
+/// under another table's detail line, sharing that row with it
+/// (`├─ Peek ─┤`, `+--+` in ASCII). Column junctions stay `┬`
+/// (`+`), the way the detached [`top_border`] draws them; only the
+/// edges change, so a stacked ledger reads as one ruled surface.
+pub fn top_border_attached(title: &str, widths: &[usize], ascii: bool) -> String {
+    let (left, mid, right, fill) = if ascii {
+        ('+', '+', '+', '-')
+    } else {
+        ('├', '┬', '┤', '─')
+    };
+    if widths.is_empty() {
+        return format!("{left}{right}");
+    }
+    let mids = vec![mid; widths.len().max(1)];
+    let fills = vec![fill; widths.len()];
+    let mut line = rule_chars(left, &mids, right, &fills, widths);
+    let starts = segment_starts(widths);
+    if let Some(&start) = starts.first() {
+        let limit = line.len().saturating_sub(1);
+        overlay_label(&mut line, start, limit, title, fill, ascii);
+    }
+    line.iter().collect()
+}
+
 /// The header row of column names (`│ KIND │ REF │`, `|` in
 /// ASCII). Headers cut right on overflow; they are short words by
 /// construction.
@@ -1135,6 +1160,36 @@ mod tests {
                     "plain border, got {bottom:?}"
                 );
                 assert!(bottom.starts_with("└─ 1 more "), "{bottom:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn attached_top_shares_the_row_with_detached_junctions() {
+        for ascii in [false, true] {
+            let widths = vec![76];
+            let outer = 80;
+            let open = top_border("Peek: repo-a#41 worker", &widths, ascii);
+            let attached = top_border_attached("Peek: repo-a#41 worker", &widths, ascii);
+            assert_eq!(display_width(&attached), outer, "{attached:?}");
+            assert_eq!(
+                display_width(&attached),
+                display_width(&open),
+                "attached and detached fill the same frame"
+            );
+            if ascii {
+                assert!(attached.is_ascii(), "{attached:?}");
+                assert!(
+                    attached.starts_with("+- Peek") && attached.ends_with('+'),
+                    "{attached:?}"
+                );
+            } else {
+                assert!(
+                    attached.starts_with("├─ Peek: repo-a#41 worker "),
+                    "{attached:?}"
+                );
+                assert!(attached.ends_with('┤'), "{attached:?}");
+                assert!(!attached.contains('┌'), "{attached:?}");
             }
         }
     }

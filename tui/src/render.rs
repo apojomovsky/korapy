@@ -644,7 +644,9 @@ pub fn draw_home<B: Backend>(
         let down = matches!(app.footer, Some(crate::app::Footer::Down { .. }));
         let cold = cold_info(app);
         let peek = peek_lines(app, width as usize, ascii);
-        let fr = crate::home::home_frame(
+        // The peek rows arrive pre-scrolled, so the pane's offset
+        // rides alongside to name the rows hidden above.
+        let fr = crate::home::home_frame_with_scroll(
             &app.home,
             snapshot,
             selected,
@@ -655,6 +657,7 @@ pub fn draw_home<B: Backend>(
             height,
             ascii,
             &peek,
+            app.peek.scroll,
             &app.search.query,
         );
         let buffer = frame.buffer_mut();
@@ -1241,15 +1244,23 @@ mod tests {
     /// One Home screen through the real draw path: the fixture
     /// app (a live read, 3 s old) at a size and glyph set. Ended
     /// rows unfold so every status word the fixture sends reaches a
-    /// cell; each visible cell asserts its glyph beside its word,
-    /// never a style alone. The buffer is the same `draw_home` the
-    /// main loop calls, so the pinned screens show what the
-    /// terminal shows. `NO_COLOR` drops colour only, so its screens
-    /// carry the same symbols as unicode by construction; the
-    /// nocolor run asserts the same cells plus the absence of
+    /// cell, unless the screen stores the folded state the binary
+    /// shows at start; each visible cell asserts its glyph beside
+    /// its word, never a style alone. The buffer is the same
+    /// `draw_home` the main loop calls, so the pinned screens show
+    /// what the terminal shows. `NO_COLOR` drops colour only, so its
+    /// screens carry the same symbols as unicode by construction;
+    /// the nocolor run asserts the same cells plus the absence of
     /// escape bytes, pinning that words and glyphs carry the
     /// meaning without colour.
-    fn home_screen(width: u16, height: u16, ascii: bool, nocolor: bool, name: &str) {
+    fn home_screen(
+        width: u16,
+        height: u16,
+        ascii: bool,
+        nocolor: bool,
+        fold_ended: bool,
+        name: &str,
+    ) {
         use crate::home::HomeState;
         let mut app = App::default();
         app.snapshot = Some(fixture_snapshot());
@@ -1259,7 +1270,7 @@ mod tests {
         // jumps from Needs you and opens the agent view on Running
         // now, so each bar names its own Enter.
         app.home = HomeState {
-            fold_ended: false,
+            fold_ended,
             focus: crate::layout::Pane::NeedsYou,
             ..HomeState::default()
         };
@@ -1335,6 +1346,14 @@ mod tests {
             text.contains("7 things need you (2 running, 1 waiting, 1 held)."),
             "{name}: the verdict sentence is verbatim, got {text:?}"
         );
+        if fold_ended {
+            // The shipped folded state reads the ended rows as one
+            // line, so the stored screen is what the binary shows.
+            assert!(
+                text.contains("za to unfold"),
+                "{name}: the folded ended rows read as one line, got {text:?}"
+            );
+        }
         assert!(
             text.contains("data as of 19:42:16, 3 s old"),
             "{name}: freshness from the snapshot now, got {text:?}"
@@ -1577,18 +1596,25 @@ mod tests {
     }
 
     /// The T2 Home matrix: 80x24, 120x40, 60x20 and 40x12, each
-    /// in unicode, ASCII and `NO_COLOR`. The text buffer carries
-    /// no colour, so each nocolor screen matches its unicode twin
-    /// by construction; the nocolor run asserts the same cells plus
-    /// the absence of escape bytes instead.
+    /// in unicode, ASCII and `NO_COLOR`. The 80x24 trio stores the
+    /// folded state the binary shows at start; the unfolded 80x24
+    /// screen below keeps the ended-row coverage under its own name.
+    /// The text buffer carries no colour, so each nocolor screen
+    /// matches its unicode twin by construction; the nocolor run
+    /// asserts the same cells plus the absence of escape bytes
+    /// instead.
     #[test]
     fn home_screens_pin_the_matrix() {
         for (width, height) in [(80u16, 24u16), (120, 40), (60, 20), (40, 12)] {
+            // The binary starts folded: only 80x24 stores that state,
+            // the size the review reads against the mockup.
+            let folded = width == 80 && height == 24;
             home_screen(
                 width,
                 height,
                 false,
                 false,
+                folded,
                 &format!("home-{width}x{height}-unicode.txt"),
             );
             home_screen(
@@ -1596,6 +1622,7 @@ mod tests {
                 height,
                 true,
                 false,
+                folded,
                 &format!("home-{width}x{height}-ascii.txt"),
             );
             home_screen(
@@ -1603,9 +1630,20 @@ mod tests {
                 height,
                 false,
                 true,
+                folded,
                 &format!("home-{width}x{height}-nocolor.txt"),
             );
         }
+        // The unfolded 80x24 twin: the ended row stays visible under
+        // its own name while the matrix stores the folded start.
+        home_screen(
+            80,
+            24,
+            false,
+            false,
+            false,
+            "home-80x24-unfolded-unicode.txt",
+        );
     }
 
     /// A down app: the fixture snapshot with the last-good age, so
@@ -1987,44 +2025,6 @@ mod tests {
             line.chars().all(|c| !c.is_control()),
             "no control byte reaches the screen, got {line:?}"
         );
-    }
-
-    /// The default folded screen: `fold_ended` holds (as shipped),
-    /// so the ended rows read as the one folded line.
-    #[test]
-    fn home_folded_screen_pins_the_ended_line() {
-        let mut app = App::default();
-        app.snapshot = Some(fixture_snapshot());
-        app.footer = Some(Footer::Ok { age_s: 3 });
-        app.selected = Some("agent-b2".to_string());
-        let mut terminal = backend(80, 24);
-        draw_home(&mut terminal, &app, false).unwrap();
-        let out = rendered(&terminal);
-        let text = crate::home::home_lines(
-            &app.home,
-            app.snapshot.as_ref(),
-            app.selected.as_deref(),
-            3,
-            false,
-            None,
-            80,
-            24,
-            false,
-            &[],
-            "",
-        )
-        .join("\n");
-        // The fold count rides the pair bottom border, spanning
-        // the left side to the shared junction.
-        assert!(
-            text.contains("1 end"),
-            "the folded ended rows read as one line, got {text:?}"
-        );
-        assert!(
-            out.contains("1 end"),
-            "the buffer keeps the folded line, got {out:?}"
-        );
-        check_screen("home-80x24-folded-unicode.txt", &out);
     }
 
     /// One Home screen with the peek pane open through the real draw
