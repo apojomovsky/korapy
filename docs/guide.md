@@ -722,7 +722,9 @@ not a failure.
 
 Suites share one test lane across agents on a host: `korapy lane run
 --name tests -- CMD` takes one of `lanes.tests` slots (default 3) and
-runs the command, waiting in a queue otherwise; a wait past
+runs the command, waiting in a queue otherwise, but only when the lane
+switch is set (`LANE=1`, or `KORAPY_LANE=1` in the environment);
+without it the command runs at once with no queue; a wait past
 `lanes.wait_s` exits 75, and the command's exit passes through
 unchanged. `make check` runs the suite once on the pinned interpreter
 (the full matrix stays in CI with `make check MATRIX=1`), and one green
