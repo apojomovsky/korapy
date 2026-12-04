@@ -1,16 +1,16 @@
-"""The drive backfill: release held low tickets when slots sit idle.
+"""The drive backfill: release held low tickets into leftover slots.
 
 The loop holds low-priority review findings with the hold label so a
 burst of them cannot collide; the plan then counts only unheld work,
 so an idle fleet with nothing but held tickets reports "nothing
 startable" and nothing alarms. The backfill is the deterministic
-first piece that closes that gap: when a project has free slots
-under its ceiling and the host cap, and no startable unheld ticket
-exists anywhere, the pass releases a bounded few held low tickets
-through the tracker interface (one comment naming the rule, then the
-hold label removal), oldest first, one per distinct area per pass.
-Released tickets become startable on the next pass; this pass never
-starts them.
+first piece that closes that gap: when a project has release room
+under its ceiling and the host cap once the pass's own proceeding
+rows take their slots, the pass releases a bounded few held low
+tickets through the tracker interface (one comment naming the rule,
+then the hold label removal), oldest first, one per distinct area
+per pass. Released tickets become startable on the next pass; this
+pass never starts them.
 
 Pure cores, thin seams: `parse_classes`, `free_slots`,
 `ineligible_reason`, `duplicate_groups`, `pick` and `why_line` are
@@ -37,9 +37,15 @@ from korapy import tracker as iface
 #: change needs its owner, and `needs-decision` waits on an answer.
 BLOCKED_LABELS = ("design", "security", "public-interface", iface.NEEDS_DECISION)
 
-#: What the release posts before removing the hold label: the rule in
-#: one line, with the free-slot count that opened the release.
-RELEASE_COMMENT = "released by backfill: {free} free slots, no startable work"
+#: What the release posts before removing the hold label: the room in
+#: one line, with the free slots and proceeding rows it was computed
+#: from. The room is named because the backfill now releases
+#: alongside proceeding work; "no startable work" would be false on
+#: the normal path.
+RELEASE_COMMENT = (
+    "released by backfill with {room} release room "
+    "({free} free slots minus {proceeding} proceeding rows)"
+)
 
 #: Shape of the day's release count file, resolved through
 #: `drivestate.backfill_day_path` (the one owner of drive state
@@ -47,7 +53,7 @@ RELEASE_COMMENT = "released by backfill: {free} free slots, no startable work"
 
 #: The journal event one backfill decision writes: the pass journals
 #: it, `doctor` reads the quiet streak through it, and `why` reads
-#: the last stand-down through it. Spelled once, read everywhere.
+#: the last proceeding counts through it. Spelled once, read everywhere.
 SUMMARY_EVENT = "backfill-summary"
 
 
@@ -75,13 +81,13 @@ settings.register(
     "drive.backfill.enabled",
     bool,
     False,
-    "release held low tickets when slots sit idle and nothing else can start",
+    "release held low tickets into the release room left after the pass's proceeding rows take their slots",
 )
 settings.register(
     "drive.backfill.min_free_slots",
     int,
     1,
-    "free slots a project needs under its ceiling and the host cap before the backfill releases",
+    "release room a project needs under its ceiling and the host cap before the backfill releases (free slots minus the pass's proceeding rows)",
     check=lambda raw: _positive_int(raw, "drive.backfill.min_free_slots"),
 )
 settings.register(
@@ -205,6 +211,63 @@ def parse_classes(raw) -> tuple:
         if name not in iface.PRIORITIES:
             raise ValueError(f"backfill classes names unknown priority {name!r}")
     return names
+
+
+#: The backfill settings the one resolver reads, derived from the
+#: registry so a new `drive.backfill.*` setting cannot silently drop
+#: out of the resolver: the pass, `doctor` and `why` share them, so
+#: the four never disagree about the layers.
+BACKFILL_KEYS = tuple(key for key in settings.REGISTRY if key.startswith("drive.backfill."))
+
+
+def _reject_repo_layer(resolved, where) -> None:
+    """Refuse a `drive.backfill.*` key set where the pass never reads it.
+
+    `resolved` is one repo-scoped settings load and `where` names its
+    `[[repo]]` entry: a backfill key with a REPO origin is a
+    BackfillError naming the entry and key, so a value the per-project
+    pass would silently ignore fails closed instead. Plain mappings
+    carry no origins and pass through: only a real settings load can
+    mislayer a key.
+    """
+    values = getattr(resolved, "values", None)
+    if not isinstance(values, dict):
+        return
+    for key in BACKFILL_KEYS:
+        item = values.get(key)
+        if item is not None and getattr(item, "origin", None) == settings.REPO:
+            raise BackfillError(
+                f"{where}: {key} is set where the pass never reads it: "
+                "move it to the host config or the ops root's shared tables"
+            )
+
+
+def resolve_config(resolved=None, root=None) -> BackfillConfig:
+    """The one resolver for the backfill configuration of one project.
+
+    The same layers in the same order for every caller: the host
+    config first, then the given project's ops root (`settings.load`
+    with `root`), so the ops root's shared tables win over the host
+    and the pass, the plan preview, `why` and `doctor` all read what
+    the pass would act on. `root=None` reads the host layer only.
+    `resolved` is an already-loaded settings object for those layers
+    (None loads it here, positionally or by keyword); a `[[repo]]`
+    entry setting one of the keys raises BackfillError, since the
+    pass resolves per project and never reads the repo layer. Raises
+    BackfillError naming the bad value; a broken settings file
+    raises settings.SettingsError from the load.
+    """
+    if resolved is None:
+        resolved = settings.load(root=root)
+    if root is not None:
+        for name in settings.repo_names(root):
+            _reject_repo_layer(settings.load(root=root, repo=name), f"[[repo]] {name!r}")
+    _reject_repo_layer(resolved, "settings")
+    try:
+        mapping = {key: resolved[key] for key in BACKFILL_KEYS}
+    except (KeyError, TypeError) as err:
+        raise BackfillError(f"backfill settings are unusable: {err}") from err
+    return config_from_mapping(mapping)
 
 
 def config_from_mapping(mapping) -> BackfillConfig:
@@ -398,13 +461,33 @@ def _sort_key(ticket):
     return (updated, str(getattr(ticket, "repo", "")), int(getattr(ticket, "number", 0) or 0))
 
 
+def _taken_slots(value) -> int:
+    """One project's proceeding rows as a slot count: a bad reading is none. Pure."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+        return 0
+    return int(value)
+
+
+def release_room(have, taken) -> int:
+    """One project's release room: free slots minus proceeding rows. Pure.
+
+    The one room resolver: `pick`, `why_line`, the summary line and
+    event, the release comment and the drive's per-ticket lines all
+    read through it, so the room the pass releases against is the
+    room every surface names.
+    """
+    if isinstance(have, bool) or not isinstance(have, (int, float)):
+        have = 0
+    return int(have) - _taken_slots(taken)
+
+
 def pick(
     tickets,
     open_tickets,
     *,
     config,
     free_slots,
-    startable_exists,
+    proceeding=None,
     branch_ok=None,
     claimed_areas=None,
     used_today=0,
@@ -413,7 +496,11 @@ def pick(
     """The pass's backfill decision over held candidates. Pure.
 
     `free_slots` maps project names to free slots under their
-    ceiling and the host cap; `claimed_areas` maps project names to
+    ceiling and the host cap; `proceeding` maps project names to
+    the pass's own proceeding rows, each taking one slot; the
+    release room is the remainder (`free - proceeding`), and a
+    project releases only while its room reaches
+    `config.min_free_slots`. `claimed_areas` maps project names to
     their claimed or running areas; `branch_ok` maps repos to the
     default-branch reading; `used_today` counts this UTC day's
     releases against `config.max_per_day` (zero means no daily cap).
@@ -430,11 +517,13 @@ def pick(
     else:
         remaining = None
     slots = free_slots if isinstance(free_slots, dict) else {}
+    underway = proceeding if isinstance(proceeding, dict) else {}
     claimed = claimed_areas if isinstance(claimed_areas, dict) else {}
     ordered = sorted(tickets or (), key=_sort_key)
     picked: list = []
     skipped: list = []
     used_areas: dict = {}
+    released_here: dict = {}
 
     def skip(ticket, reason):
         skipped.append((ticket, reason))
@@ -442,9 +531,6 @@ def pick(
     for ticket in ordered:
         if not config.enabled:
             skip(ticket, "backfill disabled, held for a human")
-            continue
-        if startable_exists:
-            skip(ticket, "startable work exists, backfill stands down")
             continue
         project = getattr(ticket, "project", "")
         have = slots.get(project, 0)
@@ -454,6 +540,16 @@ def pick(
             skip(
                 ticket,
                 f"project {project} has {int(have)} free slots, "
+                f"backfill needs {config.min_free_slots}",
+            )
+            continue
+        taken = _taken_slots(underway.get(project, 0))
+        room = release_room(have, taken) - released_here.get(project, 0)
+        if room < config.min_free_slots:
+            skip(
+                ticket,
+                f"project {project} has no room for a release: "
+                f"{int(have)} free slots with {taken} proceeding rows, "
                 f"backfill needs {config.min_free_slots}",
             )
             continue
@@ -491,6 +587,7 @@ def pick(
             skip(ticket, f"per-pass bound reached ({config.max_per_pass})")
             continue
         picked.append(ticket)
+        released_here[project] = released_here.get(project, 0) + 1
         if areas:
             used_areas.setdefault(project, []).extend(areas)
         if remaining is not None:
@@ -503,7 +600,7 @@ def why_line(
     config,
     *,
     free_slots,
-    startable_exists,
+    proceeding=None,
     branch_ok=None,
     claimed_areas=None,
     used_today=0,
@@ -518,9 +615,8 @@ def why_line(
     label = hold_label if isinstance(hold_label, str) and hold_label else iface.HOLD_LABEL
     if not config.enabled:
         return "held: backfill disabled"
-    if startable_exists:
-        return "held: backfill not eligible: startable work exists, backfill stands down"
     slots = free_slots if isinstance(free_slots, dict) else {}
+    underway = proceeding if isinstance(proceeding, dict) else {}
     project = getattr(ticket, "project", "")
     have = slots.get(project, 0)
     if isinstance(have, bool) or not isinstance(have, (int, float)):
@@ -529,6 +625,13 @@ def why_line(
         return (
             f"held: backfill not eligible: project {project} has {int(have)} "
             f"free slots, backfill needs {config.min_free_slots}"
+        )
+    taken = _taken_slots(underway.get(project, 0))
+    if release_room(have, taken) < config.min_free_slots:
+        return (
+            f"held: backfill not eligible: project {project} has no room for a release: "
+            f"{int(have)} free slots with {taken} proceeding rows, "
+            f"backfill needs {config.min_free_slots}"
         )
     if config.max_per_day > 0 and used_today >= config.max_per_day:
         return f"held: backfill not eligible: daily bound exhausted (used {used_today} of {config.max_per_day})"
@@ -563,8 +666,8 @@ def skip_category(reason) -> str:
         return "other"
     if "backfill disabled" in reason:
         return "disabled"
-    if "startable work exists" in reason:
-        return "startable-exists"
+    if "no room" in reason:
+        return "no-room"
     if "free slots" in reason:
         return "no-free-slot"
     if "daily bound" in reason:
@@ -604,13 +707,13 @@ def top_category(counts) -> str | None:
     return sorted(counts.items(), key=lambda item: (-item[1], item[0]))[0][0]
 
 
-def summary_line(found, *, free_slots, config, used_today, preview=False) -> str:
+def summary_line(found, *, free_slots, proceeding=None, config, used_today, preview=False) -> str:
     """The one line every pass logs for its backfill decision. Pure.
 
     Held, released (or would-release in a preview), the skip counts
-    per bucket, the free slots per project and the daily bound with
-    its used count, so a pass that releases nothing still explains
-    itself in one line.
+    per bucket, the free slots, the proceeding rows and the release
+    room per project, and the daily bound with its used count, so a
+    pass that releases nothing still explains itself in one line.
     """
     counts = skip_counts(found)
     held = len(found.picked or ()) + len(found.skipped or ())
@@ -621,34 +724,52 @@ def summary_line(found, *, free_slots, config, used_today, preview=False) -> str
     else:
         skipped = "skipped=-"
     slots = free_slots if isinstance(free_slots, dict) else {}
-    if slots:
-        free = "free=" + ",".join(f"{project}:{slots[project]}" for project in sorted(slots))
+    underway = proceeding if isinstance(proceeding, dict) else {}
+    names = sorted(set(slots) | set(underway))
+    if names:
+        rooms = {}
+        for name in names:
+            rooms[name] = release_room(slots.get(name, 0), underway.get(name, 0))
+        free = "free=" + ",".join(f"{name}:{slots.get(name, 0)}" for name in names)
+        taken = "proceeding=" + ",".join(
+            f"{name}:{_taken_slots(underway.get(name, 0))}" for name in names
+        )
+        room = "release_room=" + ",".join(f"{name}:{rooms[name]}" for name in names)
     else:
         free = "free=-"
+        taken = "proceeding=-"
+        room = "release_room=-"
     if config.max_per_day > 0:
         daily = f"daily={used_today}/{config.max_per_day}"
     else:
         daily = f"daily={used_today}/off"
     verb = "would-release" if preview else "released"
     head = "backfill: preview:" if preview else "backfill: summary:"
-    return f"{head} held={held} {verb}={released} {skipped} {free} {daily}"
+    return f"{head} held={held} {verb}={released} {skipped} {free} {taken} {room} {daily}"
 
 
-def summary_event(found, *, free_slots, config, used_today, released, at) -> dict:
+def summary_event(found, *, free_slots, proceeding=None, config, used_today, released, at) -> dict:
     """One decision as a journal row: counts the doctor streak reads. Pure.
 
     JSON-safe plain data: the release count, the held total, the
-    skip counts per bucket, the free slots per project, the daily
-    bound with its used count and the top bucket, stamped with the
-    pass clock `at`.
+    skip counts per bucket, the free slots, the proceeding rows and
+    the release room per project, the daily bound with its used
+    count and the top bucket, stamped with the pass clock `at`.
     """
     slots = free_slots if isinstance(free_slots, dict) else {}
+    underway = proceeding if isinstance(proceeding, dict) else {}
     free: dict = {}
-    for project in sorted(slots):
+    taken: dict = {}
+    room: dict = {}
+    for project in sorted(set(slots) | set(underway)):
         try:
-            free[str(project)] = int(slots[project])
+            have = int(slots.get(project, 0))
         except (TypeError, ValueError):
-            free[str(project)] = 0
+            have = 0
+        free[str(project)] = have
+        count = _taken_slots(underway.get(project, 0))
+        taken[str(project)] = count
+        room[str(project)] = release_room(have, count)
     counts = skip_counts(found)
     held = len(found.picked or ()) + len(found.skipped or ())
     return {
@@ -658,22 +779,25 @@ def summary_event(found, *, free_slots, config, used_today, released, at) -> dic
         "held": held,
         "skipped": counts,
         "free": free,
+        "proceeding": taken,
+        "release_room": room,
         "used": used_today,
         "cap": config.max_per_day,
         "top": top_category(counts),
     }
 
 
-def release_comment_text(free) -> str:
-    """The comment a release posts: the rule with its free-slot count. Pure."""
+def release_comment_text(free, proceeding) -> str:
+    """The comment a release posts: the room with its free slots. Pure."""
     try:
         count = int(free)
     except (TypeError, ValueError):
         count = 0
-    return RELEASE_COMMENT.format(free=max(0, count))
+    taken = _taken_slots(proceeding)
+    return RELEASE_COMMENT.format(room=max(0, count - taken), free=max(0, count), proceeding=taken)
 
 
-def release(tracker, repo, number, *, hold_label, free_slots) -> str:
+def release(tracker, repo, number, *, hold_label, free_slots, proceeding) -> str:
     """Release one held ticket through the tracker: comment, then unhold. Impure.
 
     Posts the rule comment (once: a re-run that finds its own
@@ -688,7 +812,7 @@ def release(tracker, repo, number, *, hold_label, free_slots) -> str:
     labels = getattr(item, "labels", None) or ()
     if label not in labels:
         return "already-released"
-    marker = release_comment_text(free_slots)
+    marker = release_comment_text(free_slots, proceeding)
     bodies = tracker.comments(repo, number)
     if marker not in (tuple(bodies) if bodies is not None else ()):
         tracker.comment(repo, number, marker)

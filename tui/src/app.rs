@@ -47,7 +47,8 @@ pub struct YankFlash {
 /// promises for terminals that refuse the OSC 52 sequence.
 pub const YANK_TICKS: u8 = 10;
 
-/// Footer state: ok (with the as-of age), down (with the last-good
+/// Footer state: ok (with the as-of age and the slow-read time
+/// when a response took over 2 s), down or slow (with the last-good
 /// as-of time, or the tried address before the first read), or a
 /// schema warning.
 #[derive(Debug, Clone, PartialEq)]
@@ -61,6 +62,8 @@ pub enum Footer {
     Ok {
         /// Seconds since the snapshot's own `now`.
         age_s: u64,
+        /// The last read time in seconds, set only past 2 s.
+        read_s: Option<u64>,
     },
     /// Down, retrying with backoff; keeps the last-good as-of time,
     /// or the tried address before the first read.
@@ -69,6 +72,18 @@ pub enum Footer {
         age_s: u64,
         /// The address being tried; set before the first read.
         addr: Option<String>,
+    },
+    /// Slow, retrying with backoff: the server answered TCP but its
+    /// reply never arrived, so the footer names the elapsed read
+    /// beside the last-good age (or the tried address before the
+    /// first read), never the cannot-reach sentence.
+    Slow {
+        /// Seconds since the last good snapshot's `now`.
+        age_s: u64,
+        /// The address being tried; set before the first read.
+        addr: Option<String>,
+        /// Seconds the timed-out read already spent.
+        elapsed_s: u64,
     },
     /// The schema moved under this binary, with the as-of age the
     /// ticker keeps fresh.
@@ -272,15 +287,19 @@ fn update_event(app: &mut App, event: Event) -> Vec<Effect> {
             // screen until a better answer arrives.
             let age_s = app.as_of_age(now_epoch_s);
             match &mut app.footer {
-                Some(Footer::Ok { age_s: slot })
+                Some(Footer::Ok { age_s: slot, .. })
                 | Some(Footer::Down { age_s: slot, .. })
+                | Some(Footer::Slow { age_s: slot, .. })
                 | Some(Footer::SchemaWarning { age_s: slot, .. }) => *slot = age_s,
                 _ => {}
             }
             // The retry countdown ticks down with the same beat the
             // worker's timer runs on, so the header shows the
             // seconds left, not the bare interval.
-            if matches!(app.footer, Some(Footer::Down { .. })) {
+            if matches!(
+                app.footer,
+                Some(Footer::Down { .. }) | Some(Footer::Slow { .. })
+            ) {
                 app.retry_in_s = app.retry_in_s.saturating_sub(1);
             }
             // The yank flash ages out after ten ticks: a keypress
@@ -318,7 +337,10 @@ fn update_event(app: &mut App, event: Event) -> Vec<Effect> {
                     if matches!(check, VersionCheck::Current) {
                         let age_s = app.footer_age().unwrap_or(0);
                         app.footer = if app.snapshot.is_some() {
-                            Some(Footer::Ok { age_s })
+                            Some(Footer::Ok {
+                                age_s,
+                                read_s: None,
+                            })
                         } else {
                             None
                         };
@@ -1057,8 +1079,9 @@ impl App {
     /// The as-of age the footer carries, when it carries one.
     pub fn footer_age(&self) -> Option<u64> {
         match &self.footer {
-            Some(Footer::Ok { age_s })
+            Some(Footer::Ok { age_s, .. })
             | Some(Footer::Down { age_s, .. })
+            | Some(Footer::Slow { age_s, .. })
             | Some(Footer::SchemaWarning { age_s, .. }) => Some(*age_s),
             _ => None,
         }
@@ -1150,12 +1173,76 @@ impl App {
     /// version answer arrived the first snapshot compares against
     /// the built-for schema, so down-at-startup then up at a newer
     /// schema still re-checks instead of absorbing the change.
+    /// Fold a failed poll into the footer: Slow and Down share it.
+    ///
+    /// `template` names the variant (Slow keeps its elapsed read);
+    /// the age and the cold address fill in from the current state.
+    /// A wrong token or a schema warning keeps its own sentence: a
+    /// later failed poll must not flip it back. Before the first read
+    /// the waiting line flips to the cold variant, carrying the tried
+    /// address so the honest empty screen names it; the first success
+    /// replaces the whole footer with ok, leaving no residue.
+    fn note_unreachable(&mut self, template: Footer) {
+        self.missed += 1;
+        // The countdown mirrors the scheduler's wait for this
+        // streak, so the header counts to the same retry.
+        self.arm_retry();
+        if self.snapshot.is_none() {
+            if let Some(Footer::Waiting { addr }) = self.footer.clone() {
+                let cold = match template {
+                    Footer::Slow { elapsed_s, .. } => Footer::Slow {
+                        age_s: 0,
+                        addr: Some(addr),
+                        elapsed_s,
+                    },
+                    _ => Footer::Down {
+                        age_s: 0,
+                        addr: Some(addr),
+                    },
+                };
+                self.footer = Some(cold);
+                return;
+            }
+        }
+        let sticky = matches!(
+            self.footer,
+            Some(Footer::WrongToken) | Some(Footer::SchemaWarning { .. })
+        );
+        if !sticky {
+            // Before the first read the tried address rides
+            // along across further misses, so the empty
+            // screen keeps naming it until the first success.
+            let addr = match &self.footer {
+                Some(Footer::Down { addr, .. }) | Some(Footer::Slow { addr, .. })
+                    if self.snapshot.is_none() =>
+                {
+                    addr.clone()
+                }
+                _ => None,
+            };
+            let age_s = self.footer_age().unwrap_or(0);
+            let next = match template {
+                Footer::Slow { elapsed_s, .. } => Footer::Slow {
+                    age_s,
+                    addr,
+                    elapsed_s,
+                },
+                _ => Footer::Down { age_s, addr },
+            };
+            self.footer = Some(next);
+        }
+    }
+
     pub fn note_fetch(&mut self, answer: Result<SnapshotFetch, ClientError>) -> Vec<Effect> {
         if matches!(self.footer, Some(Footer::ApiMismatch { .. })) {
             return Vec::new();
         }
         match answer {
-            Ok(SnapshotFetch::Fresh { snapshot, etag }) => {
+            Ok(SnapshotFetch::Fresh {
+                snapshot,
+                etag,
+                read_s,
+            }) => {
                 let changed = match self.last_schema {
                     Some(seen) => seen != snapshot.schema_version,
                     None => snapshot.schema_version != BUILT_SCHEMA_VERSION,
@@ -1186,8 +1273,14 @@ impl App {
                 } else {
                     self.search.current.min(hits.len() - 1)
                 };
+                // The header shows its own read time past 2 s, so a
+                // slow server reads as slow even on a good poll.
+                let read = if read_s > 2 { Some(read_s) } else { None };
                 if changed || !matches!(self.footer, Some(Footer::SchemaWarning { .. })) {
-                    self.footer = Some(Footer::Ok { age_s: 0 });
+                    self.footer = Some(Footer::Ok {
+                        age_s: 0,
+                        read_s: read,
+                    });
                 }
                 if changed {
                     return vec![Effect::FetchVersion];
@@ -1205,44 +1298,41 @@ impl App {
                 self.arm_retry();
                 self.footer = Some(Footer::WrongToken);
             }
-            Err(_) => {
-                self.missed += 1;
-                // The countdown mirrors the scheduler's wait for this
-                // streak, so the header counts to the same retry.
+            Err(ClientError::Warming) => {
+                // Warming proves the server is up: a cold down state
+                // flips back to waiting, the miss streak clears, and
+                // the next poll stays one interval out. Data keeps its
+                // footer; only the countdown restarts.
+                self.missed = 0;
                 self.arm_retry();
-                // A wrong token keeps its own sentence: a later failed
-                // poll must not flip it back to the down state. A
-                // schema warning survives a miss the same way, or the
-                // next same-schema success would settle on ok with no
-                // re-check and the warning would be lost. Before the
-                // first read the waiting line flips to the cold down
-                // state, carrying the tried address so the honest
-                // empty screen names it; the first success replaces
-                // the whole footer with ok, leaving no residue.
-                if self.snapshot.is_none() {
-                    if let Some(Footer::Waiting { addr }) = self.footer.clone() {
-                        self.footer = Some(Footer::Down {
-                            age_s: 0,
-                            addr: Some(addr),
-                        });
-                        return Vec::new();
-                    }
-                }
-                let sticky = matches!(
-                    self.footer,
-                    Some(Footer::WrongToken) | Some(Footer::SchemaWarning { .. })
-                );
-                if !sticky {
-                    // Before the first read the tried address rides
-                    // along across further misses, so the empty
-                    // screen keeps naming it until the first success.
-                    let addr = match &self.footer {
-                        Some(Footer::Down { addr, .. }) if self.snapshot.is_none() => addr.clone(),
-                        _ => None,
+                if self.snapshot.is_none()
+                    && !matches!(self.footer, Some(Footer::Waiting { .. }))
+                    && !matches!(
+                        self.footer,
+                        Some(Footer::WrongToken) | Some(Footer::SchemaWarning { .. })
+                    )
+                {
+                    let addr = match self.footer.clone() {
+                        Some(Footer::Down { addr, .. }) | Some(Footer::Slow { addr, .. }) => {
+                            addr.unwrap_or_else(|| self.server_addr.clone())
+                        }
+                        _ => self.server_addr.clone(),
                     };
-                    let age_s = self.footer_age().unwrap_or(0);
-                    self.footer = Some(Footer::Down { age_s, addr });
+                    self.footer = Some(Footer::Waiting { addr });
                 }
+            }
+            Err(ClientError::Slow { elapsed_s, .. }) => {
+                self.note_unreachable(Footer::Slow {
+                    age_s: 0,
+                    addr: None,
+                    elapsed_s,
+                });
+            }
+            Err(_) => {
+                self.note_unreachable(Footer::Down {
+                    age_s: 0,
+                    addr: None,
+                });
             }
         }
         Vec::new()
@@ -1256,7 +1346,10 @@ mod tests {
     fn app_with_snapshot() -> App {
         let mut app = App::default();
         app.snapshot = Some(Snapshot::default());
-        app.footer = Some(Footer::Ok { age_s: 0 });
+        app.footer = Some(Footer::Ok {
+            age_s: 0,
+            read_s: None,
+        });
         app.selected = Some("agent-a9".to_string());
         // The test app polls the default base, like a real startup
         // against the default `--addr`.
@@ -1680,7 +1773,13 @@ mod tests {
         let mut app = app_with_now(1000.0);
         update(&mut app, Event::Tick { now_epoch_s: 1012 });
         assert!(app.snapshot.is_some());
-        assert_eq!(app.footer, Some(Footer::Ok { age_s: 12 }));
+        assert_eq!(
+            app.footer,
+            Some(Footer::Ok {
+                age_s: 12,
+                read_s: None
+            })
+        );
     }
 
     #[test]
@@ -1691,7 +1790,13 @@ mod tests {
         use crate::client::{ClientError, SnapshotFetch};
         let mut app = app_with_now(1000.0);
         update(&mut app, Event::Tick { now_epoch_s: 1040 });
-        assert_eq!(app.footer, Some(Footer::Ok { age_s: 40 }));
+        assert_eq!(
+            app.footer,
+            Some(Footer::Ok {
+                age_s: 40,
+                read_s: None
+            })
+        );
         app.note_fetch(Err(ClientError::Down("refused".to_string())));
         assert_eq!(
             app.footer,
@@ -1711,8 +1816,15 @@ mod tests {
         app.note_fetch(Ok(SnapshotFetch::Fresh {
             snapshot: Box::new(Snapshot::default()),
             etag: None,
+            read_s: 0,
         }));
-        assert_eq!(app.footer, Some(Footer::Ok { age_s: 0 }));
+        assert_eq!(
+            app.footer,
+            Some(Footer::Ok {
+                age_s: 0,
+                read_s: None
+            })
+        );
         assert_eq!(app.missed, 0);
         assert!(
             app.snapshot
@@ -1723,13 +1835,124 @@ mod tests {
     }
 
     #[test]
+    fn a_slow_poll_says_slow_not_unreachable() {
+        // A read timeout means the server answered TCP: the footer
+        // names the elapsed time beside the last-good age, never
+        // the cannot-reach sentence.
+        use crate::client::{ClientError, SnapshotFetch};
+        let mut app = app_with_now(1000.0);
+        update(&mut app, Event::Tick { now_epoch_s: 1040 });
+        app.note_fetch(Err(ClientError::Slow {
+            elapsed_s: 6,
+            detail: "timed out".to_string(),
+        }));
+        assert_eq!(
+            app.footer,
+            Some(Footer::Slow {
+                age_s: 40,
+                addr: None,
+                elapsed_s: 6,
+            })
+        );
+        assert_eq!(app.missed, 1);
+        app.note_fetch(Ok(SnapshotFetch::Fresh {
+            snapshot: Box::new(Snapshot::default()),
+            etag: None,
+            read_s: 0,
+        }));
+        assert_eq!(
+            app.footer,
+            Some(Footer::Ok {
+                age_s: 0,
+                read_s: None
+            })
+        );
+    }
+
+    #[test]
+    fn a_slow_poll_before_the_first_read_names_the_address() {
+        use crate::client::ClientError;
+        let mut app = App::default();
+        app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
+        app.footer = Some(Footer::Waiting {
+            addr: app.server_addr.clone(),
+        });
+        app.note_fetch(Err(ClientError::Slow {
+            elapsed_s: 6,
+            detail: "timed out".to_string(),
+        }));
+        assert_eq!(
+            app.footer,
+            Some(Footer::Slow {
+                age_s: 0,
+                addr: Some(crate::constants::DEFAULT_ADDR.to_string()),
+                elapsed_s: 6,
+            })
+        );
+    }
+
+    #[test]
+    fn a_warming_server_keeps_waiting_instead_of_reading_down() {
+        use crate::client::ClientError;
+        let mut app = App::default();
+        app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
+        app.footer = Some(Footer::Waiting {
+            addr: app.server_addr.clone(),
+        });
+        app.note_fetch(Err(ClientError::Warming));
+        assert_eq!(
+            app.footer,
+            Some(Footer::Waiting {
+                addr: crate::constants::DEFAULT_ADDR.to_string(),
+            })
+        );
+        assert_eq!(app.missed, 0);
+    }
+
+    #[test]
+    fn a_slow_read_over_two_seconds_rides_the_ok_footer() {
+        use crate::client::SnapshotFetch;
+        let mut app = app_with_snapshot();
+        app.note_fetch(Ok(SnapshotFetch::Fresh {
+            snapshot: Box::new(Snapshot::default()),
+            etag: None,
+            read_s: 3,
+        }));
+        assert_eq!(
+            app.footer,
+            Some(Footer::Ok {
+                age_s: 0,
+                read_s: Some(3),
+            })
+        );
+        app.note_fetch(Ok(SnapshotFetch::Fresh {
+            snapshot: Box::new(Snapshot::default()),
+            etag: None,
+            read_s: 0,
+        }));
+        assert_eq!(
+            app.footer,
+            Some(Footer::Ok {
+                age_s: 0,
+                read_s: None
+            })
+        );
+    }
+
+    #[test]
     fn the_down_footer_keeps_counting_while_data_ages() {
         // Data 40 s old reads 40 s old, and the down age keeps
         // counting across ticks: the age always derives from the
         // snapshot's own `now`, never from the tick itself.
         let mut app = app_with_now(1000.0);
         update(&mut app, Event::Tick { now_epoch_s: 1040 });
-        assert_eq!(app.footer, Some(Footer::Ok { age_s: 40 }));
+        assert_eq!(
+            app.footer,
+            Some(Footer::Ok {
+                age_s: 40,
+                read_s: None
+            })
+        );
         app.note_fetch(Err(crate::client::ClientError::Down("refused".to_string())));
         assert_eq!(
             app.footer,
@@ -1882,7 +2105,10 @@ mod tests {
                 agents: Some(Section::Data(rows)),
                 ..Default::default()
             }),
-            footer: Some(Footer::Ok { age_s: 0 }),
+            footer: Some(Footer::Ok {
+                age_s: 0,
+                read_s: None,
+            }),
             selected: Some("agent-a1".to_string()),
             ..Default::default()
         };
@@ -2212,6 +2438,7 @@ mod tests {
             Event::Fetched(Ok(SnapshotFetch::Fresh {
                 snapshot: Box::new(snapshot_with_agent("agent-other", "repo-b", 7, "worker")),
                 etag: None,
+                read_s: 0,
             })),
         );
         assert!(app.peek.shown.is_none(), "stale text never lingers");
@@ -2317,8 +2544,7 @@ mod tests {
                     app.snapshot.as_ref(),
                     app.selected.as_deref(),
                     0,
-                    false,
-                    None,
+                    crate::render::Outage::Live { read_s: None },
                     width,
                     height,
                     false,
@@ -2564,7 +2790,10 @@ mod tests {
                 agents: Some(Section::Data(rows)),
                 ..Default::default()
             }),
-            footer: Some(Footer::Ok { age_s: 0 }),
+            footer: Some(Footer::Ok {
+                age_s: 0,
+                read_s: None,
+            }),
             selected: Some("agent-a1".to_string()),
             ..Default::default()
         };
@@ -2670,8 +2899,7 @@ mod tests {
                 Some(&doc),
                 Some("agent-a9"),
                 0,
-                false,
-                None,
+                crate::render::Outage::Live { read_s: None },
                 120,
                 40,
                 false,
@@ -2737,7 +2965,10 @@ mod tests {
                 agents: Some(Section::Data(rows)),
                 ..Default::default()
             }),
-            footer: Some(Footer::Ok { age_s: 0 }),
+            footer: Some(Footer::Ok {
+                age_s: 0,
+                read_s: None,
+            }),
             selected: Some("agent-01".to_string()),
             ..Default::default()
         };
@@ -2833,6 +3064,7 @@ mod tests {
         app.note_fetch(Ok(SnapshotFetch::Fresh {
             snapshot: Box::new(Snapshot::default()),
             etag: None,
+            read_s: 0,
         }));
         assert!(app.snapshot.is_none(), "refused fleet data is never stored");
         assert!(
@@ -2844,6 +3076,7 @@ mod tests {
             Event::Fetched(Ok(SnapshotFetch::Fresh {
                 snapshot: Box::new(Snapshot::default()),
                 etag: None,
+                read_s: 0,
             })),
         );
         assert!(app.snapshot.is_none(), "worker answers are refused too");
@@ -2871,6 +3104,7 @@ mod tests {
                     ..Default::default()
                 }),
                 etag: None,
+                read_s: 0,
             })),
         );
         assert_eq!(same, Vec::new());
@@ -2883,6 +3117,7 @@ mod tests {
                     ..Default::default()
                 }),
                 etag: None,
+                read_s: 0,
             })),
         );
         assert_eq!(recheck, vec![Effect::FetchVersion]);
@@ -2896,6 +3131,7 @@ mod tests {
                     ..Default::default()
                 }),
                 etag: None,
+                read_s: 0,
             })),
         );
         assert_eq!(quiet, Vec::new());
@@ -2919,6 +3155,7 @@ mod tests {
                 ..Default::default()
             }),
             etag: None,
+            read_s: 0,
         }));
         assert_eq!(recheck, vec![Effect::FetchVersion]);
         assert!(app.snapshot.is_some());
@@ -2944,9 +3181,16 @@ mod tests {
                 ..Default::default()
             }),
             etag: None,
+            read_s: 0,
         }));
         assert_eq!(quiet, Vec::new());
-        assert_eq!(quiet_app.footer, Some(Footer::Ok { age_s: 0 }));
+        assert_eq!(
+            quiet_app.footer,
+            Some(Footer::Ok {
+                age_s: 0,
+                read_s: None
+            })
+        );
     }
 
     #[test]
@@ -2969,6 +3213,7 @@ mod tests {
                 ..Default::default()
             }),
             etag: None,
+            read_s: 0,
         }));
         assert_eq!(recheck, vec![Effect::FetchVersion]);
         assert_eq!(
@@ -2989,6 +3234,7 @@ mod tests {
                 ..Default::default()
             }),
             etag: None,
+            read_s: 0,
         }));
         assert_eq!(again, vec![Effect::FetchVersion]);
         update(
@@ -3019,6 +3265,7 @@ mod tests {
                     ..Default::default()
                 }),
                 etag: None,
+                read_s: 0,
             })),
             Vec::new()
         );
@@ -3033,6 +3280,7 @@ mod tests {
                     ..Default::default()
                 }),
                 etag: None,
+                read_s: 0,
             })),
             Vec::new(),
             "no spurious re-check at the built-for schema"
@@ -3051,6 +3299,7 @@ mod tests {
                     ..Default::default()
                 }),
                 etag: None,
+                read_s: 0,
             })),
             vec![Effect::FetchVersion]
         );
@@ -3067,6 +3316,7 @@ mod tests {
                     ..Default::default()
                 }),
                 etag: None,
+                read_s: 0,
             })),
             vec![Effect::FetchVersion],
             "the move survives a 401 between the polls"
@@ -3225,8 +3475,15 @@ mod tests {
         app.note_fetch(Ok(SnapshotFetch::Fresh {
             snapshot: Box::new(Snapshot::default()),
             etag: None,
+            read_s: 0,
         }));
-        assert_eq!(app.footer, Some(Footer::Ok { age_s: 0 }));
+        assert_eq!(
+            app.footer,
+            Some(Footer::Ok {
+                age_s: 0,
+                read_s: None
+            })
+        );
         assert_eq!(app.missed, 0);
         assert!(
             !footer_line(&app).contains("Cannot reach the server"),
@@ -3299,8 +3556,15 @@ mod tests {
         app.note_fetch(Ok(SnapshotFetch::Fresh {
             snapshot: Box::new(Snapshot::default()),
             etag: None,
+            read_s: 0,
         }));
-        assert_eq!(app.footer, Some(Footer::Ok { age_s: 0 }));
+        assert_eq!(
+            app.footer,
+            Some(Footer::Ok {
+                age_s: 0,
+                read_s: None
+            })
+        );
         assert!(
             !footer_line(&app).contains("Cannot reach the server"),
             "the first success clears the sentence, got {:?}",
@@ -3393,6 +3657,7 @@ mod tests {
                 ..Default::default()
             }),
             etag: None,
+            read_s: 0,
         }));
         assert_eq!(effects, Vec::new());
         assert!(
@@ -3408,6 +3673,7 @@ mod tests {
                 ..Default::default()
             }),
             etag: None,
+            read_s: 0,
         }));
         assert_eq!(recheck, vec![Effect::FetchVersion]);
     }
@@ -3428,6 +3694,7 @@ mod tests {
                     ..Default::default()
                 }),
                 etag: None,
+                read_s: 0,
             })),
         );
         assert_eq!(effects, Vec::new());
@@ -3459,6 +3726,7 @@ mod tests {
                 ..Default::default()
             }),
             etag: None,
+            read_s: 0,
         }));
         assert!(matches!(app.footer, Some(Footer::SchemaWarning { .. })));
         assert_eq!(
@@ -3477,6 +3745,7 @@ mod tests {
                     ..Default::default()
                 }),
                 etag: None,
+                read_s: 0,
             })),
             Vec::new()
         );
@@ -3523,7 +3792,10 @@ mod tests {
                 ])),
                 ..Default::default()
             }),
-            footer: Some(Footer::Ok { age_s: 0 }),
+            footer: Some(Footer::Ok {
+                age_s: 0,
+                read_s: None,
+            }),
             ..Default::default()
         };
         // `/` opens the search box; typing never reaches the key
@@ -3582,7 +3854,10 @@ mod tests {
                 ])),
                 ..Default::default()
             }),
-            footer: Some(Footer::Ok { age_s: 0 }),
+            footer: Some(Footer::Ok {
+                age_s: 0,
+                read_s: None,
+            }),
             selected: Some("agent-a1".to_string()),
             ..Default::default()
         };
@@ -3652,7 +3927,10 @@ mod tests {
                 agents: Some(Section::Data(rows)),
                 ..Default::default()
             }),
-            footer: Some(Footer::Ok { age_s: 0 }),
+            footer: Some(Footer::Ok {
+                age_s: 0,
+                read_s: None,
+            }),
             selected: Some("agent-w1".to_string()),
             ..Default::default()
         };
@@ -3681,6 +3959,7 @@ mod tests {
         app.note_fetch(Ok(SnapshotFetch::Fresh {
             snapshot: Box::new(small),
             etag: None,
+            read_s: 0,
         }));
         assert_eq!(app.search.current, 0);
         assert_eq!(app.prompt_line().as_deref(), Some("/worker (1/1)"));
@@ -3715,7 +3994,10 @@ mod tests {
                 ])),
                 ..Default::default()
             }),
-            footer: Some(Footer::Ok { age_s: 0 }),
+            footer: Some(Footer::Ok {
+                age_s: 0,
+                read_s: None,
+            }),
             selected: Some("agent-a9".to_string()),
             ..Default::default()
         };
@@ -3885,7 +4167,10 @@ mod tests {
                 ])),
                 ..Default::default()
             }),
-            footer: Some(Footer::Ok { age_s: 0 }),
+            footer: Some(Footer::Ok {
+                age_s: 0,
+                read_s: None,
+            }),
             selected: None,
             ..Default::default()
         };

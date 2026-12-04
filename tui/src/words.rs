@@ -320,6 +320,30 @@ pub fn down_line(age: &str) -> String {
     format!("{CANNOT_REACH}{age}.")
 }
 
+/// The slow-state sentence: the server answered TCP but its reply
+/// never arrived, so the footer names the elapsed read beside the
+/// last-good age instead of reading unreachable.
+pub const SLOW: &str = "Server slow";
+
+/// The slow line for an age phrase and the elapsed read (`6 s`).
+pub fn slow_line(age: &str, elapsed_s: u64) -> String {
+    format!("{SLOW} ({elapsed_s} s); showing data from {age}.")
+}
+
+/// The cold slow line: no snapshot yet, so the header names the
+/// address, the elapsed read, and the poll interval before the next
+/// try. The caller cleans the address first; this only formats.
+pub fn slow_at_line(addr: &str, retry_s: u64, elapsed_s: u64) -> String {
+    format!("{SLOW} at {addr} ({elapsed_s} s); retrying in {retry_s} s.")
+}
+
+/// The read-time suffix when a response took over 2 s (`(read 3 s)`):
+/// the TUI shows its own read time in the header, so a slow server
+/// reads as slow even on a good poll.
+pub fn read_word(read_s: u64) -> String {
+    format!("(read {read_s} s)")
+}
+
 /// The cold down line: no snapshot yet, so the header names the
 /// address and the poll interval (`Cannot reach the server at
 /// 127.0.0.1:8420; retrying in 5 s.`). The caller cleans the
@@ -951,6 +975,20 @@ mod tests {
             goto_candidate_line("repo-a#41", "agent-a9"),
             "repo-a#41 agent-a9"
         );
+    }
+
+    #[test]
+    fn slow_lines_name_the_elapsed_time_not_the_address() {
+        assert_eq!(
+            slow_line(&age_ago(40), 6),
+            "Server slow (6 s); showing data from 40 s ago."
+        );
+        assert_eq!(
+            slow_at_line("127.0.0.1:8420", 5, 6),
+            "Server slow at 127.0.0.1:8420 (6 s); retrying in 5 s."
+        );
+        assert_ne!(slow_line(&age_ago(40), 6), down_line(&age_ago(40)));
+        assert_eq!(read_word(3), "(read 3 s)");
     }
 
     #[test]

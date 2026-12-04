@@ -458,8 +458,10 @@ Routes, added identically to both processes, GET only:
 
 - `GET /` returns `index.html`
   (`text/html; charset=utf-8`, `Cache-Control: no-cache`, ETag).
-- `GET /ui/<file>` returns the named asset for the five other
-  files (exact content types, `Cache-Control: no-cache`, ETag).
+- `GET /ui/<file>` returns the named asset for the nine other
+  files: the shared `api.js` and `fmt.js` modules plus the seven
+  `next/` assets under `/ui/next/<name>` (exact content types,
+  `Cache-Control: no-cache`, ETag).
   `no-cache` means revalidate-on-load: an upgrade reaches a
   device on its next reload with only 304s when nothing changed,
   and no hashed filenames or manifest are needed. Anything under

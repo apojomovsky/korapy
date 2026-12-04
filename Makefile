@@ -6,9 +6,13 @@ UNITTEST = python -m unittest discover -t . -s tests
 # MATRIX=1 runs the full interpreter matrix (CI); the local default is the
 # pinned interpreter only, so one green proof per tree is cheap to mint.
 MATRIX ?= 0
-# Every suite run takes one test-lane slot, so concurrent agents on the
-# host queue instead of running the suite on top of each other.
-LANE_TESTS = korapy lane run --name tests --
+# The lane is opt-in: LANE=1 queues this invocation on the shared test
+# lane, LANE=0 forces no lane, and unset the agent overlay's
+# KORAPY_LANE=1 decides (every agent unit exports it, a person's shell
+# never does). The make variable wins over the environment.
+LANE ?=
+export LANE
+LANE_TESTS = $(if $(filter 1,$(LANE)),korapy lane run --name tests --,$(if $(LANE),,$(if $(filter 1,$(KORAPY_LANE)),korapy lane run --name tests --)))
 
 help: ## List the targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | sed -E 's/:.*## /\t/' | expand -t 16
@@ -105,10 +109,12 @@ pre-pr-check: ## Takeoff ritual: PR_BODY=<file> required, TEST=1 also runs the s
 install: ## Install the korapy CLI for your user from this checkout (uv tool)
 	uv tool install --reinstall .
 
+# Keep the `; \` chain intact: the trap fires only after `uv build`.
 dist: ## Build the wheel and the sdist with uv, writing SHA256SUMS next to them
 	@trap 'rm -f src/korapy/_build_info.py' EXIT; \
 	commit=$$(git rev-parse HEAD 2>/dev/null || true); \
 	if [ -n "$$commit" ]; then printf 'BUILD_COMMIT = "%s"\n' "$$commit"; else printf 'BUILD_COMMIT = None\n'; fi > src/korapy/_build_info.py; \
+	rm -f dist/korapy-* dist/SHA256SUMS; \
 	uv build --clear
 	cd dist && sha256sum korapy-*.whl korapy-*.tar.gz > SHA256SUMS
 
@@ -119,33 +125,24 @@ changelog: ## Regenerate only the Unreleased section of CHANGELOG.md from the hi
 	uv run --script scripts/changelog.py update --relative-links
 
 # The named build contexts the TUI image needs beyond tui/ itself,
-# shared by `tui` and `tui-check` so the two Docker recipes agree.
+# the one place listing them: passed as argv to korapy.tuibuild by the
+# `tui` Docker fallback and used directly by `tui-check`, so the two
+# Docker recipes agree.
 TUI_BUILD_CONTEXTS = --build-context fixture=docs/assets --build-context words=src/korapy/web/next
 
-# The prune step shared by `tui` and `tui-check` so the two Docker recipes
-# agree: `TUI_PRUNE_PRE` records the image ID the tag points to before the
-# build; `TUI_PRUNE_POST` (with `$$code` and `$$prev` set) removes that ID
-# by ID after a successful retag, never forced and never by tag, so only
-# the latest TUI image is kept. A failed or skipped build removes nothing;
-# a refused removal prints a note and never fails the build; the build
-# cache layers are left to the daemon.
+# The prune step of the `tui-check` image stage: `TUI_PRUNE_PRE` records
+# the image ID the tag points to before the build; `TUI_PRUNE_POST`
+# (with `$$code` and `$$prev` set) removes that ID by ID after a
+# successful retag, never forced and never by tag, so only the latest
+# TUI image is kept. A failed or skipped build removes nothing; a
+# refused removal prints a note and never fails the build; the build
+# cache layers are left to the daemon. The `tui` Docker fallback keeps
+# the same step inside korapy.tuibuild, pinned by its own tests.
 TUI_PRUNE_PRE = prev=$$(docker image inspect korapy-tui:local --format "{{.Id}}" 2>/dev/null || true)
 TUI_PRUNE_POST = new=$$(docker image inspect korapy-tui:local --format "{{.Id}}" 2>/dev/null || true); if [ "$$code" = "0" ] && [ -n "$$prev" ] && [ -n "$$new" ] && [ "$$prev" != "$$new" ]; then docker image rm "$$prev" >/dev/null 2>&1 || echo "tui: leaving previous image $$prev in place"; fi
 
-tui: ## Build the TUI binary in Docker (docs/20)
-	$(TUI_PRUNE_PRE); \
-	uv run --locked $(LANE_TESTS) docker buildx build -f tui/Dockerfile --load \
-		$(TUI_BUILD_CONTEXTS) \
-		--target build -t korapy-tui:local tui; \
-	code=$$?; \
-	$(TUI_PRUNE_POST); \
-	if [ "$$code" != "0" ]; then exit $$code; fi
-	mkdir -p tui/target
-	id=$$(docker create korapy-tui:local) && \
-		docker cp "$$id:/repo/korapy-tui" tui/target/korapy-tui.tmp; \
-		code=$$?; docker rm "$$id" >/dev/null; \
-		if [ "$$code" = "0" ]; then mv tui/target/korapy-tui.tmp tui/target/korapy-tui; \
-		else rm -f tui/target/korapy-tui.tmp; fi; exit $$code
+tui: ## Build the TUI natively with cargo when it is on PATH (DOCKER=1 forces the Docker build), with no lane queue unless LANE=1 opts in.
+	uv run --locked $(LANE_TESTS) python -m korapy.tuibuild $(TUI_BUILD_CONTEXTS)
 
 tui-check: ## The Rust gate: fmt, clippy as errors, tests, the image test stage when Docker is available, and the pty smoke test
 	uv run --locked $(LANE_TESTS) sh -c 'cd tui && cargo fmt --check && CARGO_BUILD_JOBS=2 cargo clippy --locked --offline -- -D warnings && CARGO_BUILD_JOBS=2 cargo test --locked --offline'

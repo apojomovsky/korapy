@@ -24,7 +24,18 @@ import time
 from dataclasses import dataclass
 from typing import Callable
 
-from korapy import backfill, board, drive, freeze, paths, prompts, registry, reviewrecord, settings
+from korapy import (
+    backfill,
+    board,
+    drive,
+    freeze,
+    needsyou,
+    paths,
+    prompts,
+    registry,
+    reviewrecord,
+    settings,
+)
 
 OK, NO, USAGE = 0, 1, 4
 
@@ -146,6 +157,57 @@ def waiting_from_journal(journal, number, now):
     return {"reason": note, "age_s": age_s}
 
 
+def worker_section(
+    agents, worker_resumes, *, spellings, number, holder, resume_max, backoff_s, now
+):
+    """The worker-failure line data, or None. Pure.
+
+    `agents` are the ticket's agent rows (with outcome); `worker_resumes`
+    the resume state; `spellings` the repo spellings the saved keys may
+    use; `holder` the current claim holder (or ""). Returns
+    `{"outcome", "resumed", "of", "next_in_s"}` for the newest finished
+    non-reviewer run that ended failed work, else None. A count recorded
+    for another holder reads as no resume yet, like the gate. The worker
+    line never marks the ticket known: it explains a wait, like the
+    fleet and backfill lines.
+    """
+    newest = None
+    for entry in agents or ():
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("state") != registry.FINISHED:
+            continue
+        if (entry.get("role") or "") == reviewrecord.REVIEWER_ROLE:
+            continue
+        if not drive.worker_failed_outcome(entry.get("outcome")):
+            continue
+        seen = entry.get("last_seen")
+        at = seen if isinstance(seen, (int, float)) and not isinstance(seen, bool) else 0
+        if newest is None or at > newest[0]:
+            newest = (at, entry.get("outcome"))
+    if newest is None:
+        return None
+    _, outcome = newest
+    resumed = 0
+    next_in_s = None
+    for spelling in spellings or ():
+        saved = (worker_resumes or {}).get((spelling, number))
+        if not isinstance(saved, dict):
+            continue
+        if holder and saved.get("agent") != holder:
+            continue
+        seen = saved.get("count")
+        if isinstance(seen, int) and not isinstance(seen, bool) and seen >= 1:
+            resumed = seen
+            stamped = saved.get("at")
+            if isinstance(stamped, (int, float)) and not isinstance(stamped, bool):
+                wait = float(stamped) + backoff_s - now
+                if resumed < resume_max and wait > 0:
+                    next_in_s = wait
+        break
+    return {"outcome": outcome, "resumed": resumed, "of": resume_max, "next_in_s": next_in_s}
+
+
 def explain(
     repo,
     number,
@@ -161,6 +223,7 @@ def explain(
     now=0.0,
     fleet=None,
     backfill=None,
+    worker=None,
 ):
     """The ticket's joined document from plain reader data. Pure.
 
@@ -174,7 +237,11 @@ def explain(
     waiting ticket's reason is idle capacity. `backfill` is the
     backfill line for a held ticket (eligible-and-waiting or the one
     reason it is not, with the numbers): the store holds a row for
-    the ticket, so it marks the ticket known.
+    the ticket, so it marks the ticket known. `worker` is the
+    worker-failure line data (`worker_section`): the terminal outcome
+    of the newest failed worker run plus the resumes spent of the host
+    budget and the next try when one waits; it never marks the ticket
+    known either.
     """
     agents = [dict(entry, age_s=_age(entry.get("last_seen"), now)) for entry in agents or ()]
     journal = list(journal or ())
@@ -206,6 +273,7 @@ def explain(
         "journal": journal,
         "fleet": fleet,
         "backfill": backfill,
+        "worker": worker,
         "waiting": waiting,
     }
     return doc
@@ -281,6 +349,16 @@ def render_text(doc):
                 f"  {entry.get('id')} {entry.get('state')} {entry.get('role') or '-'}{note}"
                 f" (age {entry.get('age_s', '?')}s)"
             )
+    worker = doc.get("worker")
+    if isinstance(worker, dict) and worker.get("outcome"):
+        line = (
+            f"worker failed: {worker['outcome']}, "
+            f"resumed {worker.get('resumed', 0)} of {worker.get('of', '?')}"
+        )
+        wait = worker.get("next_in_s")
+        if isinstance(wait, (int, float)) and not isinstance(wait, bool):
+            line += f", next try in {needsyou.format_span(wait)}"
+        lines.append(line)
     session = doc.get("session")
     if session is None:
         lines.append("session: none")
@@ -393,6 +471,10 @@ class Seams:
     #: (`_production_backfill` in production, plain data in tests):
     #: None reads as no backfill line.
     backfill: Callable[[Setup, list, int, object], object] = lambda _s, _t, _n, _p: None
+    #: The worker-failure line data for a ticket whose worker run ended
+    #: failed work (`_production_worker` in production, plain data in
+    #: tests): None reads as no worker line.
+    worker: Callable[[Setup, str, int, list, str], object] = lambda _s, _r, _n, _t, _l: None
 
 
 def _production_forge(resolved=None):
@@ -502,6 +584,7 @@ def _production_plan_row(setup, trackers, number):
         held_worktrees=inputs["held_worktrees"],
         load_per_cpu=getattr(setup, "load_per_cpu", None),
         max_load_factor=getattr(setup, "max_load_factor", None),
+        worker_resumes=inputs.get("worker_resumes"),
     )
     if fatal is not None or table is None:
         detail = err.getvalue().strip() or out.getvalue().strip()
@@ -548,11 +631,70 @@ def _production_agents(setup, repo, number, trackers, local):
                     "id": entry.get("id"),
                     "state": state,
                     "role": entry.get("role"),
+                    "outcome": entry.get("outcome"),
                     "note": entry.get("note") or "",
                     "last_seen": entry.get("last_seen"),
                 }
             )
     return rows
+
+
+def _host_worker_limits():
+    """The host worker-resume limits, fail-soft. Reads only.
+
+    `why` never fails on resume settings: a broken host file reads as
+    the drive defaults, while the drive pass itself still fails closed
+    on the same values. Resolves through the one helper the drive
+    pass uses (`drive.worker_setting` over `settings.load`), so the
+    two readers never disagree on a customized host.
+    """
+    try:
+        resolved = settings.load(root=None)
+    except Exception:
+        resolved = None
+    return (
+        drive.worker_setting(resolved, "drive.worker_resume_max", drive.DEFAULT_WORKER_RESUME_MAX),
+        drive.worker_setting(
+            resolved,
+            "drive.worker_resume_backoff_s",
+            drive.DEFAULT_WORKER_RESUME_BACKOFF_S,
+        ),
+    )
+
+
+def _production_worker(setup, repo, number, trackers, local):
+    """The worker-failure line data, or None. Reads only.
+
+    Joins the ticket's finished registry entries (the newest failed
+    worker run), the worker-resume state and the host resume limits, so
+    `why` counts the retries the loop has spent. Any unreadable input
+    reads as no line, never failing `why`.
+    """
+    resume_max, backoff_s = _host_worker_limits()
+    try:
+        saved = drive.load_worker_resumes(drive.worker_resume_path())
+    except Exception:
+        saved = {}
+    try:
+        claim = _production_claim(setup, trackers, number)
+    except Exception:
+        claim = None
+    holder = claim.get("agent") if isinstance(claim, dict) else ""
+    try:
+        agents = _production_agents(setup, repo, number, trackers, local)
+    except Exception:
+        return None
+    moment = time.time()
+    return worker_section(
+        agents,
+        saved,
+        spellings=[repo, local, *trackers],
+        number=number,
+        holder=holder,
+        resume_max=resume_max,
+        backoff_s=backoff_s,
+        now=moment,
+    )
 
 
 def _production_session(setup, local, number):
@@ -609,31 +751,41 @@ def _production_starvation():
         return {"error": f"starvation check unavailable: {problem}"}
 
 
-def _host_backfill_config():
-    """The host backfill config, or None when unreadable. Fail-soft read.
+def _project_backfill_config(setup, repo):
+    """The backfill config for the project driving `repo`, else no line.
 
-    `why` never fails on backfill settings: a broken host file reads
-    as no line, while the drive pass itself still fails closed on the
-    same values.
+    The one resolver (`backfill.resolve_config`) over the same layers
+    the pass reads for that project (the host config, then its ops
+    root), so `why` reports what the pass would act on. `why` never
+    fails on backfill settings: an undriven repo, an unloadable
+    project file or a mislayered key all read as no line, while the
+    drive pass itself fails closed on the same values.
     """
-    try:
-        table = settings.read_host()
-    except Exception:
+    inputs = getattr(setup, "inputs", None)
+    if not isinstance(inputs, dict):
         return None, None
-    if not isinstance(table, dict):
+    name = drive.driving_project(inputs.get("driven"), repo)
+    if not name:
         return None, None
-    hold_label = table.get("board.hold_label")
-    if not isinstance(hold_label, str) or not hold_label:
-        hold_label = None
-    mapping = {}
-    for key, setting in settings.REGISTRY.items():
-        if not key.startswith("drive.backfill."):
-            continue
-        mapping[key] = table.get(key, setting.default)
+    roots = {
+        getattr(project, "name", ""): getattr(project, "root", "")
+        for project in (getattr(setup, "registered", None) or [])
+    }
+    root = roots.get(name)
+    if not root:
+        return None, None
     try:
-        return backfill.config_from_mapping(mapping), hold_label
+        resolved = settings.load(root=root)
+    except (settings.SettingsError, paths.PathError):
+        return None, None
+    try:
+        config = backfill.resolve_config(root=root, resolved=resolved)
     except backfill.BackfillError:
         return None, None
+    hold_label = resolved["board.hold_label"]
+    if not isinstance(hold_label, str) or not hold_label:
+        hold_label = None
+    return config, hold_label
 
 
 def _production_backfill(setup, trackers, number, plan):
@@ -643,12 +795,9 @@ def _production_backfill(setup, trackers, number, plan):
     live set, the admission limits, the day count, the branch forge
     and the last pass summary), never the tracker. Any unreadable
     input reads as no line, and any unresolvable pass context falls
-    back to the static verdict, so a missing store or host config
+    back to the static verdict, so a missing store or project file
     never fails `why`.
     """
-    config, hold_label = _host_backfill_config()
-    if config is None or not config.enabled:
-        return None
     try:
         rows = setup.store.items(state="open")
     except Exception:
@@ -677,6 +826,9 @@ def _production_backfill(setup, trackers, number, plan):
         if num == number and mine is None:
             mine = item
     if mine is None:
+        return None
+    config, hold_label = _project_backfill_config(setup, getattr(mine, "repo", ""))
+    if config is None or not config.enabled:
         return None
     labels = getattr(mine, "labels", None) or ()
     if (hold_label or backfill.iface.HOLD_LABEL) not in list(labels):
@@ -710,29 +862,33 @@ def _production_backfill(setup, trackers, number, plan):
         return static
 
 
-def _last_backfill_standdown():
-    """Whether the last pass stood the backfill down for startable work.
+def _last_backfill_proceeding():
+    """The last pass's proceeding rows per project.
 
-    Reads the last `backfill-summary` journal event's stand-down
-    bucket; anything unreadable reads False, so the verdict falls
-    back to the other pass context instead of claiming a stand-down
-    it cannot see.
+    Reads the last `backfill-summary` journal event's proceeding
+    counts; anything unreadable (or an event written before the
+    proceeding counts existed) reads no proceeding rows, so the
+    verdict falls back to the other pass context instead of
+    claiming room it cannot see.
     """
     try:
         from korapy import doctor
 
         tail = doctor.load_journal_tail()
     except Exception:
-        return False
+        return {}
     for entry in reversed(tail or ()):
         if not isinstance(entry, dict) or entry.get("event") != backfill.SUMMARY_EVENT:
             continue
-        skipped = entry.get("skipped")
-        if not isinstance(skipped, dict):
-            return False
-        value = skipped.get("startable-exists", 0)
-        return isinstance(value, int) and not isinstance(value, bool) and value > 0
-    return False
+        proceeding = entry.get("proceeding")
+        if not isinstance(proceeding, dict):
+            return {}
+        return {
+            str(project): count
+            for project, count in proceeding.items()
+            if isinstance(count, int) and not isinstance(count, bool) and count > 0
+        }
+    return {}
 
 
 def _full_backfill_line(setup, mine, rows, config, *, hold_label, duplicate_keys):
@@ -781,7 +937,7 @@ def _full_backfill_line(setup, mine, rows, config, *, hold_label, duplicate_keys
         ticket,
         config,
         free_slots=free_slots,
-        startable_exists=_last_backfill_standdown(),
+        proceeding=_last_backfill_proceeding(),
         branch_ok=branch_ok,
         claimed_areas=claimed,
         used_today=used,
@@ -808,6 +964,7 @@ def production_seams():
         now=time.time,
         starvation=_production_starvation,
         backfill=_production_backfill,
+        worker=_production_worker,
     )
 
 
@@ -861,6 +1018,7 @@ def cmd_why(args, seams=None):
             now=moment,
             fleet=seams.starvation(),
             backfill=seams.backfill(setup, trackers, number, plan),
+            worker=seams.worker(setup, repo, number, trackers, local),
         )
     except SetupError as problem:
         print(f"korapy why: {problem}", file=sys.stderr)

@@ -103,6 +103,7 @@ PROVIDERS = (
     "korapy.budget",
     "korapy.detect",
     "korapy.disk",
+    "korapy.doctor",
     "korapy.drive",
     "korapy.drivestate",
     "korapy.freeze",

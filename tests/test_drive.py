@@ -309,6 +309,98 @@ class RenderTest(unittest.TestCase):
         self.assertIn("pulls lookup limited", text)
 
 
+class RenderJsonTest(unittest.TestCase):
+    """`render_json` locks the `--plan --json` document `docs/commands.md` names."""
+
+    def test_document_locks_the_documented_keys(self):
+        text = drive.render_json(
+            [
+                drive.Candidate(
+                    project="blue",
+                    repo="app",
+                    number=7,
+                    kind="start",
+                    verdict="start",
+                    reason="fresh",
+                ),
+            ],
+            label="plan",
+            pulls_calls=2,
+            pulls_limited=True,
+            branch_calls=1,
+        )
+        document = json.loads(text)
+        self.assertEqual(
+            set(document),
+            {"label", "candidates", "pulls_calls", "pulls_limited", "branch_calls"},
+        )
+        self.assertEqual(document["label"], "plan")
+        self.assertEqual(document["pulls_calls"], 2)
+        self.assertTrue(document["pulls_limited"])
+        self.assertEqual(document["branch_calls"], 1)
+        (row,) = document["candidates"]
+        self.assertEqual(
+            row,
+            {
+                "project": "blue",
+                "repo": "app",
+                "number": 7,
+                "kind": "start",
+                "verdict": "start",
+                "reason": "fresh",
+            },
+        )
+
+    def test_document_lists_every_row_in_table_order(self):
+        rows = [
+            drive.Candidate(
+                project="blue",
+                repo="app",
+                number=7,
+                kind="start",
+                verdict="start",
+                reason="fresh",
+            ),
+            drive.Candidate(
+                project="red",
+                repo="app",
+                number=9,
+                kind="start",
+                verdict="skip",
+                reason="held",
+            ),
+        ]
+        document = json.loads(drive.render_json(rows, label="plan"))
+        self.assertEqual(
+            document["candidates"],
+            [
+                {
+                    "project": "blue",
+                    "repo": "app",
+                    "number": 7,
+                    "kind": "start",
+                    "verdict": "start",
+                    "reason": "fresh",
+                },
+                {
+                    "project": "red",
+                    "repo": "app",
+                    "number": 9,
+                    "kind": "start",
+                    "verdict": "skip",
+                    "reason": "held",
+                },
+            ],
+        )
+
+    def test_backfill_key_is_absent_unless_the_preview_ran(self):
+        plain = json.loads(drive.render_json([], label="plan"))
+        self.assertNotIn("backfill", plain)
+        preview = {"would_release": [], "summary": {"released": 0}}
+        document = json.loads(drive.render_json([], label="plan", backfill=preview))
+        self.assertEqual(document["backfill"], preview)
+
+
 class PullsLookupPassTest(unittest.TestCase):
     """The batched pulls lookup over a full pass. Fakes only."""
 
@@ -1044,6 +1136,52 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertTrue(out.splitlines()[-1].startswith("pass:"), out)
 
+    def test_plan_json_prints_the_documented_document(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        path = os.path.join(self.policies, "blue.py")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(policy_source([("app", 7, "start")]))
+        out, err = io.StringIO(), io.StringIO()
+        code = drive._pass(
+            store,
+            out,
+            err,
+            label="plan",
+            now=2000.0,
+            projects_fn=lambda: [project_named("blue", path + ":eligible")],
+            live=frozenset(),
+            limits=admission.Limits(total=4),
+            quotas={},
+            ledger={},
+            read_labels=lambda kind, repo, number: [],
+            hold_label="hold",
+            pool={},
+            driven={"blue": frozenset({"app"})},
+            as_json=True,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(err.getvalue(), "")
+        document = json.loads(out.getvalue())
+        self.assertEqual(
+            set(document),
+            {"label", "candidates", "pulls_calls", "pulls_limited", "branch_calls"},
+        )
+        self.assertEqual(document["label"], "plan")
+        self.assertEqual(document["pulls_calls"], 0)
+        self.assertFalse(document["pulls_limited"])
+        self.assertEqual(document["branch_calls"], 0)
+        (row,) = document["candidates"]
+        self.assertEqual(
+            set(row),
+            {"project", "repo", "number", "kind", "verdict", "reason"},
+        )
+        self.assertEqual(
+            (row["project"], row["repo"], row["number"], row["kind"], row["verdict"]),
+            ("blue", "app", 7, "start", "start"),
+        )
+        self.assertTrue(row["reason"])
+
     def test_non_contention_flock_error_is_exit_four(self):
         store = stored(self.db, [("app", 7, "open")])
         self.addCleanup(store.close)
@@ -1186,6 +1324,17 @@ class HostFullExitTest(unittest.TestCase):
 
 
 class CmdDriveTest(unittest.TestCase):
+    def test_json_without_plan_is_a_usage_error(self):
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.object(drive.sys, "stdout", out),
+            mock.patch.object(drive.sys, "stderr", err),
+        ):
+            code = drivehub.cmd_drive(argparse.Namespace(plan=False, json=True, drive_verb=None))
+        self.assertEqual(code, 4)
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn("--plan", err.getvalue())
+
     def test_unreadable_store_is_exit_four(self):
         tmp = tempfile.TemporaryDirectory(prefix="korapy-drive-cmd-")
         self.addCleanup(tmp.cleanup)
@@ -1241,6 +1390,130 @@ class CmdDriveMapFailureTest(unittest.TestCase):
     def test_claiming_with_a_broken_repo_map_is_a_usage_error(self):
         self.assertEqual(self.run_cmd(plan=False), 4)
         self.assertIn("korapy drive: test config names no tracker repo", self.err.getvalue())
+
+
+class BackfillWiringTest(unittest.TestCase):
+    """Both drive branches resolve the backfill per driven project.
+
+    The plan preview and the claiming pass share
+    `drive.backfill_config_for_pass`: each branch calls it with its
+    registered projects and driven map, threads its config into
+    `run_pass`, and refuses with exit 4 on its problem.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-drive-backfill-")
+        self.addCleanup(self.tmp.cleanup)
+        self.out, self.err = io.StringIO(), io.StringIO()
+        self.old_state = os.environ.get("KORAPY_STATE")
+        os.environ["KORAPY_STATE"] = self.tmp.name
+
+    def tearDown(self):
+        if self.old_state is None:
+            del os.environ["KORAPY_STATE"]
+        else:
+            os.environ["KORAPY_STATE"] = self.old_state
+
+    def project(self, name="p"):
+        root = os.path.join(self.tmp.name, name)
+        os.makedirs(root, exist_ok=True)
+        return projects_mod.Project(name=name, unit_prefix=f"{name}-agent-", root=root)
+
+    def host_settings(self):
+        return settings.resolve(
+            env={},
+            flags={"drive.max_starts_per_day": 50, "board.hold_label": "paused"},
+        )
+
+    def plan_inputs(self, registered, driven):
+        return {
+            "registered": registered,
+            "resolved": {},
+            "repo_map": {},
+            "agent_states": {},
+            "agent_tickets": {},
+            "finished_for": {},
+            "agent_roles": {},
+            "review_reader": mock.MagicMock(),
+            "live_units": frozenset(),
+            "held_worktrees": {},
+            "driven": driven,
+        }
+
+    def test_plan_threads_the_shared_backfill_config(self):
+        from korapy import backfill
+
+        registered = [self.project()]
+        driven = {"p": ["owner/app"]}
+        config = backfill.BackfillConfig(enabled=True)
+        host = self.host_settings()
+        with (
+            mock.patch.object(drive.board, "open_store", return_value=mock.MagicMock()),
+            mock.patch.object(drive.settings, "load", return_value=host),
+            mock.patch.object(
+                drive,
+                "production_plan_inputs",
+                return_value=(self.plan_inputs(registered, driven), None, None),
+            ),
+            mock.patch.object(drive, "production_load_inputs", return_value=(1.0, 1.2)),
+            mock.patch.object(drivehub, "in_pass_forge", return_value=mock.MagicMock()),
+            mock.patch.object(drive, "ordered_projects", return_value=["p"]),
+            mock.patch.object(
+                drive, "backfill_config_for_pass", return_value=(config, None)
+            ) as for_pass,
+            mock.patch.object(drive, "run_pass", return_value=7) as run_pass,
+            mock.patch.object(drive.sys, "stdout", self.out),
+            mock.patch.object(drive.sys, "stderr", self.err),
+        ):
+            code = drivehub.cmd_drive(argparse.Namespace(plan=True, json=False, drive_verb=None))
+        self.assertEqual(code, 7)
+        for_pass.assert_called_once_with(registered, driven, host)
+        self.assertIs(run_pass.call_args.kwargs["backfill_config"], config)
+
+    def test_plan_refuses_a_backfill_problem_with_exit_four(self):
+        registered = [self.project()]
+        driven = {"p": ["owner/app"]}
+        host = self.host_settings()
+        with (
+            mock.patch.object(drive.board, "open_store", return_value=mock.MagicMock()),
+            mock.patch.object(drive.settings, "load", return_value=host),
+            mock.patch.object(
+                drive,
+                "production_plan_inputs",
+                return_value=(self.plan_inputs(registered, driven), None, None),
+            ),
+            mock.patch.object(
+                drive, "backfill_config_for_pass", return_value=(None, "test disagreement")
+            ) as for_pass,
+            mock.patch.object(drive.sys, "stdout", self.out),
+            mock.patch.object(drive.sys, "stderr", self.err),
+        ):
+            code = drivehub.cmd_drive(argparse.Namespace(plan=True, json=False, drive_verb=None))
+        self.assertEqual(code, 4)
+        for_pass.assert_called_once_with(registered, driven, host)
+        self.assertIn("test disagreement", self.err.getvalue())
+
+    def test_claiming_refuses_a_backfill_problem_with_exit_four(self):
+        registered = [self.project()]
+        host = self.host_settings()
+        with (
+            mock.patch.object(drive.board, "open_store", return_value=mock.MagicMock()),
+            mock.patch.object(drive.settings, "load", return_value=host),
+            mock.patch.object(drive.projects, "load_all", return_value=registered),
+            mock.patch.object(drivehub.syncli, "repo_operators", return_value=({}, None)),
+            mock.patch.object(drive, "production_operators", return_value=(mock.MagicMock(), None)),
+            mock.patch.object(drive, "shared_hold_label_problem", return_value=None),
+            mock.patch.object(drive, "driven_repos", return_value=["owner/app"]),
+            mock.patch.object(
+                drive, "backfill_config_for_pass", return_value=(None, "test disagreement")
+            ) as for_pass,
+            mock.patch.object(drive.sys, "stdout", self.out),
+            mock.patch.object(drive.sys, "stderr", self.err),
+        ):
+            code = drivehub.cmd_drive(argparse.Namespace(plan=False, json=False, drive_verb=None))
+        self.assertEqual(code, 4)
+        for_pass.assert_called_once_with(registered, {"p": ["owner/app"]}, host)
+        self.assertIn("test disagreement", self.err.getvalue())
 
 
 class UnreadableListingTest(unittest.TestCase):

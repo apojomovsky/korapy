@@ -51,25 +51,16 @@ class TuiReleaseExport(unittest.TestCase):
         text = DOCKERFILE.read_text(encoding="utf-8")
         self.assertIn(f"(api {built_api} schema {built_schema})", text)
 
-    def test_make_tui_extracts_the_image_binary_to_the_host_target(self):
-        """`make tui` copies the in-image path out to `tui/target/`."""
+    def test_make_tui_builds_through_the_build_module(self):
+        """`make tui` delegates to korapy.tuibuild, which owns the extract."""
         text = MAKEFILE.read_text(encoding="utf-8")
         match = re.search(r"^tui:.*\n((?:\t.*\n)+)", text, re.MULTILINE)
         self.assertIsNotNone(match)
         assert match is not None
         recipe = match.group(1)
-        self.assertIn(":/repo/korapy-tui", recipe)
-        self.assertIn("tui/target/korapy-tui", recipe)
-
-    def test_make_tui_extraction_leaves_no_partial_binary(self):
-        """A failed `docker cp` never leaves a truncated host binary."""
-        text = MAKEFILE.read_text(encoding="utf-8")
-        match = re.search(r"^tui:.*\n((?:\t.*\n)+)", text, re.MULTILINE)
-        self.assertIsNotNone(match)
-        assert match is not None
-        recipe = match.group(1)
-        self.assertIn("korapy-tui.tmp", recipe)
-        self.assertIn("mv ", recipe)
+        self.assertIn("python -m korapy.tuibuild", recipe)
+        self.assertIn("$(LANE_TESTS)", recipe)
+        self.assertNotIn("docker", recipe)
 
     def test_the_readme_installs_the_host_target(self):
         """The documented install copies the file `make tui` leaves."""
@@ -78,10 +69,10 @@ class TuiReleaseExport(unittest.TestCase):
 
 
 class TuiLane(unittest.TestCase):
-    """The Rust build runs under the host test lane (docs/20, section 7)."""
+    """Only a run with the lane switch set queues, never a person's build."""
 
-    def test_make_tui_builds_under_the_test_lane(self):
-        """`make tui` takes the lane before compiling in Docker."""
+    def test_make_tui_queues_for_agents_only(self):
+        """`make tui` takes the lane only through the switch-gated wrap."""
         text = MAKEFILE.read_text(encoding="utf-8")
         match = re.search(r"^tui:.*\n((?:\t.*\n)+)", text, re.MULTILINE)
         self.assertIsNotNone(match)
@@ -309,8 +300,8 @@ class TuiImageGate(unittest.TestCase):
         self.assertIn("--target build", recipe)
         self.assertIn("$(TUI_BUILD_CONTEXTS)", recipe)
 
-    def test_make_tui_and_tui_check_share_one_context_list(self):
-        """Both Docker recipes take the same named build contexts."""
+    def test_make_tui_check_keeps_one_context_list(self):
+        """The image stage takes the shared named build contexts."""
         text = MAKEFILE.read_text(encoding="utf-8")
         match = re.search(r"^TUI_BUILD_CONTEXTS\s*=\s*(.+)$", text, re.MULTILINE)
         self.assertIsNotNone(match)
@@ -318,9 +309,7 @@ class TuiImageGate(unittest.TestCase):
         contexts = match.group(1)
         self.assertIn("fixture=docs/assets", contexts)
         self.assertIn("words=src/korapy/web/next", contexts)
-        for target in ("tui", "tui-check"):
-            with self.subTest(target=target):
-                self.assertIn("$(TUI_BUILD_CONTEXTS)", make_recipe(target))
+        self.assertIn("$(TUI_BUILD_CONTEXTS)", make_recipe("tui-check"))
 
     def test_make_tui_check_skips_gracefully_without_docker(self):
         """Hosts without Docker still gate on the host Rust suite."""
@@ -455,12 +444,12 @@ def validate_tui_prune(expanded, post, pre):
 
 
 class TuiImagePrune(unittest.TestCase):
-    """Only the latest TUI image is kept: each build removes the prior ID."""
+    """Only the latest TUI image is kept: each build removes the prior ID.
 
-    def test_make_tui_removes_the_prior_image_id(self):
-        validate_tui_prune(
-            expand_prune_vars(make_recipe("tui")), prune_post_text(), prune_pre_text()
-        )
+    The `tui` Docker fallback keeps the same step inside korapy.tuibuild,
+    pinned by its behavioral tests; the recipe contract below pins the
+    `tui-check` image stage that still lives in the Makefile.
+    """
 
     def test_make_tui_check_image_stage_removes_the_prior_image_id(self):
         validate_tui_prune(
@@ -473,7 +462,7 @@ class TuiImagePrune(unittest.TestCase):
         """Each mutant of the real prune text is rejected for its own reason."""
         pre = prune_pre_text()
         post = prune_post_text()
-        expanded = expand_prune_vars(make_recipe("tui"))
+        expanded = expand_prune_vars(make_recipe("tui-check"))
         post_mutants = {
             "dropped exit-code guard": (
                 post.replace('[ "$$code" = "0" ] && ', ""),
@@ -570,11 +559,6 @@ class TuiImagePrune(unittest.TestCase):
         with self.subTest(mutant="prune in the recipe"):
             with self.assertRaisesRegex(AssertionError, r"never prune"):
                 validate_tui_prune(pruned, post, pre)
-        forced_rm = expanded.replace('docker rm "$$id"', 'docker rm -f "$$id"')
-        with self.subTest(mutant="forced temporary-container removal"):
-            self.assertNotEqual(forced_rm, expanded)
-            with self.assertRaisesRegex(AssertionError, r"never be forced"):
-                validate_tui_prune(forced_rm, post, pre)
 
     def test_the_doc_states_only_the_latest_image_is_kept(self):
         self.assertIn(

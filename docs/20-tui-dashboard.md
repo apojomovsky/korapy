@@ -280,11 +280,22 @@ korapy setting, because the server already owns its cache TTL
 and a second resolver for the same fact would be a bug.
 
 Conditional requests: the TUI sends `If-None-Match` with the
-last `ETag`, and keeps its current screen on a `304`. A 304
-comes back only inside the server's snapshot TTL (the
-`serve.snapshot_ttl_s` setting, `SNAPSHOT_TTL_S_DEFAULT`, 2 s);
-each poll past it costs one snapshot build. The TUI treats a
-poll past the TTL as the normal case, not a failure to cache.
+last `ETag`, and keeps its current screen on a `304`. The server
+builds the snapshot in the background on its own interval (the
+`serve.snapshot_ttl_s` setting, `SNAPSHOT_TTL_S_DEFAULT`, 2 s)
+and every answer serves the last good build instantly with its
+age, so a poll past the interval reads stale data at once while
+the rebuild runs, never a blocked request. The TUI treats stale
+data as the normal case, not a failure to cache.
+
+Slow versus unreachable: the connect and read timeouts are flags
+with documented defaults (`--connect-timeout-s`, 3 s, and
+`--read-timeout-s`, 5 s). A failure before TCP connects reads as
+"cannot reach"; a failure after it connected reads as "slow"
+with the elapsed time, because the server answered but its reply
+never arrived. The header shows the TUI's own read time when a
+response took over 2 s. A 503 warming answer (no build yet) keeps
+the waiting state instead of reading down.
 
 There is no stream in version 1. A consumer that never opens the
 stream is fully correct, which is the same rule the API design
@@ -391,7 +402,7 @@ Schema change, detected two ways and handled before rendering:
    differs from the last one seen, the TUI reads
    `GET /v1/version` and compares `api` and `schema_version`
    against the pair it was built for (API 1, schema 12 after
-   T0, named as constants in `model.rs` beside the types).
+   T0, named as constants in `constants.rs`).
 2. `api` different from the built-for major: the TUI refuses to
    render fleet data, shows this TUI was built for API 1, the
    server reports API N in the footer, and keeps polling the
@@ -414,8 +425,9 @@ SIGKILL, which cannot be caught, including a panic hook and a
 SIGTERM/SIGHUP/SIGINT watcher that exits with 128 plus the signal
 number, so a crash or a TERM/HUP/INT kill never leaves a broken
 terminal). A usage
-error (an unknown flag or a non-numeric
-`--poll-s`, or a non-loopback `--addr`) exits 4 at startup
+error (an unknown flag, a non-numeric `--poll-s`,
+`--connect-timeout-s` or `--read-timeout-s`, or a non-loopback
+`--addr`) exits 4 at startup
 before the UI loop starts, matching the korapy exit code
 convention that 4 is configuration or usage. An unreachable
 server, including at startup, is not an exit at all: section
@@ -720,8 +732,9 @@ real pull), `tui/.dockerignore`, the Makefile targets and
 `tui/target/` in `.gitignore`, with `target` added to the dist
 test's copy-ignore; the build context is `tui/` with the fixture
 plus the web words and home files brought in as named build
-contexts; the Rust build runs under the host test lane with at most
-two jobs, with a BuildKit cache mount for the registry only;
+contexts; the Rust build runs with at most two jobs and a
+BuildKit cache mount for the registry only, through the host test
+lane when the lane switch is set and with no lane queue by default;
 the crate target dir is deliberately not cached, so a build can
 never reuse compiled artifacts (or test binaries) from another
 worktree's sources: every image build compiles its own COPY'd
@@ -738,18 +751,20 @@ cache entries sat in the builder cache) ran the same test count as
 host `cargo test` for this tree (332 lib plus 20 bin, 352 total);
 the build-stage image is 2.05GB (toolchain plus its own target
 dir; only the release binary leaves the image via `make tui`); the registry mount stays shared because crates are
-content-addressed downloads; `make tui` and the image stage of
-`make tui-check` pass the same build contexts through one shared
-Makefile variable;
+content-addressed downloads; the `make tui` Docker fallback
+(inside `korapy.tuibuild`) and the image stage of `make tui-check`
+pass the same build contexts, pinned equal by a test;
 `cargo test --offline --locked` after the first fetch;
 `make tui-check` also runs `cargo fmt --check` and clippy with
 warnings as errors, plus the image's own test stage when Docker is
 available, so the container suite gates TUI work, and each TUI
 ticket pastes its `make tui-check` output in its `## Review`; the wheel and the
 sdist contain no `tui/` member (a test); only the latest TUI image is kept:
-`make tui` and the `make tui-check` image stage record the image ID the tag
-pointed to before the build and remove that ID after the retag, because one
+the `make tui` Docker fallback and the `make tui-check` image stage record
+the image ID the tag pointed to before the build and remove that ID after
+the retag, because one
 build would otherwise leave a 2 GB toolchain layer set behind on the host.
+A person's `make tui` builds natively with cargo when it is on PATH (DOCKER=1 forces the Docker build), with no lane queue unless `LANE=1` opts in.
 The reference-copy rule
 (section 9) stays an explicit review check; never copy any
 private project's code or text.
@@ -760,7 +775,8 @@ built binary to a directory already on the operator's PATH
 (`~/.local/bin/korapy-tui`, the directory the runtime
 installers already use), with the version it was built for shown
 by `korapy-tui --version` (the crate version plus the API and
-schema pair it was built against). One approval covers one
+schema pair it was built against, rendered from the `constants.rs`
+built-for constants with no separate string). One approval covers one
 install of one built binary on one host; a rebuilt binary is a
 new install. The install is a file copy and nothing else: no
 systemd unit, no change to any home config, no `system-deps.toml`
@@ -783,8 +799,8 @@ Gating, stated plainly so a reviewer can hold the line:
   TUI ticket's acceptance. In order it runs `cargo fmt --check`,
   clippy with warnings as errors, and the host test suite (all
   offline and locked), then the image's own test stage
-  (`docker buildx build --target build`, under the host test
-  lane) so the container suite gates TUI work. Without Docker on
+  (`docker buildx build --target build`, through the host test
+  lane when the lane switch is set) so the container suite gates TUI work. Without Docker on
   the host the image stage prints a skip note and the gate passes
   on the host suite; with Docker installed but its daemon
   unreachable the image stage fails. The gate ends with the pty
@@ -796,8 +812,9 @@ Gating, stated plainly so a reviewer can hold the line:
   maintainer decides the TUI is load-bearing.
 - `docs/commands.md` and `docs/configuration.md` do not change:
   the TUI adds no korapy verb, flag, setting or exit code. Its
-  own flags (`--addr`, `--poll-s`, `--stream` is not in version
-  1, `--plain`, `--ascii`, `--theme`) are documented in section
+  own flags (`--addr`, `--poll-s`, `--connect-timeout-s`,
+  `--read-timeout-s`, `--stream` is not in version 1, `--plain`,
+  `--ascii`, `--theme`) are documented in section
   8's tickets and in `tui/README.md` when it lands, not in the
   korapy reference. `README.md` (the front door) changes only if
   the pitch or quickstart gains the TUI; the design expects no
@@ -845,9 +862,11 @@ tickets build on the detail line next.
   reads as the no-reading value; mutated fixtures pin the
   degraded shapes (a section replaced with `{"error": ...}`,
   `attention` and `plan` in their `unknown` string shapes, an
-  `idle_s` of `unknown`); fake-server tests pin the down, 401,
-  304 and schema-warning footer states; the built-for Python
-  test pins the constants. Call count: 1 version call at
+  `idle_s` of `unknown`); fake-server tests bind `127.0.0.1` port
+  `0`, assert the bound address is loopback, and pin the down, 401,
+  304 and schema-warning footer states (`tests/suiteguard.py` guards
+  only the Python suite, so the Rust tests pin loopback themselves);
+  the built-for Python test pins the constants. Call count: 1 version call at
   startup, then 1 snapshot call per poll; the tests make 0
   external calls.
 - **T2: Home, motions, focus, help.** The title bar, verdict,
@@ -896,15 +915,17 @@ tickets build on the detail line next.
   status cell asserting glyph and word text. Call count:
   unchanged.
 - **T6: release export, `--version`, dist and wheel checks.**
-  `--version` naming the crate version plus the API and schema
-  pair it was built against, proof the korapy wheel and sdist
+  `--version` rendering the crate version plus the API and schema
+  pair it was built against from the `constants.rs` built-for constants
+  (no separate string), proof the korapy wheel and sdist
   contain no `tui/` member (a test in the Python suite), and
   the install documented in `tui/README.md` as a
   maintainer-approved file copy (the ticket documents it; it
   does not install anything on any host). T6 runs in parallel
   with T2 to T4 after T1. Tests: `make tui` and `make
   tui-check` pass on a clean checkout in Docker; the
-  wheel-contents check runs in the Python suite. Call count: 0
+  wheel-contents check runs in the Python suite; a Rust test asserts
+  `--version` output equals the `constants.rs` constants. Call count: 0
   (the build calls no korapy API; the first image pull is the
   only network the build ever needs, UNVERIFIED until T6 runs
   it).
@@ -912,7 +933,8 @@ tickets build on the detail line next.
 Review gate for every TUI ticket: a separate reviewer reads the
 diff against AGENTS.md and this doc, asked one question (does
 the TUI format only what the snapshot sends, derive nothing,
-and stay inside the opt-in gate), with the reference-copy rule
+make no outside-world call, and stay inside the opt-in gate),
+with the reference-copy rule
 in section 9 as an explicit check. Findings follow the fix in
 place or file rule in AGENTS.md.
 

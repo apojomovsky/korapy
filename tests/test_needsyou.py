@@ -1193,6 +1193,9 @@ class GatherWiring(unittest.TestCase):
             def claim_of(self, repo, number):
                 raise board.StoreError("claims unreadable")
 
+            def claims_all(self):
+                raise board.StoreError("claims unreadable")
+
         with self.assertRaises(board.StoreError):
             needsyou.gather(store=BreakingStore())
 
@@ -1231,6 +1234,9 @@ class GatherComments(unittest.TestCase):
 
             def claim_of(self, repo, number):
                 return None
+
+            def claims_all(self):
+                return {}
 
         return FakeStore()
 
@@ -1332,6 +1338,9 @@ class GatherUrls(unittest.TestCase):
 
             def claim_of(self, repo, number):
                 return None
+
+            def claims_all(self):
+                return {}
 
         return FakeStore()
 

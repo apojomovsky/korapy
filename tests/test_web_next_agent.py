@@ -47,6 +47,9 @@ class NextAgentCase(unittest.TestCase):
     def start_server(self, build, **kwargs):
         kwargs.setdefault("quiet", True)
         server = serve.make_server(build=build, **kwargs)
+        # The routes serve the last good build: warm it before
+        # listening, the way `cmd_serve` does.
+        server.state.rebuild()
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
         thread.daemon = True
         thread.start()

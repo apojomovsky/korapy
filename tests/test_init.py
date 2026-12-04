@@ -310,16 +310,19 @@ TAIL = """# Defaults: uncomment to override.
 # disk.min_free_pct = 10  # free-space percent under which the disk reads low
 # disk.session_retention_days = 14  # days before a finished ticket's session dir is a reclaim candidate
 #
+# [doctor]
+# doctor.worker_stalled_after_s = 1800  # seconds a claimed ticket in the worker stage may sit with no live agent entry before the doctor names it
+#
 # [drive]
 # drive.agent_host = ""  # display name for the host segment of minted agent ids (empty hashes the hostname)
 # drive.area_fail_open = false  # area lock reads claim-held areas only during a pulls outage: unreadable linked pulls stop holding other tickets
 # drive.area_hold_until_merged = true  # area lock holds through the merge window: an open linked pull on another ticket keeps overlapping areas locked
 # drive.area_prefix = ""  # label prefix naming ticket areas for the area lock (empty means off; for example "area:")
 # drive.backfill.classes = "low"  # comma-separated priority classes the backfill releases (default only the low class)
-# drive.backfill.enabled = false  # release held low tickets when slots sit idle and nothing else can start
+# drive.backfill.enabled = false  # release held low tickets into the release room left after the pass's proceeding rows take their slots
 # drive.backfill.max_per_day = 20  # held tickets one UTC day releases at most (0 means no daily cap)
 # drive.backfill.max_per_pass = 3  # held tickets one pass releases at most (0 releases nothing)
-# drive.backfill.min_free_slots = 1  # free slots a project needs under its ceiling and the host cap before the backfill releases
+# drive.backfill.min_free_slots = 1  # release room a project needs under its ceiling and the host cap before the backfill releases (free slots minus the pass's proceeding rows)
 # drive.backfill.require_green_default_branch = true  # release only when the ticket's default branch reads green
 # drive.fix_round_threshold = "normal"  # lowest review finding severity that still opens a fix round (high, normal or low): an approving review below it is merge-ready
 # drive.max_starts_per_day = 50  # fresh starts one dispatch pass may launch per calendar day (0 means no cap; only start and research launches count, never a resume, fix, review or restart; plans never count; the quota gate and the host budget are the real brakes)
@@ -327,6 +330,8 @@ TAIL = """# Defaults: uncomment to override.
 # drive.pulls_max_calls = 20  # max GitHub calls one pass spends listing open pulls plus recently updated closed pulls (tickets past the cap fail closed)
 # drive.rest_max_calls = 300  # max REST calls one pass spends through its trackers (loop reads and writes; agent and forge-action calls draw the reserved share instead; the rest carries to the next pass)
 # drive.sync_order = 0  # this project's position in the pass's sync order (lower syncs first; ties and the default 0 keep the registration order)
+# drive.worker_resume_backoff_s = 600  # seconds a failed worker waits between resumes (a resume inside the window waits for its next try instead)
+# drive.worker_resume_max = 3  # max resumes of one failed worker run (a run that ends failed or timed out) before the loop holds the ticket for a human
 #
 # [eligibility]
 # eligibility.milestone_first = false  # order one project's start requests by milestone first (earliest due date, then version title, unmilestoned and closed-milestone last) instead of by priority alone
@@ -400,7 +405,7 @@ TAIL = """# Defaults: uncomment to override.
 # serve.max_streams = 20  # concurrent stream connections before the server sheds with 503
 # serve.origins = []  # dashboard origins allowed cross-origin (exact match, never *)
 # serve.port = 8420  # port to bind (default 8420, a fixed unprivileged port with no common clash; 0 picks a free port for a second or throwaway instance)
-# serve.snapshot_ttl_s = 2  # seconds one built snapshot is shared between requests
+# serve.snapshot_ttl_s = 2  # seconds between background snapshot rebuilds; every request serves the last good build instantly and says how old it is
 # serve.tail_max = 200  # maximum activity lines one tail read returns
 #
 # [starvation]
@@ -533,16 +538,19 @@ commits.conventional = false
 # disk.min_free_pct = 10  # free-space percent under which the disk reads low
 # disk.session_retention_days = 14  # days before a finished ticket's session dir is a reclaim candidate
 #
+# [doctor]
+# doctor.worker_stalled_after_s = 1800  # seconds a claimed ticket in the worker stage may sit with no live agent entry before the doctor names it
+#
 # [drive]
 # drive.agent_host = ""  # display name for the host segment of minted agent ids (empty hashes the hostname)
 # drive.area_fail_open = false  # area lock reads claim-held areas only during a pulls outage: unreadable linked pulls stop holding other tickets
 # drive.area_hold_until_merged = true  # area lock holds through the merge window: an open linked pull on another ticket keeps overlapping areas locked
 # drive.area_prefix = ""  # label prefix naming ticket areas for the area lock (empty means off; for example "area:")
 # drive.backfill.classes = "low"  # comma-separated priority classes the backfill releases (default only the low class)
-# drive.backfill.enabled = false  # release held low tickets when slots sit idle and nothing else can start
+# drive.backfill.enabled = false  # release held low tickets into the release room left after the pass's proceeding rows take their slots
 # drive.backfill.max_per_day = 20  # held tickets one UTC day releases at most (0 means no daily cap)
 # drive.backfill.max_per_pass = 3  # held tickets one pass releases at most (0 releases nothing)
-# drive.backfill.min_free_slots = 1  # free slots a project needs under its ceiling and the host cap before the backfill releases
+# drive.backfill.min_free_slots = 1  # release room a project needs under its ceiling and the host cap before the backfill releases (free slots minus the pass's proceeding rows)
 # drive.backfill.require_green_default_branch = true  # release only when the ticket's default branch reads green
 # drive.fix_round_threshold = "normal"  # lowest review finding severity that still opens a fix round (high, normal or low): an approving review below it is merge-ready
 # drive.max_starts_per_day = 50  # fresh starts one dispatch pass may launch per calendar day (0 means no cap; only start and research launches count, never a resume, fix, review or restart; plans never count; the quota gate and the host budget are the real brakes)
@@ -550,6 +558,8 @@ commits.conventional = false
 # drive.pulls_max_calls = 20  # max GitHub calls one pass spends listing open pulls plus recently updated closed pulls (tickets past the cap fail closed)
 # drive.rest_max_calls = 300  # max REST calls one pass spends through its trackers (loop reads and writes; agent and forge-action calls draw the reserved share instead; the rest carries to the next pass)
 # drive.sync_order = 0  # this project's position in the pass's sync order (lower syncs first; ties and the default 0 keep the registration order)
+# drive.worker_resume_backoff_s = 600  # seconds a failed worker waits between resumes (a resume inside the window waits for its next try instead)
+# drive.worker_resume_max = 3  # max resumes of one failed worker run (a run that ends failed or timed out) before the loop holds the ticket for a human
 #
 # [eligibility]
 # eligibility.milestone_first = false  # order one project's start requests by milestone first (earliest due date, then version title, unmilestoned and closed-milestone last) instead of by priority alone
@@ -622,7 +632,7 @@ commits.conventional = false
 # serve.max_streams = 20  # concurrent stream connections before the server sheds with 503
 # serve.origins = []  # dashboard origins allowed cross-origin (exact match, never *)
 # serve.port = 8420  # port to bind (default 8420, a fixed unprivileged port with no common clash; 0 picks a free port for a second or throwaway instance)
-# serve.snapshot_ttl_s = 2  # seconds one built snapshot is shared between requests
+# serve.snapshot_ttl_s = 2  # seconds between background snapshot rebuilds; every request serves the last good build instantly and says how old it is
 # serve.tail_max = 200  # maximum activity lines one tail read returns
 #
 # [starvation]
