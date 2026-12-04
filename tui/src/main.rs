@@ -1456,7 +1456,7 @@ mod tests {
             model: Some("m1".to_string()),
             status: Some(status.to_string()),
             started_at: Some(100.0),
-            doing: Some("working".to_string()),
+            activity: Some("working".to_string()),
             title: Some("a very long title that no ruled table would ever fit whole".to_string()),
             ..Default::default()
         };
@@ -1492,8 +1492,12 @@ mod tests {
         let (text, code) = plain_result(&app, false, PlainView::Agents);
         assert_eq!(code, 0);
         assert!(
-            text.contains("ticket project role started by running model doing title"),
-            "the lowercase heads print, got {text:?}"
+            text.contains("ticket    project role   started by  running model doing   title"),
+            "the lowercase heads print padded to the widest cell, got {text:?}"
+        );
+        assert!(
+            text.contains("repo-a#41 proj-a  worker hand        2h45    m1    working a very long"),
+            "row columns pad to the widest cell, got {text:?}"
         );
         assert!(
             text.contains("2 of 10 slots | 2 workers | proj-a 2"),

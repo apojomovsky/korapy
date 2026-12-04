@@ -208,7 +208,9 @@ pub struct AgentLine {
     /// The short model word.
     pub model: String,
     /// The last activity note (may be empty): the server's
-    /// `activity` phrase when it sends one, else the `doing` word.
+    /// `activity` phrase only, never the raw `doing` word (a path
+    /// or credential could ride there). Empty until the server
+    /// sends the phrase.
     pub doing: String,
     /// The ticket title (may be empty).
     pub title: String,
@@ -260,7 +262,6 @@ pub fn build_lines(snapshot: &Snapshot) -> Vec<AgentLine> {
                     row.activity
                         .as_deref()
                         .filter(|text| !text.is_empty())
-                        .or(row.doing.as_deref())
                         .unwrap_or(""),
                 ),
                 title: crate::render::clean(row.title.as_deref().unwrap_or("")),
@@ -634,6 +635,21 @@ impl ColumnId {
         }
     }
 
+    /// The lowercase head word for `--plain`: the coordinator's
+    /// printout word for this column, from the one head list.
+    fn plain_head(self) -> &'static str {
+        match self {
+            ColumnId::Ticket => PLAIN_HEADS[0],
+            ColumnId::Project => PLAIN_HEADS[1],
+            ColumnId::Role => PLAIN_HEADS[2],
+            ColumnId::StartedBy => PLAIN_HEADS[3],
+            ColumnId::Running => PLAIN_HEADS[4],
+            ColumnId::Model => PLAIN_HEADS[5],
+            ColumnId::Doing => PLAIN_HEADS[6],
+            ColumnId::Title => PLAIN_HEADS[7],
+        }
+    }
+
     /// The fixed width contract of one column: `DOING` and `TITLE`
     /// share the spare columns, everything else holds its width.
     /// `shrink` keeps the drop story: `MODEL` yields first.
@@ -970,7 +986,7 @@ fn line_status_seen(line: &AgentLine) -> Option<f64> {
 /// One `Next starts` line from the plan: what starts and on which
 /// ticket, plus what it waits on when the server names it. Empty
 /// items stay out, so a bare plan never prints a blank line.
-fn next_starts_lines(snapshot: &Snapshot) -> Vec<String> {
+pub(crate) fn next_starts_lines(snapshot: &Snapshot) -> Vec<String> {
     let items = match &snapshot.plan {
         Some(plan) => match &plan.next {
             Some(crate::model::ListOrUnknown::Items(items)) => items.clone(),
@@ -1304,17 +1320,33 @@ fn divider_line(text: &str, widths: &[usize], ascii: bool) -> String {
 
 /// The lowercase heads for `--plain agents`: the coordinator's
 /// printout words, so the one-shot print pastes into a chat.
-pub const PLAIN_HEADS: &str = "ticket project role started by running model doing title";
+/// The lowercase head words for `--plain agents`, in column order:
+/// the coordinator's printout words, padded to the widest cell like
+/// every row.
+pub const PLAIN_HEADS: [&str; 8] = [
+    "ticket",
+    "project",
+    "role",
+    "started by",
+    "running",
+    "model",
+    "doing",
+    "title",
+];
 
 /// The Agents screen lines for `--plain`: the title words Home
 /// uses, the same header counts line, the lowercase heads and one
 /// uncut line per row in the screen's groups (live, then lost and
 /// failed, then ended), so the print pastes into a chat or a terminal
-/// without the full-screen UI. Titles are never cut. Ended rows
-/// always print: a one-shot print names no keys, so it can offer no
-/// `za` to unfold with. The footer sentence rides below when the
-/// read is not live, exactly like the Home print. `▲` becomes `^`
-/// under `--ascii`, like every other glyph mirror.
+/// without the full-screen UI. Columns pad to the widest cell by
+/// display width (never `chars().count()`, so CJK titles keep the
+/// grid), titles never cut, and no line carries trailing blanks:
+/// every row is one blank-free line. Ended rows always print: a
+/// one-shot print names no keys, so it can offer no `za` to unfold
+/// with. With no agents the print names that plus the `Next starts`
+/// lines, like the screen does. The footer sentence rides below when
+/// the read is not live, exactly like the Home print. `▲` becomes
+/// `^` under `--ascii`, like every other glyph mirror.
 pub fn agents_plain_lines(
     sort: SortKey,
     reverse: bool,
@@ -1334,28 +1366,56 @@ pub fn agents_plain_lines(
     }
     lines.push(header_line(doc, ascii));
     let (rows, _) = visible_lines(doc, sort, reverse, false);
+    if rows.is_empty() {
+        lines.push(words::NO_AGENTS_RUNNING.to_string());
+        lines.extend(next_starts_lines(doc));
+        return lines;
+    }
     let cols = shown_columns(usize::MAX, &rows);
-    lines.push(
-        cols.iter()
-            .map(|c| c.header().to_lowercase())
-            .collect::<Vec<_>>()
-            .join(" "),
-    );
+    let heads: Vec<String> = cols.iter().map(|c| c.plain_head().to_string()).collect();
+    let cells: Vec<Vec<String>> = rows
+        .iter()
+        .map(|line| cols.iter().map(|c| c.cell(line, ascii)).collect())
+        .collect();
+    let mut widths = vec![0usize; cols.len()];
+    for (index, head) in heads.iter().enumerate() {
+        widths[index] = widths[index].max(crate::table::display_width(head));
+    }
+    for row_cells in &cells {
+        for (index, cell) in row_cells.iter().enumerate() {
+            widths[index] = widths[index].max(crate::table::display_width(cell));
+        }
+    }
+    lines.push(join_plain_row(&heads, &widths));
     let mut group = String::new();
-    for line in &rows {
-        if line.status != group {
-            group = line.status.clone();
-            let count = rows.iter().filter(|row| row.status == group).count();
+    for (row, row_cells) in rows.iter().zip(cells.iter()) {
+        if row.status != group {
+            group = row.status.clone();
+            let count = rows.iter().filter(|other| other.status == group).count();
             lines.push(divider_text(&group, count, ascii));
         }
-        lines.push(
-            cols.iter()
-                .map(|c| c.cell(line, ascii))
-                .collect::<Vec<_>>()
-                .join(" "),
-        );
+        lines.push(join_plain_row(row_cells, &widths));
     }
     lines
+}
+
+/// One `--plain agents` row: every column but the last padded to its
+/// widest cell, single spaces between, no trailing blanks. The last
+/// column (the title) rides unpadded so a long or CJK title never
+/// trails spaces and the line stays one blank-free row.
+fn join_plain_row(cells: &[String], widths: &[usize]) -> String {
+    let mut out = String::new();
+    for (index, cell) in cells.iter().enumerate() {
+        if index > 0 {
+            out.push(' ');
+        }
+        if index + 1 < cells.len() {
+            out.push_str(&crate::table::pad_to(cell, widths[index]));
+        } else {
+            out.push_str(cell);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1388,7 +1448,7 @@ mod tests {
             role: Some(role.to_string()),
             model: Some("m1".to_string()),
             title: Some(title.to_string()),
-            doing: Some("working".to_string()),
+            activity: Some("working".to_string()),
             status: Some(status.to_string()),
             started_at: Some(started_at),
             ..Default::default()
@@ -1698,7 +1758,7 @@ mod tests {
         let mut known = full_row(
             "agent-1", "proj-a", "repo-a", 1, "worker", "running", 100.0, "A",
         );
-        known.doing = Some("working".to_string());
+        known.activity = Some("working".to_string());
         let doc = doc_with(vec![known], 1000.0);
         let (rows, _) = visible_lines(&doc, SortKey::Running, false, true);
         assert!(shown_columns(140, &rows).contains(&ColumnId::StartedBy));
@@ -1713,7 +1773,7 @@ mod tests {
             100.0,
             "A",
         );
-        strange.doing = Some(String::new());
+        strange.activity = Some(String::new());
         let hidden = doc_with(vec![strange], 1000.0);
         let (rows, _) = visible_lines(&hidden, SortKey::Running, false, true);
         assert!(!shown_columns(140, &rows).contains(&ColumnId::StartedBy));
@@ -1722,11 +1782,14 @@ mod tests {
     }
 
     #[test]
-    fn the_activity_phrase_wins_over_doing_when_the_server_sends_it() {
+    fn doing_never_renders_only_the_activity_phrase_does() {
+        // The `doing` word can hold a path, so the table never
+        // renders it: with no `activity` the row reads empty (the
+        // cell marker, and no DOING column when every row is so).
         let mut row = full_row(
             "agent-1", "proj-a", "repo-a", 1, "worker", "running", 100.0, "A",
         );
-        row.doing = Some("stale doing".to_string());
+        row.doing = Some("/tmp/work/repo-a".to_string());
         row.activity = Some("fresh activity".to_string());
         let doc = doc_with(vec![row], 1000.0);
         let (rows, _) = visible_lines(&doc, SortKey::Running, false, true);
@@ -1734,11 +1797,16 @@ mod tests {
         let mut row = full_row(
             "agent-2", "proj-a", "repo-a", 2, "worker", "running", 100.0, "B",
         );
-        row.doing = Some("kept doing".to_string());
-        row.activity = Some(String::new());
+        row.doing = Some("/tmp/work/repo-a".to_string());
+        row.activity = None;
         let doc = doc_with(vec![row], 1000.0);
         let (rows, _) = visible_lines(&doc, SortKey::Running, false, true);
-        assert_eq!(rows[0].doing, "kept doing");
+        assert_eq!(rows[0].doing, "", "a path in doing never reaches the row");
+        assert!(
+            !shown_columns(140, &rows).contains(&ColumnId::Doing),
+            "no activity anywhere hides the DOING column, got {:?}",
+            shown_columns(140, &rows)
+        );
     }
 
     #[test]
@@ -2321,11 +2389,12 @@ mod tests {
     }
 
     #[test]
-    fn a_row_with_no_doing_reads_the_empty_marker() {
+    fn a_row_with_no_activity_reads_the_empty_marker() {
         let mut row = full_row(
             "agent-1", "proj-a", "repo-a", 1, "worker", "running", 100.0, "A title",
         );
-        row.doing = Some(String::new());
+        row.doing = Some("/tmp/work/repo-a".to_string());
+        row.activity = None;
         let doc = doc_with(vec![row], 1000.0);
         let (rows, _) = visible_lines(&doc, SortKey::Running, false, true);
         assert_eq!(ColumnId::Doing.cell(&rows[0], false), "·");
@@ -2370,7 +2439,27 @@ mod tests {
             "the same server-counts header, got {:?}",
             lines[1]
         );
-        assert_eq!(lines[2], PLAIN_HEADS);
+        assert_eq!(
+            lines[2], "ticket    project role     started by  running model doing   title",
+            "heads pad to the widest cell like every row, got {:?}",
+            lines[2]
+        );
+        for column in [
+            ColumnId::Ticket,
+            ColumnId::Project,
+            ColumnId::Role,
+            ColumnId::StartedBy,
+            ColumnId::Running,
+            ColumnId::Model,
+            ColumnId::Doing,
+            ColumnId::Title,
+        ] {
+            assert_eq!(
+                column.plain_head(),
+                column.header().to_lowercase(),
+                "the plain head mirrors the column header"
+            );
+        }
         // Title, counts, heads, then one divider plus one row per
         // group: running, failed, ended.
         assert_eq!(lines.len(), 9, "groups divide the rows, got {lines:?}");
@@ -2381,8 +2470,8 @@ mod tests {
             lines[4]
         );
         assert!(
-            lines[4].starts_with("repo-a#41 proj-a worker hand "),
-            "ticket project role starter lead, got {:?}",
+            lines[4].starts_with("repo-a#41 proj-a  worker   hand        2h45    m1    working "),
+            "every column pads to the widest cell, got {:?}",
             lines[4]
         );
         assert_eq!(lines[5], "✕ failed (1)");
@@ -2403,6 +2492,132 @@ mod tests {
                 "no control byte reaches the print, got {line:?}"
             );
         }
+    }
+
+    #[test]
+    fn plain_columns_start_at_the_same_display_column() {
+        // A long title and a CJK title share the table with a short
+        // one: every column but the last pads by display width, so
+        // the title column starts at the same display column on
+        // every row and no line trails blanks.
+        let long = "a very long title that must survive whole "
+            .repeat(3)
+            .trim_end()
+            .to_string();
+        let cjk = "日本語のタイトル直し";
+        let doc = doc_with(
+            vec![
+                full_row(
+                    "hand-1", "proj-a", "repo-a", 41, "worker", "running", 100.0, &long,
+                ),
+                full_row(
+                    "coord-2", "proj-b", "repo-b", 7, "reviewer", "running", 200.0, &cjk,
+                ),
+                full_row(
+                    "agent-3", "proj-a", "repo-a", 40, "worker", "running", 300.0, "Old",
+                ),
+            ],
+            10_000.0,
+        );
+        let lines = agents_plain_lines(
+            SortKey::Running,
+            false,
+            Some(&doc),
+            3,
+            crate::render::Outage::Live { read_s: None },
+            false,
+        );
+        assert!(
+            lines.iter().any(|line| line.contains(&long)),
+            "the long title survives whole, got {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.contains(&cjk)),
+            "the CJK title survives whole, got {lines:?}"
+        );
+        let rows: Vec<&String> = lines
+            .iter()
+            .filter(|line| line.starts_with("repo-"))
+            .collect();
+        assert_eq!(rows.len(), 3, "three agent rows print, got {lines:?}");
+        for line in &rows {
+            assert_eq!(
+                line.trim_end(),
+                line.as_str(),
+                "no row trails blanks, got {line:?}"
+            );
+        }
+        // Strip each row's own title: what stays behind (every
+        // column but the last plus the separators) must measure the
+        // same in display columns on every row, whatever the title
+        // holds. `strip_suffix` needs the exact title text, so a
+        // cut title fails the strip before it can pass the width.
+        let titles = [&long as &str, &cjk as &str, "Old"];
+        let mut stems = Vec::new();
+        for (line, title) in rows.iter().zip(titles.iter()) {
+            let stem = line
+                .strip_suffix(*title)
+                .unwrap_or_else(|| panic!("the row keeps its title whole, got {line:?}"));
+            assert!(
+                stem.ends_with(' '),
+                "the separator stands between doing and title, got {line:?}"
+            );
+            stems.push(crate::table::display_width(stem));
+        }
+        assert_eq!(
+            stems[0], stems[1],
+            "the long and CJK titles start at the same column"
+        );
+        assert_eq!(
+            stems[1], stems[2],
+            "the CJK and short titles start at the same column"
+        );
+    }
+
+    #[test]
+    fn plain_with_no_agents_names_that_and_the_next_starts() {
+        // A one-shot print names no keys, so with no rows it prints
+        // the empty sentence plus the `Next starts` lines, like the
+        // screen does, instead of bare heads.
+        let mut doc = doc_with(Vec::new(), 1000.0);
+        doc.agents_summary = Some(Section::Data(serde_json::json!({"by_role": {}})));
+        doc.capacity = Some(Section::Data(serde_json::json!({
+            "total_cap": 10,
+            "live": 0,
+        })));
+        doc.plan = Some(crate::model::Plan {
+            next: Some(crate::model::ListOrUnknown::Items(vec![
+                crate::model::PlanNext {
+                    what: Some("start workers".to_string()),
+                    ticket: Some("repo-a#41".to_string()),
+                    waits: Some("quota".to_string()),
+                    ..Default::default()
+                },
+            ])),
+            ..Default::default()
+        });
+        let lines = agents_plain_lines(
+            SortKey::Running,
+            false,
+            Some(&doc),
+            3,
+            crate::render::Outage::Live { read_s: None },
+            false,
+        );
+        assert!(
+            lines.iter().any(|line| line == words::NO_AGENTS_RUNNING),
+            "the empty sentence prints, got {lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("start workers repo-a#41 (quota)")),
+            "the next starts print with it, got {lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.contains("ticket")),
+            "bare heads never print for no rows, got {lines:?}"
+        );
     }
 
     #[test]

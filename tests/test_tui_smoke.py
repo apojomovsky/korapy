@@ -28,7 +28,9 @@ and friends).
 
 Skips with a message when the binary is missing (``make tui``
 builds it) or when tmux is not installed; ``make tui-check``
-runs this after the build.
+runs this after the build. A binary older than the TUI sources
+fails every case up front instead of testing stale code: run
+``make tui`` first.
 """
 
 import fcntl
@@ -56,12 +58,53 @@ LEAVE_ALTERNATE = b"\x1b[?1049l"
 SHOW_CURSOR = b"\x1b[?25h"
 
 
+def _tui_sources():
+    """Every file the smoke binary builds from: the crate sources
+    plus its manifests. The served fixture is not one (the stub
+    reads it at runtime), so editing it alone never stales the
+    binary."""
+    src = ROOT / "tui" / "src"
+    files = sorted(src.rglob("*.rs"))
+    for name in ("Cargo.toml", "Cargo.lock"):
+        manifest = ROOT / "tui" / name
+        if manifest.is_file():
+            files.append(manifest)
+    return files
+
+
+def binary_freshness(binary, sources):
+    """Whether ``binary`` is newer than every file in ``sources``.
+
+    Returns ``(True, "")`` when fresh, else ``(False, reason)`` naming
+    the missing binary or the newer source. Pure over paths, so tests
+    pin it with scratch files instead of the real tree.
+    """
+    if not binary.is_file():
+        return False, f"{binary} missing: run `make tui` first"
+    try:
+        built_at = binary.stat().st_mtime
+    except OSError as exc:
+        return False, f"cannot stat {binary}: {exc}"
+    for source in sources:
+        try:
+            edited_at = source.stat().st_mtime
+        except OSError:
+            continue
+        if edited_at > built_at:
+            return False, f"{source} is newer than {binary}: run `make tui` first"
+    return True, ""
+
+
 class StubHandler(http.server.BaseHTTPRequestHandler):
     """Serve the version, snapshot and peek routes from memory."""
 
     server_version = "stub"
     snapshot_body = FIXTURE.read_bytes()
-    version_body = b'{"api":1,"schema_version":12}'
+    # The built-for pair in tui/src/constants.rs: the stub must
+    # advertise the schema the binary was built for, or the app
+    # parks in its sticky schema warning and no outage sentence
+    # ever flips the header (see test_header_names_a_dead_server).
+    version_body = b'{"api":1,"schema_version":13}'
     peek_body = (
         b'{"peek": {"state": "ready", "lines": [{"at": "t", "text": "x"}], "truncated": false}}'
     )
@@ -148,6 +191,14 @@ def read_until_redrawn_digit(master, digit, timeout_s=20.0):
     BINARY.is_file(), f"{BINARY} missing: run `make tui` first, smoke test skipped"
 )
 class TuiSmoke(unittest.TestCase):
+    def setUp(self):
+        # A stale binary tests yesterday's code: refuse it up front
+        # instead of failing cases one by one. The module skip above
+        # already covers a missing binary.
+        fresh, reason = binary_freshness(BINARY, _tui_sources())
+        if not fresh:
+            self.fail(f"stale smoke binary: {reason}")
+
     def _stub_port(self):
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), StubHandler)
         server.daemon_threads = True
@@ -257,12 +308,17 @@ class TuiSmoke(unittest.TestCase):
             seen = read_until(master, b"TICKET", timeout_s=10)
             seen = self._drain(master, seen)
             self.assertIn(
-                b"proj-a 4, proj-b 1",
+                b"3 of 6 slots",
+                seen,
+                "the counts line names the server slot accounting",
+            )
+            self.assertIn(
+                b"proj-a 1, proj-b 1",
                 seen,
                 "the counts line names the per-project counts",
             )
             self.assertIn(
-                b"s sort",
+                b"s/S sort",
                 seen,
                 "the agents hint bar names the sort key",
             )
@@ -810,6 +866,68 @@ class TuiSmoke(unittest.TestCase):
                     lflag & termios.ECHO and lflag & termios.ICANON,
                     f"raw mode is off after signal {signum}: echo and canonical mode are back",
                 )
+
+
+class SmokeHarness(unittest.TestCase):
+    """The smoke harness itself: the freshness gate and the stub's
+    version answer. These run with no binary and no terminal."""
+
+    def test_freshness_passes_a_newer_binary(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            scratch = Path(scratch)
+            binary = scratch / "korapy-tui"
+            source = scratch / "view.rs"
+            binary.write_bytes(b"binary")
+            source.write_text("source")
+            old = time.time() - 60
+            os.utime(source, (old, old))
+            fresh, reason = binary_freshness(binary, [source])
+            self.assertTrue(fresh, f"a newer binary is fresh: {reason}")
+
+    def test_freshness_refuses_a_newer_source(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            scratch = Path(scratch)
+            binary = scratch / "korapy-tui"
+            source = scratch / "view.rs"
+            binary.write_bytes(b"binary")
+            source.write_text("source")
+            old = time.time() - 60
+            os.utime(binary, (old, old))
+            fresh, reason = binary_freshness(binary, [source])
+            self.assertFalse(fresh, "an edited source stales the binary")
+            self.assertIn("make tui", reason)
+
+    def test_freshness_names_a_missing_binary(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            scratch = Path(scratch)
+            fresh, reason = binary_freshness(scratch / "korapy-tui", [])
+            self.assertFalse(fresh)
+            self.assertIn("make tui", reason)
+
+    def test_stub_version_matches_the_built_and_fixture_schemas(self):
+        """The stub must advertise the schema the binary was built
+        for (and the fixture it serves): a stale version parks the
+        app in its sticky schema warning, where no outage sentence
+        ever flips the header."""
+        import json
+        import re
+
+        stub = json.loads(StubHandler.version_body)
+        fixture = json.loads(FIXTURE.read_bytes())
+        constants = (ROOT / "tui" / "src" / "constants.rs").read_text()
+        found = re.search(r"BUILT_SCHEMA_VERSION: u32 = (\d+);", constants)
+        assert found is not None, "constants.rs names the built-for schema"
+        built = int(found.group(1))
+        self.assertEqual(
+            stub["schema_version"],
+            built,
+            "the stub advertises the built-for schema",
+        )
+        self.assertEqual(
+            fixture["schema_version"],
+            built,
+            "the served fixture carries the built-for schema",
+        )
 
 
 if __name__ == "__main__":

@@ -258,6 +258,21 @@ pub fn ticket_ref(row: &AgentRow) -> String {
     }
 }
 
+/// The dashboard URL for one agent row: the ticket route under the
+/// polled server address, built from the row's repo and number.
+/// `None` with no ticket: the screen flashes instead of yanking an
+/// invented address. The TUI never builds forge URLs itself; the
+/// dashboard address is the only URL it can show or yank.
+pub fn agent_link_for(snapshot: Option<&Snapshot>, id: &str, addr: &str) -> Option<String> {
+    let row = crate::peek::row_for_id(snapshot, id)?;
+    let repo = crate::render::clean(row.repo.as_deref().unwrap_or(""));
+    if repo.is_empty() {
+        return None;
+    }
+    let number = row.number?;
+    Some(words::dashboard_url(addr, &format!("#/t/{repo}/{number}")))
+}
+
 /// The head line for one needs-you item: glyph, kind title in title
 /// words, ref, title and age, every part cleaned. An unknown kind
 /// renders under its own cleaned text, never an invented word and

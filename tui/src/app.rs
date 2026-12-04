@@ -877,19 +877,46 @@ fn dispatch_agents(app: &mut App, action: Option<Action>, count: Option<u32>) ->
             Vec::new()
         }
         Some(Action::Yank) => {
-            // `y` copies the selected row's ticket reference: the
-            // text the `TICKET` column shows. The effect runs the
-            // clipboard routes; the loop folds the outcome back as
-            // `CopyDone`, which sets the prompt-row flash, so the
-            // line always names what happened. Agent rows carry no
-            // ticket URL, so the reference is all there is to copy.
+            // `y` copies the selected row's ticket URL: the dashboard
+            // address for the row's ticket under the polled server
+            // address. The effect runs the clipboard routes; the loop
+            // folds the outcome back as `CopyDone`, which sets the
+            // prompt-row flash, so the line always names what
+            // happened. A ticketless row yanks nothing: the prompt
+            // row flashes that instead of copying an invented URL.
+            let url = app.selected.as_deref().and_then(|id| {
+                crate::home::agent_link_for(app.snapshot.as_ref(), id, &app.server_addr)
+            });
+            match url {
+                Some(url) => vec![Effect::Yank(url)],
+                None => {
+                    app.yank = Some(YankFlash {
+                        line: words::NOTHING_TO_YANK.to_string(),
+                        ticks_left: YANK_TICKS,
+                    });
+                    Vec::new()
+                }
+            }
+        }
+        Some(Action::YankRef) => {
+            // `Y` copies the selected row's ticket reference: the
+            // short word the `TICKET` column shows, for pasting into
+            // a chat. A ticketless row yanks nothing, like `y`.
             let reference = app.selected.as_deref().and_then(|id| {
-                peek::row_for_id(app.snapshot.as_ref(), id)
-                    .map(|row| crate::render::clean(&crate::home::ticket_ref(row)))
+                peek::row_for_id(app.snapshot.as_ref(), id).and_then(|row| {
+                    let reference = crate::home::ticket_ref(row);
+                    (reference != words::NO_TICKET).then(|| crate::render::clean(&reference))
+                })
             });
             match reference {
                 Some(reference) => vec![Effect::Yank(reference)],
-                None => Vec::new(),
+                None => {
+                    app.yank = Some(YankFlash {
+                        line: words::NOTHING_TO_YANK.to_string(),
+                        ticks_left: YANK_TICKS,
+                    });
+                    Vec::new()
+                }
             }
         }
         Some(Action::PeekFollow) => {
@@ -1217,10 +1244,12 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
             // `y` copies the shown ticket URL: the server-sent ticket
             // URL when one reads, else the cursor item's route on
             // Needs you (the shown item's on the detail view) under
-            // the polled server address. The effect runs the
-            // clipboard routes; the loop folds the outcome back as
-            // `CopyDone`, which sets the prompt-row flash, so the
-            // line always names what happened. Anywhere else `y`
+            // the polled server address; on an agent row (the Home
+            // Running-now focus, or the full-screen agent view) the
+            // row's ticket route under the polled address. The effect
+            // runs the clipboard routes; the loop folds the outcome
+            // back as `CopyDone`, which sets the prompt-row flash, so
+            // the line always names what happened. Anywhere else `y`
             // stays quiet, and an item with no URL flashes that
             // instead of copying nothing.
             let detail = if app.screen == Screen::Detail {
@@ -1244,7 +1273,91 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
                         }
                     }
                 }
-                None => Vec::new(),
+                None => {
+                    // The agent fallback reads only where an agent
+                    // row shows: the Agents screen, the agent view,
+                    // and the Home Running-now focus. Anywhere else
+                    // `y` stays quiet even with a kept selection.
+                    let url = (app.screen == Screen::Agents
+                        || app.screen == Screen::Agent
+                        || app.screen == Screen::Home
+                            && app.home.focus == crate::layout::Pane::Agents)
+                        .then(|| {
+                            app.selected.as_deref().and_then(|id| {
+                                home::agent_link_for(app.snapshot.as_ref(), id, &app.server_addr)
+                            })
+                        })
+                        .flatten();
+                    match url {
+                        Some(url) => vec![Effect::Yank(url)],
+                        None => {
+                            if app.screen == Screen::Home
+                                && app.home.focus == crate::layout::Pane::Agents
+                                || app.screen == Screen::Agent
+                            {
+                                app.yank = Some(YankFlash {
+                                    line: words::NOTHING_TO_YANK.to_string(),
+                                    ticks_left: YANK_TICKS,
+                                });
+                            }
+                            Vec::new()
+                        }
+                    }
+                }
+            }
+        }
+        Some(Action::YankRef) => {
+            // `Y` copies the shown ticket reference (`repo#number`):
+            // the needs-you cursor's (or the detail view's) ref, else
+            // the selected agent row's. A missing ref flashes like a
+            // missing URL; anywhere else `Y` stays quiet.
+            let reference = if app.screen == Screen::Detail {
+                app.need_detail.as_ref().and_then(|detail| {
+                    let reference = crate::render::clean(&detail.ref_);
+                    (!reference.is_empty()).then_some(reference)
+                })
+            } else if app.screen == Screen::Home && app.home.focus == crate::layout::Pane::NeedsYou
+            {
+                home::need_detail_for(app.snapshot.as_ref(), app.home.need_cursor).and_then(
+                    |detail| {
+                        let reference = crate::render::clean(&detail.ref_);
+                        (!reference.is_empty()).then_some(reference)
+                    },
+                )
+            } else if app.screen == Screen::Agents
+                || app.screen == Screen::Agent
+                || app.screen == Screen::Home && app.home.focus == crate::layout::Pane::Agents
+            {
+                // The agent fallback reads only where an agent row
+                // shows, like `y`: anywhere else `Y` stays quiet
+                // even with a kept selection.
+                app.selected.as_deref().and_then(|id| {
+                    peek::row_for_id(app.snapshot.as_ref(), id).and_then(|row| {
+                        let reference = home::ticket_ref(row);
+                        (reference != words::NO_TICKET).then(|| crate::render::clean(&reference))
+                    })
+                })
+            } else {
+                None
+            };
+            match reference {
+                Some(reference) => vec![Effect::Yank(reference)],
+                None => {
+                    if app.screen == Screen::Detail
+                        || app.screen == Screen::Agent
+                        || app.screen == Screen::Home
+                            && !matches!(
+                                app.home.focus,
+                                crate::layout::Pane::Peek | crate::layout::Pane::Limits
+                            )
+                    {
+                        app.yank = Some(YankFlash {
+                            line: words::NOTHING_TO_YANK.to_string(),
+                            ticks_left: YANK_TICKS,
+                        });
+                    }
+                    Vec::new()
+                }
             }
         }
         Some(Action::Refetch) => {
@@ -2112,15 +2225,105 @@ mod tests {
     }
 
     #[test]
-    fn yank_stays_quiet_away_from_a_ticket() {
-        // `y` names a ticket URL: on Running now or the agent view,
-        // with no needs-you item addressed, it copies nothing.
+    fn yank_on_agent_rows_copies_the_dashboard_url() {
+        // One meaning per key: `y` names a ticket URL wherever a
+        // ticket reads. On an agent row (the Home Running-now focus
+        // or the full-screen agent view) the row names its ticket
+        // route under the polled address; with no ticket (or no row
+        // at all) the prompt row flashes instead of copying
+        // nothing. Peek and Limits stay quiet: no ticket reads
+        // there.
         use crate::layout::Pane;
         let mut app = app_with_snapshot();
+        app.snapshot = Some(snapshot_with_agent("agent-a9", "repo-a", 41, "worker"));
         app.home.focus = Pane::Agents;
+        assert_eq!(
+            press(&mut app, "y"),
+            vec![Effect::Yank(
+                "http://127.0.0.1:8420/#/t/repo-a/41".to_string()
+            )]
+        );
+        app.screen = Screen::Agent;
+        assert_eq!(
+            press(&mut app, "y"),
+            vec![Effect::Yank(
+                "http://127.0.0.1:8420/#/t/repo-a/41".to_string()
+            )]
+        );
+        app.snapshot.as_mut().unwrap().agents =
+            Some(crate::model::Section::Data(vec![crate::model::AgentRow {
+                id: Some("agent-free".to_string()),
+                ..Default::default()
+            }]));
+        app.selected = Some("agent-free".to_string());
+        assert_eq!(press(&mut app, "y"), Vec::new());
+        assert_eq!(app.prompt_line().as_deref(), Some(words::NOTHING_TO_YANK));
+    }
+
+    #[test]
+    fn yank_ref_copies_the_reference_wherever_a_ticket_reads() {
+        // `Y` is the reference twin of `y`: the needs-you cursor's
+        // ref, the detail view's ref, or the selected agent row's
+        // ticket ref (on Home, on Agents, and on the agent view). A
+        // ticketless row flashes like a missing URL; Peek and Limits
+        // stay quiet.
+        use crate::layout::Pane;
+        use crate::model::Section;
+        let mut app = app_with_snapshot();
+        app.snapshot = Some(crate::model::Snapshot {
+            needs_you: Some(Section::Data(crate::model::NeedsYou {
+                items: vec![crate::model::NeedsYouItem {
+                    kind: Some("decision".to_string()),
+                    ref_: Some("repo-a#38".to_string()),
+                    link: Some("#/t/repo-a/38".to_string()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })),
+            agents: Some(Section::Data(vec![crate::model::AgentRow {
+                id: Some("agent-a9".to_string()),
+                repo: Some("repo-a".to_string()),
+                number: Some(41),
+                role: Some("worker".to_string()),
+                ..Default::default()
+            }])),
+            ..Default::default()
+        });
+        app.home.focus = Pane::NeedsYou;
+        assert_eq!(
+            press(&mut app, "Y"),
+            vec![Effect::Yank("repo-a#38".to_string())]
+        );
+        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert_eq!(app.screen, Screen::Detail);
+        assert_eq!(
+            press(&mut app, "Y"),
+            vec![Effect::Yank("repo-a#38".to_string())]
+        );
+        assert_eq!(press(&mut app, "Esc"), Vec::new());
+        app.screen = Screen::Agents;
+        assert_eq!(
+            press(&mut app, "Y"),
+            vec![Effect::Yank("repo-a#41".to_string())]
+        );
+        app.screen = Screen::Home;
+        app.home.focus = Pane::Limits;
+        assert_eq!(press(&mut app, "Y"), Vec::new());
+        assert_eq!(app.prompt_line(), None);
+    }
+
+    #[test]
+    fn yank_stays_quiet_away_from_a_ticket() {
+        // `y` names a ticket URL: with no needs-you item addressed
+        // and no agent row selected, it copies nothing. The Peek and
+        // Limits panes name no ticket, so the flash stays out there
+        // too.
+        use crate::layout::Pane;
+        let mut app = app_with_snapshot();
+        app.home.focus = Pane::Peek;
         assert_eq!(press(&mut app, "y"), Vec::new());
         assert_eq!(app.prompt_line(), None);
-        app.screen = Screen::Agent;
+        app.home.focus = Pane::Limits;
         assert_eq!(press(&mut app, "y"), Vec::new());
         assert_eq!(app.prompt_line(), None);
     }
@@ -2284,8 +2487,15 @@ mod tests {
         assert!(!app.peek.open, "`p` again closes the peek");
         assert_eq!(
             press(&mut app, "y"),
+            vec![Effect::Yank(
+                "http://127.0.0.1:8420/#/t/repo-a/41".to_string()
+            )],
+            "`y` yanks the ticket URL under the polled address"
+        );
+        assert_eq!(
+            press(&mut app, "Y"),
             vec![Effect::Yank("repo-a#41".to_string())],
-            "`y` yanks the ticket reference"
+            "`Y` yanks the ticket reference"
         );
         assert_eq!(press(&mut app, "Enter"), Vec::new());
         assert_eq!(app.screen, Screen::Agent, "Enter opens the agent view");

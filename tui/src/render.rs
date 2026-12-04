@@ -23,12 +23,25 @@ use crate::words;
 
 /// Strip control and escape bytes so server text can never move the
 /// cursor or the terminal state: no control byte passes, not even a
-/// tab (it would shift the one-line footer layout). Peek
-/// (`client::strip_peek`), the footer below, and every stub renderer
-/// named for its slot ticket share this one function: T2, T3 and T5
-/// format their rows through it too.
+/// tab (it would shift the one-line footer layout), and no
+/// bidirectional control either (an override could flip the cells
+/// around it). Peek (`client::strip_peek`), the footer below, and
+/// every stub renderer named for its slot ticket share this one
+/// function: T2, T3 and T5 format their rows through it too.
 pub fn clean(text: &str) -> String {
-    text.chars().filter(|c| !c.is_control()).collect()
+    text.chars()
+        .filter(|c| !c.is_control() && !is_bidi_control(*c))
+        .collect()
+}
+
+/// A bidirectional control: the overrides and isolates around
+/// `U+202E` plus the directional marks. They read as format code,
+/// never as control, so the filter above names them outright.
+fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}'
+    )
 }
 
 /// The as-of line from the snapshot's own `now`, with the age the
@@ -1328,6 +1341,20 @@ mod tests {
     #[test]
     fn control_bytes_never_reach_the_screen() {
         assert_eq!(clean("a\x1bb\x00c"), "abc");
+        assert_eq!(
+            clean("a\u{202E}b\u{2066}c\u{200E}d\u{200F}e"),
+            "abcde",
+            "no bidirectional control survives, not even the marks"
+        );
+        for mark in [
+            '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2066}', '\u{2067}',
+            '\u{2068}', '\u{2069}', '\u{200E}', '\u{200F}',
+        ] {
+            assert!(
+                !clean(&format!("a{mark}b")).contains(mark),
+                "the {mark:?} control never survives",
+            );
+        }
         assert_eq!(clean("a\tb"), "ab", "not even a tab survives");
         assert!(
             clean("a\tb").chars().all(|c| !c.is_control()),

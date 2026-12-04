@@ -20,13 +20,15 @@ The Agents screen:
   bottom border names the sort. `Esc` and `q` go back Home, never
   quitting. `Enter` opens the per-agent view for the row, `p`
   opens the peek below the table (120x40 and up) and pins follow,
-  `y` yanks the ticket reference, `za` folds the ended rows, and
+  `y` yanks the row's ticket URL and `Y` yanks its reference
+  (`repo#n`), `za` folds the ended rows, and
   `/` searches ticket, title, role, project and started-by. A
   detail line at the foot of the table follows the selection;
   zero agents reads `No agents running.` plus the `Next starts`
   list. Under 60 columns each row becomes two lines.
   `korapy-tui --plain agents` prints the same table once with
-  lowercase heads, group dividers and uncut values, for pasting
+  lowercase heads, columns padded to the widest cell, group
+  dividers and uncut values, for pasting
   into a chat. `korapy-tui agents` opens the table instead of Home.
 
 Search and the command line:
@@ -69,7 +71,15 @@ Search and the command line:
 
 `y` on a needs-you row (or on its detail view) copies the shown
 ticket URL: the server-sent ticket URL when one reads, else the
-dashboard URL under the polled address. Inside tmux (`$TMUX`
+dashboard URL under the polled address. On an agent row (the
+Agents screen, the Home Running-now focus, or the agent view)
+`y` copies the dashboard address for the row's ticket under the
+polled address instead. `Y` copies the reference (`repo#n`)
+wherever a ticket reads: the needs-you cursor's (or the detail
+view's) ref, else the selected agent row's. A ticketless row
+(or a missing ref) flashes `nothing to yank: this item names no
+link` instead of copying.
+Inside tmux (`$TMUX`
 set and non-empty) the URL is piped into `tmux load-buffer -w -`
 on stdin on a worker thread, so tmux owns the clipboard write
 without ever freezing keys; that route works with the stock

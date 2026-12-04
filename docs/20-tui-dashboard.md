@@ -285,29 +285,37 @@ since when:
 
   The maintainer edits this table and its copy in
   `tui/src/agents_view.rs` when a new launcher arrives.
-- **`DOING`.** The server's `activity` phrase when the snapshot
-  carries it (schema 13), else the `doing` word the snapshot
-  sends today, so the column lights up automatically when the
-  schema lands. `tui/src/model.rs` keeps the one optional field;
-  every other reader goes through it.
+- **`DOING`.** The server's `activity` phrase only, never the
+  raw `doing` word (a path or credential could ride there): with
+  no `activity` the row reads empty (`·`, `-` under `--ascii`),
+  and with no `activity` anywhere the whole column drops instead
+  of printing a marker under every row. `tui/src/model.rs` keeps
+  the one optional field; every other reader goes through it.
 - **Keys.** The selection is the full-width reverse bar; `Enter`
   opens the existing per-agent view for that row (`Esc` there
   returns to Agents); `p` opens the peek below the table and pins
   follow to the selection; `/` searches ticket, title, role,
   project and started-by (highlight and jump, never hiding rows,
-  `n` and `N`); `y` yanks the ticket reference the row shows
-  (agent rows carry no ticket URL, so the reference is all there
-  is to copy); `s` cycles the sort and `S` reverses it; `za`
+  `n` and `N`); `y` yanks the row's ticket URL (the dashboard
+  address for the row's ticket under the polled address) and `Y`
+  yanks its reference (`repo#n`), one meaning per key on both
+  screens; a ticketless row flashes instead of copying; `s`
+  cycles the sort and `S` reverses it; `za`
   folds the ended rows; `r` refetches; `?` help is generated from
   the key table. One focus only: `Tab` and the `g` jumps stay
   quiet on this screen. The Home hint bar names `a` at every
   width (`a agents` at 100 columns and up, the bare key below
   that) and `?` help names it too.
 - **`--plain agents`.** `korapy-tui --plain agents` prints the
-  same table once with no box, uncut values and lowercase heads
+  same table once with no box: lowercase heads
   (`ticket project role started by running model doing title`),
-  so it pastes into a chat or a terminal without the
-  full-screen UI. The print keeps the screen's groups (one
+  every column but the last padded to its widest cell by display
+  width (so CJK titles keep the grid), titles never cut, one
+  blank-free line per agent and no trailing blanks, so it pastes
+  into a chat or a terminal without the
+  full-screen UI. With no agents the print names `No agents
+  running.` plus the `Next starts` lines instead of bare heads.
+  The print keeps the screen's groups (one
   divider per status word) and its counts line; `▲` becomes `^`
   under `--ascii`. Glyphs mirror to ASCII as on screen
   (section 4).
@@ -664,7 +672,8 @@ from the one key table in section 6, rule 3):
 | `Ctrl-d`, `Ctrl-u`, PgDn, PgUp | half a screen down, half a screen up |
 | `Tab`, `Shift-Tab`, `h`, `l` | on Home, move pane focus (Needs you, Running now, Peek, Limits); quiet on the Agents screen, which keeps the one focus |
 | `Enter` | open what the row names: a needs-you item with an agent row jumps to it first (`Enter open`); an item with no agent row opens the detail view (`Enter details`); a limit item parks on Limits (`Enter limits`); where Enter does nothing the hint bar names no Enter; an agent row opens the full-screen agent view, and an Agents-screen row opens it too (`Esc` there returns to Agents) |
-| `y` | yank the selected ticket's URL (the ticket URL the server sends, else the dashboard URL under the polled address): inside tmux through `tmux load-buffer -w -` on a worker thread (needs tmux 3.2 or newer with `set-clipboard` set), else through an OSC 52 send; the prompt row flashes the outcome (`copied through tmux`, `sent, unverified`, `tmux too old; sent, unverified`, `tmux did not answer; sent, unverified`, or `copy failed` with the reason) for ten seconds; on the Agents screen, yank the ticket reference the row shows |
+| `y` | yank the selected ticket's URL (the ticket URL the server sends, else the dashboard URL under the polled address; on an agent row, the row's ticket route under the polled address): inside tmux through `tmux load-buffer -w -` on a worker thread (needs tmux 3.2 or newer with `set-clipboard` set), else through an OSC 52 send; the prompt row flashes the outcome (`copied through tmux`, `sent, unverified`, `tmux too old; sent, unverified`, `tmux did not answer; sent, unverified`, or `copy failed` with the reason) for ten seconds; a ticketless row flashes instead of copying |
+| `Y` | yank the selected ticket's reference (`repo#n`): the needs-you cursor's (or the detail view's) ref, else the selected agent row's; a missing ref flashes like a missing URL |
 | `Esc` | close overlays, the agent view and the detail view; never quits |
 | `p` | pin or unpin peek to the selected row (`following`, else `paused, G to follow`); on the Agents screen, open the peek below the table (120x40 and up) and pin follow |
 | `za` | fold or unfold the ended rows |

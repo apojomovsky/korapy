@@ -56,6 +56,9 @@ pub enum Action {
     /// the prompt row so it stays visible where the terminal refuses
     /// the sequence.
     Yank,
+    /// Yank the selected ticket's reference (`repo#number`): the
+    /// short word the table shows, for pasting into a chat.
+    YankRef,
     /// Close overlays and the agent view; never quits.
     Close,
     /// Pin or unpin peek to the selected row.
@@ -212,6 +215,12 @@ pub const KEY_TABLE: &[KeyBinding] = &[
         key: "y",
         help: "yank the ticket URL (tmux load-buffer, else OSC 52)",
         action: Action::Yank,
+    },
+    KeyBinding {
+        mode: Mode::Home,
+        key: "Y",
+        help: "yank the ticket reference (repo#number)",
+        action: Action::YankRef,
     },
     KeyBinding {
         mode: Mode::Home,
@@ -1085,6 +1094,25 @@ mod tests {
         assert!(
             help.contains("yank the ticket URL"),
             "the help overlay documents the yank key, got {help:?}"
+        );
+    }
+
+    #[test]
+    fn yank_ref_copies_the_ticket_reference() {
+        // `Y` rides the one key table too, on Home with every other
+        // mode falling back to the Home row like `y` already does.
+        assert_eq!(lookup(Mode::Home, "Y"), Some(Action::YankRef));
+        for mode in [Mode::Agents, Mode::Agent, Mode::Detail] {
+            assert_eq!(
+                lookup(mode, "Y").or_else(|| lookup(Mode::Home, "Y")),
+                Some(Action::YankRef),
+                "{mode:?} falls back to the Home Y row"
+            );
+        }
+        let help = help_text();
+        assert!(
+            help.contains("yank the ticket reference"),
+            "the help overlay documents the reference key, got {help:?}"
         );
     }
 
