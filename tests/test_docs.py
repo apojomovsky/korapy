@@ -231,6 +231,21 @@ class DriveRowDefaults(unittest.TestCase):
         self.assertIn(f"(default {refresh_default} seconds)", row)
 
 
+class DriveBudgetRow(unittest.TestCase):
+    """The `korapy drive` row names the fully-skipped-budget exit 1.
+
+    A pass that syncs nothing past a spent REST budget exits 1 like
+    the pulls cap, not 0 like a healthy pass; the row must name that
+    stall beside the other exit codes, mirroring the
+    `run_pass` docstring.
+    """
+
+    def test_drive_row_names_the_fully_skipped_budget_exit(self):
+        text = COMMANDS.read_text(encoding="utf-8")
+        row = table_row(text, "drive")
+        self.assertIn("rest budget spent", row)
+
+
 class DispatchLoopDefaults(unittest.TestCase):
     """`docs/04-dispatch-loop.md` states no registry default by value.
 

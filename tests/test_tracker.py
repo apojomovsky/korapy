@@ -188,8 +188,8 @@ class FakeTracker:
         if (repo, number) in self.label_errors:
             raise self.label_errors[(repo, number)]
 
-    def remove_label(self, repo, number, label):
-        """Record one decision label removal; programmed errors raise.
+    def remove_label(self, repo, number, label, *, hold_label=None):
+        """Record one loop-owned label removal; programmed errors raise.
 
         Removing a label the item does not carry is a no-op, the way
         the adapter reads a 404 answer.
@@ -1250,6 +1250,22 @@ class PacerPriorityTest(unittest.TestCase):
         found, _ = ghtracker.GithubTracker(plain).changes("acme/app", None)
         self.assertEqual([item.number for item in found], [1])
         self.assertEqual(len(calls), 1)
+
+    def test_budget_wrapper_counts_once_when_terminal_lacks_priority(self):
+        from korapy import trackers
+
+        calls = []
+
+        def terminal(args):
+            calls.append(list(args))
+            return json.dumps([item_payload(1)])
+
+        budget = trackers.RestBudget(10)
+        wrapped = budget.wrap(terminal)
+        found, _ = ghtracker.GithubTracker(wrapped).changes("acme/app", None)
+        self.assertEqual([item.number for item in found], [1])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(budget.spent, 1)
 
 
 class DecisionRecordTest(unittest.TestCase):
