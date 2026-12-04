@@ -233,16 +233,52 @@ class RunPastShimTest(unittest.TestCase):
         self.assertTrue(rec["throttled"])
         self.assertFalse(rec["paced"])
 
-    def test_without_a_real_gh_logs_nothing(self):
+    def test_without_a_real_gh_logs_one_unpaced_line(self):
         before = self._record_count()
         with (
             mock.patch("subprocess.Popen", return_value=_popen(stdout="x")) as spawn,
             mock.patch("korapy.github.ghshim.real_gh_path", return_value=None),
         ):
-            with self.assertRaises(gh.GhError):
+            with self.assertRaises(gh.GhError) as caught:
+                gh.run_past_shim(["auth", "token"])
+        self.assertEqual(caught.exception.kind, "unavailable")
+        spawn.assert_not_called()
+        (rec,) = self._new_records(before)
+        self.assertEqual(rec["caller"], "drive")
+        self.assertNotEqual(rec["exit"], 0)
+        self.assertFalse(rec["throttled"])
+        self.assertFalse(rec["paced"])
+
+    def test_broken_lookup_logs_one_unpaced_line(self):
+        before = self._record_count()
+        with (
+            mock.patch("subprocess.Popen", return_value=_popen(stdout="x")) as spawn,
+            mock.patch("korapy.github.ghshim.real_gh_path", side_effect=OSError("broken PATH")),
+        ):
+            with self.assertRaises(gh.GhError) as caught:
+                gh.run_past_shim(["auth", "token"])
+        self.assertEqual(caught.exception.kind, "unavailable")
+        spawn.assert_not_called()
+        (rec,) = self._new_records(before)
+        self.assertEqual(rec["caller"], "drive")
+        self.assertNotEqual(rec["exit"], 0)
+        self.assertFalse(rec["throttled"])
+        self.assertFalse(rec["paced"])
+
+    def test_resolution_crash_logs_one_unpaced_line(self):
+        before = self._record_count()
+        with (
+            mock.patch("subprocess.Popen", return_value=_popen(stdout="x")) as spawn,
+            mock.patch.object(gh, "_real_gh", side_effect=RuntimeError("boom")),
+        ):
+            with self.assertRaises(RuntimeError):
                 gh.run_past_shim(["auth", "token"])
         spawn.assert_not_called()
-        self.assertEqual(self._record_count(), before)
+        (rec,) = self._new_records(before)
+        self.assertEqual(rec["caller"], "drive")
+        self.assertNotEqual(rec["exit"], 0)
+        self.assertFalse(rec["throttled"])
+        self.assertFalse(rec["paced"])
 
     def test_stalled_fetch_logs_one_unpaced_line(self):
         stalled = mock.Mock()
