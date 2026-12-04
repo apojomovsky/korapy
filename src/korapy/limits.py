@@ -11,7 +11,7 @@ data-problem note from its section's `{"error"}` body instead.
 
 import math
 
-from korapy import quota
+from korapy import dashboard, quota
 from korapy.github import budget as github_budget
 
 #: Tones the verdict chips may carry: the `data-status` values the
@@ -180,8 +180,35 @@ def _tick_drawable(resources):
     return memory is not None and total is not None and total > 0 and memory >= 0
 
 
+def _disk_label(row):
+    """The short name for one disk row, never the raw path (pure).
+
+    Rows the snapshot builder writes carry their `label`; older or
+    hand-made rows fall back to `home` for a home directory itself
+    (through the one home-dir check in `dashboard`, so the two
+    agree), else the final path segment, so no sentence ever
+    carries a directory that names a user.
+    """
+    label = row.get("label")
+    if isinstance(label, str) and label.strip():
+        return label.strip()
+    path = row.get("path")
+    if isinstance(path, str) and dashboard._is_home_dir(path):
+        return "home"
+    if isinstance(path, str):
+        base = path.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1].strip()
+        if base:
+            return base
+    return "disk"
+
+
 def _disk_sentence(disk):
-    """The disk card's sentence: the fullest disk, or the full one."""
+    """The disk card's sentence: the fullest disk, or the full one.
+
+    Each disk reads by its short label (`state`, `cache`, `home`),
+    never the path: a home directory names its user, so no path
+    reaches the screen.
+    """
     if _is_error(disk) or not isinstance(disk, dict):
         return None
     paths = disk.get("paths")
@@ -199,7 +226,7 @@ def _disk_sentence(disk):
             return None
         if used is None or free is None or used < 0 or free < 0:
             return None
-        sane.append((path, used, total, free))
+        sane.append((_disk_label(row), used, total, free))
     if not sane:
         return None
     full = [row for row in sane if row[3] == 0 or row[1] >= row[2]]

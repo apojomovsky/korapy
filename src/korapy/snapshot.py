@@ -511,23 +511,25 @@ def _capacity(registry_view, settings, host, project_shares=None):
 def _disk(usage_fn):
     """`{paths: [...]}` for the state dir and the cache dir.
 
-    A path that cannot be read gives `{path, error}`; an unresolvable
+    Each row carries the short `label` the limits sentence reads
+    (`state`, `cache`), so no sentence ever prints the path. A path
+    that cannot be read gives `{path, label, error}`; an unresolvable
     directory gives a section `{"error": ...}`.
     """
     from korapy import paths
 
     try:
-        names = (paths.state_dir(), paths.cache_dir())
+        names = (("state", paths.state_dir()), ("cache", paths.cache_dir()))
     except Exception as exc:  # noqa: BLE001 - one broken section must not break the rest
         return _section_error(exc)
     out = []
-    for name in names:
+    for label, name in names:
         try:
             total, used, free = usage_fn(name)
         except Exception as exc:  # noqa: BLE001 - per-path failure, not a section failure
-            out.append({"path": name, "error": error_text(exc)})
+            out.append({"path": name, "label": label, "error": error_text(exc)})
         else:
-            out.append({"path": name, "total": total, "used": used, "free": free})
+            out.append({"path": name, "label": label, "total": total, "used": used, "free": free})
     return {"paths": out}
 
 

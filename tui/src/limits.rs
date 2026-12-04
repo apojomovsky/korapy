@@ -524,7 +524,7 @@ mod t4_tests {
         );
         assert_eq!(
             by_name("  disk").reading,
-            "The /state disk is 45% full.",
+            "The state disk is 45% full.",
             "disk sentence"
         );
         assert!(

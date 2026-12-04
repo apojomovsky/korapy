@@ -494,6 +494,8 @@ class PrStateCache(CacheBase):
             "non-string checks_state": {"checks_state": 123},
             "missing checks_pending": {"checks_pending": None},
             "missing body": {"body": None},
+            "missing opened_at": {"opened_at": None},
+            "non-number opened_at": {"opened_at": "yesterday"},
         }
         for name, mutation in mutations.items():
             with self.subTest(entry=name):
@@ -509,6 +511,14 @@ class PrStateCache(CacheBase):
                 code, out, _ = run_pr_state(REPO, NUMBER, forge=forge, cache=cache)
                 self.assertEqual((code, out), (0, "open\n"))
                 self.assertIn(("pull_request", REPO, NUMBER), forge.calls)
+
+    def test_opened_at_round_trips_through_the_cache(self):
+        payload = githubcli._pr_to_payload(make_pr()._replace(opened_at=1700000000.0))
+        self.assertEqual(payload["opened_at"], 1700000000.0)
+        back = githubcli._pr_from_payload(REPO, NUMBER, payload)
+        self.assertIsNotNone(back)
+        assert back is not None
+        self.assertEqual(back.opened_at, 1700000000.0)
 
 
 class LabelsCache(CacheBase):
