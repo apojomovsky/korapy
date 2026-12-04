@@ -33,6 +33,7 @@ runs this after the build.
 
 import fcntl
 import http.server
+import json
 import os
 import pty
 import select
@@ -61,7 +62,12 @@ class StubHandler(http.server.BaseHTTPRequestHandler):
 
     server_version = "stub"
     snapshot_body = FIXTURE.read_bytes()
-    version_body = b'{"api":1,"schema_version":12}'
+    # The version route reports the schema of the fixture snapshot it
+    # serves: a stale literal would warn for the whole run and pin
+    # the warm-outage case on its warning footer.
+    version_body = (
+        f'{{"api":1,"schema_version":{json.loads(snapshot_body)["schema_version"]}}}'
+    ).encode()
     peek_body = (
         b'{"peek": {"state": "ready", "lines": [{"at": "t", "text": "x"}], "truncated": false}}'
     )
@@ -263,15 +269,15 @@ class TuiSmoke(unittest.TestCase):
             seen = self._drain(master, seen)
             # The renderer diffs frames and skips cells the Home
             # screen already painted, so the answer line can arrive
-            # in two writes; both fragments prove it drew.
-            self.assertIn(
-                b"Answer: gh issue",
+            # in two writes with per-cell SGR between the bytes and
+            # an already-painted space cell never re-emitted; the
+            # pattern pins the fragments' order with only escapes
+            # (and that elided space) between them, while the Rust
+            # render test pins the buffer's full contiguous command.
+            self.assertRegex(
                 seen,
-                "the detail shows the command that answers the ticket",
-            )
-            self.assertIn(
-                b"view 38 -R repo-a",
-                seen,
+                rb"Answer: gh issue"
+                rb"(?:\x1b\[[0-9;:?]*[ -/]*[@-~])* ?view 38 -R repo-a",
                 "the detail shows the command that answers the ticket",
             )
             self.assertIn(

@@ -129,7 +129,7 @@ pub fn tone_def(tone: Tone) -> ToneDef {
         },
         Tone::You => ToneDef {
             dark_hex: Some("#c792ea"),
-            light_hex: Some("#8a3bf8"),
+            light_hex: Some("#8a3fb8"),
             dark_256: Some(177),
             light_256: Some(97),
             ansi16: Some(Color::Magenta),

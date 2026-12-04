@@ -602,7 +602,7 @@ Semantic tokens (dark truecolor / 256, light truecolor / 256,
 
 | Token | Dark | Light | 16-colour | Under `NO_COLOR` |
 | --- | --- | --- | --- | --- |
-| `you` | `#c792ea` / 177 | `#8a3bf8` / 97 | magenta bold | `◆` + word + bold |
+| `you` | `#c792ea` / 177 | `#8a3fb8` / 97 | magenta bold | `◆` + word + bold |
 | `err` | `#ff6b6b` / 203 | `#c62828` / 160 | red | `✕` + word |
 | `warn` | `#f0b429` / 214 | `#9a6700` / 94 | yellow | `▲` + word |
 | `ok` | `#5fd38d` / 78 | `#1a7f37` / 29 | green | `✓` or `●` + word |

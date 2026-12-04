@@ -3234,7 +3234,7 @@ mod tests {
             // hexes, never white or beige.
             for (theme, hexes) in [
                 (Theme::Dark, ("#ff6b6b", "#5fd38d", "#c792ea", "#56c8e8")),
-                (Theme::Light, ("#c62828", "#1a7f37", "#8a3bf8", "#0b6e99")),
+                (Theme::Light, ("#c62828", "#1a7f37", "#8a3fb8", "#0b6e99")),
             ] {
                 let (buffer, out) = screen_at(theme, ColorDepth::Truecolor, width, height, false);
                 let y = out
