@@ -1,4 +1,4 @@
-# 26: a declared top priority (focus) that shapes scheduling along the critical path
+# 32: a declared top priority (focus) that shapes scheduling along the critical path
 
 Status: design, awaiting maintainer approval (no product code ships with this doc).
 
@@ -60,7 +60,10 @@ first (section 4), and the answer updates the kind to `detour` or
 path and milestone edits wait (section 6). A `detour` requires an
 expiry: `focus set --kind detour` without `--expires` exits 4 and
 changes nothing; a `scope` may carry an expiry but does not require
-one. Expiry is enforced where the records are read: `focus.current`
+one. A `set` names its target with at least one of ticket refs,
+`--milestone`, or `--goal`: a `set` with no target at all exits 4
+and changes nothing, the same fail-closed shape as a detour without
+an expiry. Expiry is enforced where the records are read: `focus.current`
 treats a slot whose expiry is past as null as of that read (section
 4). The `primary` slot holds the top priority; the optional
 `secondary` slot holds the short overlap while one goal lands and the
@@ -81,8 +84,14 @@ section 4), so a `focus set --slot primary` and a `focus set --slot
 secondary` never share a read-modify-write: each writes only its own
 file, both updates survive, and a half-written file never reads.
 Setting the same slot twice replaces: last write wins per slot, and
-the replaced record stays in the logbook. Clearing one slot goes
-through the same per-slot path as any other write: removing that
+the replaced record stays in the focus logbook. That logbook is one
+host-level file in the shared state dir beside the slot files,
+resolved through `paths` (section 7, T1 names it); the per-project
+journals (`korapy coord log`, one journal per project root) never
+take focus lines, so a cross-project focus never audits into one
+project's journal where the other projects' readers never look.
+Clearing one slot goes through the same per-slot path as any other
+write: removing that
 slot's file (a missing file clears nothing) is per-slot atomic,
 races a concurrent `set` on the same slot
 with last write wins, and lands one logbook line naming the slot
@@ -102,7 +111,7 @@ PROPOSED verb, usable by the maintainer and by a coordinator agent
 through the same verb and the same audit trail:
 
 ```bash
-korapy focus set REPO#N... [--milestone TITLE] [--goal TEXT] [--kind detour|scope|pending] [--expires HOURS] [--reason TEXT] [--slot primary|secondary]
+korapy focus set [REPO#N...] [--milestone TITLE] [--goal TEXT] [--kind detour|scope|pending] [--expires HOURS] [--reason TEXT] [--slot primary|secondary]
 korapy focus show [--json]
 korapy focus clear [--slot primary|secondary|all] [--reason TEXT]
 ```
@@ -260,8 +269,9 @@ record stops steering the scheduler. Expiry is enforced where the
 records are read, at snapshot time and on each pass: `focus.current`
 is the one place that does it, treating a slot whose expiry is past as
 null as of that read. The read never mutates or deletes the file, so a
-lapsed record stays on disk until cleared by hand; the doctor lists
-lapsed records for that cleanup, and the clearing `focus clear` writes
+lapsed record stays on disk until cleared by hand; `korapy doctor`
+lists lapsed records, one row per slot file on disk whose slot reads
+as null, for that cleanup, and the clearing `focus clear` writes
 the logbook line. There is no background expiry job. Nothing here invents a second decision
 path: every question and answer is recorded with `korapy decision
 record` (the file under the ops root's `decisions/` dir, the ticket
@@ -272,8 +282,11 @@ later reader finds the scope answer without reading chat.
 
 PROPOSED, all read-only and all in the same words:
 
-- `korapy focus show` prints the record: target, kind, expiry, who set
-  it and when, and the reason.
+- `korapy focus show` reads through `focus.current` and prints the
+  record: target, kind, expiry, who set it and when, and the reason.
+  A lapsed slot prints as empty, with a pointer to the `korapy
+  doctor` row that still names the stored record until `focus clear`
+  removes the file.
 - `korapy snapshot` (whose sections are the read-only view of the host)
   gains the focus rows: the record above, the critical path with each
   ticket's stage, how many slots the focus holds, and what would
@@ -343,8 +356,13 @@ any new GitHub call fails its test.
   a half-written file never reads; clearing an already-empty slot
   writes no line; set with no kind stores `pending`;
   `set --kind detour` without `--expires` exits 4 and changes nothing;
-  an expired slot reads as null while its file stays on disk, and the
-  clearing `focus clear` writes the logbook line. GitHub calls: none.
+  a `set` with no target at all (no refs, no `--milestone`, no
+  `--goal`) exits 4 and changes nothing; an expired slot reads as
+  null while its file stays on disk, and the clearing `focus clear`
+  writes the logbook line; `show` on a lapsed slot prints empty with
+  a pointer to the `korapy doctor` row, and the doctor names each
+  lapsed slot file; every set and clear line lands in the host-level
+  `focus-logbook.jsonl` beside the slot files. GitHub calls: none.
 - T2: the pure critical path plus the sync marker. `focus.critical_path`
   over stored rows: transitive blockers plus milestone members, the
   startable rule from section 2 (a row counts only with truthy

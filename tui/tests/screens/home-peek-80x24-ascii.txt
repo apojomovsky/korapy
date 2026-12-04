@@ -18,7 +18,7 @@ pipeline: queued 2 | blocked 1 | working 2 | in review 1 | fixing 1 | shipping 1
 | * running   repo-a#42   reviewer     30m |   provider     New starts use pr~ |
 | x failed    repo-a#40   worker        1h |   github       Pacing is normal.  |
 |                                          |   slots        Room for 4 more a~ |
-|                                          |   disk         The /state disk i~ |
+|                                          |   disk         The state disk is~ |
 |                                          | 4 of 50 starts today              |
 += - 1 ended, za to unfold ================+-----------------------------------+
 q quit Tab panes j/k move Enter open za fold / search : command r refetch ? help

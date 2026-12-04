@@ -62,6 +62,33 @@ def _sha(value, field):
     return value
 
 
+def _parse_created_at(payload, number):
+    """Epoch seconds of the pull request's creation, else 0.0.
+
+    A missing or null ``created_at`` reads as unknown (the timeline
+    then leaves the pull open time out); anything else short of a
+    timestamp is a ``ForgeError``, never a guess. A naive stamp reads
+    as UTC, the queue's resolved-stamp rule, so both spellings agree.
+    """
+    import datetime
+
+    text = payload.get("created_at")
+    if text is None:
+        return 0.0
+    if not isinstance(text, str):
+        raise _shape(f"PR {number} has a malformed created_at {text!r}")
+    try:
+        moment = datetime.datetime.fromisoformat(text)
+    except ValueError:
+        raise _shape(f"PR {number} has a malformed created_at {text!r}") from None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=datetime.timezone.utc)
+    try:
+        return moment.timestamp()
+    except (OverflowError, OSError, ValueError):
+        raise _shape(f"PR {number} has a malformed created_at {text!r}") from None
+
+
 #: The provider states where the head is not green but no action can
 #: turn it green by waiting: the merge gate refuses until the branch
 #: is updated, reviewed, or fixed. Only ``clean`` reads as passing and
@@ -304,6 +331,7 @@ def _parse_pull(payload, number):
         checks_state=_checks_state(payload, number),
         merge_sha=_merge_sha(payload, number, state),
         body=body,
+        opened_at=_parse_created_at(payload, number),
     )
 
 

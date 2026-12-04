@@ -325,8 +325,20 @@ class FullDocument(unittest.TestCase):
                 },
                 "disk": {
                     "paths": [
-                        {"path": state, "total": 1000, "used": 400, "free": 600},
-                        {"path": cache, "total": 1000, "used": 400, "free": 600},
+                        {
+                            "path": state,
+                            "label": "state",
+                            "total": 1000,
+                            "used": 400,
+                            "free": 600,
+                        },
+                        {
+                            "path": cache,
+                            "label": "cache",
+                            "total": 1000,
+                            "used": 400,
+                            "free": 600,
+                        },
                     ]
                 },
                 "drive": {"error": "drive section not collected"},
@@ -409,7 +421,7 @@ class FullDocument(unittest.TestCase):
                         "so_what": "No reading yet; the first GitHub call records the budget."
                     },
                     "slots": {"so_what": None},
-                    "disk": {"so_what": "The " + state + " disk is 40% full."},
+                    "disk": {"so_what": "The state disk is 40% full."},
                 },
                 "resources": {
                     "schema_version": 1,
@@ -802,6 +814,32 @@ class EndedRunsHistory(unittest.TestCase):
             ],
         )
 
+    def test_sixty_runs_keep_only_the_fifty_newest_oldest_first(self):
+        rows = view(*[self.ended(f"a{i}", T0 - 600 + i - 60, T0 - 600 + i) for i in range(60)])
+        self.assertEqual(
+            snapshot._ended_runs(rows),
+            [("proj-a", "worker", 60.0, T0 - 600 + i) for i in range(10, 60)],
+        )
+
+    def test_a_busy_group_never_evicts_a_quiet_one(self):
+        rows = view(
+            *(
+                [
+                    self.ended(f"a{i}", T0 - 600 + i - 60, T0 - 600 + i, role="reviewer")
+                    for i in range(5)
+                ]
+                + [
+                    self.ended(f"b{i}", T0 - 600 + i - 60, T0 - 600 + i, project="proj-b")
+                    for i in range(60)
+                ]
+            )
+        )
+        self.assertEqual(
+            snapshot._ended_runs(rows),
+            [("proj-a", "reviewer", 60.0, T0 - 600 + i) for i in range(5)]
+            + [("proj-b", "worker", 60.0, T0 - 600 + i) for i in range(10, 60)],
+        )
+
     def test_defensive_branches_drop_unprovable_runs(self):
         naked = dict(entry("naked", state="finished"))
         del naked["started_at"]
@@ -860,7 +898,11 @@ class SectionErrors(unittest.TestCase):
 
         doc = doc_of(usage_fn=fail)
         for item in doc["disk"]["paths"]:
-            self.assertEqual(set(item), {"path", "error"})
+            self.assertEqual(set(item), {"path", "label", "error"})
+        self.assertEqual(
+            sorted(item["label"] for item in doc["disk"]["paths"]),
+            ["cache", "state"],
+        )
         self.assertIsInstance(doc["agents"], list)
 
     def test_count_toward_cap_off_frees_every_slot(self):
