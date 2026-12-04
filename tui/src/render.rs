@@ -97,13 +97,28 @@ pub(crate) fn mark_saved_frame(app: &App, frame: &mut crate::home::HomeFrame) {
         frame.header.push(sentence);
         frame.header_tones.push(Tone::Err);
     }
-    for title in [
-        &mut frame.needs_title,
-        &mut frame.agents_title,
-        &mut frame.limits_title,
-    ] {
-        if !title.is_empty() {
-            title.push_str(&format!(" ({})", words::SAVED_MARK));
+    // The titles the frame draws live in the body halves (a title
+    // overlaid on its table border); the legacy title fields name
+    // the same text. Mark each Needs, Running and Limits title in
+    // place, so the count survives beside the mark and an overlong
+    // row still truncates instead of widening. The peek pane stays
+    // live, so it carries no mark.
+    let marks = [
+        (crate::home::TableTag::Needs, frame.needs_title.clone()),
+        (crate::home::TableTag::Agents, frame.agents_title.clone()),
+        (crate::home::TableTag::Limits, frame.limits_title.clone()),
+    ];
+    for line in &mut frame.body {
+        for half in &mut line.halves {
+            if half.role != crate::home::LineRole::Title {
+                continue;
+            }
+            for (tag, title) in &marks {
+                if half.table == *tag && !title.is_empty() {
+                    let marked = format!("{title} ({})", words::SAVED_MARK);
+                    half.text = half.text.replacen(title.as_str(), &marked, 1);
+                }
+            }
         }
     }
 }
@@ -114,6 +129,22 @@ pub(crate) fn mark_saved_frame(app: &App, frame: &mut crate::home::HomeFrame) {
 /// names the tried address and the live retry countdown; after that
 /// it names the last-good age beside the elapsed read for slow.
 pub(crate) fn down_sentence(app: &App) -> Option<String> {
+    // A failed first request keeps the saved copy on screen and adds
+    // the outage sentence below the saved line, so the copy never
+    // passes for live data while out: the existing down sentence
+    // with the retry countdown, or the slow sentence with the
+    // elapsed read for a timed-out first request (the 8 s build
+    // past the 5 s read timeout). The countdown names the worker's
+    // live retry, and the age keeps counting on the 1 Hz beat.
+    if app.is_saved {
+        if let Some(sentence) = saved_outage_sentence(app) {
+            return Some(format!(
+                "{}  {sentence}",
+                words::saved_copy_line(app.footer_age().unwrap_or(0))
+            ));
+        }
+        return None;
+    }
     match &app.footer {
         Some(Footer::Slow {
             addr: Some(addr),
@@ -836,7 +867,7 @@ pub fn draw_home<B: Backend>(
         let peek = peek_lines(app, width as usize, ascii);
         // The peek rows arrive unscrolled, so the pane's offset
         // rides alongside while the frame windows the rows it shows.
-        let fr = crate::home::home_frame_with_scroll(
+        let mut fr = crate::home::home_frame_with_scroll(
             &app.home,
             snapshot,
             selected,
