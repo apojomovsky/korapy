@@ -592,6 +592,31 @@ class AgentPriorityWiringTest(unittest.TestCase):
             run(["api", "x"])
         self.assertEqual(seen, [gh.LOOP_PRIORITY])
 
+    def test_paced_runner_honors_a_per_call_priority(self):
+        seen = {}
+
+        def paced(args, **kwargs):
+            seen.update(kwargs)
+            return "{}"
+
+        run = trackers._paced_over(lambda args, **kwargs: "{}")
+        with mock.patch.object(trackers, "paced_run_with_reset_wait", side_effect=paced):
+            run(["api", "x"], priority=gh.AGENT_PRIORITY)
+        self.assertEqual(seen.get("priority"), gh.AGENT_PRIORITY)
+
+    def test_paced_runner_forwards_extra_keywords(self):
+        seen = {}
+
+        def paced(args, **kwargs):
+            seen.update(kwargs)
+            return "{}"
+
+        run = trackers._paced_over(lambda args, **kwargs: "{}")
+        with mock.patch.object(trackers, "paced_run_with_reset_wait", side_effect=paced):
+            run(["api", "x"], budget_s=5)
+        self.assertEqual(seen.get("budget_s"), 5)
+        self.assertEqual(seen.get("priority"), gh.LOOP_PRIORITY)
+
     def test_selected_run_honors_an_explicit_agent_priority(self):
         from korapy.github import transport as ghtransport
 
