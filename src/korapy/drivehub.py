@@ -599,6 +599,9 @@ def cmd_drive(args: argparse.Namespace) -> int:
                 ),
                 read_starvation_path=drive.read_starvation_path(),
                 pacer_starvation_path=drive.pacer_starvation_path(),
+                backfill_config=backfill_config,
+                backfill_day_path=drive.backfill_day_path(),
+                backfill_today=drivestate._day_string(moment),
             )
         try:
             registered = projects.load_all()

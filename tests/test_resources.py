@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
+from korapy import pressure as P
 from korapy import prompts
 from korapy import resources as R
 
@@ -915,6 +916,30 @@ class PressureParse(unittest.TestCase):
     def test_dict_rejects_a_non_integer_ncpu(self):
         with self.assertRaises(R.LimitsError):
             R.pressure_dict({"saturated": False, "ncpu": 2.5})
+
+    def test_per_cpu_matches_the_load_per_cpu_resolver(self):
+        loadavgs = [
+            LOADAVG,
+            "8.016 0.10 0.10 1/100 1\n",
+            "garbage\n",
+            "",
+            None,
+        ]
+        for ncpu in (4, 2, 1, 0, None, True):
+            for loadavg in loadavgs:
+                with self.subTest(loadavg=loadavg, ncpu=ncpu):
+                    reading = R.parse_pressure(loadavg, MEMINFO, ncpu)
+                    self.assertEqual(reading.load_per_cpu, R.load_per_cpu(loadavg, ncpu))
+
+    def test_parse_pressure_derives_per_cpu_from_its_parsed_locals(self):
+        with mock.patch.object(R, "load_per_cpu", side_effect=AssertionError("reparsed")):
+            reading = R.parse_pressure("8.016 0.10 0.10 1/100 1\n", MEMINFO, 4)
+        self.assertEqual(reading.load_per_cpu, 2.0)
+
+    def test_meminfo_pct_reads_through_the_pressure_percent_resolver(self):
+        with mock.patch.object(P, "_parse_meminfo", return_value=42.5) as percent:
+            self.assertEqual(R._meminfo_pct(MEMINFO), 42.5)
+            percent.assert_called_once_with(MEMINFO)
 
 
 class ReadPressure(unittest.TestCase):
