@@ -320,7 +320,7 @@ class CliTest(unittest.TestCase):
         with redirect_stdout(out), redirect_stderr(err):
             code = answercli.cmd_answer(
                 args,
-                tracker_factory=lambda root, names, git: ({ENTRY: entry}, None),
+                tracker_factory=lambda root, names, git, priority=None: ({ENTRY: entry}, None),
             )
         return code, out.getvalue(), err.getvalue()
 
@@ -386,3 +386,29 @@ class CliTest(unittest.TestCase):
         self.assertIn("--confirm", err)
         code, _, _ = self.run_answer(self.args(message="ship it", confirm=True))
         self.assertEqual(code, 0)
+
+    def test_answer_builds_verb_trackers_on_the_agent_share(self):
+        import io
+
+        from contextlib import redirect_stdout
+        from korapy import trackers
+        from korapy.github import gh
+
+        seen = {}
+        entry = trackers.RepoTracker(
+            name=ENTRY,
+            tracker_repo=TRACKER_REPO,
+            operators=[],
+            variant="labels",
+            tracker=self.fake,
+        )
+
+        def factory(root, names, git, **kwargs):
+            seen.update(kwargs)
+            return ({ENTRY: entry}, None)
+
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = answercli.cmd_answer(self.args(option="1"), tracker_factory=factory)
+        self.assertEqual(code, 0)
+        self.assertEqual(seen.get("priority"), gh.AGENT_PRIORITY)
