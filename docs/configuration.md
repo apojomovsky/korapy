@@ -179,11 +179,18 @@ with one `{worktree}` placeholder naming one entry (for example
 matching entry is a candidate when its worktree no longer exists, or
 its ticket is done with no live unit, and nothing wrote to it within
 the grace; open tickets and the main clone's entry are never
-candidates, and entries matching no template are skipped. An image
+candidates, and entries matching no template are skipped. Every
+launch writes its probe scratch to the per-ticket scratch dir
+`<cache>/<repo>/scratch/<number>` (exported as `TMPDIR`, named in
+the launch overlay), so a `worktree` rule with `path`
+`<repo>/scratch` and `template` `{worktree}` reclaims it by
+template. An image
 rule also declares the project's tag script (a relative path joins
-the ops root): the caller runs it once per live checkout and always
-keeps the tags it resolves, so the image a live checkout would start
-from is never a candidate. Each printed tag is `repository:tag`
+the ops root): the caller runs `tag_script <checkout>` once per
+live checkout, passing the checkout path as the first argument,
+and always keeps the tags it resolves, so the image a live
+checkout would start from is never a candidate. Each printed tag
+is `repository:tag`
 (for example `acme-dev:aa00001`, never the bare tag); an unreadable
 script, or a tag line in any other form, keeps every image row. Tables are strict: an unknown key, a bad selector, a missing
 tag script, a prefix that does not start with the rule's repo,
@@ -196,7 +203,9 @@ sweep: one tree never sweeps under two owners. `korapy disk` plans
 every rule and `--apply` removes the safe rows after re-verifying
 each proof, never silently doing nothing (a bad rule refuses with
 exit 4, and the `hygiene` doctor row fails loudly on it).
-`drive reclaim` runs the same bounded sweep on demand.
+`drive reclaim` runs the same bounded sweep on demand, in order:
+merged tickets' worktrees first, then ticket-keyed directories,
+then images.
 Details: [`15-project-hygiene.md`](15-project-hygiene.md).
 
 ## GitHub transport
@@ -246,12 +255,12 @@ row.
 
 ## Default-branch gate
 
-Each dispatch pass reads every driven repository's default-branch
-status once (the branch name, the combined commit status and the
-check-runs pages: one repo-object read, one combined-status read,
-and one check-runs page per 100 runs on the head) and pauses fresh
-starts and
-auto-merge for a repository while its default branch is red. The
+Each dispatch pass reads every driven repository with rows in the
+pass's default-branch status once (the branch name, the combined
+commit status and the check-runs pages: one repo-object read, one
+combined-status read, and one check-runs page per 100 runs on the
+head) and pauses fresh starts and auto-merge for a repository while
+its default branch is red. The
 head alone decides: earlier commits are never consulted, so a still
 running head reads as running even when the previous commit was red.
 The exact reading per case:
@@ -280,6 +289,26 @@ The exact reading per case:
 
 There is no setting for this gate: red always pauses, running and
 unknown never do.
+
+## Coordinator invariants (proposed)
+
+Doc [`29-coordinator-wake.md`](29-coordinator-wake.md) declares the
+fleet-fed invariant table and its self-heal, all PROPOSED: one
+`[[coord.invariant]]` row per invariant (`name`, `grace_s`, `heal`,
+`escalate_after_s`), plus `coord.notify_after_s` (default 7200
+seconds), `coord.pr_idle_after_s` (default 7200 seconds),
+`coord.review_wait_after_s` (default 43200 seconds),
+`coord.day_cap_warn_pct` (default 80 percent),
+`coord.self_heal_max_per_pass` (default 3),
+`coord.self_heal_max_per_day` (default 10), and
+`coord.protected_labels` (default `design`, `security`,
+`public-interface`). None of these is registered yet, so the generated
+table below carries none of them; the implementing tickets in doc 29
+section 10 register each key and this subsection goes away when they
+land. The invariants reuse existing readings already in the table
+(`disk.min_free_gb`, `disk.min_free_pct`,
+`drive.max_starts_per_day`, `board.hold_label`, `drive.area_prefix`),
+which stay the single source for those facts.
 
 ## Settings
 
