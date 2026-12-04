@@ -311,15 +311,18 @@ rest all at one weight, status as small coloured text, and no depth.
 This section is the visual pass over the approved structure. Nothing
 in sections 2 and 3 changed except the presentation.
 
-The system ships as three production files under
+The system ships as three production style and theme files under
 `docs/assets/ui-redesign/`, which ticket T1 copies into
-`src/korapy/web/next/` unchanged:
+`src/korapy/web/next/` unchanged, plus the word table `words.js`,
+which T1 authors in `src/korapy/web/next/` from section 2 (it is not
+a docs copy, so no mockup loads it):
 
 | File | What it holds |
 | --- | --- |
 | `tokens.css` | Every colour, size, space, radius, shadow and duration, as custom properties, once per theme, with a comment per group. |
 | `components.css` | Every component, reading only the tokens. State comes from attributes set as data (`data-status`, `data-tone`, `aria-selected`, `aria-pressed`, `aria-current`, `aria-busy`), never from style attributes. |
 | `theme.js` | The three-state theme toggle and the early, flash-free application of the stored theme. |
+| `words.js` | The one table of UI words from section 2 (stages, agent statuses, needs-you kinds); the section 7 source-discipline test parses it against the Python enums. |
 
 `contrast.py` (standard library) checks the colour pairs of
 `tokens.css` against WCAG AA; `sheet.css` lays out the component
@@ -566,6 +569,12 @@ then open `http://127.0.0.1:8000/home.html`. Use the toggle, or add
 (390x844 for the phone). Check colours with
 `uv run python docs/assets/ui-redesign/contrast.py`.
 
+Chromium is not a korapy host dependency (it is in neither
+`src/korapy/system_deps.toml` nor the install guide): the committed
+screenshots are one-off baselines, and redoing one needs a locally
+installed chromium on a best-effort basis (for example the distro
+package).
+
 ## 6. Data gaps
 
 What the redesign needs that the snapshot and the API do not provide
@@ -584,6 +593,8 @@ tickets can test against it.
 | G5 focus | Focus band | Does not exist; the focus feature is being designed. | A `focus` section per project: `{ticket, chain: [{number, stage}], merged, total}`. The UI hides the band until the section exists. |
 | G6 holds | Held and paused card | `drive.paused` and `drive.frozen` exist; hold labels and area locks are not in the snapshot. | A `holds` section: `{loop: {paused, frozen, reason, since}, tickets: [{ref, by, since, reason}], area_locks: [{area, holder}]}`. |
 | G7 recent activity across projects | Shipped recently, Log view | `GET /v1/journal` and `/v1/events` need one `?project=`; there is no merged feed. | `GET /v1/activity?since=&limit=`: journal and resolved events of every registered project, newest first, each tagged with its project, plus a `shipped` list (merged tickets with rounds). |
+
+During the `/next` coexistence `agents[].derived` stays for its existing snapshot readers and no ticket here removes it; the new UI reads `tickets[].stage` for stage and `agents[].status` for liveness, never `derived` for stage.
 
 Not a data gap but a client fix: ages must use the snapshot `now`
 (C8). Stuck thresholds ("usual under 2 h") start as one constant per
@@ -669,8 +680,8 @@ and are useful to the TUI and the CLI as well.
 | T11 (#853) | `feat(web): limits view with so-what sentences` | T1, T4, T6 | 3 Limits |
 | T12 (#854) | `feat(web): log view across projects` | T1, T7 | 3 Log |
 | T13 (#855) | `feat(web): keys, go-to palette and phone polish` | T8, T9, T10, T11 | 3 Interaction, 4 |
-| T15 (#861) | `feat(web): visual QA pass against the mockups` | T8 to T12 | 4, 5 |
-| T14 (#856) | `feat(web): switch to the new UI and delete the old one` | T8 to T13, T15 | 8 |
+| T14 (#861) | `feat(web): visual QA pass against the mockups` | T8 to T12 | 4, 5 |
+| T15 (#856) | `feat(web): switch to the new UI and delete the old one` | T8 to T14 | 8 |
 
 The focus band (G5) has no ticket here: it waits for the focus
 feature's own design, and T10 leaves the band hidden until a `focus`

@@ -103,6 +103,16 @@ def main(argv=None):
     )
     args = parser.parse_args(argv)
     text = DOC.read_text(encoding="utf-8")
+    if (
+        TABLE_START not in text
+        or TABLE_END not in text
+        or text.index(TABLE_START) > text.index(TABLE_END)
+    ):
+        print(
+            "docs/30-releases.md missing releases-table markers; not writing",
+            file=sys.stderr,
+        )
+        raise SystemExit(4)
     rendered = render(fetch_milestones())
     if args.check:
         if without_date(table_in(text)) != without_date(rendered):
