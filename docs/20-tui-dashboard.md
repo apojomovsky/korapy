@@ -209,18 +209,22 @@ since when:
 
 - **Header.** The title words Home uses (same host, freshness and
   outage wording, including the saved-copy and server-down
-  titles), then one counts line with the host cap and the per-role
-  and per-project counts (`5 agents (of 6): 4 workers, 1 reviewer`
-  `| proj-a 4, proj-b 1`); the cap reads only when the
-  snapshot carries it, and rows the server marks running-long
-  append `▲ 2 running long` (`^` under `--ascii`). Failed and
-  lost agents count as rows;
-  ended agents fold under `za` exactly like on Home. The header
-  tallies the rows it lists (the cap reads from the snapshot when
-  it carries one): the server's `agents_summary` covers only rows
-  whose state is not finished, while this screen lists finished
-  rows too, so the summary cannot source a header that agrees
-  with its own table.
+  titles), then one counts line from the server (`3 of 6 slots |
+  2 workers, 1 reviewer | proj-a 1, proj-b 1`): the TUI counts
+  nothing itself: roles read `agents_summary.by_role`, projects
+  read `capacity.by_project` (the only server-sent per-project
+  tally; `agents_summary` carries roles and statuses, never
+  projects), the leading total sums the role counts, and the slots
+  read `capacity.total_cap`. A part the snapshot does not carry
+  is left out: no cap reads `3 agents | ...`, and no summary
+  reads the slots only (`2 of 10 slots` from `capacity.live`).
+  The summary covers only rows whose state is not finished, so
+  its total can sit below the rows the table lists (failed rows
+  show, ended rows fold but count); the header reports the
+  server's accounting either way. Rows the server marks
+  running-long append `▲ 2 running long` (`^` under `--ascii`).
+  Failed and lost agents are rows too;
+  ended agents fold under `za` exactly like on Home.
 - **Columns.** `TICKET` (8, the short ref, cut from the left so the
   number survives), `PROJECT` (10, cut at the end), `ROLE` (8),
   `STARTED BY` (11), `RUNNING` (7, right-aligned, `▲ ` plus at
@@ -264,8 +268,8 @@ since when:
   worker fetches only while the pane is open, so a closed pane
   costs zero calls.
 - **Empty.** Zero agents reads `No agents running.` plus the
-  `Next starts` list from the plan (`0 agents` stays in the
-  counts line, with the cap when the snapshot carries it).
+  `Next starts` list from the plan (the counts line reads
+  `0 of 10 slots`, slots only without a summary).
 - **STARTED BY.** The starter word prefers the snapshot's
   `started_by` word when it sends one (schema 13), else one prefix
   table over the agent id: the longest matching prefix wins, and an
@@ -294,7 +298,9 @@ since when:
   is to copy); `s` cycles the sort and `S` reverses it; `za`
   folds the ended rows; `r` refetches; `?` help is generated from
   the key table. One focus only: `Tab` and the `g` jumps stay
-  quiet on this screen. The Home hint bar and `?` help name `a`.
+  quiet on this screen. The Home hint bar names `a` at every
+  width (`a agents` at 100 columns and up, the bare key below
+  that) and `?` help names it too.
 - **`--plain agents`.** `korapy-tui --plain agents` prints the
   same table once with no box, uncut values and lowercase heads
   (`ticket project role started by running model doing title`),
@@ -498,14 +504,14 @@ The never-derive rule, enforced there:
   `agentStatus` classifier: T0 moves that decision to the server
   once, and both clients print the word it sends. It never counts
   what the server did not send: the Running now title counts the
-  listed (server-sent) agent rows, and role tallies will come from
-  `agents_summary` in the Agents screen, never from row counting.
-- The schema-13 agent fields travel parsed but unprinted: the
+  listed (server-sent) agent rows, and the Agents screen reads its
+  role tallies from `agents_summary` and its project tallies from
+  `capacity.by_project`, never from row counting.
+- The schema-13 agent fields render on the Agents screen: the
   screen-safe phrase `activity`, the starter `started_by`, the
   long-runner verdict `typical_s` and `long`, and the
-  `agents_summary` counts. The model carries them for the coming
-  Agents screen, which renders them in a follow-up; until then
-  Running now keeps its current columns and title.
+  `agents_summary` counts; Running now keeps its current columns
+  and title.
 - Unknown fields are ignored (the additive-only rule in
   `05-dashboard-api.md` section 4), missing fields deserialize
   as null or absent and render as the no-reading wording in

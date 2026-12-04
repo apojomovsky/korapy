@@ -2010,9 +2010,9 @@ mod tests {
         // the ended row folded).
         for marker in [
             "Agents",
-            "5 agents (of 6):",
-            "4 workers, 1 reviewer",
-            "proj-a 4, proj-b 1",
+            "3 of 6 slots |",
+            "2 workers, 1 reviewer",
+            "proj-a 1, proj-b 1",
             "TICKET",
             "PROJECT",
             "ROLE",

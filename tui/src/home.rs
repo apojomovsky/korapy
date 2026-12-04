@@ -6161,7 +6161,7 @@ mod tests {
         .join("\n");
         assert!(shown.contains("every version 1 key"), "got {shown:?}");
         assert!(shown.contains("refetch"), "got {shown:?}");
-        assert!(shown.contains(&hint_bar(state.focus, Some(words::DETAILS_WORD))));
+        assert!(shown.contains(&hint_text(state.focus, 80, Some(words::DETAILS_WORD))));
         on_action(&mut state, &mut selected, Some(&doc), Action::Help, &[]);
         assert!(!state.show_help);
     }

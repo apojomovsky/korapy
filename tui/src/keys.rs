@@ -486,17 +486,48 @@ pub fn hint_bar_compact(focus: crate::layout::Pane, enter: bool) -> String {
 }
 
 /// The hint bar text for a size: the full `key words` pairs where
-/// they fit (80 columns and over), the keys alone below that.
-/// `enter_word` names what Enter does on the selected row, or is
-/// `None` where Enter stays quiet; the compact bar keeps the key for
-/// the same rows.
+/// they fit (100 columns and over, with the `a agents` pair), the
+/// full bar plus the bare `a` key at 80-99 columns, the keys alone
+/// below that. `enter_word` names what Enter does on the selected
+/// row, or is `None` where Enter stays quiet; the compact bar keeps
+/// the key for the same rows.
 pub fn hint_text(focus: crate::layout::Pane, width: u16, enter_word: Option<&str>) -> String {
     if (width as usize) < 80 {
         hint_bar_compact(focus, enter_word.is_some())
     } else if (width as usize) >= 100 {
         with_agents_pair(hint_bar(focus, enter_word))
     } else {
-        hint_bar(focus, enter_word)
+        with_agents_key(hint_bar(focus, enter_word))
+    }
+}
+
+/// The Home hint bar at 80-99 columns: the full bar plus the bare
+/// `a` key after the panes pair, so the Agents screen stays
+/// discoverable where `a agents` does not fit. Drop order when the
+/// bar would exceed 80 columns: `r refetch` first (it refetches from
+/// anywhere and stays named on the wider bars and in `?` help);
+/// search, the command line, Tab and `?` ride every bar and are never
+/// dropped. The key reads from the same key table as every pair.
+fn with_agents_key(bar: String) -> String {
+    let panes = format!(
+        "{} {}",
+        first_key_for(Action::FocusNext),
+        crate::words::PANES_WORD
+    );
+    let key = first_key_for(Action::OpenAgents);
+    let mut out = bar;
+    if out.len() + key.len() + 1 > 80 {
+        let refetch = format!(" {} {}", first_key_for(Action::Refetch), help_for("r"));
+        if let Some(at) = out.find(refetch.as_str()) {
+            out.replace_range(at..at + refetch.len(), "");
+        }
+    }
+    match out.find(&panes) {
+        Some(at) => {
+            out.insert_str(at + panes.len(), &format!(" {key}"));
+            out
+        }
+        None => out,
     }
 }
 
@@ -945,36 +976,46 @@ mod tests {
         );
         assert_eq!(
             hint_text(Pane::NeedsYou, 80, Some(words::DETAILS_WORD)),
-            hint_bar(Pane::NeedsYou, Some(words::DETAILS_WORD))
+            with_agents_key(hint_bar(Pane::NeedsYou, Some(words::DETAILS_WORD)))
         );
     }
 
     #[test]
-    fn the_home_bar_names_the_agents_key_where_it_fits() {
+    fn the_home_bar_names_the_agents_key_at_every_width() {
         use crate::layout::Pane;
         use crate::words;
         for focus in [Pane::NeedsYou, Pane::Agents, Pane::Peek, Pane::Limits] {
-            let bar = hint_text(focus, 120, Some(words::OPEN_WORD));
-            assert!(
-                bar.contains("a agents"),
-                "{focus:?}: the wide home bar names a, got {bar:?}"
-            );
-            assert!(
-                hint_text(focus, 80, Some(words::OPEN_WORD)).len() <= 80,
-                "{focus:?}: the floor-size bar stays uncut"
-            );
-            assert!(
-                hint_bar_compact(focus, true)
-                    .split_whitespace()
-                    .any(|token| token == "a"),
-                "{focus:?}: the compact bar keeps the a key"
-            );
+            for enter in [None, Some(words::OPEN_WORD)] {
+                assert!(
+                    hint_text(focus, 60, enter)
+                        .split_whitespace()
+                        .any(|token| token == "a"),
+                    "{focus:?}: the compact bar keeps the a key"
+                );
+                for width in [80u16, 99] {
+                    let bar = hint_text(focus, width, enter);
+                    assert!(
+                        bar.split_whitespace().any(|token| token == "a"),
+                        "{focus:?} at {width}: the bare a key rides the bar, got {bar:?}"
+                    );
+                    assert!(
+                        !bar.contains("a agents"),
+                        "{focus:?} at {width}: the pair stays out for room, got {bar:?}"
+                    );
+                    assert!(
+                        bar.len() <= 80,
+                        "{focus:?} at {width}: the bar stays uncut, got {bar:?}"
+                    );
+                }
+                for width in [100u16, 120] {
+                    assert!(
+                        hint_text(focus, width, enter).contains("a agents"),
+                        "{focus:?} at {width}: the wide home bar names a, got {:?}",
+                        hint_text(focus, width, enter)
+                    );
+                }
+            }
         }
-        assert!(
-            !hint_text(Pane::NeedsYou, 80, Some(words::DETAILS_WORD)).contains("a agents"),
-            "the floor-size bar leaves a out for room, got {:?}",
-            hint_text(Pane::NeedsYou, 80, Some(words::DETAILS_WORD))
-        );
     }
 
     #[test]

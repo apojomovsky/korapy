@@ -457,9 +457,77 @@ pub fn host_cap(snapshot: &Snapshot) -> Option<u64> {
     }
 }
 
-/// One count part: `7 workers` (singular for one). Multi-word roles
+/// The live ticket count from the snapshot's capacity section: the
+/// slots the host counts as taken, when the server sent it. The
+/// slots-only header reads this when no `agents_summary` arrived.
+fn capacity_live(snapshot: &Snapshot) -> Option<u64> {
+    match &snapshot.capacity {
+        Some(Section::Data(value)) => value
+            .get("live")
+            .and_then(|live| live.as_u64().or_else(|| live.as_f64().map(|n| n as u64))),
+        _ => None,
+    }
+}
+
+/// One number from a server tally object (`by_role`,
+/// `by_project`): whole numbers read whole, integral floats read
+/// floored, anything else (strings, nulls, lists) reads as no
+/// reading, never as an invented zero.
+fn tally_count(value: &serde_json::Value) -> Option<u64> {
+    value.as_u64().or_else(|| {
+        value
+            .as_f64()
+            .and_then(|n| (n.is_finite() && n >= 0.0 && n <= u64::MAX as f64).then_some(n as u64))
+    })
+}
+
+/// The server's role counts from `agents_summary.by_role` (schema
+/// 13): the total and the per-role parts, sorted by count then name.
+/// `None` when the snapshot carries no usable summary (an older
+/// server, or the error body the agents rows never built under), so
+/// the header leaves the counts out instead of tallying the rows
+/// itself. The summary covers only rows whose state is not finished,
+/// so its total can sit below the rows this screen lists (failed
+/// rows show, ended rows fold but count): the header reports the
+/// server's accounting, never a local row count.
+fn summary_roles(snapshot: &Snapshot) -> Option<(u64, Vec<(String, u64)>)> {
+    let value = match &snapshot.agents_summary {
+        Some(Section::Data(value)) => value,
+        _ => return None,
+    };
+    let by_role = value.get("by_role")?.as_object()?;
+    let mut parts: Vec<(String, u64)> = by_role
+        .iter()
+        .filter_map(|(role, count)| tally_count(count).map(|count| (role.clone(), count)))
+        .collect();
+    parts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    Some((parts.iter().map(|(_, count)| count).sum(), parts))
+}
+
+/// The server's per-project counts from `capacity.by_project`: the
+/// only server-sent per-project tally (`agents_summary` carries
+/// roles and statuses, never projects). Sorted by count then name,
+/// like the roles. Empty when the snapshot carries none, so the
+/// header leaves the clause out.
+fn capacity_projects(snapshot: &Snapshot) -> Vec<(String, u64)> {
+    let value = match &snapshot.capacity {
+        Some(Section::Data(value)) => value,
+        _ => return Vec::new(),
+    };
+    let Some(by_project) = value.get("by_project").and_then(|v| v.as_object()) else {
+        return Vec::new();
+    };
+    let mut parts: Vec<(String, u64)> = by_project
+        .iter()
+        .filter_map(|(project, count)| tally_count(count).map(|count| (project.clone(), count)))
+        .collect();
+    parts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    parts
+}
+
+/// One count part: `7 workers` (singular for one). Multi-word words
 /// read `2 role not recorded` rather than a coined plural.
-fn role_part(role: &str, count: usize) -> String {
+fn role_part(role: &str, count: u64) -> String {
     if count == 1 || role.contains(' ') {
         format!("{count} {role}")
     } else {
@@ -467,63 +535,66 @@ fn role_part(role: &str, count: usize) -> String {
     }
 }
 
-/// The header counts line: `9 agents (of 10): 7 workers, 2 reviewers
-/// | proj-a 7, proj-b 2`. Roles lead sorted by count then name,
-/// projects follow the same order. `0 agents` names no parts; the
-/// host cap reads only when the snapshot carries it. The tallies
-/// count the listed rows: the server's `agents_summary` covers only
-/// rows whose state is not finished, while this screen lists finished
-/// rows too (failed rows show, ended rows fold but count), so the
-/// summary cannot source a header that agrees with its own table.
-/// Rows the server marks running-long append `▲ 2 running long`
-/// (`^` under `--ascii`); with no long row the line carries no such
-/// clause.
+/// The header counts line: `3 of 6 slots | 2 workers, 1 reviewer
+/// | proj-a 1, proj-b 1`. Roles lead sorted by count then name,
+/// projects follow the same order. The TUI counts nothing itself:
+/// roles come from `agents_summary.by_role`, projects from
+/// `capacity.by_project`, the leading total sums the role counts,
+/// and the cap reads `capacity.total_cap`. A part the snapshot does
+/// not carry is simply left out: no cap reads `3 agents | ...`, no
+/// summary reads the slots only (`2 of 6 slots`), and neither reads
+/// just the running-long clause (or nothing at all). Rows the server
+/// marks running-long append `▲ 2 running long` (`^` under
+/// `--ascii`); with no long row the line carries no such clause.
 pub fn header_line(snapshot: &Snapshot, ascii: bool) -> String {
-    let lines = build_lines(snapshot);
-    let total = lines.len();
-    let mut out = if total == 1 {
-        "1 agent".to_string()
-    } else {
-        format!("{total} agents")
-    };
-    if let Some(cap) = host_cap(snapshot) {
-        out.push_str(&format!(" (of {cap})"));
+    let roles = summary_roles(snapshot);
+    let cap = host_cap(snapshot);
+    let mut parts: Vec<String> = Vec::new();
+    match (&roles, cap) {
+        (Some((total, _)), Some(cap)) => parts.push(format!("{total} of {cap} slots")),
+        (Some((total, _)), None) => {
+            if *total == 1 {
+                parts.push("1 agent".to_string());
+            } else {
+                parts.push(format!("{total} agents"));
+            }
+        }
+        (None, Some(cap)) => match capacity_live(snapshot) {
+            Some(live) => parts.push(format!("{live} of {cap} slots")),
+            None => parts.push(format!("of {cap} slots")),
+        },
+        (None, None) => {}
     }
-    if total == 0 {
-        return out;
+    if let Some((_, role_parts)) = &roles {
+        if !role_parts.is_empty() {
+            parts.push(
+                role_parts
+                    .iter()
+                    .map(|(role, count)| role_part(role, *count))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            );
+        }
+        let projects = capacity_projects(snapshot);
+        if !projects.is_empty() {
+            parts.push(
+                projects
+                    .iter()
+                    .map(|(project, count)| format!("{project} {count}"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            );
+        }
     }
-    let mut roles: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
-    let mut projects: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
-    for line in &lines {
-        *roles.entry(line.role.as_str()).or_insert(0) += 1;
-        *projects.entry(line.project.as_str()).or_insert(0) += 1;
-    }
-    let mut role_parts: Vec<(&str, usize)> = roles.into_iter().collect();
-    role_parts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
-    let mut project_parts: Vec<(&str, usize)> = projects.into_iter().collect();
-    project_parts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
-    out.push_str(": ");
-    out.push_str(
-        &role_parts
-            .iter()
-            .map(|(role, count)| role_part(role, *count))
-            .collect::<Vec<_>>()
-            .join(", "),
-    );
-    out.push_str(" | ");
-    out.push_str(
-        &project_parts
-            .iter()
-            .map(|(project, count)| format!("{project} {count}"))
-            .collect::<Vec<_>>()
-            .join(", "),
-    );
-    let longs = lines.iter().filter(|line| line.long).count();
+    let longs = build_lines(snapshot)
+        .iter()
+        .filter(|line| line.long)
+        .count();
     if longs > 0 {
         let mark = if ascii { "^" } else { "▲" };
-        out.push_str(&format!(" | {mark} {longs} running long"));
+        parts.push(format!("{mark} {longs} running long"));
     }
-    out
+    parts.join(" | ")
 }
 
 /// One table column, in left-to-right order.
@@ -1403,11 +1474,11 @@ mod tests {
     }
 
     #[test]
-    fn the_header_tallies_the_listed_rows_not_the_server_summary() {
+    fn the_header_reads_the_server_summary_never_the_listed_rows() {
         // The summary covers only rows whose state is not finished,
-        // while the screen lists finished rows too: the header must
-        // agree with its own table, so it tallies the listed rows
-        // even when the server sends a narrower roll-up.
+        // while the screen lists finished rows too: the header
+        // reports the server's accounting even when it sits below
+        // the rows on screen, and the TUI tallies nothing itself.
         let mut doc = doc_with(
             vec![
                 full_row(
@@ -1423,7 +1494,102 @@ mod tests {
             "by_role": {"reviewer": 3, "worker": 1},
             "by_status": {"running": 4},
         })));
-        assert_eq!(header_line(&doc, false), "2 agents: 2 workers | proj-a 2");
+        doc.capacity = Some(Section::Data(serde_json::json!({
+            "total_cap": 10,
+            "live": 4,
+            "by_project": {"proj-a": 3, "proj-b": 1},
+        })));
+        assert_eq!(
+            header_line(&doc, false),
+            "4 of 10 slots | 3 reviewers, 1 worker | proj-a 3, proj-b 1"
+        );
+    }
+
+    #[test]
+    fn the_header_without_a_summary_reads_slots_only() {
+        // An older server sends no `agents_summary`: the header
+        // leaves the role and project counts out (no local tally of
+        // the listed rows) and keeps the slots part from capacity.
+        let mut doc = doc_with(
+            vec![
+                full_row(
+                    "agent-1", "proj-a", "repo-a", 1, "worker", "running", 100.0, "A",
+                ),
+                full_row(
+                    "agent-2", "proj-b", "repo-b", 2, "reviewer", "running", 100.0, "B",
+                ),
+            ],
+            1000.0,
+        );
+        doc.capacity = Some(Section::Data(serde_json::json!({
+            "total_cap": 10,
+            "live": 2,
+            "by_project": {"proj-a": 1, "proj-b": 1},
+        })));
+        assert_eq!(header_line(&doc, false), "2 of 10 slots");
+    }
+
+    #[test]
+    fn the_header_without_a_summary_or_a_cap_reads_empty() {
+        // Neither tally nor slots to read: the counts line stays
+        // empty rather than inventing a local count.
+        let doc = doc_with(
+            vec![full_row(
+                "agent-1", "proj-a", "repo-a", 1, "worker", "running", 100.0, "A",
+            )],
+            1000.0,
+        );
+        assert_eq!(header_line(&doc, false), "");
+    }
+
+    #[test]
+    fn the_header_treats_a_summary_error_like_no_summary() {
+        // The summary mirrors the agents error body when the rows
+        // never built: an error summary leaves the counts out.
+        let mut doc = doc_with(
+            vec![full_row(
+                "agent-1", "proj-a", "repo-a", 1, "worker", "running", 100.0, "A",
+            )],
+            1000.0,
+        );
+        doc.agents_summary = Some(Section::Error {
+            error: Some("registry gone".to_string()),
+        });
+        doc.capacity = Some(Section::Data(serde_json::json!({
+            "total_cap": 10,
+            "live": 1,
+        })));
+        assert_eq!(header_line(&doc, false), "1 of 10 slots");
+    }
+
+    #[test]
+    fn the_header_without_a_cap_reads_agents_not_slots() {
+        // The slots part needs the cap: a summary with no capacity
+        // reads the server counts without it, and the project clause
+        // drops with the `by_project` it reads.
+        let mut doc = doc_with(
+            vec![full_row(
+                "agent-1", "proj-a", "repo-a", 1, "worker", "running", 100.0, "A",
+            )],
+            1000.0,
+        );
+        doc.agents_summary = Some(Section::Data(serde_json::json!({
+            "by_role": {"worker": 1},
+        })));
+        assert_eq!(header_line(&doc, false), "1 agent | 1 worker");
+    }
+
+    #[test]
+    fn the_header_leaves_out_tally_parts_the_snapshot_does_not_carry() {
+        // A part the snapshot does not carry is simply left out: no
+        // `by_project` drops the project clause, and a non-numeric
+        // tally never reads as an invented zero.
+        let mut doc = doc_with(Vec::new(), 1000.0);
+        doc.agents_summary = Some(Section::Data(serde_json::json!({
+            "by_role": {"worker": 2, "reviewer": "many"},
+        })));
+        doc.capacity = Some(Section::Data(serde_json::json!({"total_cap": 6})));
+        assert_eq!(header_line(&doc, false), "2 of 6 slots | 2 workers");
     }
 
     #[test]
@@ -1820,7 +1986,10 @@ mod tests {
 
     #[test]
     fn the_header_counts_roles_projects_and_the_host_cap() {
-        let doc = doc_with(
+        // The role and project words come from the server, never
+        // from the listed rows: one extra finished row on screen
+        // moves no server tally.
+        let mut doc = doc_with(
             vec![
                 full_row(
                     "agent-1", "proj-a", "repo-a", 1, "worker", "running", 100.0, "A",
@@ -1834,11 +2003,19 @@ mod tests {
             ],
             1000.0,
         );
+        doc.agents_summary = Some(Section::Data(serde_json::json!({
+            "by_role": {"worker": 2, "reviewer": 1},
+        })));
+        doc.capacity = Some(Section::Data(serde_json::json!({
+            "total_cap": 10,
+            "live": 3,
+            "by_project": {"proj-a": 2, "proj-b": 1},
+        })));
         assert_eq!(
             header_line(&doc, false),
-            "3 agents: 2 workers, 1 reviewer | proj-a 2, proj-b 1"
+            "3 of 10 slots | 2 workers, 1 reviewer | proj-a 2, proj-b 1"
         );
-        assert_eq!(host_cap(&doc), None);
+        assert_eq!(host_cap(&doc), Some(10));
     }
 
     #[test]
@@ -1849,11 +2026,11 @@ mod tests {
             )],
             1000.0,
         );
-        doc.capacity = Some(Section::Data(serde_json::json!({"total_cap": 10})));
-        assert_eq!(
-            header_line(&doc, false),
-            "1 agent (of 10): 1 worker | proj-a 1"
-        );
+        doc.capacity = Some(Section::Data(serde_json::json!({
+            "total_cap": 10,
+            "live": 1,
+        })));
+        assert_eq!(header_line(&doc, false), "1 of 10 slots");
         assert_eq!(host_cap(&doc), Some(10));
     }
 
@@ -1863,7 +2040,7 @@ mod tests {
             "agent-1", "proj-a", "repo-a", 1, "worker", "running", 100.0, "A",
         );
         long.long = Some(true);
-        let doc = doc_with(
+        let mut doc = doc_with(
             vec![
                 long,
                 full_row(
@@ -1872,13 +2049,21 @@ mod tests {
             ],
             1000.0,
         );
+        doc.agents_summary = Some(Section::Data(serde_json::json!({
+            "by_role": {"worker": 2},
+        })));
+        doc.capacity = Some(Section::Data(serde_json::json!({
+            "total_cap": 10,
+            "live": 2,
+            "by_project": {"proj-a": 2},
+        })));
         assert_eq!(
             header_line(&doc, false),
-            "2 agents: 2 workers | proj-a 2 | ▲ 1 running long"
+            "2 of 10 slots | 2 workers | proj-a 2 | ▲ 1 running long"
         );
         assert_eq!(
             header_line(&doc, true),
-            "2 agents: 2 workers | proj-a 2 | ^ 1 running long"
+            "2 of 10 slots | 2 workers | proj-a 2 | ^ 1 running long"
         );
         let plain = doc_with(
             vec![full_row(
@@ -1886,13 +2071,18 @@ mod tests {
             )],
             1000.0,
         );
-        assert_eq!(header_line(&plain, false), "1 agent: 1 worker | proj-a 1");
+        assert_eq!(header_line(&plain, false), "");
     }
 
     #[test]
     fn the_header_reads_zero_and_two_hundred_agents() {
-        let empty = doc_with(Vec::new(), 1000.0);
-        assert_eq!(header_line(&empty, false), "0 agents");
+        let mut empty = doc_with(Vec::new(), 1000.0);
+        empty.agents_summary = Some(Section::Data(serde_json::json!({"by_role": {}})));
+        empty.capacity = Some(Section::Data(serde_json::json!({
+            "total_cap": 10,
+            "live": 0,
+        })));
+        assert_eq!(header_line(&empty, false), "0 of 10 slots");
         let many: Vec<AgentRow> = (0..200)
             .map(|n| {
                 full_row(
@@ -1907,10 +2097,18 @@ mod tests {
                 )
             })
             .collect();
-        let big = doc_with(many, 1000.0);
+        let mut big = doc_with(many, 1000.0);
+        big.agents_summary = Some(Section::Data(serde_json::json!({
+            "by_role": {"worker": 200},
+        })));
+        big.capacity = Some(Section::Data(serde_json::json!({
+            "total_cap": 210,
+            "live": 200,
+            "by_project": {"proj-a": 200},
+        })));
         assert_eq!(
             header_line(&big, false),
-            "200 agents: 200 workers | proj-a 200"
+            "200 of 210 slots | 200 workers | proj-a 200"
         );
         let (rows, _) = visible_lines(&big, SortKey::Running, false, true);
         assert_eq!(rows.len(), 200);
@@ -2137,7 +2335,7 @@ mod tests {
     #[test]
     fn plain_prints_lowercase_heads_and_uncut_rows() {
         let long = "a very long title that no ruled table would ever fit whole ".repeat(4);
-        let doc = doc_with(
+        let mut doc = doc_with(
             vec![
                 full_row(
                     "hand-1", "proj-a", "repo-a", 41, "worker", "running", 100.0, &long,
@@ -2151,6 +2349,14 @@ mod tests {
             ],
             10_000.0,
         );
+        doc.agents_summary = Some(Section::Data(serde_json::json!({
+            "by_role": {"worker": 2, "reviewer": 1},
+        })));
+        doc.capacity = Some(Section::Data(serde_json::json!({
+            "total_cap": 6,
+            "live": 3,
+            "by_project": {"proj-a": 2, "proj-b": 1},
+        })));
         let lines = agents_plain_lines(
             SortKey::Running,
             false,
@@ -2159,9 +2365,9 @@ mod tests {
             crate::render::Outage::Live { read_s: None },
             false,
         );
-        assert!(
-            lines[1].starts_with("3 agents:"),
-            "the same header counts line, got {:?}",
+        assert_eq!(
+            lines[1], "3 of 6 slots | 2 workers, 1 reviewer | proj-a 2, proj-b 1",
+            "the same server-counts header, got {:?}",
             lines[1]
         );
         assert_eq!(lines[2], PLAIN_HEADS);
@@ -2509,6 +2715,11 @@ mod tests {
     #[test]
     fn an_empty_agent_list_names_no_agents_and_the_next_starts() {
         let mut doc = doc_with(Vec::new(), 1000.0);
+        doc.agents_summary = Some(Section::Data(serde_json::json!({"by_role": {}})));
+        doc.capacity = Some(Section::Data(serde_json::json!({
+            "total_cap": 10,
+            "live": 0,
+        })));
         doc.plan = Some(crate::model::Plan {
             next: Some(crate::model::ListOrUnknown::Items(vec![
                 crate::model::PlanNext {
@@ -2537,7 +2748,7 @@ mod tests {
             "",
             &[],
         );
-        assert_eq!(frame.lines[1], "0 agents");
+        assert_eq!(frame.lines[1], "0 of 10 slots");
         assert_eq!(frame.lines[2], words::NO_AGENTS_RUNNING);
         assert_eq!(frame.lines[3], "start workers repo-a#41 (quota)");
         assert_eq!(frame.lines.last().unwrap(), "hint");

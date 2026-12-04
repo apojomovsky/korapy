@@ -1470,6 +1470,15 @@ mod tests {
                 row("hand-1", "running"),
                 row("coord-2", "failed"),
             ])),
+            agents_summary: Some(Section::Data(serde_json::json!({
+                "by_role": {"worker": 2},
+                "by_status": {"running": 1, "failed": 1},
+            }))),
+            capacity: Some(Section::Data(serde_json::json!({
+                "total_cap": 10,
+                "live": 2,
+                "by_project": {"proj-a": 2},
+            }))),
             ..Default::default()
         };
         let app = App {
@@ -1487,7 +1496,7 @@ mod tests {
             "the lowercase heads print, got {text:?}"
         );
         assert!(
-            text.contains("2 agents:"),
+            text.contains("2 of 10 slots | 2 workers | proj-a 2"),
             "the same header counts line prints, got {text:?}"
         );
         assert!(

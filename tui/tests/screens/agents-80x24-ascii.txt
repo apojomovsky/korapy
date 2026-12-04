@@ -1,5 +1,5 @@
 host-1  data as of 19:42:16, 3 s old
-5 agents (of 6): 4 workers, 1 reviewer | proj-a 4, proj-b 1
+3 of 6 slots | 2 workers, 1 reviewer | proj-a 1, proj-b 1
 +- Agents (4) ----------+----------+---------+---------------------------------+
 | TICKET   | PROJECT    | ROLE     | RUNNING | TITLE                           |
 +==========+============+==========+=========+=================================+
