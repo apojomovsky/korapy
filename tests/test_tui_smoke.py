@@ -908,7 +908,14 @@ class TuiSmoke(unittest.TestCase):
             if b"saved copy" not in seen:
                 seen += read_until(master, b"saved copy", timeout_s=10)
             os.write(master, b"\t?")
+            pressed = time.monotonic()
             seen += read_until(master, b"every version 1 key", timeout_s=10)
+            reacted = time.monotonic() - pressed
+            self.assertLess(
+                reacted,
+                0.3,
+                f"keys act while the first request pends, took {reacted:.2f}s",
+            )
             self.assertNotIn(
                 b"Server slow",
                 seen,
