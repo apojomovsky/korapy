@@ -102,7 +102,9 @@ object store; worktree checkouts are never entered for reads, so the
 radar never disturbs a live agent's tree, not even by reading it.
 Agents commit at each checkpoint, so refs stay fresh; uncommitted
 edits between checkpoints are invisible to the radar, which bounds
-the blind window to one worker round. A failed touch-set derivation
+the blind window to one worker round. Touch sets cover committed refs
+only: until the first commit lands, the declared-paths lock
+(section 3) is the cover for uncommitted intent. A failed touch-set derivation
 (`merge-base` or `diff` error) reads as unknown for the pass: the
 branch keeps no touch set, its pairs read as unknown in sorted pair
 order, and the declared-paths gate treats the missing touch set as
@@ -142,20 +144,26 @@ loop records the default tip it saw (one state file resolved through
 `paths`, one fact one place). When the tip moves, every active branch
 merges it in, each by the rule for its liveness.
 
-No live agent (the registry shows no live unit for the ticket): merge
-the new default tip into the branch in its worktree, with the merge
-drivers from `.gitattributes` (mergiraf for the languages it
-supports, `union` for append-only files) and rerere enabled, then run
-the fast check: the same gate a push runs (the type check plus the
-affected tests, planned through `affected.py`, never the whole
-suite). The merge runs with `git merge --no-commit --no-ff`, so nothing
+No live agent (the registry shows no live unit for the ticket): first
+prove a clean tree (`git status --porcelain` empty) or stash the
+uncommitted edits, then merge the new default tip into the branch in
+its worktree, with the merge drivers from `.gitattributes` (mergiraf
+for the languages it supports, `union` for append-only files) and
+rerere enabled, then run the fast check: the same gate a push runs
+(the type check plus the affected tests, planned through
+`affected.py`, never the whole suite). A dirty idle tree with no
+stash defers the merge-up for the pass: the branch stays untouched
+and the journal and snapshot row record `dirty-deferred`, distinct
+from an abort. The merge runs with `git merge --no-commit --no-ff`, so nothing
 is committed before the check and a strictly-behind branch never
 fast-forwards past it (`--no-commit` alone still moves the ref on a
 fast-forward, leaving no merge to abort). Only a merge that
 completes cleanly is kept: merge exit 0 and a green fast check
-commits the merge-up in the branch; anything else is aborted
-(`git merge --abort`), the branch left byte-identical, and the abort
-recorded in the journal and the snapshot row. A kept
+commits the merge-up in the branch; a merge that starts and then
+fails or checks red is aborted (`git merge --abort`), the branch left
+byte-identical, and the abort recorded in the journal and the
+snapshot row as `aborted`, distinct from `dirty-deferred` (merge
+refused to start, branch untouched). A kept
 merge-up stays local until ship: pushing it now would spend a CI run
 per master move on every branch, and section 4 pushes the merged head
 anyway.
@@ -228,9 +236,11 @@ proceed and only ship waits.
 When the earlier branch is rejected or reworked, the edge dissolves
 by rule, not by judgment. Rejected (closed unmerged): the edge
 clears, and the owning agent drops the stacked merge by resetting to
-the pre-stack head the integrator recorded before stacking (section 7
-ticket 6 makes that recording mandatory, so unwind is one command and
-never a reconstruction). The loop never runs that reset on a live
+the pre-stack head the integrator recorded before stacking in one
+state file resolved through `paths`, beside the `ships_after` edge
+(section 7 ticket 6 makes that recording mandatory, so unwind is one
+command and never a reconstruction; the record clears when the edge
+clears). The loop never runs that reset on a live
 tree: it rides the resume path to the owning agent, which first
 proves a clean tree (`git status --porcelain` empty) or stashes, then
 resets, then pops the stash to restore the in-progress edits; if the
@@ -373,14 +383,18 @@ every ticket below: the radar and the integrator are all local git).
    default 30. Cost: n plus at most
    m(m-1)/2 local merge-trees under the cap, zero GitHub calls.
 3. Idle-branch integrator. Merge-up with drivers and rerere, the fast
-   check (type check plus affected tests), keep-or-abort with the
-   branch byte-identical on abort, and the journal plus snapshot
-   record. The git runner is an injectable seam shaped like
-   `mergeup._git`, a required argument with no default (fails
-   closed). Tests in temp repos with a stubbed fast check: clean
-   merge kept, conflicting merge aborted with the record, failing
-   fast check aborts (including a strictly-behind branch where the
-   fast check fails: the head stays unmoved). Cost: one
+   check (type check plus affected tests), clean-tree proof or stash
+   before the merge, keep-or-abort with the branch byte-identical on
+   abort, `dirty-deferred` when the merge refuses to start on a dirty
+   tree versus `aborted` when a started merge is aborted, and the
+   journal plus snapshot record. The git runner is an injectable seam
+   shaped like `mergeup._git`, a required argument with no default
+   (fails closed). Tests in temp repos with a stubbed fast check:
+   clean merge kept, conflicting merge aborted with the record,
+   failing fast check aborts (including a strictly-behind branch where
+   the fast check fails: the head stays unmoved), dirty idle tree
+   defers with no merge started and records `dirty-deferred`. Cost:
+   one
    local merge per idle branch per default-tip move, zero GitHub
    calls.
 4. Live-agent message. The next-safe-point order through the
@@ -400,17 +414,21 @@ every ticket below: the radar and the integrator are all local git).
    Zero GitHub calls.
 6. Stacking and ship order. Merge-earlier-now order, the separate
    `ships_after` edge read only by the merge step (never the
-   `blocked_by` gate ref), mandatory pre-stack head recording,
-   agent-side unwind to the recorded head on rejection with a
-   clean-tree proof or stash first and a stash pop after the reset
-   (a conflicting pop stops the unwind as a precise task under
-   section 2),
+   `blocked_by` gate ref), mandatory pre-stack head recording in one
+   state file resolved through `paths`, beside the `ships_after` edge
+   (cleared when the edge clears), agent-side unwind to the recorded
+   head on rejection with a clean-tree proof or stash first and a
+   stash pop after the reset (a conflicting pop stops the unwind as a
+   precise task under section 2),
    re-merge on rework, squash composition through the default branch.
    The git runner (merge, reset, stash pop) is an injectable seam
    shaped like `mergeup._git`, a required argument with no default
-   (fails closed). Tests in temp repos for each case, including
-   unwind with own post-stack commits replayed onto the pre-stack
-   head. Zero GitHub calls.
+   (fails closed). Tests in temp repos for each case: clean reset,
+   stash-then-pop restore, conflicting pop stops as a precise task
+   with the retry guard (never `reset --hard` over a dirty tree;
+   re-derivation stashes first), unwind with own post-stack commits
+   replayed onto the pre-stack head, re-merge on rework, squash
+   composition through the default branch. Zero GitHub calls.
 7. Ship step and CI auto-update. Merge-before-push ordering, the
    behind-tip derivation from the checks read, automatic merge-up
    plus push plus rerun with no human or agent step. Tests with a
