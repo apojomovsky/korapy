@@ -403,6 +403,16 @@ pub fn refollow(state: &mut PeekState) {
     state.following = true;
 }
 
+/// Park a tail request and move the offset onto the tail: `G`
+/// reaches the tail from any focus, at once for a shown pane and
+/// on its fetch for a retarget still in flight. Scroll keys spend
+/// the park; fetches and invalidation spend it too.
+pub fn goto_tail(state: &mut PeekState, visible_body: usize) {
+    state.want_tail = true;
+    state.scroll = usize::MAX;
+    clamp_scroll(state, visible_body);
+}
+
 /// Fold one peek answer into the pane state. Pure: the caller
 /// performs the IO and hands the answer over. A stale answer (its
 /// target no longer the resolved one) is dropped; the worker's next
@@ -684,9 +694,10 @@ pub fn render(
 /// every row the pane may use, title included. The agent view calls
 /// this with the rows left under its header, where the visible height
 /// is known; Home windows `render_full` itself with the same clamp.
-/// `following` reads only while the tail is visible: a cut tail
-/// (rows below) on a tracking pane reads scrolled with the rows
-/// hidden above, and a held pane keeps its own paused word.
+/// `following` reads at the fresh top and with the tail
+/// visible: a cut tail below the top on a tracking pane reads
+/// scrolled with the rows hidden above, and a held pane keeps its
+/// own paused word.
 pub fn render_windowed(
     state: &PeekState,
     snapshot: Option<&Snapshot>,
@@ -705,7 +716,10 @@ pub fn render_windowed(
     let eff = clamp_visible(state.scroll, body.len(), visible_body);
     let end = (eff + visible_body).min(body.len());
     let mut title = title_line(state, snapshot, width, ascii);
-    if end != body.len() {
+    // A fresh top reads `following` until the person scrolls: the
+    // rewrite applies only once the offset leaves the top, so a
+    // retarget fetch landing at zero never reads scrolled.
+    if end != body.len() && eff != 0 {
         title = truncate(
             &crate::render::clean(&crate::words::peek_scrolled_title(&title, eff)),
             width,
@@ -816,9 +830,7 @@ pub fn on_action(
             // `G` reaches the tail: park the request so a retarget
             // fetch landing after it still reaches the new tail (the
             // first `G` after a retarget, not the second).
-            state.want_tail = true;
-            state.scroll = usize::MAX;
-            clamp_scroll(state, visible_body);
+            goto_tail(state, visible_body);
             Vec::new()
         }
         Action::HalfUp => {
@@ -1526,17 +1538,27 @@ mod tests {
                 );
                 // One line up parks off the tail: the tracking
                 // title names the rows hidden above instead of
-                // claiming the hold.
+                // claiming the hold. At the exact top (zero above
+                // with a cut tail) the fresh top still reads
+                // following until the person scrolls.
                 if len > 1 && visible_body(visible) < len {
                     let above = len.saturating_sub(visible_body(visible) + 1);
                     state.scroll = above;
                     state.following = true;
                     let parked = render_windowed(&state, None, 80, false, visible);
-                    assert!(
-                        parked[0].contains(&format!("(scrolled, {above} above)")),
-                        "len={len} visible={visible}: a parked pane names its offset, got {:?}",
-                        parked[0]
-                    );
+                    if above == 0 {
+                        assert!(
+                            parked[0].contains("(following)"),
+                            "len={len} visible={visible}: the fresh top follows, got {:?}",
+                            parked[0]
+                        );
+                    } else {
+                        assert!(
+                            parked[0].contains(&format!("(scrolled, {above} above)")),
+                            "len={len} visible={visible}: a parked pane names its offset, got {:?}",
+                            parked[0]
+                        );
+                    }
                 }
             }
         }
@@ -1587,26 +1609,38 @@ mod tests {
                 let shown = render_windowed(&end, None, width, ascii, visible);
                 let full = title_for(Some(&target), true, None);
                 expect(&shown[0], &full, "(following)", width, ascii);
-                // Pinned off the tail: scrolled with the offset.
-                for above in [0usize, 3] {
-                    let mut parked = PeekState::default();
-                    parked.shown = Some(target.clone());
-                    parked.doc = Some(ready_doc(&refs));
-                    parked.scroll = above;
-                    let lines = render_windowed(&parked, None, width, ascii, visible);
-                    let full = format!(
-                        "{} (scrolled, {above} above)",
-                        title_for(Some(&target), true, None)
-                            .strip_suffix(" (following)")
-                            .unwrap_or("")
-                    );
-                    expect(&lines[0], &full, "(scrolled,", width, ascii);
-                    assert!(
-                        !lines[0].contains("paused"),
-                        "width={width} ascii={ascii}: a tracking pane never reads paused, got {:?}",
-                        lines[0]
-                    );
-                }
+                // Fresh at the top with a cut tail: following until
+                // the person scrolls, never scrolled with zero above.
+                let mut fresh = PeekState::default();
+                fresh.shown = Some(target.clone());
+                fresh.doc = Some(ready_doc(&refs));
+                fresh.scroll = 0;
+                let lines = render_windowed(&fresh, None, width, ascii, visible);
+                let full = title_for(Some(&target), true, None);
+                expect(&lines[0], &full, "(following)", width, ascii);
+                assert!(
+                    !lines[0].contains("scrolled"),
+                    "width={width} ascii={ascii}: a fresh top never reads scrolled, got {:?}",
+                    lines[0]
+                );
+                // Pinned off the top: scrolled with the offset.
+                let mut parked = PeekState::default();
+                parked.shown = Some(target.clone());
+                parked.doc = Some(ready_doc(&refs));
+                parked.scroll = 3;
+                let lines = render_windowed(&parked, None, width, ascii, visible);
+                let full = format!(
+                    "{} (scrolled, 3 above)",
+                    title_for(Some(&target), true, None)
+                        .strip_suffix(" (following)")
+                        .unwrap_or("")
+                );
+                expect(&lines[0], &full, "(scrolled,", width, ascii);
+                assert!(
+                    !lines[0].contains("paused"),
+                    "width={width} ascii={ascii}: a tracking pane never reads paused, got {:?}",
+                    lines[0]
+                );
                 // Held off the selection: paused at the tail and
                 // mid-document alike.
                 for at in [0usize, 4, 10 - body] {
@@ -1704,6 +1738,21 @@ mod tests {
             title_for(Some(&other), state.following, None),
             crate::words::peek_title("repo-b#7", true, None, None),
             "the title reads following at the top"
+        );
+        // The windowed pane agrees with a cut tail: the fresh top
+        // reads following though nobody scrolled, never scrolled
+        // with zero above.
+        let mut long = PeekState::default();
+        long.shown = Some(other.clone());
+        long.doc = Some(ready_doc(&[
+            "one", "two", "three", "four", "five", "six", "seven", "eight",
+        ]));
+        long.scroll = 0;
+        let windowed = render_windowed(&long, None, 120, false, 4);
+        assert!(
+            windowed[0].contains("(following)"),
+            "the cut fresh top reads following, got {:?}",
+            windowed[0]
         );
     }
 

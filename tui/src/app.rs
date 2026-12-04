@@ -813,6 +813,12 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
     // only when the resolved target actually changed.
     if action == Some(Action::LastRow) {
         peek::refollow(&mut app.peek);
+        // `G` reaches the tail from any focus: park the request so
+        // a retarget fetch landing after it still reaches the new
+        // tail, and move the shown pane at once. The peek-focus arm
+        // below re-applies the same tail, idempotently.
+        let visible = peek_visible_body(app);
+        peek::goto_tail(&mut app.peek, visible);
     }
     // T3: movement keys scroll the peek pane while it holds focus
     // (design 1.1, key map section 3). A count rides along with its
@@ -2484,6 +2490,36 @@ mod tests {
         assert_eq!(press(&mut app, "G"), Vec::new());
         assert_eq!(app.peek.scroll, 19, "`G` is the bottom line");
         assert!(app.peek.following, "`G` follows again while scrolling");
+    }
+
+    #[test]
+    fn g_from_another_focus_parks_a_tail_request() {
+        // `G` reaches the tail from any focus: away from Peek it
+        // still parks the tail request and moves the shown pane at
+        // once, so a retarget fetch landing after it reaches the new
+        // tail on its first `G`, not the second.
+        use crate::model::{PeekDoc, PeekLine};
+        let mut app = app_with_snapshot();
+        app.snapshot = Some(snapshot_with_agent("agent-a9", "repo-a", 41, "worker"));
+        app.peek.shown = Some(peek_target());
+        app.peek.doc = Some(PeekDoc {
+            state: "ready".to_string(),
+            lines: (0..20)
+                .map(|i| PeekLine {
+                    at: "t".to_string(),
+                    text: format!("line {i}"),
+                })
+                .collect(),
+            truncated: false,
+        });
+        assert_eq!(app.home.focus, Pane::NeedsYou);
+        assert_eq!(press(&mut app, "G"), Vec::new());
+        assert!(
+            app.peek.want_tail,
+            "`G` parks a tail request away from Peek"
+        );
+        assert_eq!(app.peek.scroll, 19, "`G` shows the tail at once");
+        assert!(app.peek.following, "`G` follows again away from Peek");
     }
 
     #[test]

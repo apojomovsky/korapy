@@ -2778,11 +2778,13 @@ fn assemble_pair_tables(
         let end = (eff_scroll + visible_k).min(peek_rows.len());
         let rows: Vec<String> = peek_rows[eff_scroll..end].to_vec();
         let below_k = peek_rows.len() - end;
-        // `following` shows only while the tail is visible: a
-        // tracking pane parked off the tail reads scrolled with the
-        // rows hidden above, and a held pane keeps its paused word
-        // (the helper rewrites only the following suffix).
-        if below_k != 0 {
+        // `following` shows at the fresh top and with the tail
+        // visible: the rewrite applies only once the offset leaves
+        // the top, so a retarget fetch landing at zero reads
+        // following until the person scrolls. A held pane keeps its
+        // paused word anywhere (the helper rewrites only the
+        // following suffix).
+        if below_k != 0 && eff_scroll != 0 {
             frame.peek_title = words::peek_scrolled_title(&frame.peek_title, eff_scroll);
         }
         let bottom_label = scroll_label(eff_scroll, below_k);
@@ -4966,15 +4968,16 @@ mod tests {
                  {peek_scroll} in {:?}",
                 border.text
             );
-            // `following` shows only while the tail is visible; a
-            // cut tail on a tracking pane reads scrolled with the
-            // rows hidden above instead. A held pane keeps its paused
-            // word anywhere, so it constrains nothing.
+            // `following` shows at the fresh top and with the
+            // tail visible; a cut tail below the top on a tracking
+            // pane reads scrolled with the rows hidden above
+            // instead. A held pane keeps its paused word anywhere,
+            // so it constrains nothing.
             if frame.peek_title.contains("(following)") {
-                assert_eq!(
-                    below, 0,
-                    "{tag}: following reads only with the tail visible, got {:?} with \
-                     {above} above, {below} below",
+                assert!(
+                    below == 0 || above == 0,
+                    "{tag}: following reads at the fresh top or with the tail visible, got \
+                     {:?} with {above} above, {below} below",
                     frame.peek_title,
                 );
             }
@@ -7043,9 +7046,9 @@ mod tests {
         // At the end the pane is full (no blank rows inside the box)
         // for every peek length 1 to 60 and every pane height: the
         // tail window draws what the head window draws, with exact
-        // counts and nothing below. Off the tail a tracking title
+        // counts and nothing below. Off the top a tracking title
         // reads scrolled with the rows hidden above; `following`
-        // shows only while the tail is visible.
+        // shows at the fresh top and with the tail visible.
         let doc = fixture_doc();
         for len in 1..=60usize {
             let mut peek = vec!["Peek: repo-a#900 worker (following)".to_string()];
@@ -7121,7 +7124,19 @@ mod tests {
                     "{tag}: the tail reads following, got {:?}",
                     tail.peek_title
                 );
-                // Off the tail a tracking pane reads scrolled with
+                // The fresh top reads following until the person
+                // scrolls, even with a cut tail: no scroll means no
+                // scrolled title.
+                let (head_above, head_below) = parse_counts(&border_of(&head));
+                if head_below > 0 {
+                    assert!(
+                        head.peek_title.contains("(following)"),
+                        "{tag}: the fresh top reads following, got {:?}",
+                        head.peek_title
+                    );
+                    assert_eq!(head_above, 0, "{tag}: nothing hides above the fresh top");
+                }
+                // Off the top a tracking pane reads scrolled with
                 // its offset: below names the cut rows, so following
                 // never shows there.
                 let mid = build(len / 2);
@@ -7189,6 +7204,53 @@ mod tests {
             raw.peek_title.contains("(following)"),
             "the visible tail reads following, got {:?}",
             raw.peek_title
+        );
+    }
+
+    #[test]
+    fn a_fresh_retarget_frames_following_with_a_cut_tail() {
+        // A retarget fetch landing at zero opens at the top: the
+        // frame keeps `following` with a cut tail until the person
+        // scrolls, never `scrolled` with zero above.
+        let doc = fixture_doc();
+        let mut peek = vec!["Peek: repo-a#900 worker (following)".to_string()];
+        peek.extend((0..20).map(|n| format!("19:40:{n:02} tail line {n}")));
+        let state = HomeState {
+            focus: Pane::Peek,
+            ..HomeState::default()
+        };
+        let frame = home_frame_with_scroll(
+            &state,
+            Some(&doc),
+            None,
+            3,
+            crate::render::Outage::Live { read_s: None },
+            120,
+            40,
+            false,
+            &peek,
+            0,
+            "",
+        );
+        assert!(
+            !frame.peek_title.is_empty(),
+            "the peek pane draws at 120x40"
+        );
+        let border = frame
+            .body
+            .iter()
+            .flat_map(|line| line.halves.iter())
+            .find(|half| half.table == TableTag::Peek && half.role == LineRole::Border)
+            .expect("the peek box closes")
+            .text
+            .clone();
+        let (above, below) = parse_counts(&border);
+        assert!(below > 0, "setup: the fresh top cuts the tail");
+        assert_eq!(above, 0, "nothing hides above the fresh top");
+        assert!(
+            frame.peek_title.contains("(following)"),
+            "the fresh top reads following, got {:?}",
+            frame.peek_title
         );
     }
 
