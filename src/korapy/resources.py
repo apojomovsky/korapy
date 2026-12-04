@@ -1120,6 +1120,18 @@ def _valid_ncpu(cpu_count):
     return cpu_count
 
 
+def _per_cpu(load, ncpu):
+    """Load per CPU from a parsed load and CPU count, None when unknown.
+
+    The one division for this fact: `load_per_cpu` and `parse_pressure`
+    both round through here, so one loadavg and one CPU count cannot
+    give two verdicts.
+    """
+    if load is None or ncpu is None:
+        return None
+    return round(load / ncpu, 2)
+
+
 def load_per_cpu(loadavg_text, cpu_count):
     """The one-minute average divided by the CPU count, None when unknown.
 
@@ -1127,9 +1139,7 @@ def load_per_cpu(loadavg_text, cpu_count):
     launch-time pressure reading both divide from here, so one loadavg
     and one CPU count cannot give two verdicts.
     """
-    load = _first_float(loadavg_text)
-    ncpu = _valid_ncpu(cpu_count)
-    return round(load / ncpu, 2) if load is not None and ncpu is not None else None
+    return _per_cpu(_first_float(loadavg_text), _valid_ncpu(cpu_count))
 
 
 def mem_total_mb(text):
@@ -1144,12 +1154,13 @@ def mem_total_mb(text):
 
 
 def _meminfo_pct(text):
-    """MemAvailable over MemTotal as a percent, or None when missing."""
-    absolute = pressure._meminfo_kb(text)
-    if absolute is None:
-        return None
-    total, available = absolute
-    return round(available / total * 100, 1)
+    """MemAvailable over MemTotal as a percent, or None when missing.
+
+    Reads through the pressure percent resolver, so the launch gate
+    and the snapshot round from one helper: one meminfo text cannot
+    give two percents.
+    """
+    return pressure._parse_meminfo(text)
 
 
 def _meminfo_mb(text):
@@ -1201,7 +1212,7 @@ def parse_pressure(
     """
     load = _first_float(loadavg_text)
     ncpu = _valid_ncpu(cpu_count)
-    per_cpu = load_per_cpu(loadavg_text, cpu_count)
+    per_cpu = _per_cpu(load, ncpu)
     pct = _meminfo_pct(meminfo_text)
     absolute = _meminfo_mb(meminfo_text)
     saturated = (per_cpu is not None and per_cpu > max_load_per_cpu) or (

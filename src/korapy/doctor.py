@@ -368,6 +368,12 @@ class Env(NamedTuple):
     #: or None for no reading. The `held-transient` row judges held
     #: tickets against it, so a missing tail means no row.
     journal_tail: Sequence[Mapping[str, object]] | None = None
+    #: The backfill report reading: the dict `load_backfill_view`
+    #: returns (with the config, today's used count and cap), the
+    #: `{"error": ...}` refusal for an unreadable config or day
+    #: count, or None. None means the settings never resolved, and
+    #: then the report carries no `backfill` row.
+    backfill_view: Mapping[str, object] | None = None
     #: Per-project short-to-tracker maps for the `worker-stalled` row's
     #: store join, or None for the raw spelling join. None means the
     #: caller has no reading, and then known short spellings never match
@@ -1845,6 +1851,165 @@ def check_backfill_duplicates(open_store, *, hold_label) -> list[Check]:
     ]
 
 
+#: How many consecutive zero-release backfill summaries trigger the
+#: quiet warning while held tickets and free slots coexist.
+BACKFILL_QUIET_PASSES = 3
+
+
+def _backfill_int(value) -> int | None:
+    """An int count from a journal row, or None when it is not one. Pure."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+def check_backfill(view, journal_tail) -> list[Check]:
+    """The `backfill` attention row: enabled or not, last pass, quiet streak.
+
+    No view means no row. An error view fails naming it. A disabled
+    backfill reads ok (held tickets wait for a human). An enabled one
+    reads ok naming the last pass's release count and the daily bound
+    with its count, and warns when the last `BACKFILL_QUIET_PASSES`
+    summaries released nothing while the latest shows held tickets
+    and free slots coexisting, naming the top skip bucket with the
+    `drive --plan` and `why` fix lines. Warn-only otherwise ok, so the
+    row never flips the exit code on its own except for an unreadable
+    reading.
+    """
+    if view is None:
+        return []
+    if not isinstance(view, dict):
+        return []
+    error = view.get("error")
+    if error is not None:
+        return [
+            Check(
+                "backfill",
+                "fail",
+                f"backfill reading unavailable: {error}",
+                "fix the named backfill setting or day count, then run `korapy doctor` again",
+            )
+        ]
+    if not view.get("enabled", False):
+        return [
+            Check(
+                "backfill",
+                "ok",
+                "backfill disabled: held tickets wait for a human"
+                " (enable `drive.backfill.enabled` to release them when slots sit idle)",
+                "",
+            )
+        ]
+    used = view.get("used", 0)
+    cap = view.get("max_per_day", 0)
+    daily = (
+        f"{used}/{cap}"
+        if isinstance(cap, int) and not isinstance(cap, bool) and cap > 0
+        else f"{used}/off"
+    )
+    summaries = [
+        entry
+        for entry in journal_tail or ()
+        if isinstance(entry, dict) and entry.get("event") == backfill.SUMMARY_EVENT
+    ]
+    window = summaries[-BACKFILL_QUIET_PASSES:] if summaries else []
+    if not window:
+        return [
+            Check(
+                "backfill",
+                "ok",
+                f"backfill enabled, no pass has reported a summary yet (daily {daily})",
+                "",
+            )
+        ]
+    latest = window[-1]
+    released = _backfill_int(latest.get("released"))
+    held = _backfill_int(latest.get("held"))
+    free = latest.get("free")
+    if not isinstance(free, dict):
+        free = {}
+    free_any = any(
+        isinstance(value, int) and not isinstance(value, bool) and value > 0
+        for value in free.values()
+    )
+    top = latest.get("top")
+    if (
+        released == 0
+        and all(_backfill_int(entry.get("released")) == 0 for entry in window)
+        and held is not None
+        and held > 0
+        and free_any
+    ):
+        count = len(window)
+        passes = "1 pass" if count == 1 else f"{count} passes"
+        free_text = ",".join(f"{name}:{free[name]}" for name in sorted(free))
+        return [
+            Check(
+                "backfill",
+                "warn",
+                f"backfill released nothing for the last {passes} while {held} held"
+                f" tickets wait and free slots remain (free={free_text});"
+                f" top skip: {top}",
+                "run `korapy drive --plan` to preview the backfill verdict,"
+                " then `korapy why REPO N` for a held ticket",
+            )
+        ]
+    detail = f"backfill enabled, last pass released {released} (daily {daily})"
+    skipped = latest.get("skipped")
+    if released == 0 and isinstance(top, str) and top:
+        count = skipped.get(top) if isinstance(skipped, dict) else None
+        detail += f"; top skip: {top}" + (f" ({count})" if isinstance(count, int) else "")
+    return [Check("backfill", "ok", detail, "")]
+
+
+def load_backfill_view(resolved=None, *, day_path=None, today=None):
+    """The backfill report reading: config, today's used count and cap.
+
+    `{"enabled", "min_free_slots", "max_per_pass", "max_per_day",
+    "classes", "require_green", "used", "cap", "day"}` on success,
+    `{"error": ...}` when the config or the day count is unreadable,
+    None when the settings never resolved (the settings row owns
+    that failure). Only the CLI calls this; tests inject the view
+    directly.
+    """
+    if resolved is None:
+        return None
+    mapping = {}
+    try:
+        for key in (
+            "drive.backfill.enabled",
+            "drive.backfill.min_free_slots",
+            "drive.backfill.max_per_pass",
+            "drive.backfill.max_per_day",
+            "drive.backfill.classes",
+            "drive.backfill.require_green_default_branch",
+        ):
+            mapping[key] = resolved[key]
+    except (KeyError, TypeError) as err:
+        return {"error": f"backfill settings are missing: {err}"}
+    try:
+        config = backfill.config_from_mapping(mapping)
+    except backfill.BackfillError as err:
+        return {"error": str(err)}
+    path = day_path if day_path is not None else drivestate.backfill_day_path()
+    day = today if today is not None else drivestate._day_string(time.time())
+    try:
+        used = backfill.read_used(path, day)
+    except (backfill.BackfillError, OSError) as err:
+        return {"error": f"backfill day count {path} is unreadable: {err}"}
+    return {
+        "enabled": config.enabled,
+        "min_free_slots": config.min_free_slots,
+        "max_per_pass": config.max_per_pass,
+        "max_per_day": config.max_per_day,
+        "classes": list(config.classes),
+        "require_green": config.require_green,
+        "used": used,
+        "cap": config.max_per_day,
+        "day": day,
+    }
+
+
 #: How many flagged tickets one `ticket-lint` row names before counting the rest.
 _SHOWN_TICKET_LINT = 5
 
@@ -2461,6 +2626,7 @@ def run_checks(env: Env, *, now: float | None = None) -> list[Check]:
             env.board_open_store,
             hold_label=env.held_label,
         ),
+        *check_backfill(env.backfill_view, env.journal_tail),
         *check_ticket_lint(env.board_open_store),
         *_check_readers(env.reader_errors),
         *check_quota(env.quota_view),
@@ -4369,6 +4535,7 @@ def production_env() -> Env:
         held_max_age_s=held_max_age_s,
         worker_stalled_max_age_s=worker_stalled_max_age_s,
         journal_tail=load_journal_tail(),
+        backfill_view=load_backfill_view(resolved),
         repo_maps=repo_maps,
         hub_url=hub_url or None,
         hub_auth=hub_auth,

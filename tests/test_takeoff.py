@@ -1322,6 +1322,20 @@ class TakeoffCase(unittest.TestCase):
         self.assertIn("forge.has_review_section", source)
         self.assertNotIn("gh.body_linked_issue_numbers", source)
         self.assertNotIn("gh.has_review_record", source)
+        self.assertNotIn("gh.body_text_outside_code", source)
+        self.assertNotIn("from korapy.github import gh", source)
+        self.assertNotIn("from korapy.github.gh import", source)
+
+    def test_body_prose_comes_from_the_neutral_reader(self):
+        source = inspect.getsource(takeoff)
+        self.assertIn("prose.body_text_outside_code", source)
+
+    def test_body_literal_escape_inside_a_fence_is_not_a_failure(self):
+        self.write_body(
+            f"Closes #{NUMBER}\n\n```\nliteral \\n stays in the fence\n```\n\n## Review\nok\n"
+        )
+        result = self.gate()
+        self.assertEqual(self.status(result, "body"), "ok")
 
     def test_settings_are_registered(self):
         self.assertEqual(settings.REGISTRY["checks.takeoff"].default, [])
