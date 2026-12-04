@@ -80,6 +80,30 @@ def priority_rank(priority) -> int:
     return 0
 
 
+def priority_class(labels, priority="", extra=None) -> str:
+    """The ticket's priority class from its labels and board rank. Pure.
+
+    The one resolver for a ticket's class: the board rank in `extra`
+    wins when present (the stored override), else the label-derived
+    `priority` (the `priority:*` rank the adapter derives through the
+    one order above), else the bare `low` label the review process
+    files its lows under, else "". A `priority:*` label always beats
+    the bare `low` label, so a ticket carrying both resolves to the
+    prefixed rank. Anything unreadable (no labels, a non-string
+    rank) reads empty, failing closed.
+    """
+    if isinstance(extra, dict):
+        board_rank = extra.get("priority")
+        if isinstance(board_rank, str) and board_rank:
+            return board_rank
+    if isinstance(priority, str) and priority:
+        return priority
+    for name in labels or ():
+        if isinstance(name, str) and name == "low":
+            return "low"
+    return ""
+
+
 class BootstrapLabel(NamedTuple):
     """One label `github setup` bootstraps: its name plus its description.
 
