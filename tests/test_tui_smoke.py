@@ -18,8 +18,8 @@ repeating the bare interval. A private-server case runs the
 binary inside a real tmux server (scratch socket, empty config),
 presses ``y`` on a Decision and proves ``tmux show-buffer``
 holds the ticket URL. A second private-server case sets
-``set-clipboard off`` and proves the prompt row says not
-confirmed while the buffer still holds the URL. A wedged-server
+``set-clipboard off`` and proves the prompt row says unverified
+while the buffer still holds the URL. A wedged-server
 case puts a ``sleep 30`` stub named ``tmux`` on PATH with
 ``$TMUX`` set and proves an Esc 0.1 s after ``y`` still quits
 through ``q`` in under 1.4 s, below the 1.5 s seam bound.
@@ -370,15 +370,15 @@ class TuiSmoke(unittest.TestCase):
             "the tmux buffer holds exactly the ticket URL",
         )
 
-    def test_y_inside_tmux_with_clipboard_off_says_not_confirmed(self):
-        """y inside tmux with set-clipboard off reads as not confirmed.
+    def test_y_inside_tmux_with_clipboard_off_says_unverified(self):
+        """y inside tmux with set-clipboard off reads as unverified.
 
         The binary runs in a pane of a real private tmux server
         (scratch socket, empty config) with ``set-clipboard off``;
         the session is created before ``window-size manual``.
         Pressing ``y`` on a Decision lands the ticket URL in
         ``tmux show-buffer`` (the buffer fills regardless), but the
-        prompt row names ``set-clipboard off: not confirmed``
+        prompt row names ``clipboard off: unverified``
         instead of claiming a copy. Skipped with a message when
         tmux is not installed.
         """
@@ -436,7 +436,7 @@ class TuiSmoke(unittest.TestCase):
         tmux_run("send-keys", "-t", "copy", "Enter")
         wait_for("Ticket URL: ", timeout_s=15)
         tmux_run("send-keys", "-t", "copy", "y")
-        wait_for("set-clipboard off: not confirmed", timeout_s=15)
+        wait_for("clipboard off: unverified", timeout_s=15)
         shown = tmux_run("show-buffer")
         self.assertEqual(shown.returncode, 0, f"show-buffer reads: {shown.stderr}")
         self.assertEqual(

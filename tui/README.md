@@ -56,20 +56,22 @@ without ever freezing keys; that route works with the stock
 `allow-passthrough off` plus `set-clipboard` set, on tmux 3.2 or
 newer (the `-w` flag needs 3.2). A `load-buffer` success also
 reads `tmux show-options -gv set-clipboard`: a server reporting
-`off` still reads as not confirmed. When the tmux route fails
+`off` still reads as unverified (`copied through tmux (clipboard
+off: unverified)`). When the tmux route fails
 the TUI still sends an OSC 52 sequence to the terminal (plain,
 then wrapped in tmux's DCS passthrough, which needs
 `allow-passthrough on`); outside tmux only the plain OSC 52
-send runs, and a send is never a confirmed copy. The prompt row
-says what happened (`copied through tmux`, `sent to the
-terminal (not confirmed)`, `tmux copy failed (<reason>); sent to
-the terminal, not confirmed`, `tmux did not answer`, or `copy
-failed` with the reason: `tmux is too old: needs 3.2 or newer`,
-`no clipboard route`); the line stays for ten seconds and
-clears on the next key. The same copying notes live in the `?`
-help overlay. The payload is exactly the shown URL, bounded at
-100 KB, and `tmux` is the one subprocess binary the TUI
-runs (see `docs/20-tui-dashboard.md`, section 2.1).
+send runs, and a send is never a verified copy. The prompt row
+says what happened (`copied through tmux`, `sent, unverified`,
+`tmux too old; sent, unverified`, `tmux did not answer; sent,
+unverified`, or `copy failed` with the reason: `tmux is too old:
+needs 3.2 or newer`, `no clipboard route`); the line stays for ten
+seconds and clears on the next key. Every status line fits in 80
+columns with a normal URL; a longer URL truncates at the draw
+layer, never the verdict words. The same copying notes live in
+the `?` help overlay. The payload is exactly the shown URL,
+bounded at 100 KB, and `tmux` is the one subprocess binary the
+TUI runs (see `docs/20-tui-dashboard.md`, section 2.1).
 
 ## Flags
 

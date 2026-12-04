@@ -253,12 +253,13 @@ When the
 tmux route fails the TUI still sends terminal OSC 52 writes
 (plain, then the DCS-wrapped passthrough, which needs
 `allow-passthrough` on); outside tmux only the plain OSC 52
-write runs, and a write is only ever a send, never a confirmed
+write runs, and a write is only ever a send, never a verified
 copy. Tmux owns the clipboard write on the first route, which
 works with the stock `allow-passthrough off` plus
 `set-clipboard` set on tmux 3.2 or newer (the `-w` flag needs
-3.2); a server reporting `set-clipboard off` still reads as not
-confirmed. A test pins this allowlist: no other spawn exists in
+3.2); a server reporting `set-clipboard off` still reads as
+unverified (`copied through tmux (clipboard off: unverified)`).
+A test pins this allowlist: no other spawn exists in
 `tui/src`.
 
 The filtered views (`/v1/agents`, `/v1/quota`, `/v1/capacity`,
@@ -524,7 +525,7 @@ from the one key table in section 6, rule 3):
 | `Ctrl-d`, `Ctrl-u`, PgDn, PgUp | half a screen down, half a screen up |
 | `Tab`, `Shift-Tab`, `h`, `l` | move pane focus (Needs you, Running now, Peek, Limits) |
 | `Enter` | open what the row names: a needs-you item with an agent row jumps to it first (`Enter open`); an item with no agent row opens the detail view (`Enter details`); a limit item parks on Limits (`Enter limits`); where Enter does nothing the hint bar names no Enter; an agent row opens the full-screen agent view |
-| `y` | yank the selected ticket's URL (the ticket URL the server sends, else the dashboard URL under the polled address): inside tmux through `tmux load-buffer -w -` on a worker thread (needs tmux 3.2 or newer with `set-clipboard` set), else through an OSC 52 send; the prompt row flashes the outcome (`copied through tmux`, `sent to the terminal (not confirmed)`, `tmux copy failed (<reason>); sent to the terminal, not confirmed`, `tmux did not answer`, or `copy failed` with the reason) for ten seconds |
+| `y` | yank the selected ticket's URL (the ticket URL the server sends, else the dashboard URL under the polled address): inside tmux through `tmux load-buffer -w -` on a worker thread (needs tmux 3.2 or newer with `set-clipboard` set), else through an OSC 52 send; the prompt row flashes the outcome (`copied through tmux`, `sent, unverified`, `tmux too old; sent, unverified`, `tmux did not answer; sent, unverified`, or `copy failed` with the reason) for ten seconds |
 | `Esc` | close overlays, the agent view and the detail view; never quits |
 | `p` | pin or unpin peek to the selected row (`following`, else `paused, G to follow`) |
 | `za` | fold or unfold the ended rows |

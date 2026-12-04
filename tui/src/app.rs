@@ -402,12 +402,12 @@ fn update_event(app: &mut App, event: Event) -> Vec<Effect> {
     }
 }
 
-/// The prompt-row line for a finished copy: the confirmed tmux
-/// word plus the URL when tmux owned it, the send word (never a
-/// copy word) plus the URL when bytes went out unconfirmed, the
-/// failure lead plus the reason when nothing went out. Pure, so
-/// the core and its tests share it with the loop, which only
-/// performs the copy.
+/// The prompt-row line for a finished copy: the tmux word plus
+/// the URL when tmux owned it, the send word (never a copy word)
+/// plus the URL when bytes went out unverified, the failure lead
+/// plus the reason when nothing went out. Pure, so the core and
+/// its tests share it with the loop, which only performs the
+/// copy.
 fn copy_status_line(url: &str, outcome: &CopyOutcome) -> String {
     match outcome {
         CopyOutcome::ViaTmux => words::copied_line(words::COPIED_THROUGH_TMUX, url),
@@ -415,11 +415,13 @@ fn copy_status_line(url: &str, outcome: &CopyOutcome) -> String {
         CopyOutcome::SentToTerminal => words::sent_line(url),
         // A failed tmux route beside a terminal send names both
         // steps, so the line never claims a copy it cannot prove.
-        // Only the two tmux reasons arise here; the rest read
-        // through verbatim so no reason ever renders empty.
+        // The combined line uses the short too-old word so the
+        // whole outcome fits in 80 columns; only the two tmux
+        // reasons arise here, the rest read through verbatim so no
+        // reason ever renders empty.
         CopyOutcome::TmuxFailedSentToTerminal(reason) => {
             let why = match reason {
-                CopyReason::TmuxTooOld => words::COPY_TMUX_TOO_OLD,
+                CopyReason::TmuxTooOld => words::TMUX_TOO_OLD_SHORT,
                 CopyReason::TmuxNoAnswer => words::TMUX_DID_NOT_ANSWER,
                 CopyReason::NoRoute => words::COPY_NO_ROUTE,
                 CopyReason::TooLarge => words::COPY_TOO_LARGE,
@@ -1509,7 +1511,7 @@ mod tests {
         );
         assert_eq!(
             app.prompt_line().as_deref(),
-            Some("sent to the terminal (not confirmed): http://127.0.0.1:8420/#/t/repo-a/38")
+            Some("sent, unverified: http://127.0.0.1:8420/#/t/repo-a/38")
         );
         for _ in 0..9 {
             update(&mut app, Event::Tick { now_epoch_s: 0 });
@@ -1534,10 +1536,10 @@ mod tests {
     #[test]
     fn copy_done_flashes_every_outcome_with_its_word() {
         // Every outcome lands on the prompt row in a word from
-        // `words`: the confirmed tmux copy with the URL, every
-        // send with its not-confirmed word and the URL, every
-        // failure with its reason, so no copy ever reads as
-        // silent and no send ever reads as confirmed.
+        // `words`: the tmux copy with the URL, every send with
+        // its unverified word and the URL, every failure with its
+        // reason, so no copy ever reads as silent and no send
+        // ever reads as verified.
         use crate::clipboard::{CopyOutcome, CopyReason};
         let mut app = app_with_snapshot();
         let url = "https://example.com/repo-a/38".to_string();
@@ -1548,19 +1550,19 @@ mod tests {
             ),
             (
                 CopyOutcome::ViaTmuxClipboardOff,
-                "copied through tmux (set-clipboard off: not confirmed): https://example.com/repo-a/38",
+                "copied through tmux (clipboard off: unverified): https://example.com/repo-a/38",
             ),
             (
                 CopyOutcome::SentToTerminal,
-                "sent to the terminal (not confirmed): https://example.com/repo-a/38",
+                "sent, unverified: https://example.com/repo-a/38",
             ),
             (
                 CopyOutcome::TmuxFailedSentToTerminal(CopyReason::TmuxTooOld),
-                "tmux copy failed (tmux is too old: needs 3.2 or newer); sent to the terminal (not confirmed): https://example.com/repo-a/38",
+                "tmux too old; sent, unverified: https://example.com/repo-a/38",
             ),
             (
                 CopyOutcome::TmuxFailedSentToTerminal(CopyReason::TmuxNoAnswer),
-                "tmux copy failed (tmux did not answer); sent to the terminal (not confirmed): https://example.com/repo-a/38",
+                "tmux did not answer; sent, unverified: https://example.com/repo-a/38",
             ),
             (
                 CopyOutcome::Failed(CopyReason::TmuxTooOld),

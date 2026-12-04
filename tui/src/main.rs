@@ -1018,7 +1018,7 @@ mod tests {
     }
 
     /// The setting answer behind a blocked load: external, so the
-    /// copy confirms once the wait ends.
+    /// copy lands as a tmux copy once the wait ends.
     fn external_setting() -> std::io::Result<String> {
         Ok("external".to_string())
     }

@@ -13,10 +13,10 @@
 //! sequence goes to the terminal, then the same sequence wrapped
 //! in tmux's DCS passthrough (which needs `allow-passthrough`
 //! on). Outside tmux only the plain OSC 52 sequence goes out. A
-//! terminal write is a send, never a confirmed copy: only a
+//! terminal write is a send, never a verified copy: only a
 //! `load-buffer` exit of 0 reads as `copied through tmux` (and a
-//! server reporting `set-clipboard off` still reads as not
-//! confirmed). The command runners arrive injected so tests never
+//! server reporting `set-clipboard off` still reads as
+//! unverified). The command runners arrive injected so tests never
 //! run a real `tmux` or write to the real terminal; `main` passes
 //! the real ones.
 
@@ -28,7 +28,8 @@ pub const COPY_MAX_BYTES: usize = 100 * 1024;
 
 /// How one copy went: the status line names it in a word from
 /// `words`, so a copy never reads as silent. Only a `load-buffer`
-/// exit of 0 is a confirmed copy; every terminal write is a send.
+/// exit of 0 is a copy the status claims; every terminal write is
+/// a send.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CopyOutcome {
     /// `tmux load-buffer -w -` exited 0 and the server does not
@@ -36,15 +37,15 @@ pub enum CopyOutcome {
     ViaTmux,
     /// `tmux load-buffer -w -` exited 0 but the server reports
     /// `set-clipboard off`: the buffer holds the URL, yet no
-    /// terminal is told, so the line says not confirmed.
+    /// terminal is told, so the line says unverified.
     ViaTmuxClipboardOff,
-    /// Outside tmux the plain OSC 52 sequence went out: sent, not
-    /// confirmed.
+    /// Outside tmux the plain OSC 52 sequence went out: sent,
+    /// unverified.
     SentToTerminal,
     /// Inside tmux the `load-buffer` route failed for the carried
     /// reason, then the terminal sends went out (plain, then the
-    /// DCS wrap): sent, not confirmed. Both steps ride the status
-    /// line, so a failed tmux copy never reads as confirmed.
+    /// DCS wrap): sent, unverified. Both steps ride the status
+    /// line, so a failed tmux copy never reads as verified.
     TmuxFailedSentToTerminal(CopyReason),
     /// Nothing was sent; the status line carries the reason.
     Failed(CopyReason),
@@ -120,9 +121,9 @@ fn tmux_failure_reason(error: &io::Error) -> CopyReason {
 }
 
 /// Whether the server's `set-clipboard` reads as off: only the
-/// literal `off` downgrades a `load-buffer` success to not
-/// confirmed. Anything else (external, on, an empty read, a failed
-/// query) keeps the confirmed copy.
+/// literal `off` downgrades a `load-buffer` success to unverified.
+/// Anything else (external, on, an empty read, a failed query)
+/// keeps the claimed copy.
 fn clipboard_is_off(setting: &Result<String, io::Error>) -> bool {
     matches!(setting, Ok(value) if value.trim() == "off")
 }
@@ -132,14 +133,14 @@ fn clipboard_is_off(setting: &Result<String, io::Error>) -> bool {
 /// When `in_tmux` holds, the text goes to `run_load` first (the
 /// real one pipes it into `tmux load-buffer -w -` on stdin). On
 /// success `read_clipboard` (the real one asks the server for
-/// `set-clipboard`) decides confirmed from off; on failure the
-/// plain OSC 52 sequence goes to `write_terminal`, then the
-/// DCS-wrapped one, and the outcome names both steps. Otherwise
-/// only the plain OSC 52 sequence goes to `write_terminal`. A
-/// write is a send, never a confirmed copy. An invalid payload
-/// copies nothing and the runners stay untouched, so nothing is
-/// ever spawned or written for it. Pure over the injected
-/// runners: tests pass fakes.
+/// `set-clipboard`) tells a claimed copy from an unverified one;
+/// on failure the plain OSC 52 sequence goes to `write_terminal`,
+/// then the DCS-wrapped one, and the outcome names both steps.
+/// Otherwise only the plain OSC 52 sequence goes to
+/// `write_terminal`. A write is a send, never a verified copy. An
+/// invalid payload copies nothing and the runners stay untouched,
+/// so nothing is ever spawned or written for it. Pure over the
+/// injected runners: tests pass fakes.
 pub fn copy_to_clipboard(
     text: &str,
     in_tmux: bool,
@@ -180,7 +181,7 @@ pub fn copy_to_clipboard(
 /// How long the clipboard seam waits for `tmux` to exit before
 /// giving up on it: a wedged server must fail the route, never
 /// stall the caller. The copy itself runs off the UI thread, so
-/// this bound only caps how long a `y` stays unconfirmed.
+/// this bound only caps how long a `y` stays without an answer.
 pub const TMUX_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
 
 /// The argv forms the one seam runs: `load-buffer` owns the copy,
@@ -289,7 +290,7 @@ pub fn run_tmux_load_buffer(text: &str) -> io::Result<()> {
 
 /// Ask the server for `set-clipboard` (`tmux show-options -gv
 /// set-clipboard`), read only after a `load-buffer` success, so a
-/// server reporting `off` still reads as not confirmed. `main`
+/// server reporting `off` still reads as unverified. `main`
 /// passes this as the `read_clipboard` runner; tests inject fakes
 /// instead.
 pub fn tmux_clipboard_setting() -> io::Result<String> {
@@ -514,12 +515,12 @@ mod tests {
     }
 
     #[test]
-    fn outside_tmux_a_send_is_never_a_confirmed_copy() {
+    fn outside_tmux_a_send_is_never_a_verified_copy() {
         let fakes = Fakes::succeeding();
         assert_eq!(
             fakes.copy("https://example.com/repo-a/38", false),
             CopyOutcome::SentToTerminal,
-            "an OSC 52 write is a send, never a confirmed copy"
+            "an OSC 52 write is a send, never a verified copy"
         );
         assert_eq!(fakes.load_calls.get(), 0, "no tmux spawn outside tmux");
         assert_eq!(fakes.setting_calls.get(), 0, "no setting read outside tmux");
@@ -561,7 +562,7 @@ mod tests {
     }
 
     #[test]
-    fn inside_tmux_a_failed_setting_query_keeps_the_confirmed_copy() {
+    fn inside_tmux_a_failed_setting_query_keeps_the_claimed_copy() {
         let mut fakes = Fakes::succeeding();
         fakes.setting = Err(());
         assert_eq!(
@@ -572,13 +573,13 @@ mod tests {
     }
 
     #[test]
-    fn inside_tmux_set_clipboard_off_reads_as_not_confirmed() {
+    fn inside_tmux_set_clipboard_off_reads_as_unverified() {
         let mut fakes = Fakes::succeeding();
         fakes.setting = Ok("off".to_string());
         assert_eq!(
             fakes.copy("https://example.com/repo-a/38", true),
             CopyOutcome::ViaTmuxClipboardOff,
-            "a buffer nobody forwards is not a confirmed copy"
+            "a buffer nobody forwards is not a verified copy"
         );
         assert_eq!(
             fakes.terminal_calls.get(),
@@ -689,7 +690,7 @@ mod tests {
     #[test]
     fn a_fake_old_tmux_never_reads_as_copied() {
         // The review's failing case: a tmux that exits 1 (an old
-        // one, without `-w`) must end in a not-confirmed word,
+        // one, without `-w`) must end in an unverified word,
         // never in a copy word.
         let mut fakes = Fakes::succeeding();
         fakes.load_ok = false;
@@ -697,7 +698,7 @@ mod tests {
         assert_ne!(
             outcome,
             CopyOutcome::ViaTmux,
-            "no confirmed copy off a refusal"
+            "no verified copy off a refusal"
         );
         assert_ne!(
             outcome,
@@ -707,7 +708,7 @@ mod tests {
         let line = match &outcome {
             CopyOutcome::TmuxFailedSentToTerminal(reason) => match reason {
                 CopyReason::TmuxTooOld => {
-                    crate::words::tmux_failed_sent_line(crate::words::COPY_TMUX_TOO_OLD, "u")
+                    crate::words::tmux_failed_sent_line(crate::words::TMUX_TOO_OLD_SHORT, "u")
                 }
                 CopyReason::TmuxNoAnswer => {
                     crate::words::tmux_failed_sent_line(crate::words::TMUX_DID_NOT_ANSWER, "u")
@@ -717,8 +718,8 @@ mod tests {
             other => panic!("an old tmux sends after failing, got {other:?}"),
         };
         assert!(
-            line.contains("not confirmed"),
-            "the old-tmux line says not confirmed, got {line:?}"
+            line.contains("unverified"),
+            "the old-tmux line says unverified, got {line:?}"
         );
         assert!(
             !line.contains(crate::words::COPIED_THROUGH_TMUX),

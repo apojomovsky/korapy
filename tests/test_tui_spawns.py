@@ -171,7 +171,10 @@ class TuiSpawnAllowlist(unittest.TestCase):
             "set-clipboard",
             "tmux 3.2",
             "copied through tmux",
-            "sent to the terminal (not confirmed)",
+            "sent, unverified",
+            "tmux too old; sent, unverified",
+            "tmux did not answer; sent, unverified",
+            "clipboard off: unverified",
             "tmux did not answer",
             "copy failed",
         ):

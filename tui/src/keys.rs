@@ -540,12 +540,12 @@ pub fn help_text() -> String {
     // pipes the URL into `tmux load-buffer -w -` (needs tmux 3.2
     // or newer with `set-clipboard` set so tmux owns the
     // clipboard); a terminal write is only ever sent, never a
-    // confirmed copy, and a silent tmux reports `tmux did not
+    // verified copy, and a silent tmux reports `tmux did not
     // answer`. The prompt row says which step won.
     let mut out =
         String::from("Copy: `y` pipes the URL into `tmux load-buffer -w -` inside tmux\n");
     out.push_str(" (tmux 3.2 or newer, `set-clipboard` set), else an OSC 52 send\n");
-    out.push_str(" (sent, never confirmed; `tmux did not answer` when wedged)\n");
+    out.push_str(" (sent, unverified; `tmux did not answer` when wedged)\n");
     out.push_str("Help: every version 1 key (Esc closes, never quits)\n");
     for binding in KEY_TABLE {
         out.push_str(&format!(" {:<10} {}\n", binding.key, binding.help));
