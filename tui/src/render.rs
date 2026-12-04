@@ -16,7 +16,7 @@ use ratatui::widgets::{Paragraph, Wrap};
 use ratatui::Terminal;
 
 use crate::app::{App, Footer};
-use crate::layout::{Breakpoint, breakpoint};
+use crate::layout::{breakpoint, Breakpoint};
 use crate::model::Snapshot;
 use crate::theme::{self, Theme, Tone};
 use crate::words;
@@ -1832,9 +1832,12 @@ mod tests {
             .next()
             .unwrap_or_default()
             .to_string();
-        assert_eq!(
-            first.trim_end(),
-            "host-1  data as of 19:42:16, 3 s old",
+        assert!(
+            first.starts_with("host-1  data as of 19:42:16, 3 s old"),
+            "the as-of title redraws, got {first:?}"
+        );
+        assert!(
+            !first.contains("retrying") && !first.contains("Cannot reach"),
             "no cold tail survives recovery, got {first:?}"
         );
     }
@@ -1877,9 +1880,12 @@ mod tests {
             .next()
             .unwrap_or_default()
             .to_string();
-        assert_eq!(
-            first.trim_end(),
-            "host-1  data as of 19:42:16, 3 s old",
+        assert!(
+            first.starts_with("host-1  data as of 19:42:16, 3 s old"),
+            "the as-of title redraws, got {first:?}"
+        );
+        assert!(
+            !first.contains("Cannot reach"),
             "no down tail survives recovery, got {first:?}"
         );
     }
@@ -1923,12 +1929,14 @@ mod tests {
             "",
         )
         .join("\n");
+        // The fold count rides the pair bottom border, cut with the
+        // shared marker where the labels crowd it at 80 columns.
         assert!(
-            text.contains("1 ended"),
+            text.contains("1 end"),
             "the folded ended rows read as one line, got {text:?}"
         );
         assert!(
-            out.contains("1 ended"),
+            out.contains("1 end"),
             "the buffer keeps the folded line, got {out:?}"
         );
         check_screen("home-80x24-folded-unicode.txt", &out);
@@ -1948,8 +1956,15 @@ mod tests {
         app.footer = Some(Footer::Ok { age_s: 3 });
         app.selected = Some("agent-b2".to_string());
         app.peek.open = true;
+        // Peek focus only parks where the pane draws: below 120
+        // columns `p` opens the pane while focus stays on the
+        // tables, so the screen keeps its one focus rule.
         app.home = HomeState {
-            focus: crate::layout::Pane::Peek,
+            focus: if width >= 120 {
+                crate::layout::Pane::Peek
+            } else {
+                crate::layout::Pane::Agents
+            },
             ..HomeState::default()
         };
         app.peek.shown = Some(crate::peek::PeekTarget {
@@ -1978,15 +1993,15 @@ mod tests {
         let mut terminal = backend(width, height);
         draw_home(&mut terminal, &app, ascii).unwrap();
         let out = rendered(&terminal);
-        // The lists size first: their markers and the peek title hold
-        // at every width. The peek body shows where the lists leave
-        // rows for it (80x24 and 120x40); at 60x20 the lists keep
-        // every head and all but one agent row, and the title carries
-        // the pane with one line.
+        // The lists size first: their markers hold at every width.
+        // Peek draws below the tables at 120 columns and up; below
+        // that it is not drawn, while focus and selection keep
+        // working on the tables.
         for marker in [
             "7 things need you (2 running, 1 waiting, 1 held).",
             "data as of 19:42:16, 3 s old",
-            "Peek: repo-b#7 worker running m1 (following)",
+            "Needs you",
+            "Running now",
         ] {
             let head = truncate_line(marker, width, ascii);
             assert!(
@@ -1994,8 +2009,9 @@ mod tests {
                 "{name}: the buffer keeps {head:?}, got {out:?}"
             );
         }
-        if width >= 80 {
+        if width >= 120 {
             for marker in [
+                "Peek: repo-b#7 worker running m1 (following)",
                 "19:40:00 curve summary written",
                 "Older lines are in the session file.",
             ] {
@@ -2005,14 +2021,11 @@ mod tests {
                     "{name}: the buffer keeps {head:?}, got {out:?}"
                 );
             }
-            // The open pane takes what is left: Needs you and Running
-            // now keep their rows beside and above it.
-            for marker in ["Needs you", "Running now"] {
-                assert!(
-                    out.contains(marker),
-                    "{name}: the lists keep their rows, got {out:?}"
-                );
-            }
+        } else {
+            assert!(
+                !out.contains("Peek: repo-"),
+                "{name}: no peek below 120 columns, got {out:?}"
+            );
         }
         assert!(
             out.contains("Tab") && out.contains('?'),
@@ -2035,8 +2048,15 @@ mod tests {
         app.footer = Some(Footer::Ok { age_s: 3 });
         app.selected = Some("agent-b2".to_string());
         app.peek.open = true;
+        // Peek focus only parks where the pane draws: below 120
+        // columns `p` opens the pane while focus stays on the
+        // tables, so the screen keeps its one focus rule.
         app.home = HomeState {
-            focus: crate::layout::Pane::Peek,
+            focus: if width >= 120 {
+                crate::layout::Pane::Peek
+            } else {
+                crate::layout::Pane::Agents
+            },
             ..HomeState::default()
         };
         app.peek.shown = Some(crate::peek::PeekTarget {
@@ -2057,10 +2077,24 @@ mod tests {
         let mut terminal = backend(width, height);
         draw_home(&mut terminal, &app, ascii).unwrap();
         let out = rendered(&terminal);
-        for marker in ["Needs you", "Running now", "Peek: repo-b#7"] {
+        // The lists size first and keep their rows; the long peek
+        // takes only what is left below the tables at 120 columns
+        // and up, and is not drawn below that.
+        for marker in ["Needs you", "Running now"] {
             assert!(
                 out.contains(marker),
                 "{name}: the lists keep their rows beside the long peek, got {out:?}"
+            );
+        }
+        if width >= 120 {
+            assert!(
+                out.contains("Peek: repo-b#7"),
+                "{name}: the long peek draws at 120 columns, got {out:?}"
+            );
+        } else {
+            assert!(
+                !out.contains("Peek: repo-"),
+                "{name}: no peek below 120 columns, got {out:?}"
             );
         }
         check_screen(name, &out);
@@ -2709,7 +2743,18 @@ mod tests {
         app.snapshot = Some(fixture_snapshot());
         app.footer = Some(Footer::Ok { age_s: 3 });
         app.selected = Some("agent-b2".to_string());
-        let mut terminal = backend(80, 24);
+        let mut terminal = backend(120, 40);
+        // The pane draws at 120 columns and up: size there first so
+        // the open pane draws and polls.
+        step(
+            &mut app,
+            Event::Resize {
+                width: 120,
+                height: 40,
+            },
+            &mut terminal,
+            false,
+        );
         assert_eq!(
             crate::peek::ask_for(&app),
             None,

@@ -229,6 +229,9 @@ pub struct LimitRow {
     pub note: String,
     /// How the cells span the table columns.
     pub span: LimitSpan,
+    /// The row tone: neutral, unless the server marks the provider
+    /// low or exhausted.
+    pub tone: crate::theme::Tone,
 }
 
 /// How one Limits row spans the table columns.
@@ -278,20 +281,28 @@ pub fn table_rows(snapshot: &Snapshot, ascii: bool, wide: bool) -> Vec<LimitRow>
             String::new()
         };
         let bar = format!(
-            "{} {}{old}",
+            "{} {}",
             meter_bar(meter.used, tick, ascii),
             pct_text(meter.used)
         );
         let (reading, note) = if wide {
-            (bar, meter.window.clone())
+            (format!("{bar}{old}"), meter.window.clone())
         } else {
-            (format!("{} {}", bar, meter.window), String::new())
+            (format!("{bar} {}{old}", meter.window), String::new())
+        };
+        // Meters stay neutral unless the server marks the provider
+        // low or exhausted; the tone never comes from a threshold.
+        let tone = match meter_tone(meter.state.as_deref()) {
+            Some("low") => crate::theme::Tone::Warn,
+            Some("exhausted") => crate::theme::Tone::Err,
+            _ => crate::theme::Tone::Text,
         };
         rows.push(LimitRow {
             name,
             reading,
             note,
             span: LimitSpan::Cells,
+            tone,
         });
     }
     let sentences = card_rows(snapshot, !meters.is_empty());
@@ -306,6 +317,7 @@ pub fn table_rows(snapshot: &Snapshot, ascii: bool, wide: bool) -> Vec<LimitRow>
             } else {
                 LimitSpan::Cells
             },
+            tone: crate::theme::Tone::Text,
         });
     }
     if let Some(starts) = starts_line(snapshot) {
@@ -314,6 +326,7 @@ pub fn table_rows(snapshot: &Snapshot, ascii: bool, wide: bool) -> Vec<LimitRow>
             reading: starts,
             note: String::new(),
             span: LimitSpan::All,
+            tone: crate::theme::Tone::Text,
         });
     }
     rows
@@ -375,10 +388,7 @@ fn card_rows(snapshot: &Snapshot, meter_drawn: bool) -> [(String, String); 4] {
 /// One card's reading: its sentence, its data-problem note when the
 /// backing source is unreadable, or the no-reading value. Never an
 /// error and never a guessed number.
-fn sentence_or_note(
-    sentence: Option<String>,
-    missing: Option<(String, Option<String>)>,
-) -> String {
+fn sentence_or_note(sentence: Option<String>, missing: Option<(String, Option<String>)>) -> String {
     if let Some(text) = sentence {
         if !text.is_empty() {
             return text;
@@ -514,8 +524,15 @@ mod t4_tests {
             "disk sentence"
         );
         assert!(
-            rows.iter().all(|row| row.span == LimitSpan::Cells),
+            rows.iter()
+                .filter(|row| !row.name.is_empty())
+                .all(|row| row.span == LimitSpan::Cells),
             "narrow sentences read one cell per column, got {rows:?}"
+        );
+        assert_eq!(
+            rows.iter().filter(|row| row.span == LimitSpan::All).count(),
+            1,
+            "only the starts line spans every column, got {rows:?}"
         );
         let wide = table_rows(&doc, false, true);
         assert!(
@@ -595,7 +612,10 @@ mod t4_tests {
         assert_eq!(rows[1].name, "^ provider-b");
         assert_eq!(rows[1].reading, "########:. 88% daily, old data");
         let wide = table_rows(&doc, false, true);
-        assert_eq!(wide[0].reading, "\u{2588}\u{2588}\u{2588}\u{2588}\u{2591}\u{2591}\u{2591}\u{2591}\u{254e}\u{2591} 42%");
+        assert_eq!(
+            wide[0].reading,
+            "\u{2588}\u{2588}\u{2588}\u{2588}\u{2591}\u{2591}\u{2591}\u{2591}\u{254e}\u{2591} 42%"
+        );
         assert_eq!(wide[0].note, "weekly");
     }
 
@@ -666,7 +686,9 @@ mod t4_tests {
         let doc: Snapshot = serde_json::from_value(value).expect("windowless parses");
         let rows = table_rows(&doc, false, false);
         assert_eq!(
-            rows.iter().filter(|row| row.span == LimitSpan::Cells && row.name.contains("provider")).count(),
+            rows.iter()
+                .filter(|row| row.span == LimitSpan::Cells && row.name.contains("provider-"))
+                .count(),
             1,
             "only the readable provider meters, got {rows:?}"
         );
@@ -681,15 +703,11 @@ mod t4_tests {
         let doc: Snapshot = serde_json::from_value(value).expect("two windows parse");
         let narrow = table_rows(&doc, false, false);
         assert!(
-            narrow
-                .iter()
-                .any(|row| row.reading.contains("daily")),
+            narrow.iter().any(|row| row.reading.contains("daily")),
             "the window rides the reading below 120, got {narrow:?}"
         );
         assert!(
-            narrow
-                .iter()
-                .any(|row| row.reading.contains("weekly")),
+            narrow.iter().any(|row| row.reading.contains("weekly")),
             "every window reads its own row, got {narrow:?}"
         );
         let wide = table_rows(&doc, false, true);
@@ -713,9 +731,7 @@ mod t4_tests {
             .collect::<Vec<_>>();
         assert!(!meters.is_empty(), "meters still draw, got {rows:?}");
         assert!(
-            meters
-                .iter()
-                .all(|row| !row.reading.contains('\u{254e}')),
+            meters.iter().all(|row| !row.reading.contains('\u{254e}')),
             "no tick sent means no tick drawn, got {rows:?}"
         );
     }
@@ -800,9 +816,7 @@ mod t4_tests {
             .collect::<Vec<_>>();
         assert_eq!(meters.len(), 2, "bars need no limits card, got {rows:?}");
         assert!(
-            meters
-                .iter()
-                .all(|row| !row.reading.contains('\u{254e}')),
+            meters.iter().all(|row| !row.reading.contains('\u{254e}')),
             "no tick without the limits card, got {rows:?}"
         );
     }

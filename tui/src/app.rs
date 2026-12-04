@@ -1603,30 +1603,22 @@ mod tests {
 
     #[test]
     fn enter_on_a_limit_item_stays_put_when_limits_draws_nothing() {
-        // The overflow mirror of the Tab skip: thirty extra agent
-        // rows at 100x10 leave the body no Limits rows, so Enter
-        // stays on Needs you instead of parking focus where no
-        // title, rule and row can show.
+        // At 40x12 the narrow cascade leaves Limits its chrome
+        // only, with no row to park on, so Enter stays on Needs you
+        // instead of parking focus where no title, rule and row can
+        // show.
         use crate::layout::Pane;
         use crate::model::{AgentRow, Section};
         let mut app = app_with_snapshot();
         let mut doc = limit_snapshot();
-        let mut agents = vec![AgentRow {
+        doc.agents = Some(Section::Data(vec![AgentRow {
             id: Some("agent-a9".to_string()),
             status: Some("running".to_string()),
             ..Default::default()
-        }];
-        for n in 0..30 {
-            agents.push(AgentRow {
-                id: Some(format!("agent-overflow-{n}")),
-                status: Some("running".to_string()),
-                ..Default::default()
-            });
-        }
-        doc.agents = Some(Section::Data(agents));
+        }]));
         app.snapshot = Some(doc);
-        app.home.view_width = 100;
-        app.home.view_height = 10;
+        app.home.view_width = 40;
+        app.home.view_height = 12;
         assert!(!crate::home::limits_takes_focus(
             &app.home,
             app.snapshot.as_ref(),
@@ -2102,6 +2094,9 @@ mod tests {
         app.snapshot = Some(snapshot_with_agent("agent-a9", "repo-a", 41, "worker"));
         app.peek.open = true;
         app.home.focus = Pane::Peek;
+        // The pane polls where it draws: size to the drawn pane.
+        app.home.view_width = 120;
+        app.home.view_height = 40;
         let effects = press(&mut app, "r");
         assert_eq!(effects.len(), 2);
         assert_eq!(effects[0], Effect::FetchSnapshot);
@@ -2408,6 +2403,18 @@ mod tests {
         // Ended rows fold by default; `za` unfolds them, `za` again
         // folds them back.
         let mut app = app_with_snapshot();
+        // The peek pane draws at 120 columns and up, so the focus
+        // walk sizes there.
+        assert_eq!(
+            update(
+                &mut app,
+                Event::Resize {
+                    width: 120,
+                    height: 40
+                }
+            ),
+            Vec::new()
+        );
         assert!(app.peek.following, "peek follows the selection by default");
         assert!(!app.peek.open, "the pane opens on `p`, not by default");
         assert!(app.home.fold_ended, "ended rows fold by default");
@@ -2438,6 +2445,18 @@ mod tests {
         // focus never parks where no pane shows.
         use crate::layout::Pane;
         let mut app = app_with_snapshot();
+        // The peek pane draws at 120 columns and up, so the focus
+        // walk sizes there.
+        assert_eq!(
+            update(
+                &mut app,
+                Event::Resize {
+                    width: 120,
+                    height: 40
+                }
+            ),
+            Vec::new()
+        );
         assert_eq!(app.home.focus, Pane::NeedsYou);
         assert_eq!(press(&mut app, "g"), Vec::new());
         assert_eq!(app.keys.prefix, Some('g'));
@@ -2463,6 +2482,18 @@ mod tests {
         // is the view.
         use crate::layout::Pane;
         let mut app = app_with_snapshot();
+        // The peek pane draws at 120 columns and up, so the focus
+        // walk sizes there.
+        assert_eq!(
+            update(
+                &mut app,
+                Event::Resize {
+                    width: 120,
+                    height: 40
+                }
+            ),
+            Vec::new()
+        );
         assert_eq!(press(&mut app, "p"), Vec::new());
         assert_eq!(app.home.focus, Pane::Peek);
         assert_eq!(press(&mut app, "Esc"), Vec::new());
@@ -2516,6 +2547,9 @@ mod tests {
         };
         app.home.focus = Pane::Agents;
         app.home.fold_ended = false;
+        // The pane polls where it draws: size to the drawn pane.
+        app.home.view_width = 120;
+        app.home.view_height = 40;
         assert_eq!(press(&mut app, "p"), Vec::new());
         assert!(app.peek.open);
         assert_eq!(press(&mut app, "Esc"), Vec::new());
@@ -2571,11 +2605,24 @@ mod tests {
 
     #[test]
     fn running_now_keeps_its_mark_while_peek_holds_focus() {
-        // The selection mark stays on the selected Running-now row
+        // The reverse bar stays on the selected Running-now row
         // while the Peek pane holds focus, so the open peek still
-        // reads as following the marked row.
+        // reads as following the selected row. Rows never carry a
+        // mark; the draw path reverses the selected row instead.
+        use crate::home::{HomeFrame, LineRole, TableTag};
         use crate::layout::Pane;
         use crate::model::{AgentRow, Section};
+        fn selected_rows(frame: &HomeFrame) -> Vec<String> {
+            frame
+                .body
+                .iter()
+                .flat_map(|line| line.halves.iter())
+                .filter(|half| {
+                    half.table == TableTag::Agents && half.role == LineRole::Row && half.selected
+                })
+                .map(|half| half.text.clone())
+                .collect()
+        }
         let rows = vec![AgentRow {
             id: Some("agent-a9".to_string()),
             repo: Some("repo-a".to_string()),
@@ -2591,13 +2638,32 @@ mod tests {
         for focus in [Pane::Agents, Pane::Peek] {
             let state = crate::home::HomeState {
                 focus,
+                view_width: 120,
+                view_height: 40,
                 ..crate::home::HomeState::default()
             };
-            let block =
-                crate::home::home_agents_block(&state, &doc, Some("agent-a9"), None, false, false);
+            let frame = crate::home::home_frame(
+                &state,
+                Some(&doc),
+                Some("agent-a9"),
+                0,
+                false,
+                None,
+                120,
+                40,
+                false,
+                &[],
+                "",
+            );
+            let selected = selected_rows(&frame);
+            assert_eq!(
+                selected.len(),
+                1,
+                "{focus:?} keeps the selection, got {selected:?}"
+            );
             assert!(
-                block.iter().any(|line| line.starts_with('>')),
-                "{focus:?} keeps the selection mark, got {block:?}"
+                selected[0].contains("repo-a#41"),
+                "{focus:?} selects the selected row, got {selected:?}"
             );
         }
     }

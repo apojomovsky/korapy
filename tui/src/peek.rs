@@ -349,9 +349,7 @@ pub fn ask_for(app: &App) -> Option<PeekTarget> {
     // that it draws no poll while focus and selection keep working
     // on the tables. The agent view keeps its own full-screen pane
     // at every width.
-    if app.screen == crate::app::Screen::Home
-        && !crate::ledger::peek_draws(app.home.view_width)
-    {
+    if app.screen == crate::app::Screen::Home && !crate::ledger::peek_draws(app.home.view_width) {
         return None;
     }
     resolve_target(app.snapshot.as_ref(), app.selected.as_deref(), &app.peek)
@@ -887,7 +885,11 @@ mod tests {
         let mut app = App::default();
         app.screen = screen;
         app.home.focus = crate::layout::Pane::Peek;
-        // The pane is open: `p` opened it and moved focus to it.
+        // The pane is open: `p` opened it and moved focus to it. The
+        // Home pane draws at 120 columns and up, so the helper sizes
+        // there; the agent view draws at every width.
+        app.home.view_width = 120;
+        app.home.view_height = 40;
         app.peek.open = true;
         app.snapshot = Some(snapshot_with(vec![agent_row(
             "agent-a9", "repo-a", 41, "worker",
@@ -914,6 +916,26 @@ mod tests {
         let mut closed_agent = app_with_selection_on(Screen::Agent);
         closed_agent.peek.open = false;
         assert_eq!(ask_for(&closed_agent), None);
+    }
+
+    #[test]
+    fn ask_below_120_columns_stays_quiet_on_home_only() {
+        // The Home pane draws at 120 columns and up: below that an
+        // open pane draws no poll while focus and selection keep
+        // working on the tables. The agent view keeps its own
+        // full-screen pane at every width.
+        let mut home = app_with_selection_on(Screen::Home);
+        home.home.view_width = 80;
+        home.home.view_height = 24;
+        assert_eq!(ask_for(&home), None, "no poll where no pane draws");
+        let mut agent = app_with_selection_on(Screen::Agent);
+        agent.home.view_width = 80;
+        agent.home.view_height = 24;
+        assert_eq!(
+            ask_for(&agent),
+            Some(target()),
+            "the agent view polls at every width"
+        );
     }
 
     #[test]

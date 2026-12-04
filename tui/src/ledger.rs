@@ -315,12 +315,7 @@ pub fn status_cell(status: &str, ascii: bool) -> String {
 /// The Running-now row cells for one row: `STATUS`, `REF`, `ROLE`,
 /// `AGE`, plus `DOING` at 120 columns. A worker and a reviewer on one
 /// ticket stay two rows because each carries its own cells.
-pub fn running_row_cells(
-    row: &AgentRow,
-    now: Option<f64>,
-    ascii: bool,
-    wide: bool,
-) -> Vec<String> {
+pub fn running_row_cells(row: &AgentRow, now: Option<f64>, ascii: bool, wide: bool) -> Vec<String> {
     let reference = crate::render::clean(&crate::home::ticket_ref(row));
     let role = crate::render::clean(row.role.as_deref().unwrap_or(words::ROLE_NOT_RECORDED));
     let mut cells = vec![
@@ -330,10 +325,7 @@ pub fn running_row_cells(
         age_cell(row.started_at, now, ascii),
     ];
     if wide {
-        cells.insert(
-            3,
-            crate::render::clean(row.doing.as_deref().unwrap_or("")),
-        );
+        cells.insert(3, crate::render::clean(row.doing.as_deref().unwrap_or("")));
     }
     cells
 }
@@ -341,13 +333,12 @@ pub fn running_row_cells(
 /// The per-row cuts for one agent row: ticket refs cut left so the
 /// number survives, every other cell cuts right.
 pub fn running_row_cuts(row: &AgentRow, wide: bool) -> Vec<Cut> {
-    let ref_cut = if words::ticket_parts(&crate::render::clean(&crate::home::ticket_ref(row)))
-        .is_some()
-    {
-        Cut::Left
-    } else {
-        Cut::Right
-    };
+    let ref_cut =
+        if words::ticket_parts(&crate::render::clean(&crate::home::ticket_ref(row))).is_some() {
+            Cut::Left
+        } else {
+            Cut::Right
+        };
     let mut cuts = vec![Cut::Right, ref_cut, Cut::Right, Cut::Right];
     if wide {
         cuts.insert(3, Cut::Right);
@@ -365,10 +356,7 @@ fn options_text(options: &[DecisionOption]) -> Option<String> {
     }
     let mut items = Vec::with_capacity(options.len());
     for option in options {
-        let number = option
-            .number
-            .map(|n| format!("{n}) "))
-            .unwrap_or_default();
+        let number = option.number.map(|n| format!("{n}) ")).unwrap_or_default();
         let text = crate::render::clean(option.text.as_deref().unwrap_or(""));
         let recommended = if option.recommended == Some(true) {
             format!(" ({})", words::RECOMMENDED)
@@ -520,7 +508,10 @@ mod tests {
         let text = std::fs::read_to_string(repo_root().join("docs/assets/dashboard-fixture.json"))
             .expect("fixture reads");
         let mut value: serde_json::Value = serde_json::from_str(&text).expect("fixture parses");
-        value["pipeline"]["total"].as_object_mut().unwrap().remove("queued");
+        value["pipeline"]["total"]
+            .as_object_mut()
+            .unwrap()
+            .remove("queued");
         let partial: Snapshot = serde_json::from_value(value).expect("mutated fixture parses");
         assert_eq!(
             pipeline_strip(&partial, 80, false),

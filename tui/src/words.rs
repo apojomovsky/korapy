@@ -203,7 +203,11 @@ pub const RECOMMENDED: &str = "recommended";
 /// The pipeline-strip separators between the server-sent counts
 /// (`|` in ASCII, section 4).
 pub fn strip_sep(ascii: bool) -> &'static str {
-    if ascii { " | " } else { " │ " }
+    if ascii {
+        " | "
+    } else {
+        " │ "
+    }
 }
 /// The `za` fold hint inside the bottom-border fold label.
 pub const ZA_TO_UNFOLD: &str = "za to unfold";
@@ -706,9 +710,7 @@ mod tests {
             ended_fold_label(2, true),
             more_below(1),
             more_above(2),
-            format!(
-                "{DETAIL_WHY}gone{DETAIL_DO}resume{OPTIONS_LABEL}1) x ({RECOMMENDED})"
-            ),
+            format!("{DETAIL_WHY}gone{DETAIL_DO}resume{OPTIONS_LABEL}1) x ({RECOMMENDED})"),
             NEXT_STARTS.to_string(),
         ];
         for line in lines {
