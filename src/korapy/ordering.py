@@ -74,6 +74,22 @@ def _due_is_iso(due) -> bool:
     return True
 
 
+def milestone_title(extra) -> str | None:
+    """The milestone title that counts, or None when unmilestoned. Pure.
+
+    The one reader for the milestone title the tracker carried on a
+    row's extra, shared by `row_milestone` and the ticket-lint R5 call
+    sites: only a non-blank title counts, so a blank or missing title
+    reads as no milestone and the ordering and the lint agree.
+    """
+    if not isinstance(extra, dict):
+        return None
+    title = extra.get("milestone")
+    if not isinstance(title, str) or not title.strip():
+        return None
+    return title
+
+
 def row_milestone(row) -> tuple[str | None, str | None, bool]:
     """``(title, due_on, closed)`` for a policy row. Pure.
 
@@ -87,8 +103,8 @@ def row_milestone(row) -> tuple[str | None, str | None, bool]:
     extra = getattr(row, "extra", None)
     if not isinstance(extra, dict):
         return None, None, False
-    title = extra.get("milestone")
-    if not isinstance(title, str) or not title.strip():
+    title = milestone_title(extra)
+    if title is None:
         return None, None, False
     due = extra.get("milestone_due")
     if not _due_is_iso(due):
