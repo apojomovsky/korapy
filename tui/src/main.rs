@@ -32,6 +32,7 @@ struct Config {
     plain: bool,
     ascii: bool,
     theme: String,
+    color: String,
     version: bool,
     help: bool,
 }
@@ -42,7 +43,8 @@ fn help_text() -> String {
         "korapy-tui: the read-only terminal dashboard for `korapy serve`".to_string(),
         String::new(),
         "Usage: korapy-tui [--addr HOST:PORT] [--poll-s SECS] [--plain] [--ascii]".to_string(),
-        "                   [--theme dark|light|auto] [--version] [--help]".to_string(),
+        "                   [--theme dark|light|auto] [--color auto|16|256|truecolor]".to_string(),
+        "                   [--version] [--help]".to_string(),
         String::new(),
         "Flags:".to_string(),
         format!(
@@ -65,6 +67,9 @@ fn help_text() -> String {
         "  --ascii           use the ASCII glyph set".to_string(),
         "  --theme dark|light|auto".to_string(),
         "                    pick the theme (default auto)".to_string(),
+        "  --color auto|16|256|truecolor".to_string(),
+        "                    colour depth (default auto: 16 named colours,".to_string(),
+        "                    truecolor on COLORTERM=truecolor or 24bit)".to_string(),
         "  --version         print the crate version and the built-for pair".to_string(),
         "  --help            print this help and exit".to_string(),
         String::new(),
@@ -93,6 +98,7 @@ fn parse_args(argv: &[String]) -> Result<Config, String> {
         plain: false,
         ascii: false,
         theme: "auto".to_string(),
+        color: "auto".to_string(),
         version: false,
         help: false,
     };
@@ -121,6 +127,14 @@ fn parse_args(argv: &[String]) -> Result<Config, String> {
                     return Err(format!("unknown --theme {value:?}"));
                 }
                 config.theme = value.clone();
+            }
+            "--color" => {
+                i += 1;
+                let value = argv.get(i).ok_or("missing value for --color")?;
+                if !["auto", "16", "256", "truecolor"].contains(&value.as_str()) {
+                    return Err(format!("unknown --color {value:?}"));
+                }
+                config.color = value.clone();
             }
             "--version" => config.version = true,
             "--help" => config.help = true,
@@ -641,12 +655,96 @@ fn plain_result(app: &App, ascii: bool) -> (String, i32) {
     (words::down_line(words::NEVER), 3)
 }
 
-fn run_plain(client: &Client, ascii: bool, theme: Theme, auto_theme: Theme, poll_s: u64) -> i32 {
+/// Whether a keypress is already waiting on stdin: the OSC 11 query
+/// never runs then, so it can never eat a keypress in flight.
+fn poll_input_pending() -> bool {
+    crossterm::event::poll(Duration::ZERO).unwrap_or(false)
+}
+
+/// Ask the terminal for its background (`OSC 11 ; ? ST`).
+fn write_osc11_query() {
+    use std::io::Write;
+    let _ = write!(std::io::stdout(), "\x1b]11;?\x1b\\");
+    let _ = std::io::stdout().flush();
+}
+
+/// Read the OSC 11 reply with a 100 ms budget: one unbuffered byte
+/// per ready poll, stopping at the completed reply, at a byte that
+/// cannot start one, or at the timeout. `Stdin`'s own buffer would
+/// read ahead past the reply and eat a keypress meant for the event
+/// loop, so the bytes come straight off fd 0 instead.
+fn read_osc11_reply(timeout: Duration) -> Option<String> {
+    use std::os::unix::io::FromRawFd;
+    let deadline = std::time::Instant::now() + timeout;
+    let mut out: Vec<u8> = Vec::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        if !crossterm::event::poll(remaining).unwrap_or(false) {
+            break;
+        }
+        let mut byte = [0u8; 1];
+        let read = unsafe {
+            let mut fd = std::fs::File::from_raw_fd(0);
+            let read = std::io::Read::read(&mut fd, &mut byte).unwrap_or(0);
+            std::mem::forget(fd);
+            read
+        };
+        if read == 0 {
+            break;
+        }
+        out.push(byte[0]);
+        let text = String::from_utf8_lossy(&out);
+        if text.contains('\x07') || text.contains("\x1b\\") {
+            break;
+        }
+        if out.len() > 64 || !text.starts_with('\x1b') {
+            break;
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(String::from_utf8_lossy(&out).into_owned())
+    }
+}
+
+/// Resolve the startup colour once: the pure decision over the
+/// environment and the flags, then (only at truecolor or 256 with
+/// the theme still undecided) the OSC 11 background query before
+/// the event loop starts, then the final decision with the answer.
+/// The query runs only when both standard streams are terminals, so
+/// a pipe or a test run never waits on it. Returns the decision and
+/// the stored `:theme auto` answer beside it.
+fn startup_color(color_flag: &str, theme_flag: &str) -> (theme::ColorChoice, Theme) {
+    let env = theme::ColorEnv::from_std();
+    let first = theme::decide_color(&env, color_flag, theme_flag, theme::OscAnswer::Unknown);
+    let answer = if first.query_background
+        && std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal()
+    {
+        theme::query_background_color(&poll_input_pending, &write_osc11_query, &read_osc11_reply)
+    } else {
+        theme::OscAnswer::Unknown
+    };
+    let choice = theme::decide_color(&env, color_flag, theme_flag, answer);
+    let auto_theme = theme::decide_color(&env, color_flag, "auto", answer).theme;
+    (choice, auto_theme)
+}
+
+fn run_plain(
+    client: &Client,
+    ascii: bool,
+    choice: &theme::ColorChoice,
+    auto_theme: Theme,
+    poll_s: u64,
+) -> i32 {
     // The startup triple resolves once here: the flag, the theme
     // and the colour depth all land in `App`, and the draw paths
     // read the stored facts instead of the environment. The poll
     // interval rides along too for the cold down header.
-    let depth = theme::detect_depth();
     let mut app = App {
         footer: Some(Footer::Waiting {
             addr: client.addr().to_string(),
@@ -656,7 +754,12 @@ fn run_plain(client: &Client, ascii: bool, theme: Theme, auto_theme: Theme, poll
         ascii,
         auto_ascii: theme::auto_ascii(),
         auto_theme,
-        palette: theme::Palette::resolve(theme, depth),
+        palette: theme::Palette::resolve(choice.theme, choice.depth),
+        home: korapy_tui::home::HomeState {
+            help_color: theme::color_summary(choice),
+            coloured: choice.depth != theme::ColorDepth::None,
+            ..Default::default()
+        },
         ..Default::default()
     };
     match startup_version(client, &mut app) {
@@ -717,21 +820,20 @@ fn main() {
             std::process::exit(4);
         }
     };
-    // The `auto` answer resolves once from `COLORFGBG`; the flag
-    // maps purely over it, the colour depth resolves once too, and
-    // the ASCII fallback with it. Nothing is persisted: every
-    // launch re-reads the flag and the environment, then the
-    // stored `App` facts carry the session.
-    let auto_theme = theme::detect_auto();
-    let theme = theme::resolve_theme(&config.theme, auto_theme);
-    let depth = theme::detect_depth();
+    // The colour decision resolves once here (the flags, then the
+    // environment, then the OSC 11 background query only at
+    // truecolor or 256 with the theme still undecided), and the
+    // ASCII fallback with it. Nothing is persisted: every launch
+    // re-reads the flags and the environment, then the stored `App`
+    // facts carry the session.
+    let (choice, auto_theme) = startup_color(&config.color, &config.theme);
     let auto_ascii = theme::auto_ascii();
     let plain = config.plain || !std::io::stdout().is_terminal();
     if plain {
         std::process::exit(run_plain(
             &client,
             config.ascii,
-            theme,
+            &choice,
             auto_theme,
             config.poll_s,
         ));
@@ -769,7 +871,12 @@ fn main() {
         ascii: config.ascii,
         auto_ascii,
         auto_theme,
-        palette: theme::Palette::resolve(theme, depth),
+        palette: theme::Palette::resolve(choice.theme, choice.depth),
+        home: korapy_tui::home::HomeState {
+            help_color: theme::color_summary(&choice),
+            coloured: choice.depth != theme::ColorDepth::None,
+            ..Default::default()
+        },
         ..Default::default()
     };
     // Seed the half-screen height from the real terminal size: the
@@ -1407,6 +1514,7 @@ mod tests {
             "--plain",
             "--ascii",
             "--theme",
+            "--color",
             "--version",
             "--help",
         ] {
@@ -1427,6 +1535,7 @@ mod tests {
             "--plain",
             "--ascii",
             "--theme",
+            "--color",
             "--version",
             "--help",
         ] {
@@ -1474,6 +1583,32 @@ mod tests {
     }
 
     #[test]
+    fn color_flag_parses_with_auto_default() {
+        // `--color auto|16|256|truecolor`: auto is the default (the
+        // 16 named colours unless COLORTERM names truecolor), and
+        // anything else is a usage error at startup (exit 4).
+        let argv = vec!["korapy-tui".to_string()];
+        assert_eq!(parse_args(&argv).unwrap().color, "auto");
+        for flag in ["auto", "16", "256", "truecolor"] {
+            let argv = vec![
+                "korapy-tui".to_string(),
+                "--color".to_string(),
+                flag.to_string(),
+            ];
+            assert_eq!(parse_args(&argv).unwrap().color, flag);
+        }
+        for argv in [
+            vec!["korapy-tui", "--color", "256color"],
+            vec!["korapy-tui", "--color"],
+        ] {
+            let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+            assert!(parse_args(&argv).is_err());
+        }
+        let text = help_text();
+        assert!(text.contains("--color auto|16|256|truecolor"));
+    }
+
+    #[test]
     fn plain_against_a_dead_port_exits_3() {
         // End to end against nothing listening: the startup version
         // read fails, the plain path prints the down line and exits
@@ -1482,11 +1617,21 @@ mod tests {
         let addr = listener.local_addr().unwrap().to_string();
         drop(listener);
         let client = Client::loopback(&addr).expect("loopback client");
+        let choice = theme::decide_color(
+            &theme::ColorEnv {
+                no_color: None,
+                colorterm: None,
+                colorfgbg: None,
+            },
+            "auto",
+            "auto",
+            theme::OscAnswer::Unknown,
+        );
         assert_eq!(
             run_plain(
                 &client,
                 false,
-                Theme::Dark,
+                &choice,
                 Theme::Dark,
                 constants::POLL_S_DEFAULT
             ),

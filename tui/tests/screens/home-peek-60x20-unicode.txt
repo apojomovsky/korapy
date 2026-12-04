@@ -8,11 +8,11 @@ pipeline: queued 2 │ blocked 1 │ working 2 │ in review 1 │ …
 │ ◆ Decision        repo-a#38    Choose a cache l…       · │
 │ ✕ Agent lost      repo-a#41    Sync the board t…     16m │
 └─ 5 more below ───────────────────────────────────────────┘
-┌─ Running now (4) ─────────────┬──────────────┬───────────┐
+┏━ Running now (4) ━━━━━━━━━━━━━┳━━━━━━━━━━━━━━┳━━━━━━━━━━━┓
 │ STATUS        │ REF           │ ROLE         │       AGE │
 ┝━━━━━━━━━━━━━━━┷━━━━━━━━━━━━━━━┷━━━━━━━━━━━━━━┷━━━━━━━━━━━┥
 │ ● running       repo-b#7        worker               20m │
-└─ ○ 1 ended, za to unfold  1 above, 2 below ──────────────┘
+┗━ ○ 1 ended, za to unfold  1 above, 2 below ━━━━━━━━━━━━━━┛
 ┌─ Limits ─────┬───────────────────────────────────────────┐
 │ NAME         │ READING                                   │
 ├──────────────┴───────────────────────────────────────────┤

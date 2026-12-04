@@ -141,9 +141,9 @@ and an underline, each formatting only what the snapshot sent:
   focused pane's header, thin everywhere else. Selection is a
   full-width reverse bar (reverse video is an attribute, so it
   survives `NO_COLOR`), never a `>` marker. Colour uses the
-  existing tokens only (section 4): focus border and title
+  terminal's own tokens only (section 4): focus border and title
   accent, unfocused borders dim, `◆` you, `✕` err, `▲` warn, `‖`
-  and `○` idle, `●` accent, `✓` ok. Meaning never lives only in
+  and `○` idle, `●` and `✓` ok. Meaning never lives only in
   colour: every state is a glyph plus its word, the selection is
   reverse video, the focus is the heavy underline, the meters
   print their number and tick, an old reading prints `old data`.
@@ -576,18 +576,54 @@ hand-written, so the two can never disagree.
 ## 4. Theme and glyphs
 
 Foreground colours only: the TUI never sets the terminal's own
-background. Tokens come from the web
-(`src/korapy/web/next/tokens.css`, dark and light): `accent`,
-`you`, `ok`, `warn`, `err`, `idle`,
-and the text tiers. truecolor is preferred; 256-colour terminals
-map through one pure nearest-match function from the web's hex
-tokens to the 256 palette; `NO_COLOR` drops colour entirely and
-the meaning stays carried by glyphs, words, bold and reverse.
+background. The terminal owns its token table below; it no longer
+mirrors the web's `tokens.css`, so a web token change can never
+recolor the terminal. Body text is the terminal default
+foreground, never forced, so the screen follows the user's light
+or dark terminal theme under tmux over ssh as well as locally.
 
-`--theme dark|light|auto` picks the theme; `auto` reads
-`COLORFGBG` (a light background picks the light tokens, else
-dark) and anything unreadable picks dark. Nothing is persisted:
-every launch re-reads the flag and the environment.
+Detection, in this order: a non-empty `NO_COLOR` means no colour;
+`--color auto|16|256|truecolor` picks the depth (`auto` reads
+`COLORTERM`: `truecolor` or `24bit` is truecolor and anything
+else, tmux over ssh included, is the 16 named colours; the 256
+palette only when asked for by the flag); at truecolor and 256 the
+theme comes from `--theme`, then `COLORFGBG` (a light background
+picks the light tokens), then an OSC 11 background query (100 ms
+timeout, sent before the event loop starts and only for truecolor
+or 256, never able to eat a keypress), falling back to dark. At 16
+colours and under `NO_COLOR` the theme changes no rendering, so no
+query ever runs there. Nothing is persisted: every launch
+re-reads the flags and the environment. The `?` help overlay ends
+with the detected line (`colour: 16 (COLORTERM unset), theme
+dark`), so the operator sees what was picked.
+
+Semantic tokens (dark truecolor / 256, light truecolor / 256,
+16-colour, what carries the meaning under `NO_COLOR`):
+
+| Token | Dark | Light | 16-colour | Under `NO_COLOR` |
+| --- | --- | --- | --- | --- |
+| `you` | `#c792ea` / 177 | `#8a3bf8` / 97 | magenta bold | `◆` + word + bold |
+| `err` | `#ff6b6b` / 203 | `#c62828` / 160 | red | `✕` + word |
+| `warn` | `#f0b429` / 214 | `#9a6700` / 94 | yellow | `▲` + word |
+| `ok` | `#5fd38d` / 78 | `#1a7f37` / 29 | green | `✓` or `●` + word |
+| `accent` | `#56c8e8` / 80 | `#0b6e99` / 24 | cyan | heavy rule or box + bold |
+| `idle` | `#8a8f98` / 245 | `#6e7781` / 243 | default + DIM | `○` + word + DIM |
+| `text` | the terminal default (never forced) | the terminal default (never forced) | default | the word |
+| `text-2` | `#b4b9c2` / 250 | `#57606a` / 240 | default + DIM | the word + DIM |
+| `text-3` | `#8a8f98` / 245 | `#6e7781` / 243 | default + DIM | the word + DIM |
+| border focused | `accent` + bold (heavy `━`) | `accent` + bold (heavy `━`) | cyan + bold | heavy `━` + bold |
+| border unfocused | `#4a5059` / 239 | `#c4c9d0` / 251 | default + DIM | thin `─` + DIM |
+
+16-colour mode never uses ANSI colours 0, 7, 8 or 15 (colour 8
+is the background on some themes, so text drawn in it vanishes);
+text is never forced to white. The 256 indices are fixed per tone
+above: the pure nearest-match function searches the 6x6x6 cube and
+the grey ramp (232 to 255), so no token lands on 231 (pure white)
+or a beige. The selection bar is the reverse of a neutral row with
+the glyph cell keeping its hue; a search hit is warn reversed
+(reverse plus underline under `NO_COLOR`). A recommended option
+reads ok bold with `★` (the word "recommended" under `NO_COLOR`
+or `--ascii`).
 
 Every status glyph is paired with its word; a glyph never stands
 alone. The ASCII set (`--ascii`, or automatically for a

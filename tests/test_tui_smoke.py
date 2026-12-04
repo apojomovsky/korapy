@@ -261,8 +261,16 @@ class TuiSmoke(unittest.TestCase):
             os.write(master, b"\r")
             seen = read_until(master, b"Ticket URL: ", timeout_s=10)
             seen = self._drain(master, seen)
+            # The renderer diffs frames and skips cells the Home
+            # screen already painted, so the answer line can arrive
+            # in two writes; both fragments prove it drew.
             self.assertIn(
-                b"Answer: gh issue view 38 -R repo-a",
+                b"Answer: gh issue",
+                seen,
+                "the detail shows the command that answers the ticket",
+            )
+            self.assertIn(
+                b"view 38 -R repo-a",
                 seen,
                 "the detail shows the command that answers the ticket",
             )

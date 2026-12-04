@@ -13,7 +13,8 @@
 //! from `words`, and no banned word reaches a line.
 
 use crate::model::{AgentRow, DecisionOption, NeedsYouItem, Section, Snapshot};
-use crate::table::{Align, Column, Cut, Size};
+use crate::table::{Align, Column, Cut, Size, ToneSpan};
+use crate::theme::Tone;
 use crate::{glyphs, words};
 
 /// The section 5 wide width: one fact for every 120-column rule.
@@ -280,6 +281,48 @@ pub fn age_cell(stamp: Option<f64>, now: Option<f64>, ascii: bool) -> String {
     }
 }
 
+/// The tone per needs-you kind: the glyph and the kind word read
+/// in the tone (`✕ Agent lost` err, `▲ Stuck` warn, `‖ Limit
+/// blocked` idle), decisions keep the needs-you diamond. Unknown
+/// kinds keep the diamond too: no row is ever toneless.
+pub fn kind_tone(kind: &str) -> Tone {
+    match kind {
+        "agent-lost" | "agent-failed" | "ci-failed" => Tone::Err,
+        "stuck" | "doctor" => Tone::Warn,
+        "limit-blocked" => Tone::Idle,
+        _ => Tone::You,
+    }
+}
+
+/// The per-cell tones for one needs-you row: the glyph plus kind
+/// word in the kind tone, `REF` and `TITLE` in text, `AGE` and `NEXT
+/// STEP` in text-2. Rows are no longer tinted whole.
+pub fn needs_row_tones(item: &NeedsYouItem, wide: bool) -> Vec<Tone> {
+    let kind = crate::render::clean(item.kind.as_deref().unwrap_or(""));
+    let mut tones = vec![kind_tone(&kind), Tone::Text, Tone::Text, Tone::Dim];
+    if wide {
+        tones.push(Tone::Dim);
+    }
+    tones
+}
+
+/// The per-cell tones for one Running-now row: the glyph plus
+/// status word in the server-sent status tone (`✕ lost` err,
+/// `● running` ok, `◐ quiet` warn), `REF` in text, `ROLE`, `DOING`
+/// and `AGE` in text-2.
+pub fn running_row_tones(row: &AgentRow, wide: bool) -> Vec<Tone> {
+    let mut tones = vec![
+        crate::theme::tone_for_status(crate::home::row_status(row)),
+        Tone::Text,
+        Tone::Dim,
+        Tone::Dim,
+    ];
+    if wide {
+        tones.insert(3, Tone::Dim);
+    }
+    tones
+}
+
 /// The Needs-you row cells for one item: `KIND`, `REF`, `TITLE`,
 /// `AGE`, plus `NEXT STEP` at 120 columns. The caller fits the cells
 /// through the spec, so overlong cells cut with the shared marker.
@@ -352,51 +395,83 @@ pub fn running_row_cuts(row: &AgentRow, wide: bool) -> Vec<Cut> {
     cuts
 }
 
-/// The one-line options text for a decision item: the sent numbers
-/// with their sent words, the recommended one marked. Empty when the
-/// server sent no options, so label-sourced decisions read no options
-/// line.
-fn options_text(options: &[DecisionOption]) -> Option<String> {
-    if options.is_empty() {
-        return None;
-    }
-    let mut items = Vec::with_capacity(options.len());
-    for option in options {
+/// The one-line options segments for a decision item: the sent
+/// numbers with their sent words, the recommended one marked. The
+/// marker is `★ recommended` in unicode with colour, the bare word
+/// under `--ascii` or `NO_COLOR`. Empty when the server sent no
+/// options, so label-sourced decisions read no options line.
+fn options_segments(
+    options: &[DecisionOption],
+    ascii: bool,
+    coloured: bool,
+) -> Vec<crate::table::CellSeg> {
+    use crate::table::CellSeg;
+    let mut segments = Vec::new();
+    segments.push(CellSeg::plain(
+        words::OPTIONS_LABEL.to_string(),
+        Tone::Faint,
+    ));
+    for (i, option) in options.iter().enumerate() {
+        if i > 0 {
+            segments.push(CellSeg::plain("; ".to_string(), Tone::Text));
+        }
         let number = option.number.map(|n| format!("{n}) ")).unwrap_or_default();
         let text = crate::render::clean(option.text.as_deref().unwrap_or(""));
-        let recommended = if option.recommended == Some(true) {
-            format!(" ({})", words::RECOMMENDED)
-        } else {
-            String::new()
-        };
-        items.push(format!("{number}{text}{recommended}"));
+        segments.push(CellSeg::plain(format!("{number}{text}"), Tone::Text));
+        if option.recommended == Some(true) {
+            segments.push(CellSeg::plain(" (".to_string(), Tone::Text));
+            // Recommended reads ok bold with the star; without
+            // colour or unicode only the word carries it.
+            let marker = if !ascii && coloured {
+                "★ recommended"
+            } else {
+                words::RECOMMENDED
+            };
+            segments.push(CellSeg::bold(marker.to_string(), Tone::Ok));
+            segments.push(CellSeg::plain(")".to_string(), Tone::Text));
+        }
     }
-    Some(format!("{}{}", words::OPTIONS_LABEL, items.join("; ")))
+    segments
 }
 
-/// The fixed detail line for one needs-you item: the selected row's
-/// `why` and `do`, and for a Decision the ticket detail and the
-/// parsed options the server sends. Nothing when the item carries
-/// neither, so an empty line never pads the table foot.
-pub fn needs_detail(item: &NeedsYouItem) -> Option<String> {
-    let mut parts = Vec::new();
+/// The fixed detail line segments for one needs-you item: the
+/// selected row's `why` and `do`, and for a Decision the ticket
+/// detail and the parsed options the server sends. Nothing when the
+/// item carries neither, so an empty line never pads the table foot.
+/// `why` and `do` labels read text-3 with their sentences in text;
+/// gaps join the runs they separate and paint no tone of their own.
+pub fn needs_detail(
+    item: &NeedsYouItem,
+    ascii: bool,
+    coloured: bool,
+) -> Option<Vec<crate::table::CellSeg>> {
+    use crate::table::CellSeg;
+    let mut segments = Vec::new();
+    let sentence = |segments: &mut Vec<CellSeg>, label: &str, text: &str| {
+        if !segments.is_empty() {
+            segments.push(CellSeg::plain("  ".to_string(), Tone::Text));
+        }
+        segments.push(CellSeg::plain(label.to_string(), Tone::Faint));
+        segments.push(CellSeg::plain(text.to_string(), Tone::Text));
+    };
     let why = crate::render::clean(item.why.as_deref().unwrap_or(""));
     if !why.is_empty() {
-        parts.push(format!("{}{}", words::DETAIL_WHY, why));
+        sentence(&mut segments, words::DETAIL_WHY, &why);
     }
     let task = crate::render::clean(item.do_.as_deref().unwrap_or(""));
     if !task.is_empty() {
-        parts.push(format!("{}{}", words::DETAIL_DO, task));
+        sentence(&mut segments, words::DETAIL_DO, &task);
     }
-    if item.kind.as_deref() == Some("decision") {
-        if let Some(options) = options_text(&item.options) {
-            parts.push(options);
+    if item.kind.as_deref() == Some("decision") && !item.options.is_empty() {
+        if !segments.is_empty() {
+            segments.push(CellSeg::plain("  ".to_string(), Tone::Text));
         }
+        segments.extend(options_segments(&item.options, ascii, coloured));
     }
-    if parts.is_empty() {
+    if segments.is_empty() {
         return None;
     }
-    Some(parts.join("  "))
+    Some(segments)
 }
 
 /// The pipeline strip: the server-sent stage counts in pipeline
@@ -404,39 +479,96 @@ pub fn needs_detail(item: &NeedsYouItem) -> Option<String> {
 /// 120 columns). The TUI never tallies ticket stages itself: it reads
 /// the one pipeline-counts object the snapshot carries. A missing,
 /// errored or partial section reads as the no-reading value, never as
-/// guessed counts.
-pub fn pipeline_strip(snapshot: &Snapshot, width: usize, ascii: bool) -> String {
-    let not_reported = format!("{}: {}", words::PIPELINE_LABEL, words::NOT_REPORTED);
+/// guessed counts. Returns the line with the tone spans the draw
+/// path paints: labels in text-2, counts bold in text, a non-zero
+/// `blocked` count in warn.
+pub fn pipeline_strip(snapshot: &Snapshot, width: usize, ascii: bool) -> (String, Vec<ToneSpan>) {
+    let not_reported = || {
+        (
+            format!("{}: {}", words::PIPELINE_LABEL, words::NOT_REPORTED),
+            Vec::new(),
+        )
+    };
     let total = match snapshot.pipeline.as_ref() {
         Some(Section::Data(value)) => value.get("total"),
         _ => None,
     };
     let Some(total) = total.and_then(|total| total.as_object()) else {
-        return not_reported;
+        return not_reported();
     };
     let wide = wide_columns(width);
     let mut stages: Vec<&str> = words::STAGES[..6].to_vec();
     if wide {
         stages.push(words::STAGES[6]);
     }
-    let mut parts = Vec::with_capacity(stages.len() + 1);
-    for stage in stages {
-        match total.get(stage).and_then(|value| value.as_u64()) {
-            Some(count) => parts.push(format!("{stage} {count}")),
-            None => return not_reported,
+    let mut counts = Vec::with_capacity(stages.len());
+    for stage in &stages {
+        match total.get(*stage).and_then(|value| value.as_u64()) {
+            Some(count) => counts.push(count),
+            None => return not_reported(),
         }
     }
-    if wide {
+    let starts = if wide {
         match crate::limits::starts_line(snapshot) {
-            Some(starts) => parts.push(starts),
-            None => return not_reported,
+            Some(starts) => Some(starts),
+            None => return not_reported(),
         }
-    }
-    format!(
-        "{}: {}",
+    } else {
+        None
+    };
+    // Track display columns while building: the spans below measure
+    // the finished line in display columns (byte indices would drift
+    // on the `│` separators), never the parts. Gaps join the words
+    // they separate, so they paint no tone of their own.
+    let mut line = String::new();
+    let mut spans = Vec::new();
+    let mut col = 0usize;
+    let gap = |line: &mut String, col: &mut usize, text: &str| {
+        line.push_str(text);
+        *col += crate::table::display_width(text);
+    };
+    let word = |line: &mut String,
+                spans: &mut Vec<ToneSpan>,
+                col: &mut usize,
+                text: &str,
+                tone: Tone,
+                bold: bool| {
+        let start = *col;
+        gap(line, col, text);
+        if let Some(span) = ToneSpan::of(start, *col, tone).map(|span| ToneSpan { bold, ..span }) {
+            spans.push(span);
+        }
+    };
+    word(
+        &mut line,
+        &mut spans,
+        &mut col,
         words::PIPELINE_LABEL,
-        parts.join(words::strip_sep(ascii))
-    )
+        Tone::Dim,
+        false,
+    );
+    gap(&mut line, &mut col, ": ");
+    for (i, stage) in stages.iter().enumerate() {
+        if i > 0 {
+            gap(&mut line, &mut col, words::strip_sep(ascii));
+        }
+        word(&mut line, &mut spans, &mut col, stage, Tone::Dim, false);
+        gap(&mut line, &mut col, " ");
+        let count = counts[i].to_string();
+        // A non-zero blocked count reads in warn; every count reads
+        // bold in its tone.
+        let tone = if *stage == "blocked" && counts[i] != 0 {
+            Tone::Warn
+        } else {
+            Tone::Text
+        };
+        word(&mut line, &mut spans, &mut col, &count, tone, true);
+    }
+    if let Some(starts) = starts {
+        gap(&mut line, &mut col, words::strip_sep(ascii));
+        word(&mut line, &mut spans, &mut col, &starts, Tone::Dim, false);
+    }
+    (line, spans)
 }
 
 #[cfg(test)]
@@ -471,7 +603,7 @@ mod tests {
     fn the_strip_reads_the_server_counts_at_80() {
         let doc = fixture_doc();
         assert_eq!(
-            pipeline_strip(&doc, 80, false),
+            pipeline_strip(&doc, 80, false).0,
             "pipeline: queued 2 \u{2502} blocked 1 \u{2502} working 2 \u{2502} in review 1 \u{2502} fixing 1 \u{2502} shipping 1"
         );
     }
@@ -480,7 +612,7 @@ mod tests {
     fn the_strip_adds_merged_and_starts_at_120() {
         let doc = fixture_doc();
         assert_eq!(
-            pipeline_strip(&doc, 120, false),
+            pipeline_strip(&doc, 120, false).0,
             "pipeline: queued 2 \u{2502} blocked 1 \u{2502} working 2 \u{2502} in review 1 \u{2502} fixing 1 \u{2502} shipping 1 \u{2502} merged 1 \u{2502} 4 of 50 starts today"
         );
     }
@@ -489,7 +621,7 @@ mod tests {
     fn the_strip_uses_ascii_bars_under_ascii() {
         let doc = fixture_doc();
         assert_eq!(
-            pipeline_strip(&doc, 80, true),
+            pipeline_strip(&doc, 80, true).0,
             "pipeline: queued 2 | blocked 1 | working 2 | in review 1 | fixing 1 | shipping 1"
         );
     }
@@ -500,7 +632,7 @@ mod tests {
         let mut missing = doc.clone();
         missing.pipeline = None;
         assert_eq!(
-            pipeline_strip(&missing, 80, false),
+            pipeline_strip(&missing, 80, false).0,
             "pipeline: not reported"
         );
         let mut errored = doc.clone();
@@ -508,7 +640,7 @@ mod tests {
             error: Some("boom".to_string()),
         });
         assert_eq!(
-            pipeline_strip(&errored, 80, false),
+            pipeline_strip(&errored, 80, false).0,
             "pipeline: not reported"
         );
         let text = std::fs::read_to_string(repo_root().join("docs/assets/dashboard-fixture.json"))
@@ -520,7 +652,7 @@ mod tests {
             .remove("queued");
         let partial: Snapshot = serde_json::from_value(value).expect("mutated fixture parses");
         assert_eq!(
-            pipeline_strip(&partial, 80, false),
+            pipeline_strip(&partial, 80, false).0,
             "pipeline: not reported"
         );
     }
@@ -609,22 +741,49 @@ mod tests {
 
     #[test]
     fn the_detail_line_carries_why_do_and_decision_options() {
+        use crate::theme::Tone;
+        fn text(segments: &[crate::table::CellSeg]) -> String {
+            segments
+                .iter()
+                .map(|seg| seg.text.as_str())
+                .collect::<String>()
+        }
         let doc = fixture_doc();
         let items = crate::home::needs_items(&doc);
-        let decision = needs_detail(items[0]).expect("decision has a detail line");
+        // Colour and unicode: the recommended marker reads with its
+        // star, ok bold.
+        let decision = needs_detail(items[0], false, true).expect("decision has a detail line");
+        let line = text(&decision);
         assert!(
-            decision.starts_with("why An Options block asks for a decision: 3 options, one recommended.  do Answer on the ticket.  options: "),
-            "why, do and options in order, got {decision:?}"
+            line.starts_with("why An Options block asks for a decision: 3 options, one recommended.  do Answer on the ticket.  options: "),
+            "why, do and options in order, got {line:?}"
         );
         assert!(
-            decision.contains("1) cache on disk")
-                && decision.contains("2) cache in memory (recommended)")
-                && decision.contains("3) no cache"),
-            "every sent option with its number, got {decision:?}"
+            line.contains("1) cache on disk")
+                && line.contains("2) cache in memory (★ recommended)")
+                && line.contains("3) no cache"),
+            "every sent option with its number, got {line:?}"
         );
-        let lost = needs_detail(items[1]).expect("lost has a detail line");
+        let marker = decision
+            .iter()
+            .find(|seg| seg.text == "★ recommended")
+            .expect("the recommended marker reads");
+        assert_eq!((marker.tone, marker.bold), (Tone::Ok, true));
+        let why = decision.first().expect("the why label leads");
+        assert_eq!((why.text.as_str(), why.tone), ("why ", Tone::Faint));
+        // `NO_COLOR` or ASCII: the bare word carries it, no star.
+        for (ascii, coloured) in [(false, false), (true, true), (true, false)] {
+            let decision =
+                needs_detail(items[0], ascii, coloured).expect("decision has a detail line");
+            let line = text(&decision);
+            assert!(
+                line.contains("2) cache in memory (recommended)") && !line.contains('★'),
+                "the word carries it without colour or unicode, got {line:?}"
+            );
+        }
+        let lost = needs_detail(items[1], false, true).expect("lost has a detail line");
         assert_eq!(
-            lost,
+            text(&lost),
             "why The process is gone and no exit was recorded.  do Resume it, or release the claim."
         );
     }

@@ -2,7 +2,7 @@ host-1  data as of 19:42:16, 3 s old                                            
 ◆ 7 things need you (2 running, 1 waiting, 1 held).
 ▲ 2 tickets wait on a limit   ▲ 1 reading too old to trust   ‖ 1 ticket held
 pipeline: queued 2 │ blocked 1 │ working 2 │ in review 1 │ fixing 1 │ shipping 1 │ merged 1 │ 4 of 50 starts today
-┌─ Needs you (7) ─┬────────────┬───────────────────────────────────────────────┬───────┬───────────────────────────────┐
+┏━ Needs you (7) ━┳━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
 │ KIND            │ REF        │ TITLE                                         │   AGE │ NEXT STEP                     │
 ┝━━━━━━━━━━━━━━━━━┷━━━━━━━━━━━━┷━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┷━━━━━━━┷━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┥
 │ ◆ Decision        repo-a#38    Choose a cache layout                               ·   Answer on the ticket.         │

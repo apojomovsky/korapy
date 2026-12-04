@@ -98,38 +98,118 @@ fn card_sentence(so_what: Option<&str>, meter_drawn: bool) -> Option<String> {
 /// ten percent and the fill math stays exact on whole tens.
 const METER_WIDTH: usize = 10;
 
-/// The provider states that tone a meter: the server's `low` reads
-/// its word back, `exhausted` reads its own. Any other state
-/// (including a missing one) leaves the meter neutral, never toned
-/// by a threshold in the TUI.
+/// The provider states that tone a meter: `ok` reads its check,
+/// `low` its warning triangle, `exhausted` its cross. Any other
+/// state (including a missing one) leaves the meter neutral, never
+/// toned by a threshold in the TUI.
 fn meter_tone(state: Option<&str>) -> Option<&str> {
     match state {
+        Some("ok") => Some("ok"),
         Some("low") => Some("low"),
         Some("exhausted") => Some("exhausted"),
         _ => None,
     }
 }
 
-/// A neutral bar for a sent percent with the sent allowance tick:
-/// unicode fills `█` over `░` with the `╎` tick, ASCII fills `#`
-/// over `.` with the `:` tick (section 4). Bar math is rendering,
-/// not derivation: the percent and the tick both arrive ready made,
-/// and the bar only draws them.
-fn meter_bar(pct: f64, tick: Option<f64>, ascii: bool) -> String {
+/// One meter cell: bar fill, empty track, or the allowance tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BarPart {
+    /// Used capacity.
+    Fill,
+    /// The allowance tick the snapshot sends.
+    Tick,
+    /// Unused capacity.
+    Track,
+}
+
+/// The bar cells for a sent percent with the sent allowance tick:
+/// the one bar-math fact `meter_bar` and the toned segments share,
+/// so the two can never disagree. The percent and the tick both
+/// arrive ready made; the bar only draws them.
+fn meter_parts(pct: f64, tick: Option<f64>) -> Vec<BarPart> {
     let width = METER_WIDTH as f64;
     let fill = (pct / 100.0 * width).round().clamp(0.0, width) as usize;
     let tick_at = tick.map(|line| (line / 100.0 * width).round().clamp(1.0, width) as usize);
-    let mut cells = String::new();
-    for cell in 1..=METER_WIDTH {
-        if tick_at == Some(cell) {
-            cells.push(if ascii { ':' } else { '╎' });
-        } else if cell <= fill {
-            cells.push(if ascii { '#' } else { '█' });
+    (1..=METER_WIDTH)
+        .map(|cell| {
+            if tick_at == Some(cell) {
+                BarPart::Tick
+            } else if cell <= fill {
+                BarPart::Fill
+            } else {
+                BarPart::Track
+            }
+        })
+        .collect()
+}
+
+/// A neutral bar for a sent percent with the sent allowance tick:
+/// unicode fills `█` over `░` with the `╎` tick, ASCII fills `#`
+/// over `.` with the `:` tick (section 4). The live path paints
+/// [`meter_segments`]; this stays as the bar-math pin for tests.
+#[cfg(test)]
+fn meter_bar(pct: f64, tick: Option<f64>, ascii: bool) -> String {
+    meter_parts(pct, tick)
+        .iter()
+        .map(|part| match part {
+            BarPart::Tick => {
+                if ascii {
+                    ':'
+                } else {
+                    '╎'
+                }
+            }
+            BarPart::Fill => {
+                if ascii {
+                    '#'
+                } else {
+                    '█'
+                }
+            }
+            BarPart::Track => {
+                if ascii {
+                    '.'
+                } else {
+                    '░'
+                }
+            }
+        })
+        .collect()
+}
+
+/// The toned bar segments: the fill reads the row's server-sent
+/// tone, the track the unfocused border, the tick text. Consecutive
+/// cells merge, so the draw path paints runs, not cells.
+fn meter_segments(
+    pct: f64,
+    tick: Option<f64>,
+    ascii: bool,
+    tone: crate::theme::Tone,
+) -> Vec<crate::table::CellSeg> {
+    use crate::table::CellSeg;
+    use crate::theme::Tone;
+    let mut segments: Vec<CellSeg> = Vec::new();
+    let mut push = |text: String, tone: Tone| {
+        let merge = matches!(segments.last(), Some(last) if last.tone == tone && !last.bold);
+        if merge {
+            segments
+                .last_mut()
+                .expect("merge checked the tail")
+                .text
+                .push_str(&text);
         } else {
-            cells.push(if ascii { '.' } else { '░' });
+            segments.push(CellSeg::plain(text, tone));
         }
+    };
+    for part in meter_parts(pct, tick) {
+        let (mark, tone) = match part {
+            BarPart::Fill => (if ascii { '#' } else { '█' }, tone),
+            BarPart::Tick => (if ascii { ':' } else { '╎' }, Tone::Text),
+            BarPart::Track => (if ascii { '.' } else { '░' }, Tone::Border),
+        };
+        push(mark.to_string(), tone);
     }
-    cells
+    segments
 }
 
 /// A sent percent in display form: whole reads whole, anything else
@@ -218,19 +298,24 @@ fn meter_mark(state: Option<&str>) -> &'static str {
 /// One Limits table row: meter rows carry `NAME`/`READING`/`NOTE`
 /// cells, sentence rows carry `NAME` plus a reading that spans
 /// `READING` and `NOTE` at 120 columns, and the starts line spans the
-/// whole table.
+/// whole table. The reading is toned runs: the meter fill in the
+/// row's server-sent tone, the track in the unfocused border, the
+/// tick in text, the percentage bold in the tone, and the stale
+/// `old data` word in err.
 #[derive(Debug)]
 pub struct LimitRow {
     /// The `NAME` cell, glyph gap included.
     pub name: String,
-    /// The `READING` cell (plus the `NOTE` cell when `span` merges).
-    pub reading: String,
+    /// The `READING` cell runs (plus the `NOTE` cell when `span` merges).
+    pub reading: Vec<crate::table::CellSeg>,
     /// The `NOTE` cell (the window on meter rows, empty elsewhere).
     pub note: String,
+    /// The `NOTE` cell tone: the window reads text-2.
+    pub note_tone: crate::theme::Tone,
     /// How the cells span the table columns.
     pub span: LimitSpan,
-    /// The row tone: neutral, unless the server marks the provider
-    /// low or exhausted.
+    /// The row tone: the glyph and name read it; neutral, unless the
+    /// server marks the provider ok, low or exhausted.
     pub tone: crate::theme::Tone,
 }
 
@@ -243,6 +328,17 @@ pub enum LimitSpan {
     ReadingNote,
     /// The reading spans every column.
     All,
+}
+
+impl LimitRow {
+    /// The reading cell's plain text: the joined segment texts the
+    /// fitter cuts and pads.
+    pub fn reading_text(&self) -> String {
+        self.reading
+            .iter()
+            .map(|seg| seg.text.as_str())
+            .collect::<String>()
+    }
 }
 
 /// The `NAME` cell for a card or provider: the state glyph beside the
@@ -269,38 +365,46 @@ fn name_cell(mark: &str, name: &str, ascii: bool) -> String {
 /// spans its sentence, and an unreadable source reads as its
 /// data-problem note, never an error and never a guessed number.
 pub fn table_rows(snapshot: &Snapshot, ascii: bool, wide: bool) -> Vec<LimitRow> {
+    use crate::table::CellSeg;
+    use crate::theme::Tone;
     let mut rows = Vec::new();
     let (meters, tick) = meter_readings(snapshot);
     for meter in &meters {
         let name = name_cell(meter_mark(meter.state.as_deref()), &meter.provider, ascii);
-        // The server's stale word, never a TUI threshold: only a
-        // reading the server marks stale carries it.
-        let old = if meter.stale {
-            format!(", {}", words::OLD_DATA)
+        // Meters read the server-sent tone: ok, low or exhausted;
+        // anything else stays neutral. The tone never comes from a
+        // threshold.
+        let tone = match meter_tone(meter.state.as_deref()) {
+            Some("ok") => Tone::Ok,
+            Some("low") => Tone::Warn,
+            Some("exhausted") => Tone::Err,
+            _ => Tone::Text,
+        };
+        let mut reading = meter_segments(meter.used, tick, ascii, tone);
+        reading.push(CellSeg::plain(" ".to_string(), Tone::Text));
+        reading.push(CellSeg::bold(pct_text(meter.used), tone));
+        // Below 120 columns the window rides the reading; at 120 it
+        // owns the note column instead. The stale word always rides
+        // the reading: only a reading the server marks stale carries
+        // it, never a TUI threshold, in err.
+        if !wide && !meter.window.is_empty() {
+            reading.push(CellSeg::plain(" ".to_string(), Tone::Text));
+            reading.push(CellSeg::plain(meter.window.clone(), Tone::Dim));
+        }
+        if meter.stale {
+            reading.push(CellSeg::plain(", ".to_string(), Tone::Text));
+            reading.push(CellSeg::plain(words::OLD_DATA.to_string(), Tone::Err));
+        }
+        let note = if wide {
+            meter.window.clone()
         } else {
             String::new()
-        };
-        let bar = format!(
-            "{} {}",
-            meter_bar(meter.used, tick, ascii),
-            pct_text(meter.used)
-        );
-        let (reading, note) = if wide {
-            (format!("{bar}{old}"), meter.window.clone())
-        } else {
-            (format!("{bar} {}{old}", meter.window), String::new())
-        };
-        // Meters stay neutral unless the server marks the provider
-        // low or exhausted; the tone never comes from a threshold.
-        let tone = match meter_tone(meter.state.as_deref()) {
-            Some("low") => crate::theme::Tone::Warn,
-            Some("exhausted") => crate::theme::Tone::Err,
-            _ => crate::theme::Tone::Text,
         };
         rows.push(LimitRow {
             name,
             reading,
             note,
+            note_tone: Tone::Dim,
             span: LimitSpan::Cells,
             tone,
         });
@@ -310,14 +414,15 @@ pub fn table_rows(snapshot: &Snapshot, ascii: bool, wide: bool) -> Vec<LimitRow>
         let name = format!("  {label}");
         rows.push(LimitRow {
             name,
-            reading: sentence,
+            reading: vec![CellSeg::plain(sentence, Tone::Text)],
             note: String::new(),
+            note_tone: Tone::Text,
             span: if wide {
                 LimitSpan::ReadingNote
             } else {
                 LimitSpan::Cells
             },
-            tone: crate::theme::Tone::Text,
+            tone: Tone::Text,
         });
     }
     // The starts line reads once: the pipeline strip already names
@@ -326,10 +431,11 @@ pub fn table_rows(snapshot: &Snapshot, ascii: bool, wide: bool) -> Vec<LimitRow>
         if let Some(starts) = starts_line(snapshot) {
             rows.push(LimitRow {
                 name: String::new(),
-                reading: starts,
+                reading: vec![CellSeg::plain(starts, Tone::Text)],
                 note: String::new(),
+                note_tone: Tone::Text,
                 span: LimitSpan::All,
-                tone: crate::theme::Tone::Text,
+                tone: Tone::Text,
             });
         }
     }
@@ -505,25 +611,29 @@ mod t4_tests {
         };
         let provider = by_name("  provider");
         assert!(
-            provider.reading.starts_with("New starts use provider-a."),
+            provider
+                .reading_text()
+                .starts_with("New starts use provider-a."),
             "provider sentence, got {provider:?}"
         );
         assert!(
-            provider.reading.contains("The tick marks the 90% line"),
+            provider
+                .reading_text()
+                .contains("The tick marks the 90% line"),
             "the drawn meter keeps its tick clause, got {provider:?}"
         );
         assert_eq!(
-            by_name("  github").reading,
+            by_name("  github").reading_text(),
             "Pacing is normal.",
             "github sentence"
         );
         assert_eq!(
-            by_name("  slots").reading,
+            by_name("  slots").reading_text(),
             "Room for 4 more agents.",
             "slots shows the sentence without its dangling tick clause"
         );
         assert_eq!(
-            by_name("  disk").reading,
+            by_name("  disk").reading_text(),
             "The /state disk is 45% full.",
             "disk sentence"
         );
@@ -604,20 +714,20 @@ mod t4_tests {
         let doc = fixture_snapshot();
         let rows = table_rows(&doc, false, false);
         assert_eq!(rows[0].name, "\u{2713} provider-a");
-        assert_eq!(rows[0].reading, "\u{2588}\u{2588}\u{2588}\u{2588}\u{2591}\u{2591}\u{2591}\u{2591}\u{254e}\u{2591} 42% weekly");
+        assert_eq!(rows[0].reading_text(), "\u{2588}\u{2588}\u{2588}\u{2588}\u{2591}\u{2591}\u{2591}\u{2591}\u{254e}\u{2591} 42% weekly");
         assert_eq!(rows[1].name, "\u{25b2} provider-b");
         assert_eq!(
-            rows[1].reading,
+            rows[1].reading_text(),
             "\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{254e}\u{2591} 88% daily, old data"
         );
         let rows = table_rows(&doc, true, false);
         assert_eq!(rows[0].name, "v provider-a");
-        assert_eq!(rows[0].reading, "####....:. 42% weekly");
+        assert_eq!(rows[0].reading_text(), "####....:. 42% weekly");
         assert_eq!(rows[1].name, "^ provider-b");
-        assert_eq!(rows[1].reading, "########:. 88% daily, old data");
+        assert_eq!(rows[1].reading_text(), "########:. 88% daily, old data");
         let wide = table_rows(&doc, false, true);
         assert_eq!(
-            wide[0].reading,
+            wide[0].reading_text(),
             "\u{2588}\u{2588}\u{2588}\u{2588}\u{2591}\u{2591}\u{2591}\u{2591}\u{254e}\u{2591} 42%"
         );
         assert_eq!(wide[0].note, "weekly");
@@ -628,11 +738,11 @@ mod t4_tests {
         let doc = fixture_snapshot();
         let rows = table_rows(&doc, false, false);
         assert!(
-            rows[1].reading.ends_with(", old data"),
+            rows[1].reading_text().ends_with(", old data"),
             "the stale provider-b reading is marked, got {rows:?}"
         );
         assert!(
-            !rows[0].reading.contains("old data"),
+            !rows[0].reading_text().contains("old data"),
             "the fresh provider-a reading stays unmarked, got {rows:?}"
         );
         let mut fresh = fixture_value();
@@ -641,7 +751,7 @@ mod t4_tests {
         assert!(
             table_rows(&fresh, false, false)
                 .iter()
-                .all(|row| !row.reading.contains("old data")),
+                .all(|row| !row.reading_text().contains("old data")),
             "a cleared stale flag clears the mark"
         );
         let mut missing = fixture_value();
@@ -653,7 +763,7 @@ mod t4_tests {
         assert!(
             table_rows(&missing, false, false)
                 .iter()
-                .all(|row| !row.reading.contains("old data")),
+                .all(|row| !row.reading_text().contains("old data")),
             "a missing stale flag reads as fresh"
         );
     }
@@ -662,7 +772,7 @@ mod t4_tests {
     fn meter_tone_comes_only_from_the_sent_provider_state() {
         assert_eq!(meter_tone(Some("low")), Some("low"));
         assert_eq!(meter_tone(Some("exhausted")), Some("exhausted"));
-        assert_eq!(meter_tone(Some("ok")), None);
+        assert_eq!(meter_tone(Some("ok")), Some("ok"));
         assert_eq!(meter_tone(None), None);
         // A high percent with a calm state stays neutral: the bar
         // never tones from a threshold, and the fill clamps to the
@@ -707,11 +817,15 @@ mod t4_tests {
         let doc: Snapshot = serde_json::from_value(value).expect("two windows parse");
         let narrow = table_rows(&doc, false, false);
         assert!(
-            narrow.iter().any(|row| row.reading.contains("daily")),
+            narrow
+                .iter()
+                .any(|row| row.reading_text().contains("daily")),
             "the window rides the reading below 120, got {narrow:?}"
         );
         assert!(
-            narrow.iter().any(|row| row.reading.contains("weekly")),
+            narrow
+                .iter()
+                .any(|row| row.reading_text().contains("weekly")),
             "every window reads its own row, got {narrow:?}"
         );
         let wide = table_rows(&doc, false, true);
@@ -735,7 +849,9 @@ mod t4_tests {
             .collect::<Vec<_>>();
         assert!(!meters.is_empty(), "meters still draw, got {rows:?}");
         assert!(
-            meters.iter().all(|row| !row.reading.contains('\u{254e}')),
+            meters
+                .iter()
+                .all(|row| !row.reading_text().contains('\u{254e}')),
             "no tick sent means no tick drawn, got {rows:?}"
         );
     }
@@ -752,7 +868,7 @@ mod t4_tests {
             .find(|row| row.name == "  provider")
             .expect("provider card reads its note");
         assert_eq!(
-            provider.reading,
+            provider.reading_text(),
             words::data_problem_card_line("quota", Some("boom")),
             "provider card names its short note, got {provider:?}"
         );
@@ -777,7 +893,7 @@ mod t4_tests {
             .find(|row| row.name == "  github")
             .expect("github card reads its note");
         assert_eq!(
-            github.reading,
+            github.reading_text(),
             words::data_problem_card_line("github", Some("boom")),
             "github card names its note on the shared stem, got {github:?}"
         );
@@ -791,7 +907,7 @@ mod t4_tests {
             .find(|row| row.name == "  github")
             .expect("github card reads its note");
         assert_eq!(
-            github.reading,
+            github.reading_text(),
             words::data_problem_card_line("github", None),
             "a non-string body names no detail, got {github:?}"
         );
@@ -807,7 +923,7 @@ mod t4_tests {
                 continue;
             }
             assert_eq!(
-                row.reading,
+                row.reading_text(),
                 words::NOT_REPORTED,
                 "missing reads as no reading, got {row:?}"
             );
@@ -820,7 +936,9 @@ mod t4_tests {
             .collect::<Vec<_>>();
         assert_eq!(meters.len(), 2, "bars need no limits card, got {rows:?}");
         assert!(
-            meters.iter().all(|row| !row.reading.contains('\u{254e}')),
+            meters
+                .iter()
+                .all(|row| !row.reading_text().contains('\u{254e}')),
             "no tick without the limits card, got {rows:?}"
         );
     }
@@ -855,7 +973,7 @@ mod t4_tests {
         // chips, so the rows name no chip nowhere.
         let text = rows
             .iter()
-            .map(|row| format!("{} {}", row.name, row.reading))
+            .map(|row| format!("{} {}", row.name, row.reading_text()))
             .collect::<Vec<_>>()
             .join("\n");
         assert!(
@@ -881,8 +999,8 @@ mod t4_tests {
             "meters, sentences, then the starts line, got {names:?}"
         );
         assert_eq!(
-            rows.last().map(|row| (row.reading.as_str(), row.span)),
-            Some(("4 of 50 starts today", LimitSpan::All)),
+            rows.last().map(|row| (row.reading_text(), row.span)),
+            Some(("4 of 50 starts today".to_string(), LimitSpan::All)),
             "the starts line spans the table, got {rows:?}"
         );
         // At the wide width the pipeline strip already names the
@@ -891,7 +1009,7 @@ mod t4_tests {
         assert!(
             wide_rows
                 .iter()
-                .all(|row| row.reading != "4 of 50 starts today"),
+                .all(|row| row.reading_text() != "4 of 50 starts today"),
             "wide tables leave the starts line to the strip, got {wide_rows:?}"
         );
     }
@@ -919,7 +1037,7 @@ mod t4_tests {
                 .find(|row| row.name == format!("  {card}"))
                 .unwrap_or_else(|| panic!("no {card} row, got {rows:?}"));
             assert_eq!(
-                line.reading,
+                line.reading_text(),
                 words::data_problem_card_line(section, Some("boom")),
                 "an errored {errored} reads as the {card} note"
             );
@@ -938,7 +1056,7 @@ mod t4_tests {
             .find(|row| row.name == "  slots")
             .expect("slots card reads");
         assert!(
-            !slots.reading.contains('\u{8}'),
+            !slots.reading_text().contains('\u{8}'),
             "no control byte reaches a card reading, got {slots:?}"
         );
     }
