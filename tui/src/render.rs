@@ -383,12 +383,19 @@ fn draw_agent(frame: &mut ratatui::Frame<'_>, app: &App, ascii: bool, width: u16
         put(0, y, line, width, if index == 0 { bold } else { plain });
         y += 1;
     }
-    // The peek at full size: title plus the scrolled body windowed
-    // to the rows left. The rows already count columns, so the cell
-    // writer keeps them verbatim.
+    // The peek windowed into the rows left: the title plus the body
+    // window that fills the pane, so the end state shows a full box
+    // instead of one tail line over blank rows. The rows already count
+    // columns, so the cell writer keeps them verbatim.
     let body_h = (height as usize).saturating_sub(y as usize + 1);
-    let peek = render_peek(app, width as usize, ascii);
-    for line in peek.lines().take(body_h) {
+    let lines = crate::peek::render_windowed(
+        &app.peek,
+        app.snapshot.as_ref(),
+        width as usize,
+        ascii,
+        body_h,
+    );
+    for line in lines.iter().take(body_h) {
         if y + 1 >= height {
             break;
         }

@@ -3165,7 +3165,14 @@ fn narrow_frame(
         frame.needs_heavy = false;
     } else {
         let (need_shown, above_n, below_n) = window_capped(&need_rows, need_cursor, cap_of[0], 1);
-        let _ = (above_n, below_n);
+        // A windowed list names its hidden rows in its title, so no
+        // row is ever dropped silently on the narrow path either.
+        let label_n = scroll_label(above_n, below_n);
+        let need_title = if label_n.is_empty() {
+            need_title
+        } else {
+            format!("{need_title} {label_n}")
+        };
         let need_sel = selected_in(
             &need_shown,
             &need_rows,
@@ -3189,7 +3196,14 @@ fn narrow_frame(
     } else {
         let (agent_shown, above_a, below_a) =
             window_capped(&agent_rows, agent_cursor, cap_of[1], 2);
-        let _ = (above_a, below_a);
+        // A windowed list names its hidden rows in its title, so no
+        // row is ever dropped silently on the narrow path either.
+        let label_a = scroll_label(above_a, below_a);
+        let agent_title = if label_a.is_empty() {
+            agent_title
+        } else {
+            format!("{agent_title} {label_a}")
+        };
         let agent_sel = selected_in(
             &agent_shown,
             &agent_rows,
@@ -7089,6 +7103,37 @@ mod tests {
         assert_eq!(
             shown,
             vec!["terminal too small: needs 40x12, has 39x12".to_string()]
+        );
+    }
+
+    #[test]
+    fn narrow_tables_name_their_hidden_rows() {
+        // Below 60 columns the Needs-you and Running-now panes are
+        // unboxed: a windowed list names its hidden rows in its title,
+        // so no row is ever dropped silently on the narrow path.
+        let doc = long_doc(30, 25);
+        let mut state = HomeState::default();
+        state.focus = Pane::NeedsYou;
+        let frame = home_frame(
+            &state,
+            Some(&doc),
+            None,
+            0,
+            crate::render::Outage::Live { read_s: None },
+            50,
+            14,
+            false,
+            &[],
+            "",
+        );
+        assert!(
+            !frame.needs_title.is_empty(),
+            "the focused narrow list stays drawn"
+        );
+        assert!(
+            frame.needs_title.contains("above") || frame.needs_title.contains("below"),
+            "the windowed narrow Needs-you names its hidden rows, got {:?}",
+            frame.needs_title
         );
     }
 

@@ -634,6 +634,47 @@ pub fn render(
     out
 }
 
+/// The pane text windowed into the visible rows: the title plus the
+/// body window that fills the pane, so the end state shows a full
+/// box instead of one tail line over blank rows. `visible` counts
+/// every row the pane may use, title included. The agent view calls
+/// this with the rows left under its header, where the visible height
+/// is known; Home windows `render_full` itself with the same clamp.
+/// `following` reads only while the offset sits at the end.
+pub fn render_windowed(
+    state: &PeekState,
+    snapshot: Option<&Snapshot>,
+    width: usize,
+    ascii: bool,
+    visible: usize,
+) -> Vec<String> {
+    if visible == 0 {
+        return Vec::new();
+    }
+    if state.shown.is_none() && state.doc.is_none() && !state.miss {
+        return vec![title_line(state, snapshot, width, ascii)];
+    }
+    let body = body_for(state);
+    let visible_body = visible.saturating_sub(1);
+    let eff = clamp_visible(state.scroll, body.len(), visible_body);
+    let end = (eff + visible_body).min(body.len());
+    let mut title = title_line(state, snapshot, width, ascii);
+    if eff != body.len().saturating_sub(visible_body) {
+        title = truncate(
+            &crate::render::clean(&crate::words::peek_held_title(&title)),
+            width,
+            ascii,
+        );
+    }
+    let mut out = vec![title];
+    out.extend(
+        body[eff..end]
+            .iter()
+            .map(|line| truncate(line, width, ascii)),
+    );
+    out
+}
+
 /// Cut one line to the visible display width through the shared
 /// truncation marker, so a cut line never passes as whole. A zero
 /// width keeps nothing.
@@ -1251,6 +1292,52 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_windowed_agent_view_stays_full_at_the_end() {
+        // The agent view windows the peek into the rows left under its
+        // header: at the end offset the pane is full (no blank rows
+        // inside the box) for every document length 1 to 60 and every
+        // pane height, and `following` reads only while the offset
+        // sits at the end.
+        for len in 1..=60usize {
+            let texts: Vec<String> = (0..len).map(|n| format!("tail line {n}")).collect();
+            let refs: Vec<&str> = texts.iter().map(|line| line.as_str()).collect();
+            for visible in [1usize, 2, 5, 11, 21, 40] {
+                let mut state = PeekState::default();
+                state.shown = Some(target());
+                state.doc = Some(ready_doc(&refs));
+                state.scroll = usize::MAX;
+                let shown = render_windowed(&state, None, 80, false, visible);
+                let want = visible.min(1 + len);
+                assert_eq!(
+                    shown.len(),
+                    want,
+                    "len={len} visible={visible}: the end pane is full"
+                );
+                assert!(
+                    shown[0].contains("following"),
+                    "len={len} visible={visible}: the end title follows, got {:?}",
+                    shown[0]
+                );
+                // One line up parks off the tail: the title holds.
+                if len > 1 && visible_body(visible) < len {
+                    state.scroll = len.saturating_sub(visible_body(visible) + 1);
+                    state.following = true;
+                    let held = render_windowed(&state, None, 80, false, visible);
+                    assert!(
+                        held[0].contains(crate::words::PEEK_HELD),
+                        "len={len} visible={visible}: a parked pane holds, got {:?}",
+                        held[0]
+                    );
+                }
+            }
+        }
+    }
+
+    fn visible_body(visible: usize) -> usize {
+        visible.saturating_sub(1)
     }
 
     #[test]
