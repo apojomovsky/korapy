@@ -780,7 +780,9 @@ class StoreLabelsTest(unittest.TestCase):
                 gated = gate(candidate, read_labels=read)
                 self.assertEqual(live.call_args_list, [mock.call("app", 12), mock.call("app", 13)])
                 if reason is None:
-                    self.assertNotEqual(gated.code, "hold")
+                    self.assertEqual(
+                        (gated.verdict, gated.kind, gated.code), ("start", "start", "")
+                    )
                 else:
                     self.assertEqual((gated.verdict, gated.code), ("skip", "hold"))
                     self.assertIn(reason, gated.reason)

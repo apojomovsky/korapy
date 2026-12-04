@@ -718,12 +718,15 @@ def production_forge(*, run=None, caller="github"):
 
 
 def production_tracker(*, run=None) -> iface.Tracker:
-    """One labels-mode tracker over the production paced runner, for the verbs.
+    """One labels-mode tracker over the production paced runner.
 
     The verbs read and write labels through the plain REST tracker, never
-    a board mapping, so one labels tracker serves every verb. Verb calls
-    draw the agent class, spending the reserve. Tests pass a fake tracker
-    to the verbs instead.
+    a board mapping, so one labels tracker serves every verb; the drive
+    pass reuses this same factory for its linked pull-label reads instead
+    of building a second tracker for the same fact (passing a wrapped run
+    so those reads spend the pass's REST slice and log the pass's caller).
+    Verb calls draw the agent class, spending the reserve. Tests pass a
+    fake tracker to the verbs instead.
     """
     from korapy.github import transport as ghtransport
 
