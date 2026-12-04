@@ -720,8 +720,9 @@ real pull), `tui/.dockerignore`, the Makefile targets and
 `tui/target/` in `.gitignore`, with `target` added to the dist
 test's copy-ignore; the build context is `tui/` with the fixture
 plus the web words and home files brought in as named build
-contexts; the Rust build runs under the host test lane with at most
-two jobs, with a BuildKit cache mount for the registry only;
+contexts; the Rust build runs with at most two jobs and a
+BuildKit cache mount for the registry only, through the host test
+lane when the lane switch is set and with no lane queue by default;
 the crate target dir is deliberately not cached, so a build can
 never reuse compiled artifacts (or test binaries) from another
 worktree's sources: every image build compiles its own COPY'd
@@ -738,18 +739,20 @@ cache entries sat in the builder cache) ran the same test count as
 host `cargo test` for this tree (332 lib plus 20 bin, 352 total);
 the build-stage image is 2.05GB (toolchain plus its own target
 dir; only the release binary leaves the image via `make tui`); the registry mount stays shared because crates are
-content-addressed downloads; `make tui` and the image stage of
-`make tui-check` pass the same build contexts through one shared
-Makefile variable;
+content-addressed downloads; the `make tui` Docker fallback
+(inside `korapy.tuibuild`) and the image stage of `make tui-check`
+pass the same build contexts, pinned equal by a test;
 `cargo test --offline --locked` after the first fetch;
 `make tui-check` also runs `cargo fmt --check` and clippy with
 warnings as errors, plus the image's own test stage when Docker is
 available, so the container suite gates TUI work, and each TUI
 ticket pastes its `make tui-check` output in its `## Review`; the wheel and the
 sdist contain no `tui/` member (a test); only the latest TUI image is kept:
-`make tui` and the `make tui-check` image stage record the image ID the tag
-pointed to before the build and remove that ID after the retag, because one
+the `make tui` Docker fallback and the `make tui-check` image stage record
+the image ID the tag pointed to before the build and remove that ID after
+the retag, because one
 build would otherwise leave a 2 GB toolchain layer set behind on the host.
+A person's `make tui` builds natively with cargo when it is on PATH (DOCKER=1 forces the Docker build), with no lane queue unless `LANE=1` opts in.
 The reference-copy rule
 (section 9) stays an explicit review check; never copy any
 private project's code or text.
@@ -784,8 +787,8 @@ Gating, stated plainly so a reviewer can hold the line:
   TUI ticket's acceptance. In order it runs `cargo fmt --check`,
   clippy with warnings as errors, and the host test suite (all
   offline and locked), then the image's own test stage
-  (`docker buildx build --target build`, under the host test
-  lane) so the container suite gates TUI work. Without Docker on
+  (`docker buildx build --target build`, through the host test
+  lane when the lane switch is set) so the container suite gates TUI work. Without Docker on
   the host the image stage prints a skip note and the gate passes
   on the host suite; with Docker installed but its daemon
   unreachable the image stage fails. The gate ends with the pty

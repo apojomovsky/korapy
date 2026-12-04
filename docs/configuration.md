@@ -155,7 +155,24 @@ re-reading load. Each distinct `--name` leaves its own lock files
 under `<state>/lanes/`: only the journal trims old rows, so ad-hoc
 names litter the state dir.
 `korapy doctor` carries a `test-lane` row saying whether the host can
-carry a higher agent count.
+carry a higher agent count. It also warns when a live agent unit's
+launch environment lacks the lane switch, since that unit's suites
+run outside the lane.
+
+The lane is opt-in: a command queues on the lane only when the lane
+switch is set (`LANE=1`, or `KORAPY_LANE=1` in the environment).
+Only the value `1` opts in, so `LANE=0` forces no lane; the make
+variable wins over the environment. The default is no lane: a
+person's command runs at once, with no queue, no wait limit and no
+timeout. Every agent unit's environment exports `KORAPY_LANE=1`
+(beside the `KORAPY_AGENT=1` marker with `KORAPY_PROJECT`, the
+registered project name else the unit prefix, and `KORAPY_TICKET`,
+`repo#number`), so agent runs queue while anything else runs at once:
+a person's shell, a coordinator shell outside a unit, or a stray
+direct `korapy lane run`, which prints one line saying it skipped
+the lane instead of queueing silently. This covers `make test`, `make
+test-pinned`, `make test-matrix`, `make tui`, `make tui-check` and the
+suite phase of `make pre-pr-check` (`TEST=1`).
 
 ## Private terms
 

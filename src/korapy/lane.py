@@ -1,7 +1,10 @@
 """The shared test lane: one of N slots per lane, queued, with proof.
 
 `korapy lane run --name tests -- CMD` takes one of the lane's slots
-and runs the command, waiting in a queue otherwise. The slots are
+and runs the command, waiting in a queue otherwise, but only when
+the lane switch opts in (`LANE=1`, or `KORAPY_LANE=1` in the
+environment): without it the command runs at once with one line
+saying the lane was skipped. The slots are
 lock files under the state dir (`<state>/lanes/<name>-<slot>.lock`),
 held with a non-blocking exclusive flock and released on exit; a
 dead holder's lock dies with its process, so the next waiter takes
@@ -26,8 +29,10 @@ import fcntl
 import json
 import math
 import os
+import re
 import subprocess
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 from korapy import paths, settings
@@ -60,6 +65,53 @@ DAY_S = 24 * 3600
 
 #: A worst queue wait past this reads as a saturated lane.
 WARN_WAIT_S = 60.0
+
+#: The environment switch that opts one run into the shared test lane.
+#: The agent launch overlay exports it for every agent run, so agent
+#: suites queue while a person's command runs at once. Documented in
+#: `docs/configuration.md`.
+LANE_VAR = "KORAPY_LANE"
+
+#: The make variable that opts one invocation into the lane. It wins
+#: over the environment, so `make check LANE=0` runs at once even on
+#: an agent host.
+LANE_FLAG = "LANE"
+
+#: The raw `Environment=` text carries the lane switch: the variable
+#: name bounded by whitespace or the line ends, so `KORAPY_LANE=10`
+#: never reads as opted in.
+LANE_ENV_RE = re.compile(r"(?:^|\s)KORAPY_LANE=1(?:\s|$)")
+
+
+def use_lane(env=None) -> bool:
+    """Whether this run queues on the shared test lane.
+
+    The one resolver for the lane switch, read by `korapy lane run`
+    and every lane-gated recipe: the lane is opt-in, so only the
+    value `1` opts in and the default is no lane (no queue, no wait
+    limit, no timeout). `LANE` wins over the environment, so `LANE=0`
+    forces no lane even beside `KORAPY_LANE=1`; without `LANE`,
+    `KORAPY_LANE=1` in the environment queues.
+    """
+    resolved = env if env is not None else os.environ
+    flag = resolved.get(LANE_FLAG)
+    if flag:
+        return flag == "1"
+    return resolved.get(LANE_VAR) == "1"
+
+
+def unmarked_units(env_texts: Mapping[str, str] | None) -> list[str]:
+    """Sorted units whose raw `Environment=` text lacks the lane switch.
+
+    Pure: units launched before the overlay exported the switch (or
+    outside any unit) run their suites outside the lane, and the
+    doctor names them from this. A unit with no readable text reads
+    as unmarked.
+    """
+    if not env_texts:
+        return []
+    return sorted(unit for unit, text in env_texts.items() if not LANE_ENV_RE.search(text or ""))
+
 
 settings.register(
     "lanes.tests",
