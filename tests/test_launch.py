@@ -2368,6 +2368,75 @@ class ReviewerWiringTest(OpsCase):
         self.assertEqual(found["model"], "provider-a/gen-n-plus-1")
 
 
+class PinnedResumeTest(OpsCase):
+    """`expect_session` pins the resume leaf: a newer leaf refuses, nothing starts."""
+
+    def start_reviewer(self):
+        fake = FakeAdapter()
+        with mock.patch.object(runtimes, "get", return_value=fake):
+            unit, _, _ = launch.launch(
+                self.target("lib"),
+                5,
+                "do the thing",
+                title="feat: add the thing",
+                role="reviewer",
+                list_fn=self.system.list_fn,
+                run=self.system.run,
+                usage=roomy,
+                host_ledger_fn=self.system.host_ledger_fn,
+            )
+        self.system.finish(unit)
+        return self.leaf("lib", 5, "reviewer")
+
+    def test_a_pinned_resume_refuses_a_newer_leaf(self):
+        class ResumableAdapter(FakeAdapter):
+            def resume_handle(self, session_dir):
+                return "handle-1"
+
+        pinned = self.start_reviewer()
+        rival = pinned + "-rival"
+        before = len(self.system.started)
+        with mock.patch.object(runtimes, "get", return_value=ResumableAdapter()):
+            with mock.patch.object(launch, "_newest", side_effect=[pinned, rival]):
+                with self.assertRaisesRegex(launch.LaunchError, "reviewer session changed"):
+                    launch.resume(
+                        self.target("lib"),
+                        5,
+                        "keep going",
+                        role="reviewer",
+                        hold_reason_fn=_free_hold,
+                        list_fn=self.system.list_fn,
+                        usage=roomy,
+                        host_ledger_fn=self.system.host_ledger_fn,
+                        run=self.system.run,
+                        expect_session=pinned,
+                    )
+        self.assertEqual(len(self.system.started), before)
+
+    def test_a_pinned_resume_opens_the_pinned_leaf(self):
+        class ResumableAdapter(FakeAdapter):
+            def resume_handle(self, session_dir):
+                return "handle-1"
+
+        pinned = self.start_reviewer()
+        fake = ResumableAdapter()
+        with mock.patch.object(runtimes, "get", return_value=fake):
+            resumed, _, _ = launch.resume(
+                self.target("lib"),
+                5,
+                "keep going",
+                role="reviewer",
+                hold_reason_fn=_free_hold,
+                list_fn=self.system.list_fn,
+                usage=roomy,
+                host_ledger_fn=self.system.host_ledger_fn,
+                run=self.system.run,
+                expect_session=pinned,
+            )
+        self.assertEqual(fake.calls[-1]["session_dir"], pinned)
+        self.assertTrue(resumed)
+
+
 class EnvRefusalTest(OpsCase):
     """An adapter environment refusal is a configuration error: exit 4, nothing started."""
 

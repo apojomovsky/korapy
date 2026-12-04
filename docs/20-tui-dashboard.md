@@ -44,7 +44,8 @@ know yet.
 The TUI is a single foreground program attached to a terminal. It
 opens on the Home view, polls the local dashboard API, and quits
 from Home with `q`. It is watch-only in version 1: it sends only
-GET requests and holds no write path at all (section 2). Actions
+GET requests and holds no write path except the `y` copy path
+named in section 2.1. Actions
 such as pause or cap changes are a later step with their own
 design, auth story and approval; version 1 reserves nothing for
 them beyond leaving the hint bar free.
@@ -205,9 +206,11 @@ half-build it: a text filter over the agent list, sort by a
 chosen column, mouse support (click to select, wheel over peek),
 copying the peek lines through the terminal escape, the Tickets
 full view, the Limits full view, and the Log full view. (Copying
-the ticket URL, `y`, is in version 1: it writes the OSC 52
-sequence with no capability probe and flashes the URL on the
-prompt row for ten seconds where the terminal refuses it.) Sort and filter are display operations
+the ticket URL, `y`, is in version 1: inside tmux it pipes the
+URL into `tmux load-buffer -w -`, else it writes the OSC 52
+sequence with no capability probe, and the prompt row flashes
+the outcome for ten seconds where the terminal refuses the
+sequence.) Sort and filter are display operations
 over rows already received; when they land they must be labelled
 as a local view and must restore snapshot order on reset, so the
 default view never disagrees with the snapshot about urgency.
@@ -232,6 +235,32 @@ exactly these routes, all GET, all read-only:
 | `GET /v1/version` | once at startup, once after any schema warning | reads `{api, schema_version}` (built for API 1, schema 13 after T0) and compares with the pair it was built for |
 | `GET /v1/snapshot` | every poll (default 5 s, section 2.2) | the one document Home formats |
 | `GET /v1/peek?repo=&number=&role=` | on peek focus, selection change, or explicit refresh while peeked | plain text into the peek pane; `last` at most the server cap (`peek.MAX_LINES`, 50; larger values clamp, section 1 of the API design) |
+
+The one exception to read-only is the copy key. `y` runs
+`tmux` (only inside tmux, only on `y`): first `tmux load-buffer
+-w -`, piping the shown URL on stdin, then (only after a
+`load-buffer` success) `tmux show-options -gv set-clipboard` to
+ask whether the server forwards it. Both run through the one
+injected clipboard seam (`tui/src/clipboard.rs`): argv only,
+never a shell string, with the child's stdin closed and its exit
+read on a bounded wait (1.5 s, killed on expiry), and the copy
+itself runs on a worker thread posting `CopyDone` back through
+the one channel, so a missing, old or wedged tmux fails the
+route instead of blocking keys, redraws or the flash. Each copy
+carries a sequence id, and an answer for an older `y` drops
+before the fold, so a slow copy never overwrites a fresh flash.
+When the
+tmux route fails the TUI still sends terminal OSC 52 writes
+(plain, then the DCS-wrapped passthrough, which needs
+`allow-passthrough` on); outside tmux only the plain OSC 52
+write runs, and a write is only ever a send, never a verified
+copy. Tmux owns the clipboard write on the first route, which
+works with the stock `allow-passthrough off` plus
+`set-clipboard` set on tmux 3.2 or newer (the `-w` flag needs
+3.2); a server reporting `set-clipboard off` still reads as
+unverified (`copied through tmux (clipboard off: unverified)`).
+A test pins this allowlist: no other spawn exists in
+`tui/src`.
 
 The filtered views (`/v1/agents`, `/v1/quota`, `/v1/capacity`,
 `/v1/disks`, `/v1/projects`, `/v1/events`, `/v1/journal`),
@@ -508,7 +537,7 @@ from the one key table in section 6, rule 3):
 | `Ctrl-d`, `Ctrl-u`, PgDn, PgUp | half a screen down, half a screen up |
 | `Tab`, `Shift-Tab`, `h`, `l` | move pane focus (Needs you, Running now, Peek, Limits) |
 | `Enter` | open what the row names: a needs-you item with an agent row jumps to it first (`Enter open`); an item with no agent row opens the detail view (`Enter details`); a limit item parks on Limits (`Enter limits`); where Enter does nothing the hint bar names no Enter; an agent row opens the full-screen agent view |
-| `y` | yank the selected ticket's URL (the ticket URL the server sends, else the dashboard URL under the polled address) through OSC 52, flashing the URL on the prompt row for ten seconds where the terminal refuses the sequence |
+| `y` | yank the selected ticket's URL (the ticket URL the server sends, else the dashboard URL under the polled address): inside tmux through `tmux load-buffer -w -` on a worker thread (needs tmux 3.2 or newer with `set-clipboard` set), else through an OSC 52 send; the prompt row flashes the outcome (`copied through tmux`, `sent, unverified`, `tmux too old; sent, unverified`, `tmux did not answer; sent, unverified`, or `copy failed` with the reason) for ten seconds |
 | `Esc` | close overlays, the agent view and the detail view; never quits |
 | `p` | pin or unpin peek to the selected row (`following`, else `paused, G to follow`) |
 | `za` | fold or unfold the ended rows |
@@ -724,6 +753,11 @@ as-of title with no residue.
    word text, not only a style.
 9. Built-for constants are checked by a Python test against
    `serve.API_VERSION` and `snapshot.SCHEMA_VERSION`.
+10. The TUI spawns at most one subprocess binary, `tmux`
+    (`load-buffer -w -`, then `show-options -gv set-clipboard`
+    only after a `load-buffer` success), on `y` inside tmux,
+    through the one injected clipboard seam; a Python test pins
+    the spawn allowlist.
 
 ## 7. Build rules
 

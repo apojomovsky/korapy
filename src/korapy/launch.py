@@ -295,6 +295,21 @@ def _newest(tgt, number, role):
         raise LaunchError(str(err)) from None
 
 
+def _check_pinned(session, expect_session, tgt, number, role):
+    """The pinned session, or raise when the newest leaf moved.
+
+    A reprompt pins the verified reviewer leaf before it resumes; a
+    newer leaf owned by another unit landing after the pin must refuse
+    instead of resuming the wrong session.
+    """
+    if expect_session is not None and session != expect_session:
+        raise LaunchError(
+            f"#{number} of {tgt.repo} has no session to resume for role {role!r}: "
+            "the reviewer session changed"
+        )
+    return session
+
+
 def _next_role_gen(leaves, role):
     """The generation a fresh launch of `role` takes: past its highest."""
     gens = [session.gen for session in leaves if session.role == role]
@@ -1451,12 +1466,16 @@ def resume(
     gh_login=None,
     idle=None,
     started_by="hand",
+    expect_session=None,
 ):
     """Resume ticket `number`'s newest session of `role` in a new unit.
 
     Returns `(unit, workdir, note)`. `role` None resumes the worker
     session. `note` names the built-in default price when the resumed
-    role has no configured charge, else empty.
+    role has no configured charge, else empty. `expect_session` pins
+    the session dir to resume: when given, both the pre-lock and the
+    under-lock newest lookups must equal it, else the resume refuses
+    instead of opening a newer leaf owned by another unit.
     Without flags the run reuses the profile the session recorded at
     launch (runtime and model head), so a session started under an
     override keeps its setup after the override expires; a session from
@@ -1497,6 +1516,7 @@ def resume(
     session = _newest(tgt, number, role)
     if session is None:
         raise _no_session(tgt, number, role, "session to resume")
+    _check_pinned(session, expect_session, tgt, number, role)
     selection = None
     if profile is not None or model is not None or runtime is not None:
         selection = select_profile(
@@ -1585,6 +1605,7 @@ def resume(
         session = _newest(tgt, number, role)
         if session is None:
             raise _no_session(tgt, number, role, "session to resume")
+        _check_pinned(session, expect_session, tgt, number, role)
         if selection is not None:
             adapter = _adapter(selection.runtime)
             # The new adapter's handle decides before anything is

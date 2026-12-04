@@ -76,7 +76,8 @@ pub const DETAILS_WORD: &str = "details";
 /// Limits pane that shows the item's sentence.
 pub const LIMITS_WORD: &str = "limits";
 /// The hint-bar word for the yank key: it copies the shown ticket URL
-/// through an OSC 52 sequence and flashes it on the prompt row.
+/// (through tmux inside tmux, else an OSC 52 sequence) and flashes
+/// the outcome on the prompt row.
 pub const YANK_WORD: &str = "yank";
 pub const PANES_WORD: &str = "panes";
 pub const FOLD_WORD: &str = "fold";
@@ -362,10 +363,73 @@ pub fn dashboard_url(addr: &str, route: &str) -> String {
     format!("http://{}/{route}", bracket_host(addr))
 }
 
-/// The prompt-row flash after `y` copies a URL: the URL itself, so it
-/// stays visible when the terminal ignores the OSC 52 sequence.
-pub fn yanked_line(url: &str) -> String {
-    format!("yanked {url}")
+/// The prompt-row word after `y` copies through tmux's buffer.
+/// Only when `tmux load-buffer -w -` exited 0 with `set-clipboard`
+/// not off: an OSC 52 write is never a verified copy.
+pub const COPIED_THROUGH_TMUX: &str = "copied through tmux";
+/// The prompt-row word after an OSC 52 write goes out: a send,
+/// never a verified copy. The terminal may ignore the sequence.
+/// Terse so the whole status line fits in 80 columns.
+pub const SENT_TO_TERMINAL: &str = "sent, unverified";
+/// Why a tmux route gave up without answering: the server never
+/// replied before the deadline, so the child was killed.
+pub const TMUX_DID_NOT_ANSWER: &str = "tmux did not answer";
+/// The short tmux-leg reason inside the combined send line: terse
+/// so the whole outcome fits in 80 columns with a normal URL. The
+/// failed line (nothing sent at all) keeps the long
+/// `COPY_TMUX_TOO_OLD` with the 3.2 hint.
+pub const TMUX_TOO_OLD_SHORT: &str = "tmux too old";
+/// The note after a tmux success whose server reports
+/// `set-clipboard off`: the buffer holds the URL but no terminal
+/// is told, so the copy reads as unverified.
+pub const TMUX_CLIPBOARD_OFF: &str = "clipboard off: unverified";
+/// The prompt-row lead when `y` copies nothing.
+pub const COPY_FAILED: &str = "copy failed";
+/// Why a copy inside tmux copied nothing: the likely cause is a
+/// tmux older than 3.2, which does not know the `-w` flag.
+pub const COPY_TMUX_TOO_OLD: &str = "tmux is too old: needs 3.2 or newer";
+/// Why a copy outside tmux copied nothing.
+pub const COPY_NO_ROUTE: &str = "no clipboard route";
+/// Why an oversized payload copied nothing: it never reaches a route.
+pub const COPY_TOO_LARGE: &str = "not copied: over 100 KB";
+/// Why a payload with an ESC byte or control characters copied
+/// nothing: it never reaches a route.
+pub const COPY_UNSAFE: &str = "not copied: control characters";
+
+/// The prompt-row line after `y` copies a URL: the route word plus
+/// the URL itself, so the URL stays visible where the terminal
+/// ignores the sequence.
+pub fn copied_line(route: &str, url: &str) -> String {
+    format!("{route}: {url}")
+}
+
+/// The prompt-row line after `y` copies nothing: the lead plus the
+/// reason, never a silent success.
+pub fn copy_failed_line(reason: &str) -> String {
+    format!("{COPY_FAILED}: {reason}")
+}
+
+/// The prompt-row line after `y` sends through the terminal: the
+/// send word plus the URL itself, so the URL stays visible where
+/// the terminal ignores the sequence.
+pub fn sent_line(url: &str) -> String {
+    copied_line(SENT_TO_TERMINAL, url)
+}
+
+/// The prompt-row line after the tmux route fails and the terminal
+/// send goes out: the short tmux reason first, then the send word,
+/// then the URL. Both steps are named, so a failed tmux copy never
+/// reads as verified. The verdict rides ahead of the URL, so the
+/// draw layer's tail cut can only ever land in the URL.
+pub fn tmux_failed_sent_line(reason: &str, url: &str) -> String {
+    format!("{reason}; {SENT_TO_TERMINAL}: {url}")
+}
+
+/// The prompt-row line after tmux owns the buffer while the server
+/// reports `set-clipboard off`: the tmux word with the off note,
+/// then the URL.
+pub fn copied_tmux_off_line(url: &str) -> String {
+    format!("{COPIED_THROUGH_TMUX} ({TMUX_CLIPBOARD_OFF}): {url}")
 }
 
 /// An age phrase mirroring the web's `formatAge` (`40s ago`).
@@ -648,9 +712,18 @@ mod tests {
             NEED_GONE.to_string(),
             NOTHING_TO_YANK.to_string(),
             answer_command("repo-a#38"),
-            yanked_line("#/t/repo-a/38"),
+            sent_line("#/t/repo-a/38"),
+            copied_line(COPIED_THROUGH_TMUX, "#/t/repo-a/38"),
             DETAIL_TICKET_URL_LABEL.to_string(),
-            yanked_line("https://example.com/repo-a/38"),
+            sent_line("https://example.com/repo-a/38"),
+            tmux_failed_sent_line(TMUX_TOO_OLD_SHORT, "https://example.com/repo-a/38"),
+            tmux_failed_sent_line(TMUX_DID_NOT_ANSWER, "https://example.com/repo-a/38"),
+            copied_tmux_off_line("https://example.com/repo-a/38"),
+            copy_failed_line(COPY_TMUX_TOO_OLD),
+            copy_failed_line(COPY_NO_ROUTE),
+            copy_failed_line(TMUX_DID_NOT_ANSWER),
+            COPY_TOO_LARGE.to_string(),
+            COPY_UNSAFE.to_string(),
         ];
         for line in lines {
             for banned in BANNED {
@@ -660,9 +733,128 @@ mod tests {
     }
 
     #[test]
-    fn the_answer_command_and_yank_flash_carry_the_url() {
+    fn help_and_hint_lines_carry_no_banned_word() {
+        // The `?` overlay and the hint bars are screen text too, so
+        // the banned scan covers every help line whole, every help
+        // line as the draw layer cuts it at several widths (both
+        // glyph sets), and every width-varying hint bar. A cut can
+        // only drop tail text, so a banned word on any width would
+        // already show on the whole line; the truncated forms pin
+        // that no width smuggles one in either.
+        use crate::keys::{help_text, hint_text, hint_text_agent, hint_text_detail};
+        use crate::layout::Pane;
+        let mut lines: Vec<String> = Vec::new();
+        for line in help_text().lines() {
+            lines.push(line.to_string());
+            for width in [40u16, 60, 80, 120] {
+                for ascii in [false, true] {
+                    lines.push(crate::render::truncate_line(line, width, ascii));
+                }
+            }
+        }
+        for width in [40u16, 60, 79, 80, 120] {
+            lines.push(hint_text_detail(width));
+            lines.push(hint_text_agent(width));
+            for focus in [Pane::NeedsYou, Pane::Agents, Pane::Peek, Pane::Limits] {
+                for enter in [None, Some(DETAILS_WORD), Some(OPEN_WORD), Some(LIMITS_WORD)] {
+                    lines.push(hint_text(focus, width, enter));
+                }
+            }
+        }
+        assert!(!lines.is_empty(), "the help scan covers real lines");
+        for line in lines {
+            for banned in BANNED {
+                assert!(!line.contains(banned), "{line:?} carries banned {banned:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_copy_status_line_fits_80_columns_with_its_verdict_intact() {
+        // The review's 80-column bar: each outcome with a normal
+        // URL fits whole, and the verdict rides ahead of the URL,
+        // so a longer URL truncates at the draw layer without ever
+        // cutting the verdict words (the full URL already reads in
+        // the detail view).
+        let url = "https://example.com/repo-a/38";
+        let lines = [
+            copied_line(COPIED_THROUGH_TMUX, url),
+            copied_tmux_off_line(url),
+            sent_line(url),
+            tmux_failed_sent_line(TMUX_TOO_OLD_SHORT, url),
+            tmux_failed_sent_line(TMUX_DID_NOT_ANSWER, url),
+            copy_failed_line(COPY_TMUX_TOO_OLD),
+            copy_failed_line(COPY_NO_ROUTE),
+            copy_failed_line(TMUX_DID_NOT_ANSWER),
+            COPY_TOO_LARGE.to_string(),
+            COPY_UNSAFE.to_string(),
+        ];
+        for line in &lines {
+            assert!(line.len() <= 80, "{line:?} overruns 80 columns");
+        }
+        let long = format!("https://example.com/{}", "r".repeat(200));
+        for line in [
+            copied_line(COPIED_THROUGH_TMUX, &long),
+            copied_tmux_off_line(&long),
+            sent_line(&long),
+            tmux_failed_sent_line(TMUX_TOO_OLD_SHORT, &long),
+            tmux_failed_sent_line(TMUX_DID_NOT_ANSWER, &long),
+        ] {
+            let stem = line
+                .strip_suffix(long.as_str())
+                .expect("the URL rides last");
+            assert!(
+                stem.len() < 80,
+                "the verdict stem fits on its own, so only the URL can be cut, got {line:?}"
+            );
+            assert!(
+                line.starts_with(stem),
+                "the verdict stays at the head, got {line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_answer_command_and_copy_lines_carry_the_url() {
         assert_eq!(answer_command("repo-a#38"), "gh issue view 38 -R repo-a");
-        assert_eq!(yanked_line("#/t/repo-a/38"), "yanked #/t/repo-a/38");
+        assert_eq!(
+            sent_line("#/t/repo-a/38"),
+            "sent, unverified: #/t/repo-a/38"
+        );
+        assert_eq!(
+            copied_line(COPIED_THROUGH_TMUX, "https://example.com/repo-a/38"),
+            "copied through tmux: https://example.com/repo-a/38"
+        );
+        assert_eq!(
+            tmux_failed_sent_line(TMUX_TOO_OLD_SHORT, "https://example.com/repo-a/38"),
+            "tmux too old; sent, unverified: https://example.com/repo-a/38"
+        );
+        assert_eq!(
+            tmux_failed_sent_line(TMUX_DID_NOT_ANSWER, "https://example.com/repo-a/38"),
+            "tmux did not answer; sent, unverified: https://example.com/repo-a/38"
+        );
+        assert_eq!(
+            copied_tmux_off_line("https://example.com/repo-a/38"),
+            "copied through tmux (clipboard off: unverified): https://example.com/repo-a/38"
+        );
+    }
+
+    #[test]
+    fn the_copy_failure_lines_name_their_reasons() {
+        assert_eq!(
+            copy_failed_line(COPY_TMUX_TOO_OLD),
+            "copy failed: tmux is too old: needs 3.2 or newer"
+        );
+        assert_eq!(
+            copy_failed_line(COPY_NO_ROUTE),
+            "copy failed: no clipboard route"
+        );
+        assert_eq!(
+            copy_failed_line(TMUX_DID_NOT_ANSWER),
+            "copy failed: tmux did not answer"
+        );
+        assert_eq!(COPY_TOO_LARGE, "not copied: over 100 KB");
+        assert_eq!(COPY_UNSAFE, "not copied: control characters");
     }
 
     #[test]
