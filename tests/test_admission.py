@@ -309,5 +309,21 @@ class LoadGate(unittest.TestCase):
         self.assertEqual(A.LimitsError.exit_code, 4)
 
 
+class FreshKindsSingleSource(unittest.TestCase):
+    """Every fresh-start check resolves through `admission.FRESH_KINDS`."""
+
+    def test_drive_has_no_duplicate_fresh_kind_literal(self):
+        from pathlib import Path
+
+        text = (Path(__file__).resolve().parent.parent / "src" / "korapy" / "drive.py").read_text(
+            encoding="utf-8"
+        )
+        self.assertNotIn('("start", "research")', text)
+        self.assertGreaterEqual(text.count("admission.FRESH_KINDS"), 4)
+
+    def test_fresh_kinds_are_starts_and_research(self):
+        self.assertEqual(tuple(A.FRESH_KINDS), ("start", "research"))
+
+
 if __name__ == "__main__":
     unittest.main()
