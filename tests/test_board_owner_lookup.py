@@ -358,11 +358,11 @@ class TwoAliasCallLogTest(unittest.TestCase):
         run = BoardFakeRun().script("BoardSchemaByNumber", [body])
         with self.assertRaises(iface.TrackerRateLimited):
             reader_for(run).schema()
-        (rec,) = [
-            entry
-            for entry in self._new_records(before)
-            if entry.get("shape") == "organization+user"
-        ]
+        probe, rec = self._new_records(before)
+        self.assertEqual(probe["caller"], "board")
+        self.assertEqual(probe["shape"], "api rate_limit")
+        self.assertEqual(probe["exit"], 1)
+        self.assertFalse(probe["throttled"])
         self.assertEqual(rec["caller"], "board")
         self.assertEqual(rec["shape"], "organization+user")
         self.assertEqual(rec["exit"], 1)
@@ -379,11 +379,11 @@ class TwoAliasCallLogTest(unittest.TestCase):
         )
         with self.assertRaises(iface.TrackerRateLimited):
             reader_for(run).schema()
-        (rec,) = [
-            entry
-            for entry in self._new_records(before)
-            if entry.get("shape") == "organization+user"
-        ]
+        probe, rec = self._new_records(before)
+        self.assertEqual(probe["caller"], "board")
+        self.assertEqual(probe["shape"], "api rate_limit")
+        self.assertEqual(probe["exit"], 1)
+        self.assertFalse(probe["throttled"])
         self.assertEqual(rec["caller"], "board")
         self.assertEqual(rec["shape"], "organization+user")
         self.assertEqual(rec["exit"], 1)
