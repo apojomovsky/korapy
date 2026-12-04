@@ -314,6 +314,12 @@ pub struct NeedsYouItem {
     pub since: Option<f64>,
     #[serde(default)]
     pub link: Option<String>,
+    /// The ticket URL the server sends (the snapshot-fields
+    /// addition): the forge address of the ticket, shown as
+    /// `Ticket URL:` and yanked by `y`. Absent on older schemas;
+    /// the dashboard route below it still reads.
+    #[serde(default)]
+    pub url: Option<String>,
     /// The parsed Options block on decision items, in block order;
     /// empty on label-sourced decisions and on every other kind.
     /// Absent on older schemas.
