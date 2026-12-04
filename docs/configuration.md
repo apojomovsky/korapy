@@ -294,6 +294,35 @@ The exact reading per case:
 There is no setting for this gate: red always pauses, running and
 unknown never do.
 
+## Drive settings layers
+
+Which file layers the pass reads for each `drive.*` setting. The
+generic order is under Layers above: the host config first, then the
+ops root's shared tables, then the `[[repo]]` entry. Environment
+variables and flags override every file layer for every key below.
+The pass is the decider: where another reader resolves a wider layer
+than the pass, the reader is the one that is off.
+
+- `drive.backfill.*`: the host config, then the driven project's ops
+  root, which wins. The pass resolves once per driven project and the
+  driven projects must agree; `why`, `drive --plan` and `doctor` read
+  the same layers through the same resolver. A `[[repo]]` entry
+  setting one of these keys is a configuration error (exit 4): the
+  pass never reads the repo layer there.
+- Per project (host, then the project's ops root, which wins):
+  `drive.sync_order`, `drive.area_prefix`,
+  `drive.area_hold_until_merged`, `drive.area_fail_open`.
+- Host only (the pass ignores an ops-root value):
+  `drive.max_starts_per_day`, `drive.rest_max_calls`,
+  `drive.fix_round_threshold`, `drive.pulls_max_calls`,
+  `drive.agent_host`. `drive.period` is read by `install-timer`
+  from the host config; the pass never uses it.
+- `board.hold_label`: the pass resolves it per `[[repo]]` entry and
+  every entry driving one board repo must agree; the shared fallback
+  the pass reports under before the per-entry read comes from the
+  host config. `why` reads the driving project's top-level value
+  and `doctor` reads the entry for its per-repo rows.
+
 ## Coordinator invariants (proposed)
 
 Doc [`29-coordinator-wake.md`](29-coordinator-wake.md) declares the
