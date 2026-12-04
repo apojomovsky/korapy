@@ -17,4 +17,4 @@ pipeline: queued 2 │ blocked 1 │ working 2 │ in review 1 │ …
 │ NAME         │ READING                                   │
 ├──────────────┴───────────────────────────────────────────┤
 └─ 7 more below ───────────────────────────────────────────┘
-q Tab j/k Enter za / : r ?
+q Tab a j/k Enter za / : r ?

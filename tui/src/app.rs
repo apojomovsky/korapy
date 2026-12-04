@@ -903,7 +903,7 @@ fn dispatch_agents(app: &mut App, action: Option<Action>, count: Option<u32>) ->
                 (Some(snapshot), Some(selected)) => peek::parse_selected(snapshot, selected),
                 _ => None,
             };
-            peek::on_action(&mut app.peek, Action::PeekFollow, current.as_ref())
+            peek::on_action(&mut app.peek, Action::PeekFollow, current.as_ref(), 0)
         }
         Some(Action::OpenAgents) => Vec::new(),
         Some(Action::CycleSort) => {

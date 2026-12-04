@@ -10,7 +10,7 @@ host-1  data as of 19:42:16, 3 s old
 │ …po-a#41   proj-a       worker         50m   ✕ lost Fix the board sync retry │
 │ ✕ failed (1)                                                                 │
 │ …po-a#40   proj-a       worker        1h06   ✕ failed Land the dashboard fix │
-└─ sort: RUNNING ───────┴──────────┴─────────┴─ ○ 1 ended, za to unfold ───────┘
+└─ sort: RUNNING ────────────────────────────── ○ 1 ended, za to unfold ───────┘
 doing running the board sync   model m1   id agent-b2
 
 
