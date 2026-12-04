@@ -2437,6 +2437,85 @@ class LaneReadiness(unittest.TestCase):
         self.assertIsNone(doctor.load_lane_readiness(resolved, ()))
 
 
+class LaneUnmarked(unittest.TestCase):
+    def test_unmarked_units_warn_and_name_the_switch(self):
+        checks = doctor.run_checks(env(lane_unmarked=("korapy-agent-lib-6", "korapy-agent-lib-5")))
+        rows = [check for check in checks if check.name == "test-lane"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0].status, "warn")
+        self.assertIn("korapy-agent-lib-5", rows[0].detail)
+        self.assertIn("korapy-agent-lib-6", rows[0].detail)
+        self.assertIn("KORAPY_LANE=1", rows[0].detail)
+        self.assertIn("KORAPY_LANE=1", rows[0].fix)
+
+    def test_empty_unmarked_adds_no_row(self):
+        self.assertNotIn("test-lane", names(doctor.run_checks(env(lane_unmarked=()))))
+
+    def test_unmarked_and_readiness_report_two_rows(self):
+        checks = doctor.run_checks(
+            env(lane_readiness=capacity(), lane_unmarked=("korapy-agent-lib-5",))
+        )
+        rows = [check for check in checks if check.name == "test-lane"]
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0].status, "warn")
+        self.assertEqual(rows[1].status, "ok")
+
+    def load(self, listed, stdout="", error=None, registry_error=None):
+        project = SimpleNamespace(unit_prefix="korapy-agent-")
+
+        def run(argv):
+            if error is not None:
+                raise error
+            return SimpleNamespace(returncode=0, stdout=stdout, stderr="")
+
+        def list_fn(prefix):
+            if isinstance(listed, Exception):
+                raise listed
+            return listed
+
+        with mock.patch.object(doctor.projects, "load_all") as load_all:
+            if registry_error is not None:
+                load_all.side_effect = registry_error
+            else:
+                load_all.return_value = [project]
+            return doctor.load_lane_unmarked(list_fn=list_fn, run=run)
+
+    def show(self, *pairs):
+        blocks = []
+        for unit, env_text in pairs:
+            block = f"Id={unit}.service"
+            if env_text is not None:
+                block += f"\nEnvironment={env_text}"
+            blocks.append(block)
+        return "\n\n".join(blocks) + "\n"
+
+    def test_the_loader_names_units_missing_the_switch(self):
+        listed = [("korapy-agent-lib-5", "active", "running")]
+        stdout = self.show(
+            ("korapy-agent-lib-5", "KORAPY_AGENT=1 KORAPY_PROJECT=a"),
+        )
+        self.assertEqual(self.load(listed, stdout), ("korapy-agent-lib-5",))
+
+    def test_the_loader_is_quiet_when_every_unit_is_marked(self):
+        listed = [("korapy-agent-lib-5", "active", "running")]
+        stdout = self.show(("korapy-agent-lib-5", "KORAPY_LANE=1 KORAPY_AGENT=1"))
+        self.assertEqual(self.load(listed, stdout), ())
+
+    def test_the_loader_skips_dead_units_and_empty_hosts(self):
+        self.assertEqual(self.load([("korapy-agent-lib-5", "inactive", "dead")], ""), ())
+        self.assertEqual(self.load([], ""), ())
+
+    def test_an_unreadable_registry_reads_no_reading(self):
+        self.assertIsNone(self.load([], "", registry_error=doctor.projects.ProjectsError("gone")))
+
+    def test_an_unreachable_listing_reads_no_units(self):
+        self.assertEqual(self.load(units.Unreachable("no bus"), ""), ())
+
+    def test_a_failing_show_reads_no_reading(self):
+        listed = [("korapy-agent-lib-5", "active", "running")]
+        self.assertIsNone(self.load(listed, "", error=units.Unreachable("no show")))
+
+
 def hygiene_row(checks):
     rows = [check for check in doctor.run_checks(checks) if check.name == "hygiene"]
     assert len(rows) == 1, f"expected one hygiene row: {checks}"

@@ -210,6 +210,11 @@ class Env(NamedTuple):
     #: The test-lane readiness reading (`lane.Capacity`): None means the
     #: caller has no reading, and then the report carries no test-lane row.
     lane_readiness: lane.Capacity | None = None
+    #: Live agent units whose launch environment lacks `KORAPY_LANE=1`:
+    #: their suites run outside the lane. Empty means every live agent
+    #: queues; None means the caller has no reading, and then no extra
+    #: row is added. Only the CLI builds this; tests inject names.
+    lane_unmarked: Sequence[str] | None = None
     #: The host-budget readings for the `resources*` rows. None means the
     #: caller has no reading, and then the report carries no resources row.
     resource_readings: resourcedoctor.ResourceReadings | None = None
@@ -1042,16 +1047,34 @@ def check_hygiene(error, uncovered, shadowed=(), root_owned=()) -> list[Check]:
 
 
 def _check_lane(env: Env) -> list[Check]:
-    """The test-lane row: no row without a reading, else one verdict.
+    """The test-lane rows: none without any reading, else the verdict.
 
-    Pure over the `lane.Capacity` in the env: a hot host or a saturated
-    lane warns with the numbers, so the cap is raised on data; anything
-    else is ok with headroom named.
+    Pure over the `lane.Capacity` and the unmarked units in the env: a
+    hot host or a saturated lane warns with the numbers, so the cap is
+    raised on data; anything else is ok with headroom named. Live
+    agent units whose launch environment lacks `KORAPY_LANE=1` warn on
+    their own row, since their suites run outside the lane while the
+    readiness row stays green.
     """
-    if env.lane_readiness is None:
+    if env.lane_readiness is None and not env.lane_unmarked:
         return []
-    status, detail, fix = lane.readiness_verdict(env.lane_readiness)
-    return [Check("test-lane", status, detail, fix)]
+    checks = []
+    if env.lane_unmarked:
+        names = ", ".join(sorted(set(env.lane_unmarked)))
+        checks.append(
+            Check(
+                "test-lane",
+                "warn",
+                f"agent units outside the test lane: {names} run with no "
+                "KORAPY_LANE=1 in their launch environment, so their suites "
+                "never queue",
+                "relaunch the units from this korapy so the overlay exports KORAPY_LANE=1",
+            )
+        )
+    if env.lane_readiness is not None:
+        status, detail, fix = lane.readiness_verdict(env.lane_readiness)
+        checks.append(Check("test-lane", status, detail, fix))
+    return checks
 
 
 def _check_resources(env: Env) -> list[Check]:
@@ -4367,6 +4390,41 @@ def _production_hub_url(resolved: settings.Resolved | None) -> str:
         return ""
 
 
+def load_lane_unmarked(*, list_fn, run) -> tuple[str, ...] | None:
+    """Live agent units whose launch env lacks the lane switch, None when unreadable.
+
+    Best effort over the registered projects' live units: an unreadable
+    registry, listing or show reads as no reading (no extra row), never
+    a traceback. Only the CLI calls this; tests inject names instead.
+    """
+    try:
+        registered = projects.load_all()
+    except (projects.ProjectsError, paths.PathError, settings.SettingsError, OSError):
+        return None
+    names: list[str] = []
+    for prefix in sorted({entry.unit_prefix for entry in registered}):
+        try:
+            listed = list_fn(prefix)
+        except units.Unreachable:
+            continue
+        for unit, active, _sub in listed:
+            if active in units.LIVE_STATES:
+                names.append(unit)
+    if not names:
+        return ()
+
+    # The units seam takes a timeout the doctor's run seam does not
+    # carry (it caps itself): adapt at this boundary only.
+    def adapted(argv, timeout):
+        return run(argv)
+
+    try:
+        envs = units.unit_environments(names, run=adapted)
+    except units.Unreachable:
+        return None
+    return tuple(lane.unmarked_units(envs))
+
+
 def load_lane_readiness(resolved, registry_rows, *, env=None, now=None):
     """The test-lane readiness reading, or None when it cannot be built.
 
@@ -4455,6 +4513,7 @@ def production_env() -> Env:
         resolved, list_fn=production_list_fn, run=production_run
     )
     lane_readiness = load_lane_readiness(resolved, registry_rows)
+    lane_unmarked = load_lane_unmarked(list_fn=production_list_fn, run=production_run)
     board_sites, board_error = load_board_sites(settings_error, git=production_git)
     # The push readings, gathered once per report: one SSH probe and one
     # `gh` login check feed every site, so neither runs per repo. Both
@@ -4541,6 +4600,7 @@ def production_env() -> Env:
         prompts_error=prompts_error,
         disk=disk_pressure,
         lane_readiness=lane_readiness,
+        lane_unmarked=lane_unmarked,
         resource_readings=resource_readings,
         board_sites=board_sites,
         board_fetch=production_board_fetch,
