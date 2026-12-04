@@ -522,9 +522,10 @@ Nothing else invents wording: a new screen word needs a
 ticket that names it.
 
 TUI-only words, used nowhere on the web: `following` (a peek
-pinned to the selected row), `paused, G to follow` (peek held
-while the selection moves), and `terminal too small` (section
-5).
+pinned to the selected row and scrolled to the tail),
+`scrolled, N above` (a pinned peek parked off the live tail),
+`paused, G to follow` (peek held while the selection moves),
+and `terminal too small` (section 5).
 
 Meters are neutral and change tone only from a state the server
 sent (a quota fraction colors against the allowance tick the

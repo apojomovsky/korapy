@@ -740,6 +740,35 @@ fn update_key(app: &mut App, key: &str) -> Vec<Effect> {
     dispatch(app, lookup(mode, key).or_else(|| lookup(Mode::Home, key)))
 }
 
+/// The peek body rows the current surface shows (title excluded):
+/// the agent view's rows under its header, else the Home frame's own
+/// number. Scroll keys never change the layout, so the pre-mutation
+/// frame reads exactly what the draw path paints; a hidden peek
+/// reads zero and the clamp keeps the offset inside the document
+/// until the pane draws.
+fn peek_visible_body(app: &App) -> usize {
+    if app.screen == Screen::Agent {
+        return crate::render::agent_peek_visible(app, app.home.view_height.max(1));
+    }
+    let width = app.home.view_width.min(u16::MAX as usize) as u16;
+    let height = app.home.view_height.min(u16::MAX as usize) as u16;
+    let peek = crate::render::peek_lines(app, width as usize, app.ascii);
+    crate::home::home_frame_with_scroll(
+        &app.home,
+        app.snapshot.as_ref(),
+        app.selected.as_deref(),
+        app.footer_age().unwrap_or(0),
+        crate::render::Outage::of(&app.footer, crate::render::cold_info(app)),
+        width,
+        height,
+        app.ascii,
+        &peek,
+        app.peek.scroll,
+        &app.search.query,
+    )
+    .peek_visible
+}
+
 /// The peek pane's current lines for the Home focus probe: the same
 /// text the frame lays out, so Tab skips exactly the panes the screen
 /// hides. Row counts never depend on the width or the glyph set, so
@@ -774,22 +803,26 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
     // T3: movement keys scroll the peek pane while it holds focus
     // (design 1.1, key map section 3). A count rides along with its
     // direction intact, so `5k` climbs where `5j` descends; the Home
-    // motion arm below keeps its own count handoff untouched.
+    // motion arm below keeps its own count handoff untouched. The
+    // offset clamps into the visible window at once (the same
+    // number the draw path windows), so `G` parks exactly on the
+    // end and one `k` moves one line.
     if app.home.focus == Pane::Peek && action.is_some_and(peek::is_scroll_action) {
+        let visible = peek_visible_body(app);
         match (action.unwrap(), count) {
             (Action::MoveUp, Some(n)) => {
                 // A counted climb (`5k`) pauses like a plain `k`: the
                 // reader is leaving the live tail.
                 peek::pause_for_up_scroll(&mut app.peek);
-                peek::scroll_by(&mut app.peek, -(n as i64));
+                peek::scroll_by(&mut app.peek, -(n as i64), visible);
                 return Vec::new();
             }
             (Action::MoveDown, Some(n)) => {
-                peek::scroll_by(&mut app.peek, n as i64);
+                peek::scroll_by(&mut app.peek, n as i64, visible);
                 return Vec::new();
             }
             // Scroll motions never retarget: no re-follow comparison.
-            (other, _) => return peek::on_action(&mut app.peek, other, None),
+            (other, _) => return peek::on_action(&mut app.peek, other, None, visible),
         }
     }
     // The Home focus probe sizes these lines; rendering them once per
@@ -970,19 +1003,33 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
                 Vec::new()
             } else {
                 app.peek.open = true;
-                app.home.focus = crate::layout::Pane::Peek;
+                if crate::home::peek_focus_draws(
+                    &app.home,
+                    app.snapshot.as_ref(),
+                    app.selected.as_deref(),
+                    &peek_probe_lines(app),
+                ) {
+                    app.home.focus = crate::layout::Pane::Peek;
+                }
                 let current = match (&app.snapshot, &app.selected) {
                     (Some(snapshot), Some(selected)) => peek::parse_selected(snapshot, selected),
                     _ => None,
                 };
-                peek::on_action(&mut app.peek, Action::PeekFollow, current.as_ref())
+                peek::on_action(&mut app.peek, Action::PeekFollow, current.as_ref(), 0)
             }
         }
         Some(Action::JumpPeek) => {
-            // `gp` sets focus to Peek while the pane is open and
+            // `gp` sets focus to Peek while the pane draws and
             // stays quiet otherwise, so focus never parks where no
             // pane shows.
-            if app.peek.open && app.screen == Screen::Home {
+            if app.screen == Screen::Home
+                && crate::home::peek_focus_draws(
+                    &app.home,
+                    app.snapshot.as_ref(),
+                    app.selected.as_deref(),
+                    &peek_probe_lines(app),
+                )
+            {
                 app.home.focus = crate::layout::Pane::Peek;
             }
             Vec::new()
@@ -1845,30 +1892,22 @@ mod tests {
 
     #[test]
     fn enter_on_a_limit_item_stays_put_when_limits_draws_nothing() {
-        // The overflow mirror of the Tab skip: thirty extra agent
-        // rows at 100x10 leave the body no Limits rows, so Enter
-        // stays on Needs you instead of parking focus where no
-        // title, rule and row can show.
+        // At 40x12 the narrow cascade leaves Limits its chrome
+        // only, with no row to park on, so Enter stays on Needs you
+        // instead of parking focus where no title, rule and row can
+        // show.
         use crate::layout::Pane;
         use crate::model::{AgentRow, Section};
         let mut app = app_with_snapshot();
         let mut doc = limit_snapshot();
-        let mut agents = vec![AgentRow {
+        doc.agents = Some(Section::Data(vec![AgentRow {
             id: Some("agent-a9".to_string()),
             status: Some("running".to_string()),
             ..Default::default()
-        }];
-        for n in 0..30 {
-            agents.push(AgentRow {
-                id: Some(format!("agent-overflow-{n}")),
-                status: Some("running".to_string()),
-                ..Default::default()
-            });
-        }
-        doc.agents = Some(Section::Data(agents));
+        }]));
         app.snapshot = Some(doc);
-        app.home.view_width = 100;
-        app.home.view_height = 10;
+        app.home.view_width = 40;
+        app.home.view_height = 12;
         assert!(!crate::home::limits_takes_focus(
             &app.home,
             app.snapshot.as_ref(),
@@ -2477,6 +2516,9 @@ mod tests {
         app.snapshot = Some(snapshot_with_agent("agent-a9", "repo-a", 41, "worker"));
         app.peek.open = true;
         app.home.focus = Pane::Peek;
+        // The pane polls where it draws: size to the drawn pane.
+        app.home.view_width = 120;
+        app.home.view_height = 40;
         let effects = press(&mut app, "r");
         assert_eq!(effects.len(), 2);
         assert_eq!(effects[0], Effect::FetchSnapshot);
@@ -2647,10 +2689,12 @@ mod tests {
     }
 
     #[test]
-    fn every_tab_p_gp_and_esc_leaves_exactly_one_focus_rule() {
+    fn every_key_leaves_exactly_one_focus_rule() {
         // The N1 rule at the App level: after every Tab, Shift-Tab,
-        // `p`, `gp` and Esc exactly one pane carries the heavy rule,
-        // so focus is never lost and never parks on a hidden peek.
+        // `p`, `gp`, Esc, `/` and `:` exactly one pane carries the
+        // heavy rule, so focus is never lost and never parks on a
+        // hidden peek. Search and command editing never touch focus,
+        // but the walk pins their flows too: open the line, Esc out.
         // The frame mirrors the draw path (peek lines ride along
         // while open, the lists alone while closed).
         // The walk repeats at every swept size, so the small
@@ -2668,14 +2712,30 @@ mod tests {
             let mut app = app_with_snapshot();
             app.snapshot = Some(snapshot_with_agent("agent-a9", "repo-a", 41, "worker"));
             app.selected = Some("agent-a9".to_string());
-            for key in ["p", "Tab", "Tab", "Tab", "g", "p", "Esc", "p", "Shift-Tab"] {
+            for key in [
+                "p",
+                "Tab",
+                "Tab",
+                "Tab",
+                "g",
+                "p",
+                "Esc",
+                "p",
+                "Shift-Tab",
+                "/",
+                "Esc",
+                ":",
+                "Esc",
+            ] {
                 press(&mut app, key);
                 let peek = if app.peek.open {
-                    peek::render(&app.peek, app.snapshot.as_ref(), width as usize, false)
+                    peek::render_full(&app.peek, app.snapshot.as_ref(), width as usize, false)
                 } else {
                     Vec::new()
                 };
-                let frame = home::home_frame(
+                // The offset rides with the unscrolled rows, the same
+                // pair the draw path assembles.
+                let frame = home::home_frame_with_scroll(
                     &app.home,
                     app.snapshot.as_ref(),
                     app.selected.as_deref(),
@@ -2685,12 +2745,13 @@ mod tests {
                     height,
                     false,
                     &peek,
+                    app.peek.scroll,
                     "",
                 );
-                let rules = usize::from(frame.needs_rule.is_some())
-                    + usize::from(frame.agents_rule.is_some())
-                    + usize::from(frame.limits_rule.is_some())
-                    + usize::from(frame.peek_rule.is_some());
+                let rules = usize::from(frame.needs_heavy)
+                    + usize::from(frame.agents_heavy)
+                    + usize::from(frame.limits_heavy)
+                    + usize::from(frame.peek_heavy);
                 assert_eq!(
                     rules, 1,
                     "{width}x{height} after {key:?}: one rule, focus {:?} open {}, got {frame:?}",
@@ -2699,6 +2760,10 @@ mod tests {
             }
             assert!(!app.peek.open, "the walk ends with the pane closed");
             assert_eq!(app.home.focus, crate::layout::Pane::NeedsYou);
+            assert!(
+                !app.search.editing && !app.command.editing,
+                "the walk ends with both lines closed"
+            );
         }
     }
 
@@ -2783,6 +2848,18 @@ mod tests {
         // Ended rows fold by default; `za` unfolds them, `za` again
         // folds them back.
         let mut app = app_with_snapshot();
+        // The peek pane draws at 120 columns and up, so the focus
+        // walk sizes there.
+        assert_eq!(
+            update(
+                &mut app,
+                Event::Resize {
+                    width: 120,
+                    height: 40
+                }
+            ),
+            Vec::new()
+        );
         assert!(app.peek.following, "peek follows the selection by default");
         assert!(!app.peek.open, "the pane opens on `p`, not by default");
         assert!(app.home.fold_ended, "ended rows fold by default");
@@ -2813,6 +2890,18 @@ mod tests {
         // focus never parks where no pane shows.
         use crate::layout::Pane;
         let mut app = app_with_snapshot();
+        // The peek pane draws at 120 columns and up, so the focus
+        // walk sizes there.
+        assert_eq!(
+            update(
+                &mut app,
+                Event::Resize {
+                    width: 120,
+                    height: 40
+                }
+            ),
+            Vec::new()
+        );
         assert_eq!(app.home.focus, Pane::NeedsYou);
         assert_eq!(press(&mut app, "g"), Vec::new());
         assert_eq!(app.keys.prefix, Some('g'));
@@ -2838,6 +2927,18 @@ mod tests {
         // is the view.
         use crate::layout::Pane;
         let mut app = app_with_snapshot();
+        // The peek pane draws at 120 columns and up, so the focus
+        // walk sizes there.
+        assert_eq!(
+            update(
+                &mut app,
+                Event::Resize {
+                    width: 120,
+                    height: 40
+                }
+            ),
+            Vec::new()
+        );
         assert_eq!(press(&mut app, "p"), Vec::new());
         assert_eq!(app.home.focus, Pane::Peek);
         assert_eq!(press(&mut app, "Esc"), Vec::new());
@@ -2894,6 +2995,9 @@ mod tests {
         };
         app.home.focus = Pane::Agents;
         app.home.fold_ended = false;
+        // The pane polls where it draws: size to the drawn pane.
+        app.home.view_width = 120;
+        app.home.view_height = 40;
         assert_eq!(press(&mut app, "p"), Vec::new());
         assert!(app.peek.open);
         assert_eq!(press(&mut app, "Esc"), Vec::new());
@@ -2949,11 +3053,24 @@ mod tests {
 
     #[test]
     fn running_now_keeps_its_mark_while_peek_holds_focus() {
-        // The selection mark stays on the selected Running-now row
+        // The reverse bar stays on the selected Running-now row
         // while the Peek pane holds focus, so the open peek still
-        // reads as following the marked row.
+        // reads as following the selected row. Rows never carry a
+        // mark; the draw path reverses the selected row instead.
+        use crate::home::{HomeFrame, LineRole, TableTag};
         use crate::layout::Pane;
         use crate::model::{AgentRow, Section};
+        fn selected_rows(frame: &HomeFrame) -> Vec<String> {
+            frame
+                .body
+                .iter()
+                .flat_map(|line| line.halves.iter())
+                .filter(|half| {
+                    half.table == TableTag::Agents && half.role == LineRole::Row && half.selected
+                })
+                .map(|half| half.text.clone())
+                .collect()
+        }
         let rows = vec![AgentRow {
             id: Some("agent-a9".to_string()),
             repo: Some("repo-a".to_string()),
@@ -2969,13 +3086,31 @@ mod tests {
         for focus in [Pane::Agents, Pane::Peek] {
             let state = crate::home::HomeState {
                 focus,
+                view_width: 120,
+                view_height: 40,
                 ..crate::home::HomeState::default()
             };
-            let block =
-                crate::home::home_agents_block(&state, &doc, Some("agent-a9"), None, false, false);
+            let frame = crate::home::home_frame(
+                &state,
+                Some(&doc),
+                Some("agent-a9"),
+                0,
+                crate::render::Outage::Live { read_s: None },
+                120,
+                40,
+                false,
+                &[],
+                "",
+            );
+            let selected = selected_rows(&frame);
+            assert_eq!(
+                selected.len(),
+                1,
+                "{focus:?} keeps the selection, got {selected:?}"
+            );
             assert!(
-                block.iter().any(|line| line.starts_with('>')),
-                "{focus:?} keeps the selection mark, got {block:?}"
+                selected[0].contains("repo-a#41"),
+                "{focus:?} selects the selected row, got {selected:?}"
             );
         }
     }
