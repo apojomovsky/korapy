@@ -1975,16 +1975,36 @@ def check_backfill_duplicates(open_store, *, hold_label) -> list[Check]:
 _SHOWN_PRIORITY_CONFLICTS = 5
 
 
+def _priority_conflict_detail(row) -> str:
+    """The detail naming one ticket whose bare `low` label loses. Pure.
+
+    The class comes through the one resolver in `tracker` over the
+    same labels, label rank and board rank every production reader
+    resolves, so the detail cites the class the ticket really reads.
+    """
+    resolved = tracker.priority_class(row["labels"], row["priority"], row["extra"])
+    if row["priority"] and row["priority"] != "low":
+        return (
+            f"{row['repo']}#{row['number']} carries both "
+            f"'priority:{row['priority']}' and 'low' (resolves to '{resolved}')"
+        )
+    return (
+        f"{row['repo']}#{row['number']} sets a board rank "
+        f"'{row['extra'].get('priority')}' over a bare 'low' (resolves to '{resolved}')"
+    )
+
+
 def check_priority_labels(open_store) -> list[Check]:
     """The `priority-labels` attention row from the store's open tickets.
 
     No row without a store seam. A store read that fails fails the
     row, like the board rows. Otherwise one warn row names the open
-    tickets carrying both the bare `low` label and a different
-    `priority:*` label (the prefixed rank wins through the one class
-    resolver in `tracker`, so the bare label can never release them),
-    or one ok row when no ticket mixes the two. Warn-only, so the
-    row never flips the exit code on its own.
+    tickets whose bare `low` label loses: a different `priority:*`
+    label names the class, or a board rank in `extra` overrides it
+    (both win through the one class resolver in `tracker`, so the
+    bare label can never release them), or one ok row when no bare
+    `low` label loses. Warn-only, so the row never flips the exit
+    code on its own.
     """
     if open_store is None:
         return []
@@ -1996,6 +2016,7 @@ def check_priority_labels(open_store) -> list[Check]:
                     "number": item.number,
                     "labels": list(item.labels or []),
                     "priority": item.priority if isinstance(item.priority, str) else "",
+                    "extra": item.extra if isinstance(item.extra, dict) else {},
                 }
                 for item in handle.items(state="open")
             ]
@@ -2009,11 +2030,10 @@ def check_priority_labels(open_store) -> list[Check]:
             )
         ]
     conflicts = sorted(
-        f"{row['repo']}#{row['number']} carries both "
-        f"'priority:{row['priority']}' and 'low' "
-        f"(resolves to '{tracker.priority_class(row['labels'], row['priority'])}')"
+        _priority_conflict_detail(row)
         for row in rows
-        if "low" in row["labels"] and row["priority"] and row["priority"] != "low"
+        if "low" in row["labels"]
+        and tracker.priority_class(row["labels"], row["priority"], row["extra"]) not in ("", "low")
     )
     if not conflicts:
         return [Check("priority-labels", "ok", "no conflicting priority labels", "")]
@@ -2025,9 +2045,9 @@ def check_priority_labels(open_store) -> list[Check]:
         Check(
             "priority-labels",
             "warn",
-            f"{len(conflicts)} conflicting {tickets} mix a bare 'low' label "
-            f"with a priority label: {shown}{tail}",
-            "remove the bare 'low' label where a 'priority:*' label names the class",
+            f"{len(conflicts)} conflicting {tickets} carry a bare 'low' label "
+            f"that loses: {shown}{tail}",
+            "remove the bare 'low' label where a 'priority:*' label or board rank names the class",
         )
     ]
 

@@ -1944,12 +1944,14 @@ class BackfillDuplicates(unittest.TestCase):
 
 
 def conflict_store_with(directory, *specs):
-    """A temp store holding open rows: specs are (number, labels, priority)."""
+    """A temp store holding open rows: specs are (number, labels, priority[, extra])."""
     from korapy import board as store
 
     handle = open_temp_store(directory)
     try:
-        for number, labels, priority in specs:
+        for spec in specs:
+            number, labels, priority = spec[0], spec[1], spec[2]
+            extra = spec[3] if len(spec) > 3 else {}
             handle.upsert_item(
                 store.Item(
                     repo="app",
@@ -1961,6 +1963,7 @@ def conflict_store_with(directory, *specs):
                     title=f"Finding {number}",
                     body=f"body {number}",
                     tracker_updated_at=NOW,
+                    extra=dict(extra),
                 ),
                 operators=["op"],
                 now=NOW,
@@ -2002,6 +2005,19 @@ class PriorityLabels(unittest.TestCase):
             checks = doctor.run_checks(held_env(directory), now=NOW)
         row = conflict_row(checks)
         self.assertEqual(row.status, "ok")
+        self.assertEqual(doctor.exit_code(checks), 0)
+
+    def test_board_rank_override_warns_with_the_resolved_class(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-conflict-") as directory:
+            conflict_store_with(
+                directory,
+                (7, ["hold", "low"], "", {"priority": "high"}),
+            )
+            checks = doctor.run_checks(held_env(directory), now=NOW)
+        row = conflict_row(checks)
+        self.assertEqual(row.status, "warn")
+        self.assertIn("app#7", row.detail)
+        self.assertIn("resolves to 'high'", row.detail)
         self.assertEqual(doctor.exit_code(checks), 0)
 
     def test_unreadable_store_fails(self):
