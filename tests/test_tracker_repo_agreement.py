@@ -236,12 +236,14 @@ def _is_none(node):
 def _node_reads_tracker_repo(node):
     """Whether one node itself reads `tracker.repo` outside the helper.
 
-    Subscripts (`resolved["tracker.repo"]`) and `.get` calls carrying
-    the key (positionally as in `resolved.get("tracker.repo")`, or as
-    a keyword value as in `resolved.get(key="tracker.repo")`) alike:
-    either spelling re-introduces a second resolver. Only `.get`
-    calls count, so an unrelated call merely mentioning the string
-    (as in `label(mode="tracker.repo")`) still passes. Only the first
+    Subscripts (`resolved["tracker.repo"]`) and `.get`/`__getitem__`
+    calls carrying the key (positionally as in
+    `resolved.get("tracker.repo")`, or as a keyword value as in
+    `resolved.get(key="tracker.repo")`) alike: any of these spellings
+    re-introduces a second resolver, including the explicit dunder
+    call (`resolved.__getitem__("tracker.repo")`). Only `.get` and
+    `__getitem__` calls count, so an unrelated call merely mentioning
+    the string (as in `label(mode="tracker.repo")`) still passes. Only the first
     positional argument is the key, so a literal sitting in a later
     slot (as in `resolved.get("other", "tracker.repo")`) is a fallback
     value, not a key read. The comparison is on the parsed constant,
@@ -251,7 +253,7 @@ def _node_reads_tracker_repo(node):
         return any(_is_tracker_repo_const(part) for part in ast.walk(node.slice))
     if isinstance(node, ast.Call):
         func = node.func
-        if not (isinstance(func, ast.Attribute) and func.attr == "get"):
+        if not (isinstance(func, ast.Attribute) and func.attr in ("get", "__getitem__")):
             return False
         return (bool(node.args) and _is_tracker_repo_const(node.args[0])) or any(
             _is_tracker_repo_const(keyword.value) for keyword in node.keywords
@@ -397,6 +399,14 @@ class ResolverGuard(unittest.TestCase):
         tree = ast.parse('repo = resolved.get("tracker.repo") or name\n')
         self.assertEqual(_or_offenders(tree, "snippet"), ["snippet:1"])
 
+    def test_or_with_getitem_call_fallback_is_flagged(self):
+        tree = ast.parse('repo = resolved.__getitem__("tracker.repo") or name\n')
+        self.assertEqual(_or_offenders(tree, "snippet"), ["snippet:1"])
+
+    def test_or_with_nested_getitem_call_fallback_is_flagged(self):
+        tree = ast.parse('repo = label(resolved.__getitem__("tracker.repo")) or name\n')
+        self.assertEqual(_or_offenders(tree, "snippet"), ["snippet:1"])
+
     def test_or_with_nested_subscript_fallback_is_flagged(self):
         tree = ast.parse('repo = label(resolved["tracker.repo"]) or name\n')
         self.assertEqual(_or_offenders(tree, "snippet"), ["snippet:1"])
@@ -429,6 +439,16 @@ class ResolverGuard(unittest.TestCase):
 
     def test_get_with_keyword_key_and_no_default_passes(self):
         tree = ast.parse('repo = resolved.get(key="tracker.repo")\n')
+        self.assertEqual(_default_offenders(tree, "snippet"), [])
+        self.assertEqual(_or_offenders(tree, "snippet"), [])
+
+    def test_get_with_positional_non_key_default_passes(self):
+        tree = ast.parse('repo = resolved.get("other", name)\n')
+        self.assertEqual(_default_offenders(tree, "snippet"), [])
+        self.assertEqual(_or_offenders(tree, "snippet"), [])
+
+    def test_get_with_keyword_non_key_default_passes(self):
+        tree = ast.parse('repo = resolved.get(key="other", default=name)\n')
         self.assertEqual(_default_offenders(tree, "snippet"), [])
         self.assertEqual(_or_offenders(tree, "snippet"), [])
 
