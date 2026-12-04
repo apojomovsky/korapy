@@ -792,7 +792,7 @@ def gate(
         )
         if takes_over:
             kind = "review"
-        elif request.kind in ("start", "research"):
+        elif request.kind in admission.FRESH_KINDS:
             return _skip(
                 candidate,
                 kind,
@@ -899,7 +899,7 @@ def gate(
                 f"{ref}: board shows in review at last sync, not a fresh start, skipped",
             )
 
-    if kind in ("start", "research"):
+    if kind in admission.FRESH_KINDS:
         refusal = branch_green_refusal(row.repo, row.number, branch_green)
         if refusal is not None:
             return _skip(candidate, kind, "branch-green", refusal)
@@ -2512,7 +2512,7 @@ def render(
         head = f"{row.project} " if row.project else ""
         lines.append(f"{head}{row.repo}#{row.number}: {row.verdict} ({row.reason})")
     proceeding = [row for row in rows if row.verdict != "skip"]
-    starts = sum(1 for row in proceeding if row.kind in ("start", "research"))
+    starts = sum(1 for row in proceeding if row.kind in admission.FRESH_KINDS)
     started = "would start" if plan else "started"
     summary = f"{label}: {len(rows)} candidate(s), {started} {starts}"
     for kind in SUMMARY_KINDS:
@@ -3209,7 +3209,7 @@ def _gate_all(
             effective_kind = route_kind(candidate.request.kind, holder_now)
             if (
                 stop_starts
-                and effective_kind in ("start", "research")
+                and effective_kind in admission.FRESH_KINDS
                 and counted.get(candidate.project, 0) >= floor_of(candidate.project)
             ):
                 ref = f"{candidate.request.repo}#{candidate.request.number}"

@@ -48,7 +48,9 @@ class Setup:
 
     `forge` is the pass forge the plan row gates through (None reads
     nothing, disabling the default-branch check exactly like the
-    pass with no forge).
+    pass with no forge). `load_per_cpu`/`max_load_factor` are the
+    production load readings the plan row gates through, like
+    `drive --plan`, so a hot host reports the same load refusal here.
     """
 
     store: object
@@ -58,6 +60,8 @@ class Setup:
     note: object = None
     paused: object = None
     forge: object = None
+    load_per_cpu: object = None
+    max_load_factor: object = None
     close: Callable[[], None] = lambda: None
 
 
@@ -391,16 +395,21 @@ class Seams:
     backfill: Callable[[Setup, list, int, object], object] = lambda _s, _t, _n, _p: None
 
 
-def _production_forge():
+def _production_forge(resolved=None):
     """The pass forge `drive --plan` gates the default branch through.
 
     Built like the plan path's own forge, so `why` and `--plan` gate
-    the same rows on the same readings. A builder (not a value) so
+    the same rows on the same readings. `resolved` is the already
+    loaded host settings (None loads them): the forge shares the
+    setup's single settings read, so the branch gate and the load
+    gate never see different configs. A builder (not a value) so
     tests inject a double without touching the network.
     """
     from korapy.drivehub import in_pass_forge
 
-    return in_pass_forge(resolved=settings.load(root=None))
+    if resolved is None:
+        resolved = settings.load(root=None)
+    return in_pass_forge(resolved=resolved)
 
 
 def _production_setup():
@@ -423,8 +432,18 @@ def _production_setup():
         store.close()
         raise SetupError(problem)
     try:
-        forge = _production_forge()
+        resolved = settings.load(root=None)
     except settings.SettingsError as problem:
+        store.close()
+        raise SetupError(str(problem)) from None
+    try:
+        forge = _production_forge(resolved)
+    except settings.SettingsError as problem:
+        store.close()
+        raise SetupError(str(problem)) from None
+    try:
+        load_per_cpu, max_load_factor = drive.production_load_inputs(resolved)
+    except (settings.SettingsError, drive.admission.LimitsError) as problem:
         store.close()
         raise SetupError(str(problem)) from None
     registered = inputs["registered"]
@@ -448,6 +467,8 @@ def _production_setup():
         note=note,
         paused=paused,
         forge=forge,
+        load_per_cpu=load_per_cpu,
+        max_load_factor=max_load_factor,
         close=store.close,
     )
 
@@ -479,6 +500,8 @@ def _production_plan_row(setup, trackers, number):
         driven=inputs["driven"],
         forge=setup.forge,
         held_worktrees=inputs["held_worktrees"],
+        load_per_cpu=getattr(setup, "load_per_cpu", None),
+        max_load_factor=getattr(setup, "max_load_factor", None),
     )
     if fatal is not None or table is None:
         detail = err.getvalue().strip() or out.getvalue().strip()
