@@ -222,7 +222,15 @@ def _ended_runs(registry_view):
     One entry per registry entry that recorded both stamps with a
     positive span: the histories the long-runner verdict reads. Runs
     with unreadable or non-positive spans never judge a live one.
+    Only the newest `dashboard.LONG_RUN_HISTORY` runs per
+    `(project, role)` group are kept, so old regimes never judge a
+    live run while a busy group can never evict a quiet one; the cap
+    itself stays owned by `dashboard`, and this collector only reads
+    it. The verdict slices each group again, so this cap only bounds
+    the histories, never the verdict.
     """
+    from korapy import dashboard
+
     runs = []
     for entry, _state in registry_view or ():
         if not isinstance(entry, dict):
@@ -245,7 +253,14 @@ def _ended_runs(registry_view):
         project = ticket.get("project") if isinstance(ticket, dict) else None
         runs.append((project, entry.get("role"), duration, float(ended)))
     runs.sort(key=lambda run: run[3])
-    return runs
+    capped = []
+    by_group = {}
+    for run in runs:
+        by_group.setdefault((run[0], run[1]), []).append(run)
+    for group_runs in by_group.values():
+        capped.extend(group_runs[-dashboard.LONG_RUN_HISTORY :])
+    capped.sort(key=lambda run: run[3])
+    return capped
 
 
 def _agent_row(
