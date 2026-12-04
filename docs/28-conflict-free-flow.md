@@ -163,7 +163,10 @@ commits the merge-up in the branch; a merge that starts and then
 fails or checks red is aborted (`git merge --abort`), the branch left
 byte-identical, and the abort recorded in the journal and the
 snapshot row as `aborted`, distinct from `dirty-deferred` (merge
-refused to start, branch untouched). A kept
+refused to start, branch untouched). A merge that reports
+already-up-to-date with no `MERGE_HEAD` is a no-op: it is kept
+without a commit (skip commit and abort), and the journal and the
+snapshot row record it as kept, trivially unchanged. A kept
 merge-up stays local until ship: pushing it now would spend a CI run
 per master move on every branch, and section 4 pushes the merged head
 anyway.
@@ -236,7 +239,8 @@ proceed and only ship waits.
 When the earlier branch is rejected or reworked, the edge dissolves
 by rule, not by judgment. Rejected (closed unmerged): the edge
 clears, and the owning agent drops the stacked merge by resetting to
-the pre-stack head the integrator recorded before stacking in one
+the pre-stack head the owning agent recorded immediately before the
+stack merge (no intervening commits) in one
 state file resolved through `paths`, beside the `ships_after` edge
 (section 7 ticket 6 makes that recording mandatory, so unwind is one
 command and never a reconstruction; the record clears when the edge
@@ -247,9 +251,10 @@ resets, then pops the stash to restore the in-progress edits; if the
 pop conflicts the unwind stops and the conflict is a precise task
 under section 2. No uncommitted work is lost, per the
 proof-before-removal rule. Committed post-stack own work is replayed,
-not dropped: the agent lists its own commits after the stack merge
-and cherry-picks them onto the pre-stack head; a replay conflict is
-a precise task under section 2.
+not dropped: the agent lists its own non-merge first-parent commits
+strictly after the stack merge (`--no-merges`, so the stack merge
+commit itself is never replayed) and cherry-picks them onto the
+pre-stack head; a replay conflict is a precise task under section 2.
 Reworked (a new head): the later branch
 merges the new head; any new conflict is a precise task under section
 2. Squash merges compose with stacking without history rewriting.
@@ -392,7 +397,8 @@ every ticket below: the radar and the integrator are all local git).
    (fails closed). Tests in temp repos with a stubbed fast check:
    clean merge kept, conflicting merge aborted with the record,
    failing fast check aborts (including a strictly-behind branch where
-   the fast check fails: the head stays unmoved), dirty idle tree
+   the fast check fails: the head stays unmoved), an already-up-to-date
+   merge is a no-op kept without commit or abort, dirty idle tree
    defers with no merge started and records `dirty-deferred`. Cost:
    one
    local merge per idle branch per default-tip move, zero GitHub
@@ -414,7 +420,10 @@ every ticket below: the radar and the integrator are all local git).
    Zero GitHub calls.
 6. Stacking and ship order. Merge-earlier-now order, the separate
    `ships_after` edge read only by the merge step (never the
-   `blocked_by` gate ref), mandatory pre-stack head recording in one
+   `blocked_by` gate ref), mandatory agent-side pre-stack head recording
+   immediately before the stack merge (no intervening commits: HEAD is
+   asserted equal to the recorded head immediately before the stack
+   merge, fail closed or re-record) in one
    state file resolved through `paths`, beside the `ships_after` edge
    (cleared when the edge clears), agent-side unwind to the recorded
    head on rejection with a clean-tree proof or stash first and a
@@ -426,9 +435,13 @@ every ticket below: the radar and the integrator are all local git).
    (fails closed). Tests in temp repos for each case: clean reset,
    stash-then-pop restore, conflicting pop stops as a precise task
    with the retry guard (never `reset --hard` over a dirty tree;
-   re-derivation stashes first), unwind with own post-stack commits
-   replayed onto the pre-stack head, re-merge on rework, squash
-   composition through the default branch. Zero GitHub calls.
+   re-derivation stashes first), stack merge refused unless HEAD still
+   equals the recorded head (fail closed or re-record), unwind replays
+   only own non-merge first-parent commits strictly after the stack
+   merge onto the pre-stack head (`--no-merges`, with stacked-in
+   second-parent commits present and asserted excluded from the replay),
+   re-merge on rework, squash composition through the default branch.
+   Zero GitHub calls.
 7. Ship step and CI auto-update. Merge-before-push ordering, the
    behind-tip derivation from the checks read, automatic merge-up
    plus push plus rerun with no human or agent step. Tests with a
