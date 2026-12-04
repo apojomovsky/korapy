@@ -423,9 +423,14 @@ export function updateAgentPane(refs, ctx) {
   refs.statusEl.textContent = status;
   refs.statusEl.setAttribute("data-status", status);
   refs.titleEl.textContent = titleOf(agent);
+  // The screen-safe phrase, never the raw command line: `doing`
+  // may carry home paths or credentials, and no screen prints it.
   refs.doingDd.textContent =
-    agent !== null && typeof agent === "object" && typeof agent.doing === "string" && agent.doing !== ""
-      ? agent.doing
+    agent !== null &&
+    typeof agent === "object" &&
+    typeof agent.activity === "string" &&
+    agent.activity !== ""
+      ? agent.activity
       : "unknown";
   if (stage === null) {
     refs.stageDt.hidden = true;

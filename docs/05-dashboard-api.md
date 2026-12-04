@@ -35,7 +35,7 @@ touched by a read (section 6).
 ## 1. What the API serves, and what it does not
 
 The single source of truth is the `korapy snapshot --json` document
-(schema version 12 today): `schema_version`, `fleet_header` (host, now,
+(schema version 13 today): `schema_version`, `fleet_header` (host, now,
 `tz_offset_s` and `now_iso` carrying the machine's local offset, `stale_s`
 carrying the registry's quiet bound in seconds, the bound the `status`
 word reads,
@@ -43,8 +43,15 @@ live/stale/finished counts), `agents` rows (id, project, repo, number,
 runtime, role, profile, model, title, state, the one server-decided
 status word `status` (`running`, `quiet`, `lost`, `failed`, `ended`,
 from `dashboard.agent_status` over the row's state, derived word, idle
-time and command), the panel facts `derived`,
-`idle_s` and `doing`, the busy-command facts `command` and
+time and command), the starter `started_by` (`loop`, `coordinator` or
+`hand`, recorded at launch and absent when the entry predates it, so
+absent always means unknown), the panel facts `derived`,
+`idle_s`, `doing` and the screen-safe phrase `activity`
+(`dashboard.activity` over `doing`: the tool or verb plus a basename,
+at most 40 characters, never an absolute path or a credential), the
+long-runner verdict `typical_s` and `long` (`dashboard.long_running`
+over the running time and the registry's ended runs), the busy-command
+facts `command` and
 `command_age_s`, started_at, last_seen, note: `title` is the
 ticket's board title, null when the ticket is unknown; `command`
 names the command a live, busy unit is blocked on and `command_age_s`
@@ -55,7 +62,19 @@ advanced since a recent previous sample within `registry.stale_s`
 than the stale window);
 a busy row reads `working` with the command and its age as `doing`,
 while a silent, idle row past `registry.stale_s` reads `stalled`, so
-a long suite shows what it runs, never stalled), `tickets` rows
+a long suite shows what it runs, never stalled. `doing` stays in the
+row payload (raw, for API consumers) but no shipped dashboard renders
+it: the web list and the web agent pane read `activity` and never
+print a raw command line; terminal screens parse the new per-agent
+fields and carry them for the coming Agents screen, which renders
+them in a follow-up, so Running now keeps its current columns until
+then), `agents_summary` (the
+role and status counts as one object: `by_role` plus `by_status`, each
+a name-to-count map over the listed rows, computed once by
+`dashboard.agents_summary` over the agent rows; the web card reads
+that field instead of counting rows (terminal screens follow in the
+Agents screen), and it mirrors the agents error
+body when the rows never built), `tickets` rows
 (repo, number, title, project, pipeline `stage`, `round`, open
 `blocked_by` refs, linked `pull`, `since`, the drive's latest `wait`,
 board `board_status` with `board_matches`), `pipeline` (the pipeline

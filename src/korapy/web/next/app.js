@@ -3147,7 +3147,7 @@ function paletteCandidates(query, scope) {
           ticketRefOf(row.repo, row.number) || "",
           "#/a/" + encodeURIComponent(row.id),
           { word: rowStatus(row), status: rowStatus(row) },
-          typeof row.doing === "string" ? row.doing : "",
+          typeof row.activity === "string" ? row.activity : "",
         ),
       );
     if (agentItems.length > 0) {

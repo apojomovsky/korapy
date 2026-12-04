@@ -402,6 +402,43 @@ class RoleTest(RegistryCase):
         self.assertEqual(self.entry()["model"], "m2")
 
 
+class StartedByTest(RegistryCase):
+    def test_the_starter_is_recorded_and_reads_back(self):
+        self.register(started_by="loop")
+        self.assertEqual(self.entry()["started_by"], "loop")
+        self.register("w1", started_by="coordinator")
+        self.assertEqual(self.entry("w1")["started_by"], "coordinator")
+        self.register("h1", started_by="hand")
+        self.assertEqual(self.entry("h1")["started_by"], "hand")
+
+    def test_no_starter_reads_as_none(self):
+        self.register()
+        self.assertIsNone(self.entry()["started_by"])
+
+    def test_an_unknown_starter_is_refused(self):
+        for bad in ("person", "", "LOOP", True, 123):
+            with self.subTest(bad=bad), self.assertRaises(reg.RegistryError):
+                self.register(started_by=bad)
+
+    def test_reregister_without_a_starter_keeps_it(self):
+        self.register(started_by="loop")
+        self.register(now=T0 + 10)
+        self.assertEqual(self.entry()["started_by"], "loop")
+
+    def test_reregister_with_a_starter_replaces_it(self):
+        self.register(started_by="loop")
+        self.register(started_by="hand", now=T0 + 10)
+        self.assertEqual(self.entry()["started_by"], "hand")
+
+    def test_a_fresh_run_after_done_starts_without_a_starter(self):
+        self.register(started_by="loop")
+        reg.done("a1", now=T0 + 10, path=self.path)
+        self.register(now=T0 + 20)
+        found = self.entry()
+        self.assertIsNone(found["started_by"])
+        self.assertEqual(found["started_at"], T0 + 20)
+
+
 class ProfileFieldTest(RegistryCase):
     def test_the_profile_is_recorded_and_reads_back(self):
         self.register(profile="fast")

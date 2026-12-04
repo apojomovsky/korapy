@@ -103,6 +103,7 @@ class FakeLaunchResume:
                 "number": number,
                 "message": message,
                 "role": role,
+                "started_by": kwargs.get("started_by"),
                 "expect_session": kwargs.get("expect_session"),
             }
         )
@@ -949,6 +950,7 @@ class ProductionRepromptWiringTest(unittest.TestCase):
         self.assertEqual(call["number"], NUMBER)
         self.assertEqual(call["message"], "record this")
         self.assertEqual(call["role"], "reviewer")
+        self.assertEqual(call["started_by"], "loop")
         self.assertIsNone(call["expect_session"])
 
     def test_the_pinned_leaf_reaches_the_launch_resume(self):

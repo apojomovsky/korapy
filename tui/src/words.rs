@@ -44,6 +44,10 @@ pub const NOTHING_NEEDS_YOU: &str = "Nothing needs you.";
 /// The chip line words.
 pub const LOOP_RUNNING_PREFIX: &str = "Loop running, next pass in ";
 pub const LOOP_PAUSED: &str = "Loop paused";
+/// The frozen loop text the server repeats inside `limits.verdict`:
+/// the loop chip reads it as the pause, so the chip line skips the
+/// verbatim server text while the pause shows.
+pub const LOOP_FROZEN: &str = "Loop frozen";
 /// Freshness words.
 pub const DATA_AS_OF: &str = "data as of ";
 /// The down-state sentence.
@@ -172,6 +176,70 @@ pub fn count_text(value: f64) -> Option<String> {
 pub fn starts_line(today: &str, max: &str) -> String {
     format!("{today} of {max} starts today")
 }
+/// The ledger column heads (design 1.1 and 5): the Needs-you,
+/// Running-now and Limits tables name their columns in upper case.
+/// No screen builds these from pieces; a renamed column lands here.
+pub const HEAD_KIND: &str = "KIND";
+pub const HEAD_REF: &str = "REF";
+pub const HEAD_TITLE: &str = "TITLE";
+pub const HEAD_AGE: &str = "AGE";
+pub const HEAD_NEXT_STEP: &str = "NEXT STEP";
+pub const HEAD_STATUS: &str = "STATUS";
+pub const HEAD_ROLE: &str = "ROLE";
+pub const HEAD_DOING: &str = "DOING";
+pub const HEAD_NAME: &str = "NAME";
+pub const HEAD_READING: &str = "READING";
+pub const HEAD_NOTE: &str = "NOTE";
+/// The empty-age cell: a middle dot (`-` in ASCII, section 4), so an
+/// item with no stamp reads as no age, never a guessed one.
+pub const EMPTY_AGE: &str = "·";
+/// The ledger detail-line labels (design 1.1): `why` and `do` mark
+/// the fixed foot-of-table line. The one-screen detail view keeps
+/// its colon labels; the ledger line reads without them, as the
+/// section 5 mockups show.
+pub const DETAIL_WHY: &str = "why ";
+pub const DETAIL_DO: &str = "do ";
+/// The decision options label for the Needs-you detail line: the
+/// parsed Options block the server sends reads here, ready for the
+/// Decision detail line.
+pub const OPTIONS_LABEL: &str = "options: ";
+/// The recommended-option mark inside the detail-line options.
+pub const RECOMMENDED: &str = "recommended";
+/// The pipeline-strip separators between the server-sent counts
+/// (`|` in ASCII, section 4).
+pub fn strip_sep(ascii: bool) -> &'static str {
+    if ascii {
+        " | "
+    } else {
+        " │ "
+    }
+}
+/// The `za` fold hint inside the bottom-border fold label.
+pub const ZA_TO_UNFOLD: &str = "za to unfold";
+/// The bottom-border fold label: the ended glyph beside the folded
+/// count plus the unfold key (`-` in ASCII, section 4).
+pub fn ended_fold_label(count: usize, ascii: bool) -> String {
+    let mark = if ascii { '-' } else { '\u{25cb}' };
+    format!("{mark} {}, {ZA_TO_UNFOLD}", ended_line(count))
+}
+/// The bottom-border scroll counts: rows windowed out below or above
+/// the visible window, so no row is dropped silently.
+pub fn more_below(count: usize) -> String {
+    format!("{count} more below")
+}
+/// The bottom-border scroll count for rows windowed out above.
+pub fn more_above(count: usize) -> String {
+    format!("{count} more above")
+}
+/// The bottom-border scroll counts when rows hide on both sides of
+/// the window: both counts ride one label, so neither side drops
+/// silently.
+pub fn more_above_below(above: usize, below: usize) -> String {
+    format!("{above} above, {below} below")
+}
+/// The empty-fleet next-start list head in Running now (design 1.1):
+/// an empty fleet still names what comes next from `plan.next`.
+pub const NEXT_STARTS: &str = "Next starts";
 /// The Limits card labels, one per metered card (T4 owns the lines).
 pub const CARD_PROVIDER: &str = "provider";
 /// The Limits card labels, one per metered card (T4 owns the lines).
@@ -231,10 +299,24 @@ pub const DATA_PROBLEM: &str = "Data problem";
 /// meter whose reading the server marks stale carries it.
 pub const OLD_DATA: &str = "old data";
 
+/// The display word for a snapshot section key in the data-problem
+/// line: `needs_you` reads as words, so no raw key with an
+/// underscore ever reaches the screen. Any other key prints as
+/// itself, mirroring `kind_title`'s unknown-kind fallback.
+pub fn section_word(section: &str) -> &str {
+    match section {
+        "needs_you" => "needs you",
+        _ => section,
+    }
+}
+
 /// One data-problem line per unreadable source behind the verdict
-/// and limits cards (the web's `problemNotices` sentence).
+/// and limits cards (the web's `problemNotices` sentence, with the
+/// section key mapped through `section_word` so no raw key reaches
+/// the screen).
 pub fn data_problem_line(section: &str) -> String {
-    format!("{DATA_PROBLEM}: the {section} section failed to build; its numbers are missing below.")
+    let word = section_word(section);
+    format!("{DATA_PROBLEM}: the {word} section failed to build; its numbers are missing below.")
 }
 
 /// The folded ended-rows line: one line for every ended row (`za`
@@ -491,6 +573,11 @@ pub const WRONG_TOKEN: &str = "Wrong token: this server answered 401.";
 /// TUI-only words, used nowhere on the web.
 pub const FOLLOWING: &str = "following";
 pub const PEEK_HELD: &str = "paused, G to follow";
+/// The word for a peek pane that tracks the selected row while
+/// parked off the live tail: the reader scrolled (or the target
+/// just moved) but the pane still follows, so the title names the
+/// rows hidden above instead of claiming the hold.
+pub const SCROLLED: &str = "scrolled";
 /// The peek pane line with no ticket addressed: the web's
 /// `NO_TICKET_TEXT` under the pane prefix (T3).
 pub const PEEK_NO_TICKET: &str = "Peek: no ticket, no peek";
@@ -523,6 +610,21 @@ pub fn peek_title(
         if following { FOLLOWING } else { PEEK_HELD }
     ));
     title
+}
+
+/// The scrolled title for a peek pane that tracks the selected
+/// row while parked off the live tail: the exact `following`
+/// suffix reads as the scrolled word with the rows hidden above,
+/// so `following` shows only while the tail is visible and
+/// `paused, G to follow` only while the pane holds its target off
+/// the selection. Any other title (held, failure, no ticket)
+/// passes through untouched.
+pub fn peek_scrolled_title(title: &str, above: usize) -> String {
+    let suffix = format!(" ({FOLLOWING})");
+    match title.strip_suffix(&suffix) {
+        Some(stem) => format!("{stem} ({SCROLLED}, {above} above)"),
+        None => title.to_string(),
+    }
 }
 
 /// The failure line for a failed peek fetch (T3): a refused host
@@ -649,16 +751,39 @@ mod tests {
             SKELETON_TITLE,
             NOTHING_NEEDS_YOU,
             LOOP_PAUSED,
+            LOOP_FROZEN,
             DATA_AS_OF,
             CANNOT_REACH,
             WRONG_TOKEN,
             FOLLOWING,
             PEEK_HELD,
+            SCROLLED,
             BACK_TO_LIST_WORD,
             TERMINAL_TOO_SMALL,
             MOVE_WORD,
             LIMITS_TITLE,
+            NEEDS_YOU_TITLE,
+            AGENTS_TITLE,
+            PEEK_TITLE,
             PIPELINE_LABEL,
+            HEAD_KIND,
+            HEAD_REF,
+            HEAD_TITLE,
+            HEAD_AGE,
+            HEAD_NEXT_STEP,
+            HEAD_STATUS,
+            HEAD_ROLE,
+            HEAD_DOING,
+            HEAD_NAME,
+            HEAD_READING,
+            HEAD_NOTE,
+            EMPTY_AGE,
+            DETAIL_WHY,
+            DETAIL_DO,
+            OPTIONS_LABEL,
+            RECOMMENDED,
+            ZA_TO_UNFOLD,
+            NEXT_STARTS,
             NOT_REPORTED,
             DATA_PROBLEM,
             OLD_DATA,
@@ -698,6 +823,7 @@ mod tests {
             PEEK_TRUNCATED.to_string(),
             peek_title("repo-a#41 worker", true, Some("running"), Some("model-x")),
             peek_title("repo-a#41 worker", false, None, None),
+            peek_scrolled_title("Peek: repo-a#41 worker (following)", 5),
             peek_failed(Some("repo-a#41 worker"), false),
             peek_failed(Some("repo-a#41 worker"), true),
             peek_failed(None, false),
@@ -728,6 +854,12 @@ mod tests {
             sent_line("#/t/repo-a/38"),
             copied_line(COPIED_THROUGH_TMUX, "#/t/repo-a/38"),
             DETAIL_TICKET_URL_LABEL.to_string(),
+            ended_fold_label(1, false),
+            ended_fold_label(2, true),
+            more_below(1),
+            more_above(2),
+            format!("{DETAIL_WHY}gone{DETAIL_DO}resume{OPTIONS_LABEL}1) x ({RECOMMENDED})"),
+            NEXT_STARTS.to_string(),
             sent_line("https://example.com/repo-a/38"),
             tmux_failed_sent_line(TMUX_TOO_OLD_SHORT, "https://example.com/repo-a/38"),
             tmux_failed_sent_line(TMUX_DID_NOT_ANSWER, "https://example.com/repo-a/38"),
@@ -953,6 +1085,16 @@ mod tests {
     }
 
     #[test]
+    fn ledger_labels_fold_scroll_and_separate() {
+        assert_eq!(ended_fold_label(1, false), "\u{25cb} 1 ended, za to unfold");
+        assert_eq!(ended_fold_label(2, true), "- 2 ended, za to unfold");
+        assert_eq!(more_below(1), "1 more below");
+        assert_eq!(more_above(2), "2 more above");
+        assert_eq!(strip_sep(false), " \u{2502} ");
+        assert_eq!(strip_sep(true), " | ");
+    }
+
+    #[test]
     fn t4_starts_counts_format_whole_and_refuse_the_rest() {
         assert_eq!(count_text(4.0).as_deref(), Some("4"));
         assert_eq!(count_text(50.0).as_deref(), Some("50"));
@@ -1002,10 +1144,44 @@ mod tests {
     }
 
     #[test]
+    fn the_scrolled_title_replaces_only_the_following_suffix() {
+        assert_eq!(
+            peek_scrolled_title("Peek: repo-a#41 worker (following)", 5),
+            "Peek: repo-a#41 worker (scrolled, 5 above)"
+        );
+        assert_eq!(
+            peek_scrolled_title("Peek: repo-a#41 worker (following)", 0),
+            "Peek: repo-a#41 worker (scrolled, 0 above)"
+        );
+        for title in [
+            "Peek: repo-a#41 worker (paused, G to follow)",
+            "Peek: repo-a#41 worker (scrolled, 5 above)",
+            "Peek: no ticket, no peek",
+            "Peek: repo-a#41 (peek unavailable)",
+            "this agent is no longer listed",
+        ] {
+            assert_eq!(
+                peek_scrolled_title(title, 5),
+                title,
+                "{title:?} passes through"
+            );
+        }
+    }
+
+    #[test]
     fn t2_composed_lines_read_exactly() {
         assert_eq!(
             data_problem_line("agents"),
             "Data problem: the agents section failed to build; its numbers are missing below."
+        );
+        assert_eq!(section_word("needs_you"), "needs you");
+        assert_eq!(
+            data_problem_line("needs_you"),
+            "Data problem: the needs you section failed to build; its numbers are missing below."
+        );
+        assert!(
+            !data_problem_line("needs_you").contains("needs_you"),
+            "no raw section key reaches the screen"
         );
         assert_eq!(ended_line(1), "1 ended");
         assert_eq!(ended_line(2), "2 ended");
