@@ -455,7 +455,14 @@ pub fn top_border(title: &str, widths: &[usize], ascii: bool) -> String {
     let mut line = rule_chars(left, &mids, right, &fills, widths);
     let starts = segment_starts(widths);
     if let Some(&start) = starts.first() {
-        let limit = line.len().saturating_sub(1);
+        // A long title never touches its junction: one fill stays
+        // before the first mid so `┌─ Needs you (39) ┬` keeps its
+        // dash. A single segment has no junction to keep.
+        let limit = if widths.len() > 1 && starts.len() > 1 {
+            starts[1].saturating_sub(2).max(start)
+        } else {
+            line.len().saturating_sub(1)
+        };
         overlay_label(&mut line, start, limit, title, fill, ascii);
     }
     line.iter().collect()
@@ -628,10 +635,12 @@ pub fn pair_top(
     // junction survives), cutting with `…` like a bottom label.
     let right_at = starts[shared + 1];
     let right_cap = line.len().saturating_sub(1);
+    // The left title never touches the shared junction: one fill
+    // stays before it, like the single-table top border.
     let shift = overlay_label(
         &mut line,
         starts[0],
-        right_at.saturating_sub(1),
+        right_at.saturating_sub(2).max(starts[0]),
         left_title,
         fill,
         ascii,
@@ -1113,7 +1122,11 @@ mod tests {
                 assert!(heavy.contains("=="), "{heavy:?}");
                 assert!(!thin.contains('='), "{thin:?}");
             } else {
-                assert!(top.starts_with("┌─ Needs you (7) "), "{top:?}");
+                // Ticket 1547 keeps one fill before the first junction,
+                // so a long count truncates with `…` instead of touching
+                // it: the title still opens the border and a junction
+                // still survives.
+                assert!(top.starts_with("┌─ Needs you"), "{top:?}");
                 assert!(top.contains('┬') && top.ends_with('┐'), "{top:?}");
                 assert!(heavy.starts_with('┝') && heavy.ends_with('┥'), "{heavy:?}");
                 assert!(heavy.contains('┷') && heavy.contains('━'), "{heavy:?}");
@@ -1215,6 +1228,39 @@ mod tests {
         let ascii = top_border("A very long pane title that cannot fit", &widths, true);
         assert!(ascii.is_ascii(), "{ascii:?}");
         assert!(ascii.contains('~'), "{ascii:?}");
+    }
+
+    #[test]
+    fn a_long_title_keeps_one_fill_before_every_junction() {
+        // Ticket 1547: `┌─ Needs you (39) ┬` once touched the
+        // junction. A long title caps before the first mid with one
+        // fill left, in both glyph sets, and the pair left title
+        // keeps its dash before the shared junction too.
+        for ascii in [false, true] {
+            let widths = vec![10, 10];
+            let top = top_border("Needs you (39)", &widths, ascii);
+            let fill = if ascii { '-' } else { '─' };
+            // The first mid sits after the first segment's fills:
+            // `1 + (10 + 2)` for these widths. The title must leave
+            // one fill before it.
+            let chars: Vec<char> = top.chars().collect();
+            assert_eq!(
+                chars[1 + 12 - 1],
+                fill,
+                "one fill before the junction, got {top:?}"
+            );
+            if !ascii {
+                assert_eq!(chars[1 + 12], '┬', "the junction survives, got {top:?}");
+            }
+            assert_eq!(display_width(top.as_str()), 10 + 10 + 7, "{top:?}");
+            let pair = pair_top("Needs you (39)", &[10], "Limits", &[10], false, ascii);
+            let chars: Vec<char> = pair.chars().collect();
+            assert_eq!(
+                chars[1 + 12 - 1],
+                fill,
+                "one fill before the shared junction, got {pair:?}"
+            );
+        }
     }
 
     #[test]

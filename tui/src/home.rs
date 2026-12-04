@@ -300,7 +300,24 @@ fn needs_body(
         Tone::Text,
     )];
     if snapshot.needs_you.is_none() || snapshot.section_is_error("needs_you") {
-        rows.push((words::LIST_FAILED.to_string(), Tone::Err));
+        // Ticket 1547: an errored section states its problem once.
+        // The header data-problem line already names the section, so
+        // the box carries only the short word plus the server's
+        // detail (like the limits cards), never a third generic
+        // sentence. A missing section (no error body) keeps the
+        // list fallback.
+        if snapshot.section_is_error("needs_you") {
+            let detail = match &snapshot.needs_you {
+                Some(crate::model::Section::Error { error }) => error.as_deref(),
+                _ => None,
+            };
+            rows.push((
+                words::data_problem_card_line("needs_you", detail),
+                Tone::Err,
+            ));
+        } else {
+            rows.push((words::LIST_FAILED.to_string(), Tone::Err));
+        }
         return rows;
     }
     if items.is_empty() {
@@ -407,6 +424,19 @@ fn agents_body(
     narrow: bool,
 ) -> Vec<(String, Tone)> {
     if snapshot.agents.is_none() || snapshot.section_is_error("agents") {
+        // Ticket 1547: like Needs you above, an errored agents section
+        // names its section once in the header data-problem line and
+        // carries only the short word plus detail here.
+        if snapshot.section_is_error("agents") {
+            let detail = match &snapshot.agents {
+                Some(crate::model::Section::Error { error }) => error.as_deref(),
+                _ => None,
+            };
+            return vec![
+                (words::AGENTS_TITLE.to_string(), Tone::Text),
+                (words::data_problem_card_line("agents", detail), Tone::Err),
+            ];
+        }
         return vec![
             (words::AGENTS_TITLE.to_string(), Tone::Text),
             (words::AGENTS_FAILED.to_string(), Tone::Err),
@@ -823,6 +853,32 @@ pub fn limits_takes_focus(
     peek: &[String],
 ) -> bool {
     pane_draws(Pane::Limits, state, snapshot, selected, peek)
+}
+
+/// Move focus to the nearest drawn pane when a resize strands it
+/// where no block draws (120 to 80 with Peek focused leaves no heavy
+/// underline until `Esc`). Tab already skips undrawn panes; a resize
+/// keeps the current focus when it still draws, else steps forward
+/// along the same cycle to the next drawn pane. When nothing draws
+/// (the help overlay hides every block) focus stays put.
+pub fn ensure_focus_visible(
+    state: &mut HomeState,
+    snapshot: Option<&Snapshot>,
+    selected: Option<&str>,
+    peek: &[String],
+) {
+    if pane_draws(state.focus, state, snapshot, selected, peek) {
+        return;
+    }
+    let open = !peek.is_empty();
+    let mut candidate = focus_next(state.focus, open);
+    for _ in 0..4 {
+        if pane_draws(candidate, state, snapshot, selected, peek) {
+            state.focus = candidate;
+            return;
+        }
+        candidate = focus_next(candidate, open);
+    }
 }
 
 /// Step focus along the Tab cycle, skipping a pane that draws no
@@ -2658,6 +2714,29 @@ mod tests {
     }
 
     #[test]
+    fn a_resize_moves_stranded_focus_to_a_drawn_pane() {
+        // Ticket 1547: 120 to 80 with Peek focused left no heavy
+        // underline until `Esc`. A resize keeps a drawn focus and
+        // moves a stranded one (here Peek with no lines, like a
+        // collapsed pane) to the next drawn pane.
+        let doc = fixture_doc();
+        let mut state = HomeState::default();
+        state.view_width = 80;
+        state.view_height = 24;
+        state.focus = Pane::NeedsYou;
+        ensure_focus_visible(&mut state, Some(&doc), Some("agent-b2"), &[]);
+        assert_eq!(state.focus, Pane::NeedsYou, "a drawn focus stays");
+        state.focus = Pane::Peek;
+        ensure_focus_visible(&mut state, Some(&doc), Some("agent-b2"), &[]);
+        assert_eq!(
+            state.focus,
+            Pane::NeedsYou,
+            "a stranded Peek focus moves to the next drawn pane, got {:?}",
+            state.focus
+        );
+    }
+
+    #[test]
     fn limits_takes_focus_only_where_it_can_show_title_rule_and_row() {
         // The one Tab/Enter predicate: the fixture draws Limits at
         // 80x24, hides it at 40x12, and draws nothing with no
@@ -3434,13 +3513,58 @@ mod tests {
         assert_eq!(lines.len(), 2, "got {lines:?}");
         assert!(lines[0].contains("agents"), "got {lines:?}");
         assert!(lines[1].contains("needs_you"), "got {lines:?}");
+        // Ticket 1547: an errored box carries only the short word plus
+        // the detail (like the limits cards), never a third generic
+        // sentence. The header line already names the section once.
         let needs = home_needs_block(&HomeState::default(), &broken, None, false, false).join("\n");
-        assert!(needs.contains(words::LIST_FAILED), "got {needs:?}");
+        assert!(needs.contains("Data problem: boom"), "got {needs:?}");
+        assert!(
+            !needs.contains(words::LIST_FAILED),
+            "no third generic sentence, got {needs:?}"
+        );
         let agents =
             home_agents_block(&HomeState::default(), &broken, None, None, false, false).join("\n");
         assert!(
-            agents.contains(words::AGENTS_FAILED),
-            "an agents error reads as the agents fallback, got {agents:?}"
+            agents.contains("Data problem: boom"),
+            "an agents error reads its detail once, got {agents:?}"
+        );
+        assert!(
+            !agents.contains(words::AGENTS_FAILED),
+            "no third generic sentence, got {agents:?}"
+        );
+    }
+
+    #[test]
+    fn an_errored_section_names_its_section_once() {
+        // Ticket 1547: verdict, data-problem line and box sentence once
+        // read the same failure three ways. The section name now reads
+        // once (the header stem); the box carries only the short word
+        // plus detail, and the verdict fallback names no section.
+        let mut broken = fixture_doc();
+        broken.needs_you = Some(Section::Error {
+            error: Some("boom".to_string()),
+        });
+        let text = home_lines(
+            &HomeState::default(),
+            Some(&broken),
+            Some("agent-b2"),
+            3,
+            crate::render::Outage::Live { read_s: None },
+            120,
+            40,
+            false,
+            &[],
+            "",
+        )
+        .join("\n");
+        assert_eq!(
+            text.matches("needs_you").count(),
+            1,
+            "the section name reads once, got {text:?}"
+        );
+        assert!(
+            text.contains("Data problem: boom"),
+            "the box carries the detail, got {text:?}"
         );
     }
 
@@ -4554,6 +4678,7 @@ mod tests {
                 ..HomeState::default()
             };
             app.peek.shown = Some(crate::peek::PeekTarget {
+                id: String::new(),
                 repo: "repo-b".to_string(),
                 number: 7,
                 role: Some("worker".to_string()),

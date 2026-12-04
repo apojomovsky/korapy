@@ -938,6 +938,7 @@ fn main() {
                 // follow cadence otherwise.
                 Effect::FetchPeek { repo, number, role } => {
                     *peek_refresh.lock().unwrap() = Some(korapy_tui::peek::PeekTarget {
+                        id: String::new(),
                         repo: repo.clone(),
                         number: *number,
                         role: role.clone(),

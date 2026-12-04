@@ -419,6 +419,17 @@ fn update_event(app: &mut App, event: Event) -> Vec<Effect> {
             // the Tab cycle can skip a pane that draws no block.
             app.home.view_height = (height as usize).max(1);
             app.home.view_width = (width as usize).max(1);
+            // A resize can strand focus where no block draws (120 to
+            // 80 with Peek focused leaves no heavy underline until
+            // `Esc`): move focus to the nearest drawn pane, probed on
+            // the same lines the frame lays out.
+            let peek = peek_probe_lines(app);
+            crate::home::ensure_focus_visible(
+                &mut app.home,
+                app.snapshot.as_ref(),
+                app.selected.as_deref(),
+                &peek,
+            );
             Vec::new()
         }
     }
@@ -2340,6 +2351,7 @@ mod tests {
 
     fn peek_target() -> PeekTarget {
         PeekTarget {
+            id: "agent-a9".to_string(),
             repo: "repo-a".to_string(),
             number: 41,
             role: Some("worker".to_string()),
@@ -2708,6 +2720,7 @@ mod tests {
         let mut app = app_with_snapshot();
         app.snapshot = Some(snapshot_with_agent("agent-a9", "repo-a", 41, "worker"));
         let old = PeekTarget {
+            id: String::new(),
             repo: "repo-b".to_string(),
             number: 7,
             role: None,
@@ -2904,6 +2917,7 @@ mod tests {
         assert_eq!(
             ask,
             Some(crate::peek::PeekTarget {
+                id: "agent-a2".to_string(),
                 repo: "repo-b".to_string(),
                 number: 7,
                 role: Some("worker".to_string()),
@@ -3070,6 +3084,34 @@ mod tests {
             app.selected.as_deref(),
             Some("agent-01"),
             "half of 40 rows clamps to the first row"
+        );
+    }
+
+    #[test]
+    fn a_resize_moves_a_stranded_peek_focus_to_a_drawn_pane() {
+        // Ticket 1547: 120 to 80 with Peek focused left no heavy
+        // underline until `Esc`. The resize probes the new size and
+        // parks focus on the nearest drawn pane instead.
+        let mut app = app_with_snapshot();
+        app.peek.open = false;
+        app.home.focus = crate::layout::Pane::Peek;
+        app.home.view_width = 120;
+        app.home.view_height = 40;
+        assert_eq!(
+            update(
+                &mut app,
+                Event::Resize {
+                    width: 80,
+                    height: 24
+                }
+            ),
+            Vec::new()
+        );
+        assert_eq!(app.home.view_width, 80);
+        assert_ne!(
+            app.home.focus,
+            crate::layout::Pane::Peek,
+            "a stranded Peek focus moves on resize"
         );
     }
 
