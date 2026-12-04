@@ -676,6 +676,12 @@ class DocsIndex(unittest.TestCase):
                 missing.append(target)
         self.assertEqual(missing, [])
 
+    def test_numbered_doc_prefixes_are_unique(self):
+        numbered = sorted(path.name for path in DOCS_DIR.glob("[0-9][0-9]-*.md") if path.is_file())
+        prefixes = [name[:2] for name in numbered]
+        duplicated = sorted({prefix for prefix in prefixes if prefixes.count(prefix) > 1})
+        self.assertEqual(duplicated, [])
+
     def test_the_releases_doc_uses_no_em_dashes(self):
         self.assertNotIn("\u2014", RELEASES.read_text(encoding="utf-8"))
 
