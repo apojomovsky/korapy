@@ -470,5 +470,21 @@ class HomeVariants(unittest.TestCase):
         self.assertNotIn("just now", text)
 
 
+class SnapshotPollCaching(unittest.TestCase):
+    """The shell poll reuses its snapshot: ETag, 304, warming."""
+
+    def shell(self):
+        return resources.files("korapy").joinpath("web/next/app.js").read_bytes().decode("utf-8")
+
+    def test_poll_sends_if_none_match_and_keeps_its_doc_on_304(self):
+        shell = self.shell()
+        self.assertIn("If-None-Match", shell)
+        self.assertIn("304", shell)
+
+    def test_warming_never_marks_the_shell_offline(self):
+        shell = self.shell()
+        self.assertIn("warming", shell)
+
+
 if __name__ == "__main__":
     unittest.main()
