@@ -266,7 +266,7 @@ launch guarantee). No test touches the network, a real
 session dir, or a live unit; the suite guard keeps it
 honest.
 
-## 7. Tickets to file on approval
+## 7. Tickets filed on approval
 
 One to implement this design (prompt reorder, mark,
 `needs_reprompt`, plan wiring, tests); one for the sandbox

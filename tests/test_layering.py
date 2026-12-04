@@ -107,6 +107,8 @@ SEAMS = frozenset(
         "src/korapy/syncli.py",
         # Injected run_cmd and ls-remote seams, no defaults.
         "src/korapy/takeoff.py",
+        # The cargo and docker seam: run takes every command, tests inject.
+        "src/korapy/tuibuild.py",
         # The subprocess seam: list_units and start take run.
         "src/korapy/units.py",
         # run injects the git call for tests.
