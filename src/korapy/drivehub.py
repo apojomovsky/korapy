@@ -33,7 +33,15 @@ DRIVE_MERGE_BUDGET_S = 0
 
 
 def in_pass_gh_run(
-    args, *, caller="drive-merge", run=None, pacer=None, now=None, sleep=None, stop=None
+    args,
+    *,
+    caller="drive-merge",
+    run=None,
+    pacer=None,
+    now=None,
+    sleep=None,
+    stop=None,
+    **kwargs,
 ):
     """One `gh` call for the pass's own forge, with no reset wait.
 
@@ -46,18 +54,22 @@ def in_pass_gh_run(
     call-log tag the runner logs (the pass's own forge merges as
     `drive-merge`; the pass's linked-pull label reads as `drive`).
     `run`, `pacer`, `now`, `sleep` and `stop` are injected for tests
-    and default to the real ones.
+    and default to the real ones. Any other keyword passes through to
+    the paced runner, defaulting to the merge bound and class, so a
+    caller that names one (a `priority=` or `budget_s=` override)
+    paces instead of failing on the seam.
     """
+    kwargs.setdefault("budget_s", DRIVE_MERGE_BUDGET_S)
+    kwargs.setdefault("priority", gh.AGENT_PRIORITY)
     return paced_run_with_reset_wait(
         args,
         run=run,
         pacer=pacer,
-        budget_s=DRIVE_MERGE_BUDGET_S,
         now=now,
         sleep=sleep,
         stop=stop,
         caller=caller,
-        priority=gh.AGENT_PRIORITY,
+        **kwargs,
     )
 
 
@@ -80,7 +92,7 @@ def in_pass_forge(resolved=None, carried=None):
         if carried is None:
             carried = ghtransport.HttpTransport()
         return ghforge.GithubForge(
-            lambda args: in_pass_gh_run(args, run=carried),
+            lambda args, **kwargs: in_pass_gh_run(args, run=carried, **kwargs),
             graphql_run=carried,
             caller="drive-merge",
             priority=gh.AGENT_PRIORITY,
@@ -715,8 +727,9 @@ def cmd_drive(args: argparse.Namespace) -> int:
         # Each pull runner spends its own project's slice like every
         # entry runner, so linked-pull reads count toward
         # `drive.rest_max_calls` and stop early once the slice is spent.
-        def pull_run(args, run=pass_transport):
-            return in_pass_gh_run(args, run=run, caller="drive")
+        def pull_run(args, run=pass_transport, **kwargs):
+            kwargs.setdefault("caller", "drive")
+            return in_pass_gh_run(args, run=run, **kwargs)
 
         pull_trackers = {
             name: trackers.production_tracker(run=budget.wrap(pull_run))
