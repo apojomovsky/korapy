@@ -459,6 +459,25 @@ class TwoAliasCallLogTest(unittest.TestCase):
         self.assertEqual(rec["exit"], 1)
         self.assertFalse(rec["throttled"])
 
+    def test_malformed_stdout_logs_one_failing_line(self):
+        before = self._record_count()
+        query = (
+            "query BoardSchemaByNumber($owner: String!) { "
+            "user(login: $owner) { id } "
+            "organization(login: $owner) { id } }"
+        )
+
+        def run(args, **kwargs):
+            return "not json"
+
+        with self.assertRaisesRegex(iface.TrackerError, "unusable board answer"):
+            boardreader._two_alias_data(query, {"owner": LOGIN}, run, FakePacer())
+        (rec,) = self._new_records(before)
+        self.assertEqual(rec["caller"], "board")
+        self.assertEqual(rec["shape"], "organization+user")
+        self.assertEqual(rec["exit"], 1)
+        self.assertFalse(rec["throttled"])
+
 
 class DoctorResolvesUserOwnedBoardTest(unittest.TestCase):
     def test_snapshot_resolves_a_user_owned_board(self):
