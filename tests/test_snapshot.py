@@ -325,8 +325,20 @@ class FullDocument(unittest.TestCase):
                 },
                 "disk": {
                     "paths": [
-                        {"path": state, "total": 1000, "used": 400, "free": 600},
-                        {"path": cache, "total": 1000, "used": 400, "free": 600},
+                        {
+                            "path": state,
+                            "label": "state",
+                            "total": 1000,
+                            "used": 400,
+                            "free": 600,
+                        },
+                        {
+                            "path": cache,
+                            "label": "cache",
+                            "total": 1000,
+                            "used": 400,
+                            "free": 600,
+                        },
                     ]
                 },
                 "drive": {"error": "drive section not collected"},
@@ -409,7 +421,7 @@ class FullDocument(unittest.TestCase):
                         "so_what": "No reading yet; the first GitHub call records the budget."
                     },
                     "slots": {"so_what": None},
-                    "disk": {"so_what": "The " + state + " disk is 40% full."},
+                    "disk": {"so_what": "The state disk is 40% full."},
                 },
                 "resources": {
                     "schema_version": 1,
@@ -886,7 +898,11 @@ class SectionErrors(unittest.TestCase):
 
         doc = doc_of(usage_fn=fail)
         for item in doc["disk"]["paths"]:
-            self.assertEqual(set(item), {"path", "error"})
+            self.assertEqual(set(item), {"path", "label", "error"})
+        self.assertEqual(
+            sorted(item["label"] for item in doc["disk"]["paths"]),
+            ["cache", "state"],
+        )
         self.assertIsInstance(doc["agents"], list)
 
     def test_count_toward_cap_off_frees_every_slot(self):
