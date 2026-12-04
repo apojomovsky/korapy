@@ -111,7 +111,7 @@ id parsed from the stored reviewer prompt below; verdict left
 to the reviewer).
 Freshness comes first: the plan reads the tip through the
 existing `push.remote_head(cwd, "origin", branch)`, the one
-resolver for the remote-tip fact (its injectable `run` seam
+resolver for the remote-tip fact in `drive.py` (its injectable `run` seam
 keeps tests offline), with `cwd` the launch target's clone
 (`tgt.clone` for the ticket's repo entry, the same checkout
 the loop launches from), and passes it as a full SHA so

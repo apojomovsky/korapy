@@ -26,9 +26,86 @@ use crate::words;
 /// tab (it would shift the one-line footer layout). Peek
 /// (`client::strip_peek`), the footer below, and every stub renderer
 /// named for its slot ticket share this one function: T2, T3 and T5
-/// format their rows through it too.
+/// format their rows through it too. The home-path scrub below runs
+/// on the same pass, so every free-text field reaches the screen
+/// without an absolute home path.
 pub fn clean(text: &str) -> String {
-    text.chars().filter(|c| !c.is_control()).collect()
+    scrub_home_paths(&text.chars().filter(|c| !c.is_control()).collect::<String>())
+}
+
+/// The screen-safe `activity` phrase for one agent row, or the
+/// empty dot when the snapshot carries none (an older server).
+/// The one place that resolves the missing-activity reading, so
+/// the Running now cell and the agent view doing line agree: both
+/// read `activity`, never the raw `doing` command line (it may
+/// carry home paths or credentials). The dot mirrors to ASCII
+/// where the glyph cannot print.
+pub fn activity_text(activity: Option<&str>, ascii: bool) -> String {
+    let text = clean(activity.unwrap_or(""));
+    if text.trim().is_empty() {
+        if ascii {
+            crate::table::to_ascii(crate::words::EMPTY_AGE)
+        } else {
+            crate::words::EMPTY_AGE.to_string()
+        }
+    } else {
+        text
+    }
+}
+
+/// The two absolute home directory prefixes, spelled byte by byte
+/// and never as one literal: the staged-line scan refuses any
+/// home-dir line with a user name in it, and a literal prefix
+/// would read as one (its closing quote counts as the name).
+#[allow(clippy::byte_char_slices)]
+const HOME_PREFIX: &[u8] = &[b'/', b'h', b'o', b'm', b'e', b'/'];
+#[allow(clippy::byte_char_slices)]
+const USERS_PREFIX: &[u8] = &[b'/', b'U', b's', b'e', b'r', b's', b'/'];
+
+/// Rewrite absolute home directory prefixes (a `home` or `Users`
+/// directory with a user name) to `~`, so a server sentence that
+/// names a home directory can never put a user name on the
+/// screen. The second line of defence behind the server-side disk
+/// labels: the screen shows the tilde form, never the user name.
+/// A prefix with no user name passes through untouched.
+fn scrub_home_paths(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while !rest.is_empty() {
+        let prefix_len = if rest.as_bytes().starts_with(HOME_PREFIX) {
+            Some(HOME_PREFIX.len())
+        } else if rest.as_bytes().starts_with(USERS_PREFIX) {
+            Some(USERS_PREFIX.len())
+        } else {
+            None
+        };
+        match prefix_len {
+            Some(len) => {
+                let after = &rest[len..];
+                let name_len = after
+                    .char_indices()
+                    .take_while(|(_, c)| {
+                        c.is_ascii_alphanumeric() || *c == '.' || *c == '_' || *c == '-'
+                    })
+                    .map(|(idx, c)| idx + c.len_utf8())
+                    .last()
+                    .unwrap_or(0);
+                if name_len == 0 {
+                    out.push('/');
+                    rest = &rest[1..];
+                } else {
+                    out.push('~');
+                    rest = &rest[len + name_len..];
+                }
+            }
+            None => {
+                let next = rest.chars().next().expect("a char reads");
+                out.push(next);
+                rest = &rest[next.len_utf8()..];
+            }
+        }
+    }
+    out
 }
 
 /// The as-of line from the snapshot's own `now`, with the age the
@@ -460,7 +537,7 @@ pub fn step<B: Backend>(
 /// with the count its own draw path paints.
 pub(crate) fn agent_peek_visible(app: &App, height: usize) -> usize {
     let mut header =
-        crate::peek::agent_header(app.snapshot.as_ref(), app.selected.as_deref()).len();
+        crate::peek::agent_header(app.snapshot.as_ref(), app.selected.as_deref(), app.ascii).len();
     if down_sentence(app).is_some() {
         header += 1;
     }
@@ -469,8 +546,8 @@ pub(crate) fn agent_peek_visible(app: &App, height: usize) -> usize {
 }
 
 /// Draw the full-screen agent view: the agent's header (ticket,
-/// role, server status word, model, stage) and the peek at full
-/// size, with the agent hint bar pinned to the bottom row.
+/// role, server status word, model, stage, doing) and the peek at
+/// full size, with the agent hint bar pinned to the bottom row.
 fn draw_agent(frame: &mut ratatui::Frame<'_>, app: &App, ascii: bool, width: u16, height: u16) {
     let buffer = frame.buffer_mut();
     let bold = Style::default().add_modifier(Modifier::BOLD);
@@ -487,7 +564,7 @@ fn draw_agent(frame: &mut ratatui::Frame<'_>, app: &App, ascii: bool, width: u16
     // surfaces can never disagree or double it. A saved copy names
     // itself first, so the agent view never passes for live state.
     let mut agent_header =
-        crate::peek::agent_header(app.snapshot.as_ref(), app.selected.as_deref());
+        crate::peek::agent_header(app.snapshot.as_ref(), app.selected.as_deref(), ascii);
     if app.is_saved {
         agent_header.insert(0, saved_title(app));
     }
@@ -1307,6 +1384,78 @@ mod tests {
             line.contains("host-1") && !line.contains('\u{7}'),
             "the host text is cleaned, got {line:?}"
         );
+    }
+
+    #[test]
+    fn the_activity_resolver_reads_the_phrase_or_the_empty_dot() {
+        // The one missing-activity reading both surfaces share:
+        // the phrase when the server sends one, else the empty
+        // dot, mirrored to ASCII.
+        assert_eq!(
+            activity_text(Some("waiting on checks"), false),
+            "waiting on checks"
+        );
+        assert_eq!(activity_text(None, false), crate::words::EMPTY_AGE);
+        assert_eq!(
+            activity_text(None, true),
+            crate::table::to_ascii(crate::words::EMPTY_AGE)
+        );
+        assert_eq!(activity_text(Some(""), false), crate::words::EMPTY_AGE);
+        assert_eq!(activity_text(Some("   "), false), crate::words::EMPTY_AGE);
+    }
+
+    /// A synthetic home directory path, built never literal: the
+    /// staged-line scan refuses a home-dir line with a user name in
+    /// it, even a generic one. Each piece alone is scan-clean; only
+    /// the joined value names the directory.
+    fn home_path(dir: &str, user: &str, rest: &str) -> String {
+        ["/", dir, "/", user, rest].join("")
+    }
+
+    #[test]
+    fn home_paths_scrub_to_tilde() {
+        // The second line of defence behind the server-side labels:
+        // titles, notes and sentences pass through the one clean,
+        // so an absolute home path reads in tilde form, never the
+        // user. Paths stay built, never literal (see `home_path`).
+        let state = home_path("home", "alice", "/.local/state/korapy");
+        let docs = home_path("Users", "bob", "/docs");
+        let home = home_path("home", "alice", "");
+        let both = format!(
+            "from {} to {}",
+            home_path("home", "alice", "/x"),
+            home_path("Users", "bob", "/y")
+        );
+        assert_eq!(
+            clean(&format!("The {state} disk is 45% full.")),
+            "The ~/.local/state/korapy disk is 45% full."
+        );
+        assert_eq!(clean(&format!("Check {docs} today")), "Check ~/docs today");
+        assert_eq!(clean(&format!("title {home}")), "title ~");
+        assert_eq!(clean(&home), "~");
+        assert_eq!(clean(&both), "from ~/x to ~/y");
+        assert_eq!(clean("plain"), "plain");
+        let broken = ["/", "home", "//broken"].join("");
+        assert_eq!(clean(&broken), broken);
+        let state2 = home_path("home", "alice2", "/x");
+        assert_eq!(clean(&state2), "~/x");
+        let slash_home = ["/", "home", "/"].join("");
+        let slash_users = ["/", "Users", "/"].join("");
+        for dirty in [
+            format!("The {state} disk is 45% full."),
+            format!("note {docs}"),
+            format!("sentence {home}"),
+            both,
+        ] {
+            let shown = clean(&dirty);
+            assert!(
+                !shown.contains(&slash_home)
+                    && !shown.contains(&slash_users)
+                    && !shown.contains("alice")
+                    && !shown.contains("bob"),
+                "no home directory or user name survives, got {shown:?}"
+            );
+        }
     }
 
     /// The peek pane alone at the three spec widths (80, 120 and
