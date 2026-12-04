@@ -188,8 +188,8 @@ class FakeTracker:
         if (repo, number) in self.label_errors:
             raise self.label_errors[(repo, number)]
 
-    def remove_label(self, repo, number, label):
-        """Record one decision label removal; programmed errors raise.
+    def remove_label(self, repo, number, label, *, hold_label=None):
+        """Record one loop-owned label removal; programmed errors raise.
 
         Removing a label the item does not carry is a no-op, the way
         the adapter reads a 404 answer.

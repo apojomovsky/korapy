@@ -24,10 +24,11 @@ import tomllib
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
-from typing import NamedTuple
+from typing import Any, NamedTuple
 from korapy import (
     accounts,
     admission,
+    backfill,
     boarddoctor,
     deps,
     disk,
@@ -1528,6 +1529,81 @@ def check_held_tickets(label, *, max_age_s, open_store, now) -> list[Check]:
     ]
 
 
+#: How many duplicate groups one `backfill-duplicates` row names before counting the rest.
+_SHOWN_BACKFILL_GROUPS = 3
+
+
+def check_backfill_duplicates(open_store, *, hold_label) -> list[Check]:
+    """The `backfill-duplicates` attention row from the store's open tickets.
+
+    No row without a label reading and a store seam. A store read
+    that fails fails the row, like the board rows. Otherwise one warn
+    row per duplicate group holding a held ticket back (same title
+    and body as another open ticket, so the backfill never releases
+    it), or one ok row when no held ticket is duplicated. Warn-only,
+    so the row never flips the exit code on its own.
+    """
+    if hold_label is None or open_store is None:
+        return []
+    try:
+        with open_store() as handle:
+            rows: list[dict[str, Any]] = [
+                {
+                    "repo": item.repo,
+                    "number": item.number,
+                    "labels": list(item.labels or []),
+                    "title": item.title if isinstance(item.title, str) else "",
+                    "body": item.body if isinstance(item.body, str) else "",
+                }
+                for item in handle.items(state="open")
+            ]
+    except Exception as err:
+        return [
+            Check(
+                "backfill-duplicates",
+                "fail",
+                f"cannot read the board store: {err}",
+                "make the state dir usable, then run `korapy doctor` again",
+            )
+        ]
+    held_refs = {f"{row['repo']}#{row['number']}" for row in rows if hold_label in row["labels"]}
+    if not held_refs:
+        return [Check("backfill-duplicates", "ok", "no held tickets to duplicate", "")]
+    keys = [
+        backfill.OpenTicket(
+            repo=row["repo"],
+            number=row["number"],
+            title=row["title"],
+            body_hash=backfill.body_hash(row["body"]),
+        )
+        for row in rows
+    ]
+    groups = [
+        group
+        for group in backfill.duplicate_groups(keys)
+        if any(ref in held_refs for ref in group.refs)
+    ]
+    if not groups:
+        return [
+            Check("backfill-duplicates", "ok", "no duplicate groups hold a held ticket back", "")
+        ]
+    shown = "; ".join(
+        f"{group.key[0]!r} ({len(group.refs)} open: {', '.join(group.refs[:3])})"
+        for group in groups[:_SHOWN_BACKFILL_GROUPS]
+    )
+    rest = len(groups) - _SHOWN_BACKFILL_GROUPS
+    tail = f" and {rest} more" if rest > 0 else ""
+    tickets = "group" if len(groups) == 1 else "groups"
+    return [
+        Check(
+            "backfill-duplicates",
+            "warn",
+            f"{len(groups)} duplicate {tickets} hold a held ticket back: {shown}{tail}",
+            "close or retitle the duplicates, then the backfill can release the survivor",
+        )
+    ]
+
+
 #: How many flagged tickets one `ticket-lint` row names before counting the rest.
 _SHOWN_TICKET_LINT = 5
 
@@ -2127,6 +2203,10 @@ def run_checks(env: Env, *, now: float | None = None) -> list[Check]:
             max_age_s=env.held_max_age_s,
             open_store=env.board_open_store,
             now=moment,
+        ),
+        *check_backfill_duplicates(
+            env.board_open_store,
+            hold_label=env.held_label,
         ),
         *check_ticket_lint(env.board_open_store),
         *_check_readers(env.reader_errors),
