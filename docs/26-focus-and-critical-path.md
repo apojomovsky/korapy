@@ -166,7 +166,8 @@ the critical path to a cross-project goal may run through several
 projects' tickets. Membership is not startability: a path ticket
 carrying any cross-repo `blocked_by` ref keeps normal order as
 `focus-unknown` and is never counted startable-on-path, matching the
-gate, until its `Depends on` line clears. No gate change ships in T2
+gate, until that cross-repo ref is removed from its `Depends on` line
+(the remote closing does not release it). No gate change ships in T2
 or T3; the path shows the cross-repo edge as what would unblock it
 (section 5) instead of starting around it.
 
@@ -212,7 +213,8 @@ carries the slot rank: a startable primary-path row under a pending
 record ranks `focus`, a startable secondary-path row ranks
 `focus-secondary`; there is no separate pending rank. Cycle members
 (`focus-cycle`) and unknown-edge rows (`focus-unknown`, including
-cross-repo dependents per section 2) keep today's order and carry the
+dependents blocked on a cross-repo edge per section 2) keep today's
+order and carry the
 reason string without a rank, so the reorder is inspectable before
 anything starts.
 
@@ -361,8 +363,9 @@ any new GitHub call fails its test.
   non-list `blocked_by` with the marker set (named `focus-unknown`,
   normal order kept, never startable-on-path), one cross-repo edge
   (membership follows it, the dependent keeps normal order as
-  `focus-unknown` and is never startable-on-path even when the remote
-  row reads closed, matching the gate), one set target (union
+  `focus-unknown` and is never startable-on-path even when a stored
+  row for the remote ticket reads closed, matching the gate), one set
+  target (union
   over members plus transitive blockers), one milestone title target
   (members plus transitive blockers), milestone member with no edges
   but with the marker).
