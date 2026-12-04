@@ -97,7 +97,15 @@ class FakeLaunchResume:
     def __call__(self, tgt, number, message, *, role=None, hold_reason_fn=None, **kwargs):
         from korapy import launch
 
-        self.calls.append({"tgt": tgt, "number": number, "message": message, "role": role})
+        self.calls.append(
+            {
+                "tgt": tgt,
+                "number": number,
+                "message": message,
+                "role": role,
+                "expect_session": kwargs.get("expect_session"),
+            }
+        )
         reason = hold_reason_fn(tgt, number) if hold_reason_fn is not None else None
         if reason is not None:
             raise launch.LaunchError(reason)
@@ -122,12 +130,12 @@ class FakeResume:
         self.error = None
         self.on_call = None
 
-    def __call__(self, repo, number, tgt, message):
-        self.calls.append((repo, number, tgt, message))
+    def __call__(self, repo, number, tgt, message, *, expect_session=None):
+        self.calls.append((repo, number, tgt, message, expect_session))
         if self.error is not None:
             raise self.error
         if self.on_call is not None:
-            self.on_call(repo, number, tgt, message)
+            self.on_call(repo, number, tgt, message, expect_session)
         return f"{repo}-resumed-unit"
 
 
@@ -247,7 +255,7 @@ class RepromptStepTest(unittest.TestCase):
         outcomes, out = step(self.missing, resume, FakeRemote([SHA_A, SHA_A, SHA_A]), self.root)
         self.assertEqual(outcomes, {(REPO, NUMBER): "resumed"})
         self.assertEqual(len(resume.calls), 1)
-        repo, number, _tgt, message = resume.calls[0]
+        repo, number, _tgt, message, _pinned = resume.calls[0]
         self.assertEqual((repo, number), (REPO, NUMBER))
         self.assertIn(prompts.review_record_command(REPO, NUMBER, SHA_A, WORKER), message)
         self.assertTrue(
@@ -283,6 +291,102 @@ class RepromptStepTest(unittest.TestCase):
         self.assertEqual(resume.calls, [])
         self.assertEqual(outcomes, {(REPO, NUMBER): "refused: the branch moved"})
         self.assertIn("moved", out)
+
+    def test_a_newer_reviewer_session_before_resume_requests_no_resume(self):
+        make_leaf(self.root, prompt=reviewer_prompt())
+        resume = FakeResume()
+        remote = FakeRemote([SHA_A, SHA_A, SHA_A])
+        landed = []
+
+        def reading(argv, env=None, timeout=None):
+            proc = remote(argv, env=env, timeout=timeout)
+            if not landed:
+                landed.append(proc)
+                # A rival reviewer session lands between planning and resume.
+                make_leaf(self.root, gen=2, prompt=reviewer_prompt())
+            return proc
+
+        outcomes, out = step(self.missing, resume, reading, self.root)
+        self.assertEqual(resume.calls, [])
+        self.assertEqual(outcomes, {(REPO, NUMBER): "refused: the reviewer session changed"})
+        self.assertIn("changed", out)
+        self.assertFalse(
+            os.path.isfile(os.path.join(self.root, f"{REPO}-{NUMBER}", "reviewer-1", ".reprompted"))
+        )
+
+    def test_the_resume_pins_the_verified_leaf(self):
+        leaf = make_leaf(self.root, prompt=reviewer_prompt())
+        resume = FakeResume()
+        outcomes, _ = step(self.missing, resume, FakeRemote([SHA_A, SHA_A, SHA_A]), self.root)
+        self.assertEqual(outcomes, {(REPO, NUMBER): "resumed"})
+        self.assertEqual(len(resume.calls), 1)
+        self.assertEqual(resume.calls[0][4], leaf)
+
+    def test_a_rival_between_recheck_and_resume_refuses_inside_the_resume(self):
+        from korapy import launch
+
+        leaf = make_leaf(self.root, prompt=reviewer_prompt())
+        pinned = []
+
+        def rival_resume(repo, number, tgt, message, expect_session=None):
+            pinned.append(expect_session)
+            # A rival reviewer session lands after the recheck, inside
+            # the resume gap the pre-resume check cannot see.
+            make_leaf(self.root, gen=2, prompt=reviewer_prompt())
+            current = prompts.newest_session(repo, number, "reviewer", root=self.root)
+            if expect_session is not None and current != expect_session:
+                raise launch.LaunchError(
+                    f"#{number} of {repo} has no session to resume for role "
+                    "'reviewer': the reviewer session changed"
+                )
+            return f"{repo}-resumed-unit"
+
+        out = io.StringIO()
+        outcomes = drive.reprompt_missing_reviews(
+            self.missing,
+            finished={(REPO, NUMBER): FINISHED},
+            reviews={},
+            titles={(REPO, NUMBER): "fix: thing"},
+            resolve=lambda repo, number: make_tgt(self.root),
+            sessions_root=self.root,
+            run=FakeRemote([SHA_A, SHA_A, SHA_A]),
+            resume=rival_resume,
+            out=out,
+        )
+        self.assertEqual(pinned, [leaf])
+        self.assertEqual(outcomes, {(REPO, NUMBER): "refused: the reviewer session changed"})
+        self.assertIn("changed", out.getvalue())
+        self.assertTrue(os.path.isfile(os.path.join(leaf, drive.REPROMPT_MARK)))
+
+    def test_a_non_utf8_units_log_at_planning_refuses_as_unknown_session(self):
+        leaf = make_leaf(self.root, prompt=None)
+        with open(os.path.join(leaf, units.UNITS_LOG), "wb") as handle:
+            handle.write(b"review \xff\xfe the change\n")
+        resume = FakeResume()
+        outcomes, out = step(self.missing, resume, FakeRemote([SHA_A, SHA_A, SHA_A]), self.root)
+        self.assertEqual(resume.calls, [])
+        self.assertEqual(outcomes, {(REPO, NUMBER): "refused: the reviewer session is unknown"})
+        self.assertIn("unknown", out)
+
+    def test_a_corrupt_units_log_before_resume_requests_no_resume(self):
+        leaf = make_leaf(self.root, prompt=reviewer_prompt())
+        resume = FakeResume()
+        remote = FakeRemote([SHA_A, SHA_A, SHA_A])
+        damaged = []
+
+        def reading(argv, env=None, timeout=None):
+            proc = remote(argv, env=env, timeout=timeout)
+            if not damaged:
+                damaged.append(proc)
+                # The verified leaf's log turns non-UTF-8 after planning.
+                with open(os.path.join(leaf, units.UNITS_LOG), "wb") as handle:
+                    handle.write(b"review \xff\xfe the change\n")
+            return proc
+
+        outcomes, out = step(self.missing, resume, reading, self.root)
+        self.assertEqual(resume.calls, [])
+        self.assertEqual(outcomes, {(REPO, NUMBER): "refused: the reviewer session changed"})
+        self.assertIn("changed", out)
 
     def test_an_unreadable_tip_requests_no_resume(self):
         make_leaf(self.root, prompt=reviewer_prompt())
@@ -414,7 +518,7 @@ class RepromptStepTest(unittest.TestCase):
         self.assertTrue(outcome.startswith("refused: "), outcome)
 
     def test_a_record_written_by_the_resume_clears_the_next_skip(self):
-        def write_record(repo, number, tgt, message):
+        def write_record(repo, number, tgt, message, expect_session=None):
             reviewrecord.write_record(
                 repo,
                 number,
@@ -726,7 +830,7 @@ class RepromptPassTest(unittest.TestCase):
         code, out, _ = self.run_drive(resume, FakeRemote([SHA_A, SHA_A, SHA_A]))
         self.assertEqual(code, 0)
         self.assertEqual(len(resume.calls), 1)
-        repo, number, _tgt, message = resume.calls[0]
+        repo, number, _tgt, message, _pinned = resume.calls[0]
         self.assertEqual((repo, number), (REPO, NUMBER))
         self.assertIn(prompts.review_record_command(REPO, NUMBER, SHA_A, WORKER), message)
         self.assertIn("review missing", out)
@@ -845,6 +949,15 @@ class ProductionRepromptWiringTest(unittest.TestCase):
         self.assertEqual(call["number"], NUMBER)
         self.assertEqual(call["message"], "record this")
         self.assertEqual(call["role"], "reviewer")
+        self.assertIsNone(call["expect_session"])
+
+    def test_the_pinned_leaf_reaches_the_launch_resume(self):
+        resume_one, fake = self.resume_one_with([])
+        leaf = os.path.join(self.root, f"{REPO}-{NUMBER}", "reviewer-1")
+        with mock.patch.object(drive.launch, "resume", fake):
+            resume_one(REPO, NUMBER, self.tgt, "record this", expect_session=leaf)
+        self.assertEqual(len(fake.calls), 1)
+        self.assertEqual(fake.calls[0]["expect_session"], leaf)
 
     def test_a_held_ticket_raises_without_a_resumed_unit(self):
         from korapy import launch
@@ -904,3 +1017,43 @@ class ProductionRepromptWiringTest(unittest.TestCase):
         )
         self.assertIsNone(mark)
         self.assertEqual(refusal[1], "the reviewer session is unknown")
+
+    def test_a_verified_leaf_stays_current_until_a_rival_lands(self):
+        leaf = make_leaf(self.root, prompt=reviewer_prompt())
+        tgt = make_tgt(self.root)
+        mark = os.path.join(leaf, drive.REPROMPT_MARK)
+        self.assertTrue(
+            drive._reprompt_leaf_current(
+                NUMBER, REVIEWER, tgt=tgt, mark=mark, sessions_root=self.root
+            )
+        )
+        make_leaf(self.root, gen=2, prompt=reviewer_prompt())
+        self.assertFalse(
+            drive._reprompt_leaf_current(
+                NUMBER, REVIEWER, tgt=tgt, mark=mark, sessions_root=self.root
+            )
+        )
+
+    def test_a_rewritten_units_log_no_longer_reads_as_current(self):
+        leaf = make_leaf(self.root, prompt=reviewer_prompt())
+        tgt = make_tgt(self.root)
+        mark = os.path.join(leaf, drive.REPROMPT_MARK)
+        with open(os.path.join(leaf, units.UNITS_LOG), "w", encoding="utf-8") as handle:
+            handle.write(RIVAL_REVIEWER + "\n")
+        self.assertFalse(
+            drive._reprompt_leaf_current(
+                NUMBER, REVIEWER, tgt=tgt, mark=mark, sessions_root=self.root
+            )
+        )
+
+    def test_a_non_utf8_units_log_no_longer_reads_as_current(self):
+        leaf = make_leaf(self.root, prompt=reviewer_prompt())
+        tgt = make_tgt(self.root)
+        mark = os.path.join(leaf, drive.REPROMPT_MARK)
+        with open(os.path.join(leaf, units.UNITS_LOG), "wb") as handle:
+            handle.write(b"review \xff\xfe the change\n")
+        self.assertFalse(
+            drive._reprompt_leaf_current(
+                NUMBER, REVIEWER, tgt=tgt, mark=mark, sessions_root=self.root
+            )
+        )

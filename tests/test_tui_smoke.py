@@ -14,11 +14,21 @@ proves the honest empty screen names the sentence and the tried
 address within two poll intervals, then shows Home with no
 residue once the stub appears. A further cold-start case proves
 the header number walks the backoff (2 s, then 4 s) instead of
-repeating the bare interval. Standard library only (``pty``,
-``os`` and friends).
+repeating the bare interval. A private-server case runs the
+binary inside a real tmux server (scratch socket, empty config),
+presses ``y`` on a Decision and proves ``tmux show-buffer``
+holds the ticket URL. A second private-server case sets
+``set-clipboard off`` and proves the prompt row says unverified
+while the buffer still holds the URL. A wedged-server
+case puts a ``sleep 30`` stub named ``tmux`` on PATH with
+``$TMUX`` set and proves an Esc 0.1 s after ``y`` still quits
+through ``q`` in under 1.4 s, below the 1.5 s seam bound.
+Standard library only (``pty``, ``os``
+and friends).
 
 Skips with a message when the binary is missing (``make tui``
-builds it); ``make tui-check`` runs this after the build.
+builds it) or when tmux is not installed; ``make tui-check``
+runs this after the build.
 """
 
 import fcntl
@@ -26,9 +36,11 @@ import http.server
 import os
 import pty
 import select
+import shutil
 import signal
 import struct
 import subprocess
+import tempfile
 import termios
 import threading
 import time
@@ -156,11 +168,18 @@ class TuiSmoke(unittest.TestCase):
         return server
 
     def _spawn_tui(self, port, poll_s=None):
-        """Spawn the binary on an 80x24 pty against the stub server."""
+        """Spawn the binary on an 80x24 pty against the stub server.
+
+        The outside-tmux route is pinned here, so any inherited
+        ``TMUX`` (from a suite run inside tmux) is dropped: the
+        tmux route has its own private-server case below.
+        """
         master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
         self.addCleanup(os.close, master)
         env = dict(os.environ, TERM="xterm-256color")
+        env.pop("TMUX", None)
+        env.pop("TMUX_PANE", None)
         argv = [str(BINARY), "--addr", f"127.0.0.1:{port}"]
         if poll_s is not None:
             argv += ["--poll-s", str(poll_s)]
@@ -315,6 +334,220 @@ class TuiSmoke(unittest.TestCase):
             except OSError:
                 pass
         self.assertEqual(code, 0, "q quits from Home after Esc")
+        self.assertIn(LEAVE_ALTERNATE, seen, "exit leaves the alternate screen")
+
+    def test_y_inside_tmux_routes_through_load_buffer(self):
+        """y inside tmux copies through ``tmux load-buffer -w -``.
+
+        The binary runs in a pane of a real private tmux server
+        (scratch socket, empty config, ``set-clipboard external``;
+        the session is created before ``window-size manual``).
+        Pressing ``y`` on a Decision lands the ticket URL in
+        ``tmux show-buffer`` and flashes `copied through tmux` on
+        the prompt row. Skipped with a message when tmux is not
+        installed.
+        """
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux not installed: tmux copy test skipped")
+        port = self._stub_port()
+        ticket_url = "https://example.com/repo-a/38"
+        socket_name = f"korapy-tui-test-{os.getpid()}"
+        tmux = ["tmux", "-L", socket_name, "-f", "/dev/null"]
+        self.addCleanup(subprocess.run, tmux + ["kill-server"], capture_output=True)
+
+        def tmux_run(*argv):
+            return subprocess.run(tmux + list(argv), capture_output=True, text=True, timeout=30)
+
+        new = tmux_run(
+            "new-session",
+            "-d",
+            "-x",
+            "80",
+            "-y",
+            "24",
+            "-s",
+            "copy",
+            "--",
+            str(BINARY),
+            "--addr",
+            f"127.0.0.1:{port}",
+        )
+        self.assertEqual(new.returncode, 0, f"the private server starts: {new.stderr}")
+        self.assertEqual(
+            tmux_run("set-option", "-g", "set-clipboard", "external").returncode,
+            0,
+            "the private server takes set-clipboard external",
+        )
+        self.assertEqual(
+            tmux_run("set-option", "-g", "window-size", "manual").returncode,
+            0,
+            "the private server takes window-size manual",
+        )
+
+        def pane_text():
+            return tmux_run("capture-pane", "-p", "-t", "copy").stdout
+
+        def wait_for(needle, timeout_s):
+            deadline = time.monotonic() + timeout_s
+            while True:
+                seen = pane_text()
+                if needle in seen:
+                    return seen
+                if time.monotonic() > deadline:
+                    self.fail(f"timed out waiting for {needle!r}; pane showed {seen[-500:]!r}")
+                time.sleep(0.3)
+
+        wait_for("data as of", timeout_s=30)
+        tmux_run("send-keys", "-t", "copy", "Enter")
+        wait_for("Ticket URL: ", timeout_s=15)
+        tmux_run("send-keys", "-t", "copy", "y")
+        wait_for("copied through tmux", timeout_s=15)
+        shown = tmux_run("show-buffer")
+        self.assertEqual(shown.returncode, 0, f"show-buffer reads: {shown.stderr}")
+        self.assertEqual(
+            shown.stdout.strip(),
+            ticket_url,
+            "the tmux buffer holds exactly the ticket URL",
+        )
+
+    def test_y_inside_tmux_with_clipboard_off_says_unverified(self):
+        """y inside tmux with set-clipboard off reads as unverified.
+
+        The binary runs in a pane of a real private tmux server
+        (scratch socket, empty config) with ``set-clipboard off``;
+        the session is created before ``window-size manual``.
+        Pressing ``y`` on a Decision lands the ticket URL in
+        ``tmux show-buffer`` (the buffer fills regardless), but the
+        prompt row names ``clipboard off: unverified``
+        instead of claiming a copy. Skipped with a message when
+        tmux is not installed.
+        """
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux not installed: tmux copy test skipped")
+        port = self._stub_port()
+        ticket_url = "https://example.com/repo-a/38"
+        socket_name = f"korapy-tui-test-off-{os.getpid()}"
+        tmux = ["tmux", "-L", socket_name, "-f", "/dev/null"]
+        self.addCleanup(subprocess.run, tmux + ["kill-server"], capture_output=True)
+
+        def tmux_run(*argv):
+            return subprocess.run(tmux + list(argv), capture_output=True, text=True, timeout=30)
+
+        new = tmux_run(
+            "new-session",
+            "-d",
+            "-x",
+            "80",
+            "-y",
+            "24",
+            "-s",
+            "copy",
+            "--",
+            str(BINARY),
+            "--addr",
+            f"127.0.0.1:{port}",
+        )
+        self.assertEqual(new.returncode, 0, f"the private server starts: {new.stderr}")
+        self.assertEqual(
+            tmux_run("set-option", "-g", "set-clipboard", "off").returncode,
+            0,
+            "the private server takes set-clipboard off",
+        )
+        self.assertEqual(
+            tmux_run("set-option", "-g", "window-size", "manual").returncode,
+            0,
+            "the private server takes window-size manual",
+        )
+
+        def pane_text():
+            return tmux_run("capture-pane", "-p", "-t", "copy").stdout
+
+        def wait_for(needle, timeout_s):
+            deadline = time.monotonic() + timeout_s
+            while True:
+                seen = pane_text()
+                if needle in seen:
+                    return seen
+                if time.monotonic() > deadline:
+                    self.fail(f"timed out waiting for {needle!r}; pane showed {seen[-500:]!r}")
+                time.sleep(0.3)
+
+        wait_for("data as of", timeout_s=30)
+        tmux_run("send-keys", "-t", "copy", "Enter")
+        wait_for("Ticket URL: ", timeout_s=15)
+        tmux_run("send-keys", "-t", "copy", "y")
+        wait_for("clipboard off: unverified", timeout_s=15)
+        shown = tmux_run("show-buffer")
+        self.assertEqual(shown.returncode, 0, f"show-buffer reads: {shown.stderr}")
+        self.assertEqual(
+            shown.stdout.strip(),
+            ticket_url,
+            "the tmux buffer holds exactly the ticket URL even when off",
+        )
+
+    def test_y_with_wedged_tmux_keeps_keys_working(self):
+        """y against a wedged tmux server never freezes the keys.
+
+        A stub named ``tmux`` that runs ``sleep 30`` shadows the
+        real binary on PATH with ``$TMUX`` set, so the copy's wait
+        would hold the event loop for the whole 1.5 s seam bound if
+        it ran there. Pressing ``y`` on a Decision, Esc 0.1 s later
+        and ``q`` 0.1 s after that quits with exit 0 in under 1.4 s
+        from ``y``: Esc acted while the copy was still out, and the
+        loop never waited on it. The orphaned ``sleep`` exits on
+        its own; the suite tracks no grandchild.
+        """
+        stubdir = tempfile.mkdtemp(prefix="korapy-tui-stub-")
+        self.addCleanup(shutil.rmtree, stubdir, ignore_errors=True)
+        stub = os.path.join(stubdir, "tmux")
+        with open(stub, "w", encoding="utf-8") as handle:
+            handle.write("#!/bin/sh\nexec sleep 30\n")
+        os.chmod(stub, 0o755)
+        port = self._stub_port()
+        master, slave = pty.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+        self.addCleanup(os.close, master)
+        env = dict(os.environ, TERM="xterm-256color")
+        env.pop("TMUX_PANE", None)
+        env["TMUX"] = "korapy-tui-wedged-stub"
+        env["PATH"] = stubdir + os.pathsep + env.get("PATH", "")
+        try:
+            proc = subprocess.Popen(
+                [str(BINARY), "--addr", f"127.0.0.1:{port}"],
+                stdin=slave,
+                stdout=slave,
+                stderr=slave,
+                env=env,
+                start_new_session=True,
+            )
+        finally:
+            os.close(slave)
+        self.addCleanup(proc.kill)
+        try:
+            read_until(master, ENTER_ALTERNATE)
+            read_until(master, b"data as of", timeout_s=30)
+            os.write(master, b"\r")
+            read_until(master, b"Ticket URL: ", timeout_s=10)
+            started = time.monotonic()
+            os.write(master, b"y")
+            time.sleep(0.1)
+            os.write(master, b"\x1b")
+            time.sleep(0.1)
+            os.write(master, b"q")
+            code = proc.wait(timeout=10)
+            elapsed = time.monotonic() - started
+            seen = self._drain(master, b"")
+        finally:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        self.assertEqual(code, 0, "q quits from Home after Esc closed the detail")
+        self.assertLess(
+            elapsed,
+            1.4,
+            f"the keys never waited on the wedged copy, took {elapsed:.2f}s",
+        )
         self.assertIn(LEAVE_ALTERNATE, seen, "exit leaves the alternate screen")
 
     def test_header_names_a_dead_server_and_recovers(self):

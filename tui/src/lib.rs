@@ -8,6 +8,7 @@
 pub mod agents_view;
 pub mod app;
 pub mod client;
+pub mod clipboard;
 pub mod constants;
 pub mod glyphs;
 pub mod home;
