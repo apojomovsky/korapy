@@ -1163,6 +1163,7 @@ class SealTest(unittest.TestCase):
                 ("units.py", "systemctl", "list_units"),
                 ("units.py", "systemctl", "list_all"),
                 ("units.py", "systemctl", "unit_workdirs"),
+                ("units.py", "systemctl", "unit_environments"),
                 ("units.py", "systemctl", "_show_tree"),
                 ("units.py", "systemctl", STOP_NAME),
                 ("units.py", "systemctl", "slice_set_property_argv"),
@@ -1214,6 +1215,7 @@ class SealTest(unittest.TestCase):
             ("units", "ensure_slice"): ("run",),
             ("units", "start"): ("run",),
             ("units", "list_units"): ("run",),
+            ("units", "unit_environments"): ("run",),
             ("units", "stop"): ("list_fn", "stop_fn"),
             ("heavy", "show_cgroup"): ("run",),
             ("heavy", "stop_scope"): ("run",),
@@ -1278,6 +1280,48 @@ class SealTest(unittest.TestCase):
                     self.assertNotEqual(node.asname, STOP_NAME, name)
                 elif isinstance(node, ast.Constant) and isinstance(node.value, str):
                     self.assertNotIn(STOP_NAME, node.value, name)
+
+
+class UnitEnvironmentsTest(unittest.TestCase):
+    """One batched `systemctl show` reads each named unit's environment."""
+
+    def show(self, *blocks):
+        return "\n\n".join(blocks) + "\n"
+
+    def block(self, unit, env=None):
+        lines = [f"Id={unit}.service"]
+        if env is not None:
+            lines.append(f"Environment={env}")
+        return "\n".join(lines)
+
+    def test_environments_key_off_the_bare_unit_name(self):
+        stdout = self.show(
+            self.block("korapy-agent-lib-5", "KORAPY_LANE=1 KORAPY_AGENT=1"),
+            self.block("korapy-agent-lib-6", "KORAPY_AGENT=1"),
+        )
+        fake = FakeRun(result=done(["systemctl", "show"], stdout=stdout))
+        found = units.unit_environments(["korapy-agent-lib-5", "korapy-agent-lib-6"], run=fake)
+        self.assertEqual(
+            found,
+            {
+                "korapy-agent-lib-5": "KORAPY_LANE=1 KORAPY_AGENT=1",
+                "korapy-agent-lib-6": "KORAPY_AGENT=1",
+            },
+        )
+        argv = fake.calls[0]
+        self.assertEqual(argv[:4], ["systemctl", "--user", "show", "--property=Id,Environment"])
+        self.assertIn("korapy-agent-lib-5", argv)
+
+    def test_unknown_units_are_absent_and_empty_names_read_nothing(self):
+        fake = FakeRun(result=done(["systemctl", "show"], stdout=""))
+        self.assertEqual(units.unit_environments(["korapy-agent-gone-1"], run=fake), {})
+        self.assertEqual(units.unit_environments([], run=fake), {})
+        self.assertEqual(len(fake.calls), 1)
+
+    def test_a_failing_show_is_unreachable(self):
+        fake = FakeRun(result=done(["systemctl", "show"], returncode=1, stderr="nope"))
+        with self.assertRaises(units.Unreachable):
+            units.unit_environments(["korapy-agent-lib-5"], run=fake)
 
 
 class AgentUnitsTest(unittest.TestCase):

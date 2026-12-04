@@ -472,7 +472,9 @@ class FakeLauncher:
     def __init__(self):
         self.calls = []
 
-    def __call__(self, project, repo, number, kind, agent, title, *, now, author=None, idle=()):
+    def __call__(
+        self, project, repo, number, kind, agent, title, *, now, author=None, idle=(), message=None
+    ):
         self.calls.append((project, repo, number, kind, agent, title, author))
         return (f"{agent}-unit", "")
 
@@ -639,7 +641,18 @@ class InPassAreaTest(unittest.TestCase):
 
         class FlakyLauncher(FakeLauncher):
             def __call__(
-                self, project, repo, number, kind, agent, title, *, now, author=None, idle=()
+                self,
+                project,
+                repo,
+                number,
+                kind,
+                agent,
+                title,
+                *,
+                now,
+                author=None,
+                idle=(),
+                message=None,
             ):
                 self.calls.append((project, repo, number, kind, agent, title, author))
                 if number == 12:
@@ -673,7 +686,18 @@ class InPassAreaTest(unittest.TestCase):
 
         class RacingLauncher(FakeLauncher):
             def __call__(
-                self, project, repo, number, kind, agent, title, *, now, author=None, idle=()
+                self,
+                project,
+                repo,
+                number,
+                kind,
+                agent,
+                title,
+                *,
+                now,
+                author=None,
+                idle=(),
+                message=None,
             ):
                 self.calls.append((project, repo, number, kind, agent, title, author))
                 if number == 12:
@@ -705,7 +729,18 @@ class InPassAreaTest(unittest.TestCase):
 
         class ReclaimingLauncher(FakeLauncher):
             def __call__(
-                self, project, repo, number, kind, agent, title, *, now, author=None, idle=()
+                self,
+                project,
+                repo,
+                number,
+                kind,
+                agent,
+                title,
+                *,
+                now,
+                author=None,
+                idle=(),
+                message=None,
             ):
                 self.calls.append((project, repo, number, kind, agent, title, author))
                 if number == 12:
@@ -746,7 +781,18 @@ class InPassAreaTest(unittest.TestCase):
 
         class FlakyLauncher(FakeLauncher):
             def __call__(
-                self, project, repo, number, kind, agent, title, *, now, author=None, idle=()
+                self,
+                project,
+                repo,
+                number,
+                kind,
+                agent,
+                title,
+                *,
+                now,
+                author=None,
+                idle=(),
+                message=None,
             ):
                 self.calls.append((project, repo, number, kind, agent, title, author))
                 if number == 12:
@@ -787,7 +833,18 @@ class InPassAreaTest(unittest.TestCase):
 
         class FlakyLauncher(FakeLauncher):
             def __call__(
-                self, project, repo, number, kind, agent, title, *, now, author=None, idle=()
+                self,
+                project,
+                repo,
+                number,
+                kind,
+                agent,
+                title,
+                *,
+                now,
+                author=None,
+                idle=(),
+                message=None,
             ):
                 self.calls.append((project, repo, number, kind, agent, title, author))
                 if number == 12:
@@ -821,7 +878,18 @@ class InPassAreaTest(unittest.TestCase):
 
         class FlakyLauncher(FakeLauncher):
             def __call__(
-                self, project, repo, number, kind, agent, title, *, now, author=None, idle=()
+                self,
+                project,
+                repo,
+                number,
+                kind,
+                agent,
+                title,
+                *,
+                now,
+                author=None,
+                idle=(),
+                message=None,
             ):
                 self.calls.append((project, repo, number, kind, agent, title, author))
                 if number == 12:
