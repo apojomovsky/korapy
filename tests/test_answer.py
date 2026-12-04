@@ -178,6 +178,7 @@ class AnswerFlowTest(unittest.TestCase):
         self.assertEqual(replayed, ["item", "comments", "remove_label"])
         bodies = self.fake.posted_comments[(TRACKER_REPO, NUMBER)]
         self.assertEqual(len(bodies), 1)
+        self.assertNotIn("needs-decision", self.fake.item(TRACKER_REPO, NUMBER).labels)
 
     def test_no_needs_decision_is_a_refusal(self):
         self.fake = fake_tracker(labels=("ready",))
