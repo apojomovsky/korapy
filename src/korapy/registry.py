@@ -16,9 +16,11 @@ heartbeat from a live unit that is busy running a command reads
 ``live``: ``status`` judges the unit's process tree (``tree``, as
 ``units.tree_table`` reads it) alongside the heartbeat, so an agent
 blocked in a long suite never reads stalled for working. Busy means a
-child younger than the heartbeat, or tree CPU time advanced since the
-previous sample (the ``unit_cpu_s``/``unit_cpu_at`` watermark the
-snapshot stamps after each read): lifetime CPU alone never counts.
+child younger than the heartbeat, or tree CPU time advanced since a
+recent previous sample (the ``unit_cpu_s``/``unit_cpu_at`` watermark the
+snapshot stamps after each read, within ``registry.stale_s``):
+lifetime CPU alone never counts, and neither does a sample older than
+the stale window.
 
 A ticket is plain data (``project``, ``repo``, ``number``), never a
 tracker's reference syntax. Cap accounting: a live agent on this host
@@ -261,13 +263,16 @@ def prev_cpu_sample(entry):
     return (float(cpu), float(at))
 
 
-def _cpu_advanced(total, prev, now):
+def _cpu_advanced(total, prev, now, stale_s=None):
     """Whether ``total`` advanced ``CPU_ADVANCE_S`` past ``prev`` (pure).
 
     ``prev`` is a ``(cpu_s, sampled_at)`` pair as `prev_cpu_sample`
     returns; ``now`` is epoch seconds. The samples must be ordered
     (``now`` past the previous stamp): same-stamp or future-stamp reads
-    read as no advance, never busy.
+    read as no advance, never busy. When ``stale_s`` is a positive
+    number of seconds, the previous stamp must also be recent (``now``
+    minus the stamp within the window): a manager gap that leaves the
+    watermark unstamped never counts old burn as fresh advance.
     """
     if total is None or prev is None:
         return False
@@ -283,10 +288,18 @@ def _cpu_advanced(total, prev, now):
         return False
     if now <= prev_at:
         return False
+    if (
+        stale_s is not None
+        and not isinstance(stale_s, bool)
+        and isinstance(stale_s, (int, float))
+        and stale_s > 0
+        and now - prev_at > stale_s
+    ):
+        return False
     return total - prev_cpu >= CPU_ADVANCE_S
 
 
-def busy_command(procs, idle_s, prev=None, now=None):
+def busy_command(procs, idle_s, prev=None, now=None, stale_s=None):
     """``{"name", "age_s", "pid"}`` of the command the unit is blocked on, or None (pure).
 
     One resolver over the unit's process tree: a descendant counts when
@@ -294,17 +307,19 @@ def busy_command(procs, idle_s, prev=None, now=None):
     age plus ``SPAWN_GRACE_S`` for the heartbeat-then-spawn race), or
     the whole tree counts when its CPU time advanced ``CPU_ADVANCE_S``
     since ``prev`` (the previous sample as `prev_cpu_sample` returns,
-    taken ``now``). The youngest busy descendant wins; its name is the
-    full command line. Anything unreadable reads idle (None), never
-    busy: busyness needs proof. A high lifetime CPU with no advance
-    reads idle.
+    taken ``now``). When ``stale_s`` is a positive number of seconds,
+    the CPU sample must be recent (within the window), so one snapshot
+    after a manager gap never mistakes old burn for fresh work. The
+    youngest busy descendant wins; its name is the full command line.
+    Anything unreadable reads idle (None), never busy: busyness needs
+    proof. A high lifetime CPU with no advance reads idle.
     """
     if isinstance(idle_s, bool) or not isinstance(idle_s, (int, float)):
         return None
     if not isinstance(procs, (list, tuple)):
         return None
     total = tree_cpu_total(procs)
-    advanced = _cpu_advanced(total, prev, now)
+    advanced = _cpu_advanced(total, prev, now, stale_s)
     best = None
     for proc in procs:
         if not isinstance(proc, dict):
@@ -359,7 +374,13 @@ def status(entry, now, cfg=None, alive=pid_alive, host=None, tree=None):
             tree is not None
             and same_host
             and unit_alive
-            and busy_command(tree.get("procs"), age, prev_cpu_sample(entry), moment)
+            and busy_command(
+                tree.get("procs"),
+                age,
+                prev_cpu_sample(entry),
+                moment,
+                cfg["stale_s"],
+            )
         ):
             return LIVE
         return STALE

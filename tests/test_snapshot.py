@@ -1804,6 +1804,19 @@ class BusyCommandRows(unittest.TestCase):
         self.assertEqual(got[self.UNIT]["command"], "make check")
         self.assertEqual(got[self.UNIT]["command_age_s"], 2000.0)
 
+    def test_advancing_cpu_from_a_sample_older_than_stale_names_no_command(self):
+        procs = [{"pid": 101, "age_s": 2000.0, "cpu_s": 300.0, "argv": ["make", "check"]}]
+        rows = view(
+            (
+                dict(entry(self.UNIT, age=900, note=""), unit_cpu_s=100.0, unit_cpu_at=T0 - 3600),
+                "live",
+            ),
+            (entry("idle-1", age=900, note=""), "stale"),
+        )
+        got = self.by_id(doc_of(registry_view=rows, unit_trees=self.trees(procs=procs)))
+        self.assertIsNone(got[self.UNIT]["command"])
+        self.assertIsNone(got[self.UNIT]["command_age_s"])
+
     def test_without_trees_rows_read_as_before(self):
         rows = self.by_id(doc_of(registry_view=self.rows()))
         self.assertIsNone(rows[self.UNIT]["command"])
