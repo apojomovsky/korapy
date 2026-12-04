@@ -30,7 +30,11 @@ account handles naming anyone but the repository owner, or quota or
 usage percentages tied to a deployment. Host names count only under
 private suffixes (`local`, `lan`, `home`, `internal`, `intranet`,
 `corp`, tailnet `ts.net` names); any other hostname reads as prose
-the check cannot tell from a word, so keep those out by hand.
+the check cannot tell from a word, so keep those out by hand. Quota
+or usage percentages count only when the number sits within a few
+words of the keyword (as in `quota at 87%`); a percentage further
+out reads as prose the check cannot tie to a deployment, so reword
+those by hand.
 Handles inside fenced code or inline code never count (a decorator in
 pasted code is not a mention). Check: the R1 lint finding;
 never file while it fires.
@@ -58,9 +62,9 @@ finding, read through the same `depends_on` resolver the gate uses.
 Incident: a ticket with no acceptance criteria and open TODOs started
 work nobody could verify as done. Rule: the body carries acceptance
 criteria and no unfinished-work markers (`TODO`, `FIXME`, `XXX`,
-`HACK`, `TBD`, `WIP`, any case). Markers inside fenced code or inline
-code never count (a pasted snippet is not unfinished work). Check: the
-R4 lint finding.
+`HACK`, `TBD`, `WIP`, any case). Acceptance and markers inside fenced
+code or inline code never count (a pasted snippet is neither criteria
+nor unfinished work). Check: the R4 lint finding.
 
 ## R5 pickup
 
