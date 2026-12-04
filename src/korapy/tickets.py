@@ -422,6 +422,38 @@ def build_section(
     return rows
 
 
+def pipeline_counts(rows):
+    """The pipeline counts from the built tickets rows. Pure.
+
+    The one count behind Home: `snapshot.build` calls this once over
+    the tickets rows, and the web dashboard and the terminal read the
+    resulting object instead of counting rows themselves, so no client
+    shows a count the server did not send. `total` counts every row
+    per stage; `by_project` counts per project per stage, naming only
+    rows with a real project name. A stage the rows never saw counts
+    zero, never absent; an unknown stage counts nowhere. Keys follow
+    `STAGES` pipeline order.
+    """
+    total = dict.fromkeys(STAGES, 0)
+    by_project = {}
+    for row in rows or ():
+        if not isinstance(row, dict):
+            continue
+        stage = row.get("stage")
+        if stage not in total:
+            continue
+        total[stage] += 1
+        project = row.get("project")
+        if not isinstance(project, str) or not project:
+            continue
+        counts = by_project.get(project)
+        if counts is None:
+            counts = dict.fromkeys(STAGES, 0)
+            by_project[project] = counts
+        counts[stage] += 1
+    return {"total": total, "by_project": by_project}
+
+
 def gather(
     *,
     now,

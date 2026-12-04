@@ -345,6 +345,10 @@ class Env(NamedTuple):
     #: for no reading. The `hygiene` row warns naming the rule and the
     #: project, with the fix.
     hygiene_root_owned: Sequence[str] | None = None
+    #: The recent drive journal tail (parsed dict rows, oldest first),
+    #: or None for no reading. The `held-transient` row judges held
+    #: tickets against it, so a missing tail means no row.
+    journal_tail: Sequence[Mapping[str, object]] | None = None
 
 
 def _check_deps(results: Sequence[deps.Result], error: str | None = None) -> list[Check]:
@@ -1529,6 +1533,88 @@ def check_held_tickets(label, *, max_age_s, open_store, now) -> list[Check]:
     ]
 
 
+#: How many stranded tickets one `held-transient` row names before counting the rest.
+_SHOWN_STRANDED = 5
+
+
+def stranded_notes(journal_tail) -> dict:
+    """`{ref: waiting note}` for tickets with a transient refusal note. Pure.
+
+    Reads the recent journal tail through the one transient classifier
+    in `starve`: a waiting event carries its note, a skip event with a
+    transient gate or launch refusal reads through the classifier. The
+    latest note per ticket wins. Non-dict rows and rows without a
+    ticket read as nothing, the way the pass view skips corrupt lines.
+    """
+    found: dict = {}
+    for row in journal_tail or ():
+        if not isinstance(row, dict):
+            continue
+        ref = row.get("ticket")
+        if not isinstance(ref, str) or not ref:
+            continue
+        event = row.get("event")
+        if event == "waiting" and isinstance(row.get("reason"), str) and row["reason"]:
+            found[ref] = row["reason"]
+        elif event == "skip":
+            note = starve.transient_note(row.get("code"), row.get("reason"))
+            if note is not None:
+                found[ref] = note
+    return found
+
+
+def check_held_transient(held_label, open_store, journal_tail) -> list[Check]:
+    """The `held-transient` attention row: held tickets stranded on a wait. Pure reads.
+
+    A held ticket whose recent journal carries a transient refusal note
+    (a cap, share, quota or pacer refusal that clears by itself) is
+    stranded: the slot frees on its own, but the hold label keeps the
+    loop from retrying it. No row without a label reading, a store seam
+    and a journal tail. A store read that fails fails the row, like the
+    board rows. Otherwise one warn row names the stranded tickets and
+    their notes, or one ok row when nothing is stranded. Warn-only, so
+    the row never flips the exit code on its own.
+    """
+    if held_label is None or open_store is None or journal_tail is None:
+        return []
+    try:
+        with open_store() as handle:
+            held = sorted(
+                {
+                    f"{item.repo}#{item.number}"
+                    for item in handle.items(state="open")
+                    if isinstance(item.labels, (list, tuple)) and held_label in item.labels
+                }
+            )
+    except Exception as err:
+        return [
+            Check(
+                "held-transient",
+                "fail",
+                f"cannot read the board store: {err}",
+                "make the state dir usable, then run `korapy doctor` again",
+            )
+        ]
+    notes = stranded_notes(journal_tail)
+    stranded = [(ref, notes[ref]) for ref in held if ref in notes]
+    if not stranded:
+        return [
+            Check("held-transient", "ok", "no held tickets stranded on a transient refusal", "")
+        ]
+    shown = "; ".join(f"{ref} ({note})" for ref, note in stranded[:_SHOWN_STRANDED])
+    rest = len(stranded) - _SHOWN_STRANDED
+    tail = f" and {rest} more" if rest > 0 else ""
+    tickets = "ticket" if len(stranded) == 1 else "tickets"
+    return [
+        Check(
+            "held-transient",
+            "warn",
+            f"{len(stranded)} held {tickets} look stranded on a transient refusal: {shown}{tail}",
+            "remove the hold label so the next pass retries them; the refusal clears by itself",
+        )
+    ]
+
+
 #: How many duplicate groups one `backfill-duplicates` row names before counting the rest.
 _SHOWN_BACKFILL_GROUPS = 3
 
@@ -2203,6 +2289,11 @@ def run_checks(env: Env, *, now: float | None = None) -> list[Check]:
             max_age_s=env.held_max_age_s,
             open_store=env.board_open_store,
             now=moment,
+        ),
+        *check_held_transient(
+            env.held_label,
+            env.board_open_store,
+            env.journal_tail,
         ),
         *check_backfill_duplicates(
             env.board_open_store,
@@ -3356,6 +3447,39 @@ def load_pass_view() -> dict | None:
     return {"pending_since": pending, "unknown_branches": unknown, "running_branches": running}
 
 
+#: How many live journal lines the `held-transient` row reads: the
+#: recent window its stranded verdict judges, like the pass view.
+JOURNAL_TAIL_LINES = 500
+
+
+def load_journal_tail(limit=JOURNAL_TAIL_LINES) -> list | None:
+    """The recent drive journal tail as parsed dict rows, or None.
+
+    Oldest first, at most `limit` rows. A missing journal reads None
+    (no row: with no reading the row cannot judge). Blank and corrupt
+    lines are skipped, the way the pass view reads the same journal.
+    Only the live journal is read, so the row judges the recent
+    window, not the whole history. Only the CLI calls this; tests
+    inject the tail directly.
+    """
+    try:
+        with open(drivestate.journal_path(), encoding="utf-8") as handle:
+            raw = handle.read().splitlines()
+    except OSError:
+        return None
+    found = []
+    for line in raw:
+        if not line.strip():
+            continue
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(entry, dict):
+            found.append(entry)
+    return found[-limit:] if limit else []
+
+
 def load_day_cap_view(resolved=None) -> dict | None:
     """The daily start cap reading for the live report, or None.
 
@@ -4051,6 +4175,7 @@ def production_env() -> Env:
         pause_max_age_s=pause_max_age_s,
         held_label=held_label,
         held_max_age_s=held_max_age_s,
+        journal_tail=load_journal_tail(),
         hub_url=hub_url or None,
         hub_auth=hub_auth,
         hub_probe=hub_probe,

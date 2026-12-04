@@ -90,6 +90,58 @@ def _age(value, now):
     return max(0, int(now - value))
 
 
+def waiting_from_journal(journal, number, now):
+    """The transient wait for one ticket from its journal rows, or None. Pure.
+
+    The journal rows are already filtered to the ticket's trackers, so
+    rows match on the exact `#N` tail (tracker spellings vary, but a
+    row for ticket 12 never matches ticket 2). A waiting event, or a
+    skip event with a transient gate or launch refusal (the one
+    classifier in `starve`), opens or extends the wait; any other row
+    for the ticket (a start, restart, release or give-up) ends it, so
+    an old wait cannot outlive the retry that cleared it. Returns
+    `{"reason", "age_s"}` from the latest note and the first note's
+    clock, with `age_s` None when neither clock reads.
+    """
+    from korapy import starve
+
+    want = str(number)
+    first_at = None
+    note = None
+    for row in journal or ():
+        if not isinstance(row, dict):
+            continue
+        ticket = row.get("ticket")
+        if not isinstance(ticket, str):
+            continue
+        _head, sep, tail = ticket.rpartition("#")
+        if not sep or tail != want:
+            continue
+        event = row.get("event")
+        if event == "waiting" and isinstance(row.get("reason"), str) and row["reason"]:
+            current = row["reason"]
+        elif event == "skip":
+            current = starve.transient_note(row.get("code"), row.get("reason"))
+            if current is None:
+                note = None
+                first_at = None
+                continue
+        else:
+            note = None
+            first_at = None
+            continue
+        at = row.get("at")
+        if first_at is None and isinstance(at, (int, float)) and not isinstance(at, bool):
+            first_at = float(at)
+        note = current
+    if note is None:
+        return None
+    age_s = None
+    if first_at is not None and isinstance(now, (int, float)) and not isinstance(now, bool):
+        age_s = max(0, int(now - first_at))
+    return {"reason": note, "age_s": age_s}
+
+
 def explain(
     repo,
     number,
@@ -121,6 +173,7 @@ def explain(
     """
     agents = [dict(entry, age_s=_age(entry.get("last_seen"), now)) for entry in agents or ()]
     journal = list(journal or ())
+    waiting = waiting_from_journal(journal, number, now)
     if claim is not None:
         claim = dict(claim, age_s=_age(claim.get("claimed_at"), now))
     if session is not None:
@@ -147,6 +200,7 @@ def explain(
         "journal": journal,
         "fleet": fleet,
         "backfill": backfill,
+        "waiting": waiting,
     }
     return doc
 
@@ -196,6 +250,12 @@ def render_text(doc):
     backfill = doc.get("backfill")
     if isinstance(backfill, str) and backfill:
         lines.append(f"backfill: {backfill}")
+    waiting = doc.get("waiting")
+    if isinstance(waiting, dict) and waiting.get("reason"):
+        line = f"waiting: {waiting['reason']}, retried each pass"
+        if isinstance(waiting.get("age_s"), int) and not isinstance(waiting.get("age_s"), bool):
+            line += f" (waiting {waiting['age_s']}s)"
+        lines.append(line)
     claim = doc.get("claim")
     if claim is None:
         lines.append("claim: none")

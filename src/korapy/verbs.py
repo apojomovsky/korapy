@@ -24,7 +24,7 @@ writing invocation. A generated adapter may auto-run ``read``
 verbs only.
 
 ``json_schema`` is the version stamped in the document where the
-verb stamps one (snapshot 10, the rest 1); everywhere else it is 1,
+verb stamps one (snapshot 12, the rest 1); everywhere else it is 1,
 meaning the shape this tree prints. A shape change bumps the
 entry's version in the same PR.
 
@@ -996,14 +996,14 @@ VERBS: tuple[Verb, ...] = (
         "name": "snapshot",
         "summary": (
             "one read-only view of the host: agents, quota, capacity, "
-            "resources, disks, drive, github, tickets, projects, needs_you, "
+            "resources, disks, drive, github, tickets, pipeline, projects, needs_you, "
             "attention, plan, holds and limits"
         ),
         "args": [],
         "flags": ["--json"],
         "access": "read",
         "supports_json": True,
-        "json_schema": 11,
+        "json_schema": 12,
         "no_json_reason": None,
         "replays_inner": False,
         "exit_codes": [0, 3, 4],
