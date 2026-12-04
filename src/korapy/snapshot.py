@@ -60,7 +60,18 @@ OK, UNREACHABLE, USAGE = 0, 3, 4
 #: Version 11 adds the agent `status` word: the one server-decided
 #: status per row (`dashboard.agent_status`), read verbatim by the web
 #: pane, Home and Tickets views and the TUI, so no client classifies.
-SCHEMA_VERSION = 11
+#: Version 12 adds the `pipeline` section: the pipeline counts
+#: (`queued`, `blocked`, `working`, `in review`, `fixing`,
+#: `shipping`, `merged`) as one object, computed once by
+#: `tickets.pipeline_counts` over the tickets rows, in total and per
+#: project, so the web dashboard and the terminal read the same field
+#: instead of counting rows themselves. Decision items in `needs_you`
+#: carry `options` (a list of `{number, text, recommended}` from the
+#: one `needsyou.parse_options` parser over the body; the parser also
+#: reads comment bodies for callers that pass them, but the snapshot
+#: stays offline and reads the body only)
+#: and `options_problems` naming the block's data problems.
+SCHEMA_VERSION = 12
 
 #: Sections whose `{"error"}` body marks the server degraded.
 #: The one owner of the section names; `serve` reads through this.
@@ -72,6 +83,7 @@ ERROR_SECTIONS = (
     "disk",
     "drive",
     "tickets",
+    "pipeline",
     "projects",
     "needs_you",
 )
@@ -627,6 +639,9 @@ def build(
     as `unknown`. `board_titles` maps `(tracker repo, number)` to board
     titles (or the exception reading them raised); None reads every row
     title as null, the way the dashboard read before titles existed.
+    `pipeline` derives from the built tickets rows through
+    `tickets.pipeline_counts`, mirroring the tickets error body when
+    the rows never built.
     `repo_maps` is the per-project short-to-tracker maps the title join
     and the needs-you joins resolve through; None joins on the ticket
     spelling as-is.
@@ -732,6 +747,15 @@ def build(
         tickets = tickets_view
     else:
         tickets = _section_error(ValueError(f"tickets section is {type(tickets_view).__name__}"))
+    if isinstance(tickets, list):
+        from korapy import tickets as tickets_mod
+
+        try:
+            pipeline = tickets_mod.pipeline_counts(tickets)
+        except Exception as exc:  # noqa: BLE001 - one broken section must not break the rest
+            pipeline = _section_error(exc)
+    else:
+        pipeline = dict(tickets)
     if projects_view is None:
         projects = _section_error(ValueError("projects section not collected"))
     elif isinstance(projects_view, Exception):
@@ -813,6 +837,7 @@ def build(
         "disk": disk,
         "drive": drive,
         "tickets": tickets,
+        "pipeline": pipeline,
         "projects": projects,
         "needs_you": needs_you,
         "attention": attention,
@@ -1417,7 +1442,7 @@ def add_parser(sub) -> None:
     """Register `snapshot` on the top-level subparsers."""
     p = sub.add_parser(
         "snapshot",
-        help="one read-only view of the host: agents, quota, capacity, resources, disks, drive, github, tickets, projects, needs_you, attention, plan, holds and limits",
+        help="one read-only view of the host: agents, quota, capacity, resources, disks, drive, github, tickets, pipeline, projects, needs_you, attention, plan, holds and limits",
     )
     p.add_argument("--json", action="store_true", help="print the stable machine-readable document")
     p.set_defaults(func=cmd_snapshot)
