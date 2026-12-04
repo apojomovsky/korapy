@@ -44,6 +44,27 @@ Search and the command line:
   Nothing is persisted: every launch re-reads the flag and the
   environment.
 
+## Copying
+
+`y` on a needs-you row (or on its detail view) copies the shown
+ticket URL: the server-sent ticket URL when one reads, else the
+dashboard URL under the polled address. Inside tmux (`$TMUX`
+set) the URL is piped into `tmux load-buffer -w -` on stdin, so
+tmux owns the clipboard write; that route works with the stock
+`allow-passthrough off` plus `set-clipboard` set, on tmux 3.2 or
+newer (the `-w` flag needs 3.2). When that fails the TUI falls
+back to writing an OSC 52 sequence to the terminal (plain, then
+wrapped in tmux's DCS passthrough, which needs
+`allow-passthrough on`); outside tmux only the plain OSC 52
+write runs. The prompt row says which route won (`copied
+through tmux`, `copied through the terminal`) or why nothing was
+copied (`copy failed: tmux is too old: needs 3.2 or newer`, `copy
+failed: no clipboard route`); the line stays for ten seconds and
+clears on the next key. The same copying notes live in the `?`
+help overlay. The payload is exactly the shown URL, bounded at
+100 KB, and `tmux load-buffer` is the one subprocess the TUI
+runs (see `docs/20-tui-dashboard.md`, section 2.1).
+
 ## Flags
 
 Every flag, as `korapy-tui --help` prints:

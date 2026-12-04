@@ -7,6 +7,7 @@
 //! index, and a worker and a reviewer on one ticket stay two rows.
 
 use crate::client::{ClientError, SnapshotFetch};
+use crate::clipboard::{CopyOutcome, CopyReason};
 use crate::constants::{retry_interval_s, BUILT_API_VERSION, BUILT_SCHEMA_VERSION};
 use crate::home::HomeState;
 use crate::keys::{is_sequence_prefix, lookup, Action, Mode};
@@ -31,13 +32,14 @@ pub enum Screen {
     Detail,
 }
 
-/// The yanked-URL flash: the prompt-row line plus the ticks it has
-/// left. A keypress clears it at once; the 1 Hz ticker clears it
-/// after ten ticks, so the URL stays visible for ten seconds where
-/// the terminal ignores the OSC 52 sequence.
+/// The copy-status flash: the prompt-row line plus the ticks it
+/// has left. A keypress clears it at once; the 1 Hz ticker clears
+/// it after ten ticks, so the outcome stays visible for ten
+/// seconds where the terminal ignores the OSC 52 sequence.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct YankFlash {
-    /// The prompt-row line, carrying the URL itself.
+    /// The prompt-row line, naming how the copy went and, when one
+    /// was copied, carrying the URL itself.
     pub line: String,
     /// Ticks left before the ticker clears the flash.
     pub ticks_left: u8,
@@ -210,6 +212,15 @@ pub enum Event {
         /// The client answer for that target.
         result: Result<PeekDoc, ClientError>,
     },
+    /// A copy finished: the main loop performed `Yank` through
+    /// the clipboard routes and hands the outcome back, and the
+    /// core flashes the status line from it.
+    CopyDone {
+        /// The copied (or refused) URL.
+        url: String,
+        /// How the copy went.
+        outcome: CopyOutcome,
+    },
     /// The terminal size changed (or was read at startup): the
     /// Home half-screen motions derive from this, never from a
     /// hardcoded height.
@@ -238,9 +249,10 @@ pub enum Effect {
         /// The agent role.
         role: Option<String>,
     },
-    /// Copy one URL to the terminal clipboard through OSC 52. The
-    /// main loop writes the sequence; the prompt-row flash carries
-    /// the same URL where the terminal refuses it.
+    /// Copy one URL through the clipboard routes (tmux inside
+    /// tmux, else OSC 52). The main loop performs the copy and folds
+    /// the outcome back as `CopyDone`; only that event sets the
+    /// prompt-row flash, so the line always names what happened.
     Yank(String),
     /// Quit the program with this exit code.
     Quit(i32),
@@ -283,8 +295,8 @@ fn update_event(app: &mut App, event: Event) -> Vec<Effect> {
             if matches!(app.footer, Some(Footer::Down { .. })) {
                 app.retry_in_s = app.retry_in_s.saturating_sub(1);
             }
-            // The yank flash ages out after ten ticks: a keypress
-            // clears it sooner.
+            // The copy-status flash ages out after ten ticks: a
+            // keypress clears it sooner.
             if let Some(flash) = app.yank.as_mut() {
                 flash.ticks_left = flash.ticks_left.saturating_sub(1);
                 if flash.ticks_left == 0 {
@@ -352,6 +364,15 @@ fn update_event(app: &mut App, event: Event) -> Vec<Effect> {
             app.quit = true;
             vec![Effect::Quit(0)]
         }
+        Event::CopyDone { url, outcome } => {
+            // The loop performed the copy; the flash names the
+            // outcome, so a copy never reads as silent.
+            app.yank = Some(YankFlash {
+                line: copy_status_line(&url, &outcome),
+                ticks_left: YANK_TICKS,
+            });
+            Vec::new()
+        }
         Event::PeekFetched { target, result } => {
             // The worker and the explicit refresh share the fold: a
             // stale answer for a moved selection is dropped, and the
@@ -370,6 +391,25 @@ fn update_event(app: &mut App, event: Event) -> Vec<Effect> {
             app.home.view_width = (width as usize).max(1);
             Vec::new()
         }
+    }
+}
+
+/// The prompt-row line for a finished copy: the route word plus
+/// the URL when one was copied, the failure lead plus the reason
+/// otherwise. Pure, so the core and its tests share it with the
+/// loop, which only performs the copy.
+fn copy_status_line(url: &str, outcome: &CopyOutcome) -> String {
+    match outcome {
+        CopyOutcome::ViaTmux => words::copied_line(words::COPIED_THROUGH_TMUX, url),
+        CopyOutcome::ViaTerminal => words::copied_line(words::COPIED_THROUGH_TERMINAL, url),
+        // A refused payload never reaches a route, so its line
+        // stands alone; a failed route carries the failure lead.
+        CopyOutcome::Failed(CopyReason::TooLarge) => words::COPY_TOO_LARGE.to_string(),
+        CopyOutcome::Failed(CopyReason::Unsafe) => words::COPY_UNSAFE.to_string(),
+        CopyOutcome::Failed(CopyReason::TmuxTooOld) => {
+            words::copy_failed_line(words::COPY_TMUX_TOO_OLD)
+        }
+        CopyOutcome::Failed(CopyReason::NoRoute) => words::copy_failed_line(words::COPY_NO_ROUTE),
     }
 }
 
@@ -597,7 +637,7 @@ fn update_key(app: &mut App, key: &str) -> Vec<Effect> {
     if app.search.editing {
         return update_search_key(app, key);
     }
-    // Any key clears a shown go-to notice and the yank flash: the
+    // Any key clears a shown go-to notice and the copy-status flash: the
     // feedback reads until the operator acts again.
     app.command.notice = None;
     app.yank = None;
@@ -813,11 +853,12 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
             // `y` copies the shown ticket URL: the server-sent ticket
             // URL when one reads, else the cursor item's route on
             // Needs you (the shown item's on the detail view) under
-            // the polled server address. The effect writes the
-            // OSC 52 sequence; the prompt-row flash carries the same
-            // URL for ten seconds where the terminal refuses it.
-            // Anywhere else `y` stays quiet, and an item with no
-            // URL flashes that instead of copying nothing.
+            // the polled server address. The effect runs the
+            // clipboard routes; the loop folds the outcome back as
+            // `CopyDone`, which sets the prompt-row flash, so the
+            // line always names what happened. Anywhere else `y`
+            // stays quiet, and an item with no URL flashes that
+            // instead of copying nothing.
             let detail = if app.screen == Screen::Detail {
                 app.need_detail.clone()
             } else if app.screen == Screen::Home && app.home.focus == crate::layout::Pane::NeedsYou
@@ -829,13 +870,7 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
             match detail {
                 Some(detail) => {
                     match home::need_link_for(app.snapshot.as_ref(), &detail, &app.server_addr) {
-                        Some(url) => {
-                            app.yank = Some(YankFlash {
-                                line: words::yanked_line(&url),
-                                ticks_left: YANK_TICKS,
-                            });
-                            vec![Effect::Yank(url)]
-                        }
+                        Some(url) => vec![Effect::Yank(url)],
                         None => {
                             app.yank = Some(YankFlash {
                                 line: words::NOTHING_TO_YANK.to_string(),
@@ -997,11 +1032,12 @@ impl App {
     }
 
     /// The search/command prompt line, when one is open, a query is
-    /// active, a notice reads, or a yank flash reads: `:buffer` while
-    /// the command line edits, `/query` while search edits, `/query
-    /// (i/N)` once a query is kept for `n` / `N`, the feedback line
-    /// after a go-to with no match, and the yanked URL for ten ticks
-    /// after `y`. `None` keeps the screen exactly as before T5.
+    /// active, a notice reads, or a copy-status flash reads:
+    /// `:buffer` while the command line edits, `/query` while
+    /// search edits, `/query (i/N)` once a query is kept for `n` /
+    /// `N`, the feedback line after a go-to with no match, and the
+    /// copy outcome for ten ticks after `y`. `None` keeps the
+    /// screen exactly as before T5.
     /// Every word comes from the words module; the position clamps a
     /// kept index a refetch shrank under, so the prompt never reads
     /// past the list.
@@ -1408,9 +1444,12 @@ mod tests {
 
     #[test]
     fn yank_copies_the_cursor_url_and_flashes_it_for_ten_ticks() {
-        // `y` on Needs you emits the OSC 52 effect for the cursor
-        // item's route and flashes the URL on the prompt row; ten
-        // ticks clear it, and any key clears it sooner.
+        // `y` on Needs you emits the copy effect for the cursor
+        // item's route with no flash yet; the loop folds the
+        // outcome back as `CopyDone`, which flashes the route word
+        // with the URL on the prompt row. Ten ticks clear it, and
+        // any key clears it sooner.
+        use crate::clipboard::CopyOutcome;
         use crate::model::Section;
         let mut app = app_with_snapshot();
         app.snapshot = Some(crate::model::Snapshot {
@@ -1428,8 +1467,20 @@ mod tests {
         let url = "http://127.0.0.1:8420/#/t/repo-a/38".to_string();
         assert_eq!(press(&mut app, "y"), vec![Effect::Yank(url.clone())]);
         assert_eq!(
+            app.prompt_line(),
+            None,
+            "the flash waits for the performed copy, never a guess"
+        );
+        update(
+            &mut app,
+            Event::CopyDone {
+                url: url.clone(),
+                outcome: CopyOutcome::ViaTerminal,
+            },
+        );
+        assert_eq!(
             app.prompt_line().as_deref(),
-            Some("yanked http://127.0.0.1:8420/#/t/repo-a/38")
+            Some("copied through the terminal: http://127.0.0.1:8420/#/t/repo-a/38")
         );
         for _ in 0..9 {
             update(&mut app, Event::Tick { now_epoch_s: 0 });
@@ -1438,17 +1489,70 @@ mod tests {
         update(&mut app, Event::Tick { now_epoch_s: 0 });
         assert_eq!(app.prompt_line(), None, "the tenth tick clears the flash");
         // A keypress clears the flash at once.
-        assert_eq!(press(&mut app, "y"), vec![Effect::Yank(url)]);
+        update(
+            &mut app,
+            Event::CopyDone {
+                url: url.clone(),
+                outcome: CopyOutcome::ViaTerminal,
+            },
+        );
         assert!(app.prompt_line().is_some());
         assert_eq!(press(&mut app, "j"), Vec::new());
         assert_eq!(app.prompt_line(), None, "a key clears the flash sooner");
     }
 
     #[test]
+    fn copy_done_flashes_every_outcome_with_its_word() {
+        // Every outcome lands on the prompt row in a word from
+        // `words`: the two routes with the URL, every failure with
+        // its reason, so no copy ever reads as silent.
+        use crate::clipboard::{CopyOutcome, CopyReason};
+        let mut app = app_with_snapshot();
+        let url = "https://example.com/repo-a/38".to_string();
+        for (outcome, line) in [
+            (
+                CopyOutcome::ViaTmux,
+                "copied through tmux: https://example.com/repo-a/38",
+            ),
+            (
+                CopyOutcome::ViaTerminal,
+                "copied through the terminal: https://example.com/repo-a/38",
+            ),
+            (
+                CopyOutcome::Failed(CopyReason::TmuxTooOld),
+                "copy failed: tmux is too old: needs 3.2 or newer",
+            ),
+            (
+                CopyOutcome::Failed(CopyReason::NoRoute),
+                "copy failed: no clipboard route",
+            ),
+            (
+                CopyOutcome::Failed(CopyReason::TooLarge),
+                "not copied: over 100 KB",
+            ),
+            (
+                CopyOutcome::Failed(CopyReason::Unsafe),
+                "not copied: control characters",
+            ),
+        ] {
+            update(
+                &mut app,
+                Event::CopyDone {
+                    url: url.clone(),
+                    outcome,
+                },
+            );
+            assert_eq!(app.prompt_line().as_deref(), Some(line));
+        }
+    }
+
+    #[test]
     fn yank_on_the_detail_view_copies_the_shown_url() {
         // `y` on the detail view copies the shown item's ticket URL,
         // not the cursor's dashboard route: the two agree until a
-        // refetch moves the list.
+        // refetch moves the list. The loop reports the tmux route
+        // back, and the flash names it with the URL.
+        use crate::clipboard::CopyOutcome;
         use crate::model::Section;
         let mut app = app_with_snapshot();
         app.snapshot = Some(crate::model::Snapshot {
@@ -1470,9 +1574,16 @@ mod tests {
             press(&mut app, "y"),
             vec![Effect::Yank("https://example.com/repo-a/38".to_string())]
         );
+        update(
+            &mut app,
+            Event::CopyDone {
+                url: "https://example.com/repo-a/38".to_string(),
+                outcome: CopyOutcome::ViaTmux,
+            },
+        );
         assert_eq!(
             app.prompt_line().as_deref(),
-            Some("yanked https://example.com/repo-a/38")
+            Some("copied through tmux: https://example.com/repo-a/38")
         );
     }
 

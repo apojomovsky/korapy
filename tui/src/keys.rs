@@ -202,7 +202,7 @@ pub const KEY_TABLE: &[KeyBinding] = &[
     KeyBinding {
         mode: Mode::Home,
         key: "y",
-        help: "yank the ticket URL",
+        help: "yank the ticket URL (tmux load-buffer, else OSC 52)",
         action: Action::Yank,
     },
     KeyBinding {
@@ -539,6 +539,13 @@ pub fn help_text() -> String {
     for binding in KEY_TABLE {
         out.push_str(&format!(" {:<10} {}\n", binding.key, binding.help));
     }
+    // How copying works, in the overlay itself: inside tmux `y`
+    // pipes the URL into `tmux load-buffer -w -` (needs tmux 3.2
+    // or newer with `set-clipboard` set so tmux owns the
+    // clipboard); outside tmux it writes an OSC 52 sequence the
+    // terminal may refuse. The prompt row says which route won.
+    out.push_str("Copy: `y` pipes the URL into `tmux load-buffer -w -` inside tmux\n");
+    out.push_str(" (tmux 3.2 or newer, `set-clipboard` set), else an OSC 52 write\n");
     out
 }
 

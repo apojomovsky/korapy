@@ -76,7 +76,8 @@ pub const DETAILS_WORD: &str = "details";
 /// Limits pane that shows the item's sentence.
 pub const LIMITS_WORD: &str = "limits";
 /// The hint-bar word for the yank key: it copies the shown ticket URL
-/// through an OSC 52 sequence and flashes it on the prompt row.
+/// (through tmux inside tmux, else an OSC 52 sequence) and flashes
+/// the outcome on the prompt row.
 pub const YANK_WORD: &str = "yank";
 pub const PANES_WORD: &str = "panes";
 pub const FOLD_WORD: &str = "fold";
@@ -338,10 +339,34 @@ pub fn dashboard_url(addr: &str, route: &str) -> String {
     format!("http://{}/{route}", bracket_host(addr))
 }
 
-/// The prompt-row flash after `y` copies a URL: the URL itself, so it
-/// stays visible when the terminal ignores the OSC 52 sequence.
-pub fn yanked_line(url: &str) -> String {
-    format!("yanked {url}")
+/// The prompt-row word after `y` copies through tmux's buffer.
+pub const COPIED_THROUGH_TMUX: &str = "copied through tmux";
+/// The prompt-row word after `y` copies through the terminal.
+pub const COPIED_THROUGH_TERMINAL: &str = "copied through the terminal";
+/// The prompt-row lead when `y` copies nothing.
+pub const COPY_FAILED: &str = "copy failed";
+/// Why a copy inside tmux copied nothing: the likely cause is a
+/// tmux older than 3.2, which does not know the `-w` flag.
+pub const COPY_TMUX_TOO_OLD: &str = "tmux is too old: needs 3.2 or newer";
+/// Why a copy outside tmux copied nothing.
+pub const COPY_NO_ROUTE: &str = "no clipboard route";
+/// Why an oversized payload copied nothing: it never reaches a route.
+pub const COPY_TOO_LARGE: &str = "not copied: over 100 KB";
+/// Why a payload with an ESC byte or control characters copied
+/// nothing: it never reaches a route.
+pub const COPY_UNSAFE: &str = "not copied: control characters";
+
+/// The prompt-row line after `y` copies a URL: the route word plus
+/// the URL itself, so the URL stays visible where the terminal
+/// ignores the sequence.
+pub fn copied_line(route: &str, url: &str) -> String {
+    format!("{route}: {url}")
+}
+
+/// The prompt-row line after `y` copies nothing: the lead plus the
+/// reason, never a silent success.
+pub fn copy_failed_line(reason: &str) -> String {
+    format!("{COPY_FAILED}: {reason}")
 }
 
 /// An age phrase mirroring the web's `formatAge` (`40s ago`).
@@ -624,9 +649,14 @@ mod tests {
             NEED_GONE.to_string(),
             NOTHING_TO_YANK.to_string(),
             answer_command("repo-a#38"),
-            yanked_line("#/t/repo-a/38"),
+            copied_line(COPIED_THROUGH_TERMINAL, "#/t/repo-a/38"),
+            copied_line(COPIED_THROUGH_TMUX, "#/t/repo-a/38"),
             DETAIL_TICKET_URL_LABEL.to_string(),
-            yanked_line("https://example.com/repo-a/38"),
+            copied_line(COPIED_THROUGH_TERMINAL, "https://example.com/repo-a/38"),
+            copy_failed_line(COPY_TMUX_TOO_OLD),
+            copy_failed_line(COPY_NO_ROUTE),
+            COPY_TOO_LARGE.to_string(),
+            COPY_UNSAFE.to_string(),
         ];
         for line in lines {
             for banned in BANNED {
@@ -636,9 +666,30 @@ mod tests {
     }
 
     #[test]
-    fn the_answer_command_and_yank_flash_carry_the_url() {
+    fn the_answer_command_and_copy_lines_carry_the_url() {
         assert_eq!(answer_command("repo-a#38"), "gh issue view 38 -R repo-a");
-        assert_eq!(yanked_line("#/t/repo-a/38"), "yanked #/t/repo-a/38");
+        assert_eq!(
+            copied_line(COPIED_THROUGH_TERMINAL, "#/t/repo-a/38"),
+            "copied through the terminal: #/t/repo-a/38"
+        );
+        assert_eq!(
+            copied_line(COPIED_THROUGH_TMUX, "https://example.com/repo-a/38"),
+            "copied through tmux: https://example.com/repo-a/38"
+        );
+    }
+
+    #[test]
+    fn the_copy_failure_lines_name_their_reasons() {
+        assert_eq!(
+            copy_failed_line(COPY_TMUX_TOO_OLD),
+            "copy failed: tmux is too old: needs 3.2 or newer"
+        );
+        assert_eq!(
+            copy_failed_line(COPY_NO_ROUTE),
+            "copy failed: no clipboard route"
+        );
+        assert_eq!(COPY_TOO_LARGE, "not copied: over 100 KB");
+        assert_eq!(COPY_UNSAFE, "not copied: control characters");
     }
 
     #[test]

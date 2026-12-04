@@ -801,11 +801,15 @@ fn main() {
         Arc::clone(&snapshot_refetch),
     );
     let _input = spawn_input(tx.clone());
+    // Whether the copy route starts at tmux: resolved once at
+    // startup from the environment, like the theme and the ASCII
+    // fallback, so the loop never re-reads it per copy.
+    let in_tmux = std::env::var_os("TMUX").is_some();
     // Quits break out of the loop so `TerminalGuard` drops (restoring
     // the terminal) before the process exits with the quit code.
     let mut quit_code: Option<i32> = None;
     'events: for event in rx {
-        let pending = render::step(&mut app, event, &mut terminal, config.ascii);
+        let mut pending = render::step(&mut app, event, &mut terminal, config.ascii);
         // Mirror the authoritative tag into the worker's slot, so a
         // manual refetch is visible to the next worker poll, the
         // sticky refusal into the worker's mode flag, and the
@@ -867,16 +871,30 @@ fn main() {
                     // up at once instead of waiting out the slice.
                     let _ = wake_tx.send(());
                 }
-                // `y` copies the dashboard URL through OSC 52,
-                // straight to the terminal the loop already draws on.
-                // A terminal that refuses the sequence ignores it;
-                // the prompt-row flash carries the same URL either way.
+                // `y` copies the shown URL through the one
+                // clipboard path: inside tmux `tmux load-buffer
+                // -w -` owns the write, else an OSC 52 sequence
+                // goes straight to the terminal the loop already
+                // draws on. The outcome folds back through the
+                // pure core, so the prompt-row flash always names
+                // what happened, and follow-up effects (none
+                // today) ride the same drain.
                 Effect::Yank(url) => {
-                    use std::io::Write;
-                    let sequence = korapy_tui::terminal::osc52_copy(url);
-                    let mut stdout = std::io::stdout();
-                    let _ = stdout.write_all(sequence.as_bytes());
-                    let _ = stdout.flush();
+                    let outcome = korapy_tui::clipboard::copy_to_clipboard(
+                        url,
+                        in_tmux,
+                        &korapy_tui::clipboard::run_tmux_load_buffer,
+                        &korapy_tui::clipboard::write_terminal_bytes,
+                    );
+                    for follow in app::update(
+                        &mut app,
+                        Event::CopyDone {
+                            url: url.clone(),
+                            outcome,
+                        },
+                    ) {
+                        pending.push(follow);
+                    }
                 }
             }
             i += 1;
