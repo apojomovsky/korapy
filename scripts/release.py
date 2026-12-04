@@ -57,7 +57,10 @@ class UsageError(Exception):
 
 def parse_requested(text):
     """The `(major, minor, patch)` triple for `X.Y.Z`, else UsageError."""
-    parsed = version_mod.parse_version(f'[project]\nversion = "{(text or "").strip()}"\n')
+    raw = (text or "").strip()
+    if not re.fullmatch(r"\d+\.\d+\.\d+", raw):
+        raise UsageError(f"VERSION must be X.Y.Z, got {text!r}")
+    parsed = version_mod.parse_version(f'[project]\nversion = "{raw}"\n')
     if parsed is None:
         raise UsageError(f"VERSION must be X.Y.Z, got {text!r}")
     return parsed
@@ -164,6 +167,7 @@ class ReleaseFacts:
     changelog: str | None
     stamp_text: str
     now: float
+    branch_ok: bool = True
     status_ok: bool = True
     fetch_ok: bool = True
 
@@ -205,6 +209,9 @@ def push_command(tag):
 def decide(facts, requested):
     """The gate refusals for `requested`, [] when releasable. Pure."""
     found = []
+    if not facts.branch_ok:
+        found.append("git rev-parse failed: git could not read the current branch")
+        return found
     if facts.branch != DEFAULT_BRANCH:
         found.append(
             f"on branch {facts.branch!r}, release from {DEFAULT_BRANCH}: "
@@ -292,6 +299,7 @@ def refusal_code(facts, problems):
     """
     if (
         problems
+        and facts.branch_ok
         and facts.branch == DEFAULT_BRANCH
         and facts.status_ok
         and facts.clean
@@ -430,7 +438,8 @@ def collect(cwd, seams):
     unknown and the gate refuses.
     """
     code, out = seams.run_git(("rev-parse", "--abbrev-ref", "HEAD"), cwd)
-    branch = out.strip() if code == 0 else ""
+    branch_ok = code == 0
+    branch = out.strip() if branch_ok else ""
     code, out = seams.run_git(("status", "--porcelain"), cwd)
     status_ok = code == 0
     clean = status_ok and not out.strip()
@@ -445,7 +454,7 @@ def collect(cwd, seams):
     # the gate refuses; `decide` reports the earlier gate first.
     fetch_ok = False
     behind = ahead = None
-    if branch == DEFAULT_BRANCH and status_ok and clean:
+    if branch_ok and branch == DEFAULT_BRANCH and status_ok and clean:
         fetch_code, _ = seams.run_git(("fetch", REMOTE), cwd)
         fetch_ok = fetch_code == 0
     if fetch_ok:
@@ -480,6 +489,7 @@ def collect(cwd, seams):
         changelog=changelog,
         stamp_text=stamp_text,
         now=seams.now_s(),
+        branch_ok=branch_ok,
         status_ok=status_ok,
         fetch_ok=fetch_ok,
     )
