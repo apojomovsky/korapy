@@ -121,7 +121,12 @@ def lane_dir(env=None):
 
 
 def slot_path(name, index, env=None):
-    """One slot lock: `<state>/lanes/<name>-<index>.lock`, resolved here only."""
+    """One slot lock: `<state>/lanes/<name>-<index>.lock`, resolved here only.
+
+    Each distinct lane name leaves its own lock files behind: only the
+    journal trims old rows, lock files persist, so novel `--name`
+    values litter the state dir.
+    """
     return os.path.join(lane_dir(env), f"{name}-{index}.lock")
 
 
@@ -276,14 +281,17 @@ def run_in_lane(
     """Run `argv` in one of `slots` slots, waiting up to `wait_s`.
 
     Takes the first free slot lock, runs the command through `run`
-    (a required seam returning its exit code), releases the slot and
-    appends the journal row. Past the deadline with no free slot the
-    waiter leaves with LaneTimeout (exit 75). `run` is required, so a
-    missed fake fails closed instead of running the suite outside the
-    lane; `journal` defaults to the live file append. A journal write
-    that fails warns on stderr and still returns the RunResult, so a
-    full state dir never masks the command's own exit. Returns the
-    RunResult with the command's exit unchanged.
+    (a required seam returning its exit code), appends the journal row
+    while still holding the slot, then releases it. Past the deadline
+    with no free slot the waiter leaves with LaneTimeout (exit 75).
+    `run` is required, so a missed fake fails closed instead of running
+    the suite outside the lane; `journal` defaults to the live file
+    append. A journal write that fails warns on stderr and still
+    returns the RunResult, so a full state dir never masks the
+    command's own exit. Returns the RunResult with the command's exit
+    unchanged. Two runs finishing at once on different slots each hold
+    a different lock, so their journal appends can still race and drop
+    a row: the proof is unaffected, only the readiness stats skew.
     """
     append = journal if journal is not None else (lambda row: append_journal(row, env))
     lock_paths = [slot_path(name, index, env) for index in range(slots)]
@@ -299,22 +307,22 @@ def run_in_lane(
     start = monotonic()
     try:
         exit_code = run(list(argv), cwd)
+        duration_s = monotonic() - start
+        try:
+            append(
+                {
+                    "schema_version": SCHEMA_VERSION,
+                    "at": now,
+                    "name": name,
+                    "waited_s": waited_s,
+                    "duration_s": duration_s,
+                    "exit": exit_code,
+                }
+            )
+        except OSError as err:
+            print(f"korapy lane: journal append failed: {err}", file=sys.stderr)
     finally:
         release(handle)
-    duration_s = monotonic() - start
-    try:
-        append(
-            {
-                "schema_version": SCHEMA_VERSION,
-                "at": now,
-                "name": name,
-                "waited_s": waited_s,
-                "duration_s": duration_s,
-                "exit": exit_code,
-            }
-        )
-    except OSError as err:
-        print(f"korapy lane: journal append failed: {err}", file=sys.stderr)
     return RunResult(exit_code=exit_code, waited_s=waited_s, duration_s=duration_s)
 
 

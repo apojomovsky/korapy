@@ -16,6 +16,8 @@ Blocking checks (exit 1, with a fix line each):
   the same tree so the suite is not run again
 
 Exit 4 on a usage error (no body file).
+
+Exit 75 when the test lane is busy: retry to reuse the running suite's proof.
 """
 
 import argparse
@@ -195,8 +197,16 @@ def main(argv=None):
         reused, detail = suite_proof(args.cwd, args.pythons)
         if reused:
             print(f"pre-pr-check: reusing the green proof ({detail}), skipping the suite")
-        elif run_suite(args.cwd) != 0:
-            found.append("the test suite failed (make test)")
+        else:
+            code = run_suite(args.cwd)
+            if code == 75:
+                print(
+                    "pre-pr-check: test lane busy, retry to reuse the running suite's proof",
+                    file=sys.stderr,
+                )
+                return 75
+            elif code != 0:
+                found.append("the test suite failed (make test)")
     for problem in found:
         print(f"pre-pr-check: {problem}", file=sys.stderr)
     if not found:

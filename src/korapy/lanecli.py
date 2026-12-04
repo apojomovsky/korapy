@@ -123,7 +123,8 @@ def add_parser(sub) -> None:
     run.add_argument(
         "--name",
         default="tests",
-        help="the lane to queue on (default: tests)",
+        help="the lane to queue on (default: tests; each distinct name "
+        "leaves lock files under the state dir)",
     )
     run.add_argument(
         "--wait-s",
