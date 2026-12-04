@@ -248,7 +248,10 @@ class TopbarChromeCase(unittest.TestCase):
         self.assertIn("Go to", shell)
         self.assertIn("<kbd>:</kbd>", shell)
         self.assertIn('aria-label="Keyboard shortcuts"', shell)
-        self.assertIn("hide-phone", shell)
+        match = re.search(r'<button[^>]*id="keys-help"[^>]*>', shell)
+        self.assertIsNotNone(match, "the shell holds a keys-help button")
+        assert match is not None
+        self.assertNotIn("hide-phone", match.group(0))
 
     def test_sprite_holds_the_search_and_help_icons(self):
         shell = next_text("index.html")
