@@ -601,6 +601,33 @@ class SetupErrorTest(unittest.TestCase):
         self.assertEqual(setup.load_per_cpu, 1.5)
         self.assertEqual(setup.max_load_factor, 2.0)
 
+    def test_production_setup_reads_host_settings_once(self):
+        store = mock.Mock()
+        inputs = {"registered": [], "repo_map": {}}
+        resolved = {"admission.max_load_factor": 2.0}
+        seen = {}
+
+        def fake_forge(mapping):
+            seen["forge"] = mapping
+            return None
+
+        def fake_load(mapping):
+            seen["load"] = mapping
+            return (None, 1.2)
+
+        with (
+            mock.patch.object(board, "open_store", return_value=store),
+            mock.patch.object(drive, "production_plan_inputs", return_value=(inputs, None, None)),
+            mock.patch.object(why.settings, "load", return_value=resolved) as host_load,
+            mock.patch.object(why, "_production_forge", side_effect=fake_forge),
+            mock.patch.object(drive, "production_load_inputs", side_effect=fake_load),
+            mock.patch.object(drive, "pause_reason", return_value=None),
+        ):
+            why._production_setup()
+        self.assertEqual(host_load.call_count, 1)
+        self.assertIs(seen.get("forge"), resolved)
+        self.assertIs(seen.get("load"), resolved)
+
     def test_production_plan_row_threads_held_worktrees(self):
         seen = {}
 
@@ -792,6 +819,7 @@ class ProductionSetupPauseTest(unittest.TestCase):
         with (
             mock.patch.object(board, "open_store", return_value=store),
             mock.patch.object(drive, "production_plan_inputs", return_value=(inputs, None, None)),
+            mock.patch.object(drive, "production_load_inputs", return_value=(None, 1.2)),
             mock.patch.object(drive, "pause_reason", side_effect=fake_reason),
             mock.patch.object(why, "_production_forge", return_value=None),
         ):

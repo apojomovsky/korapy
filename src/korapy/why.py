@@ -393,16 +393,21 @@ class Seams:
     backfill: Callable[[Setup, list, int, object], object] = lambda _s, _t, _n, _p: None
 
 
-def _production_forge():
+def _production_forge(resolved=None):
     """The pass forge `drive --plan` gates the default branch through.
 
     Built like the plan path's own forge, so `why` and `--plan` gate
-    the same rows on the same readings. A builder (not a value) so
+    the same rows on the same readings. `resolved` is the already
+    loaded host settings (None loads them): the forge shares the
+    setup's single settings read, so the branch gate and the load
+    gate never see different configs. A builder (not a value) so
     tests inject a double without touching the network.
     """
     from korapy.drivehub import in_pass_forge
 
-    return in_pass_forge(resolved=settings.load(root=None))
+    if resolved is None:
+        resolved = settings.load(root=None)
+    return in_pass_forge(resolved=resolved)
 
 
 def _production_setup():
@@ -425,12 +430,17 @@ def _production_setup():
         store.close()
         raise SetupError(problem)
     try:
-        forge = _production_forge()
+        resolved = settings.load(root=None)
     except settings.SettingsError as problem:
         store.close()
         raise SetupError(str(problem)) from None
     try:
-        load_per_cpu, max_load_factor = drive.production_load_inputs(settings.load(root=None))
+        forge = _production_forge(resolved)
+    except settings.SettingsError as problem:
+        store.close()
+        raise SetupError(str(problem)) from None
+    try:
+        load_per_cpu, max_load_factor = drive.production_load_inputs(resolved)
     except (settings.SettingsError, drive.admission.LimitsError) as problem:
         store.close()
         raise SetupError(str(problem)) from None
