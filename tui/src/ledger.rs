@@ -16,18 +16,24 @@ use crate::model::{AgentRow, DecisionOption, NeedsYouItem, Section, Snapshot};
 use crate::table::{Align, Column, Cut, Size};
 use crate::{glyphs, words};
 
+/// The section 5 wide width: one fact for every 120-column rule.
+/// At this width the tables gain their extra columns and Peek draws
+/// below them; below it the tables read the same rows narrower and
+/// Peek stays out.
+pub const WIDE_WIDTH: usize = 120;
+
 /// Whether the wide columns draw: `NEXT STEP` on Needs you, `DOING`
-/// on Running now, `NOTE` on Limits. Section 5 adds them at 120
-/// columns; below that the tables read the same rows narrower.
+/// on Running now, `NOTE` on Limits. Section 5 adds them at the wide
+/// width; below that the tables read the same rows narrower.
 pub fn wide_columns(width: usize) -> bool {
-    width >= 120
+    width >= WIDE_WIDTH
 }
 
-/// Whether the peek pane draws at a width: below the tables at 120
-/// columns and up (section 5). At 80x24 it is not drawn and draws no
-/// poll, while focus and selection keep working on the tables.
+/// Whether the peek pane draws at a width: below the tables at the
+/// wide width and up (section 5). At 80x24 it is not drawn and draws
+/// no poll, while focus and selection keep working on the tables.
 pub fn peek_draws(width: usize) -> bool {
-    width >= 120
+    width >= WIDE_WIDTH
 }
 
 /// One fitted column set: headers, aligns, cuts and the fitted

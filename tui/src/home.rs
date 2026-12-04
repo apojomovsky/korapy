@@ -489,51 +489,6 @@ pub fn verdict_line(snapshot: Option<&Snapshot>) -> String {
     }
 }
 
-/// The chip line: the loop chip plus every `limits.verdict[]` chip
-/// the server sent, each in brackets, in document order. Chips carry
-/// no counts the server did not send; a chip whose tone falls outside
-/// the server's chip vocabulary (`limits.TONES`: `ok`, `warn`,
-/// `held`) stays off the screen. The server repeats the loop pause
-/// inside the verdict (`_held_chips` emits `Loop paused` and `Loop
-/// frozen`), so when the derived pause chip shows those two server
-/// texts stay off: the pause still reads once, and the `N ticket(s)
-/// held` chips keep their place.
-pub fn chip_line(snapshot: &Snapshot) -> Option<String> {
-    let running = loop_chip(snapshot);
-    let mut chips: Vec<String> = Vec::new();
-    if let Some(chip) = running.as_deref() {
-        chips.push(format!("[{chip}]"));
-    }
-    if let Some(limits) = snapshot.limits.as_ref() {
-        for chip in &limits.verdict {
-            if !matches!(chip.tone.as_deref(), Some("ok" | "warn" | "held")) {
-                continue;
-            }
-            let Some(text) = chip.text.as_deref() else {
-                continue;
-            };
-            let text = crate::render::clean(text);
-            if text.is_empty() {
-                continue;
-            }
-            // The duplication only exists when the pause shows: a
-            // running countdown never coincides with a server loop
-            // chip, so a verbatim pause text then stays on the line
-            // like any other server-sent chip.
-            if running.as_deref() == Some(words::LOOP_PAUSED)
-                && (text == "Loop paused" || text == "Loop frozen")
-            {
-                continue;
-            }
-            chips.push(format!("[{text}]"));
-        }
-    }
-    if chips.is_empty() {
-        return None;
-    }
-    Some(chips.join(" "))
-}
-
 /// The title line: the host plus the as-of freshness the ticker
 /// keeps, or the no-snapshot wording before the first read. Down,
 /// the host stays beside the down sentence with the last-good age,
@@ -1278,15 +1233,27 @@ fn chip_mark(tone: &str) -> Option<&'static str> {
 
 /// The chip line: every `limits.verdict[]` chip the server sent, each
 /// beside its tone glyph, in document order. The loop chip rides the
-/// title row, so the screen names each chip once. Chips carry no
-/// counts the server did not send.
+/// title row, so the screen names each chip once. The server repeats
+/// the loop pause inside the verdict, so when the derived pause chip
+/// shows those two server texts stay off the line and the pause still
+/// reads once. Chips carry no counts the server did not send.
 fn chips_row(snapshot: &Snapshot, ascii: bool) -> Option<String> {
     let limits = snapshot.limits.as_ref()?;
+    let paused = loop_chip(snapshot).as_deref() == Some(words::LOOP_PAUSED);
     let mut chips = Vec::new();
     for chip in &limits.verdict {
-        let key = chip_mark(chip.tone.as_deref().unwrap_or(""))?;
+        let Some(key) = chip_mark(chip.tone.as_deref().unwrap_or("")) else {
+            continue;
+        };
         let text = crate::render::clean(chip.text.as_deref().unwrap_or(""));
         if text.is_empty() {
+            continue;
+        }
+        // The duplication only exists when the pause shows: a
+        // running countdown never coincides with a server loop
+        // chip, so a verbatim pause text then stays on the line
+        // like any other server-sent chip.
+        if paused && (text == words::LOOP_PAUSED || text == words::LOOP_FROZEN) {
             continue;
         }
         let mark = match crate::glyphs::glyph(key) {
@@ -1314,7 +1281,6 @@ fn header_rows(
     width: usize,
     ascii: bool,
 ) -> Vec<(String, Tone)> {
-    let title_tone = if down { Tone::Err } else { Tone::Text };
     let mut header = vec![title_row(snapshot, age_s, down, cold, width, ascii)];
     let Some(doc) = snapshot else {
         if down && cold.is_some() {
@@ -1332,7 +1298,6 @@ fn header_rows(
     for problem in data_problems(doc) {
         header.push((problem, Tone::Err));
     }
-    let _ = title_tone;
     header
 }
 
@@ -1624,9 +1589,11 @@ fn next_starts_entries(doc: &Snapshot) -> Vec<String> {
 /// nothing at all for a hidden table.
 fn share(body: usize, wants: &[(usize, usize, usize)]) -> (Vec<usize>, Vec<usize>) {
     // Every table keeps its floor first (with its chrome), then the
-    // remaining rows go to wants in order. A table below its chrome
-    // hides with its hidden counts named by the surviving borders,
-    // so no row is ever dropped silently.
+    // remaining rows go to wants in order. A windowed table names the
+    // rows it could not show in its scroll label, so none is dropped
+    // silently while it draws. A table below its chrome hides
+    // instead: its title clears, Tab skips it, and its rows wait for
+    // a taller screen.
     let mut caps = vec![0; wants.len()];
     let mut takes = vec![0; wants.len()];
     let mut rem = body;
@@ -1701,7 +1668,6 @@ fn assemble_table(
     rows: Vec<(String, Tone, bool)>,
     detail: Option<(String, Tone)>,
     bottom_labels: &[String],
-    outer: usize,
     ascii: bool,
 ) -> Vec<BodyLine> {
     use crate::table::{bottom_border, top_border, underline};
@@ -1748,7 +1714,6 @@ fn assemble_table(
         LineRole::Border,
         false,
     );
-    let _ = outer;
     lines
 }
 
@@ -2247,6 +2212,10 @@ fn ledger_frame(
                 };
                 Some((span_row(&text, width, ascii), Tone::Dim))
             }
+            // A left-truncated ref with no why, do or options still
+            // names the full ref: without it the cut repo reads
+            // nowhere on Home.
+            None if ref_cut => Some((span_row(&ref_full, width, ascii), Tone::Dim)),
             None => None,
         }
     } else {
@@ -2472,7 +2441,6 @@ fn ledger_frame(
             frame,
             state,
             ascii,
-            width,
             &spec_n,
             need_fitted,
             cursor,
@@ -2572,7 +2540,6 @@ fn assemble_pair_tables(
                 .collect(),
             need_detail,
             &need_labels,
-            width,
             ascii,
         ));
     }
@@ -2720,7 +2687,6 @@ fn assemble_stacked_tables(
     frame: &mut HomeFrame,
     state: &HomeState,
     ascii: bool,
-    width: usize,
     spec_n: &crate::ledger::Spec,
     need_fitted: Vec<(String, Tone)>,
     cursor: usize,
@@ -2781,7 +2747,6 @@ fn assemble_stacked_tables(
                 .collect::<Vec<_>>(),
             if d_n > 0 && n_cap > 0 { detail_n } else { None },
             &[scroll_label(above_n, below_n)],
-            width,
             ascii,
         ));
     }
@@ -2822,7 +2787,6 @@ fn assemble_stacked_tables(
                 .collect(),
             None,
             &run_labels,
-            width,
             ascii,
         ));
     }
@@ -2859,7 +2823,6 @@ fn assemble_stacked_tables(
                 None
             },
             &[scroll_label(above_l, below_l)],
-            width,
             ascii,
         ));
     }
@@ -3137,7 +3100,6 @@ fn narrow_frame(
                 None
             },
             &[scroll_label(above_l, below_l)],
-            width,
             ascii,
         ));
     }
@@ -4800,19 +4762,25 @@ mod tests {
     }
 
     #[test]
-    fn the_chip_line_names_the_loop_pause_or_countdown() {
+    fn the_loop_chip_names_the_pause_or_countdown() {
+        // The loop chip rides the title row now: the chip row below
+        // carries the server verdict chips only.
         let doc = fixture_doc();
         assert_eq!(
             loop_chip(&doc),
             Some("Loop running, next pass in 3 min".to_string())
         );
-        assert_eq!(
-            chip_line(&doc),
-            Some(
-                "[Loop running, next pass in 3 min] [2 tickets wait on a limit] \
-                 [1 reading too old to trust] [1 ticket held]"
-                    .to_string()
-            )
+        let line = chips_row(&doc, false).expect("fixture chips a line");
+        for chip in [
+            "2 tickets wait on a limit",
+            "1 reading too old to trust",
+            "1 ticket held",
+        ] {
+            assert!(line.contains(chip), "chip row names {chip:?}, got {line:?}");
+        }
+        assert!(
+            !line.contains("Loop running"),
+            "the loop chip stays on the title row, got {line:?}"
         );
         let mut paused = fixture_doc();
         paused.holds.as_mut().unwrap().loop_state.paused = Some(true);
@@ -4821,27 +4789,23 @@ mod tests {
         bare.plan = None;
         bare.holds = None;
         assert_eq!(loop_chip(&bare), None);
-        assert_eq!(chip_line(&bare), None);
+        assert_eq!(chips_row(&bare, false), None);
     }
 
     #[test]
-    fn the_chip_line_names_every_sent_verdict_chip_in_order() {
+    fn the_chip_row_names_every_sent_verdict_chip_in_order() {
         let doc = fixture_doc();
-        let line = chip_line(&doc).expect("fixture chips a line");
+        let line = chips_row(&doc, false).expect("fixture chips a line");
+        let mut at = 0;
         for chip in [
-            "[Loop running, next pass in 3 min]",
-            "[2 tickets wait on a limit]",
-            "[1 reading too old to trust]",
-            "[1 ticket held]",
+            "2 tickets wait on a limit",
+            "1 reading too old to trust",
+            "1 ticket held",
         ] {
-            assert!(
-                line.contains(chip),
-                "chip line names {chip:?}, got {line:?}"
-            );
+            let found = line.find(chip).expect("verdict chip placed");
+            assert!(found >= at, "chip row keeps document order, got {line:?}");
+            at = found;
         }
-        let loop_at = line.find("[Loop running").expect("loop chip first");
-        let wait_at = line.find("[2 tickets").expect("waiting chip placed");
-        assert!(loop_at < wait_at, "loop chip leads, got {line:?}");
     }
 
     #[test]
@@ -4853,10 +4817,11 @@ mod tests {
         doc.holds.as_mut().unwrap().loop_state.paused = Some(true);
         doc.plan = None;
         assert!(doc.plan.is_none(), "plan reads as missing");
-        let line = chip_line(&doc).expect("paused loop chips a line");
+        assert_eq!(loop_chip(&doc), Some(words::LOOP_PAUSED.to_string()));
+        let line = chips_row(&doc, false).expect("verdict chips still draw");
         assert!(
-            line.contains("[Loop paused]") && !line.contains("next pass"),
-            "paused loop with no plan still chips paused, got {line:?}"
+            line.contains("1 ticket held"),
+            "the chip row keeps its verdict chips, got {line:?}"
         );
     }
 
@@ -4870,10 +4835,11 @@ mod tests {
             drive["paused"] = serde_json::json!(true);
         }
         assert!(doc.holds.is_none(), "holds reads as missing");
-        let line = chip_line(&doc).expect("paused drive chips a line");
+        assert_eq!(loop_chip(&doc), Some(words::LOOP_PAUSED.to_string()));
+        let line = chips_row(&doc, false).expect("verdict chips still draw");
         assert!(
-            line.contains("[Loop paused]") && !line.contains("next pass"),
-            "paused drive with no holds still chips paused, got {line:?}"
+            line.contains("1 ticket held"),
+            "the chip row keeps its verdict chips, got {line:?}"
         );
     }
 
@@ -4891,10 +4857,11 @@ mod tests {
                 text: Some("a chip with no tone".to_string()),
             });
         }
-        let line = chip_line(&doc).expect("paused loop chips a line");
+        assert_eq!(loop_chip(&doc), Some(words::LOOP_PAUSED.to_string()));
+        let line = chips_row(&doc, false).expect("known chips still draw");
         assert!(
-            line.contains("[Loop paused]") && !line.contains("next pass"),
-            "paused names the pause, got {line:?}"
+            line.contains("1 ticket held"),
+            "the known chips survive the unknown tones, got {line:?}"
         );
         assert!(
             !line.contains("brand-new") && !line.contains("no tone"),
@@ -4904,68 +4871,124 @@ mod tests {
 
     #[test]
     fn a_server_loop_pause_chip_never_doubles_the_derived_chip() {
-        // The server repeats the loop pause inside `limits.verdict`
-        // (`_held_chips` emits `Loop paused` / `Loop frozen`), so a
-        // real paused snapshot would chip the pause twice without the
-        // skip: once derived, once verbatim.
+        // The server repeats the loop pause inside `limits.verdict`,
+        // so a real paused snapshot would name the pause twice
+        // without the skip: once on the title row, once verbatim.
         let mut doc = fixture_doc();
         doc.holds.as_mut().unwrap().loop_state.paused = Some(true);
         if let Some(limits) = doc.limits.as_mut() {
             limits.verdict.push(crate::model::VerdictChip {
                 tone: Some("held".to_string()),
-                text: Some("Loop paused".to_string()),
+                text: Some(words::LOOP_PAUSED.to_string()),
             });
             limits.verdict.push(crate::model::VerdictChip {
                 tone: Some("held".to_string()),
                 text: Some("1 ticket held".to_string()),
             });
         }
-        let line = chip_line(&doc).expect("paused loop chips a line");
-        assert_eq!(
-            line.matches("[Loop paused]").count(),
-            1,
-            "the pause chips once, got {line:?}"
+        let line = chips_row(&doc, false).expect("verdict chips still draw");
+        assert!(
+            !line.contains(words::LOOP_PAUSED),
+            "the pause stays off the chip row, got {line:?}"
         );
         assert!(
-            line.contains("[1 ticket held]"),
+            line.contains("1 ticket held"),
             "held-ticket chips keep their place, got {line:?}"
+        );
+        let frame = home_frame(
+            &HomeState::default(),
+            Some(&doc),
+            selected_none(),
+            0,
+            false,
+            None,
+            80,
+            24,
+            false,
+            &[],
+            "",
+        );
+        let header = frame.header.join("\n");
+        assert_eq!(
+            header.matches(words::LOOP_PAUSED).count(),
+            1,
+            "the pause names once per screen, got {header:?}"
         );
     }
 
     #[test]
     fn a_server_frozen_chip_never_doubles_the_derived_pause() {
         // Frozen reads as the derived `Loop paused` chip, so the
-        // server's `Loop frozen` verdict text stays off the line.
+        // server's frozen verdict text stays off the chip row.
         let mut doc = fixture_doc();
         doc.holds.as_mut().unwrap().loop_state.paused = None;
         doc.holds.as_mut().unwrap().loop_state.frozen = Some(true);
         if let Some(limits) = doc.limits.as_mut() {
             limits.verdict.push(crate::model::VerdictChip {
                 tone: Some("held".to_string()),
-                text: Some("Loop frozen".to_string()),
+                text: Some(words::LOOP_FROZEN.to_string()),
             });
         }
-        let line = chip_line(&doc).expect("frozen loop chips a line");
+        assert_eq!(loop_chip(&doc), Some(words::LOOP_PAUSED.to_string()));
+        let line = chips_row(&doc, false).expect("verdict chips still draw");
         assert!(
-            line.contains("[Loop paused]") && !line.contains("Loop frozen"),
+            !line.contains(words::LOOP_FROZEN),
             "frozen names the pause once, got {line:?}"
+        );
+    }
+
+    #[test]
+    fn a_cut_ref_without_why_or_do_still_names_the_full_ref() {
+        // A left-truncated ref on an item with empty why/do reads
+        // nowhere without its own detail line: the cell cuts the
+        // repo, so the foot line carries the full ref.
+        let mut doc = fixture_doc();
+        if let Some(Section::Data(needs)) = doc.needs_you.as_mut() {
+            let item = &mut needs.items[1];
+            item.ref_ = Some("a-very-long-repository-name#4242".to_string());
+            item.why = None;
+            item.do_ = None;
+        }
+        assert!(
+            crate::ledger::needs_detail(&needs_items(&doc)[1]).is_none(),
+            "the item carries no why, do or options"
+        );
+        let mut state = HomeState::default();
+        state.need_cursor = 1;
+        let frame = home_frame(
+            &state,
+            Some(&doc),
+            selected_none(),
+            0,
+            false,
+            None,
+            80,
+            24,
+            false,
+            &[],
+            "",
+        );
+        let needs = frame.needs_block().join("\n");
+        assert!(
+            needs.contains("a-very-long-repository-name#4242"),
+            "the foot line names the cut ref in full, got {needs:?}"
         );
     }
 
     #[test]
     fn a_running_loop_keeps_a_verbatim_pause_text_it_did_not_derive() {
         // The skip only applies when the derived chip is present: a
-        // running loop leaves a server `Loop paused` text alone.
+        // running loop leaves a server pause text alone.
         let mut doc = fixture_doc();
         if let Some(limits) = doc.limits.as_mut() {
             limits.verdict.push(crate::model::VerdictChip {
                 tone: Some("held".to_string()),
-                text: Some("Loop paused".to_string()),
+                text: Some(words::LOOP_PAUSED.to_string()),
             });
         }
-        let line = chip_line(&doc).expect("running loop chips a line");
+        let line = chips_row(&doc, false).expect("running loop chips a line");
         assert!(
-            line.contains("next pass") && line.contains("[Loop paused]"),
+            line.contains(words::LOOP_PAUSED),
             "no derived chip means no skip, got {line:?}"
         );
     }

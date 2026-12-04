@@ -44,6 +44,10 @@ pub const NOTHING_NEEDS_YOU: &str = "Nothing needs you.";
 /// The chip line words.
 pub const LOOP_RUNNING_PREFIX: &str = "Loop running, next pass in ";
 pub const LOOP_PAUSED: &str = "Loop paused";
+/// The frozen loop text the server repeats inside `limits.verdict`:
+/// the loop chip reads it as the pause, so the chip line skips the
+/// verbatim server text while the pause shows.
+pub const LOOP_FROZEN: &str = "Loop frozen";
 /// Freshness words.
 pub const DATA_AS_OF: &str = "data as of ";
 /// The down-state sentence.
@@ -606,6 +610,7 @@ mod tests {
             SKELETON_TITLE,
             NOTHING_NEEDS_YOU,
             LOOP_PAUSED,
+            LOOP_FROZEN,
             DATA_AS_OF,
             CANNOT_REACH,
             WRONG_TOKEN,

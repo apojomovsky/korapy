@@ -2266,10 +2266,12 @@ mod tests {
     }
 
     #[test]
-    fn every_tab_p_gp_and_esc_leaves_exactly_one_focus_rule() {
+    fn every_key_leaves_exactly_one_focus_rule() {
         // The N1 rule at the App level: after every Tab, Shift-Tab,
-        // `p`, `gp` and Esc exactly one pane carries the heavy rule,
-        // so focus is never lost and never parks on a hidden peek.
+        // `p`, `gp`, Esc, `/` and `:` exactly one pane carries the
+        // heavy rule, so focus is never lost and never parks on a
+        // hidden peek. Search and command editing never touch focus,
+        // but the walk pins their flows too: open the line, Esc out.
         // The frame mirrors the draw path (peek lines ride along
         // while open, the lists alone while closed).
         // The walk repeats at every swept size, so the small
@@ -2287,7 +2289,21 @@ mod tests {
             let mut app = app_with_snapshot();
             app.snapshot = Some(snapshot_with_agent("agent-a9", "repo-a", 41, "worker"));
             app.selected = Some("agent-a9".to_string());
-            for key in ["p", "Tab", "Tab", "Tab", "g", "p", "Esc", "p", "Shift-Tab"] {
+            for key in [
+                "p",
+                "Tab",
+                "Tab",
+                "Tab",
+                "g",
+                "p",
+                "Esc",
+                "p",
+                "Shift-Tab",
+                "/",
+                "Esc",
+                ":",
+                "Esc",
+            ] {
                 press(&mut app, key);
                 let peek = if app.peek.open {
                     peek::render(&app.peek, app.snapshot.as_ref(), width as usize, false)
@@ -2319,6 +2335,10 @@ mod tests {
             }
             assert!(!app.peek.open, "the walk ends with the pane closed");
             assert_eq!(app.home.focus, crate::layout::Pane::NeedsYou);
+            assert!(
+                !app.search.editing && !app.command.editing,
+                "the walk ends with both lines closed"
+            );
         }
     }
 
