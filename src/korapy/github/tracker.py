@@ -191,6 +191,25 @@ def _parse_merged_at(payload):
         raise _fail(f"bad merged_at {text!r}") from None
 
 
+def _parse_created_at(payload):
+    """Epoch seconds of the ticket's creation, else 0.0.
+
+    A missing or null ``created_at`` reads as unknown (the timeline
+    then leaves the filed time out); anything else short of a
+    timestamp is a ``TrackerError``, never a guess. Same payload,
+    same call: no new read.
+    """
+    text = payload.get("created_at")
+    if text is None:
+        return 0.0
+    if not isinstance(text, str):
+        raise _fail(f"bad created_at {text!r}")
+    try:
+        return iface.parse_cursor(text)
+    except iface.TrackerError:
+        raise _fail(f"bad created_at {text!r}") from None
+
+
 def _parse_names(entries, field):
     """Label or assignee names from a payload list, else ``TrackerError``."""
     if not isinstance(entries, list):
@@ -388,6 +407,7 @@ class GithubTracker:
             raise _fail(f"bad url {url!r}")
         updated_at = _parse_updated(payload.get("updated_at"))
         merged_at = _parse_merged_at(payload)
+        created_at = _parse_created_at(payload)
         milestone_title, milestone_due, milestone_closed = milestone_info_of(payload)
         return iface.TrackerItem(
             repo=repo,
@@ -403,6 +423,7 @@ class GithubTracker:
             url=url,
             updated_at=updated_at,
             merged_at=merged_at,
+            created_at=created_at,
             from_fork=(self._from_fork(repo, number) if forks else False)
             if kind == "pr"
             else False,

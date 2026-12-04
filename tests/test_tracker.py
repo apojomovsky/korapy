@@ -295,6 +295,21 @@ class ItemTest(unittest.TestCase):
         self.assertFalse(found.from_fork)
         self.assertEqual(self.gh.paths(), ["repos/acme/app/issues/7"])
 
+    def test_created_at_parses(self):
+        self.gh.add("repos/acme/app/issues/7", item_payload(7, created_at=ISO0))
+        found = self.adapter.item("acme/app", 7)
+        self.assertEqual(found.created_at, tracker.parse_cursor(ISO0))
+
+    def test_missing_created_at_reads_unknown(self):
+        self.gh.add("repos/acme/app/issues/7", item_payload(7))
+        found = self.adapter.item("acme/app", 7)
+        self.assertEqual(found.created_at, 0.0)
+
+    def test_malformed_created_at_raises(self):
+        self.gh.add("repos/acme/app/issues/7", item_payload(7, created_at="yesterday"))
+        with self.assertRaises(tracker.TrackerError):
+            self.adapter.item("acme/app", 7)
+
     def test_pr_in_issues_feed_is_kind_pr(self):
         payload = item_payload(9)
         payload["pull_request"] = {"url": "https://example.com/pulls/9"}
