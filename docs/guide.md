@@ -538,13 +538,13 @@ meets the threshold: lows alone are merge-ready and stay in the record
 for the coordinator to file as issues. A fresh start never launches on
 a ticket with an open linked pull request.
 
-Restarts and the budget close the loop. The pass restarts work whose
-agent died against the restart budget, never the daily start cap:
-only fresh `start` and `research` launches count toward
-`drive.max_starts_per_day` (default 50) per UTC calendar day;
-resume, fix, review and restart launches are exempt, and plans never
-count. Once the cap stops a start the pass exits 1; the counter lives
-in the state dir (`drive.starts.json`) beside the journal
+Fresh starts and the budget close the loop.
+`drive.max_starts_per_day` (default 50) caps fresh starts per UTC
+calendar day (`0` disables the cap): only `start` and `research`
+launches count, never a resume, fix, review or restart; plans never
+count. The quota gate and the host budget are the real brakes. Once
+the cap stops a start the pass exits 1; the counter lives in the
+state dir (`drive.starts.json`) beside the journal
 (`drive/journal.jsonl`).
 
 ### Areas: one lane per label path

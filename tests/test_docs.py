@@ -458,15 +458,15 @@ class DayCapCountsFreshStarts(unittest.TestCase):
 
     Only fresh `start`/`research` launches count toward
     `drive.max_starts_per_day`; resume, fix, review and restart
-    launches are exempt and `0` disables the cap. The guide paragraph
-    once subjected restarts to the cap and the dispatch-loop bullet
-    once counted restarts in, contradicting the pass, the
+    launches are exempt and `0` disables the cap. The dispatch-loop
+    bullet once counted restarts in, contradicting the pass, the
     configuration table and the command row.
     """
 
-    FRESH_GUIDE = "only fresh `start` and `research` launches count"
+    FRESH_GUIDE = "only `start` and `research` launches count"
     FRESH_LOOP = "incremented only by fresh `start`/`research` launches"
-    EXEMPT = "resume, fix, review and restart launches are exempt"
+    EXEMPT_LOOP = "resume, fix, review and restart launches are exempt"
+    EXEMPT_GUIDE = "never a resume, fix, review or restart"
 
     @staticmethod
     def flat(path):
@@ -476,13 +476,14 @@ class DayCapCountsFreshStarts(unittest.TestCase):
     def test_guide_restarts_paragraph_counts_only_fresh_starts(self):
         flat = self.flat(GUIDE)
         self.assertIn(self.FRESH_GUIDE, flat)
-        self.assertIn(self.EXEMPT, flat)
+        self.assertIn(self.EXEMPT_GUIDE, flat)
+        self.assertIn("`0` disables", flat)
         self.assertNotIn("subject to `drive.max_starts_per_day`", flat)
 
     def test_dispatch_loop_safety_bullet_counts_only_fresh_starts(self):
         flat = self.flat(DISPATCH_LOOP)
         self.assertIn(self.FRESH_LOOP, flat)
-        self.assertIn(self.EXEMPT, flat)
+        self.assertIn(self.EXEMPT_LOOP, flat)
         self.assertIn("`0` disables the cap", flat)
         self.assertNotIn("restarts included", flat)
 
