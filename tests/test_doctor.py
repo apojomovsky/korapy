@@ -2994,6 +2994,23 @@ class ServeSnapshotRowTest(unittest.TestCase):
         self.assertEqual(row.name, "serve-snapshot")
         self.assertEqual(row.status, "fail")
 
+    def test_non_numeric_build_reads_unknown_instead_of_a_traceback(self):
+        raw: dict = {"build_s": "slow", "age_s": "old", "error": None}
+        view = doctor.ServeSnapshot(**raw)
+        (row,) = doctor.check_serve_snapshot(view)
+        self.assertEqual(row.name, "serve-snapshot")
+        self.assertEqual(row.status, "ok")
+        self.assertIn("unknown", row.detail)
+
+    def test_loader_coerces_string_numbers_and_drops_garbage(self):
+        def fetch(addr, timeout):
+            return {"snapshot_age_s": "nope", "snapshot_build_s": "0.5", "snapshot_error": None}
+
+        view = doctor.load_serve_snapshot_view(
+            {"serve.bind": "127.0.0.1", "serve.port": 8420}, fetch=fetch
+        )
+        self.assertEqual(view, doctor.ServeSnapshot(build_s=0.5, age_s=None, error=None))
+
     def test_loader_probes_the_local_health_route(self):
         seen = []
 

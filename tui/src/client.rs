@@ -27,6 +27,13 @@ pub const READ_TIMEOUT: Duration = Duration::from_secs(READ_TIMEOUT_S);
 /// The raw answer to one GET: status, headers, capped body.
 pub type RawResponse = (u16, Vec<(String, String)>, Vec<u8>);
 
+/// Whole seconds for a read time, rounded up: a 2.5 s response reads
+/// as 3 s, so the header shows its slow-read line past the 2 s bound
+/// instead of truncating the fraction away.
+pub fn ceil_secs(elapsed: Duration) -> u64 {
+    elapsed.as_secs() + u64::from(elapsed.subsec_nanos() > 0)
+}
+
 /// What a snapshot fetch answered.
 #[derive(Debug, Clone)]
 pub enum SnapshotFetch {
@@ -242,7 +249,7 @@ impl Client {
     pub fn snapshot(&self, etag: Option<&str>) -> Result<SnapshotFetch, ClientError> {
         let started = std::time::Instant::now();
         let (status, headers, body) = self.get("/v1/snapshot", etag)?;
-        let read_s = started.elapsed().as_secs();
+        let read_s = ceil_secs(started.elapsed());
         match status {
             200 => {
                 let snapshot: Snapshot =
@@ -598,6 +605,16 @@ mod tests {
             .with_timeouts(Duration::from_secs(1), Duration::from_secs(2));
         assert_eq!(client.connect_timeout(), Duration::from_secs(1));
         assert_eq!(client.read_timeout(), Duration::from_secs(2));
+    }
+
+    #[test]
+    fn read_seconds_round_up_past_the_two_second_line() {
+        // A 2.5 s response must trip the `read_s > 2` header line:
+        // truncation would record 2 and stay silent.
+        assert_eq!(ceil_secs(Duration::from_secs(2)), 2);
+        assert_eq!(ceil_secs(Duration::from_millis(2500)), 3);
+        assert_eq!(ceil_secs(Duration::from_millis(1)), 1);
+        assert_eq!(ceil_secs(Duration::ZERO), 0);
     }
 
     #[test]

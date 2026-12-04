@@ -3438,6 +3438,30 @@ class SnapshotBackgroundRefresh(ServeCase):
         # A client that keeps its copy still reads how old it is.
         self.assertEqual(again.get("Age"), "10")
 
+    def test_not_modified_carries_the_rebuild_error(self):
+        good = healthy_doc()
+        calls = []
+
+        def flaky():
+            calls.append(1)
+            if len(calls) > 1:
+                raise OSError("disk gone")
+            return copy.deepcopy(good)
+
+        server, now = self.start_server(flaky, warm=False, snapshot_ttl_s=3600)
+        self.warm(server, now)
+        _, headers, _ = self.get(server, "/v1/snapshot")
+        etag = headers.get("ETag")
+        with redirect_stderr(io.StringIO()):
+            server.state.rebuild()
+        # A polling client holding the ETag keeps getting 304s, and
+        # each one still says the served build is stale.
+        status, again, body = self.get(server, "/v1/snapshot", etag=etag)
+        self.assertEqual(status, 304)
+        self.assertEqual(body, b"")
+        self.assertEqual(again.get("ETag"), etag)
+        self.assertIn("disk gone", again.get("X-Snapshot-Error", ""))
+
     def test_health_carries_snapshot_age_and_build_time(self):
         server, now = self.start_server(FakeBuilder(healthy_doc()))
         self.warm(server, now)

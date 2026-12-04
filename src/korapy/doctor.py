@@ -159,6 +159,25 @@ class ServeSnapshot(NamedTuple):
 #: build means a slow dashboard, never just a number.
 SERVE_SNAPSHOT_WARN_S = 2.0
 
+
+def _as_float(value: object) -> float | None:
+    """`value` as a float, or None when it is missing or not numeric.
+
+    The health payload is plain JSON from the local server: a wrong
+    type here is report data ("unknown"), never a traceback.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        try:
+            return float(value)
+        except ValueError:
+            return None
+    return None
+
+
 #: Seconds the doctor waits for the local serve health route: a bound
 #: on the report, never a second slow read beside the server's own.
 SERVE_SNAPSHOT_TIMEOUT_S = 2.0
@@ -775,8 +794,10 @@ def check_serve_snapshot(view: ServeSnapshot | Exception | None) -> list[Check]:
                 "check that `korapy serve` is running and serves `/v1/health`",
             )
         ]
-    build = f"{view.build_s:.3f} s" if view.build_s is not None else "unknown"
-    age = f"{view.age_s:.0f} s" if view.age_s is not None else "unknown"
+    build_s = _as_float(view.build_s)
+    age_s = _as_float(view.age_s)
+    build = f"{build_s:.3f} s" if build_s is not None else "unknown"
+    age = f"{age_s:.0f} s" if age_s is not None else "unknown"
     if view.error is not None:
         return [
             Check(
@@ -786,7 +807,7 @@ def check_serve_snapshot(view: ServeSnapshot | Exception | None) -> list[Check]:
                 "check the server log; the next background rebuild retries",
             )
         ]
-    if view.build_s is not None and view.build_s > SERVE_SNAPSHOT_WARN_S:
+    if build_s is not None and build_s > SERVE_SNAPSHOT_WARN_S:
         return [
             Check(
                 "serve-snapshot",
@@ -4456,10 +4477,11 @@ def load_serve_snapshot_view(resolved, fetch=None):
         return payload
     if not isinstance(payload, dict):
         return ValueError("serve health is not a JSON object")
+    error = payload.get("snapshot_error")
     return ServeSnapshot(
-        build_s=payload.get("snapshot_build_s"),
-        age_s=payload.get("snapshot_age_s"),
-        error=payload.get("snapshot_error"),
+        build_s=_as_float(payload.get("snapshot_build_s")),
+        age_s=_as_float(payload.get("snapshot_age_s")),
+        error=error if error is None or isinstance(error, str) else str(error),
     )
 
 
