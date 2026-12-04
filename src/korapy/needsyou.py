@@ -805,14 +805,15 @@ def gather(*, store=None, project_by_repo=None, comments_for=None):
     decisions = []
     claims = set()
     urls = {}
+    # One claim read for the whole board (like `tickets.gather`): the
+    # store is the same fact, so the two never disagree, and neither
+    # ever pays one query per ticket.
+    held_all = store.claims_all()
     for issue in issues:
         urls[(issue.repo, issue.number)] = clean_text(issue.url)
         if issue.state != "open":
             continue
-        # A broken claim read fails the collection, like `tickets.gather`:
-        # the store is the same fact, so the two never disagree.
-        held = store.claim_of(issue.repo, issue.number)
-        if held is not None:
+        if (issue.repo, issue.number) in held_all:
             claims.add((issue.repo, issue.number))
         labels = issue.labels if isinstance(issue.labels, list) else []
         bodies = [issue.body]

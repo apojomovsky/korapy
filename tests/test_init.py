@@ -405,7 +405,7 @@ TAIL = """# Defaults: uncomment to override.
 # serve.max_streams = 20  # concurrent stream connections before the server sheds with 503
 # serve.origins = []  # dashboard origins allowed cross-origin (exact match, never *)
 # serve.port = 8420  # port to bind (default 8420, a fixed unprivileged port with no common clash; 0 picks a free port for a second or throwaway instance)
-# serve.snapshot_ttl_s = 2  # seconds one built snapshot is shared between requests
+# serve.snapshot_ttl_s = 2  # seconds between background snapshot rebuilds; every request serves the last good build instantly and says how old it is
 # serve.tail_max = 200  # maximum activity lines one tail read returns
 #
 # [starvation]
@@ -632,7 +632,7 @@ commits.conventional = false
 # serve.max_streams = 20  # concurrent stream connections before the server sheds with 503
 # serve.origins = []  # dashboard origins allowed cross-origin (exact match, never *)
 # serve.port = 8420  # port to bind (default 8420, a fixed unprivileged port with no common clash; 0 picks a free port for a second or throwaway instance)
-# serve.snapshot_ttl_s = 2  # seconds one built snapshot is shared between requests
+# serve.snapshot_ttl_s = 2  # seconds between background snapshot rebuilds; every request serves the last good build instantly and says how old it is
 # serve.tail_max = 200  # maximum activity lines one tail read returns
 #
 # [starvation]
