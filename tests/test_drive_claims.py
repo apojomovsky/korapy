@@ -34,12 +34,16 @@ class FakeLauncher:
     def __init__(self):
         self.calls = []
         self.idle_sets = []
+        self.messages = []
         self.errors = {}
         self.notes = {}
 
-    def __call__(self, project, repo, number, kind, agent, title, *, now, author=None, idle=()):
+    def __call__(
+        self, project, repo, number, kind, agent, title, *, now, author=None, idle=(), message=None
+    ):
         self.calls.append((project, repo, number, kind, agent, title, author))
         self.idle_sets.append(frozenset(idle))
+        self.messages.append(((repo, number), message))
         if (repo, number) in self.errors:
             raise self.errors[(repo, number)]
         return (f"{agent}-unit", self.notes.get((repo, number), ""))
@@ -563,7 +567,9 @@ class StartUnitRefusalTest(unittest.TestCase):
     """`_start_unit` maps launcher failures to refusals: cause named, once per row."""
 
     def start(self, error=None):
-        def launcher(project, repo, number, kind, agent, title, *, now, author=None, idle=()):
+        def launcher(
+            project, repo, number, kind, agent, title, *, now, author=None, idle=(), message=None
+        ):
             if error is not None:
                 raise error
             return (f"{agent}-unit", "")

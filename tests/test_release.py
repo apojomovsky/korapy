@@ -157,6 +157,12 @@ class ParseRequested(unittest.TestCase):
                 with self.assertRaises(release.UsageError):
                     release.parse_requested(bad)
 
+    def test_a_quoted_injection_is_a_usage_error(self):
+        for bad in ('0.2.0"\nfoo', '0.2.0"\n[project]\nversion = "9.9.9', "0.2.0\nfoo"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(release.UsageError):
+                    release.parse_requested(bad)
+
     def test_the_tag_name(self):
         self.assertEqual(release.tag_name((0, 2, 0)), "v0.2.0")
 
@@ -342,6 +348,12 @@ class Decide(unittest.TestCase):
         (problem,) = release.decide(good_facts(status_ok=False, clean=False), (0, 2, 0))
         self.assertIn("git status failed", problem)
 
+    def test_a_failed_branch_refuses_with_its_own_line(self):
+        facts = good_facts(branch="", branch_ok=False)
+        (problem,) = release.decide(facts, (0, 2, 0))
+        self.assertIn("git rev-parse failed", problem)
+        self.assertNotIn("on branch", problem)
+
     def test_a_failed_fetch_refuses_with_its_own_line(self):
         facts = good_facts(fetch_ok=False, behind=None, ahead=None)
         (problem,) = release.decide(facts, (0, 2, 0))
@@ -363,6 +375,7 @@ class RefusalCode(unittest.TestCase):
     def test_a_local_gate_stays_exit_1_without_a_fetch(self):
         for facts in (
             good_facts(branch="feat/908-thing", fetch_ok=False, behind=None, ahead=None),
+            good_facts(branch="", branch_ok=False, fetch_ok=False),
             good_facts(status_ok=False, clean=False, fetch_ok=False),
             good_facts(clean=False, fetch_ok=False),
         ):
@@ -518,6 +531,29 @@ class Collect(unittest.TestCase):
         self.assertNotIn(("fetch", "origin"), [call for call, _ in git.calls])
         (problem,) = release.decide(facts, (0, 2, 0))
         self.assertIn("uncommitted", problem)
+
+    def test_a_failed_branch_never_fetches(self):
+        git = FakeGit(
+            {
+                ("rev-parse", "--abbrev-ref", "HEAD"): (1, "fatal: HEAD is corrupt\n"),
+                ("status", "--porcelain"): (0, ""),
+                ("rev-parse", "HEAD"): (0, "abc123\n"),
+                ("rev-parse", "HEAD^{tree}"): (0, TREE + "\n"),
+                ("tag", "--list", "v*"): (0, "v0.1.0\n"),
+            }
+        )
+        seams = release.Seams(
+            git=git,
+            read=lambda path: CHANGELOG,
+            write=lambda path, text: None,
+            now=lambda: NOW,
+            stamp=lambda tree: fresh_stamp(),
+        )
+        facts = release.collect("/repo", seams)
+        self.assertFalse(facts.branch_ok)
+        self.assertNotIn(("fetch", "origin"), [call for call, _ in git.calls])
+        (problem,) = release.decide(facts, (0, 2, 0))
+        self.assertIn("git rev-parse failed", problem)
 
     def test_a_failed_status_never_fetches(self):
         git = FakeGit(
