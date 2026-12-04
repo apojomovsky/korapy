@@ -2958,6 +2958,49 @@ def _worker_setting(resolved, key, default):
     return worker_limit(value, default)
 
 
+def backfill_config_for_pass(registered, driven, host=None):
+    """`(config, problem)`: the backfill setup this pass releases through.
+
+    The one assembly for the pass and its plan preview: each driven
+    project resolves through the one resolver
+    (`backfill.resolve_config` over the host config plus its own ops
+    root), so a project file and the host file never resolve two ways
+    in one pass. Projects that drive no repo resolve nothing: the
+    pass would never read their files. Every driven project resolving
+    to the same setup returns it; a project whose settings fail to
+    load, a mislayered key, or driven projects that disagree is a
+    problem string naming it, and the caller refuses with exit 4
+    instead of releasing under a setup half the projects did not
+    name. With no driven project the host layer alone decides through
+    the caller's already-loaded host settings, so a broken host value
+    still fails the pass closed without reading the host file twice.
+    """
+    names = {name for name, repos in (driven or {}).items() if repos}
+    configs = {}
+    for project in registered or ():
+        if project.name not in names:
+            continue
+        try:
+            configs[project.name] = backfill.resolve_config(root=project.root)
+        except (backfill.BackfillError, settings.SettingsError) as problem:
+            return None, f"project {project.name}: {problem}"
+    if not configs:
+        try:
+            if host is None:
+                return backfill.resolve_config(), None
+            return backfill.resolve_config(host), None
+        except (backfill.BackfillError, settings.SettingsError) as problem:
+            return None, str(problem)
+    found = set(configs.values())
+    if len(found) != 1:
+        return None, (
+            "drive.backfill settings disagree across driven projects "
+            f"({', '.join(sorted(configs))}): set them once in the host "
+            "config or give every driven project the same values"
+        )
+    return found.pop(), None
+
+
 def _gate_all(
     items,
     registered,

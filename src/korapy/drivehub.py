@@ -552,11 +552,6 @@ def cmd_drive(args: argparse.Namespace) -> int:
             hold_label = host_settings["board.hold_label"]
             hub_url = host_settings["hub.url"]
             quota_refresh_override = quota.refresh_override(host_settings)
-            try:
-                backfill_config = drive.backfill.config_from_mapping(host_settings)
-            except drive.backfill.BackfillError as problem:
-                print(f"korapy drive: {problem}", file=sys.stderr)
-                return drive.USAGE
         except settings.SettingsError as problem:
             print(f"korapy drive: {problem}", file=sys.stderr)
             return drive.USAGE
@@ -581,6 +576,12 @@ def cmd_drive(args: argparse.Namespace) -> int:
             if note is not None:
                 print(f"korapy drive: {note}", file=sys.stderr)
             registered = inputs["registered"]
+            backfill_config, backfill_problem = drive.backfill_config_for_pass(
+                registered, inputs["driven"], host_settings
+            )
+            if backfill_problem is not None:
+                print(f"korapy drive: {backfill_problem}", file=sys.stderr)
+                return drive.USAGE
             return drive.run_pass(
                 plan=True,
                 store=store,
@@ -665,6 +666,12 @@ def cmd_drive(args: argparse.Namespace) -> int:
         driven = {
             project.name: drive.driven_repos(project, resolved=resolved) for project in registered
         }
+        backfill_config, backfill_problem = drive.backfill_config_for_pass(
+            registered, driven, host_settings
+        )
+        if backfill_problem is not None:
+            print(f"korapy drive: {backfill_problem}", file=sys.stderr)
+            return drive.USAGE
         by_name = {project.name: project for project in registered}
         active = {name for name, repos in driven.items() if repos}
         shares = drive.read_allowance_shares(

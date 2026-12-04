@@ -105,10 +105,12 @@ pre-pr-check: ## Takeoff ritual: PR_BODY=<file> required, TEST=1 also runs the s
 install: ## Install the korapy CLI for your user from this checkout (uv tool)
 	uv tool install --reinstall .
 
+# Keep the `; \` chain intact: the trap fires only after `uv build`.
 dist: ## Build the wheel and the sdist with uv, writing SHA256SUMS next to them
 	@trap 'rm -f src/korapy/_build_info.py' EXIT; \
 	commit=$$(git rev-parse HEAD 2>/dev/null || true); \
 	if [ -n "$$commit" ]; then printf 'BUILD_COMMIT = "%s"\n' "$$commit"; else printf 'BUILD_COMMIT = None\n'; fi > src/korapy/_build_info.py; \
+	rm -f dist/korapy-* dist/SHA256SUMS; \
 	uv build --clear
 	cd dist && sha256sum korapy-*.whl korapy-*.tar.gz > SHA256SUMS
 

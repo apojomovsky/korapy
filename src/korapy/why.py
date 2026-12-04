@@ -752,31 +752,41 @@ def _production_starvation():
         return {"error": f"starvation check unavailable: {problem}"}
 
 
-def _host_backfill_config():
-    """The host backfill config, or None when unreadable. Fail-soft read.
+def _project_backfill_config(setup, repo):
+    """The backfill config for the project driving `repo`, else no line.
 
-    `why` never fails on backfill settings: a broken host file reads
-    as no line, while the drive pass itself still fails closed on the
-    same values.
+    The one resolver (`backfill.resolve_config`) over the same layers
+    the pass reads for that project (the host config, then its ops
+    root), so `why` reports what the pass would act on. `why` never
+    fails on backfill settings: an undriven repo, an unloadable
+    project file or a mislayered key all read as no line, while the
+    drive pass itself fails closed on the same values.
     """
-    try:
-        table = settings.read_host()
-    except Exception:
+    inputs = getattr(setup, "inputs", None)
+    if not isinstance(inputs, dict):
         return None, None
-    if not isinstance(table, dict):
+    name = drive.driving_project(inputs.get("driven"), repo)
+    if not name:
         return None, None
-    hold_label = table.get("board.hold_label")
-    if not isinstance(hold_label, str) or not hold_label:
-        hold_label = None
-    mapping = {}
-    for key, setting in settings.REGISTRY.items():
-        if not key.startswith("drive.backfill."):
-            continue
-        mapping[key] = table.get(key, setting.default)
+    roots = {
+        getattr(project, "name", ""): getattr(project, "root", "")
+        for project in (getattr(setup, "registered", None) or [])
+    }
+    root = roots.get(name)
+    if not root:
+        return None, None
     try:
-        return backfill.config_from_mapping(mapping), hold_label
+        resolved = settings.load(root=root)
+    except (settings.SettingsError, paths.PathError):
+        return None, None
+    try:
+        config = backfill.resolve_config(root=root, resolved=resolved)
     except backfill.BackfillError:
         return None, None
+    hold_label = resolved["board.hold_label"]
+    if not isinstance(hold_label, str) or not hold_label:
+        hold_label = None
+    return config, hold_label
 
 
 def _production_backfill(setup, trackers, number, plan):
@@ -786,12 +796,9 @@ def _production_backfill(setup, trackers, number, plan):
     live set, the admission limits, the day count, the branch forge
     and the last pass summary), never the tracker. Any unreadable
     input reads as no line, and any unresolvable pass context falls
-    back to the static verdict, so a missing store or host config
+    back to the static verdict, so a missing store or project file
     never fails `why`.
     """
-    config, hold_label = _host_backfill_config()
-    if config is None or not config.enabled:
-        return None
     try:
         rows = setup.store.items(state="open")
     except Exception:
@@ -820,6 +827,9 @@ def _production_backfill(setup, trackers, number, plan):
         if num == number and mine is None:
             mine = item
     if mine is None:
+        return None
+    config, hold_label = _project_backfill_config(setup, getattr(mine, "repo", ""))
+    if config is None or not config.enabled:
         return None
     labels = getattr(mine, "labels", None) or ()
     if (hold_label or backfill.iface.HOLD_LABEL) not in list(labels):
