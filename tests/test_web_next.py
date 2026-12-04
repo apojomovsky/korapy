@@ -299,14 +299,23 @@ class NextSourceDiscipline(unittest.TestCase):
         self.assertIsNone(re.search(r"(const|let|var)\s+POLL_MS\s*=", app))
         self.assertIsNone(re.search(r"POLL_MS\s*=\s*\d+", app))
 
-    def test_only_literal_storage_keys_are_the_theme_preference(self):
-        # Literal keys only: at runtime the shell also reads korapy.token
-        # through the imported TOKEN_KEY, pinned by the resolver test.
+    def test_only_theme_and_token_touch_storage(self):
+        # Literal keys: only the theme preference names one inline. The
+        # token key arrives through the shared TOKEN_KEY import, whose
+        # import and use are pinned in
+        # test_token_key_has_a_single_resolver, so a bare token literal
+        # here would be a second resolver. Pin the direct localStorage
+        # call sites too: a later read through another imported
+        # constant must fail here instead of staying green.
         found = set()
-        for name in NEXT_FILES:
+        direct = {}
+        for name in ("agent.js", "app.js", "home.js", "words.js", "theme.js", "index.html"):
             text = next_bytes(name).decode("utf-8")
             found.update(re.findall(r"korapy\.[A-Za-z_]+", text))
+            for arg in re.findall(r"localStorage\.(?:getItem|setItem|removeItem)\(([^),]+)", text):
+                direct.setdefault(name, []).append(arg.strip())
         self.assertEqual(found, {"korapy.theme"})
+        self.assertEqual(direct, {"app.js": ["TOKEN_KEY"], "theme.js": ["KEY", "KEY"]})
 
     def test_no_external_references_in_next_html_or_css(self):
         for name in ("index.html", "tokens.css", "components.css"):
