@@ -304,7 +304,24 @@ fn needs_body(
         Tone::Text,
     )];
     if snapshot.needs_you.is_none() || snapshot.section_is_error("needs_you") {
-        rows.push((words::LIST_FAILED.to_string(), Tone::Err));
+        // Ticket 1547: an errored section states its problem once.
+        // The header data-problem line already names the section, so
+        // the box carries only the short word plus the server's
+        // detail (like the limits cards), never a third generic
+        // sentence. A missing section (no error body) keeps the
+        // list fallback.
+        if snapshot.section_is_error("needs_you") {
+            let detail = match &snapshot.needs_you {
+                Some(crate::model::Section::Error { error }) => error.as_deref(),
+                _ => None,
+            };
+            rows.push((
+                words::data_problem_card_line("needs_you", detail),
+                Tone::Err,
+            ));
+        } else {
+            rows.push((words::LIST_FAILED.to_string(), Tone::Err));
+        }
         return (rows, None);
     }
     if items.is_empty() {
@@ -417,6 +434,22 @@ fn agents_body(
     narrow: bool,
 ) -> (Vec<(String, Tone)>, Option<usize>) {
     if snapshot.agents.is_none() || snapshot.section_is_error("agents") {
+        // Ticket 1547: like Needs you above, an errored agents section
+        // names its section once in the header data-problem line and
+        // carries only the short word plus detail here.
+        if snapshot.section_is_error("agents") {
+            let detail = match &snapshot.agents {
+                Some(crate::model::Section::Error { error }) => error.as_deref(),
+                _ => None,
+            };
+            return (
+                vec![
+                    (words::AGENTS_TITLE.to_string(), Tone::Text),
+                    (words::data_problem_card_line("agents", detail), Tone::Err),
+                ],
+                None,
+            );
+        }
         return (
             vec![
                 (words::AGENTS_TITLE.to_string(), Tone::Text),
@@ -792,6 +825,32 @@ pub fn limits_takes_focus(
     peek: &[String],
 ) -> bool {
     pane_draws(Pane::Limits, state, snapshot, selected, peek)
+}
+
+/// Move focus to the nearest drawn pane when a resize strands it
+/// where no block draws (120 to 80 with Peek focused leaves no heavy
+/// underline until `Esc`). Tab already skips undrawn panes; a resize
+/// keeps the current focus when it still draws, else steps forward
+/// along the same cycle to the next drawn pane. When nothing draws
+/// (the help overlay hides every block) focus stays put.
+pub fn ensure_focus_visible(
+    state: &mut HomeState,
+    snapshot: Option<&Snapshot>,
+    selected: Option<&str>,
+    peek: &[String],
+) {
+    if pane_draws(state.focus, state, snapshot, selected, peek) {
+        return;
+    }
+    let open = !peek.is_empty();
+    let mut candidate = focus_next(state.focus, open);
+    for _ in 0..4 {
+        if pane_draws(candidate, state, snapshot, selected, peek) {
+            state.focus = candidate;
+            return;
+        }
+        candidate = focus_next(candidate, open);
+    }
 }
 
 /// Step focus along the Tab cycle, skipping a pane that draws no
@@ -1338,9 +1397,18 @@ fn needs_content(
 ) -> (Vec<NeedRow>, usize, Option<String>, String) {
     // A sentence row spans the whole table: the failure sentence
     // for a missing or unreadable section, never squeezed into one
-    // column cell.
+    // column cell. An errored section carries only the short word
+    // plus the server's detail (ticket 1547: the header data-problem
+    // line already names the section once); a missing section keeps
+    // the list fallback.
     let failed = || NeedRow {
         cells: vec![words::LIST_FAILED.to_string()],
+        cuts: vec![Cut::Right],
+        tone: Tone::Err,
+        span: true,
+    };
+    let card = |detail: Option<&str>| NeedRow {
+        cells: vec![words::data_problem_card_line("needs_you", detail)],
         cuts: vec![Cut::Right],
         tone: Tone::Err,
         span: true,
@@ -1348,7 +1416,14 @@ fn needs_content(
     let Some(doc) = snapshot else {
         return (vec![failed()], 0, None, String::new());
     };
-    if doc.needs_you.is_none() || doc.section_is_error("needs_you") {
+    if doc.section_is_error("needs_you") {
+        let detail = match &doc.needs_you {
+            Some(crate::model::Section::Error { error }) => error.as_deref(),
+            _ => None,
+        };
+        return (vec![card(detail)], 0, None, String::new());
+    }
+    if doc.needs_you.is_none() {
         return (vec![failed()], 0, None, String::new());
     }
     let items = needs_items(doc);
@@ -1433,9 +1508,17 @@ fn running_content(
     wide: bool,
 ) -> (Vec<RunRow>, Option<usize>) {
     // A sentence row spans the whole table: the failure sentence
-    // for an unreadable section, never squeezed into one cell.
+    // for an unreadable section, never squeezed into one cell. An
+    // errored section carries only the short word plus the server's
+    // detail (ticket 1547); a missing section keeps the fallback.
     let failed = || RunRow {
         cells: vec![words::AGENTS_FAILED.to_string()],
+        cuts: vec![Cut::Right],
+        tone: Tone::Err,
+        span: true,
+    };
+    let card = |detail: Option<&str>| RunRow {
+        cells: vec![words::data_problem_card_line("agents", detail)],
         cuts: vec![Cut::Right],
         tone: Tone::Err,
         span: true,
@@ -1443,7 +1526,14 @@ fn running_content(
     let Some(doc) = snapshot else {
         return (vec![failed()], None);
     };
-    if doc.agents.is_none() || doc.section_is_error("agents") {
+    if doc.section_is_error("agents") {
+        let detail = match &doc.agents {
+            Some(crate::model::Section::Error { error }) => error.as_deref(),
+            _ => None,
+        };
+        return (vec![card(detail)], None);
+    }
+    if doc.agents.is_none() {
         return (vec![failed()], None);
     }
     let rows = agent_rows(doc, state_fold_ended);
@@ -2677,20 +2767,24 @@ fn assemble_pair_tables(
     if peek_drawn && k_take > 0 {
         let visible_k = k_cap.saturating_add(peek_extra);
         frame.peek_visible = visible_k;
-        // The offset arrives window-clamped from the scroll keys;
-        // only a shrunk document or a smaller pane overshoots, and
-        // the bound below keeps the slice inside (the next scroll
-        // snaps it exact). Above plus drawn plus below still equals
-        // the whole document.
-        let eff_scroll = peek_scroll.min(peek_rows.len());
+        // The offset usually arrives window-clamped from the scroll
+        // keys, but a parked `G` tail request lands as past-the-end
+        // while its retarget fetch is in flight, and a shrunk
+        // document or a smaller pane overshoots too: clamp into the
+        // visible window here so the end state fills the pane
+        // instead of drawing no rows. Above plus drawn plus below
+        // still equals the whole document.
+        let eff_scroll = crate::peek::clamp_visible(peek_scroll, peek_rows.len(), visible_k);
         let end = (eff_scroll + visible_k).min(peek_rows.len());
         let rows: Vec<String> = peek_rows[eff_scroll..end].to_vec();
         let below_k = peek_rows.len() - end;
-        // `following` shows only while the tail is visible: a
-        // tracking pane parked off the tail reads scrolled with the
-        // rows hidden above, and a held pane keeps its paused word
-        // (the helper rewrites only the following suffix).
-        if below_k != 0 {
+        // `following` shows at the fresh top and with the tail
+        // visible: the rewrite applies only once the offset leaves
+        // the top, so a retarget fetch landing at zero reads
+        // following until the person scrolls. A held pane keeps its
+        // paused word anywhere (the helper rewrites only the
+        // following suffix).
+        if below_k != 0 && eff_scroll != 0 {
             frame.peek_title = words::peek_scrolled_title(&frame.peek_title, eff_scroll);
         }
         let bottom_label = scroll_label(eff_scroll, below_k);
@@ -4420,7 +4514,14 @@ mod tests {
     /// span assertion reads what the table draws. `None` for docs
     /// with listed items, which draw column rows instead.
     fn needs_sentence(doc: &Snapshot) -> Option<String> {
-        if doc.needs_you.is_none() || doc.section_is_error("needs_you") {
+        if doc.section_is_error("needs_you") {
+            let detail = match &doc.needs_you {
+                Some(crate::model::Section::Error { error }) => error.as_deref(),
+                _ => None,
+            };
+            return Some(words::data_problem_card_line("needs_you", detail));
+        }
+        if doc.needs_you.is_none() {
             return Some(words::LIST_FAILED.to_string());
         }
         if needs_items(doc).is_empty() {
@@ -4867,15 +4968,16 @@ mod tests {
                  {peek_scroll} in {:?}",
                 border.text
             );
-            // `following` shows only while the tail is visible; a
-            // cut tail on a tracking pane reads scrolled with the
-            // rows hidden above instead. A held pane keeps its paused
-            // word anywhere, so it constrains nothing.
+            // `following` shows at the fresh top and with the
+            // tail visible; a cut tail below the top on a tracking
+            // pane reads scrolled with the rows hidden above
+            // instead. A held pane keeps its paused word anywhere,
+            // so it constrains nothing.
             if frame.peek_title.contains("(following)") {
-                assert_eq!(
-                    below, 0,
-                    "{tag}: following reads only with the tail visible, got {:?} with \
-                     {above} above, {below} below",
+                assert!(
+                    below == 0 || above == 0,
+                    "{tag}: following reads at the fresh top or with the tail visible, got \
+                     {:?} with {above} above, {below} below",
                     frame.peek_title,
                 );
             }
@@ -5455,7 +5557,7 @@ mod tests {
         );
         let agents = frame.agents_block().join("\n");
         assert!(
-            agents.contains(words::AGENTS_FAILED),
+            agents.contains("Data problem: boom"),
             "the failure sentence reads whole, got {agents:?}"
         );
         // Errored needs: no count either.
@@ -5480,7 +5582,7 @@ mod tests {
         );
         let needs = frame.needs_block().join("\n");
         assert!(
-            needs.contains(words::LIST_FAILED),
+            needs.contains("Data problem: boom"),
             "the failure sentence reads whole, got {needs:?}"
         );
     }
@@ -5572,6 +5674,29 @@ mod tests {
         assert!(
             text.contains("Data problem: boom"),
             "the card names the short word with the detail, got {text:?}"
+        );
+    }
+
+    #[test]
+    fn a_resize_moves_stranded_focus_to_a_drawn_pane() {
+        // Ticket 1547: 120 to 80 with Peek focused left no heavy
+        // underline until `Esc`. A resize keeps a drawn focus and
+        // moves a stranded one (here Peek with no lines, like a
+        // collapsed pane) to the next drawn pane.
+        let doc = fixture_doc();
+        let mut state = HomeState::default();
+        state.view_width = 80;
+        state.view_height = 24;
+        state.focus = Pane::NeedsYou;
+        ensure_focus_visible(&mut state, Some(&doc), Some("agent-b2"), &[]);
+        assert_eq!(state.focus, Pane::NeedsYou, "a drawn focus stays");
+        state.focus = Pane::Peek;
+        ensure_focus_visible(&mut state, Some(&doc), Some("agent-b2"), &[]);
+        assert_eq!(
+            state.focus,
+            Pane::NeedsYou,
+            "a stranded Peek focus moves to the next drawn pane, got {:?}",
+            state.focus
         );
     }
 
@@ -6415,13 +6540,62 @@ mod tests {
             !lines[1].contains("needs_you"),
             "no raw section key reaches the screen, got {lines:?}"
         );
+        // Ticket 1547: an errored box carries only the short word plus
+        // the detail (like the limits cards), never a third generic
+        // sentence. The header line already names the section once.
         let needs = home_needs_block(&HomeState::default(), &broken, None, false, false).join("\n");
-        assert!(needs.contains(words::LIST_FAILED), "got {needs:?}");
+        assert!(needs.contains("Data problem: boom"), "got {needs:?}");
+        assert!(
+            !needs.contains(words::LIST_FAILED),
+            "no third generic sentence, got {needs:?}"
+        );
         let agents =
             home_agents_block(&HomeState::default(), &broken, None, None, false, false).join("\n");
         assert!(
-            agents.contains(words::AGENTS_FAILED),
-            "an agents error reads as the agents fallback, got {agents:?}"
+            agents.contains("Data problem: boom"),
+            "an agents error reads its detail once, got {agents:?}"
+        );
+        assert!(
+            !agents.contains(words::AGENTS_FAILED),
+            "no third generic sentence, got {agents:?}"
+        );
+    }
+
+    #[test]
+    fn an_errored_section_names_its_section_once() {
+        // Ticket 1547: verdict, data-problem line and box sentence once
+        // read the same failure three ways. The section name now reads
+        // once (the header stem); the box carries only the short word
+        // plus detail, and the verdict fallback names no section.
+        let mut broken = fixture_doc();
+        broken.needs_you = Some(Section::Error {
+            error: Some("boom".to_string()),
+        });
+        let text = home_lines(
+            &HomeState::default(),
+            Some(&broken),
+            Some("agent-b2"),
+            3,
+            crate::render::Outage::Live { read_s: None },
+            120,
+            40,
+            false,
+            &[],
+            "",
+        )
+        .join("\n");
+        assert_eq!(
+            text.matches("needs you").count(),
+            1,
+            "the section name reads once, got {text:?}"
+        );
+        assert!(
+            !text.contains("needs_you"),
+            "no raw section key reaches the screen, got {text:?}"
+        );
+        assert!(
+            text.contains("Data problem: boom"),
+            "the box carries the detail, got {text:?}"
         );
     }
 
@@ -6872,9 +7046,9 @@ mod tests {
         // At the end the pane is full (no blank rows inside the box)
         // for every peek length 1 to 60 and every pane height: the
         // tail window draws what the head window draws, with exact
-        // counts and nothing below. Off the tail a tracking title
+        // counts and nothing below. Off the top a tracking title
         // reads scrolled with the rows hidden above; `following`
-        // shows only while the tail is visible.
+        // shows at the fresh top and with the tail visible.
         let doc = fixture_doc();
         for len in 1..=60usize {
             let mut peek = vec!["Peek: repo-a#900 worker (following)".to_string()];
@@ -6950,7 +7124,19 @@ mod tests {
                     "{tag}: the tail reads following, got {:?}",
                     tail.peek_title
                 );
-                // Off the tail a tracking pane reads scrolled with
+                // The fresh top reads following until the person
+                // scrolls, even with a cut tail: no scroll means no
+                // scrolled title.
+                let (head_above, head_below) = parse_counts(&border_of(&head));
+                if head_below > 0 {
+                    assert!(
+                        head.peek_title.contains("(following)"),
+                        "{tag}: the fresh top reads following, got {:?}",
+                        head.peek_title
+                    );
+                    assert_eq!(head_above, 0, "{tag}: nothing hides above the fresh top");
+                }
+                // Off the top a tracking pane reads scrolled with
                 // its offset: below names the cut rows, so following
                 // never shows there.
                 let mid = build(len / 2);
@@ -6965,6 +7151,107 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_parked_tail_request_frames_as_the_tail() {
+        // Ticket 1547 re-review finding: `on_fetched` parks
+        // `usize::MAX` while a `G` tail request waits out its retarget
+        // fetch. The frame must window-clamp that raw offset onto the
+        // tail: slicing with `min(len)` reads past the end and draws
+        // an empty peek pane on Home until the next scroll key.
+        let doc = fixture_doc();
+        let mut peek = vec!["Peek: repo-a#900 worker (following)".to_string()];
+        peek.extend((0..20).map(|n| format!("19:40:{n:02} tail line {n}")));
+        let state = HomeState {
+            focus: Pane::Peek,
+            ..HomeState::default()
+        };
+        let build = |scroll: usize| {
+            home_frame_with_scroll(
+                &state,
+                Some(&doc),
+                None,
+                3,
+                crate::render::Outage::Live { read_s: None },
+                120,
+                40,
+                false,
+                &peek,
+                scroll,
+                "",
+            )
+        };
+        let head = build(0);
+        assert!(!head.peek_title.is_empty(), "the peek pane draws at 120x40");
+        let end = crate::peek::clamp_visible(
+            usize::MAX,
+            peek.len().saturating_sub(1),
+            head.peek_visible.max(1),
+        );
+        let raw = build(usize::MAX);
+        let tail = build(end);
+        assert_eq!(
+            table_rows(&raw, TableTag::Peek),
+            table_rows(&tail, TableTag::Peek),
+            "a raw parked tail windows onto the tail"
+        );
+        assert!(
+            !table_rows(&raw, TableTag::Peek).is_empty(),
+            "the tail draws rows, never an empty pane"
+        );
+        assert!(
+            raw.peek_title.contains("(following)"),
+            "the visible tail reads following, got {:?}",
+            raw.peek_title
+        );
+    }
+
+    #[test]
+    fn a_fresh_retarget_frames_following_with_a_cut_tail() {
+        // A retarget fetch landing at zero opens at the top: the
+        // frame keeps `following` with a cut tail until the person
+        // scrolls, never `scrolled` with zero above.
+        let doc = fixture_doc();
+        let mut peek = vec!["Peek: repo-a#900 worker (following)".to_string()];
+        peek.extend((0..20).map(|n| format!("19:40:{n:02} tail line {n}")));
+        let state = HomeState {
+            focus: Pane::Peek,
+            ..HomeState::default()
+        };
+        let frame = home_frame_with_scroll(
+            &state,
+            Some(&doc),
+            None,
+            3,
+            crate::render::Outage::Live { read_s: None },
+            120,
+            40,
+            false,
+            &peek,
+            0,
+            "",
+        );
+        assert!(
+            !frame.peek_title.is_empty(),
+            "the peek pane draws at 120x40"
+        );
+        let border = frame
+            .body
+            .iter()
+            .flat_map(|line| line.halves.iter())
+            .find(|half| half.table == TableTag::Peek && half.role == LineRole::Border)
+            .expect("the peek box closes")
+            .text
+            .clone();
+        let (above, below) = parse_counts(&border);
+        assert!(below > 0, "setup: the fresh top cuts the tail");
+        assert_eq!(above, 0, "nothing hides above the fresh top");
+        assert!(
+            frame.peek_title.contains("(following)"),
+            "the fresh top reads following, got {:?}",
+            frame.peek_title
+        );
     }
 
     #[test]
@@ -7873,6 +8160,7 @@ mod tests {
                 ..HomeState::default()
             };
             app.peek.shown = Some(crate::peek::PeekTarget {
+                id: String::new(),
                 repo: "repo-b".to_string(),
                 number: 7,
                 role: Some("worker".to_string()),

@@ -9,6 +9,9 @@ a due date:
 
     uv run --locked python scripts/gen_releases_table.py
 
+When a milestone opens or retitles, add its scope to `scope_of` below:
+unknown titles render a blank Scope cell and fail `--check` by name.
+
 With `--check` it exits nonzero and names the drift instead of writing.
 The repository (owner and name) is read from the checkout, so the doc
 never carries it.
@@ -44,7 +47,11 @@ def fetch_milestones():
 
 
 def scope_of(title):
-    """The one-line scope each milestone row carries, keyed by title."""
+    """The one-line scope each milestone row carries, keyed by title.
+
+    Extend this map for every new or retitled milestone: an unknown
+    title renders a blank Scope cell and fails `--check` by name.
+    """
     scopes = {
         "v0.2.0 Safe and cheap": "safe and cheap passes",
         "v0.3.0 Visible": "the visible dashboard",
@@ -134,10 +141,17 @@ def main(argv=None):
         )
         raise SystemExit(4)
     milestones = fetch_milestones()
-    for title in unknown_titles(milestones):
+    unknowns = unknown_titles(milestones)
+    for title in unknowns:
         print(f"warning: no scope for milestone {title!r}; add it to scope_of", file=sys.stderr)
     rendered = render(milestones)
     if args.check:
+        if unknowns:
+            names = ", ".join(repr(title) for title in unknowns)
+            raise SystemExit(
+                f"docs/30-releases.md has milestones with no scope entry: {names}; "
+                "add them to scope_of in scripts/gen_releases_table.py"
+            )
         if without_date(table_in(text)) != without_date(rendered):
             raise SystemExit(
                 "docs/30-releases.md milestone table drifted; run scripts/gen_releases_table.py"
