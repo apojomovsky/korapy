@@ -138,8 +138,9 @@ fn recheck_version(
             Effect::Quit(code) => quit = Some(code),
             // T3 owns peek fetching; a version answer never re-emits
             // a version fetch, and deeper re-checks wait for the next
-            // worker poll.
-            Effect::FetchPeek { .. } | Effect::FetchVersion => {}
+            // worker poll. A yank never arises here either: only a
+            // keypress emits it, and the loop below performs those.
+            Effect::FetchPeek { .. } | Effect::FetchVersion | Effect::Yank(_) => {}
         }
     }
     *etag_slot.lock().unwrap() = app.etag.clone();
@@ -591,6 +592,7 @@ fn run_plain(client: &Client, ascii: bool, theme: Theme, auto_theme: Theme, poll
         footer: Some(Footer::Waiting {
             addr: client.addr().to_string(),
         }),
+        server_addr: client.addr().to_string(),
         poll_s,
         ascii,
         auto_ascii: theme::auto_ascii(),
@@ -700,6 +702,7 @@ fn main() {
         footer: Some(Footer::Waiting {
             addr: client.addr().to_string(),
         }),
+        server_addr: client.addr().to_string(),
         poll_s: config.poll_s,
         ascii: config.ascii,
         auto_ascii,
@@ -863,6 +866,17 @@ fn main() {
                     // Wake the worker so the parked refresh is picked
                     // up at once instead of waiting out the slice.
                     let _ = wake_tx.send(());
+                }
+                // `y` copies the dashboard URL through OSC 52,
+                // straight to the terminal the loop already draws on.
+                // A terminal that refuses the sequence ignores it;
+                // the prompt-row flash carries the same URL either way.
+                Effect::Yank(url) => {
+                    use std::io::Write;
+                    let sequence = korapy_tui::terminal::osc52_copy(url);
+                    let mut stdout = std::io::stdout();
+                    let _ = stdout.write_all(sequence.as_bytes());
+                    let _ = stdout.flush();
                 }
             }
             i += 1;
@@ -1123,6 +1137,7 @@ mod tests {
             footer: Some(Footer::Waiting {
                 addr: client.addr().to_string(),
             }),
+            server_addr: client.addr().to_string(),
             poll_s: constants::POLL_S_DEFAULT,
             ..Default::default()
         };

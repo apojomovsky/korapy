@@ -30,8 +30,8 @@ read twin shows what the write would do.
    state and the move. Apply the plain moves only; leave tangled
    cards for a worker ticket.
 4. Plan: `korapy drive --plan --json` names one reason per ticket.
-   `korapy why REPO N --json` explains one stuck ticket from local
-   state only.
+   `korapy why REPO N --json` explains one stuck ticket from the
+   plan gate and local state.
 5. Health: `korapy agent list --json`, `korapy snapshot --json`,
    `korapy quota --json` and `korapy doctor --json` show agents,
    host, quota and prerequisites. `korapy verbs --json` lists every
