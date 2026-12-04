@@ -562,7 +562,12 @@ function tileNote(stage, tickets, nowMs) {
 }
 
 // The pipeline summary: per project, counts per stage. Each cell links
-// to the Tickets view filtered to that stage.
+// to the Tickets view filtered to that stage. The counts are the
+// server's pipeline section, computed once over the tickets rows;
+// the ticket rows below only feed the tile notes, never the counts.
+// Without the section the pane reads no counts, like the terminal:
+// the web never counts rows itself, so no count shows that the
+// server did not send.
 function pipelineSection(doc, nowMs, needsByRef) {
   const section = document.createElement("section");
   section.setAttribute("class", "card");
@@ -577,8 +582,25 @@ function pipelineSection(doc, nowMs, needsByRef) {
   section.appendChild(head);
   const rows = sectionOk(doc, "tickets");
   const tickets = Array.isArray(rows) ? rows.filter((row) => row && typeof row === "object") : null;
+  const pipeline = sectionOk(doc, "pipeline");
+  const counts =
+    pipeline &&
+    typeof pipeline === "object" &&
+    pipeline.by_project &&
+    typeof pipeline.by_project === "object"
+      ? pipeline.by_project
+      : null;
+  if (counts === null) {
+    section.appendChild(textEl("p", "Pipeline counts not reported.", "t3"));
+    return section;
+  }
   const capacity = sectionOk(doc, "capacity");
   const projects = new Set();
+  for (const name of Object.keys(counts)) {
+    if (typeof name === "string" && name) {
+      projects.add(name);
+    }
+  }
   if (tickets !== null) {
     for (const row of tickets) {
       if (typeof row.project === "string" && row.project) {
@@ -615,6 +637,13 @@ function pipelineSection(doc, nowMs, needsByRef) {
         tickets === null
           ? []
           : tickets.filter((row) => row.project === project && row.stage === stage);
+      const sent =
+        counts[project] &&
+        typeof counts[project] === "object" &&
+        typeof counts[project][stage] === "number"
+          ? counts[project][stage]
+          : null;
+      const n = sent === null ? "not reported" : String(sent);
       const tile = document.createElement("a");
       tile.setAttribute("class", "tile");
       tile.setAttribute("data-stage", stageName(stage));
@@ -622,7 +651,7 @@ function pipelineSection(doc, nowMs, needsByRef) {
         "href",
         "#/tickets?project=" + encodeURIComponent(project) + "&stage=" + encodeURIComponent(stage),
       );
-      if (cell.length === 0) {
+      if (sent === 0) {
         tile.setAttribute("data-tone", "idle");
       } else if (stage === "merged") {
         tile.setAttribute("data-tone", "ok");
@@ -635,7 +664,7 @@ function pipelineSection(doc, nowMs, needsByRef) {
           tile.setAttribute("data-tone", "you");
         }
       }
-      tile.appendChild(textEl("span", String(cell.length), "tile__n"));
+      tile.appendChild(textEl("span", String(n), "tile__n"));
       const note = tickets === null ? "" : tileNote(stage, cell, nowMs);
       if (note) {
         tile.appendChild(textEl("span", note, "tile__note"));

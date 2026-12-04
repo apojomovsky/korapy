@@ -284,6 +284,17 @@ pub struct Verdict {
     pub held: Option<u32>,
 }
 
+/// One decision option from the server's Options-block parse.
+#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+pub struct DecisionOption {
+    #[serde(default)]
+    pub number: Option<i64>,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub recommended: Option<bool>,
+}
+
 /// One needs-you item in the order sent.
 #[derive(Debug, Clone, Deserialize, PartialEq, Default)]
 pub struct NeedsYouItem {
@@ -303,6 +314,15 @@ pub struct NeedsYouItem {
     pub since: Option<f64>,
     #[serde(default)]
     pub link: Option<String>,
+    /// The parsed Options block on decision items, in block order;
+    /// empty on label-sourced decisions and on every other kind.
+    /// Absent on older schemas.
+    #[serde(default)]
+    pub options: Vec<DecisionOption>,
+    /// Data problems the block carried (an extra recommended marker,
+    /// options past the sixth): empty when the block parsed clean.
+    #[serde(default)]
+    pub options_problems: Vec<String>,
 }
 
 /// The `needs_you` section: items plus the verdict.
@@ -488,6 +508,12 @@ pub struct Snapshot {
     pub drive: Option<Section<serde_json::Value>>,
     #[serde(default)]
     pub tickets: Option<Section<serde_json::Value>>,
+    /// The pipeline counts (schema 12): the stage totals plus the
+    /// per-project counts, computed once on the server. Absent on
+    /// older schemas; the error variant when the tickets rows never
+    /// built.
+    #[serde(default)]
+    pub pipeline: Option<Section<serde_json::Value>>,
     #[serde(default)]
     pub projects: Option<Section<serde_json::Value>>,
     #[serde(default)]
@@ -522,6 +548,7 @@ impl Snapshot {
             "disk" => matches!(self.disk, Some(Section::Error { .. })),
             "drive" => matches!(self.drive, Some(Section::Error { .. })),
             "tickets" => matches!(self.tickets, Some(Section::Error { .. })),
+            "pipeline" => matches!(self.pipeline, Some(Section::Error { .. })),
             "projects" => matches!(self.projects, Some(Section::Error { .. })),
             "needs_you" => matches!(self.needs_you, Some(Section::Error { .. })),
             _ => false,
@@ -685,6 +712,7 @@ mod tests {
             "disk",
             "drive",
             "tickets",
+            "pipeline",
             "projects",
             "needs_you",
         ] {
