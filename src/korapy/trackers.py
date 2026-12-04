@@ -588,7 +588,16 @@ def _paced_over(transport, priority=gh.LOOP_PRIORITY, caller="drive"):
     return run
 
 
-def _selected_run(variant, resolved, *, etags=None, carried=None, rest_budget=None, caller="drive"):
+def _selected_run(
+    variant,
+    resolved,
+    *,
+    etags=None,
+    carried=None,
+    rest_budget=None,
+    caller="drive",
+    priority=gh.LOOP_PRIORITY,
+):
     """The tracker's `run` seam for one entry: the transport, or None.
 
     None keeps the caller default (the `gh` subprocess runner): the
@@ -608,7 +617,10 @@ def _selected_run(variant, resolved, *, etags=None, carried=None, rest_budget=No
     too, since its poll spends the shared bucket past the slice
     otherwise. `caller` is the call-log tag the
     paced labels runner logs (board mode tags `board` at its own
-    sites). The import stays local: this
+    sites). `priority` is the bucket class the labels runner draws
+    (loop for the drive pass's own trackers, agent for the operator
+    verbs that spend the reserve); board mode ignores it, the way it
+    ignores `caller`. The import stays local: this
     module loads under `settings`, so a top-level transport import
     would cycle.
     """
@@ -616,7 +628,7 @@ def _selected_run(variant, resolved, *, etags=None, carried=None, rest_budget=No
 
     if not ghtransport.http_selected(resolved):
         if variant == "labels":
-            runner = functools.partial(paced_run_with_reset_wait, caller=caller)
+            runner = functools.partial(paced_run_with_reset_wait, caller=caller, priority=priority)
             if rest_budget is None:
                 return runner
             # The paced labels runner spends the shared bucket but
@@ -641,7 +653,7 @@ def _selected_run(variant, resolved, *, etags=None, carried=None, rest_budget=No
         carried = rest_budget.wrap(carried, count_graphql=variant == "board")
     if variant == "board":
         return carried
-    return _paced_over(carried, caller=caller)
+    return _paced_over(carried, priority, caller=caller)
 
 
 def _agent_run(args, caller="github", **kwargs):
@@ -713,7 +725,16 @@ def production_rate_limit(*, run=None) -> dict:
 
 
 def production_trackers(
-    root, names, *, git, entries=None, etags=None, carried=None, rest_budget=None, caller="drive"
+    root,
+    names,
+    *,
+    git,
+    entries=None,
+    etags=None,
+    carried=None,
+    rest_budget=None,
+    caller="drive",
+    priority=gh.LOOP_PRIORITY,
 ) -> tuple[dict[str, RepoTracker], str | None]:
     """``({entry name: RepoTracker}, None)`` for one ops root, or ``({}, problem)``.
 
@@ -734,7 +755,10 @@ def production_trackers(
     entry's runner, so the pass's REST spend lands on one budget.
     ``caller`` is the call-log tag the paced labels runner logs (the
     drive pass reads as ``drive``); board mode tags ``board`` at its
-    own sites.
+    own sites. ``priority`` is the bucket class the labels runners
+    draw: the drive pass keeps the loop default, while the operator
+    verbs (`sync`, `mirror`, `profile`, `decision`) name the agent
+    class, spending the reserve the loop's own reads stop at.
     """
     from korapy import settings, syncli
     from korapy.github import transport as ghtransport
@@ -770,6 +794,7 @@ def production_trackers(
                     carried=shared,
                     rest_budget=rest_budget,
                     caller=caller,
+                    priority=priority,
                 ),
             )
         except (ValueError, settings.SettingsError) as err:

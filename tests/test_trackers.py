@@ -584,6 +584,36 @@ class AgentPriorityWiringTest(unittest.TestCase):
             run(["api", "x"])
         self.assertEqual(seen, [gh.LOOP_PRIORITY])
 
+    def test_selected_run_honors_an_explicit_agent_priority(self):
+        from korapy.github import transport as ghtransport
+
+        seen = {}
+
+        def paced(args, **kwargs):
+            seen.update(kwargs)
+            return "{}"
+
+        with mock.patch.object(ghtransport, "http_selected", return_value=False):
+            with mock.patch.object(trackers, "paced_run_with_reset_wait", side_effect=paced):
+                run = trackers._selected_run("labels", object(), priority=gh.AGENT_PRIORITY)
+        run(["api", "repos/acme/app/issues"])
+        self.assertEqual(seen.get("priority"), gh.AGENT_PRIORITY)
+
+    def test_selected_run_defaults_to_the_loop_class(self):
+        from korapy.github import transport as ghtransport
+
+        seen = {}
+
+        def paced(args, **kwargs):
+            seen.update(kwargs)
+            return "{}"
+
+        with mock.patch.object(ghtransport, "http_selected", return_value=False):
+            with mock.patch.object(trackers, "paced_run_with_reset_wait", side_effect=paced):
+                run = trackers._selected_run("labels", object())
+        run(["api", "repos/acme/app/issues"])
+        self.assertEqual(seen.get("priority"), gh.LOOP_PRIORITY)
+
 
 class CallerTagWiringTest(unittest.TestCase):
     """Each production runner tags its own caller.

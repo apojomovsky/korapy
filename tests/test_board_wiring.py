@@ -616,6 +616,72 @@ class ProductionTrackersTest(WiringCase):
         self.assertEqual(sorted(item.labels), ["priority:high", "ready"])
         self.assertEqual(seen.get("caller"), "drive")
 
+    def test_labels_runner_draws_the_agent_share_when_asked(self):
+        from korapy.github import gh
+        from korapy.github import transport as ghtransport
+
+        seen = {}
+
+        def paced(args, **kwargs):
+            seen.update(kwargs)
+            return json.dumps(item_payload(7))
+
+        with mock.patch.object(ghtransport, "http_selected", return_value=True):
+            with mock.patch.object(
+                ghtransport, "HttpTransport", return_value=lambda args, **kwargs: "{}"
+            ):
+                with mock.patch.object(trackers, "paced_run_with_reset_wait", side_effect=paced):
+                    mapping, problem = trackers.production_trackers(
+                        self.root, ["app"], git=self.git, priority=gh.AGENT_PRIORITY
+                    )
+                    self.assertIsNone(problem)
+                    item = mapping["app"].tracker.item("acme/app", 7)
+        self.assertEqual(sorted(item.labels), ["priority:high", "ready"])
+        self.assertEqual(seen.get("priority"), gh.AGENT_PRIORITY)
+
+    def test_labels_runner_defaults_to_the_loop_share(self):
+        from korapy.github import gh
+        from korapy.github import transport as ghtransport
+
+        seen = {}
+
+        def paced(args, **kwargs):
+            seen.update(kwargs)
+            return json.dumps(item_payload(7))
+
+        with mock.patch.object(ghtransport, "http_selected", return_value=True):
+            with mock.patch.object(
+                ghtransport, "HttpTransport", return_value=lambda args, **kwargs: "{}"
+            ):
+                with mock.patch.object(trackers, "paced_run_with_reset_wait", side_effect=paced):
+                    mapping, problem = trackers.production_trackers(
+                        self.root, ["app"], git=self.git
+                    )
+                    self.assertIsNone(problem)
+                    item = mapping["app"].tracker.item("acme/app", 7)
+        self.assertEqual(sorted(item.labels), ["priority:high", "ready"])
+        self.assertEqual(seen.get("priority"), gh.LOOP_PRIORITY)
+
+    def test_labels_runner_without_http_draws_the_agent_share_when_asked(self):
+        from korapy.github import gh
+        from korapy.github import transport as ghtransport
+
+        seen = {}
+
+        def paced(args, **kwargs):
+            seen.update(kwargs)
+            return json.dumps(item_payload(7))
+
+        with mock.patch.object(ghtransport, "http_selected", return_value=False):
+            with mock.patch.object(trackers, "paced_run_with_reset_wait", side_effect=paced):
+                mapping, problem = trackers.production_trackers(
+                    self.root, ["app"], git=self.git, priority=gh.AGENT_PRIORITY
+                )
+                self.assertIsNone(problem)
+                item = mapping["app"].tracker.item("acme/app", 7)
+        self.assertEqual(sorted(item.labels), ["priority:high", "ready"])
+        self.assertEqual(seen.get("priority"), gh.AGENT_PRIORITY)
+
     def test_rest_budget_stops_board_per_item_reads(self):
         """A spent pass budget stops the board poll's per-item REST reads.
 

@@ -42,6 +42,7 @@ def _holder_and_generation(coord, coord_root):
 def cmd_record(args, *, tracker_factory=None, coord_root=None, now=None) -> int:
     from korapy import coord, reviewrecord, settings, syncli, trackers
     from korapy import tracker as iface
+    from korapy.github import gh
 
     root = settings.find_root(os.getcwd())
     if root is None:
@@ -53,7 +54,9 @@ def cmd_record(args, *, tracker_factory=None, coord_root=None, now=None) -> int:
         _err(f"korapy decision record: {err}")
         return USAGE
     factory = tracker_factory if tracker_factory is not None else trackers.production_trackers
-    mapping, problem = factory(root, [ticket_repo], git=syncli._git)
+    # The decision write is productive, so it draws the agent class,
+    # spending the reserve the loop's own reads stop at.
+    mapping, problem = factory(root, [ticket_repo], git=syncli._git, priority=gh.AGENT_PRIORITY)
     if problem is not None:
         _err(f"korapy decision record: {problem}")
         return USAGE
