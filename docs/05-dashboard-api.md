@@ -261,15 +261,18 @@ detail `#/t/<repo>/<n>`, the agent pane `#/a/<id>`, or `#/limits` for
 limits and doctor rows). Decision items also carry `options` (the
 parsed `Options:` block as a list of `{number, text, recommended}`,
 empty on label-sourced decisions) and `options_problems` (the
-block's data problems: an extra `(recommended)` marker, options past
-the sixth; empty when the block parsed clean).
+block's data problems: a skipped line, an empty option, an extra
+`(recommended)` marker, options past the sixth; empty when the block
+parsed clean).
 
 The kinds, each from local evidence only, never a GitHub call:
 
 - `decision`: an open ticket with an Options block (an `Options:` line
   followed by numbered options, with a `(recommended)` marker when the
-  author names one; the block scans the body, then the ticket's
-  comments, first block wins, parsed once by `needsyou.parse_options`)
+  author names one; the block scans the body, first block wins, parsed
+  once by `needsyou.parse_options`, which also reads comment bodies
+  for callers that pass them, though the snapshot stays offline and
+  reads the body only)
   or the needs-decision label. The loop will not
   start it; only the human's answer moves it.
 - `agent-lost`: a stale registry entry (the process is gone, no exit

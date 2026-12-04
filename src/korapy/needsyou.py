@@ -91,14 +91,15 @@ def clean_text(text):
 
 
 def _block_lines(text):
-    """The consecutive option lines after the first Options header.
+    """The lines after the first Options header up to the blank line.
 
     `(lines, started)`: `started` is whether any line read `Options:`
-    (case-insensitive); `lines` are the numbered lines (`1.` or `1)`)
-    that follow it up to the first blank or non-option line, like the
-    decision protocol in `AGENTS.md` writes them. No header, or a
-    header with no option lines, reads `([], False)`, never a
-    zero-option decision.
+    (case-insensitive); `lines` are the non-blank lines that follow it
+    up to the first blank line, like the decision protocol in `AGENTS.md`
+    writes them. Non-option lines stay in the list so the parser can
+    report each one instead of aborting the block on the first bad
+    line. No header, or a header with no lines after it, reads
+    `([], False)`, never a zero-option decision.
     """
     found = None
     for line in text.splitlines():
@@ -106,7 +107,7 @@ def _block_lines(text):
             if _OPTION_HEADER.match(line):
                 found = []
             continue
-        if not line.strip() or not _OPTION_LINE.match(line):
+        if not line.strip():
             break
         found.append(line)
     if not found:
@@ -124,10 +125,12 @@ def parse_options(*texts):
     as a comment counts when the body has none. `text` is the option
     words with the `(recommended)` marker removed and control bytes
     stripped through `clean_text`; `number` is the written number.
-    At most `MAX_OPTIONS` lines list: extras drop out and the drop is
-    reported. The first `(recommended)` marker wins; each extra marker
-    is reported. `problems` names each report; a clean block reads no
-    problems, and no block anywhere reads `([], [])`.
+    A line with no option text lists nothing and is reported, so one
+    empty line can never ship an empty option. At most `MAX_OPTIONS`
+    options list: extras drop out and the drop is reported. The first
+    `(recommended)` marker wins; each extra marker is reported.
+    `problems` names each report; a clean block reads no problems,
+    and no block anywhere reads `([], [])`.
     """
     for text in texts:
         if not isinstance(text, str) or not text:
@@ -138,14 +141,21 @@ def parse_options(*texts):
         options = []
         problems = []
         winners = 0
-        for line in lines:
-            if len(options) >= MAX_OPTIONS:
-                continue
+        valid = 0
+        for index, line in enumerate(lines, 1):
             match = _OPTION_LINE.match(line)
             if match is None:
+                problems.append(f"line {index} is not a numbered option; ignored")
                 continue
             number = int(match.group(1))
             raw = match.group(2)
+            words = clean_text(_RECOMMENDED.sub("", raw)).strip()
+            if not words:
+                problems.append(f"option {number} has no text; ignored")
+                continue
+            valid += 1
+            if valid > MAX_OPTIONS:
+                continue
             recommended = bool(_RECOMMENDED.search(raw))
             if recommended:
                 winners += 1
@@ -157,11 +167,11 @@ def parse_options(*texts):
             options.append(
                 {
                     "number": number,
-                    "text": clean_text(_RECOMMENDED.sub("", raw)).strip(),
+                    "text": words,
                     "recommended": recommended,
                 }
             )
-        dropped = len(lines) - len(options)
+        dropped = valid - len(options)
         if dropped:
             word = "option" if dropped == 1 else "options"
             problems.append(f"{dropped} {word} past the first {MAX_OPTIONS} ignored")
@@ -716,8 +726,11 @@ def gather(*, store=None, project_by_repo=None, comments_for=None):
     `comments_for(repo, number)` reads one ticket's comment bodies
     oldest first (None reads no comments: the snapshot stays offline
     and a block a maintainer posted as a comment waits for a caller
-    that can read it). The Options block scans the body, then the
-    comments, and the first block wins. Only open
+    that can read it). A `comments_for` throw propagates, and a
+    wrong-typed return raises, so a future wiring breaks closed as a
+    section error instead of silently reading the body only. The
+    Options block scans the body, then the comments, and the first
+    block wins. Only open
     tickets list: a closed ticket with the label is decided already. A
     tracker repo two projects drive reads as the first project by
     name, so no decision double-counts. `failed_checks` reads empty:
@@ -753,12 +766,13 @@ def gather(*, store=None, project_by_repo=None, comments_for=None):
         labels = issue.labels if isinstance(issue.labels, list) else []
         bodies = [issue.body]
         if comments_for is not None:
-            try:
-                comments = comments_for(issue.repo, issue.number)
-            except Exception:
-                comments = ()
-            if isinstance(comments, (list, tuple)):
-                bodies.extend(comments)
+            comments = comments_for(issue.repo, issue.number)
+            if not isinstance(comments, (list, tuple)):
+                raise TypeError(
+                    "comments_for must return a list or tuple of comment bodies, "
+                    f"got {type(comments).__name__} for {issue.repo}#{issue.number}"
+                )
+            bodies.extend(comments)
         options, problems = parse_options(*bodies)
         source = None
         if options:

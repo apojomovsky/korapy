@@ -565,8 +565,9 @@ function tileNote(stage, tickets, nowMs) {
 // to the Tickets view filtered to that stage. The counts are the
 // server's pipeline section, computed once over the tickets rows;
 // the ticket rows below only feed the tile notes, never the counts.
-// Without the section (a saved older document) the rows stand in,
-// exactly as before.
+// Without the section the pane reads no counts, like the terminal:
+// the web never counts rows itself, so no count shows that the
+// server did not send.
 function pipelineSection(doc, nowMs, needsByRef) {
   const section = document.createElement("section");
   section.setAttribute("class", "card");
@@ -589,13 +590,15 @@ function pipelineSection(doc, nowMs, needsByRef) {
     typeof pipeline.by_project === "object"
       ? pipeline.by_project
       : null;
+  if (counts === null) {
+    section.appendChild(textEl("p", "Pipeline counts not reported.", "t3"));
+    return section;
+  }
   const capacity = sectionOk(doc, "capacity");
   const projects = new Set();
-  if (counts !== null) {
-    for (const name of Object.keys(counts)) {
-      if (typeof name === "string" && name) {
-        projects.add(name);
-      }
+  for (const name of Object.keys(counts)) {
+    if (typeof name === "string" && name) {
+      projects.add(name);
     }
   }
   if (tickets !== null) {
@@ -635,13 +638,12 @@ function pipelineSection(doc, nowMs, needsByRef) {
           ? []
           : tickets.filter((row) => row.project === project && row.stage === stage);
       const sent =
-        counts !== null &&
         counts[project] &&
         typeof counts[project] === "object" &&
         typeof counts[project][stage] === "number"
           ? counts[project][stage]
           : null;
-      const n = sent === null ? cell.length : sent;
+      const n = sent === null ? "not reported" : String(sent);
       const tile = document.createElement("a");
       tile.setAttribute("class", "tile");
       tile.setAttribute("data-stage", stageName(stage));
@@ -649,7 +651,7 @@ function pipelineSection(doc, nowMs, needsByRef) {
         "href",
         "#/tickets?project=" + encodeURIComponent(project) + "&stage=" + encodeURIComponent(stage),
       );
-      if (n === 0) {
+      if (sent === 0) {
         tile.setAttribute("data-tone", "idle");
       } else if (stage === "merged") {
         tile.setAttribute("data-tone", "ok");

@@ -176,7 +176,32 @@ class ParseOptions(unittest.TestCase):
         self.assertEqual(needsyou.parse_options(""), ([], []))
         self.assertEqual(needsyou.parse_options(None), ([], []))
         self.assertEqual(needsyou.parse_options("Options:\n"), ([], []))
-        self.assertEqual(needsyou.parse_options("Options:\nnotes, not options\n"), ([], []))
+
+    def test_a_block_of_prose_reports_each_line(self):
+        options, problems = needsyou.parse_options("Options:\nnotes, not options\n")
+        self.assertEqual(options, [])
+        self.assertEqual(problems, ["line 1 is not a numbered option; ignored"])
+
+    def test_a_malformed_line_is_skipped_and_reported(self):
+        options, problems = needsyou.parse_options("Options:\n1. \n2. real choice\n")
+        self.assertEqual(
+            options,
+            [{"number": 2, "text": "real choice", "recommended": False}],
+        )
+        self.assertEqual(problems, ["line 1 is not a numbered option; ignored"])
+
+    def test_a_block_survives_prose_before_the_blank_line(self):
+        options, problems = needsyou.parse_options("Options:\n1. disk\nplease answer\n2. memory\n")
+        self.assertEqual(
+            [option["text"] for option in options],
+            ["disk", "memory"],
+        )
+        self.assertEqual(problems, ["line 2 is not a numbered option; ignored"])
+
+    def test_an_empty_option_is_rejected_and_reported(self):
+        options, problems = needsyou.parse_options("Options:\n1. (recommended)\n")
+        self.assertEqual(options, [])
+        self.assertEqual(problems, ["option 1 has no text; ignored"])
 
     def test_more_than_six_lines_keeps_the_first_six(self):
         body = "Options:\n" + "".join(f"{number}. choice {number}\n" for number in range(1, 9))
@@ -239,6 +264,91 @@ class ParseOptions(unittest.TestCase):
                 {"number": 2, "text": "memory", "recommended": False},
             ],
         )
+
+
+class CleanTextContract(unittest.TestCase):
+    """`needsyou.clean_text` strips what the web `cleanText` drops.
+
+    The server pre-strips, so both displays agree today; this test
+    pins the two literals against each other so the next edit cannot
+    silently split server text from displayed text.
+    """
+
+    @staticmethod
+    def _points(class_src):
+        """The codepoints one `[...]` character class matches. Pure."""
+        import re
+
+        tokens: list[tuple[str, int]] = []
+        pos = 0
+        while pos < len(class_src):
+            char = class_src[pos]
+            if char == "\\":
+                match = re.match(r"\\(?:x([0-9a-fA-F]{2})|u([0-9a-fA-F]{4})|(.).)", class_src[pos:])
+                assert match is not None, class_src[pos:]
+                if match.group(1) is not None:
+                    tokens.append(("cp", int(match.group(1), 16)))
+                elif match.group(2) is not None:
+                    tokens.append(("cp", int(match.group(2), 16)))
+                else:
+                    tokens.append(("cp", ord(match.group(3))))
+                pos += match.end()
+            elif char == "-":
+                tokens.append(("dash", 0))
+                pos += 1
+            else:
+                tokens.append(("cp", ord(char)))
+                pos += 1
+        out = set()
+        pos = 0
+        while pos < len(tokens):
+            if (
+                tokens[pos][0] == "cp"
+                and pos + 2 < len(tokens)
+                and tokens[pos + 1][0] == "dash"
+                and tokens[pos + 2][0] == "cp"
+            ):
+                out.update(range(tokens[pos][1], tokens[pos + 2][1] + 1))
+                pos += 3
+            elif tokens[pos][0] == "cp":
+                out.add(tokens[pos][1])
+                pos += 1
+            else:
+                raise AssertionError(f"stray dash in cleaner class: {class_src!r}")
+        return out
+
+    def test_the_server_and_web_cleaners_cover_the_same_ranges(self):
+        import re
+
+        fmt = (
+            Path(__file__).resolve().parent.parent / "src" / "korapy" / "web" / "fmt.js"
+        ).read_text(encoding="utf-8")
+        match = re.search(r"function cleanText\(value\) \{.*?/\[(.*?)\]/g", fmt, re.S)
+        self.assertIsNotNone(match, "web cleanText character class")
+        assert match is not None
+        pattern = needsyou._CLEAN_RE.pattern
+        self.assertTrue(pattern.startswith("[") and pattern.endswith("]"))
+        self.assertEqual(self._points(match.group(1)), self._points(pattern[1:-1]))
+
+    def test_hostile_controls_strip_on_both_sides(self):
+        for point in (0x00, 0x07, 0x1B, 0x7F, 0x80, 0x9F, 0x202E, 0x200F):
+            self.assertEqual(needsyou.clean_text(f"a{chr(point)}b"), "ab", hex(point))
+        fmt = (
+            Path(__file__).resolve().parent.parent / "src" / "korapy" / "web" / "fmt.js"
+        ).read_text(encoding="utf-8")
+        for snippet in (
+            "\\u0000-\\u0008",
+            "\\u000B",
+            "\\u000C",
+            "\\u000E-\\u001F",
+            "\\u007F",
+            "\\u0080-\\u009F",
+            "\\u202A-\\u202E",
+            "\\u2066-\\u2069",
+            "\\u200E",
+            "\\u200F",
+        ):
+            self.assertIn(snippet, fmt, snippet)
 
 
 class LimitCodes(unittest.TestCase):
@@ -1060,6 +1170,29 @@ class GatherComments(unittest.TestCase):
             project_by_repo={"owner/repo-a": "proj-a"},
         )
         self.assertEqual(found["decisions"], [])
+
+    def test_a_throwing_comment_reader_propagates(self):
+        from korapy import needsyou
+
+        def comments_for(repo, number):
+            raise RuntimeError("tracker unreachable")
+
+        with self.assertRaises(RuntimeError):
+            needsyou.gather(
+                store=self.store("Options:\n1. body choice\n"),
+                project_by_repo={"owner/repo-a": "proj-a"},
+                comments_for=comments_for,
+            )
+
+    def test_a_wrong_typed_comment_return_raises(self):
+        from korapy import needsyou
+
+        with self.assertRaises(TypeError):
+            needsyou.gather(
+                store=self.store("Options:\n1. body choice\n"),
+                project_by_repo={"owner/repo-a": "proj-a"},
+                comments_for=lambda repo, number: "Options:\n1. comment choice\n",
+            )
 
 
 class NeedsYouBuild(unittest.TestCase):

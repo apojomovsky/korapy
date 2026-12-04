@@ -290,6 +290,15 @@ class HomeSourceDiscipline(unittest.TestCase):
         self.assertIn("by_project", body)
         self.assertIn("tileNote(stage, cell, nowMs)", body)
 
+    def test_pipeline_section_never_counts_ticket_rows(self):
+        text = self.text()
+        # One fact, one place: without the pipeline section the pane
+        # reads no counts, like the terminal, instead of counting the
+        # ticket rows itself.
+        body = js_body(text, "function pipelineSection(")
+        self.assertNotIn("cell.length", body)
+        self.assertIn("Pipeline counts not reported.", body)
+
     def test_status_word_comes_from_the_server(self):
         agent = resources.files("korapy").joinpath("web/next/agent.js").read_bytes().decode("utf-8")
         shell = resources.files("korapy").joinpath("web/next/app.js").read_bytes().decode("utf-8")

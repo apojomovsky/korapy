@@ -67,7 +67,9 @@ OK, UNREACHABLE, USAGE = 0, 3, 4
 #: project, so the web dashboard and the terminal read the same field
 #: instead of counting rows themselves. Decision items in `needs_you`
 #: carry `options` (a list of `{number, text, recommended}` from the
-#: one `needsyou.parse_options` parser over the body and comments)
+#: one `needsyou.parse_options` parser over the body; the parser also
+#: reads comment bodies for callers that pass them, but the snapshot
+#: stays offline and reads the body only)
 #: and `options_problems` naming the block's data problems.
 SCHEMA_VERSION = 12
 
