@@ -202,8 +202,55 @@ class AnswerFlowTest(unittest.TestCase):
         with self.assertRaises(answer.UsageError):
             self.do_answer()
 
+    def test_retry_after_label_left_returns_already(self):
+        self.do_answer(option=2)
+        self.fake.by_key[(TRACKER_REPO, NUMBER)] = reading(
+            repo=TRACKER_REPO,
+            number=NUMBER,
+            body=BODY,
+            labels=("ready",),
+            updated_at=1000.0,
+        )
+        second = self.do_answer(option=2)
+        self.assertTrue(second.already)
+        self.assertEqual(second.marker, f"Maintainer answer on {TRACKER_REPO}#{NUMBER}")
+        bodies = self.fake.posted_comments[(TRACKER_REPO, NUMBER)]
+        self.assertEqual(len(bodies), 1)
+
+    def test_marker_wins_over_missing_label_without_reanswer(self):
+        marker = answer.marker_line(TRACKER_REPO, NUMBER)
+        self.fake = fake_tracker(labels=("ready",))
+        self.fake.posted_comments[(TRACKER_REPO, NUMBER)] = [marker + "\n"]
+        result = self.do_answer(option=1)
+        self.assertTrue(result.already)
+        replayed = [call[0] for call in self.fake.calls]
+        self.assertEqual(replayed, ["item", "comments", "remove_label"])
+
+    def test_marker_wins_over_risky_gate_without_confirm(self):
+        self.fake = fake_tracker(labels=("ready", "needs-decision", "security"))
+        marker = answer.marker_line(TRACKER_REPO, NUMBER)
+        self.fake.posted_comments[(TRACKER_REPO, NUMBER)] = [marker + "\n"]
+        result = self.do_answer(message="ship it")
+        self.assertTrue(result.already)
+
     def test_tracker_outage_propagates(self):
         self.fake.item_errors[(TRACKER_REPO, NUMBER)] = iface.TrackerError("down")
+        with self.assertRaises(iface.TrackerError):
+            self.do_answer(option=1)
+
+    def test_comments_outage_propagates(self):
+        self.fake.comments_errors[(TRACKER_REPO, NUMBER)] = iface.TrackerError("down")
+        with self.assertRaises(iface.TrackerError):
+            self.do_answer(option=1)
+        self.assertEqual(self.fake.posted_comments.get((TRACKER_REPO, NUMBER), []), [])
+
+    def test_comment_outage_propagates(self):
+        self.fake.comment_errors[(TRACKER_REPO, NUMBER)] = iface.TrackerError("down")
+        with self.assertRaises(iface.TrackerError):
+            self.do_answer(option=1)
+
+    def test_remove_label_outage_propagates(self):
+        self.fake.remove_errors[(TRACKER_REPO, NUMBER)] = iface.TrackerError("down")
         with self.assertRaises(iface.TrackerError):
             self.do_answer(option=1)
 
@@ -346,6 +393,11 @@ class CliTest(unittest.TestCase):
 
     def test_tracker_outage_is_unreachable(self):
         self.fake.item_errors[(TRACKER_REPO, NUMBER)] = iface.TrackerError("down")
+        code, _, _ = self.run_answer(self.args(option="1"))
+        self.assertEqual(code, 3)
+
+    def test_comments_outage_is_unreachable(self):
+        self.fake.comments_errors[(TRACKER_REPO, NUMBER)] = iface.TrackerError("down")
         code, _, _ = self.run_answer(self.args(option="1"))
         self.assertEqual(code, 3)
 

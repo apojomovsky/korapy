@@ -110,9 +110,11 @@ def answer(
 
     `repo` names the entry for messages; `tracker_repo` is the tracker's
     `owner/name`. `option` is the 1-based Options-block number and
-    `message` the free-text note; at least one is required. A risky
-    label without `confirm` is a `UsageError`; a ticket without
-    `needs-decision` is a `Refused`. A `TrackerError` propagates to the
+    `message` the free-text note; at least one is required. A retry that
+    finds the marker returns `Already` and replays the label removal,
+    even when `needs-decision` already left; only a ticket with no
+    marker and no `needs-decision` is a `Refused`. A risky label without
+    `confirm` is a `UsageError`. A `TrackerError` propagates to the
     caller (exit 3 at the CLI). The next `korapy sync` refreshes the
     ticket from these writes.
     """
@@ -126,6 +128,11 @@ def answer(
     if option is None and note is None:
         raise UsageError("korapy answer needs an option number or -m/--message")
     item = tracker.item(tracker_repo, number)
+    bodies = tracker.comments(tracker_repo, number)
+    marker = marker_line(tracker_repo, number)
+    if _already_answered(bodies, marker):
+        tracker.remove_label(tracker_repo, number, iface.NEEDS_DECISION)
+        return AnswerResult(marker, True)
     labels = list(getattr(item, "labels", None) or ())
     if iface.NEEDS_DECISION not in labels:
         raise Refused(f"{repo}#{number}: no {iface.NEEDS_DECISION} label, nothing to do")
@@ -133,11 +140,6 @@ def answer(
     if risky and not confirm:
         names = ", ".join(sorted({str(name).lower() for name in risky}))
         raise UsageError(f"{repo}#{number} carries {names}: pass --confirm to answer it")
-    bodies = tracker.comments(tracker_repo, number)
-    marker = marker_line(tracker_repo, number)
-    if _already_answered(bodies, marker):
-        tracker.remove_label(tracker_repo, number, iface.NEEDS_DECISION)
-        return AnswerResult(marker, True)
     found = options.find_options(getattr(item, "body", ""), bodies)
     chosen, total = None, None
     if option is not None:
