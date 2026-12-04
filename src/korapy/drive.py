@@ -7476,6 +7476,9 @@ def reclaim_sweep(
     the `hygiene.plan` seams (`entries=None` skips the sweep: an
     unreadable registry proves nothing, while a failed worktree
     listing only keeps that root's rows, like the `disk` plan).
+    A root with due rows re-resolves its live-tag set just before
+    `hygiene.apply`, so a tag that went live since the plan keeps
+    the row with its reason instead of reaching `docker rmi`.
     `resolve_tags(script, checkouts)` runs one image rule's tag
     script; it is required when an image rule exists, and a missing
     seam refuses naming the rule, like the listing seams. `gc_plan`,
@@ -7623,12 +7626,12 @@ def reclaim_sweep(
         )
         notes.extend(plan_notes)
         notes.extend(listing.notes)
-        planned.append((rules, hroots, rows, listing, pairs, live_tags))
+        planned.append((root, rules, hroots, rows, listing, pairs))
     ordered = (
         sorted(
             (
                 row
-                for _rules, _hroots, rows, _listing, _pairs, _tags in planned
+                for _root, _rules, _hroots, rows, _listing, _pairs in planned
                 for row in rows
                 if row.safe
             ),
@@ -7643,15 +7646,22 @@ def reclaim_sweep(
     remove = make_remove(
         [
             hroot
-            for _rules, hroots, _rows, _listing, _pairs, _tags in planned
+            for _root, _rules, hroots, _rows, _listing, _pairs in planned
             for hroot in hroots.values()
         ]
         + wt_roots_all
     )
-    for rules, hroots, rows, listing, pairs, live_tags in planned:
+    for root, rules, hroots, rows, listing, pairs in planned:
         due = [row for row in rows if row in wanted]
         if not due:
             continue
+        live_tags = hygiene.root_live_tags(
+            root,
+            rules,
+            list(listing.mains),
+            None if pairs is None else list(pairs),
+            resolve=resolve_tags,
+        )
         result = hygiene.apply(
             due,
             rules=rules,
@@ -7715,7 +7725,9 @@ def _maybe_reclaim(
     worktree-phase seams (`gc_plan`, `pr_index_fn`, `git_run`) pass
     through unset too: with none the sweep skips merged worktrees and
     reclaims hygiene rows only. Each removal
-    prints one line and journals a `reclaim` event. A skipped root or
+    prints one line and journals a `reclaim` event, and each skipped
+    root prints and journals its skip note, so a disabled automatic
+    reclaim stays visible. A skipped root or
     a failed sweep never changes the exit code: hygiene must never
     break dispatch (bad rules stay loud through the `hygiene` doctor
     row and `korapy disk`).
@@ -7773,6 +7785,12 @@ def _maybe_reclaim(
         print(f"korapy drive: reclaimed {path}", file=err)
         if journal is not None:
             journal.append({"event": "reclaim", "at": now, "path": path})
+    for note in outcome.notes:
+        if not note.startswith("reclaim skipped"):
+            continue
+        print(f"korapy drive: {note}", file=err)
+        if journal is not None:
+            journal.append({"event": "reclaim", "at": now, "note": note})
 
 
 def manual_reclaim(
