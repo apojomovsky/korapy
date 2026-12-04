@@ -1441,6 +1441,66 @@ class DecideBackfillTest(unittest.TestCase):
         self.assertEqual([(t.project, t.number) for t in found.picked], [("acme", 7)])
 
 
+class BareLowClassTest(unittest.TestCase):
+    """The backfill reads a bare `low` label as the low class: the one
+    priority-class resolver maps labels to classes, Fakes only."""
+
+    def test_bare_low_candidate_resolves_to_low(self):
+        found, _, _ = decide(items=[bitem(7, labels=["hold", "bug", "low"], priority="")])
+        self.assertEqual([(t.number, t.priority) for t in found.picked], [(7, "low")])
+
+    def test_bare_low_ticket_releases_like_a_prefixed_low(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-backfill-bare-") as tmp:
+            tracker = FakeTracker(items=[btracker(7, labels=["hold", "low"], priority="")])
+            out, err = io.StringIO(), io.StringIO()
+            released = drive.run_backfill(
+                config=config(),
+                items=[bitem(7, labels=["hold", "bug", "low"], priority="")],
+                gated=[bskip()],
+                live_set=set(),
+                limits=blimits(),
+                driven={"acme": ["acme/app"]},
+                hold_label="hold",
+                hold_labels={},
+                branch_green={"acme/app": True},
+                area_configs={},
+                tracker_factory=lambda repo: tracker,
+                backfill_path=os.path.join(tmp, "backfill-day.json"),
+                today="2026-12-03",
+                now=1796236800.0,
+                out=out,
+                err=err,
+                note=lambda event: None,
+            )
+        self.assertEqual(released, 1)
+        self.assertIn("backfill: released acme/app#7", out.getvalue())
+
+    def test_prefixed_label_beats_bare_low_in_the_filter(self):
+        found, _, _ = decide(
+            items=[bitem(7, labels=["hold", "priority:normal", "low"], priority="normal")]
+        )
+        self.assertEqual(found.picked, ())
+        reasons = [reason for _, reason in found.skipped]
+        self.assertEqual(len(reasons), 1)
+        self.assertIn("class 'normal' not in backfill classes (low)", reasons[0])
+
+    def test_ticket_without_a_class_label_stays_held(self):
+        found, _, _ = decide(items=[bitem(7, labels=["hold", "bug"], priority="")])
+        self.assertEqual(found.picked, ())
+        reasons = [reason for _, reason in found.skipped]
+        self.assertEqual(len(reasons), 1)
+        self.assertIn("class '' not in backfill classes (low)", reasons[0])
+
+    def test_urgent_ticket_never_backfills(self):
+        found, _, _ = decide(
+            items=[bitem(7, labels=["hold", "priority:urgent"], priority="urgent")]
+        )
+        self.assertEqual(found.picked, ())
+        reasons = [reason for _, reason in found.skipped]
+        self.assertEqual(len(reasons), 1)
+        self.assertIn("class 'urgent' not in backfill classes (low)", reasons[0])
+
+
 class TicketContextTest(unittest.TestCase):
     def context(
         self,
@@ -1572,7 +1632,7 @@ class PlanPreviewTest(unittest.TestCase):
             code, out, err, rows = self.run_plan(tmp)
         self.assertEqual(code, 0)
         self.assertIn(
-            "backfill: preview: would release acme/app#7 with 4 release room "
+            "backfill: preview: would release acme/app#7 class low with 4 release room "
             "(4 free slots minus 0 proceeding rows)",
             out,
         )

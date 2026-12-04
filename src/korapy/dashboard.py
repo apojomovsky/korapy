@@ -238,17 +238,16 @@ _SECRET_KV = _re.compile(
 #: never reaches a screen, like any POSIX one.
 _WINDOWS_PATH = _re.compile(r"^[A-Za-z]:[\\/]")
 
-#: A long opaque blob: 48 or more base64-ish characters holding both
+#: A long opaque blob: 32 or more base64-ish characters holding both
 #: letters and digits, the shape of a pasted credential, never of a
-#: tool or file name. Shorter hex (a commit SHA) survives: capping at
-#: 48 keeps the check from eating file stems. Residual risk, kept on
-#: purpose: an opaque token that misses this shape (letters only, or
-#: shorter than the cap, like a 40-character deploy key) reads like a
-#: SHA and survives, truncated to `ACTIVITY_MAX`. The screen favors
-#: keeping SHAs over dropping them; a `doing` line that is only such
-#: a token still prints its first 40 characters.
+#: tool or file name. Shorter hex (a commit SHA suffix) survives:
+#: capping at 32 keeps the check from eating file stems while
+#: dropping a 40-character deploy key whole, wherever it hides. A
+#: letters-only token still reads like a word and survives,
+#: truncated to `ACTIVITY_MAX`: the screen favors keeping SHAs over
+#: dropping them, and the digit mix is what marks a blob a secret.
 _BLOB_CHARS = _re.compile(r"[A-Za-z0-9+/=_-]+\Z")
-_BLOB_MIN = 48
+_BLOB_MIN = 32
 
 
 def _is_blob(word):

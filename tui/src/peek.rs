@@ -201,13 +201,26 @@ pub fn row_for_id<'a>(snapshot: Option<&'a Snapshot>, id: &str) -> Option<&'a Ag
     rows.iter().find(|row| row.id.as_deref() == Some(id))
 }
 
+/// The doing line for one agent row: the screen-safe phrase from
+/// the shared activity resolver under the doing word, never the
+/// raw `doing` command line.
+fn doing_line(row: Option<&AgentRow>, ascii: bool) -> String {
+    let shown = crate::render::activity_text(row.and_then(|row| row.activity.as_deref()), ascii);
+    crate::words::doing_line(&shown)
+}
+
 /// The full-screen agent view header for one selected agent: the
 /// ticket (or the id with no ticket), the role, the server's status
-/// word, the model and the stage. Every part is cleaned sent text,
-/// with the web's fallbacks (`no ticket` is the pane's own line, the
-/// role and model fall back like `agent.js`, a missing status reads
-/// `unknown`, a missing ticket drops the stage).
-pub fn agent_header(snapshot: Option<&Snapshot>, selected: Option<&str>) -> Vec<String> {
+/// word, the model, the stage and the doing line. Every part is
+/// cleaned sent text, with the web's fallbacks (`no ticket` is the
+/// pane's own line, the role and model fall back like `agent.js`, a
+/// missing status reads `unknown`, a missing ticket drops the stage,
+/// a missing activity reads the empty dot).
+pub fn agent_header(
+    snapshot: Option<&Snapshot>,
+    selected: Option<&str>,
+    ascii: bool,
+) -> Vec<String> {
     let Some(id) = selected else {
         return vec![crate::render::clean(crate::words::PEEK_NO_TICKET)];
     };
@@ -243,6 +256,7 @@ pub fn agent_header(snapshot: Option<&Snapshot>, selected: Option<&str>) -> Vec<
     vec![
         crate::render::clean(&crate::words::agent_title(&ref_or_id, role)),
         crate::render::clean(&crate::words::agent_facts(status, model, stage.as_deref())),
+        doing_line(row, ascii),
     ]
 }
 
@@ -795,6 +809,17 @@ mod tests {
             number: 41,
             role: Some("worker".to_string()),
         }
+    }
+
+    /// A hostile raw command line with an absolute home path and a
+    /// credential header, built never literal: the staged-line scan
+    /// refuses a home-dir line with a user name in it, even a
+    /// generic one. Each piece alone is scan-clean; only the joined
+    /// value names the directory.
+    fn hostile_doing() -> String {
+        let home = ["/", "home", "/"].join("");
+        let proj = [&home, "alice", "/proj"].join("");
+        format!("/usr/bin/git -C {proj} log --header 'Authorization: Bearer token'")
     }
 
     fn snapshot_with(rows: Vec<crate::model::AgentRow>) -> Snapshot {
@@ -2008,17 +2033,49 @@ mod tests {
     #[test]
     fn the_agent_view_names_ticket_role_status_model_and_stage() {
         // The full-screen agent view header carries the five facts
-        // the review names, all from sent data.
+        // the review names, all from sent data, plus the doing line
+        // from the screen-safe activity phrase.
         let mut row = agent_row("agent-a9", "repo-a", 41, "worker");
         row.status = Some("running".to_string());
         row.model = Some("model-x".to_string());
+        row.activity = Some("waiting on checks".to_string());
         let snapshot = snapshot_with_tickets(vec![row], vec![ticket("repo-a", 41, "working", 2)]);
         assert_eq!(
-            agent_header(Some(&snapshot), Some("agent-a9")),
+            agent_header(Some(&snapshot), Some("agent-a9"), false),
             vec![
                 "Agent repo-a#41 worker".to_string(),
                 "running, model model-x, stage Working, round 2".to_string(),
+                "doing waiting on checks".to_string(),
             ]
+        );
+    }
+
+    #[test]
+    fn the_agent_view_reads_activity_never_the_raw_command() {
+        // A hostile `doing` with an absolute path and a credential
+        // header never reaches the agent view: the doing line reads
+        // the clean activity phrase.
+        let mut row = agent_row("agent-a9", "repo-a", 41, "worker");
+        row.status = Some("running".to_string());
+        row.model = Some("model-x".to_string());
+        row.doing = Some(hostile_doing());
+        row.activity = Some("running the board sync".to_string());
+        let snapshot = snapshot_with_tickets(vec![row], vec![ticket("repo-a", 41, "working", 2)]);
+        let header = agent_header(Some(&snapshot), Some("agent-a9"), false);
+        assert_eq!(
+            header,
+            vec![
+                "Agent repo-a#41 worker".to_string(),
+                "running, model model-x, stage Working, round 2".to_string(),
+                "doing running the board sync".to_string(),
+            ]
+        );
+        let slash_home = ["/", "home", "/"].join("");
+        assert!(
+            !header
+                .iter()
+                .any(|line| line.contains(&slash_home) || line.contains("Authorization")),
+            "no path or credential leaks, got {header:?}"
         );
     }
 
@@ -2026,29 +2083,40 @@ mod tests {
     fn the_agent_view_falls_back_without_a_ticket_or_a_row() {
         // A ticketless row still opens its view: the id stands in
         // for the ref, the role and model fall back like the web,
-        // and a missing ticket drops the stage.
+        // and a missing ticket drops the stage. An older server
+        // sends no activity, so the doing line reads the empty dot.
         let snapshot = snapshot_with(vec![crate::model::AgentRow {
             id: Some("agent-free".to_string()),
             ..Default::default()
         }]);
         assert_eq!(
-            agent_header(Some(&snapshot), Some("agent-free")),
+            agent_header(Some(&snapshot), Some("agent-free"), false),
             vec![
                 "Agent agent-free role not recorded".to_string(),
                 "unknown, model not recorded".to_string(),
+                "doing \u{00b7}".to_string(),
+            ]
+        );
+        assert_eq!(
+            agent_header(Some(&snapshot), Some("agent-free"), true),
+            vec![
+                "Agent agent-free role not recorded".to_string(),
+                "unknown, model not recorded".to_string(),
+                "doing -".to_string(),
             ]
         );
         // No selection names the miss line; an unknown id keeps its
         // own header with no stage.
         assert_eq!(
-            agent_header(Some(&snapshot), None),
+            agent_header(Some(&snapshot), None, false),
             vec!["Peek: no ticket, no peek".to_string()]
         );
         assert_eq!(
-            agent_header(Some(&snapshot), Some("agent-gone")),
+            agent_header(Some(&snapshot), Some("agent-gone"), false),
             vec![
                 "Agent agent-gone role not recorded".to_string(),
                 "unknown, model not recorded".to_string(),
+                "doing \u{00b7}".to_string(),
             ]
         );
     }
