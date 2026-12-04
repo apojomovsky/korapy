@@ -267,6 +267,27 @@ class R1QuotaWindow(unittest.TestCase):
         )
         self.assertNotIn("R1", findings_for(body))
 
+    def test_a_distant_reversed_percentage_reads_as_prose(self):
+        body = (
+            "The backfill peaked at 87% after the long quota review cycle ended today.\n"
+            "\n"
+            "## Acceptance\n"
+        )
+        self.assertNotIn("R1", findings_for(body))
+
+    def test_multiple_percentages_fire_once(self):
+        body = "Quota at 87% and usage at 50% today.\n\n## Acceptance\n"
+        found = findings_for(body)
+        self.assertIn("R1", found)
+        self.assertEqual(found["R1"].detail.count("quota percentage"), 1)
+        mixed = (
+            "The backfill peaked at 87% after the long quota review cycle ended today,"
+            " yet usage sits at 50% now.\n"
+            "\n"
+            "## Acceptance\n"
+        )
+        self.assertIn("R1", findings_for(mixed))
+
 
 class R2BareRefs(unittest.TestCase):
     def test_a_pr_number_must_be_rewritten_and_a_missing_number_flagged(self):

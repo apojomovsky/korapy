@@ -144,14 +144,16 @@ def _row_title(entry, board_titles, repo_maps):
     return title if isinstance(title, str) else None
 
 
-def _live_command(entry, state, trees, host, now):
+def _live_command(entry, state, trees, host, now, stale_s=None):
     """The `registry.busy_command` fact for one agent row, or None (pure).
 
     Only a live row from a same-host entry with a live unit reading
     counts: without a tree the row reads heartbeat-only, exactly as
     before, and a finished or stale row never carries a command even
     when its unit still has a busy child. Any unreadable stamp reads no
-    command, never a guess.
+    command, never a guess. When ``stale_s`` is a positive number of
+    seconds, a CPU sample older than the window never counts, so one
+    row after a manager gap never mistakes old burn for fresh work.
     """
     from korapy import registry
 
@@ -172,7 +174,7 @@ def _live_command(entry, state, trees, host, now):
     if isinstance(now, bool) or not isinstance(now, (int, float)):
         return None
     return registry.busy_command(
-        tree.get("procs"), now - last, registry.prev_cpu_sample(entry), now
+        tree.get("procs"), now - last, registry.prev_cpu_sample(entry), now, stale_s
     )
 
 
@@ -238,7 +240,8 @@ def _agent_row(
         moment = entry.get("last_seen")
         if isinstance(moment, bool) or not isinstance(moment, (int, float)):
             moment = entry.get("started_at")
-    command = _live_command(entry, state, trees, host, moment)
+    bound = _quiet_after_s(quiet_after_s)
+    command = _live_command(entry, state, trees, host, moment, bound)
     try:
         if command is None:
             panel = dashboard.agent_state(entry, state, moment)
@@ -266,7 +269,7 @@ def _agent_row(
         "last_seen": entry.get("last_seen"),
         "note": entry.get("note"),
     }
-    row["status"] = dashboard.agent_status(row, _quiet_after_s(quiet_after_s))
+    row["status"] = dashboard.agent_status(row, bound)
     return row
 
 

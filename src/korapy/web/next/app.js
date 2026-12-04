@@ -33,6 +33,7 @@ import {
   isErrorSection,
   loadActivity,
   loadVersion,
+  nextDelay,
   saveToken,
 } from "../api.js";
 import {
@@ -336,10 +337,12 @@ function bindToken() {
       const kept = saveToken(value);
       if (!kept) {
         memoryToken = value;
+      } else {
+        memoryToken = null;
       }
       input.value = "";
       hideToken();
-      await poll();
+      await pollTick();
       if (!kept) {
         showToken(
           "This device cannot keep this token, so it works for this page only. Paste it again after a reload.",
@@ -2710,6 +2713,31 @@ function markOffline(needsToken) {
   renderOffline();
 }
 
+// Consecutive snapshot-poll failures, for the capped backoff in
+// api.js: a good poll resets, every other outcome counts, so a down
+// server or a wrong token polls less often until it recovers.
+let pollFailures = 0;
+let pollTimer = null;
+
+function schedulePoll() {
+  if (pollTimer !== null) {
+    window.clearTimeout(pollTimer);
+  }
+  pollTimer = window.setTimeout(() => {
+    void pollTick();
+  }, nextDelay(pollFailures));
+}
+
+async function pollTick() {
+  // A render throw below must never kill the loop: the next poll is
+  // always rescheduled, so the last good data stays under its banner.
+  try {
+    await poll();
+  } finally {
+    schedulePoll();
+  }
+}
+
 async function poll() {
   let res;
   try {
@@ -2720,15 +2748,18 @@ async function poll() {
     }
     res = await fetch("/v1/snapshot", { headers });
   } catch {
+    pollFailures += 1;
     markOffline(false);
     return;
   }
   if (res.status === 401) {
+    pollFailures += 1;
     markOffline(true);
     showToken("This server needs a token.");
     return;
   }
   if (!res.ok) {
+    pollFailures += 1;
     markOffline(false);
     return;
   }
@@ -2736,14 +2767,17 @@ async function poll() {
   try {
     doc = await res.json();
   } catch {
+    pollFailures += 1;
     markOffline(false);
     return;
   }
   const nowS = snapshotNow(doc ? doc.fleet_header : null);
   if (nowS === null) {
+    pollFailures += 1;
     markOffline(false);
     return;
   }
+  pollFailures = 0;
   state.doc = doc;
   state.snapshotNowS = nowS;
   state.ageS = 0;
@@ -3538,6 +3572,5 @@ if (typeof window.matchMedia === "function") {
 }
 bindToken();
 render();
-poll();
-window.setInterval(poll, POLL_MS);
+void pollTick();
 window.setInterval(tick, TICK_MS);

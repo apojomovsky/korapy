@@ -48,7 +48,9 @@ class Setup:
 
     `forge` is the pass forge the plan row gates through (None reads
     nothing, disabling the default-branch check exactly like the
-    pass with no forge).
+    pass with no forge). `load_per_cpu`/`max_load_factor` are the
+    production load readings the plan row gates through, like
+    `drive --plan`, so a hot host reports the same load refusal here.
     """
 
     store: object
@@ -58,6 +60,8 @@ class Setup:
     note: object = None
     paused: object = None
     forge: object = None
+    load_per_cpu: object = None
+    max_load_factor: object = None
     close: Callable[[], None] = lambda: None
 
 
@@ -168,8 +172,9 @@ def explain(
     reading (the active episode, or the loader's error): it never
     marks the ticket known either, but names the fleet state when a
     waiting ticket's reason is idle capacity. `backfill` is the
-    backfill line for a held ticket (eligible-and-waiting or the
-    static reason it is not): it never marks the ticket known either.
+    backfill line for a held ticket (eligible-and-waiting or the one
+    reason it is not, with the numbers): the store holds a row for
+    the ticket, so it marks the ticket known.
     """
     agents = [dict(entry, age_s=_age(entry.get("last_seen"), now)) for entry in agents or ()]
     journal = list(journal or ())
@@ -189,6 +194,7 @@ def explain(
             or review is not None
             or merge is not None
             or journal
+            or backfill is not None
         ),
         "paused": paused,
         "plan": plan,
@@ -389,16 +395,21 @@ class Seams:
     backfill: Callable[[Setup, list, int, object], object] = lambda _s, _t, _n, _p: None
 
 
-def _production_forge():
+def _production_forge(resolved=None):
     """The pass forge `drive --plan` gates the default branch through.
 
     Built like the plan path's own forge, so `why` and `--plan` gate
-    the same rows on the same readings. A builder (not a value) so
+    the same rows on the same readings. `resolved` is the already
+    loaded host settings (None loads them): the forge shares the
+    setup's single settings read, so the branch gate and the load
+    gate never see different configs. A builder (not a value) so
     tests inject a double without touching the network.
     """
     from korapy.drivehub import in_pass_forge
 
-    return in_pass_forge(resolved=settings.load(root=None))
+    if resolved is None:
+        resolved = settings.load(root=None)
+    return in_pass_forge(resolved=resolved)
 
 
 def _production_setup():
@@ -421,8 +432,18 @@ def _production_setup():
         store.close()
         raise SetupError(problem)
     try:
-        forge = _production_forge()
+        resolved = settings.load(root=None)
     except settings.SettingsError as problem:
+        store.close()
+        raise SetupError(str(problem)) from None
+    try:
+        forge = _production_forge(resolved)
+    except settings.SettingsError as problem:
+        store.close()
+        raise SetupError(str(problem)) from None
+    try:
+        load_per_cpu, max_load_factor = drive.production_load_inputs(resolved)
+    except (settings.SettingsError, drive.admission.LimitsError) as problem:
         store.close()
         raise SetupError(str(problem)) from None
     registered = inputs["registered"]
@@ -446,6 +467,8 @@ def _production_setup():
         note=note,
         paused=paused,
         forge=forge,
+        load_per_cpu=load_per_cpu,
+        max_load_factor=max_load_factor,
         close=store.close,
     )
 
@@ -477,6 +500,8 @@ def _production_plan_row(setup, trackers, number):
         driven=inputs["driven"],
         forge=setup.forge,
         held_worktrees=inputs["held_worktrees"],
+        load_per_cpu=getattr(setup, "load_per_cpu", None),
+        max_load_factor=getattr(setup, "max_load_factor", None),
     )
     if fatal is not None or table is None:
         detail = err.getvalue().strip() or out.getvalue().strip()
@@ -550,7 +575,10 @@ def _production_session(setup, local, number):
 
 
 def _production_review(setup, local, number):
-    record = reviewrecord.latest_record(local, number)
+    try:
+        record = reviewrecord.latest_record(local, number)
+    except paths.PathError:
+        return None
     if record is None:
         return None
     kept = {
@@ -611,9 +639,12 @@ def _host_backfill_config():
 def _production_backfill(setup, trackers, number, plan):
     """The backfill line for a held ticket from the store rows, else None.
 
-    Read-only: store rows only, never the tracker. Any unreadable
-    input reads as no line, so a missing store or host config never
-    fails `why`.
+    Read-only: store rows plus local pass context (the registry
+    live set, the admission limits, the day count, the branch forge
+    and the last pass summary), never the tracker. Any unreadable
+    input reads as no line, and any unresolvable pass context falls
+    back to the static verdict, so a missing store or host config
+    never fails `why`.
     """
     config, hold_label = _host_backfill_config()
     if config is None or not config.enabled:
@@ -668,7 +699,95 @@ def _production_backfill(setup, trackers, number, plan):
         body_hash=backfill.body_hash(getattr(mine, "body", "")),
     )
     dup_keys = {group.key for group in backfill.duplicate_groups(keys)}
-    return backfill.static_why_line(ticket, config, duplicate_keys=dup_keys, hold_label=hold_label)
+    static = backfill.static_why_line(
+        ticket, config, duplicate_keys=dup_keys, hold_label=hold_label
+    )
+    try:
+        return _full_backfill_line(
+            setup, mine, rows, config, hold_label=hold_label, duplicate_keys=dup_keys
+        )
+    except Exception:
+        return static
+
+
+def _last_backfill_standdown():
+    """Whether the last pass stood the backfill down for startable work.
+
+    Reads the last `backfill-summary` journal event's stand-down
+    bucket; anything unreadable reads False, so the verdict falls
+    back to the other pass context instead of claiming a stand-down
+    it cannot see.
+    """
+    try:
+        from korapy import doctor
+
+        tail = doctor.load_journal_tail()
+    except Exception:
+        return False
+    for entry in reversed(tail or ()):
+        if not isinstance(entry, dict) or entry.get("event") != backfill.SUMMARY_EVENT:
+            continue
+        skipped = entry.get("skipped")
+        if not isinstance(skipped, dict):
+            return False
+        value = skipped.get("startable-exists", 0)
+        return isinstance(value, int) and not isinstance(value, bool) and value > 0
+    return False
+
+
+def _full_backfill_line(setup, mine, rows, config, *, hold_label, duplicate_keys):
+    """The pass-context verdict for one held row, else raise to go static.
+
+    Resolves the free slots (registry live set against the admission
+    limits), the day count, the branch reading (through the pass
+    forge) and the claimed areas from local state, then reports the
+    same words the pass would log. Anything unresolvable raises, and
+    the caller reports the static verdict instead: a read-only
+    command never claims a slot, branch or area reading it cannot
+    see.
+    """
+    from korapy import eligibility
+
+    inputs = getattr(setup, "inputs", None)
+    if not isinstance(inputs, dict):
+        raise ValueError("no plan inputs to resolve the project")
+    project, free_slots, used, branch_ok, claimed, prefix = drive.backfill_ticket_context(
+        registered=setup.registered,
+        repo_map=inputs.get("repo_map"),
+        driven=inputs.get("driven"),
+        repo=getattr(mine, "repo", ""),
+        rows=rows,
+        forge=setup.forge,
+    )
+    labels = getattr(mine, "labels", None) or ()
+    title = getattr(mine, "title", "")
+    label_priority = getattr(mine, "priority", "")
+    extra = getattr(mine, "extra", None)
+    ticket = backfill.HeldTicket(
+        project=project,
+        repo=getattr(mine, "repo", ""),
+        number=int(getattr(mine, "number", 0)),
+        priority=board.effective_priority(
+            label_priority if isinstance(label_priority, str) else "",
+            extra if isinstance(extra, dict) else {},
+        ),
+        labels=tuple(labels),
+        areas=tuple(eligibility.area_paths(list(labels), prefix=prefix or "")),
+        title=title if isinstance(title, str) else "",
+        body_hash=backfill.body_hash(getattr(mine, "body", "")),
+        hold=hold_label if isinstance(hold_label, str) else "",
+    )
+    return backfill.why_line(
+        ticket,
+        config,
+        free_slots=free_slots,
+        startable_exists=_last_backfill_standdown(),
+        branch_ok=branch_ok,
+        claimed_areas=claimed,
+        used_today=used,
+        duplicate_keys=duplicate_keys,
+        hold_label=hold_label,
+    )
 
 
 def production_seams():

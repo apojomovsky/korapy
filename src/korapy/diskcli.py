@@ -43,7 +43,7 @@ def production_remove(roots):
 
     def remove(path):
         real = os.path.realpath(path)
-        if not any(real == r or real.startswith(r + os.sep) for r in real_roots):
+        if not disk._inside(real, real_roots):
             raise gc.GcError(f"{path} escapes the declared roots")
         for root in real_roots:
             if real == root:

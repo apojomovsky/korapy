@@ -82,13 +82,16 @@ and an underline, each formatting only what the snapshot sent:
   `plan.next_pass_in_s`, the web's `loopChip` rule), plus the
   `limits.verdict[]` chips. Chips carry no counts the server did
   not send.
-- **Pipeline strip.** One ruled line of the server-sent pipeline
-  counts (`queued`, `blocked`, `working`, `in review`, `fixing`,
-  `shipping`, plus `merged` and `starts today` where they fit),
-  read from the one pipeline-counts object the snapshot carries
-  (new in #1402). The TUI never counts what the server did not
-  send: it never tallies ticket stages itself, and the counts
-  left the Limits table for this strip.
+- **Pipeline strip.** One ruled line of the server-sent counts in
+  stage order (`queued`, `blocked`, `working`, `in review`,
+  `fixing`, `shipping`, `merged`: the seven `tickets.STAGES`
+  words) from the one pipeline-counts object the snapshot
+  carries (`pipeline.total`, new in #1402), showing `merged`
+  where it fits, plus the drive day-cap count
+  (`drive.starts_today` over `drive.max_starts_per_day`, reading
+  `N/M starts today`) where it fits. The TUI never counts what
+  the server did not send: it never tallies ticket stages
+  itself, and the counts left the Limits table for this strip.
 - **Data-problem lines.** One line per unreadable source behind
   the verdict and limits cards (the per-card data-problem notes
   the snapshot carries), never hidden, never a spinner.
@@ -328,10 +331,14 @@ pins these variants with mutated fixtures (section 8).
 The never-derive rule, enforced there:
 
 - Every field the server sends arrives ready made and is only
-  formatted: the per-agent status word (new in T0, section 1.1),
-  `derived`, `idle_s`, `doing`, `command` and `command_age_s`
-  per agent, `state` (which may read `stale`),
-  `fleet_header.stale_s` (the registry's quiet bound in seconds), the `needs_you`
+  formatted: the per-agent status word `status` (new in T0,
+  section 1.1; the only agent state word the TUI prints), `derived`,
+  `idle_s`, `doing`, `command` and `command_age_s` per agent,
+  `state` (which may read `stale`, read but never printed: `stale`
+  and `stalled` stay under the section 2.5 ban),
+  `fleet_header.stale_s` when the snapshot stamps it (the
+  registry's quiet bound in seconds; absent when the collector
+  passes None, as in the fixture header), the `needs_you`
   verdict and items, the `plan` waits and countdown, the `holds`
   loop record, the pipeline-counts object and each Decision
   item's `options` list (both new in #1402), board `drift` is not
@@ -642,6 +649,7 @@ heavy underline `=`, meter tick `:`, truncation `~`):
 counts under the verdict):
 
 ```
+ queued 2 │ blocked 1 │ working 2 │ in review 1 │ fixing 1 │ shipping 1 │ merged 1 │ 4/50 starts today
 ┌─ Needs you (7) ┬───────────┬─────────────────────────────────────┬──────┬────────────────────────────────────────────┐
 │ KIND           │ REF       │ TITLE                               │   AGE│ NEXT STEP                                  │
 ┝━━━━━━━━━━━━━━━━┷━━━━━━━━━━━┷━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┷━━━━━━┷━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┥

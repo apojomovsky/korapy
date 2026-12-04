@@ -599,11 +599,13 @@ def _paced_over(transport, priority=gh.LOOP_PRIORITY, caller="drive"):
     listings, which take what they need) overrides it for that call.
     ``caller`` is the call-log tag the runner logs: the pass's own
     trackers read as ``drive``, the ``korapy github`` verbs as
-    ``github``.
+    ``github``. Any other keyword passes through to the paced runner,
+    so a caller that names one paces instead of failing on the seam.
     """
 
-    def run(args, priority=priority):
-        return paced_run_with_reset_wait(args, run=transport, priority=priority, caller=caller)
+    def run(args, priority=priority, **kwargs):
+        kwargs.setdefault("caller", caller)
+        return paced_run_with_reset_wait(args, run=transport, priority=priority, **kwargs)
 
     return run
 

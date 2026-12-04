@@ -15,7 +15,7 @@ import subprocess
 import threading
 import time
 
-from korapy import settings
+from korapy import prose, settings
 
 _active_lock = threading.Lock()
 _active_procs = set()
@@ -243,7 +243,27 @@ def run_past_shim(
     start = time.monotonic()
     try:
         binary = _real_gh()
-    except GhError:
+    except GhError as err:
+        _log_call(
+            argv,
+            caller=caller,
+            shape=shape,
+            exit_code=1,
+            duration_s=time.monotonic() - start,
+            throttled=is_rate_limited(str(err)),
+            paced=False,
+        )
+        raise
+    except Exception:
+        _log_call(
+            argv,
+            caller=caller,
+            shape=shape,
+            exit_code=1,
+            duration_s=time.monotonic() - start,
+            throttled=False,
+            paced=False,
+        )
         raise
     try:
         stdout, stderr, returncode = _exec(binary, argv, timeout)
@@ -1536,40 +1556,9 @@ def contains_literal_escapes(body: str) -> bool:
     return "\\n" in stripped or "\\r" in stripped
 
 
-def split_outside_fences(body: str) -> list[tuple[str, bool]]:
-    """Split body into (line, outside_fence) pairs, tracking fenced blocks.
-
-    A fence opens on a line whose leading run is three or more backticks or
-    tildes. It closes only on a bare run of the same character at least as
-    long as the opener, so a ``~~~`` block is not ended by a ```` ``` ````
-    line and vice versa. Fence lines are returned with outside=False.
-    The public reader for fence-aware scans (one fact, one place).
-    """
-    import re as _re
-
-    rows = []
-    fence: tuple[str, int] | None = None
-    for line in body.split("\n"):
-        stripped = line.strip()
-        if fence is None:
-            lstripped = line.lstrip()
-            m = _re.match(r"(`{3,}|~{3,})", lstripped)
-            if m:
-                # The opener's first character, not `group(1)[0]`
-                # (`Match.group` types as `str | Any`): the match
-                # anchors at the start, so it is `lstripped[0]`.
-                fence = (lstripped[0], len(m.group(1)))
-                rows.append((line, False))
-                continue
-        else:
-            char, length = fence
-            m = _re.fullmatch(r"(`+|~+)", stripped)
-            if m and m.group(1)[0] == char and len(m.group(1)) >= length:
-                fence = None
-            rows.append((line, False))
-            continue
-        rows.append((line, True))
-    return rows
+#: The neutral home for fence-aware scans (`korapy.prose`): this alias
+#: keeps existing import sites working while the one fact lives there.
+split_outside_fences = prose.split_outside_fences
 
 
 def extract_review_section(body: str) -> str | None:
@@ -1667,13 +1656,9 @@ _REF_TOKEN = r"(?:%s#\d+|#\d+)" % _REPO_TOKEN
 _REF_LIST = r"(?:%s(?:[ \t]*(?:,|and|&)?[ \t]*%s)*)" % (_REF_TOKEN, _REF_TOKEN)
 
 
-def body_text_outside_code(body: str) -> str:
-    """Body lines outside fenced blocks with inline code spans stripped."""
-    import re as _re
-
-    return "\n".join(
-        _re.sub(r"(`+).*?\1", "", line) for line, outside in split_outside_fences(body) if outside
-    )
+#: The neutral home for body prose (`korapy.prose`): this alias keeps
+#: existing import sites working while the one fact lives there.
+body_text_outside_code = prose.body_text_outside_code
 
 
 #: The pre-public name, kept working for the callers inside this module.
@@ -1779,9 +1764,7 @@ def closes_issue_numbers_from_body(body: str) -> list[int]:
 
     if not body:
         return []
-    text = "\n".join(
-        _re.sub(r"(`+).*?\1", "", line) for line, outside in split_outside_fences(body) if outside
-    )
+    text = body_text_outside_code(body)
     numbers: list[int] = []
     keyword = _re.compile(
         r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b:?[ \t]*"

@@ -166,6 +166,10 @@ class TotalAgreement(unittest.TestCase):
             "MemTotal: nope kB\nMemAvailable: 4400000 kB\n",
             "MemTotal: -8000000 kB\nMemAvailable: 4400000 kB\n",
             "MemTotal: 0 kB\nMemAvailable: 4400000 kB\n",
+            "MemTotal: inf kB\nMemAvailable: 4400000 kB\n",
+            "MemTotal: -inf kB\nMemAvailable: 4400000 kB\n",
+            "MemTotal: nan kB\nMemAvailable: 4400000 kB\n",
+            "MemTotal: 1e999 kB\nMemAvailable: 4400000 kB\n",
             "MemTotal: 8000000 kB\n",
             "MemTotal: nope kB\nMemTotal: 8000000 kB\nMemAvailable: 4400000 kB\n",
             "MemTotal: 8000000 kB\nMemTotal: nope kB\nMemAvailable: 4400000 kB\n",
@@ -181,6 +185,28 @@ class TotalAgreement(unittest.TestCase):
                     python_version="3.11",
                 )
                 self.assertEqual(info["mem_mb"], want)
+
+    def test_nonfinite_total_reads_unknown_everywhere(self):
+        from korapy import heavy as H
+
+        meminfos = [
+            "MemTotal: inf kB\nMemAvailable: 4400000 kB\n",
+            "MemTotal: -inf kB\nMemAvailable: 4400000 kB\n",
+            "MemTotal: nan kB\nMemAvailable: 4400000 kB\n",
+            "MemTotal: 1e999 kB\nMemAvailable: 4400000 kB\n",
+        ]
+        for meminfo in meminfos:
+            with self.subTest(meminfo=meminfo):
+                self.assertIsNone(P.mem_total_mb(meminfo))
+                self.assertIsNone(R.mem_total_mb(meminfo))
+                info = H.host_info(
+                    read=lambda path, text=meminfo: text,
+                    cpu_count=4,
+                    python_version="3.11",
+                )
+                self.assertIsNone(info["mem_mb"])
+                self.assertIsNone(P.read(LOADAVG, meminfo, 4).mem_available_pct)
+                self.assertIsNone(R.parse_pressure(LOADAVG, meminfo, 4).mem_total_mb)
 
     def test_snapshot_total_reuses_the_shared_resolver(self):
         meminfo = "MemTotal: 8000000 kB\nMemAvailable: 4400000 kB\n"

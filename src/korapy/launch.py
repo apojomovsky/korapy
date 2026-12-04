@@ -577,9 +577,7 @@ def unproven(tgt, number, *, list_fn):
     def snapshot(prefix):
         return listing
 
-    logged = set()
-    for session in leaves:
-        logged.update(units.started_units(session.path))
+    logged = _logged_from_leaves(leaves)
     seen = []
     for session in leaves:
         for name in units.unproven(
@@ -590,6 +588,19 @@ def unproven(tgt, number, *, list_fn):
     return seen
 
 
+def _logged_from_leaves(leaves):
+    """Every unit the ticket's session logs prove this ticket started.
+
+    The one log-aggregation behind `unproven` and `_logged_units`:
+    both read the same proof-of-ownership set from already-fetched
+    leaves, so a future log-layout fix lands in one place.
+    """
+    logged = set()
+    for session in leaves:
+        logged.update(units.started_units(session.path))
+    return logged
+
+
 def _logged_units(tgt, number):
     """Every unit the ticket's session logs prove this ticket started.
 
@@ -597,10 +608,7 @@ def _logged_units(tgt, number):
     holders outside it, so resuming the session a still-running unit
     of our own runs never trips on itself.
     """
-    logged = set()
-    for session in _leaves(tgt, number):
-        logged.update(units.started_units(session.path))
-    return logged
+    return _logged_from_leaves(_leaves(tgt, number))
 
 
 def _foreign_holder(tgt, number, workdir, *, run):

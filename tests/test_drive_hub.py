@@ -1468,6 +1468,39 @@ class CmdDriveHubBuildTest(unittest.TestCase):
         for _args, kwargs in calls:
             self.assertEqual(kwargs.get("caller"), "drive")
 
+    def test_linked_pull_run_forwards_a_priority_keyword(self):
+        from korapy.github import gh
+
+        board_tracker = mock.Mock()
+        entry = trackers.RepoTracker("app", "acme/app", [], "board", board_tracker)
+        real_tracker = trackers.production_tracker
+        captured = []
+
+        def spy_tracker(**kwargs):
+            captured.append(kwargs["run"])
+            return real_tracker(**kwargs)
+
+        seen = {}
+
+        def fake_run(args, **kwargs):
+            seen.update(kwargs)
+            return json.dumps(pull_payload(12))
+
+        def run_pass(**kwargs):
+            return 0
+
+        with (
+            mock.patch.object(trackers, "production_trackers", return_value=({"app": entry}, None)),
+            mock.patch.object(trackers, "production_tracker", side_effect=spy_tracker),
+            mock.patch.object(drivehub, "in_pass_gh_run", side_effect=fake_run),
+            mock.patch.object(drive, "run_pass", side_effect=run_pass),
+        ):
+            code, _logged, errors = self.run_non_plan()
+            self.assertEqual(code, 0, errors)
+            self.assertTrue(captured, "the pass must build pull-label trackers")
+            captured[-1](["api", "repos/acme/app/pulls/12"], priority=gh.AGENT_PRIORITY)
+        self.assertEqual(seen.get("priority"), gh.AGENT_PRIORITY)
+
     def test_linked_pull_label_reads_spend_the_rest_budget(self):
         board_tracker = mock.Mock()
         entry = trackers.RepoTracker("app", "acme/app", [], "board", board_tracker)
@@ -1941,6 +1974,60 @@ class InPassForgePriorityTest(unittest.TestCase):
             )
         self.assertEqual(out, "{}")
         self.assertEqual(seen.get("caller"), "drive")
+
+    def test_in_pass_run_forwards_extra_keywords(self):
+        from unittest import mock
+
+        seen = {}
+        with mock.patch.object(
+            drivehub,
+            "paced_run_with_reset_wait",
+            side_effect=lambda args, **kwargs: seen.update(kwargs) or "{}",
+        ):
+            out = drivehub.in_pass_gh_run(
+                ["api", "repos/acme/app/merges"],
+                run=lambda args, **kwargs: "{}",
+                pacer=mock.Mock(),
+                timeout=7,
+            )
+        self.assertEqual(out, "{}")
+        self.assertEqual(seen.get("timeout"), 7)
+        self.assertEqual(seen.get("budget_s"), drivehub.DRIVE_MERGE_BUDGET_S)
+
+    def test_in_pass_run_honors_a_budget_override(self):
+        from unittest import mock
+
+        seen = {}
+        with mock.patch.object(
+            drivehub,
+            "paced_run_with_reset_wait",
+            side_effect=lambda args, **kwargs: seen.update(kwargs) or "{}",
+        ):
+            out = drivehub.in_pass_gh_run(
+                ["api", "repos/acme/app/merges"],
+                run=lambda args, **kwargs: "{}",
+                pacer=mock.Mock(),
+                budget_s=30,
+            )
+        self.assertEqual(out, "{}")
+        self.assertEqual(seen.get("budget_s"), 30)
+
+    def test_in_pass_forge_http_run_forwards_keywords(self):
+        from unittest import mock
+
+        from korapy.github import gh, transport as ghtransport
+
+        seen = {}
+        carried = lambda args, **kwargs: "{}"  # noqa: E731 - one-line test fake
+        with mock.patch.object(ghtransport, "http_selected", return_value=True):
+            forge = drivehub.in_pass_forge(carried=carried)
+        with mock.patch.object(
+            drivehub,
+            "in_pass_gh_run",
+            side_effect=lambda args, **kwargs: seen.update(kwargs) or "{}",
+        ):
+            forge._run(["api", "repos/acme/app"], priority=gh.AGENT_PRIORITY)
+        self.assertEqual(seen.get("priority"), gh.AGENT_PRIORITY)
 
 
 class InPassForgeBranchCacheTest(unittest.TestCase):
