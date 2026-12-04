@@ -45,6 +45,23 @@ RELEASE_COMMENT = "released by backfill: {free} free slots, no startable work"
 #: `drivestate.backfill_day_path` (the one owner of drive state
 #: paths) by the pass: `{"day": "YYYY-MM-DD", "used": n}`.
 
+#: The journal event one backfill decision writes: the pass journals
+#: it, `doctor` reads the quiet streak through it, and `why` reads
+#: the last stand-down through it. Spelled once, read everywhere.
+SUMMARY_EVENT = "backfill-summary"
+
+#: The host settings keys one backfill config resolves through.
+#: Spelled once: `config_from_mapping` and the doctor view read
+#: through this, never a re-typed list.
+SETTING_KEYS = (
+    "drive.backfill.enabled",
+    "drive.backfill.min_free_slots",
+    "drive.backfill.max_per_pass",
+    "drive.backfill.max_per_day",
+    "drive.backfill.classes",
+    "drive.backfill.require_green_default_branch",
+)
+
 
 def _nonnegative_int(value, name):
     """One backfill bound for the settings layer: an int of zero or more."""
@@ -209,14 +226,18 @@ def config_from_mapping(mapping) -> BackfillConfig:
     closed (exit 4) instead of releasing under a misread bound.
     """
     try:
-        enabled = bool(mapping["drive.backfill.enabled"])
-        min_free = mapping["drive.backfill.min_free_slots"]
-        per_pass = mapping["drive.backfill.max_per_pass"]
-        per_day = mapping["drive.backfill.max_per_day"]
-        classes = parse_classes(mapping["drive.backfill.classes"])
-        require_green = bool(mapping["drive.backfill.require_green_default_branch"])
+        raw = [mapping[key] for key in SETTING_KEYS]
     except (KeyError, ValueError) as err:
         raise BackfillError(f"backfill settings are unusable: {err}") from err
+    enabled = bool(raw[0])
+    min_free = raw[1]
+    per_pass = raw[2]
+    per_day = raw[3]
+    try:
+        classes = parse_classes(raw[4])
+    except ValueError as err:
+        raise BackfillError(f"backfill settings are unusable: {err}") from err
+    require_green = bool(raw[5])
     try:
         _positive_int(min_free, "drive.backfill.min_free_slots")
         _nonnegative_int(per_pass, "drive.backfill.max_per_pass")
@@ -647,7 +668,7 @@ def summary_event(found, *, free_slots, config, used_today, released, at) -> dic
     counts = skip_counts(found)
     held = len(found.picked or ()) + len(found.skipped or ())
     return {
-        "event": "backfill-summary",
+        "event": SUMMARY_EVENT,
         "at": at,
         "released": int(released),
         "held": held,

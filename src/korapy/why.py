@@ -699,7 +699,7 @@ def _last_backfill_standdown():
     except Exception:
         return False
     for entry in reversed(tail or ()):
-        if not isinstance(entry, dict) or entry.get("event") != "backfill-summary":
+        if not isinstance(entry, dict) or entry.get("event") != backfill.SUMMARY_EVENT:
             continue
         skipped = entry.get("skipped")
         if not isinstance(skipped, dict):

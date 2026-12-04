@@ -1009,6 +1009,22 @@ class PlanPreviewTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertNotIn("backfill:", out)
 
+    def test_plan_json_carries_the_preview_without_releasing(self):
+        import json
+
+        with tempfile.TemporaryDirectory(prefix="korapy-backfill-plan-") as tmp:
+            code, out, _, rows = self.run_plan(tmp, as_json=True)
+        self.assertEqual(code, 0)
+        document = json.loads(out.splitlines()[-1])
+        self.assertEqual(
+            document["backfill"]["would_release"],
+            [{"number": 7, "project": "acme", "repo": "acme/app"}],
+        )
+        self.assertEqual(document["backfill"]["summary"]["released"], 0)
+        self.assertEqual(document["backfill"]["summary"]["held"], 1)
+        self.assertEqual([sorted(item.labels) for item in rows], [["hold", "priority:low"]])
+        self.assertFalse(os.path.exists(os.path.join(tmp, "backfill-day.json")))
+
 
 if __name__ == "__main__":
     unittest.main()
