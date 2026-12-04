@@ -364,8 +364,12 @@ class NextSourceDiscipline(unittest.TestCase):
         self.assertNotIn("type=", theme)
         # A deferred theme script runs after first paint, flashing
         # stored-dark users with the light theme it exists to prevent.
-        self.assertIsNone(re.search(r"\bdefer\b", theme), "the theme script must block: no defer")
-        self.assertIsNone(re.search(r"\basync\b", theme), "the theme script must block: no async")
+        self.assertIsNone(
+            re.search(r"\bdefer\b", theme, re.IGNORECASE), "the theme script must block: no defer"
+        )
+        self.assertIsNone(
+            re.search(r"\basync\b", theme, re.IGNORECASE), "the theme script must block: no async"
+        )
         self.assertIn('src="/ui/next/app.js"', app)
         self.assertIn('type="module"', app)
         head_end = text.find("</head>")
