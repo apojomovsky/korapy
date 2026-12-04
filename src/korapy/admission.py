@@ -124,10 +124,12 @@ def bounds(entry):
 def check_load_factor(value):
     """`value` as a usable load factor, else a LimitsError naming it.
 
-    The one check for `admission.max_load_factor`: the drive and launch
-    gates resolve through it, so a zero, negative, non-finite or
+    The one check for `admission.max_load_factor`: the drive gate
+    resolves through it, so a zero, negative, non-finite or
     non-numeric factor refuses the pass (exit 4) instead of silently
-    passing or blocking everything.
+    passing or blocking everything. The launch re-check enforces caps
+    without re-reading load, so a spike between the pass and the start
+    is not re-checked.
     """
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise LimitsError(f"admission.max_load_factor {value!r} must be a number above zero")

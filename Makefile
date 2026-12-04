@@ -41,6 +41,7 @@ test-pinned: ## Run the suite once on the pinned interpreter, stamping the proof
 	logdir=$$(mktemp -d "$$cache/check-logs.XXXXXX") && \
 	uv run --locked $(LANE_TESTS) $(UNITTEST) >"$$logdir/python-pinned.log" 2>&1; \
 	code=$$?; \
+	if [ "$$code" = "75" ]; then echo "test-pinned: test lane busy, retry to reuse the running suite's proof"; rm -rf "$$logdir"; exit 75; fi; \
 	if [ "$$code" != "0" ]; then echo "test-pinned: pinned suite failed; last 80 lines of the log:"; tail -n 80 "$$logdir/python-pinned.log" 2>/dev/null || true; exit 1; fi; \
 	rm -rf "$$logdir" && \
 	tree_after=$$(git rev-parse 'HEAD^{tree}') && \
@@ -61,11 +62,13 @@ test-matrix: ## Run the suite on every supported Python in parallel (PYTHONS="3.
 	for v in $(PYTHONS); do \
 	  (uv run --locked --isolated --python $$v $(LANE_TESTS) $(UNITTEST) >"$$logdir/python-$$v.log" 2>&1; echo $$? >"$$logdir/python-$$v.status") & \
 	done; wait; \
-	fail=0; for v in $(PYTHONS); do \
+	fail=0; busy=0; for v in $(PYTHONS); do \
 	  code=$$(cat "$$logdir/python-$$v.status" 2>/dev/null); \
-	  if [ "$$code" != "0" ]; then echo "test-matrix: Python $$v failed; last 80 lines of the log:"; tail -n 80 "$$logdir/python-$$v.log" 2>/dev/null || true; fail=1; fi; \
+	  if [ "$$code" = "75" ]; then echo "test-matrix: Python $$v lane busy, retry to reuse the running suite's proof"; busy=1; \
+	  elif [ "$$code" != "0" ]; then echo "test-matrix: Python $$v failed; last 80 lines of the log:"; tail -n 80 "$$logdir/python-$$v.log" 2>/dev/null || true; fail=1; fi; \
 	done; \
 	if [ $$fail != 0 ]; then echo "test-matrix: logs kept in $$logdir"; exit 1; fi; \
+	if [ $$busy != 0 ]; then rm -rf "$$logdir"; echo "test-matrix: test lane busy, retry to reuse the running suite's proof"; exit 75; fi; \
 	rm -rf "$$logdir" && \
 	tree_after=$$(git rev-parse 'HEAD^{tree}') && \
 	if [ "$$tree_before" != "$$tree_after" ]; then \
