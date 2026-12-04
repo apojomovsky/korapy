@@ -1807,25 +1807,65 @@ def check_backfill(view, journal_tail) -> list[Check]:
     return [Check("backfill", "ok", detail, "")]
 
 
-def load_backfill_view(resolved=None, *, day_path=None, today=None):
+def _backfill_config_for_roots(roots):
+    """`(error, config)`: the backfill setup agreed across ops roots.
+
+    Each root resolves through the one resolver
+    (`backfill.resolve_config`, the same layers the pass reads per
+    driven project), so the report never drifts off the pass: a
+    mislayered key or an unloadable project file is an error naming
+    it, and roots that disagree are an error naming them, since the
+    pass refuses both with exit 4. No roots reads the host layer
+    alone, like the pass with no driven project.
+    """
+    configs = {}
+    for root in roots or ():
+        try:
+            configs[root] = backfill.resolve_config(root=root)
+        except (backfill.BackfillError, settings.SettingsError, paths.PathError) as err:
+            return str(err), None
+    if not configs:
+        try:
+            return None, backfill.resolve_config()
+        except (backfill.BackfillError, settings.SettingsError, paths.PathError) as err:
+            return str(err), None
+    found = set(configs.values())
+    if len(found) != 1:
+        return (
+            "drive.backfill settings disagree across projects "
+            f"({', '.join(sorted(configs))}): set them once in the host "
+            "config or give every project the same values",
+            None,
+        )
+    return None, found.pop()
+
+
+def load_backfill_view(resolved=None, *, roots=None, day_path=None, today=None):
     """The backfill report reading: config, today's used count and cap.
 
     `{"enabled", "min_free_slots", "max_per_pass", "max_per_day",
     "classes", "require_green", "used", "cap", "day"}` on success,
     `{"error": ...}` when the config or the day count is unreadable,
-    None when the host settings never resolved (the settings row owns
-    that failure). `resolved` is the host-layer settings (see
-    `backfill.resolve_config`, the one resolver the pass and `why`
-    share); an ops root setting the same keys never moves this row
-    off the pass. Only the CLI calls this; tests inject the view
-    directly.
+    None when neither settings source resolved (the settings or
+    project rows own that failure). `roots` is the registered ops
+    roots (the production read): each resolves through the one
+    resolver the pass and `why` share, so this row reports what the
+    pass would act on. `resolved` is an already-loaded settings object
+    (the test seam); a plain mapping without origins skips the
+    mislayered-key check. Only the CLI calls this; tests inject the
+    view directly.
     """
-    if resolved is None:
+    if roots is not None:
+        error, config = _backfill_config_for_roots(roots)
+        if error is not None:
+            return {"error": error}
+    elif resolved is not None:
+        try:
+            config = backfill.resolve_config(resolved)
+        except backfill.BackfillError as err:
+            return {"error": str(err)}
+    else:
         return None
-    try:
-        config = backfill.resolve_config(resolved)
-    except backfill.BackfillError as err:
-        return {"error": str(err)}
     path = day_path if day_path is not None else drivestate.backfill_day_path()
     day = today if today is not None else drivestate._day_string(time.time())
     try:
@@ -4186,9 +4226,9 @@ def production_env() -> Env:
     """
     resolved, settings_error = _production_settings()
     try:
-        host_resolved = settings.load(root=None)
-    except (settings.SettingsError, paths.PathError):
-        host_resolved = None
+        registered_roots = [project.root for project in projects.load_all()]
+    except projects.ProjectsError:
+        registered_roots = None
     if resolved is not None:
         prefix = str(resolved["agents.unit_prefix"])
         try:
@@ -4336,7 +4376,7 @@ def production_env() -> Env:
         held_label=held_label,
         held_max_age_s=held_max_age_s,
         journal_tail=load_journal_tail(),
-        backfill_view=load_backfill_view(host_resolved),
+        backfill_view=load_backfill_view(roots=registered_roots),
         hub_url=hub_url or None,
         hub_auth=hub_auth,
         hub_probe=hub_probe,

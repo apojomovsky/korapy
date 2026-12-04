@@ -210,23 +210,53 @@ def parse_classes(raw) -> tuple:
 #: The backfill settings the one resolver reads, derived from the
 #: registry so a new `drive.backfill.*` setting cannot silently drop
 #: out of the resolver: the pass, `doctor` and `why` share them, so
-#: the three never disagree about the layer.
+#: the four never disagree about the layers.
 BACKFILL_KEYS = tuple(key for key in settings.REGISTRY if key.startswith("drive.backfill."))
 
 
-def resolve_config(resolved=None) -> BackfillConfig:
-    """The one resolver for the backfill settings: the host layer.
+def _reject_repo_layer(resolved, where) -> None:
+    """Refuse a `drive.backfill.*` key set where the pass never reads it.
 
-    `resolved` is already-loaded host settings (the `settings.load`
-    mapping with `root=None`); None loads it here. The pass, `doctor`
-    and `why` all read through this, so an ops root setting the same
-    keys never moves the read-only commands off the pass: the loop is
-    host-wide, and only the host layer names its bounds. Raises
-    BackfillError naming the bad value; a broken host file raises
-    settings.SettingsError from the load.
+    `resolved` is one repo-scoped settings load and `where` names its
+    `[[repo]]` entry: a backfill key with a REPO origin is a
+    BackfillError naming the entry and key, so a value the per-project
+    pass would silently ignore fails closed instead. Plain mappings
+    carry no origins and pass through: only a real settings load can
+    mislayer a key.
+    """
+    values = getattr(resolved, "values", None)
+    if not isinstance(values, dict):
+        return
+    for key in BACKFILL_KEYS:
+        item = values.get(key)
+        if item is not None and getattr(item, "origin", None) == settings.REPO:
+            raise BackfillError(
+                f"{where}: {key} is set where the pass never reads it: "
+                "move it to the host config or the ops root's shared tables"
+            )
+
+
+def resolve_config(resolved=None, root=None) -> BackfillConfig:
+    """The one resolver for the backfill configuration of one project.
+
+    The same layers in the same order for every caller: the host
+    config first, then the given project's ops root (`settings.load`
+    with `root`), so the ops root's shared tables win over the host
+    and the pass, the plan preview, `why` and `doctor` all read what
+    the pass would act on. `root=None` reads the host layer only.
+    `resolved` is an already-loaded settings object for those layers
+    (None loads it here, positionally or by keyword); a `[[repo]]`
+    entry setting one of the keys raises BackfillError, since the
+    pass resolves per project and never reads the repo layer. Raises
+    BackfillError naming the bad value; a broken settings file
+    raises settings.SettingsError from the load.
     """
     if resolved is None:
-        resolved = settings.load(root=None)
+        resolved = settings.load(root=root)
+    if root is not None:
+        for name in settings.repo_names(root):
+            _reject_repo_layer(settings.load(root=root, repo=name), f"[[repo]] {name!r}")
+    _reject_repo_layer(resolved, "settings")
     try:
         mapping = {key: resolved[key] for key in BACKFILL_KEYS}
     except (KeyError, TypeError) as err:
