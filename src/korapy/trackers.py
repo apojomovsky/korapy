@@ -394,14 +394,26 @@ class RestBudget:
         def capped(args, *rest, **kwargs):
             words = [str(word) for word in (args or [])]
             if len(words) > 1 and words[0] == "api" and words[1] == "graphql" and not count_graphql:
-                return run(args, *rest, **kwargs)
+                try:
+                    return run(args, *rest, **kwargs)
+                except TypeError as terr:
+                    if "priority" not in str(terr) or "priority" not in kwargs:
+                        raise
+                    kwargs.pop("priority", None)
+                    return run(args, *rest, **kwargs)
             if self._spent >= self._max_calls:
                 raise RestBudgetSpent(
                     f"rest budget spent (cap {self._max_calls} call(s)); "
                     "stopping early, the rest carries to the next pass"
                 )
             self._spent += 1
-            return run(args, *rest, **kwargs)
+            try:
+                return run(args, *rest, **kwargs)
+            except TypeError as terr:
+                if "priority" not in str(terr) or "priority" not in kwargs:
+                    raise
+                kwargs.pop("priority", None)
+                return run(args, *rest, **kwargs)
 
         return capped
 
