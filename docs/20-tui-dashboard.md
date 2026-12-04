@@ -720,8 +720,9 @@ real pull), `tui/.dockerignore`, the Makefile targets and
 `tui/target/` in `.gitignore`, with `target` added to the dist
 test's copy-ignore; the build context is `tui/` with the fixture
 plus the web words and home files brought in as named build
-contexts; the Rust build runs under the host test lane with at most
-two jobs, with a BuildKit cache mount for the registry only;
+contexts; the Rust build runs with at most two jobs and a
+BuildKit cache mount for the registry only, under the host test
+lane for agent runs and with no lane queue for a person's run;
 the crate target dir is deliberately not cached, so a build can
 never reuse compiled artifacts (or test binaries) from another
 worktree's sources: every image build compiles its own COPY'd
@@ -738,17 +739,18 @@ cache entries sat in the builder cache) ran the same test count as
 host `cargo test` for this tree (332 lib plus 20 bin, 352 total);
 the build-stage image is 2.05GB (toolchain plus its own target
 dir; only the release binary leaves the image via `make tui`); the registry mount stays shared because crates are
-content-addressed downloads; `make tui` and the image stage of
-`make tui-check` pass the same build contexts through one shared
-Makefile variable;
+content-addressed downloads; the `make tui` Docker fallback
+(inside `korapy.tuibuild`) and the image stage of `make tui-check`
+pass the same build contexts, pinned equal by a test;
 `cargo test --offline --locked` after the first fetch;
 `make tui-check` also runs `cargo fmt --check` and clippy with
 warnings as errors, plus the image's own test stage when Docker is
 available, so the container suite gates TUI work, and each TUI
 ticket pastes its `make tui-check` output in its `## Review`; the wheel and the
 sdist contain no `tui/` member (a test); only the latest TUI image is kept:
-`make tui` and the `make tui-check` image stage record the image ID the tag
-pointed to before the build and remove that ID after the retag, because one
+the `make tui` Docker fallback and the `make tui-check` image stage record
+the image ID the tag pointed to before the build and remove that ID after
+the retag, because one
 build would otherwise leave a 2 GB toolchain layer set behind on the host.
 A person's `make tui` builds natively with cargo when it is on PATH (DOCKER=1 forces the Docker build), and only runs carrying the agent marker queue on the shared test lane.
 The reference-copy rule

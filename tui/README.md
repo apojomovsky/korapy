@@ -102,7 +102,8 @@ make tui-check
 That runs, in order: `cargo fmt --check`, clippy with warnings
 as errors, and the test suite (all offline and locked), then the
 image's own test stage (`docker buildx build --target build`,
-under the host test lane) so the container suite gates TUI work.
+under the host test lane for agent runs) so the container suite
+gates TUI work.
 Without Docker on the host, the image stage prints a skip note
 and the gate passes on the host suite; with Docker installed but
 its daemon unreachable, the image stage fails. `make check` (the
