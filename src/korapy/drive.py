@@ -9118,9 +9118,10 @@ def backfill_candidates(items, *, driven, hold_label, hold_labels, area_configs)
                 project=project,
                 repo=repo,
                 number=number,
-                priority=board.effective_priority(
+                priority=iface.priority_class(
+                    list(item_labels),
                     label_priority if isinstance(label_priority, str) else "",
-                    extra if isinstance(extra, dict) else {},
+                    extra if isinstance(extra, dict) else None,
                 ),
                 labels=tuple(item_labels),
                 areas=tuple(eligibility.area_paths(list(item_labels), prefix=prefix or "")),
@@ -9331,6 +9332,7 @@ def plan_backfill_preview(
     )
     lines = [
         f"backfill: preview: would release {ticket.repo}#{ticket.number} "
+        f"class {ticket.priority} "
         f"with {backfill.release_room(free_slots.get(ticket.project, 0), proceeding.get(ticket.project, 0))} "
         f"release room ({free_slots.get(ticket.project, 0)} free slots "
         f"minus {proceeding.get(ticket.project, 0)} proceeding rows)"

@@ -201,32 +201,34 @@ class ReadingCopyTest(unittest.TestCase):
         self.assertEqual(sync._reading(reading(extra="junk")).extra, {})
 
 
-class EffectivePriorityTest(unittest.TestCase):
+class PriorityClassPrecedenceTest(unittest.TestCase):
+    """The board-rank precedence through the one class resolver in tracker."""
+
     def test_board_priority_wins_when_present(self):
-        self.assertEqual(board.effective_priority("low", {"priority": "high"}), "high")
+        self.assertEqual(tracker.priority_class([], "low", {"priority": "high"}), "high")
 
     def test_label_rank_stands_without_a_board_key(self):
-        self.assertEqual(board.effective_priority("low", {}), "low")
-        self.assertEqual(board.effective_priority("low", {"pool": "dispatch"}), "low")
+        self.assertEqual(tracker.priority_class([], "low", {}), "low")
+        self.assertEqual(tracker.priority_class([], "low", {"pool": "dispatch"}), "low")
 
     def test_label_rank_stands_when_the_board_value_is_empty(self):
-        self.assertEqual(board.effective_priority("low", {"priority": ""}), "low")
-        self.assertEqual(board.effective_priority("low", {"priority": None}), "low")
+        self.assertEqual(tracker.priority_class([], "low", {"priority": ""}), "low")
+        self.assertEqual(tracker.priority_class([], "low", {"priority": None}), "low")
 
     def test_missing_or_foreign_extra_keeps_the_label_rank(self):
-        self.assertEqual(board.effective_priority("low", None), "low")
-        self.assertEqual(board.effective_priority("low", "junk"), "low")
+        self.assertEqual(tracker.priority_class([], "low", None), "low")
+        self.assertEqual(tracker.priority_class([], "low", "junk"), "low")
 
     def test_empty_label_rank_with_board_priority(self):
-        self.assertEqual(board.effective_priority("", {"priority": "high"}), "high")
+        self.assertEqual(tracker.priority_class([], "", {"priority": "high"}), "high")
 
     def test_empty_ranks_stay_empty(self):
-        self.assertEqual(board.effective_priority("", {}), "")
+        self.assertEqual(tracker.priority_class([], "", {}), "")
 
     def test_a_non_string_board_value_keeps_the_label_rank(self):
         for bad in (["high"], ("high",), {"rank": "high"}, 1, True):
             with self.subTest(bad=bad):
-                self.assertEqual(board.effective_priority("low", {"priority": bad}), "low")
+                self.assertEqual(tracker.priority_class([], "low", {"priority": bad}), "low")
 
 
 class StoreExtraMergeTest(unittest.TestCase):

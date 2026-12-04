@@ -561,6 +561,34 @@ class PriorityTest(unittest.TestCase):
         self.assertEqual(self.read_priority([{"name": "ready"}]), "")
 
 
+class PriorityClassTest(unittest.TestCase):
+    """One resolver for a ticket's priority class: prefixed rank wins,
+    else the bare low label, else empty. Fakes only; no network."""
+
+    def test_prefixed_label_wins(self):
+        self.assertEqual(tracker.priority_class(["priority:low"], "low"), "low")
+        self.assertEqual(tracker.priority_class(["priority:normal"], "normal"), "normal")
+
+    def test_bare_low_label_reads_low(self):
+        self.assertEqual(tracker.priority_class(["hold", "bug", "low"], ""), "low")
+
+    def test_prefixed_label_beats_bare_low(self):
+        self.assertEqual(tracker.priority_class(["priority:high", "low"], "high"), "high")
+        self.assertEqual(tracker.priority_class(["priority:normal", "low"], "normal"), "normal")
+
+    def test_no_class_labels_read_empty(self):
+        self.assertEqual(tracker.priority_class(["hold", "bug"], ""), "")
+        self.assertEqual(tracker.priority_class([], ""), "")
+        self.assertEqual(tracker.priority_class(None, ""), "")
+
+    def test_board_rank_wins_over_labels(self):
+        self.assertEqual(tracker.priority_class(["hold", "low"], "", {"priority": "high"}), "high")
+
+    def test_odd_labels_and_ranks_read_empty(self):
+        self.assertEqual(tracker.priority_class(["hold", 7, None], ""), "")
+        self.assertEqual(tracker.priority_class(["hold"], None), "")
+
+
 class SharedVocabularyTest(unittest.TestCase):
     """The adapter ranks and flags by the neutral protocol's words, not its own copies."""
 

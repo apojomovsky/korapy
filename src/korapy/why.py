@@ -835,9 +835,10 @@ def _production_backfill(setup, trackers, number, plan):
         return None
     label_priority = getattr(mine, "priority", "")
     extra = getattr(mine, "extra", None)
-    priority = board.effective_priority(
+    priority = backfill.iface.priority_class(
+        list(labels),
         label_priority if isinstance(label_priority, str) else "",
-        extra if isinstance(extra, dict) else {},
+        extra if isinstance(extra, dict) else None,
     )
     title = getattr(mine, "title", "")
     ticket = backfill.HeldTicket(
@@ -923,9 +924,10 @@ def _full_backfill_line(setup, mine, rows, config, *, hold_label, duplicate_keys
         project=project,
         repo=getattr(mine, "repo", ""),
         number=int(getattr(mine, "number", 0)),
-        priority=board.effective_priority(
+        priority=backfill.iface.priority_class(
+            list(labels),
             label_priority if isinstance(label_priority, str) else "",
-            extra if isinstance(extra, dict) else {},
+            extra if isinstance(extra, dict) else None,
         ),
         labels=tuple(labels),
         areas=tuple(eligibility.area_paths(list(labels), prefix=prefix or "")),

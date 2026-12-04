@@ -38,7 +38,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple
 
-from korapy import accounts, board
+from korapy import accounts, board, tracker
 
 #: The request kinds a policy may return (section 2 of `04-dispatch-loop.md`).
 #: `research` starts a research ticket with the research worker prompt;
@@ -268,7 +268,7 @@ def row_from_item(
         number=item.number,
         title=item.title,
         labels=tuple(item.labels or ()),
-        priority=board.effective_priority(item.priority, item.extra),
+        priority=tracker.priority_class(list(item.labels or ()), item.priority, item.extra),
         state=item.state,
         agent=item.agent,
         status=item.status,
