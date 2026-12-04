@@ -1821,7 +1821,14 @@ def load_backfill_view(resolved=None, *, day_path=None, today=None):
         return None
     mapping = {}
     try:
-        for key in backfill.SETTING_KEYS:
+        for key in (
+            "drive.backfill.enabled",
+            "drive.backfill.min_free_slots",
+            "drive.backfill.max_per_pass",
+            "drive.backfill.max_per_day",
+            "drive.backfill.classes",
+            "drive.backfill.require_green_default_branch",
+        ):
             mapping[key] = resolved[key]
     except (KeyError, TypeError) as err:
         return {"error": f"backfill settings are missing: {err}"}
