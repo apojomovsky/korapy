@@ -423,19 +423,6 @@ def _reading_value(item, field):
     return _canon(value)
 
 
-def effective_priority(label_priority, extra):
-    """The rank eligibility reads: the board rank wins when present,
-    else the label-derived rank. Pure, and the only place that decides
-    between the two sources. Only a non-empty string wins: any other
-    board value (a list, a number, None) keeps the label rank, so a
-    foreign value never reaches the policy row's string field."""
-    if isinstance(extra, dict):
-        board_priority = extra.get("priority")
-        if isinstance(board_priority, str) and board_priority:
-            return board_priority
-    return label_priority or ""
-
-
 #: The milestone concepts in a reading's ``extra``: one milestone, so
 #: one fact in three keys. The due date and the closed flag describe
 #: the titled milestone, never the ticket on their own.
