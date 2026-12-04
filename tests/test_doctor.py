@@ -1860,6 +1860,89 @@ class HeldTickets(unittest.TestCase):
         self.assertEqual(doctor.exit_code(checks), 1)
 
 
+def dup_store_with(directory, *specs):
+    """A temp store holding open rows: specs are (number, labels, title, body)."""
+    from korapy import board as store
+
+    handle = open_temp_store(directory)
+    try:
+        for number, labels, title, body in specs:
+            handle.upsert_item(
+                store.Item(
+                    repo="app",
+                    number=number,
+                    author="op",
+                    state="open",
+                    labels=list(labels),
+                    priority="low",
+                    title=title,
+                    body=body,
+                    tracker_updated_at=NOW,
+                ),
+                operators=["op"],
+                now=NOW,
+            )
+    finally:
+        handle.close()
+
+
+def dup_row(checks):
+    return next(check for check in checks if check.name == "backfill-duplicates")
+
+
+class BackfillDuplicates(unittest.TestCase):
+    def test_no_reading_means_no_row(self):
+        self.assertNotIn("backfill-duplicates", names(doctor.run_checks(env())))
+
+    def test_quiet_store_reads_ok(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-dup-") as directory:
+            dup_store_with(
+                directory,
+                (7, ["hold"], "Finding A", "body a"),
+                (8, ["hold"], "Finding B", "body b"),
+            )
+            checks = doctor.run_checks(held_env(directory), now=NOW)
+        row = dup_row(checks)
+        self.assertEqual(row.status, "ok")
+        self.assertEqual(doctor.exit_code(checks), 0)
+
+    def test_held_duplicate_group_warns(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-dup-") as directory:
+            dup_store_with(
+                directory,
+                (7, ["hold"], "Same finding", "same body"),
+                (8, [], "Same finding", "same body"),
+                (9, ["hold"], "Other", "other body"),
+            )
+            checks = doctor.run_checks(held_env(directory), now=NOW)
+        row = dup_row(checks)
+        self.assertEqual(row.status, "warn")
+        self.assertIn("1 duplicate group", row.detail)
+        self.assertIn("app#7, app#8", row.detail)
+        self.assertEqual(doctor.exit_code(checks), 0)
+
+    def test_unheld_duplicates_read_ok(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-dup-") as directory:
+            dup_store_with(
+                directory,
+                (7, [], "Same finding", "same body"),
+                (8, [], "Same finding", "same body"),
+            )
+            checks = doctor.run_checks(held_env(directory), now=NOW)
+        row = dup_row(checks)
+        self.assertEqual(row.status, "ok")
+        self.assertEqual(doctor.exit_code(checks), 0)
+
+    def test_unreadable_store_fails(self):
+        def broken():
+            raise OSError("no store")
+
+        checks = doctor.run_checks(held_env("unused", board_open_store=broken), now=NOW)
+        row = dup_row(checks)
+        self.assertEqual(row.status, "fail")
+        self.assertEqual(doctor.exit_code(checks), 1)
+
+
 def outbox_with(directory, *specs):
     """A temp store holding queued writes: specs are (number, age_s[, repo])."""
     from korapy import board as store
