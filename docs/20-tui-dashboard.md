@@ -391,7 +391,7 @@ Schema change, detected two ways and handled before rendering:
    differs from the last one seen, the TUI reads
    `GET /v1/version` and compares `api` and `schema_version`
    against the pair it was built for (API 1, schema 12 after
-   T0, named as constants in `model.rs` beside the types).
+   T0, named as constants in `constants.rs`).
 2. `api` different from the built-for major: the TUI refuses to
    render fleet data, shows this TUI was built for API 1, the
    server reports API N in the footer, and keeps polling the
@@ -760,7 +760,7 @@ built binary to a directory already on the operator's PATH
 (`~/.local/bin/korapy-tui`, the directory the runtime
 installers already use), with the version it was built for shown
 by `korapy-tui --version` (the crate version plus the API and
-schema pair it was built against, rendered from the `model.rs`
+schema pair it was built against, rendered from the `constants.rs`
 built-for constants with no separate string). One approval covers one
 install of one built binary on one host; a rebuilt binary is a
 new install. The install is a file copy and nothing else: no
@@ -900,7 +900,7 @@ tickets build on the detail line next.
   unchanged.
 - **T6: release export, `--version`, dist and wheel checks.**
   `--version` rendering the crate version plus the API and schema
-  pair it was built against from the `model.rs` built-for constants
+  pair it was built against from the `constants.rs` built-for constants
   (no separate string), proof the korapy wheel and sdist
   contain no `tui/` member (a test in the Python suite), and
   the install documented in `tui/README.md` as a
@@ -909,7 +909,7 @@ tickets build on the detail line next.
   with T2 to T4 after T1. Tests: `make tui` and `make
   tui-check` pass on a clean checkout in Docker; the
   wheel-contents check runs in the Python suite; a Rust test asserts
-  `--version` output equals the `model.rs` constants. Call count: 0
+  `--version` output equals the `constants.rs` constants. Call count: 0
   (the build calls no korapy API; the first image pull is the
   only network the build ever needs, UNVERIFIED until T6 runs
   it).
