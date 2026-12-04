@@ -539,6 +539,28 @@ fn spawn_input(tx: Sender<Event>) -> thread::JoinHandle<()> {
     })
 }
 
+/// Copy one URL on a worker thread and post the outcome back as
+/// `CopyDone` through the one channel, like every other external
+/// call. The tmux child waits up to `TMUX_WAIT_TIMEOUT` on a
+/// wedged server before the seam kills it, so performing the copy
+/// on the event loop would freeze keys, redraws and the flash for
+/// that long; the thread owns the blocking wait and the loop stays
+/// on keys, folding the answer when it arrives. A `y` while a
+/// copy is still out only starts another thread: each posts its
+/// own `CopyDone`, and the last answer wins the flash.
+fn spawn_copy(tx: Sender<Event>, url: String, in_tmux: bool) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let outcome = korapy_tui::clipboard::copy_to_clipboard(
+            &url,
+            in_tmux,
+            &korapy_tui::clipboard::run_tmux_load_buffer,
+            &korapy_tui::clipboard::tmux_clipboard_setting,
+            &korapy_tui::clipboard::write_terminal_bytes,
+        );
+        let _ = tx.send(Event::CopyDone { url, outcome });
+    })
+}
+
 /// The one snapshot poll behind `--plain`, sharing the interactive
 /// path's wiring exactly: a snapshot carrying a schema different
 /// from the last one seen re-reads `GET /v1/version` before anything
@@ -811,7 +833,7 @@ fn main() {
     // the terminal) before the process exits with the quit code.
     let mut quit_code: Option<i32> = None;
     'events: for event in rx {
-        let mut pending = render::step(&mut app, event, &mut terminal, config.ascii);
+        let pending = render::step(&mut app, event, &mut terminal, config.ascii);
         // Mirror the authoritative tag into the worker's slot, so a
         // manual refetch is visible to the next worker poll, the
         // sticky refusal into the worker's mode flag, and the
@@ -874,29 +896,17 @@ fn main() {
                     let _ = wake_tx.send(());
                 }
                 // `y` copies the shown URL through the one
-                // clipboard path: inside tmux `tmux load-buffer
-                // -w -` owns the write, else an OSC 52 sequence
-                // goes straight to the terminal the loop already
-                // draws on. The outcome folds back through the
-                // pure core, so the prompt-row flash always names
-                // what happened, and follow-up effects (none
-                // today) ride the same drain.
+                // clipboard path on a worker thread: inside tmux
+                // `tmux load-buffer -w -` owns the write, else an
+                // OSC 52 sequence goes to the terminal. The tmux
+                // child can wait out its deadline on a wedged
+                // server, so running it here would freeze keys,
+                // redraws and the flash; the thread posts the
+                // outcome back as `CopyDone` through the same
+                // channel, like every other external call, and the
+                // pure core folds it into the prompt-row flash.
                 Effect::Yank(url) => {
-                    let outcome = korapy_tui::clipboard::copy_to_clipboard(
-                        url,
-                        in_tmux,
-                        &korapy_tui::clipboard::run_tmux_load_buffer,
-                        &korapy_tui::clipboard::write_terminal_bytes,
-                    );
-                    for follow in app::update(
-                        &mut app,
-                        Event::CopyDone {
-                            url: url.clone(),
-                            outcome,
-                        },
-                    ) {
-                        pending.push(follow);
-                    }
+                    spawn_copy(tx.clone(), url.clone(), in_tmux);
                 }
             }
             i += 1;
@@ -976,6 +986,91 @@ mod tests {
         assert_eq!(decode_key(key(Char('j'), KeyModifiers::ALT)), None);
         assert_eq!(decode_key(key(KeyCode::F(1), plain)), None);
         assert_eq!(decode_key(key(KeyCode::Left, plain)), None);
+    }
+
+    /// A copy runner that blocks like a wedged tmux server: two
+    /// seconds asleep, then a success. A plain function item, so
+    /// the worker thread owns it with no captured state.
+    fn wedged_load(_: &str) -> std::io::Result<()> {
+        std::thread::sleep(Duration::from_secs(2));
+        Ok(())
+    }
+
+    /// The setting answer behind a blocked load: external, so the
+    /// copy confirms once the wait ends.
+    fn external_setting() -> std::io::Result<String> {
+        Ok("external".to_string())
+    }
+
+    /// The terminal answer behind a blocked load: the sends go
+    /// out, but the tmux route wins first here.
+    fn ok_send(_: &[u8]) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    /// The test seam for [`spawn_copy`]: the same worker-thread
+    /// shape with injected runners, so a blocking fake proves the
+    /// loop never waits on it.
+    #[cfg(test)]
+    fn spawn_copy_with(
+        tx: Sender<Event>,
+        url: String,
+        in_tmux: bool,
+        run_load: fn(&str) -> std::io::Result<()>,
+        read_clipboard: fn() -> std::io::Result<String>,
+        write_terminal: fn(&[u8]) -> std::io::Result<()>,
+    ) -> thread::JoinHandle<()> {
+        thread::spawn(move || {
+            let outcome = korapy_tui::clipboard::copy_to_clipboard(
+                &url,
+                in_tmux,
+                &run_load,
+                &read_clipboard,
+                &write_terminal,
+            );
+            let _ = tx.send(Event::CopyDone { url, outcome });
+        })
+    }
+
+    #[test]
+    fn a_blocked_copy_never_holds_the_key_loop() {
+        // The review's failing case: a wedged tmux server holds
+        // the copy for two seconds. Spawning returns at once, a
+        // key sent after it is received before the copy answers,
+        // and the answer still folds later.
+        let (tx, rx) = mpsc::channel();
+        let started = Instant::now();
+        let _copy = spawn_copy_with(
+            tx.clone(),
+            "https://example.com/repo-a/38".to_string(),
+            true,
+            wedged_load,
+            external_setting,
+            ok_send,
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "spawning the copy never waits on the runner"
+        );
+        tx.send(Event::Key {
+            key: "j".to_string(),
+        })
+        .expect("the loop channel takes keys during a copy");
+        match rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(Event::Key { key }) => assert_eq!(key, "j"),
+            other => panic!("a key sent during a copy arrives first, got {other:?}"),
+        }
+        match rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(Event::CopyDone { url, outcome }) => {
+                assert_eq!(url, "https://example.com/repo-a/38");
+                assert_eq!(
+                    outcome,
+                    korapy_tui::clipboard::CopyOutcome::ViaTmux,
+                    "the blocked copy still folds once the wait ends"
+                );
+            }
+            other => panic!("the blocked copy answers after its wait, got {other:?}"),
+        }
     }
 
     fn response(status: &str, body: &str) -> Vec<u8> {

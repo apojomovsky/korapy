@@ -1,14 +1,16 @@
-"""The TUI spawns at most one subprocess (docs/20, section 6 rule 10).
+"""The TUI spawns at most one subprocess binary (docs/20, section 6 rule 10).
 
-`y` inside tmux pipes the shown URL into ``tmux load-buffer -w -``;
-that is the one subprocess the TUI runs. This test scans
-``tui/src`` for process spawns and pins the allowlist: exactly
-``tmux`` with exactly ``load-buffer -w -``, argv only (never a
-shell string), with the child's stdin closed and its exit read. It
-also pins the doc freshness the ticket requires: the design names
-the exception, and the TUI README names how copying works with
-the two tmux settings that matter. Reading the tree touches
-nothing outside it.
+`y` inside tmux pipes the shown URL into ``tmux load-buffer -w -``
+(a ``load-buffer`` success then reads ``tmux show-options -gv
+set-clipboard``); ``tmux`` is the one subprocess binary the TUI
+runs. This test scans ``tui/src`` for process spawns and pins the
+allowlist: exactly ``tmux`` with exactly those two argv forms,
+argv only (never a shell string), with the child's stdin closed
+and its exit read on a bounded wait. It also pins the doc
+freshness the ticket requires: the design names the exception,
+and the TUI README names how copying works with the two tmux
+settings that matter. Reading the tree touches nothing outside
+it.
 """
 
 import re
@@ -56,9 +58,14 @@ class TuiSpawnAllowlist(unittest.TestCase):
     def test_load_buffer_argv_is_exact_and_shell_free(self):
         text = (SRC / "clipboard.rs").read_text(encoding="utf-8")
         self.assertIn(
-            '.args(["load-buffer", "-w", "-"])',
+            '"load-buffer", "-w", "-"',
             text,
             "the clipboard seam runs exactly `tmux load-buffer -w -`",
+        )
+        self.assertIn(
+            '"show-options", "-gv", "set-clipboard"',
+            text,
+            "the clipboard seam reads exactly `tmux show-options -gv set-clipboard`",
         )
         for shell in ('"sh"', '"bash"', '"-c"', "shell("):
             self.assertNotIn(
@@ -122,8 +129,14 @@ class TuiSpawnAllowlist(unittest.TestCase):
         main = (SRC / "main.rs").read_text(encoding="utf-8")
         self.assertEqual(
             main.count("copy_to_clipboard("),
-            1,
-            "the `y` effect runs the one clipboard path exactly once",
+            2,
+            "the `y` effect runs the one clipboard path through the "
+            "worker-thread seam and its test twin only",
+        )
+        self.assertIn(
+            "spawn_copy(tx.clone(), url.clone(), in_tmux)",
+            main,
+            "the `y` effect never blocks the loop: it spawns the copy",
         )
         self.assertNotIn(
             "osc52_copy",
@@ -135,6 +148,8 @@ class TuiSpawnAllowlist(unittest.TestCase):
         text = DOC.read_text(encoding="utf-8")
         for phrase in (
             "tmux load-buffer -w -",
+            "show-options -gv set-clipboard",
+            "CopyDone",
             "tui/src/clipboard.rs",
             "set-clipboard",
             "The one exception to read-only",
@@ -147,10 +162,12 @@ class TuiSpawnAllowlist(unittest.TestCase):
         text = re.sub(r"\s+", " ", README.read_text(encoding="utf-8"))
         for phrase in (
             "tmux load-buffer -w -",
+            "show-options -gv set-clipboard",
             "set-clipboard",
             "tmux 3.2",
             "copied through tmux",
-            "copied through the terminal",
+            "sent to the terminal (not confirmed)",
+            "tmux did not answer",
             "copy failed",
         ):
             self.assertIn(phrase, text, f"tui/README.md names {phrase!r}")

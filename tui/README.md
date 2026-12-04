@@ -3,7 +3,8 @@
 A read-only terminal dashboard for `korapy serve`, designed in
 `docs/20-tui-dashboard.md`. It polls `GET /v1/snapshot` on loopback,
 formats only what the snapshot sends, and quits from Home with `q`.
-It sends only GET requests and holds no write path. The full key map
+It sends only GET requests, except the `y` copy path named in
+`docs/20-tui-dashboard.md` section 2.1. The full key map
 lives in `docs/20-tui-dashboard.md` section 3; press `?` in the TUI
 for the help overlay.
 
@@ -49,20 +50,25 @@ Search and the command line:
 `y` on a needs-you row (or on its detail view) copies the shown
 ticket URL: the server-sent ticket URL when one reads, else the
 dashboard URL under the polled address. Inside tmux (`$TMUX`
-set) the URL is piped into `tmux load-buffer -w -` on stdin, so
-tmux owns the clipboard write; that route works with the stock
+set and non-empty) the URL is piped into `tmux load-buffer -w -`
+on stdin on a worker thread, so tmux owns the clipboard write
+without ever freezing keys; that route works with the stock
 `allow-passthrough off` plus `set-clipboard` set, on tmux 3.2 or
-newer (the `-w` flag needs 3.2). When that fails the TUI falls
-back to writing an OSC 52 sequence to the terminal (plain, then
-wrapped in tmux's DCS passthrough, which needs
+newer (the `-w` flag needs 3.2). A `load-buffer` success also
+reads `tmux show-options -gv set-clipboard`: a server reporting
+`off` still reads as not confirmed. When the tmux route fails
+the TUI still sends an OSC 52 sequence to the terminal (plain,
+then wrapped in tmux's DCS passthrough, which needs
 `allow-passthrough on`); outside tmux only the plain OSC 52
-write runs. The prompt row says which route won (`copied
-through tmux`, `copied through the terminal`) or why nothing was
-copied (`copy failed: tmux is too old: needs 3.2 or newer`, `copy
-failed: no clipboard route`); the line stays for ten seconds and
+send runs, and a send is never a confirmed copy. The prompt row
+says what happened (`copied through tmux`, `sent to the
+terminal (not confirmed)`, `tmux copy failed (<reason>); sent to
+the terminal, not confirmed`, `tmux did not answer`, or `copy
+failed` with the reason: `tmux is too old: needs 3.2 or newer`,
+`no clipboard route`); the line stays for ten seconds and
 clears on the next key. The same copying notes live in the `?`
 help overlay. The payload is exactly the shown URL, bounded at
-100 KB, and `tmux load-buffer` is the one subprocess the TUI
+100 KB, and `tmux` is the one subprocess binary the TUI
 runs (see `docs/20-tui-dashboard.md`, section 2.1).
 
 ## Flags

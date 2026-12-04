@@ -1,18 +1,24 @@
 //! The clipboard path: the one `copy_to_clipboard` every copy uses.
 //!
-//! `y` copies the shown ticket URL. Inside tmux (`$TMUX` set) the
-//! text rides `tmux load-buffer -w -` on stdin first: tmux then
-//! owns the clipboard write, which works with the stock
-//! `allow-passthrough off` plus `set-clipboard` set on tmux 3.2 or
-//! newer (the `-w` flag needs 3.2). The child's stdin is closed
-//! and its exit read on a bounded wait, so a missing, old or
-//! wedged tmux fails the route instead of blocking the TUI. When that fails the plain OSC 52
-//! sequence goes to the terminal, and when that fails the same
-//! sequence wrapped in tmux's DCS passthrough goes out (which
-//! needs `allow-passthrough on`). Outside tmux only the plain
-//! OSC 52 sequence goes out. The command runners arrive injected
-//! so tests never run a real `tmux` or write to the real
-//! terminal; `main` passes the real ones.
+//! `y` copies the shown ticket URL. Inside tmux (`$TMUX` set and
+//! non-empty) the text rides `tmux load-buffer -w -` on stdin
+//! first: tmux then owns the clipboard write, which works with the
+//! stock `allow-passthrough off` plus `set-clipboard` set on tmux
+//! 3.2 or newer (the `-w` flag needs 3.2). The child's stdin is
+//! closed and its exit read on a bounded wait, so a missing, old
+//! or wedged tmux fails the route instead of blocking the caller;
+//! the caller runs the copy off the UI thread and the wait is
+//! bounded (killed on expiry), so a wedged server can never stall
+//! the dashboard. When the tmux route fails, the plain OSC 52
+//! sequence goes to the terminal, then the same sequence wrapped
+//! in tmux's DCS passthrough (which needs `allow-passthrough`
+//! on). Outside tmux only the plain OSC 52 sequence goes out. A
+//! terminal write is a send, never a confirmed copy: only a
+//! `load-buffer` exit of 0 reads as `copied through tmux` (and a
+//! server reporting `set-clipboard off` still reads as not
+//! confirmed). The command runners arrive injected so tests never
+//! run a real `tmux` or write to the real terminal; `main` passes
+//! the real ones.
 
 use std::io;
 
@@ -21,28 +27,44 @@ use std::io;
 pub const COPY_MAX_BYTES: usize = 100 * 1024;
 
 /// How one copy went: the status line names it in a word from
-/// `words`, so a copy never reads as silent.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// `words`, so a copy never reads as silent. Only a `load-buffer`
+/// exit of 0 is a confirmed copy; every terminal write is a send.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CopyOutcome {
-    /// `tmux load-buffer -w -` owned the write.
+    /// `tmux load-buffer -w -` exited 0 and the server does not
+    /// report `set-clipboard off`.
     ViaTmux,
-    /// A terminal sequence owned it: the plain OSC 52 one, or the
-    /// DCS-wrapped one inside tmux.
-    ViaTerminal,
-    /// Nothing was copied; the status line carries the reason.
+    /// `tmux load-buffer -w -` exited 0 but the server reports
+    /// `set-clipboard off`: the buffer holds the URL, yet no
+    /// terminal is told, so the line says not confirmed.
+    ViaTmuxClipboardOff,
+    /// Outside tmux the plain OSC 52 sequence went out: sent, not
+    /// confirmed.
+    SentToTerminal,
+    /// Inside tmux the `load-buffer` route failed for the carried
+    /// reason, then the terminal sends went out (plain, then the
+    /// DCS wrap): sent, not confirmed. Both steps ride the status
+    /// line, so a failed tmux copy never reads as confirmed.
+    TmuxFailedSentToTerminal(CopyReason),
+    /// Nothing was sent; the status line carries the reason.
     Failed(CopyReason),
 }
 
-/// Why a copy copied nothing.
+/// Why a copy copied nothing, or why a tmux route failed before
+/// the terminal sends went out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CopyReason {
     /// The payload is over [`COPY_MAX_BYTES`].
     TooLarge,
     /// The payload carries an ESC byte or control characters.
     Unsafe,
-    /// Inside tmux every route failed: the likely cause is a tmux
-    /// older than 3.2, which does not know the `-w` flag.
+    /// The tmux route refused the copy (missing tmux, or an old
+    /// one that does not know the `-w` flag): the likely cause is
+    /// a tmux older than 3.2.
     TmuxTooOld,
+    /// The tmux server never answered before the deadline, so the
+    /// child was killed.
+    TmuxNoAnswer,
     /// Outside tmux the OSC 52 write failed.
     NoRoute,
 }
@@ -73,77 +95,126 @@ pub fn wrapped_sequence(text: &str) -> String {
     format!("\x1bPtmux;{inner}\x1b\\")
 }
 
+/// Map a `load-buffer` failure to its reason. A wait that kills
+/// the child reports a timeout; every other failure (missing tmux,
+/// a nonzero exit for the unknown `-w` flag) reads as an old tmux.
+fn tmux_failure_reason(error: &io::Error) -> CopyReason {
+    if error.to_string().contains("timed out") {
+        CopyReason::TmuxNoAnswer
+    } else {
+        CopyReason::TmuxTooOld
+    }
+}
+
+/// Whether the server's `set-clipboard` reads as off: only the
+/// literal `off` downgrades a `load-buffer` success to not
+/// confirmed. Anything else (external, on, an empty read, a failed
+/// query) keeps the confirmed copy.
+fn clipboard_is_off(setting: &Result<String, io::Error>) -> bool {
+    matches!(setting, Ok(value) if value.trim() == "off")
+}
+
 /// Copy `text` through the winning route and report how it went.
 ///
-/// When `in_tmux` holds, the text goes to `run_tmux` first (the
-/// real one pipes it into `tmux load-buffer -w -` on stdin), then
-/// the plain OSC 52 sequence to `write_terminal`, then the
-/// DCS-wrapped one. Otherwise only the plain OSC 52 sequence goes
-/// to `write_terminal`. An invalid payload copies nothing and the
-/// runners stay untouched, so nothing is ever spawned or written
-/// for it. Pure over the injected runners: tests pass fakes.
+/// When `in_tmux` holds, the text goes to `run_load` first (the
+/// real one pipes it into `tmux load-buffer -w -` on stdin). On
+/// success `read_clipboard` (the real one asks the server for
+/// `set-clipboard`) decides confirmed from off; on failure the
+/// plain OSC 52 sequence goes to `write_terminal`, then the
+/// DCS-wrapped one, and the outcome names both steps. Otherwise
+/// only the plain OSC 52 sequence goes to `write_terminal`. A
+/// write is a send, never a confirmed copy. An invalid payload
+/// copies nothing and the runners stay untouched, so nothing is
+/// ever spawned or written for it. Pure over the injected
+/// runners: tests pass fakes.
 pub fn copy_to_clipboard(
     text: &str,
     in_tmux: bool,
-    run_tmux: &dyn Fn(&str) -> io::Result<()>,
+    run_load: &dyn Fn(&str) -> io::Result<()>,
+    read_clipboard: &dyn Fn() -> io::Result<String>,
     write_terminal: &dyn Fn(&[u8]) -> io::Result<()>,
 ) -> CopyOutcome {
     if let Err(reason) = validate_copy_payload(text) {
         return CopyOutcome::Failed(reason);
     }
     if in_tmux {
-        if run_tmux(text).is_ok() {
-            return CopyOutcome::ViaTmux;
+        match run_load(text) {
+            Ok(()) => {
+                if clipboard_is_off(&read_clipboard()) {
+                    CopyOutcome::ViaTmuxClipboardOff
+                } else {
+                    CopyOutcome::ViaTmux
+                }
+            }
+            Err(error) => {
+                let reason = tmux_failure_reason(&error);
+                let plain_ok = write_terminal(plain_sequence(text).as_bytes()).is_ok();
+                let wrapped_ok = write_terminal(wrapped_sequence(text).as_bytes()).is_ok();
+                if plain_ok || wrapped_ok {
+                    CopyOutcome::TmuxFailedSentToTerminal(reason)
+                } else {
+                    CopyOutcome::Failed(reason)
+                }
+            }
         }
-        if write_terminal(plain_sequence(text).as_bytes()).is_ok() {
-            return CopyOutcome::ViaTerminal;
-        }
-        if write_terminal(wrapped_sequence(text).as_bytes()).is_ok() {
-            return CopyOutcome::ViaTerminal;
-        }
-        return CopyOutcome::Failed(CopyReason::TmuxTooOld);
+    } else if write_terminal(plain_sequence(text).as_bytes()).is_ok() {
+        CopyOutcome::SentToTerminal
+    } else {
+        CopyOutcome::Failed(CopyReason::NoRoute)
     }
-    if write_terminal(plain_sequence(text).as_bytes()).is_ok() {
-        return CopyOutcome::ViaTerminal;
-    }
-    CopyOutcome::Failed(CopyReason::NoRoute)
 }
 
-/// How long the clipboard seam waits for `tmux load-buffer` to
-/// exit before giving up on it: a wedged server must fail the
-/// route, never stall the event loop.
-pub const TMUX_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+/// How long the clipboard seam waits for `tmux` to exit before
+/// giving up on it: a wedged server must fail the route, never
+/// stall the caller. The copy itself runs off the UI thread, so
+/// this bound only caps how long a `y` stays unconfirmed.
+pub const TMUX_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
 
-/// The one subprocess the TUI runs: pipe `text` into
-/// `tmux load-buffer -w -` on stdin. Argv only, never a shell
-/// string; tmux then owns the clipboard write. The child's stdin
-/// is closed and its exit read on a bounded wait, so a missing
-/// tmux (spawn error), an old one (a nonzero exit for the unknown
-/// `-w` flag) or a wedged server (no exit before the timeout,
-/// killed and reaped) fails the route instead of blocking the
-/// TUI. `main` passes this as the `run_tmux` runner; tests inject
-/// fakes instead.
-pub fn run_tmux_load_buffer(text: &str) -> io::Result<()> {
-    use std::io::Write;
+/// The argv forms the one seam runs: `load-buffer` owns the copy,
+/// `show-options` asks whether the server forwards it. Argv only,
+/// never a shell string.
+const TMUX_ARGV_LOAD: &[&str] = &["load-buffer", "-w", "-"];
+const TMUX_ARGV_SHOW: &[&str] = &["show-options", "-gv", "set-clipboard"];
+
+/// The one subprocess the TUI runs, behind one spawn site: run
+/// `tmux` with `argv`, piping `stdin_text` when one is given, and
+/// return what it wrote to stdout. The child's stdin is closed and
+/// its exit read on a bounded wait, so a missing tmux (a spawn
+/// error), an old one (a nonzero exit for the unknown `-w` flag)
+/// or a wedged server (no exit before the timeout, killed and
+/// reaped) fails instead of blocking. `main` reaches this only
+/// through the wrappers below; tests inject fakes instead and
+/// never touch this site.
+fn run_tmux(argv: &[&str], stdin_text: Option<&str>) -> io::Result<Vec<u8>> {
+    use std::io::{Read, Write};
     use std::process::{Command, Stdio};
     let mut child = Command::new("tmux")
-        .args(["load-buffer", "-w", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
+        .args(argv)
+        .stdin(if stdin_text.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
-    let wrote = match child.stdin.take() {
-        Some(mut stdin) => stdin.write_all(text.as_bytes()).is_ok(),
-        None => false,
+    let wrote = match (child.stdin.take(), stdin_text) {
+        (Some(mut stdin), Some(text)) => stdin.write_all(text.as_bytes()).is_ok(),
+        (None, None) => true,
+        _ => false,
     };
     let deadline = std::time::Instant::now() + TMUX_WAIT_TIMEOUT;
     loop {
         match child.try_wait()? {
             Some(status) => {
-                if wrote && status.success() {
-                    return Ok(());
+                let mut out = Vec::new();
+                if let Some(mut stdout) = child.stdout.take() {
+                    let _ = stdout.read_to_end(&mut out);
                 }
-                return Err(io::Error::other("tmux load-buffer refused the copy"));
+                if wrote && status.success() {
+                    return Ok(out);
+                }
+                return Err(io::Error::other("tmux refused the copy"));
             }
             None => {
                 if std::time::Instant::now() >= deadline {
@@ -155,6 +226,24 @@ pub fn run_tmux_load_buffer(text: &str) -> io::Result<()> {
             }
         }
     }
+}
+
+/// Pipe `text` into `tmux load-buffer -w -` on stdin. Argv only,
+/// never a shell string; tmux then owns the clipboard write.
+/// `main` passes this as the `run_load` runner; tests inject
+/// fakes instead.
+pub fn run_tmux_load_buffer(text: &str) -> io::Result<()> {
+    run_tmux(TMUX_ARGV_LOAD, Some(text)).map(|_| ())
+}
+
+/// Ask the server for `set-clipboard` (`tmux show-options -gv
+/// set-clipboard`), read only after a `load-buffer` success, so a
+/// server reporting `off` still reads as not confirmed. `main`
+/// passes this as the `read_clipboard` runner; tests inject fakes
+/// instead.
+pub fn tmux_clipboard_setting() -> io::Result<String> {
+    let out = run_tmux(TMUX_ARGV_SHOW, None)?;
+    String::from_utf8(out).map_err(|_| io::Error::other("tmux set-clipboard is not text"))
 }
 
 /// Write one clipboard sequence to the terminal the loop draws
@@ -173,13 +262,16 @@ mod tests {
     use std::cell::Cell;
     use std::rc::Rc;
 
-    /// A fake runner pair recording which route ran and answering
+    /// A fake runner set recording which route ran and answering
     /// scripted results, so the matrix below never spawns or
     /// writes.
     struct Fakes {
-        tmux_calls: Rc<Cell<usize>>,
+        load_calls: Rc<Cell<usize>>,
+        setting_calls: Rc<Cell<usize>>,
         terminal_calls: Rc<Cell<usize>>,
-        tmux_ok: bool,
+        load_ok: bool,
+        load_timeout: bool,
+        setting: Result<String, ()>,
         plain_ok: bool,
         wrapped_ok: bool,
     }
@@ -187,30 +279,45 @@ mod tests {
     impl Fakes {
         fn succeeding() -> Self {
             Fakes {
-                tmux_calls: Rc::new(Cell::new(0)),
+                load_calls: Rc::new(Cell::new(0)),
+                setting_calls: Rc::new(Cell::new(0)),
                 terminal_calls: Rc::new(Cell::new(0)),
-                tmux_ok: true,
+                load_ok: true,
+                load_timeout: false,
+                setting: Ok("external".to_string()),
                 plain_ok: true,
                 wrapped_ok: true,
             }
         }
 
-        fn run_tmux(&self) -> impl Fn(&str) -> io::Result<()> + '_ {
-            let calls = Rc::clone(&self.tmux_calls);
-            let ok = self.tmux_ok;
+        fn run_load(&self) -> impl Fn(&str) -> io::Result<()> + '_ {
+            let calls = Rc::clone(&self.load_calls);
+            let ok = self.load_ok;
+            let timeout = self.load_timeout;
             move |_| {
                 calls.set(calls.get() + 1);
                 if ok {
                     Ok(())
+                } else if timeout {
+                    Err(io::Error::other("tmux load-buffer timed out"))
                 } else {
                     Err(io::Error::other("tmux refused the copy"))
                 }
             }
         }
 
+        fn read_clipboard(&self) -> impl Fn() -> io::Result<String> + '_ {
+            let calls = Rc::clone(&self.setting_calls);
+            let setting = self.setting.clone();
+            move || {
+                calls.set(calls.get() + 1);
+                setting.clone().map_err(|()| io::Error::other("no setting"))
+            }
+        }
+
         /// The terminal fake fails the plain sequence and the
         /// wrapped one independently, matching the two writes the
-        /// route performs in order.
+        /// inside-tmux route performs in order.
         fn write_terminal(&self) -> impl Fn(&[u8]) -> io::Result<()> + '_ {
             let calls = Rc::clone(&self.terminal_calls);
             let plain_ok = self.plain_ok;
@@ -229,7 +336,13 @@ mod tests {
         }
 
         fn copy(&self, text: &str, in_tmux: bool) -> CopyOutcome {
-            copy_to_clipboard(text, in_tmux, &self.run_tmux(), &self.write_terminal())
+            copy_to_clipboard(
+                text,
+                in_tmux,
+                &self.run_load(),
+                &self.read_clipboard(),
+                &self.write_terminal(),
+            )
         }
     }
 
@@ -248,9 +361,14 @@ mod tests {
             "the bound holds outside tmux too"
         );
         assert_eq!(
-            fakes.tmux_calls.get(),
+            fakes.load_calls.get(),
             0,
             "no spawn for an oversized payload"
+        );
+        assert_eq!(
+            fakes.setting_calls.get(),
+            0,
+            "no setting read for an oversized payload"
         );
         assert_eq!(
             fakes.terminal_calls.get(),
@@ -279,7 +397,12 @@ mod tests {
                 "no ESC byte or control character rides the clipboard, got {payload:?}"
             );
         }
-        assert_eq!(fakes.tmux_calls.get(), 0, "no spawn for an unsafe payload");
+        assert_eq!(fakes.load_calls.get(), 0, "no spawn for an unsafe payload");
+        assert_eq!(
+            fakes.setting_calls.get(),
+            0,
+            "no setting read for an unsafe payload"
+        );
         assert_eq!(
             fakes.terminal_calls.get(),
             0,
@@ -325,13 +448,15 @@ mod tests {
     }
 
     #[test]
-    fn outside_tmux_only_the_plain_sequence_runs() {
+    fn outside_tmux_a_send_is_never_a_confirmed_copy() {
         let fakes = Fakes::succeeding();
         assert_eq!(
             fakes.copy("https://example.com/repo-a/38", false),
-            CopyOutcome::ViaTerminal
+            CopyOutcome::SentToTerminal,
+            "an OSC 52 write is a send, never a confirmed copy"
         );
-        assert_eq!(fakes.tmux_calls.get(), 0, "no tmux spawn outside tmux");
+        assert_eq!(fakes.load_calls.get(), 0, "no tmux spawn outside tmux");
+        assert_eq!(fakes.setting_calls.get(), 0, "no setting read outside tmux");
         assert_eq!(fakes.terminal_calls.get(), 1, "one terminal write");
 
         let mut fakes = Fakes::succeeding();
@@ -341,7 +466,7 @@ mod tests {
             CopyOutcome::Failed(CopyReason::NoRoute),
             "a refused OSC 52 write outside tmux names the missing route"
         );
-        assert_eq!(fakes.tmux_calls.get(), 0, "no tmux spawn on the way down");
+        assert_eq!(fakes.load_calls.get(), 0, "no tmux spawn on the way down");
         assert_eq!(
             fakes.terminal_calls.get(),
             1,
@@ -350,13 +475,18 @@ mod tests {
     }
 
     #[test]
-    fn inside_tmux_load_buffer_wins_and_stops_the_fallthrough() {
+    fn inside_tmux_load_buffer_wins_and_reads_the_setting() {
         let fakes = Fakes::succeeding();
         assert_eq!(
             fakes.copy("https://example.com/repo-a/38", true),
             CopyOutcome::ViaTmux
         );
-        assert_eq!(fakes.tmux_calls.get(), 1, "the tmux route runs first");
+        assert_eq!(fakes.load_calls.get(), 1, "the tmux route runs first");
+        assert_eq!(
+            fakes.setting_calls.get(),
+            1,
+            "a load success reads set-clipboard"
+        );
         assert_eq!(
             fakes.terminal_calls.get(),
             0,
@@ -365,57 +495,135 @@ mod tests {
     }
 
     #[test]
-    fn inside_tmux_a_failed_load_buffer_falls_through_to_plain_osc52() {
+    fn inside_tmux_a_failed_setting_query_keeps_the_confirmed_copy() {
         let mut fakes = Fakes::succeeding();
-        fakes.tmux_ok = false;
+        fakes.setting = Err(());
         assert_eq!(
             fakes.copy("https://example.com/repo-a/38", true),
-            CopyOutcome::ViaTerminal
+            CopyOutcome::ViaTmux,
+            "only a literal off downgrades the copy"
         );
-        assert_eq!(fakes.tmux_calls.get(), 1, "the tmux route runs first");
-        assert_eq!(fakes.terminal_calls.get(), 1, "then the plain sequence");
     }
 
     #[test]
-    fn inside_tmux_a_failed_plain_write_falls_through_to_the_wrap() {
+    fn inside_tmux_set_clipboard_off_reads_as_not_confirmed() {
         let mut fakes = Fakes::succeeding();
-        fakes.tmux_ok = false;
-        fakes.plain_ok = false;
+        fakes.setting = Ok("off".to_string());
         assert_eq!(
             fakes.copy("https://example.com/repo-a/38", true),
-            CopyOutcome::ViaTerminal,
-            "the DCS wrap still lands through the terminal"
+            CopyOutcome::ViaTmuxClipboardOff,
+            "a buffer nobody forwards is not a confirmed copy"
+        );
+        assert_eq!(
+            fakes.terminal_calls.get(),
+            0,
+            "the buffer holds the URL, so no terminal write runs"
+        );
+    }
+
+    #[test]
+    fn inside_tmux_a_failed_load_buffer_sends_plain_then_wrapped() {
+        let mut fakes = Fakes::succeeding();
+        fakes.load_ok = false;
+        assert_eq!(
+            fakes.copy("https://example.com/repo-a/38", true),
+            CopyOutcome::TmuxFailedSentToTerminal(CopyReason::TmuxTooOld),
+            "a refused load-buffer names its reason beside the send"
+        );
+        assert_eq!(fakes.load_calls.get(), 1, "the tmux route runs first");
+        assert_eq!(
+            fakes.setting_calls.get(),
+            0,
+            "a failed load reads no setting"
         );
         assert_eq!(
             fakes.terminal_calls.get(),
             2,
-            "plain first, then the wrapped sequence"
+            "plain first, then the wrapped sequence, both sent"
         );
     }
 
     #[test]
-    fn inside_tmux_every_failed_route_names_the_old_tmux() {
+    fn inside_tmux_a_silent_server_names_no_answer_beside_the_send() {
         let mut fakes = Fakes::succeeding();
-        fakes.tmux_ok = false;
+        fakes.load_ok = false;
+        fakes.load_timeout = true;
+        assert_eq!(
+            fakes.copy("https://example.com/repo-a/38", true),
+            CopyOutcome::TmuxFailedSentToTerminal(CopyReason::TmuxNoAnswer),
+            "a killed wait names no answer beside the send"
+        );
+        assert_eq!(
+            fakes.terminal_calls.get(),
+            2,
+            "the sends still go out after a killed wait"
+        );
+    }
+
+    #[test]
+    fn inside_tmux_every_failed_route_names_the_tmux_reason() {
+        let mut fakes = Fakes::succeeding();
+        fakes.load_ok = false;
         fakes.plain_ok = false;
         fakes.wrapped_ok = false;
         assert_eq!(
             fakes.copy("https://example.com/repo-a/38", true),
             CopyOutcome::Failed(CopyReason::TmuxTooOld),
-            "total failure inside tmux names the old tmux"
+            "total failure inside tmux names the old tmux: nothing was sent"
         );
-        assert_eq!(fakes.tmux_calls.get(), 1, "the tmux route ran");
+        assert_eq!(fakes.load_calls.get(), 1, "the tmux route ran");
         assert_eq!(fakes.terminal_calls.get(), 2, "both terminal writes ran");
+    }
+
+    #[test]
+    fn a_fake_old_tmux_never_reads_as_copied() {
+        // The review's failing case: a tmux that exits 1 (an old
+        // one, without `-w`) must end in a not-confirmed word,
+        // never in a copy word.
+        let mut fakes = Fakes::succeeding();
+        fakes.load_ok = false;
+        let outcome = fakes.copy("https://example.com/repo-a/38", true);
+        assert_ne!(
+            outcome,
+            CopyOutcome::ViaTmux,
+            "no confirmed copy off a refusal"
+        );
+        assert_ne!(
+            outcome,
+            CopyOutcome::SentToTerminal,
+            "the inside-tmux send names its failed first step"
+        );
+        let line = match &outcome {
+            CopyOutcome::TmuxFailedSentToTerminal(reason) => match reason {
+                CopyReason::TmuxTooOld => {
+                    crate::words::tmux_failed_sent_line(crate::words::COPY_TMUX_TOO_OLD, "u")
+                }
+                CopyReason::TmuxNoAnswer => {
+                    crate::words::tmux_failed_sent_line(crate::words::TMUX_DID_NOT_ANSWER, "u")
+                }
+                _ => panic!("an old tmux names its own reason, got {reason:?}"),
+            },
+            other => panic!("an old tmux sends after failing, got {other:?}"),
+        };
+        assert!(
+            line.contains("not confirmed"),
+            "the old-tmux line says not confirmed, got {line:?}"
+        );
+        assert!(
+            !line.contains(crate::words::COPIED_THROUGH_TMUX),
+            "the old-tmux line never claims a copy, got {line:?}"
+        );
     }
 
     #[test]
     fn the_tmux_runner_gets_the_text_not_a_shell_string() {
         let seen: Rc<Cell<Option<String>>> = Rc::new(Cell::new(None));
         let seen_each = Rc::clone(&seen);
-        let run_tmux = move |text: &str| {
+        let run_load = move |text: &str| {
             seen_each.set(Some(text.to_string()));
             Ok(())
         };
+        let read_clipboard = || -> io::Result<String> { Ok("external".to_string()) };
         let write_terminal = |_: &[u8]| -> io::Result<()> {
             panic!("the tmux route wins, so no terminal write runs");
         };
@@ -423,7 +631,8 @@ mod tests {
             copy_to_clipboard(
                 "https://example.com/repo-a/38",
                 true,
-                &run_tmux,
+                &run_load,
+                &read_clipboard,
                 &write_terminal
             ),
             CopyOutcome::ViaTmux
@@ -432,6 +641,15 @@ mod tests {
             seen.take().as_deref(),
             Some("https://example.com/repo-a/38"),
             "the runner receives the payload to pipe on stdin, never a shell string"
+        );
+    }
+
+    #[test]
+    fn the_tmux_wait_is_bounded_at_a_second_and_a_half() {
+        assert_eq!(
+            TMUX_WAIT_TIMEOUT,
+            std::time::Duration::from_millis(1500),
+            "a wedged server fails the route after 1.5 s, never stalls the copy"
         );
     }
 }

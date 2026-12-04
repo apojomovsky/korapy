@@ -340,9 +340,19 @@ pub fn dashboard_url(addr: &str, route: &str) -> String {
 }
 
 /// The prompt-row word after `y` copies through tmux's buffer.
+/// Only when `tmux load-buffer -w -` exited 0 with `set-clipboard`
+/// not off: an OSC 52 write is never a confirmed copy.
 pub const COPIED_THROUGH_TMUX: &str = "copied through tmux";
-/// The prompt-row word after `y` copies through the terminal.
-pub const COPIED_THROUGH_TERMINAL: &str = "copied through the terminal";
+/// The prompt-row word after an OSC 52 write goes out: a send,
+/// never a confirmed copy. The terminal may ignore the sequence.
+pub const SENT_TO_TERMINAL: &str = "sent to the terminal (not confirmed)";
+/// Why a tmux route gave up without answering: the server never
+/// replied before the deadline, so the child was killed.
+pub const TMUX_DID_NOT_ANSWER: &str = "tmux did not answer";
+/// The note after a tmux success whose server reports
+/// `set-clipboard off`: the buffer holds the URL but no terminal
+/// is told, so the copy reads as not confirmed.
+pub const TMUX_CLIPBOARD_OFF: &str = "set-clipboard off: not confirmed";
 /// The prompt-row lead when `y` copies nothing.
 pub const COPY_FAILED: &str = "copy failed";
 /// Why a copy inside tmux copied nothing: the likely cause is a
@@ -367,6 +377,28 @@ pub fn copied_line(route: &str, url: &str) -> String {
 /// reason, never a silent success.
 pub fn copy_failed_line(reason: &str) -> String {
     format!("{COPY_FAILED}: {reason}")
+}
+
+/// The prompt-row line after `y` sends through the terminal: the
+/// send word plus the URL itself, so the URL stays visible where
+/// the terminal ignores the sequence.
+pub fn sent_line(url: &str) -> String {
+    copied_line(SENT_TO_TERMINAL, url)
+}
+
+/// The prompt-row line after the tmux route fails and the terminal
+/// send goes out: the tmux reason first, then the send word, then
+/// the URL. Both steps are named, so a failed tmux copy never
+/// reads as a confirmed one.
+pub fn tmux_failed_sent_line(reason: &str, url: &str) -> String {
+    format!("tmux copy failed ({reason}); {SENT_TO_TERMINAL}: {url}")
+}
+
+/// The prompt-row line after tmux owns the buffer while the server
+/// reports `set-clipboard off`: the tmux word with the off note,
+/// then the URL.
+pub fn copied_tmux_off_line(url: &str) -> String {
+    format!("{COPIED_THROUGH_TMUX} ({TMUX_CLIPBOARD_OFF}): {url}")
 }
 
 /// An age phrase mirroring the web's `formatAge` (`40s ago`).
@@ -649,17 +681,27 @@ mod tests {
             NEED_GONE.to_string(),
             NOTHING_TO_YANK.to_string(),
             answer_command("repo-a#38"),
-            copied_line(COPIED_THROUGH_TERMINAL, "#/t/repo-a/38"),
+            sent_line("#/t/repo-a/38"),
             copied_line(COPIED_THROUGH_TMUX, "#/t/repo-a/38"),
             DETAIL_TICKET_URL_LABEL.to_string(),
-            copied_line(COPIED_THROUGH_TERMINAL, "https://example.com/repo-a/38"),
+            sent_line("https://example.com/repo-a/38"),
+            tmux_failed_sent_line(COPY_TMUX_TOO_OLD, "https://example.com/repo-a/38"),
+            copied_tmux_off_line("https://example.com/repo-a/38"),
             copy_failed_line(COPY_TMUX_TOO_OLD),
             copy_failed_line(COPY_NO_ROUTE),
+            copy_failed_line(TMUX_DID_NOT_ANSWER),
             COPY_TOO_LARGE.to_string(),
             COPY_UNSAFE.to_string(),
         ];
         for line in lines {
             for banned in BANNED {
+                // The honest copy words say "not confirmed" on
+                // purpose: a send is never a confirmed copy. That
+                // negation is the exception to the "confirmed"
+                // ban, never a claim.
+                if banned == "confirmed" && line.contains("not confirmed") {
+                    continue;
+                }
                 assert!(!line.contains(banned), "{line:?} carries banned {banned:?}");
             }
         }
@@ -669,12 +711,20 @@ mod tests {
     fn the_answer_command_and_copy_lines_carry_the_url() {
         assert_eq!(answer_command("repo-a#38"), "gh issue view 38 -R repo-a");
         assert_eq!(
-            copied_line(COPIED_THROUGH_TERMINAL, "#/t/repo-a/38"),
-            "copied through the terminal: #/t/repo-a/38"
+            sent_line("#/t/repo-a/38"),
+            "sent to the terminal (not confirmed): #/t/repo-a/38"
         );
         assert_eq!(
             copied_line(COPIED_THROUGH_TMUX, "https://example.com/repo-a/38"),
             "copied through tmux: https://example.com/repo-a/38"
+        );
+        assert_eq!(
+            tmux_failed_sent_line(COPY_TMUX_TOO_OLD, "https://example.com/repo-a/38"),
+            "tmux copy failed (tmux is too old: needs 3.2 or newer); sent to the terminal (not confirmed): https://example.com/repo-a/38"
+        );
+        assert_eq!(
+            copied_tmux_off_line("https://example.com/repo-a/38"),
+            "copied through tmux (set-clipboard off: not confirmed): https://example.com/repo-a/38"
         );
     }
 
@@ -687,6 +737,10 @@ mod tests {
         assert_eq!(
             copy_failed_line(COPY_NO_ROUTE),
             "copy failed: no clipboard route"
+        );
+        assert_eq!(
+            copy_failed_line(TMUX_DID_NOT_ANSWER),
+            "copy failed: tmux did not answer"
         );
         assert_eq!(COPY_TOO_LARGE, "not copied: over 100 KB");
         assert_eq!(COPY_UNSAFE, "not copied: control characters");
