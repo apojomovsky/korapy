@@ -199,8 +199,8 @@ pub const EMPTY_AGE: &str = "·";
 pub const DETAIL_WHY: &str = "why ";
 pub const DETAIL_DO: &str = "do ";
 /// The decision options label for the Needs-you detail line: the
-/// parsed Options block the server sends (new in #1402) reads here,
-/// where the Decision detail ticket builds on it.
+/// parsed Options block the server sends reads here, ready for the
+/// Decision detail line.
 pub const OPTIONS_LABEL: &str = "options: ";
 /// The recommended-option mark inside the detail-line options.
 pub const RECOMMENDED: &str = "recommended";

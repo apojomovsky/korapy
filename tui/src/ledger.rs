@@ -1,6 +1,6 @@
 //! Ledger: the ruled Home tables on the table helper.
 //!
-//! #1404 rebuilds Home on `crate::table`: the Needs-you ledger
+//! Home is built on `crate::table`: the Needs-you ledger
 //! table, the Running-now and Limits tables sharing one border row,
 //! the verdict and chip lines and the pipeline strip above, and the
 //! fixed why/do detail line at the foot of the focused table. This
