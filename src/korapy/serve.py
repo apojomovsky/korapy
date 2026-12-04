@@ -1110,21 +1110,25 @@ class _Handler(BaseHTTPRequestHandler):
             return False
         return any(tag.strip() in (etag, "*") for tag in presented.split(","))
 
-    def _send_not_modified(self, etag: str) -> None:
+    def _send_not_modified(self, etag: str, age: float | None = None) -> None:
         """Answer 304 and count it; the client reuses its cached copy.
 
         Echoes the exact-match origin like `_send_json` does, passed
         through here (not inside `_send_empty`): the 204 preflight path
         supplies its own header, and a blanket echo would emit it twice.
+        `age` stamps the served build's age like a 200 does, so a
+        client that keeps its copy on 304 still reads how old it is.
         """
         state = self.server_state
         with state.lock:
             state.not_modified += 1
         echo = self._echo_origin()
-        if echo is None:
-            self._send_empty(304, (("ETag", etag),))
-        else:
-            self._send_empty(304, (("ETag", etag), ("Access-Control-Allow-Origin", echo)))
+        headers = [("ETag", etag)]
+        if age is not None:
+            headers.append(("Age", str(int(age))))
+        if echo is not None:
+            headers.append(("Access-Control-Allow-Origin", echo))
+        self._send_empty(304, tuple(headers))
 
     def _serve_ui(self) -> None:
         """The dashboard shell: the asset table, exempt from auth but not from Host.
@@ -1162,7 +1166,7 @@ class _Handler(BaseHTTPRequestHandler):
         assert age is not None  # and a missing age the same way
         etag = _etag(generation)
         if self._is_fresh(etag):
-            self._send_not_modified(etag)
+            self._send_not_modified(etag, age)
         else:
             self._send_json(200, doc, self._stale_headers(etag, now, age, error))
 
@@ -1185,7 +1189,7 @@ class _Handler(BaseHTTPRequestHandler):
             build_s = state.last_build_s
         etag = _etag(generation)
         if self._is_fresh(etag):
-            self._send_not_modified(etag)
+            self._send_not_modified(etag, age)
             return
         self._send_json(
             200,
@@ -1213,7 +1217,7 @@ class _Handler(BaseHTTPRequestHandler):
         assert age is not None  # and a missing age the same way
         etag = _etag(generation)
         if self._is_fresh(etag):
-            self._send_not_modified(etag)
+            self._send_not_modified(etag, age)
         else:
             self._send_json(
                 200,
@@ -1230,7 +1234,7 @@ class _Handler(BaseHTTPRequestHandler):
         assert age is not None  # and a missing age the same way
         etag = _etag(generation)
         if self._is_fresh(etag):
-            self._send_not_modified(etag)
+            self._send_not_modified(etag, age)
         else:
             self._send_json(
                 200,

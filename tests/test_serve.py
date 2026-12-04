@@ -3421,6 +3421,19 @@ class SnapshotBackgroundRefresh(ServeCase):
         time.sleep(0.1)
         self.assertEqual(builder.calls, seen)
 
+    def test_not_modified_carries_the_build_age(self):
+        server, now = self.start_server(FakeBuilder(healthy_doc()), warm=False, snapshot_ttl_s=3600)
+        self.warm(server, now)
+        now[0] = T0 + 10
+        _, headers, _ = self.get(server, "/v1/snapshot")
+        etag = headers.get("ETag")
+        status, again, body = self.get(server, "/v1/snapshot", etag=etag)
+        self.assertEqual(status, 304)
+        self.assertEqual(body, b"")
+        self.assertEqual(again.get("ETag"), etag)
+        # A client that keeps its copy still reads how old it is.
+        self.assertEqual(again.get("Age"), "10")
+
     def test_health_carries_snapshot_age_and_build_time(self):
         server, now = self.start_server(FakeBuilder(healthy_doc()))
         self.warm(server, now)
