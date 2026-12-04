@@ -252,6 +252,14 @@ class StampReuse(TicketWorktree):
         self.assertEqual(code, 1)
         self.assertIn("the test suite failed", err)
 
+    def test_a_busy_lane_reports_retry_with_exit_75(self):
+        self.commit(self.tree, "feat(x): add the thing", name="g")
+        self.suite_result = 75
+        code, out, err = self.takeoff_test()
+        self.assertEqual(code, 75)
+        self.assertIn("lane busy", err)
+        self.assertNotIn("the test suite failed", err)
+
 
 class LaneWrap(unittest.TestCase):
     """The takeoff ritual runs the suite through the test lane."""

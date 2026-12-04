@@ -366,6 +366,22 @@ class StampPath(unittest.TestCase):
         makefile = Path(__file__).resolve().parent.parent / "Makefile"
         self.assertIn(checkstamp.STAMP_NAME, makefile.read_text(encoding="utf-8"))
 
+    def test_the_makefile_writes_the_exact_stamp_filename(self):
+        makefile = (Path(__file__).resolve().parent.parent / "Makefile").read_text(encoding="utf-8")
+        self.assertIn(f"{checkstamp.STAMP_NAME}-$$tree_before", makefile)
+
+    def test_the_makefile_writes_the_exact_stamp_line_shape(self):
+        makefile = (Path(__file__).resolve().parent.parent / "Makefile").read_text(encoding="utf-8")
+        self.assertIn(r"printf '%s %s %s\n'", makefile)
+        self.assertEqual(
+            checkstamp.format_stamp(TREE, PYTHONS, NOW),
+            f"{TREE} {' '.join(sorted(PYTHONS))} {NOW}\n",
+        )
+
+    def test_the_makefile_keeps_a_busy_lane_distinct(self):
+        makefile = (Path(__file__).resolve().parent.parent / "Makefile").read_text(encoding="utf-8")
+        self.assertIn("75", makefile)
+
     def test_the_makefile_passes_the_pinned_python_to_pre_pr_check(self):
         makefile = Path(__file__).resolve().parent.parent / "Makefile"
         self.assertIn('--pythons "$(PINNED)"', makefile.read_text(encoding="utf-8"))
